@@ -1128,50 +1128,6 @@ def latest_hidden_successor(runner: Runner, mount: str, node: str) -> tuple[str,
     return (best[1], best[2])
 
 
-_JOURNAL_LINE_RE = re.compile(r"^([0-9a-f]{12,40}) -> ([0-9a-f]{12,40})\b")
-
-
-def journal_visited_nodes(runner: Runner, mount: str) -> tuple[str, ...]:
-    """Full nodes named by ``sl journal`` at this mount.
-
-    On a plain sharedpath working copy the journal is that copy's
-    own, but on an Eden mount sharing one backing repo it is
-    store-wide (#2067, consumer-reported): it names other
-    checkouts' drafts, so it is never attribution evidence for
-    finish accounting. Its only caller lists hidden candidates for
-    an operator's explicit, acknowledged ledger rebuild. Short
-    journal ids are expanded through ``present()`` (hidden
-    included), never pulled.
-    """
-
-    rc, stdout, stderr = runner(["sl", "-R", mount, "journal"])
-    if rc != 0:
-        raise EdenError(
-            f"Sapling journal failed (sl -R {mount} journal): "
-            f"{stderr.strip() or stdout.strip()}"
-        )
-    short: list[str] = []
-    for line in stdout.splitlines():
-        match = _JOURNAL_LINE_RE.match(line.strip())
-        if match:
-            for token in match.groups():
-                if set(token) != {"0"} and token not in short:
-                    short.append(token)
-    full: list[str] = []
-    for token in short:
-        rc, stdout, _stderr = runner(
-            ["sl", "-R", mount, "log", "--hidden", "-r", f"present({token})",
-             "-T", "{node}\n"]
-        )
-        if rc != 0:
-            continue
-        for line in stdout.splitlines():
-            node = line.strip()
-            if _NODE_RE.fullmatch(node) and node not in full:
-                full.append(node)
-    return tuple(full)
-
-
 def node_is_public(runner: Runner, mount: str, node: str) -> bool:
     """Whether ``node`` is in the store's public phase."""
 
@@ -1179,19 +1135,23 @@ def node_is_public(runner: Runner, mount: str, node: str) -> bool:
 
 
 def draft_candidate_info(
-    runner: Runner, mount: str
+    runner: Runner, mount: str, *, hidden: bool = False
 ) -> tuple[tuple[str, str, int, str], ...]:
     """Store drafts outside this mount's stack: (node, author, unix date, subject).
 
     These are the candidates a first capture must judge (#1925
     review D1): every draft in the shared store that is not an
-    ancestor of this working copy's parent.
+    ancestor of this working copy's parent. With ``hidden`` the
+    query also sees hidden drafts, so a draft the slot created and
+    then hid is judged instead of silently passing (#2067).
     """
 
-    rc, stdout, stderr = runner(
-        ["sl", "-R", mount, "log", "-r", "draft() - ::.", "-T",
-         "{node}|{author}|{date|hgdate}|{desc|firstline}\n"]
-    )
+    argv = ["sl", "-R", mount, "log"]
+    if hidden:
+        argv.append("--hidden")
+    argv += ["-r", "draft() - ::.", "-T",
+             "{node}|{author}|{date|hgdate}|{desc|firstline}\n"]
+    rc, stdout, stderr = runner(argv)
     if rc != 0:
         raise EdenError(
             f"Sapling accounting failed (sl -R {mount} log -r 'draft() - ::.'): "
@@ -1207,6 +1167,37 @@ def draft_candidate_info(
         except (ValueError, IndexError):
             when = 0
         found.append((parts[0], parts[1], when, parts[3]))
+    return tuple(found)
+
+
+def unjudged_candidates(
+    runner: Runner, mount: str, *,
+    own_nodes: Sequence[str], disowned: Sequence[str],
+    author: str, since_epoch: int,
+) -> tuple[tuple[str, str, int, str], ...]:
+    """Drafts this slot may have created that no capture recorded (#2067).
+
+    Candidates are store drafts (hidden included) outside this
+    mount's stack that are not recorded, not disowned, and not a
+    successor of a recorded node, filtered to the slot's author at
+    or after the slot's creation. Foreign-authored and older drafts
+    are never returned: on a shared store they are other checkouts'
+    work, and only an operator judgement may attribute them.
+    """
+
+    recorded = set(own_nodes) | set(disowned)
+    successors: set[str] = set()
+    for node in own_nodes:
+        successors.update(present_successor_nodes(runner, mount, node))
+    found: list[tuple[str, str, int, str]] = []
+    for node, node_author, when, subject in draft_candidate_info(
+        runner, mount, hidden=True
+    ):
+        if node in recorded or node in successors:
+            continue
+        if node_author != author or when < since_epoch:
+            continue
+        found.append((node, node_author, when, subject))
     return tuple(found)
 
 

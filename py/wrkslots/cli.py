@@ -33046,6 +33046,7 @@ def _capture_eden_draft_ledger(
     disown_nodes: Sequence[str] = (),
     actor: str = "",
     rebuild: bool = False,
+    replace: bool = False,
 ) -> eden.DraftLedger | None:
     """Union this mount's current draft stack into its ledger.
 
@@ -33059,10 +33060,11 @@ def _capture_eden_draft_ledger(
     capture is recorded as the ledger's ``last_error`` (when a
     ledger exists or is being created) and re-raised. ``rebuild``
     tolerates a corrupt ledger but still carries every recorded
-    node; a node leaves the ledger only through ``disown_nodes``,
-    which the caller (capture-drafts) has judged per node, and
-    each such node is recorded in the ledger's disowned list with
-    ``actor`` and the time.
+    node, unless ``replace`` is set: a capture-drafts re-judgement
+    (#2067) then starts from the current stack plus the nodes the
+    operator explicitly included, and every recorded node it drops
+    arrives through ``disown_nodes`` so each is recorded in the
+    ledger's disowned list with ``actor`` and the time.
     """
 
     path = _eden_draft_ledger_path(config, checkout)
@@ -33080,7 +33082,9 @@ def _capture_eden_draft_ledger(
             existing = None
         if existing is None and not create and not rebuild:
             return None
-        base_nodes = existing.nodes if existing is not None else ()
+        base_nodes = (
+            () if replace or existing is None else existing.nodes
+        )
         base_disowned = existing.disowned if existing is not None else ()
         mount = str(_stored_path(config, checkout.path, "checkout path"))
         try:
@@ -33171,6 +33175,8 @@ def _eden_scoped_draft_nodes(
     slot: str,
     generation: int | None,
     runner: eden.Runner,
+    author: str | None = None,
+    created_at: str | None = None,
 ) -> tuple[str, ...]:
     """This checkout's own draft nodes for finish accounting (#1925).
 
@@ -33190,9 +33196,17 @@ def _eden_scoped_draft_nodes(
     entries through successors unions every other checkout's drafts
     into this ledger permanently and every finish refuses. A stack
     built and abandoned wholly between captures, with the working
-    copy never returning to it, stays unattributed by design (the
-    #1925 residual): its commits remain in the shared store, and
+    copy never returning to it, is caught as an unjudged candidate
+    instead (below): its commits remain in the shared store, and
     `capture-drafts` from that stack's tip records them explicitly.
+
+    With the slot's author and creation time known, drafts outside
+    the stack that this slot may have created but no capture
+    recorded (including ones later hidden) refuse until an operator
+    judges each with capture-drafts (#2067 cold review). A recorded
+    ``last_error`` with no way to scope that check refuses too: a
+    later successful capture must not silently close a failed
+    capture's gap.
     """
 
     path = _eden_draft_ledger_path(config, checkout)
@@ -33217,6 +33231,50 @@ def _eden_scoped_draft_nodes(
         raise Refusal(str(exc)) from exc
     if captured is None:  # the ledger was just proven to exist
         raise StateError(f"Eden draft ledger disappeared: {path}")
+    since_epoch: int | None = None
+    if created_at is not None:
+        try:
+            since_epoch = int(dt.datetime.fromisoformat(created_at).timestamp())
+        except ValueError:
+            since_epoch = None
+    if author is None or since_epoch is None:
+        if existing.last_error is not None:
+            raise Refusal(
+                f"checkout {checkout.name} has a failed draft capture on "
+                "record and finish cannot scope the drafts it may have "
+                "missed (the slot's author and creation time are not both "
+                "known). state: REFUSED -- no draft was attributed. remedy: "
+                f"run 'wrkslots capture-drafts {slot}' to judge the store's "
+                "candidate drafts, then rerun finish"
+            )
+        return captured.nodes
+    mount = str(_stored_path(config, checkout.path, "checkout path"))
+    try:
+        candidates = eden.unjudged_candidates(
+            runner, mount,
+            own_nodes=captured.nodes,
+            disowned=tuple(node for node, _by, _at in captured.disowned),
+            author=author, since_epoch=since_epoch,
+        )
+    except eden.EdenError as exc:
+        raise Refusal(str(exc)) from exc
+    if candidates:
+        lines = [
+            f"checkout {checkout.name} has {len(candidates)} draft(s) it "
+            "may have created that no capture recorded:"
+        ]
+        for node, _author, _when, subject in candidates:
+            lines.append(f"unjudged {node} {subject}")
+        lines.append(
+            "state: REFUSED -- no handoff was recorded. remedy: judge "
+            f"them with 'wrkslots capture-drafts {slot}': '--include NODE' "
+            "for this slot's (repeatable), '--disown NODE' for each one "
+            "that is not (recorded in the ledger), or, after the listing "
+            "it prints, '--none-of-these-are-mine' to disown every listed "
+            "unrecorded candidate at once (each still recorded per node "
+            "in the ledger). Then rerun finish"
+        )
+        raise Refusal("\n".join(lines))
     return captured.nodes
 
 
@@ -33267,6 +33325,7 @@ def _assert_checkout_safe(
     expected_ignored: tuple[_IgnoredFile, ...] | None = None,
     eden_slot: str | None = None,
     eden_generation: int | None = None,
+    eden_created_at: str | None = None,
 ) -> Checkout:
     if checkout.vcs == "eden":
         safe = _assert_eden_checkout_safe(config, checkout)
@@ -33287,6 +33346,11 @@ def _assert_checkout_safe(
                     own_nodes = _eden_scoped_draft_nodes(
                         config, safe, slot=eden_slot,
                         generation=eden_generation, runner=_eden_runner,
+                        author=(
+                            None if config.identity is None else
+                            f"{config.identity.name} <{config.identity.email}>"
+                        ),
+                        created_at=eden_created_at,
                     )
                     acct_entry = eden.classify_drafts(
                         _eden_runner, str(mount), safe.name, safe.head,
@@ -43745,6 +43809,7 @@ def _handoff_preconditions(
             ),
             eden_slot=record.slot,
             eden_generation=record.generation,
+            eden_created_at=record.created_at,
         )
         for item in record.checkouts
     )
@@ -52624,7 +52689,8 @@ def _capture_eden_drafts_after_touchpoint(
 
     A failed capture never undoes the touchpoint that just succeeded:
     it warns, the failure is recorded in the checkout's ledger, and
-    finish refuses until a capture succeeds. Slots with no ledger
+    finish refuses until a capture succeeds and any draft created
+    meanwhile has been judged (#2067). Slots with no ledger
     (created before #1925) are left untouched: no silent seeding.
     """
 
@@ -53251,7 +53317,9 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                         "capture or a --rebuild candidate listing"
                     )
                 try:
-                    candidates = eden.draft_candidate_info(_eden_runner, mount)
+                    candidates = eden.draft_candidate_info(
+                        _eden_runner, mount, hidden=True
+                    )
                 except eden.EdenError as exc:
                     raise Refusal(
                         f"draft capture for checkout {checkout.name} failed: {exc}"
@@ -53267,35 +53335,23 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                         raise
                     unreadable = True
                     existing = None
-                    hidden_journal: list[str] = []
-                    try:
-                        for visited in eden.journal_visited_nodes(
-                            _eden_runner, mount
-                        ):
-                            if not eden.present_successor_nodes(
-                                _eden_runner, mount, visited
-                            ) and eden.hidden_node_subject(
-                                _eden_runner, mount, visited
-                            ) is not None and visited not in hidden_journal:
-                                hidden_journal.append(visited)
-                    except eden.EdenError:
-                        hidden_journal = []
                     if not getattr(args, "acknowledge_unreadable_ledger", False):
                         listed = (
-                            ", ".join(hidden_journal)
-                            if hidden_journal else "none found"
+                            ", ".join(item[0] for item in candidates)
+                            if candidates else "none found"
                         )
                         raise Refusal(
                             f"the draft ledger for checkout {checkout.name} "
                             f"is unreadable ({exc}) and --rebuild cannot "
-                            "carry its recorded nodes. Hidden drafts found "
-                            f"in this working copy's journal: {listed}. "
+                            "carry its recorded nodes. Drafts outside the "
+                            f"current stack (hidden included): {listed}. "
                             "state: REFUSED -- the ledger was left as-is. "
                             "remedy: rerun the --rebuild with "
-                            "--acknowledge-unreadable-ledger to rebuild "
-                            "carrying those hidden drafts"
+                            "--acknowledge-unreadable-ledger and judge "
+                            "every listed candidate with --include or "
+                            "--disown; nothing is carried automatically"
                         ) from exc
-                    journal_include = tuple(hidden_journal)
+                    journal_include = ()
                 recorded = set(existing.nodes) if existing is not None else set()
                 by_node = {item[0]: item for item in candidates}
                 for node in includes:
@@ -53312,21 +53368,20 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                             f"candidate nor a recorded draft of checkout "
                             f"{checkout.name}; disown only a judged node"
                         )
-                    if node in recorded and not eden.present_successor_nodes(
-                        _eden_runner, mount, node
-                    ) and eden.hidden_node_subject(_eden_runner, mount, node) is not None:
-                        raise Refusal(
-                            f"recorded draft {node} of checkout "
-                            f"{checkout.name} is hidden; a hidden draft is "
-                            "never dropped silently: recover it with "
-                            f"'sl unhide {node}' in the checkout first"
-                        )
+                    # An explicitly named recorded node may be
+                    # disowned even when hidden (#2067): the operator
+                    # names it after the listing, the ledger records
+                    # who and when, and disowning changes only
+                    # attribution -- the store commit is untouched.
+                    # This is the remedy for ledgers polluted with
+                    # foreign hidden nodes, which finish could never
+                    # otherwise escape.
                 if judgement:
                     # The blanket declaration never covers a node
                     # already recorded in the ledger: those need a
                     # per-node --disown, always.
                     none_decided = (
-                        set(by_node) - recorded
+                        set(by_node) - recorded - set(includes)
                         if args.none_of_these_are_mine else set()
                     )
                     decided = set(includes) | set(disowns) | none_decided
@@ -53387,6 +53442,26 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                         ]))
                     chosen = tuple(sorted(set(includes) | set(journal_include)))
                     disowned_now = tuple(sorted(set(disowns) | none_decided))
+                    if args.rebuild and not unreadable:
+                        # Re-judgement (#2067): a recorded node the
+                        # operator did not re-include and that is not
+                        # on the current stack leaves the own set,
+                        # recorded as disowned. This cleans ledgers
+                        # polluted with foreign nodes by operator
+                        # judgement, never silently: every such node
+                        # was in the listing above and needed its own
+                        # --disown to get here (undecided refuses).
+                        try:
+                            stack_now = set(
+                                eden.draft_stack_nodes(_eden_runner, mount)
+                            )
+                        except eden.EdenError as exc:
+                            raise Refusal(
+                                f"draft capture for checkout {checkout.name} "
+                                f"failed: {exc}"
+                            ) from exc
+                        dropped = recorded - set(includes) - stack_now
+                        disowned_now = tuple(sorted(set(disowned_now) | dropped))
                 else:
                     chosen = includes
                     disowned_now = disowns
@@ -53397,6 +53472,7 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                     create=True, include_nodes=chosen,
                     disown_nodes=disowned_now, actor=actor,
                     rebuild=bool(args.rebuild),
+                    replace=bool(args.rebuild and not unreadable),
                 )
             except eden.EdenError as exc:
                 raise Refusal(
