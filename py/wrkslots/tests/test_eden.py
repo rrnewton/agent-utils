@@ -2274,7 +2274,7 @@ def test_classify_drafts_counts_landed_and_unaccounted() -> None:
         args = list(argv)
         if "draft() & ::." in args:
             return (0, f"{landed_node}\n{open_node}\n{loose_node}\n", "")
-        if "public()" in args:
+        if any("public()" in item for item in args):
             return (0, "landed work\nDifferential Revision: D123\n", "")
         if "bookmark()" in args:
             return (0, f"{open_node}\n", "")
@@ -2324,7 +2324,7 @@ def test_finish_accounting_counts_eden_drafts(
             return (0, "", "")
         if "draft() & ::." in args:
             return (0, f"{landed_node}\n", "")
-        if "public()" in args:
+        if any("public()" in item for item in args):
             return (0, "landed\nDifferential Revision: D7\n", "")
         if "bookmark()" in args:
             return (0, "", "")
@@ -2363,7 +2363,7 @@ def test_classify_drafts_scoped_to_own_nodes() -> None:
                 return (0, f"{own_node}\n{other_node}\n", "")
             if revset.startswith("public() &"):
                 return (0, "", "")
-            if revset == "public()":
+            if revset in ("public()", "last(public(), 1000)"):
                 return (0, "", "")
             if revset == "bookmark()":
                 return (0, "", "")
@@ -2392,7 +2392,7 @@ def test_classify_drafts_scoped_follows_amend_successor() -> None:
                 return (0, f"{new_node}\n", "")
             if revset.startswith("public() &"):
                 return (0, "", "")
-            if revset == "public()":
+            if revset in ("public()", "last(public(), 1000)"):
                 return (0, "", "")
             if revset == "bookmark()":
                 return (0, "", "")
@@ -2460,7 +2460,7 @@ def _scoped_runner(own_node: str, other_node: str) -> eden.Runner:
                 return (0, f"{own_node}\n{other_node}\n", "")
             if revset.startswith("public() &"):
                 return (0, "", "")
-            if revset == "public()":
+            if revset in ("public()", "last(public(), 1000)"):
                 return (0, "", "")
             if revset == "bookmark()":
                 return (0, "", "")
@@ -2570,7 +2570,7 @@ def test_classify_drafts_names_hidden_own_node() -> None:
         revset = args[args.index("-r") + 1] if "-r" in args else ""
         if revset.startswith("successors(present("):
             return (0, "", "")
-        if revset == "public()" or revset == "bookmark()":
+        if revset in ("public()", "last(public(), 1000)") or revset == "bookmark()":
             return (0, "", "")
         return (0, "", "")
 
@@ -2604,7 +2604,7 @@ def test_classify_drafts_public_without_revision_is_landed() -> None:
             return (0, f"{node}\n", "")
         if revset.startswith("public() &"):
             return (0, f"{node}\n", "")
-        if revset == "public()" or revset == "bookmark()":
+        if revset in ("public()", "last(public(), 1000)") or revset == "bookmark()":
             return (0, "", "")
         return (0, "landed silently\n", "")
 
@@ -2624,7 +2624,7 @@ def test_classify_drafts_labels_foreign_ancestor() -> None:
             return (0, f"{node}\n", "")
         if revset.startswith("public() &"):
             return (0, "", "")
-        if revset == "public()" or revset == "bookmark()":
+        if revset in ("public()", "last(public(), 1000)") or revset == "bookmark()":
             return (0, "", "")
         if "{author}" in args:
             return (0, "Other Lane <other@example.invalid>", "")
@@ -2721,7 +2721,7 @@ class _EdenDraftStub:
         if revset.startswith("public() &"):
             node = revset.rsplit("(", 1)[-1][:-1]
             return (0, f"{node}\n" if node in self.public_nodes else "", "")
-        if revset in ("public()", "bookmark()"):
+        if revset in ("public()", "last(public(), 1000)", "bookmark()"):
             return (0, "", "")
         if template == "{author}":
             return (0, self.authors.get(revset, ""), "")
@@ -3228,7 +3228,7 @@ def test_classify_shared_store_counts_only_own(tmp_path: Path) -> None:
                 return (0, f"{node}\n", "")
             if revset.startswith("public() &"):
                 return (0, "", "")
-            if revset == "public()":
+            if revset in ("public()", "last(public(), 1000)"):
                 return (0, "landed work\nDifferential Revision: D123\n", "")
             if revset == "bookmark()":
                 return (0, f"{open_node}\n", "")
@@ -3240,6 +3240,7 @@ def test_classify_shared_store_counts_only_own(tmp_path: Path) -> None:
         return (0, "loose work\n", "")
 
     stack_entry = eden.classify_drafts(runner, "/m", "main", "d" * 40)
+    assert "last(public(), 1000)" in revsets
     assert [n for n, _s in stack_entry["landed"]] == [landed_node]  # type: ignore[attr-defined]
     assert [n for n, _s in stack_entry["open"]] == [open_node]  # type: ignore[attr-defined]
     assert [n for n, _s in stack_entry["unaccounted"]] == [loose_node]  # type: ignore[attr-defined]

@@ -1268,8 +1268,11 @@ def classify_drafts(
                 )
             latest = latest_hidden_successor(runner, mount, ledger_node)
             hidden.append(latest if latest is not None else (ledger_node, subject))
+    # Newest public commits first: `log -l` truncates in rev order
+    # (oldest first), so a plain `public()` read misses every recent
+    # landing on a large repo (#2067 cold review).
     public_text = run(
-        ["sl", "-R", mount, "log", "-r", "public()", "-l", "1000",
+        ["sl", "-R", mount, "log", "-r", "last(public(), 1000)",
          "-T", "{desc}\n"]
     )
     landed_revs = {
