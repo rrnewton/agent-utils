@@ -33181,6 +33181,18 @@ def _eden_scoped_draft_nodes(
     refuse naming the explicit first-capture command rather than
     attributing the shared store's drafts to it, or silently
     passing drafts it left off its current stack.
+
+    The own set is the ledger alone: nodes wrkslots itself recorded
+    from this mount's draft stack (`draft() & ::.`) at create,
+    heartbeat, write-handoff and finish captures. The Sapling
+    journal is never attribution evidence (#2067): on an Eden mount
+    sharing one backing repo it is store-wide, so expanding its
+    entries through successors unions every other checkout's drafts
+    into this ledger permanently and every finish refuses. A stack
+    built and abandoned wholly between captures, with the working
+    copy never returning to it, stays unattributed by design (the
+    #1925 residual): its commits remain in the shared store, and
+    `capture-drafts` from that stack's tip records them explicitly.
     """
 
     path = _eden_draft_ledger_path(config, checkout)
@@ -33205,61 +33217,6 @@ def _eden_scoped_draft_nodes(
         raise Refusal(str(exc)) from exc
     if captured is None:  # the ledger was just proven to exist
         raise StateError(f"Eden draft ledger disappeared: {path}")
-    # The per-working-copy journal closes most of the window
-    # between captures: drafts this checkout sat on and later left
-    # are still its own, provided they are still drafts in the
-    # store and were never explicitly disowned. A journal or store
-    # query that fails refuses: finish must never pass because a
-    # query dropped a draft.
-    mount = str(_stored_path(config, checkout.path, "checkout path"))
-    journal_remedy = (
-        f"checkout {checkout.name} Sapling journal accounting failed; "
-        "finish cannot rule out a draft this checkout abandoned since "
-        "its last capture, so it refuses rather than pass it. remedy: "
-        f"make 'sl -R {mount} journal' and 'sl -R {mount} log' succeed "
-        "in this checkout, then rerun finish (a capture cannot "
-        "substitute for a journal that cannot be read)"
-    )
-    try:
-        visited = eden.journal_visited_nodes(runner, mount)
-        store_drafts = set(eden.all_draft_nodes(runner, mount))
-    except eden.EdenError as exc:
-        raise Refusal(f"{journal_remedy}: {exc}") from exc
-    disowned = {node for node, _by, _at in captured.disowned}
-    # Expand every visited node: a draft rewritten while not
-    # checked out (metaedit, rebase) is hidden at its recorded
-    # node, so filtering the journal by draft() would drop its
-    # visible successor; a draft hidden with no visible successor
-    # is included as itself so classification names it hidden.
-    # Any failed expansion refuses: finish must never pass
-    # because a journal query dropped a draft.
-    extra_list: list[str] = []
-    try:
-        for node in visited:
-            if node in disowned or node in captured.nodes:
-                continue
-            successors = eden.present_successor_nodes(runner, mount, node)
-            visible = [item for item in successors if item in store_drafts]
-            if visible:
-                extra_list.extend(
-                    item for item in visible if item not in extra_list
-                )
-            elif not successors and eden.hidden_node_subject(
-                runner, mount, node
-            ) is not None:
-                if node not in extra_list:
-                    extra_list.append(node)
-    except eden.EdenError as exc:
-        raise Refusal(f"{journal_remedy}: {exc}") from exc
-    extra = tuple(extra_list)
-    if extra:
-        try:
-            captured = _capture_eden_draft_ledger(
-                config, checkout, slot=slot, generation=generation,
-                runner=runner, create=False, include_nodes=extra,
-            ) or captured
-        except eden.EdenError as exc:
-            raise Refusal(str(exc)) from exc
     return captured.nodes
 
 
@@ -33318,8 +33275,8 @@ def _assert_checkout_safe(
             # finish totals rested entirely on the --validation
             # text for an Eden slot. Scoped to this checkout's own
             # draft ledger (#1925) whenever the caller names its
-            # slot; slot-less internal callers keep the legacy
-            # store-wide reading.
+            # slot; slot-less internal callers get the mount's own
+            # draft stack, never the shared store's drafts (#2067).
             mount = _stored_path(config, safe.path, "checkout path")
             try:
                 if eden_slot is None:

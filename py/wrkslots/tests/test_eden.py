@@ -2272,7 +2272,7 @@ def test_classify_drafts_counts_landed_and_unaccounted() -> None:
 
     def runner(argv: Sequence[str]) -> tuple[int, str, str]:
         args = list(argv)
-        if "draft()" in args:
+        if "draft() & ::." in args:
             return (0, f"{landed_node}\n{open_node}\n{loose_node}\n", "")
         if "public()" in args:
             return (0, "landed work\nDifferential Revision: D123\n", "")
@@ -2322,7 +2322,7 @@ def test_finish_accounting_counts_eden_drafts(
             )
         if "status" in args:
             return (0, "", "")
-        if "draft()" in args:
+        if "draft() & ::." in args:
             return (0, f"{landed_node}\n", "")
         if "public()" in args:
             return (0, "landed\nDifferential Revision: D7\n", "")
@@ -3075,66 +3075,108 @@ def test_hidden_query_failure_refuses_not_drops() -> None:
         eden.hidden_node_subject(runner, "/m", "a" * 40)
 
 
-def test_scoped_journal_expansion_failure_refuses(tmp_path: Path) -> None:
-    """A failed journal expansion refuses finish, dropping nothing."""
+def test_scoped_finish_ignores_store_wide_journal(tmp_path: Path) -> None:
+    """A store-wide journal never attributes foreign drafts (#2067).
+
+    On an Eden mount sharing one backing repo, `sl journal` names
+    other checkouts' drafts. Finish accounting must not read it:
+    the own set is the ledger plus this mount's current stack.
+    """
     config = _scoped_config(tmp_path)
     checkout = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")
-    full = "f" * 40
+    own = "a" * 40
+    foreign = "f" * 40
     ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
     wrkslots_cli._write_eden_draft_ledger(
         ledger_path,
         eden.DraftLedger(slot="slot", checkout="main", generation=1,
                          nodes=(), captured_at=None, last_error=None),
     )
+    seen: list[list[str]] = []
 
     def runner(argv: Sequence[str]) -> tuple[int, str, str]:
         args = list(argv)
+        seen.append(args)
         if "journal" in args:
-            return (0, "aaaaaaaaaaaa -> bbbbbbbbbbbb someone\n", "")
-        if "--hidden" in args:
-            return (0, f"{full}\n", "")
+            return (0, f"{foreign[:12]} -> {foreign[:12]} other lane\n", "")
         revset = args[args.index("-r") + 1] if "-r" in args else ""
         if revset == "draft() & ::.":
-            return (0, "", "")
+            return (0, f"{own}\n", "")
         if revset == "draft()":
-            return (0, f"{full}\n", "")
-        if revset.startswith("successors(present("):
-            return (1, "", "expansion boom")
+            return (0, f"{own}\n{foreign}\n", "")
+        if revset.startswith("successors("):
+            return (0, f"{foreign}\n", "")
         return (0, "", "")
 
-    with pytest.raises(wrkslots_cli.Refusal, match="expansion boom"):
-        wrkslots_cli._eden_scoped_draft_nodes(
-            config, checkout, slot="slot", generation=1, runner=runner
-        )
-
-
-def test_scoped_journal_failure_names_how_to_proceed(tmp_path: Path) -> None:
-    """An unreadable Sapling journal refuses with the way forward."""
-    config = _scoped_config(tmp_path)
-    checkout = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")
-    ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
-    wrkslots_cli._write_eden_draft_ledger(
-        ledger_path,
-        eden.DraftLedger(slot="slot", checkout="main", generation=1,
-                         nodes=(), captured_at=None, last_error=None),
+    scoped = wrkslots_cli._eden_scoped_draft_nodes(
+        config, checkout, slot="slot", generation=1, runner=runner
     )
+    assert scoped == (own,)
+    assert all("journal" not in args for args in seen)
+    ledger = wrkslots_cli._load_eden_draft_ledger(
+        ledger_path, slot="slot", checkout=checkout, generation=1
+    )
+    assert ledger is not None and ledger.nodes == (own,)
+
+
+def test_classify_shared_store_counts_only_own(tmp_path: Path) -> None:
+    """Shared store, many foreign drafts: only own classify (#2067).
+
+    Deterministic fake Sapling: the store holds the slot's landed,
+    open and unaccounted drafts plus a crowd of foreign drafts.
+    Neither the stack reading nor the ledger reading may count,
+    list, or even query the store-wide `draft()` set as own work.
+    """
+    landed_node = "a" * 40
+    open_node = "b" * 40
+    loose_node = "c" * 40
+    foreign = [f"{i:040x}" for i in range(1, 60)]
+    revsets: list[str] = []
 
     def runner(argv: Sequence[str]) -> tuple[int, str, str]:
         args = list(argv)
-        if "journal" in args:
-            return (1, "", "journal unavailable")
-        revset = args[args.index("-r") + 1] if "-r" in args else ""
-        if revset == "draft() & ::.":
-            return (0, "", "")
-        return (0, "", "")
+        if "-r" in args:
+            revset = args[args.index("-r") + 1]
+            revsets.append(revset)
+            if revset == "draft() & ::.":
+                return (0, f"{landed_node}\n{open_node}\n{loose_node}\n", "")
+            if revset == "draft()":
+                return (0, "".join(f"{n}\n" for n in foreign), "")
+            if revset.startswith("successors("):
+                node = revset.removeprefix("successors(present(").removesuffix("))")
+                if node == revset:
+                    node = revset.removeprefix("successors(").removesuffix(")")
+                return (0, f"{node}\n", "")
+            if revset.startswith("public() &"):
+                return (0, "", "")
+            if revset == "public()":
+                return (0, "landed work\nDifferential Revision: D123\n", "")
+            if revset == "bookmark()":
+                return (0, f"{open_node}\n", "")
+            if revset == landed_node:
+                return (0, "landed work\nDifferential Revision: D123\n", "")
+            if revset == open_node:
+                return (0, "on review\nDifferential Revision: D999\n", "")
+            return (0, "loose work\n", "")
+        return (0, "loose work\n", "")
 
-    with pytest.raises(
-        wrkslots_cli.Refusal,
-        match=r"make 'sl -R .* journal'.*then rerun finish",
-    ):
-        wrkslots_cli._eden_scoped_draft_nodes(
-            config, checkout, slot="slot", generation=1, runner=runner
-        )
+    stack_entry = eden.classify_drafts(runner, "/m", "main", "d" * 40)
+    assert [n for n, _s in stack_entry["landed"]] == [landed_node]  # type: ignore[attr-defined]
+    assert [n for n, _s in stack_entry["open"]] == [open_node]  # type: ignore[attr-defined]
+    assert [n for n, _s in stack_entry["unaccounted"]] == [loose_node]  # type: ignore[attr-defined]
+    assert "draft()" not in revsets
+    assert not any(node in str(stack_entry) for node in foreign)
+
+    revsets.clear()
+    ledger_entry = eden.classify_drafts(
+        runner, "/m", "main", "d" * 40,
+        own_nodes=(landed_node, open_node, loose_node),
+    )
+    assert [n for n, _s in ledger_entry["landed"]] == [landed_node]  # type: ignore[attr-defined]
+    assert [n for n, _s in ledger_entry["open"]] == [open_node]  # type: ignore[attr-defined]
+    assert [n for n, _s in ledger_entry["unaccounted"]] == [loose_node]  # type: ignore[attr-defined]
+    assert "draft()" not in revsets
+    assert not any(node in str(ledger_entry) for node in foreign)
 
 
 def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
@@ -3209,16 +3251,11 @@ def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
     assert [node for node, _s in entry["unaccounted"]] == [amended]  # type: ignore[attr-defined]
     assert nodes["wc2"] not in str(entry)
 
-    # The per-working-copy journal closes the between-captures
-    # window: wc1 sat on the amended draft, left it for the base,
-    # and built a second draft. A ledger that missed the first
-    # stack still finishes accounting for it, and never for wc2's.
+    # The ledger, captured while each stack is checked out, is the
+    # attribution record (#2067): wc1 sat on the amended draft, left
+    # it for the base, and built a second draft. Both recorded
+    # stacks finish accounting, and never wc2's.
     base_node = run("-R", str(backing), "log", "-r", ".", "-T", "{node}")
-    run("-R", wc1, "goto", base_node)
-    (copies["wc1"] / "d.txt").write_text("wc1 second\n")
-    run("-R", wc1, "add", str(copies["wc1"] / "d.txt"))
-    run("-R", wc1, "commit", "-m", "wc1 second draft")
-    second = run("-R", wc1, "log", "-r", ".", "-T", "{node}")
     config = dataclasses.replace(
         _scoped_config(tmp_path), eden_mount_root=tmp_path
     )
@@ -3234,23 +3271,28 @@ def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
             captured_at="2026-11-19T00:00:00+00:00", last_error=None,
         ),
     )
-    scoped = wrkslots_cli._eden_scoped_draft_nodes(
-        config, checkout, slot="slot", generation=1, runner=runner
-    )
-    assert set(scoped) >= {amended, second}
-    assert nodes["wc2"] not in scoped
+
+    def capture() -> None:
+        captured = wrkslots_cli._capture_eden_draft_ledger(
+            config, checkout, slot="slot", generation=1, runner=runner,
+            create=False,
+        )
+        assert captured is not None
 
     def fresh_scoped() -> tuple[str, ...]:
-        wrkslots_cli._write_eden_draft_ledger(
-            ledger_path,
-            eden.DraftLedger(
-                slot="slot", checkout="main", generation=1, nodes=(),
-                captured_at="2026-11-19T00:00:00+00:00", last_error=None,
-            ),
-        )
         return wrkslots_cli._eden_scoped_draft_nodes(
             config, checkout, slot="slot", generation=1, runner=runner
         )
+
+    capture()
+    run("-R", wc1, "goto", base_node)
+    (copies["wc1"] / "d.txt").write_text("wc1 second\n")
+    run("-R", wc1, "add", str(copies["wc1"] / "d.txt"))
+    run("-R", wc1, "commit", "-m", "wc1 second draft")
+    second = run("-R", wc1, "log", "-r", ".", "-T", "{node}")
+    scoped = fresh_scoped()
+    assert amended in scoped and second in scoped
+    assert nodes["wc2"] not in scoped
 
     def draft_by_subject(subject: str) -> str:
         for line in run(
@@ -3261,13 +3303,14 @@ def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
                 return node
         raise AssertionError(f"no draft with subject {subject!r}")
 
-    # N3b, metaedit variant: a draft rewritten while not checked
-    # out is hidden at the journal node; its visible successor is
-    # still this checkout's and must be accounted.
+    # Metaedit variant: a recorded draft rewritten while not
+    # checked out is followed to its visible successor at classify
+    # time; the obsolete predecessor never counts separately.
     (copies["wc1"] / "f.txt").write_text("wc1 third\n")
     run("-R", wc1, "add", str(copies["wc1"] / "f.txt"))
     run("-R", wc1, "commit", "-m", "wc1 third draft")
     third = run("-R", wc1, "log", "-r", ".", "-T", "{node}")
+    capture()
     run("-R", wc1, "goto", base_node)
     result = subprocess.run(
         [sl, "--config", "ui.username=Test <t@example.invalid>",
@@ -3277,26 +3320,35 @@ def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     edited = draft_by_subject("wc1 third edited")
-    assert edited in fresh_scoped()
-    assert nodes["wc2"] not in fresh_scoped()
+    scoped = fresh_scoped()
+    assert third in scoped and nodes["wc2"] not in scoped
+    entry = eden.classify_drafts(runner, wc1, "main", edited, own_nodes=scoped)
+    assert edited in [node for node, _s in entry["unaccounted"]]  # type: ignore[attr-defined]
+    assert nodes["wc2"] not in str(entry)
 
-    # N3b, rebase variant: same shape through a rebase off the
+    # Rebase variant: same shape through a rebase off the
     # checked-out parent.
     (copies["wc1"] / "g.txt").write_text("wc1 rebase\n")
     run("-R", wc1, "add", str(copies["wc1"] / "g.txt"))
     run("-R", wc1, "commit", "-m", "wc1 rebase draft")
     rebased_from = run("-R", wc1, "log", "-r", ".", "-T", "{node}")
+    capture()
     run("-R", wc1, "goto", base_node)
     run("-R", wc1, "rebase", "-s", rebased_from, "-d", second)
     rebased = draft_by_subject("wc1 rebase draft")
-    assert rebased != rebased_from and rebased in fresh_scoped()
+    assert rebased != rebased_from and rebased_from in fresh_scoped()
+    entry = eden.classify_drafts(
+        runner, wc1, "main", rebased, own_nodes=fresh_scoped()
+    )
+    assert rebased in [node for node, _s in entry["unaccounted"]]  # type: ignore[attr-defined]
 
-    # N1: a draft made and hidden between captures is included
-    # as itself, so classification names it hidden.
+    # A recorded draft hidden after capture is included as itself,
+    # so classification names it hidden.
     (copies["wc1"] / "h.txt").write_text("wc1 hidden\n")
     run("-R", wc1, "add", str(copies["wc1"] / "h.txt"))
     run("-R", wc1, "commit", "-m", "wc1 hidden draft")
     hidden_node = run("-R", wc1, "log", "-r", ".", "-T", "{node}")
+    capture()
     run("-R", wc1, "goto", base_node)
     run("-R", wc1, "hide", hidden_node)
     assert hidden_node in fresh_scoped()

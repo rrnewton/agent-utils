@@ -1132,12 +1132,14 @@ _JOURNAL_LINE_RE = re.compile(r"^([0-9a-f]{12,40}) -> ([0-9a-f]{12,40})\b")
 
 
 def journal_visited_nodes(runner: Runner, mount: str) -> tuple[str, ...]:
-    """Full nodes this working copy has sat on, from ``sl journal``.
+    """Full nodes named by ``sl journal`` at this mount.
 
-    The journal is per working copy: an Eden mount's Sapling repo
-    dir is its own (its ``shared`` file names only bookmarks), and
-    the same holds for a sharedpath working copy, so the previous
-    locations of ``.`` here are this checkout's alone. Short
+    On a plain sharedpath working copy the journal is that copy's
+    own, but on an Eden mount sharing one backing repo it is
+    store-wide (#2067, consumer-reported): it names other
+    checkouts' drafts, so it is never attribution evidence for
+    finish accounting. Its only caller lists hidden candidates for
+    an operator's explicit, acknowledged ledger rebuild. Short
     journal ids are expanded through ``present()`` (hidden
     included), never pulled.
     """
@@ -1223,10 +1225,13 @@ def classify_drafts(
 ) -> dict[str, object]:
     """Classify one Eden checkout's Sapling drafts (#1702, #1925).
 
-    With ``own_nodes`` None this is the unscoped store-wide reading:
-    the checkout's non-public commits (`draft()`), which on a shared
-    backing store includes every other checkout's drafts. With
-    ``own_nodes`` given (the per-checkout ledger), only those nodes
+    With ``own_nodes`` None the own set is this mount's draft stack
+    (`draft() & ::.`): the drafts reachable from its working-copy
+    parent, the only drafts a caller without a ledger can prove are
+    this checkout's. The store-wide `draft()` reading is never used
+    (#2067): on a shared backing store it counts every other
+    checkout's drafts and refuses every finish. With ``own_nodes``
+    given (the per-checkout ledger), only those nodes
     and their current successors are classified.  A draft is landed
     when its Differential Revision already appears in public
     history, or when the node itself is public (landed without a
@@ -1251,13 +1256,7 @@ def classify_drafts(
 
     hidden: list[tuple[str, str]] = []
     if own_nodes is None:
-        nodes = [
-            line.strip()
-            for line in run(
-                ["sl", "-R", mount, "log", "-r", "draft()", "-T", "{node}\n"]
-            ).splitlines()
-            if line.strip()
-        ]
+        nodes = list(draft_stack_nodes(runner, mount))
     else:
         nodes = []
         for ledger_node in own_nodes:
