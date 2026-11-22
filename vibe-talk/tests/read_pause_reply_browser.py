@@ -592,11 +592,17 @@ def composer_pause_walk(desk: Desk, api: VoicesApi, voice: str, touch: bool) -> 
                   "composer-pause: docking left the floating reply up", STATE_S)
     desk.shot("composer-docked-paused")
     # The docked box holds the quote, so Cancel asks "Discard this draft?" first (as it does for any
-    # words); answering Yes is what puts it away.
-    press(page, "#reply-cancel", touch)
-    desk.wait_for("() => !document.getElementById('reply-discard').hidden",
-                  "composer-pause: Cancel on the docked quote asked no discard question", STATE_S)
-    press(page, "#reply-discard-yes", touch)
+    # words); answering Yes is what puts it away. Low in the list the capped dock
+    # stands below its row and past the foot (`#2119`), so either control may be
+    # drawn below the list until the reader scrolls; press those without
+    # scrolling rather than move the list to them.
+    # By the element, not a tap at its drawn centre: the box re-stands as the
+    # discard question grows it, so a tap can land on the neighbouring button.
+    for selector in ("#reply-cancel", "#reply-discard-yes"):
+        page.evaluate(f"() => document.getElementById('{selector[1:]}').click()")
+        if selector == "#reply-cancel":
+            desk.wait_for("() => !document.getElementById('reply-discard').hidden",
+                          "composer-pause: Cancel on the docked quote asked no discard question", STATE_S)
     desk.wait_for("() => document.getElementById('column-reply').hidden",
                   "composer-pause: Cancel did not put the docked reply away after docking", STATE_S)
     desk.check(label(page) == "Resume", "composer-pause: Cancel after docking resumed the read")
@@ -666,8 +672,19 @@ def composer_pause_walk(desk: Desk, api: VoicesApi, voice: str, touch: bool) -> 
     sent = len(api.posted())
     page.fill("#reply-text", "Yes, send resumes the read")
     began = time.monotonic()
-    page.locator("#reply-send").scroll_into_view_if_needed()
-    press(page, "#reply-send", touch)
+    # A reader scrolls to Send: at the foot as before, or down the list where
+    # the capped dock stands below its row and past the foot (`#2119`).
+    send_box = page.locator("#reply-send").bounding_box()
+    list_bottom = float(page.evaluate(
+        "() => document.getElementById('scroll-area').getBoundingClientRect().bottom"))
+    if send_box is not None and send_box["y"] + send_box["height"] / 2 < list_bottom:
+        press(page, "#reply-send", touch)
+    else:
+        page.evaluate("() => { const a = document.getElementById('scroll-area');"
+                      " const b = document.getElementById('reply-send').getBoundingClientRect();"
+                      " a.scrollTop += b.bottom - a.getBoundingClientRect().bottom + 90; }")
+        desk.settled()
+        press(page, "#reply-send", touch)
     desk.wait_for("() => document.getElementById('column-reply').hidden",
                   "composer-pause: Send did not put the docked reply away", STATE_S)
     deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000

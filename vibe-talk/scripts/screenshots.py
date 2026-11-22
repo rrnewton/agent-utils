@@ -3059,6 +3059,16 @@ def _act_reply_long_target(driver: Driver) -> None:
         "if (row.getAttribute('data-collapsed') === 'true') row.querySelector('.fold').click(); return true; })()"
     )
     driver.settle(150)
+    # Its last lines in the frame before answering (`#2119`): a reader answers a
+    # long message from its end, and the capped dock stands at that last line.
+    driver.js(
+        "(() => { const a = document.getElementById('scroll-area'); "
+        "const probe = document.getElementById('reply-probe'); "
+        "const frame = a.getBoundingClientRect(); "
+        "a.scrollTop += probe.getBoundingClientRect().bottom - (frame.top + a.clientHeight * 0.55); "
+        "return a.scrollTop; })()"
+    )
+    driver.settle(150)
     driver.js("(() => { document.querySelector('#reply-probe .reply-button').click(); })()")
     driver.page.wait_for_function("() => window.__visible('column-reply')", timeout=5_000)
     driver.settle(250)
@@ -8431,7 +8441,7 @@ SCENES: tuple[Scene, ...] = (
     ),
     Scene(
         name="19-reply-view-long-target",
-        what="a target longer than the frame — the box stands at the foot, reachable, the message unmoved",
+        what="a target longer than the frame — the box stands at its last line, the message's last lines unmoved and uncovered (its foot is the reader's scroll to reach)",
         act=_act_reply_long_target,
         # PHONES ONLY, and this is a scoping decision rather than an oversight. The property is
         # that a message longer than the frame does not push the reply control off the bottom -- and
@@ -8442,32 +8452,34 @@ SCENES: tuple[Scene, ...] = (
         profiles=PHONE_PROFILES,
         expect=(
             ("the reply is open in the list", "window.__visible('column-reply')"),
-            # The whole content of this picture: a message a good part of the frame tall, with the box
-            # still on screen and the message unmoved, so the thing you type into is there (`#410
-            # inline-reply-editor`, `#2063 vibe-talk-quote-reply-view-stability`): directly under
-            # it where that stands inside the frame, else docked at the foot over its tail.
+            # The whole content of this picture: a message a good part of the frame tall, its last
+            # lines on screen and unmoved, with the box standing at its last line and covering
+            # none of it (`#410 inline-reply-editor`, `#2063 vibe-talk-quote-reply-view-stability`,
+            # `#2119 vibe-talk-quote-reply-dock-keeps-post-visible`): directly under it where that
+            # stands inside the frame, else docked but capped at that line, its foot past the
+            # frame's foot for the reader's scroll to reach.
             (
                 "the message being answered is a long one, over a third of the frame",
                 "(() => { const t = document.getElementById('reply-probe').getBoundingClientRect(); "
                 "return t.height > window.innerHeight / 3; })()",
             ),
             (
-                "the box is directly under it, or docked at the foot over its tail",
+                "the box is directly under it, or docked at its last line without covering it",
                 "(() => { const t = document.getElementById('reply-probe').getBoundingClientRect(); "
                 "const m = document.getElementById('column-reply'); "
                 "const b = m.getBoundingClientRect(); "
-                "return (b.top - t.bottom >= -1 && b.top - t.bottom <= 9) "
-                "|| (m.hasAttribute('data-foot-docked') && b.bottom <= window.innerHeight + 1); })()",
+                "return b.top - t.bottom >= -1 && b.top <= window.innerHeight + 1; })()",
             ),
             (
-                "the reply box and its Send control are still on screen, above the frame's foot",
-                "(() => { const b = document.getElementById('reply-send').getBoundingClientRect(); "
-                "return b.height > 0 && b.bottom <= window.innerHeight + 1; })()",
+                "the message's last line is on screen above the box",
+                "(() => { const t = document.getElementById('reply-probe').getBoundingClientRect(); "
+                "return t.bottom <= window.innerHeight + 1; })()",
             ),
             (
-                "and so is the box you type into",
-                "(() => { const t = document.getElementById('reply-text').getBoundingClientRect(); "
-                "return t.height > 0 && t.bottom <= window.innerHeight + 1; })()",
+                "and the box you type into begins at that line",
+                "(() => { const t = document.getElementById('reply-probe').getBoundingClientRect(); "
+                "const b = document.getElementById('reply-text').getBoundingClientRect(); "
+                "return b.height > 0 && b.top >= t.bottom - 1; })()",
             ),
         ),
     ),
