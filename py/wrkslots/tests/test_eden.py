@@ -2578,7 +2578,8 @@ def test_classify_drafts_names_hidden_own_node() -> None:
     assert entry["hidden"] == [(node, "hidden work")]
     assert [n for n, _s in entry["unaccounted"]] == [node]  # type: ignore[attr-defined]
     refusal = wrkslots_cli._accounting_refusal("s1", [entry])
-    assert f"sl unhide {node}" in refusal
+    assert f"capture-drafts s1 --disown {node}" in refusal
+    assert "unhide changes visibility in the shared store" in refusal
 
 
 def test_classify_drafts_unknown_node_refuses_with_rebuild() -> None:
@@ -3180,7 +3181,7 @@ def test_capture_none_needs_shown_list_and_never_covers_recorded(
     record = wrkslots_cli._load_active(config).slots[0]
     ledger_path = wrkslots_cli._eden_draft_ledger_path(config, record.checkouts[0])
     ledger_path.unlink()
-    stub.candidates = [(foreign, stub.authors[foreign], 4_000_000_000,
+    stub.candidates = [(foreign, stub.authors[foreign], 1_000_000_000,
                         "other lane work")]
 
     def capture(*extra: str) -> argparse.Namespace:
@@ -3248,7 +3249,7 @@ def test_bulk_judgement_on_busy_shared_store(
     ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
     ledger_path.unlink()
     stub.candidates = [
-        *((node, author, 4_000_000_000, stub.subjects[node]) for node in foreign),
+        *((node, author, 1_000_000_000, stub.subjects[node]) for node in foreign),
         (abandoned, author, 4_000_000_000, "moved off work"),
     ]
 
@@ -3256,7 +3257,6 @@ def test_bulk_judgement_on_busy_shared_store(
     # after the slot, outside its stack and ledger, lists once.
     unjudged = eden.unjudged_candidates(
         stub, str(checkout.path), own_nodes=(), disowned=(),
-        author=author, since_epoch=0,
     )
     assert len(unjudged) == 106
 
@@ -3281,7 +3281,6 @@ def test_bulk_judgement_on_busy_shared_store(
     assert eden.unjudged_candidates(
         stub, str(checkout.path), own_nodes=ledger.nodes,
         disowned=tuple(node for node, _by, _at in ledger.disowned),
-        author=author, since_epoch=0,
     ) == ()
 
 
@@ -3445,8 +3444,9 @@ def test_finish_refuses_unjudged_draft_after_move_off(tmp_path: Path) -> None:
     """Commit A, goto base, commit B: A refuses until judged (#2067).
 
     No capture runs while A is on the stack: the finish-time
-    candidate check (slot author, at or after slot creation) is
-    what catches it. Foreign-authored and older drafts never list.
+    candidate check (attribution to no slot's ledger) is what
+    catches it. Every unattributed draft lists, whatever its
+    author or date; recent ones are marked possibly-yours.
     """
     config = _scoped_config(tmp_path)
     checkout = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")
@@ -3476,13 +3476,15 @@ def test_finish_refuses_unjudged_draft_after_move_off(tmp_path: Path) -> None:
         )
     message = str(refused.value)
     assert moved_off in message and "moved off work" in message
-    assert foreign not in message and old_own not in message
+    assert "possibly-yours" in message and "predates-slot" in message
+    assert foreign in message and old_own in message
 
-    # Judging A into the ledger closes the refusal; it then
-    # classifies as this slot's unaccounted work, as it must.
+    # Judging A into the ledger and disowning the rest closes the
+    # refusal; A then classifies as this slot's unaccounted work.
     judged = wrkslots_cli._capture_eden_draft_ledger(
         config, checkout, slot="slot", generation=1, runner=runner,
-        create=False, include_nodes=(moved_off,), actor="op",
+        create=False, include_nodes=(moved_off,),
+        disown_nodes=(foreign, old_own), actor="op",
     )
     assert judged is not None and moved_off in judged.nodes
     scoped = wrkslots_cli._eden_scoped_draft_nodes(
@@ -3517,6 +3519,29 @@ def test_finish_refuses_unjudged_hidden_draft(tmp_path: Path) -> None:
         )
 
 
+def test_rebuild_refuses_unjudged_stack_leaver(tmp_path: Path) -> None:
+    """A recorded node leaving the stack mid-rebuild refuses (fix 5)."""
+    config = _scoped_config(tmp_path)
+    checkout = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")
+    recorded = "a" * 40
+    ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
+    wrkslots_cli._write_eden_draft_ledger(
+        ledger_path,
+        eden.DraftLedger(slot="slot", checkout="main", generation=1,
+                         nodes=(recorded,), captured_at=None, last_error=None),
+    )
+    runner = _candidate_store_runner([], [])
+    with pytest.raises(eden.EdenError, match="left the stack unjudged"):
+        wrkslots_cli._capture_eden_draft_ledger(
+            config, checkout, slot="slot", generation=1, runner=runner,
+            create=False, rebuild=True, replace=True, actor="op",
+        )
+    ledger = wrkslots_cli._load_eden_draft_ledger(
+        ledger_path, slot="slot", checkout=checkout, generation=1
+    )
+    assert ledger is not None and ledger.nodes == (recorded,)
+
+
 def test_failed_capture_gap_refuses_without_scope(tmp_path: Path) -> None:
     """A recorded capture failure is not cleared by later success."""
     config = _scoped_config(tmp_path)
@@ -3532,6 +3557,122 @@ def test_failed_capture_gap_refuses_without_scope(tmp_path: Path) -> None:
     with pytest.raises(wrkslots_cli.Refusal, match="failed draft capture"):
         wrkslots_cli._eden_scoped_draft_nodes(
             config, checkout, slot="slot", generation=1, runner=runner,
+        )
+
+
+def test_real_sl_attribution_without_author_match(tmp_path: Path) -> None:
+    """Real Sapling: attribution scopes with no author match (#2067).
+
+    Commits carry authors from SL_USER and -u that match neither
+    ui.username nor any configured identity, ui.username itself is
+    unset for the accounting runner, and an sl config failure is
+    irrelevant because accounting never reads it. The slot's own
+    moved-off draft still refuses; the remove-style recheck
+    (candidates since the handoff) honours last_error.
+    """
+    sl = shutil.which("sl")
+    if sl is None:
+        pytest.skip("sl is not available")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["HOME"] = str(home)
+    env.pop("SL_USER", None)
+    env.pop("HGUSER", None)
+
+    def run(*args: str, extra_env: dict[str, str] | None = None) -> str:
+        merged = {**env, **(extra_env or {})}
+        result = subprocess.run(
+            [sl, "--config", "ui.username=Base <b@example.invalid>", *args],
+            capture_output=True, text=True, env=merged, timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        result = subprocess.run(
+            [sl, "--config", "ui.username=Unrelated <u@example.invalid>",
+             *[str(item) for item in argv[1:]]],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        return (result.returncode, result.stdout, result.stderr)
+
+    backing = tmp_path / "backing"
+    backing.mkdir()
+    run("init", str(backing))
+    (backing / "a.txt").write_text("a\n")
+    run("-R", str(backing), "add", str(backing / "a.txt"))
+    run("-R", str(backing), "commit", "-m", "public base")
+    wc1 = tmp_path / "wc1"
+    run("clone", str(backing), str(wc1))
+    shutil.rmtree(wc1 / ".hg" / "store")
+    (wc1 / ".hg" / "sharedpath").write_text(str(backing / ".hg") + "\n")
+    base_node = run("-R", str(wc1), "log", "-r", ".", "-T", "{node}")
+
+    # A is committed under SL_USER, an author nothing else reports.
+    (wc1 / "b.txt").write_text("wc1 moved off\n")
+    run("-R", str(wc1), "add", str(wc1 / "b.txt"))
+    run("-R", str(wc1), "commit", "-m", "wc1 moved off draft",
+        extra_env={"SL_USER": "Bot <bot@example.invalid>"})
+    moved_off = run("-R", str(wc1), "log", "-r", ".", "-T", "{node}")
+    run("-R", str(wc1), "goto", base_node)
+    (wc1 / "c.txt").write_text("wc1 current\n")
+    run("-R", str(wc1), "add", str(wc1 / "c.txt"))
+    run("-R", str(wc1), "commit", "-m", "wc1 current draft", "-u",
+        "Other Bot <other@example.invalid>")
+
+    config = dataclasses.replace(
+        _scoped_config(tmp_path), eden_mount_root=tmp_path
+    )
+    checkout = dataclasses.replace(
+        wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]"),
+        path=str(wc1), repository=str(backing),
+    )
+    ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
+    wrkslots_cli._write_eden_draft_ledger(
+        ledger_path,
+        eden.DraftLedger(
+            slot="slot", checkout="main", generation=1, nodes=(),
+            captured_at="2026-11-19T00:00:00+00:00", last_error=None,
+        ),
+    )
+    with pytest.raises(wrkslots_cli.Refusal) as refused:
+        wrkslots_cli._eden_scoped_draft_nodes(
+            config, checkout, slot="slot", generation=1, runner=runner,
+            created_at="2020-01-01T00:00:00+00:00",
+        )
+    assert moved_off in str(refused.value)
+
+    # An sl config failure changes nothing: accounting never reads
+    # config, and every other Sapling error refuses.
+    def config_failing(argv: Sequence[str]) -> tuple[int, str, str]:
+        if "config" in list(argv):
+            return (255, "", "config exploded")
+        return runner(argv)
+
+    with pytest.raises(wrkslots_cli.Refusal) as refused:
+        wrkslots_cli._eden_scoped_draft_nodes(
+            config, checkout, slot="slot", generation=1,
+            runner=config_failing, created_at="2020-01-01T00:00:00+00:00",
+        )
+    assert moved_off in str(refused.value)
+
+    # The remove-style recheck honours last_error even when the
+    # candidate window (since the handoff) is empty.
+    wrkslots_cli._write_eden_draft_ledger(
+        ledger_path,
+        eden.DraftLedger(
+            slot="slot", checkout="main", generation=1, nodes=(),
+            captured_at="2026-11-19T00:00:00+00:00",
+            last_error="Sapling accounting failed: boom",
+        ),
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="failed draft capture"):
+        wrkslots_cli._eden_scoped_draft_nodes(
+            config, checkout, slot="slot", generation=1, runner=runner,
+            created_at="2020-01-01T00:00:00+00:00",
+            candidates_since="2999-01-01T00:00:00+00:00",
         )
 
 
@@ -3590,7 +3731,7 @@ def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
 
     wc1, wc2 = str(copies["wc1"]), str(copies["wc2"])
     # The defect, reproduced: the shared store leaks wc2's draft.
-    assert set(eden.all_draft_nodes(runner, wc1)) >= {nodes["wc1"], nodes["wc2"]}
+    assert set(eden._run_nodes(runner, wc1, "draft()")) >= {nodes["wc1"], nodes["wc2"]}
     # The per-checkout stack does not.
     assert nodes["wc1"] in eden.draft_stack_nodes(runner, wc1)
     assert nodes["wc2"] not in eden.draft_stack_nodes(runner, wc1)
@@ -3641,7 +3782,7 @@ def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
         # same-author draft would (correctly) refuse here.
         return wrkslots_cli._eden_scoped_draft_nodes(
             config, checkout, slot="slot", generation=1, runner=runner,
-            check_candidates=False,
+            candidates_since="2999-01-01T00:00:00+00:00",
         )
 
     capture()

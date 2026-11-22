@@ -1041,12 +1041,6 @@ def draft_stack_nodes(runner: Runner, mount: str) -> tuple[str, ...]:
     return _run_nodes(runner, mount, "draft() & ::.")
 
 
-def all_draft_nodes(runner: Runner, mount: str) -> tuple[str, ...]:
-    """Every draft in the (possibly shared) backing store; never scoped."""
-
-    return _run_nodes(runner, mount, "draft()")
-
-
 def successor_nodes(
     runner: Runner, mount: str, nodes: Sequence[str]
 ) -> tuple[str, ...]:
@@ -1170,65 +1164,47 @@ def draft_candidate_info(
     return tuple(found)
 
 
-def effective_author(runner: Runner, mount: str) -> str | None:
-    """The author Sapling commits at this mount actually carry.
-
-    Read live from the mount's own config (`ui.username`), because
-    wrkslots applies its configured identity to Git checkouts only:
-    on an Eden mount the effective author is whatever Sapling is
-    configured with there (#2067 review B1). None when Sapling
-    answers empty or fails.
-    """
-
-    rc, stdout, _stderr = runner(["sl", "-R", mount, "config", "ui.username"])
-    if rc != 0:
-        return None
-    return stdout.strip() or None
-
-
 def unjudged_candidates(
     runner: Runner, mount: str, *,
     own_nodes: Sequence[str], disowned: Sequence[str],
-    author: str, since_epoch: int,
+    sibling_nodes: Sequence[str] = (),
 ) -> tuple[tuple[str, str, int, str], ...]:
-    """Drafts this slot may have created that no capture recorded (#2067).
+    """Drafts in the store attributed to no slot's ledger (#2067).
 
+    Attribution, not authorship (third cold review): Sapling takes
+    the commit author from SL_USER, HGUSER, -u or --config before
+    ui.username, so no author reading can scope a slot's drafts.
     Candidates are store drafts (hidden included) outside this
-    mount's stack that are not recorded, not disowned, and not a
-    successor of a recorded node, filtered to the slot's author at
-    or after the slot's creation. Foreign-authored and older drafts
-    are never returned: on a shared store they are other checkouts'
-    work, and only an operator judgement may attribute them.
+    mount's stack that are in no slot's ledger (this slot's,
+    siblings', or this slot's disowned) and are not a visible
+    successor or an obsolete predecessor of any attributed node or
+    of the stack. Anything unattributable must be judged by an
+    operator; it never passes silently. Author and date are
+    returned for the listing only (date marks possibly-own).
 
-    Obsolete predecessors never list (review S3): a candidate whose
-    current successor is on the stack, recorded, or a successor of
-    a recorded or disowned node is the same work already accounted
-    or already judged. Known limit (review S5): commit dates can
-    be backdated by `sl import` or `metaedit -d`, so an imported
-    and abandoned draft with an old date is invisible here; it
-    stays in the shared store and `capture-drafts` from its tip
-    still records it.
+    Bounded Sapling calls, independent of the candidate count:
+    one batched successors query and one batched predecessors
+    query over the attributed set, plus the stack and candidate
+    listings. Any Sapling error raises, so finish refuses.
     """
 
-    recorded = set(own_nodes) | set(disowned)
-    successors: set[str] = set()
-    for node in own_nodes:
-        successors.update(present_successor_nodes(runner, mount, node))
-    stack = draft_stack_nodes(runner, mount)
-    accounted = recorded | successors | set(stack)
-    for node in stack:
-        accounted.update(present_successor_nodes(runner, mount, node))
-    for node in disowned:
-        accounted.update(present_successor_nodes(runner, mount, node))
+    attributed = set(own_nodes) | set(disowned) | set(sibling_nodes)
+    stack = set(draft_stack_nodes(runner, mount))
+    accounted = attributed | stack
+    if attributed:
+        accounted.update(successor_nodes(runner, mount, tuple(attributed)))
+    if stack:
+        accounted.update(successor_nodes(runner, mount, tuple(stack)))
+    if accounted:
+        accounted.update(_run_nodes(
+            runner, mount,
+            "predecessors(" + " + ".join(sorted(accounted)) + ")",
+        ))
     found: list[tuple[str, str, int, str]] = []
     for node, node_author, when, subject in draft_candidate_info(
         runner, mount, hidden=True
     ):
         if node in accounted:
-            continue
-        if node_author != author or when < since_epoch:
-            continue
-        if accounted & set(present_successor_nodes(runner, mount, node)):
             continue
         found.append((node, node_author, when, subject))
     return tuple(found)
