@@ -535,6 +535,7 @@
         "py/wrkslots/tests/test_reclaim_state_rust.py",
         "py/wrkslots/tests/test_record_holds_rust.py",
         "py/wrkslots/tests/test_recover_abort_own.py",
+        "py/wrkslots/tests/test_absent_refusal_class.py",
         "py/wrkslots/tests/test_recover_absent_bounded.py",
         "py/wrkslots/tests/test_recover_absent_outside_lock.py",
         "py/wrkslots/tests/test_recover_absent_precheck.py",
