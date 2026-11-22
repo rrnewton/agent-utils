@@ -263,11 +263,18 @@ fn mountinfo_covers_deleted_bind(path: &Path, text: &str) -> bool {
     false
 }
 
+/// Typed refusal classes shared with the Python edition (#2104):
+/// `busy`, `moment`, `owner`, `operator`, `row`; retryable unless `row`.
+fn retryable_for(refusal_class: &str) -> bool {
+    refusal_class != "row"
+}
+
 fn refusal_payload(
     root: Option<&Path>,
     machine_override: Option<&str>,
     input: &Path,
     message: &str,
+    refusal_class: &str,
 ) -> Option<Value> {
     // Python emits the outcome payload (recovered rows marked,
     // the rest refused with the message) before re-raising.
@@ -310,10 +317,32 @@ fn refusal_payload(
                 "generation": row.generation,
                 "outcome": "refused",
                 "detail": message,
+                "refusal_class": refusal_class,
+                "retryable": retryable_for(refusal_class),
             })
         });
     }
-    Some(json!({"schema": 1, "rows": out}))
+    let any_refused = out
+        .iter()
+        .any(|row| row.get("outcome").and_then(Value::as_str) == Some("refused"));
+    if any_refused {
+        Some(json!({
+            "schema": 1,
+            "rows": out,
+            "refusal_class": refusal_class,
+            "retryable": retryable_for(refusal_class),
+        }))
+    } else {
+        Some(json!({"schema": 1, "rows": out}))
+    }
+}
+
+/// A refusal message with its typed class (#2104), classified at the
+/// raise site exactly as the Python edition classifies it.
+type ClassedResult<T> = std::result::Result<T, (String, &'static str)>;
+
+fn classed<T>(result: Result<T>, refusal_class: &'static str) -> ClassedResult<T> {
+    result.map_err(|message| (message, refusal_class))
 }
 
 /// Bounded re-reads before the locked fallback (#2125), as in
@@ -923,10 +952,13 @@ fn classify_rows(
     cfg: &Cfg,
     selected: &str,
     rows: &[Row],
-) -> Result<(Vec<Planned>, Vec<Value>, Value, Value)> {
-    validate_global(root, cfg)?;
-    let active = active_document(root, cfg, selected)?;
-    let archives = crate::recover_absent_write::archives_document(cfg, selected)?;
+) -> ClassedResult<(Vec<Planned>, Vec<Value>, Value, Value)> {
+    classed(validate_global(root, cfg), "operator")?;
+    let active = classed(active_document(root, cfg, selected), "operator")?;
+    let archives = classed(
+        crate::recover_absent_write::archives_document(cfg, selected),
+        "operator",
+    )?;
     let archives_revision = archives
         .get("revision")
         .and_then(Value::as_i64)
@@ -940,8 +972,11 @@ fn classify_rows(
     let mut already: Vec<Value> = Vec::new();
     for row in rows {
         if row.machine != selected {
-            return Err(format!(
-                "every input row must name selected machine {selected}; use --machine for another shard"
+            return Err((
+                format!(
+                    "every input row must name selected machine {selected}; use --machine for another shard"
+                ),
+                "row",
             ));
         }
         let record = active
@@ -959,23 +994,32 @@ fn classify_rows(
                 .and_then(Value::as_str)
                 .unwrap_or("agent");
             if slot_type != "validate" {
-                return Err(format!("slot {} is not a validation row", row.slot));
+                return Err((format!("slot {} is not a validation row", row.slot), "row"));
             }
             let generation = record
                 .get("generation")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             if generation != row.generation {
-                return Err(format!(
-                    "validation row {}/{} generation changed",
-                    row.machine, row.slot
+                return Err((
+                    format!(
+                        "validation row {}/{} generation changed",
+                        row.machine, row.slot
+                    ),
+                    "row",
                 ));
             }
-            let observed = canonical_sha256(&record).map_err(|error| error.to_string())?;
+            let observed = classed(
+                canonical_sha256(&record).map_err(|error| error.to_string()),
+                "operator",
+            )?;
             if observed != row.record_sha256 {
-                return Err(format!(
-                    "validation row {}/{} changed: expected {}, found {observed}",
-                    row.machine, row.slot, row.record_sha256
+                return Err((
+                    format!(
+                        "validation row {}/{} changed: expected {}, found {observed}",
+                        row.machine, row.slot, row.record_sha256
+                    ),
+                    "row",
                 ));
             }
             // Both active and archived is never a plan.
@@ -983,13 +1027,13 @@ fn classify_rows(
                 .iter()
                 .any(|item| item.get("slot").and_then(Value::as_str) == Some(row.slot.as_str()))
             {
-                return Err(format!(
-                    "validation row {} is both active and archived",
-                    row.slot
+                return Err((
+                    format!("validation row {} is both active and archived", row.slot),
+                    "operator",
                 ));
             }
-            assert_record_paths(cfg, &record)?;
-            let slot_path = slot_directory(cfg, &row.slot, slot_type)?;
+            classed(assert_record_paths(cfg, &record), "operator")?;
+            let slot_path = classed(slot_directory(cfg, &row.slot, slot_type), "operator")?;
             let mut paths: Vec<PathBuf> = vec![slot_path];
             for checkout in record
                 .get("checkouts")
@@ -1005,17 +1049,23 @@ fn classify_rows(
             }
             paths.dedup();
             if paths.iter().any(|path| deleted_bind_covers(path)) {
-                return Err(format!(
-                    "validation row {} sits on a deleted-subvolume bind; reconcile it with the Python edition, which unmounts the stale bind first",
-                    row.slot
+                return Err((
+                    format!(
+                        "validation row {} sits on a deleted-subvolume bind; reconcile it with the Python edition, which unmounts the stale bind first",
+                        row.slot
+                    ),
+                    "operator",
                 ));
             }
             for path in &paths {
                 if path.exists() || path.is_symlink() {
-                    return Err(format!(
-                        "validation row {} still has physical storage at {}",
-                        row.slot,
-                        path.display()
+                    return Err((
+                        format!(
+                            "validation row {} still has physical storage at {}",
+                            row.slot,
+                            path.display()
+                        ),
+                        "row",
                     ));
                 }
             }
@@ -1038,9 +1088,12 @@ fn classify_rows(
             && matching[0].get("physical_storage").and_then(Value::as_str) == Some("removed")
             && recovery_matches(cfg, selected, matching[0], archives_revision, row);
         if !exact {
-            return Err(format!(
-                "validation row {}/{} is neither active nor an exact prior absent-row recovery",
-                row.machine, row.slot
+            return Err((
+                format!(
+                    "validation row {}/{} is neither active nor an exact prior absent-row recovery",
+                    row.machine, row.slot
+                ),
+                "row",
             ));
         }
         already.push(json!({
@@ -1054,8 +1107,8 @@ fn classify_rows(
     // Scoped hold check over exactly the planned slots (#2125).
     if !planned.is_empty() {
         let slots: Vec<String> = planned.iter().map(|item| item.row.slot.clone()).collect();
-        assert_rows_not_held(root, cfg, selected, &slots)?;
-        refuse_uncovered_write(cfg, selected, &planned)?;
+        classed(assert_rows_not_held(root, cfg, selected, &slots), "operator")?;
+        classed(refuse_uncovered_write(cfg, selected, &planned), "operator")?;
     }
     Ok((planned, already, active, archives))
 }
@@ -1339,7 +1392,7 @@ pub(crate) fn recover_absent_validate_rows_wrapped(
     coordinator_authorized: bool,
     coordinator_pid: Option<i64>,
 ) -> (Option<Value>, Result<Value>) {
-    match recover_absent_validate_rows(
+    match recover_absent_validate_rows_classed(
         root,
         machine_override,
         input,
@@ -1348,41 +1401,49 @@ pub(crate) fn recover_absent_validate_rows_wrapped(
         coordinator_pid,
     ) {
         Ok(value) => (None, Ok(value)),
-        Err(message) => (
-            refusal_payload(root, machine_override, input, &message),
+        Err((message, refusal_class)) => (
+            refusal_payload(root, machine_override, input, &message, refusal_class),
             Err(message),
         ),
     }
 }
 
 /// Recover absent validation rows named by the input file.
-pub(crate) fn recover_absent_validate_rows(
+fn recover_absent_validate_rows_classed(
     root: Option<&Path>,
     machine_override: Option<&str>,
     input: &Path,
     apply: bool,
     coordinator_authorized: bool,
     coordinator_pid: Option<i64>,
-) -> Result<Value> {
-    require_fixture()?;
-    let (cfg, selected) = load_cfg(root, machine_override)?;
-    validate_name(&selected, "machine")?;
-    let (input_sha256, rows) = read_input(&cfg, input)?;
-    let local = short_hostname()?;
+) -> ClassedResult<Value> {
+    classed(require_fixture(), "operator")?;
+    let (cfg, selected) = classed(load_cfg(root, machine_override), "operator")?;
+    classed(validate_name(&selected, "machine"), "operator")?;
+    let (input_sha256, rows) = classed(read_input(&cfg, input), "operator")?;
+    let local = classed(short_hostname(), "operator")?;
     if selected != local {
-        return Err(format!(
-            "absent validation rows belong to {selected}, but liveness evidence is local to {local}; run this command on {selected}"
+        return Err((
+            format!(
+                "absent validation rows belong to {selected}, but liveness evidence is local to {local}; run this command on {selected}"
+            ),
+            "row",
         ));
     }
     let coordinator = if apply {
         if !coordinator_authorized {
-            return Err(
+            return Err((
                 "absent validation row recovery requires --coordinator-authorized with --apply"
                     .to_string(),
-            );
+                "operator",
+            ));
         }
-        let pid = coordinator_pid.ok_or("--apply requires --coordinator-pid")?;
-        Some(identity_to_value(&read_process_identity(pid)?))
+        let pid = coordinator_pid
+            .ok_or_else(|| ("--apply requires --coordinator-pid".to_string(), "operator"))?;
+        Some(identity_to_value(&classed(
+            read_process_identity(pid),
+            "operator",
+        )?))
     } else {
         None
     };
@@ -1414,56 +1475,71 @@ pub(crate) fn recover_absent_validate_rows(
         if !apply {
             let lock_started = std::time::Instant::now();
             // Keeps the configuration locks while queueing (#2000): the validation recovery is judged from the configuration's layout and validation policy.
-            let _locks = acquire_mutation_locks(root, machine_override, &cfg, &selected)?;
+            let _locks = classed(
+                acquire_mutation_locks(root, machine_override, &cfg, &selected),
+                "busy",
+            )?;
             if !history_proof_matches(root, &cfg, &proof) {
                 continue;
             }
-            refuse_partial_state(&cfg.control)?;
+            classed(refuse_partial_state(&cfg.control), "operator")?;
             let _ = lock_started;
             return Ok(plan_outcomes(&rows, &planned, &already, &input_sha256));
         }
         // Keeps the configuration locks while queueing (#2000): the validation recovery is judged from the configuration's layout and validation policy.
         let lock_started = std::time::Instant::now();
-        let _locks = acquire_mutation_locks(root, machine_override, &cfg, &selected)?;
+        let _locks = classed(
+            acquire_mutation_locks(root, machine_override, &cfg, &selected),
+            "busy",
+        )?;
         if !history_proof_matches(root, &cfg, &proof) {
             continue;
         }
-        refuse_partial_state(&cfg.control)?;
+        classed(refuse_partial_state(&cfg.control), "operator")?;
         if planned.is_empty() {
             let payload =
                 json!({"schema": 1, "rows": recovered_outcomes(&rows, &planned, &already)});
             return Ok(with_lock_seconds(payload, lock_started));
         }
-        let coordinator = coordinator.clone().unwrap_or(Value::Null);
-        let outcomes = execute_recovery(
-            root,
-            &cfg,
-            &selected,
-            &rows,
-            &planned,
-            &already,
-            &active,
-            &archives,
-            &input_sha256,
-            &coordinator,
+        let coordinator_value = coordinator.clone().unwrap_or(Value::Null);
+        let outcomes = classed(
+            execute_recovery(
+                root,
+                &cfg,
+                &selected,
+                &rows,
+                &planned,
+                &already,
+                &active,
+                &archives,
+                &input_sha256,
+                &coordinator_value,
+            ),
+            "operator",
         )?;
         let payload = json!({"schema": 1, "rows": outcomes});
         return Ok(with_lock_seconds(payload, lock_started));
     }
     // Keeps the configuration locks while queueing (#2000): the validation recovery is judged from the configuration's layout and validation policy.
     let lock_started = std::time::Instant::now();
-    let _locks = acquire_mutation_locks(root, machine_override, &cfg, &selected)?;
-    refuse_partial_state(&cfg.control)?;
+    let _locks = classed(
+        acquire_mutation_locks(root, machine_override, &cfg, &selected),
+        "busy",
+    )?;
+    classed(refuse_partial_state(&cfg.control), "operator")?;
     // Interrupted-batch journal outcomes.
     {
-        let enumerated = crate::journals_state::parse_journals(root)?;
+        let enumerated = classed(crate::journals_state::parse_journals(root), "operator")?;
         let names = enumerated
             .get("journals")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
         if names.len() > 1 {
-            return Err("multiple interrupted mutations require inspection".to_string());
+            return Err((
+                "multiple interrupted mutations require inspection".to_string(),
+                "operator",
+            ));
         }
         if let Some(name) = names.first().and_then(Value::as_str) {
             let path: PathBuf = cfg.control.join(name);
@@ -1473,32 +1549,43 @@ pub(crate) fn recover_absent_validate_rows(
                     // An event-pending journal with no file on disk:
                     // Python falls back to the pending mapping; the
                     // kind/input judgement cannot be made here.
-                    return Err(format!(
-                        "another interrupted mutation is recorded in {}; run wrkslots recover",
-                        path.display()
+                    return Err((
+                        format!(
+                            "another interrupted mutation is recorded in {}; run wrkslots recover",
+                            path.display()
+                        ),
+                        "operator",
                     ));
                 }
                 Err(error) => {
-                    return Err(format!("cannot read recovery journal: {error}"));
+                    return Err((format!("cannot read recovery journal: {error}"), "operator"));
                 }
             };
-            let raw: Value = serde_json::from_str(&text)
-                .map_err(|error| format!("cannot read recovery journal: {error}"))?;
+            let raw: Value = classed(
+                serde_json::from_str(&text)
+                    .map_err(|error| format!("cannot read recovery journal: {error}")),
+                "operator",
+            )?;
             if raw.get("kind").and_then(Value::as_str) != Some("recover-absent-validate-rows") {
-                return Err(format!(
-                    "another interrupted mutation is recorded in {}; run wrkslots recover",
-                    path.display()
+                return Err((
+                    format!(
+                        "another interrupted mutation is recorded in {}; run wrkslots recover",
+                        path.display()
+                    ),
+                    "operator",
                 ));
             }
             if raw.get("input_sha256").and_then(Value::as_str) != Some(input_sha256.as_str()) {
-                return Err(
+                return Err((
                     "absent-validation-row input differs from the interrupted batch".to_string(),
-                );
+                    "row",
+                ));
             }
-            return Err(
+            return Err((
                 "resuming an interrupted absent-validation-row batch stays with the Python edition for now"
                     .to_string(),
-            );
+                "operator",
+            ));
         }
     }
     // Ordinary locked path: classify under the locks, then the
@@ -1513,17 +1600,20 @@ pub(crate) fn recover_absent_validate_rows(
         return Ok(with_lock_seconds(payload, lock_started));
     }
     let coordinator = coordinator.clone().unwrap_or(Value::Null);
-    let outcomes = execute_recovery(
-        root,
-        &cfg,
-        &selected,
-        &rows,
-        &planned,
-        &already,
-        &active,
-        &archives,
-        &input_sha256,
-        &coordinator,
+    let outcomes = classed(
+        execute_recovery(
+            root,
+            &cfg,
+            &selected,
+            &rows,
+            &planned,
+            &already,
+            &active,
+            &archives,
+            &input_sha256,
+            &coordinator,
+        ),
+        "operator",
     )?;
     let payload = json!({"schema": 1, "rows": outcomes});
     Ok(with_lock_seconds(payload, lock_started))

@@ -2524,6 +2524,30 @@ Cross-user process evidence uses passwordless `sudo -n` with fixed root-owned `f
 binaries and refuses if that read-only census is unavailable or incomplete. Use `--format json` when
 another tool needs the typed per-row outcome.
 
+With `--format json` the result is `{"schema": 1, "rows": [...]}` (plus `lock_seconds` after an
+apply). Each row names `machine`, `slot`, `generation`, `outcome` (`planned`, `recovered`,
+`already-recovered`, or `refused`) and a human-readable `detail`. Every `refused` row also carries
+two typed fields, and when a refusal aborts the whole command the same two fields appear on the
+top-level object (a refusal before any row could be judged, such as an unreadable input file,
+returns a top-level `{"schema": 1, "status": "refused", ...}` object instead):
+
+- `refusal_class`: why the row refused, decided where the refusal is raised, never from its
+  message text. `busy` means a live mutation (a lock, a live journal, or a validation-batch seal
+  still in progress) holds what the call needs; retry soon. `moment` means the host state at this
+  moment (a census bound, changed process evidence, a live process that may still use the row);
+  retry later with no row change. `owner` means the row's recorded owner is still live or its
+  heartbeat has not expired; it clears when that owner exits or the heartbeat expires. `operator`
+  means an operator step is required (lift a hold, run `wrkslots recover`, inspect interrupted
+  state, or fix the call). `row` means the row's own record, this host's identity, and the
+  wrkslots code decide it (not a validation row, a changed generation or digest, storage or a Git
+  registration still present, a row recorded for another host); no retry helps until one of those
+  changes.
+- `retryable`: `true` for `busy`, `moment`, `owner`, and `operator` (the refusal can clear with
+  no change to the row record or the wrkslots code); `false` only for `row`.
+
+Branch on `refusal_class` and `retryable`, never on the `detail` text, which stays free to be
+reworded. The fields are output only; nothing about them is persisted.
+
 Root-owned build output inside a slot (left by builds run in a root-isolation box) does not block
 removal: before deleting the checkouts, `wrkslots remove` deletes each entry not owned by the
 invoking user with one `sudo -n rm -rf` scoped to the fenced slot directory. Every candidate is

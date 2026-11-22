@@ -529,3 +529,32 @@ def test_validate_rows_refusal_prints_outcome_payload(tmp_path: Path) -> None:
     payload = json.loads(result.stdout)
     assert payload["rows"][0]["outcome"] == "refused"
     assert "neither active nor an exact prior" in payload["rows"][0]["detail"]
+
+
+def test_validate_rows_refusal_class_matches_python(tmp_path: Path) -> None:
+    """Differential (#2104): both editions class the same refusal alike."""
+
+    rust_root, _record = _fixture(tmp_path / "rust")
+    oracle_root, _oracle_record = _fixture(tmp_path / "oracle")
+    for root in (rust_root, oracle_root):
+        (root / "worktrees" / f"ACTIVE.{MACHINE}.json").write_text(
+            json.dumps({"schema": 2, "machine": MACHINE, "revision": 7, "slots": []})
+        )
+    oracle_input = _input_file(oracle_root, [_row(EMPTY_SHA)])
+    args = argparse.Namespace(
+        project_root=str(oracle_root), machine=None, input=str(oracle_input),
+        apply=False, coordinator_authorized=False, coordinator_pid=None,
+        format="json", wait_lock=0.0,
+    )
+    buffer = io.StringIO()
+    with redirect_stdout(buffer), pytest.raises(Exception):
+        wrkslots_cli._cmd_recover_absent_validate_rows(args)
+    python_payload = json.loads(buffer.getvalue())
+    result = _rust(rust_root, _input_file(rust_root, [_row(EMPTY_SHA)]))
+    assert result.returncode == 1
+    rust_payload = json.loads(result.stdout)
+    assert rust_payload == python_payload
+    assert rust_payload["rows"][0]["refusal_class"] == "row"
+    assert rust_payload["rows"][0]["retryable"] is False
+    assert rust_payload["refusal_class"] == "row"
+    assert rust_payload["retryable"] is False

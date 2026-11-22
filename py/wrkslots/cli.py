@@ -1331,16 +1331,52 @@ _AUDIT_CACHE_PLAN_TOTAL_SECONDS = 30.0
 _AUDIT_DEFAULT_JOBS = 4
 
 
+#: Typed refusal classes for machine consumers of command JSON (#2104).
+#: ``busy`` clears when the live holder finishes, ``moment`` when host
+#: state moves on, ``owner`` when the recorded owner exits or its
+#: heartbeat expires, ``operator`` when an operator step (unhold,
+#: recover, inspect) or a caller fix is applied, and ``row`` only when
+#: the row record, this host's identity, or the wrkslots code changes.
+REFUSAL_CLASSES = frozenset({"busy", "moment", "owner", "operator", "row"})
+
+
+def _retryable_for(refusal_class: str) -> bool:
+    """Whether a refusal can clear with no row-record or code change."""
+
+    return refusal_class != "row"
+
+
 class Refusal(RuntimeError):
     """An expected fail-closed refusal with an actionable message."""
 
-    def __init__(self, message: str, *, remedy: str | None = None) -> None:
+    #: Refusal class consumers branch on (#2104). The base value is the
+    #: operator bucket: corrupt or caller-fixable state that a typed
+    #: subclass or an explicit raise-site class has not narrowed.
+    refusal_class: str = "operator"
+
+    #: Set when a handler already emitted its JSON outcome payload, so
+    #: ``main`` does not emit a second top-level refusal object (#2104).
+    absent_rows_emitted: bool = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        remedy: str | None = None,
+        refusal_class: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.remedy = remedy
+        if refusal_class is not None:
+            if refusal_class not in REFUSAL_CLASSES:
+                raise ValueError(f"unknown refusal class {refusal_class!r}")
+            self.refusal_class = refusal_class
 
 
 class StateError(Refusal):
     """A corrupt, partial, or incompatible state refusal."""
+
+    refusal_class = "operator"
 
 
 class _PartialUpdateFound(StateError):
@@ -1448,6 +1484,8 @@ class _TargetStorageDrift(StateError):
 class _JournalBusy(Refusal):
     """A non-create journal's owner is live: retryable busy, not interrupted."""
 
+    refusal_class = "busy"
+
     def __init__(
         self, *, kind: object, pid: int, journal: str, since: str | None = None
     ) -> None:
@@ -1465,11 +1503,15 @@ class _JournalBusy(Refusal):
 class _SealInProgress(Refusal):
     """A validation-batch seal whose recorded owner is proven alive (#1736).
 
+    Classed ``busy`` (#2104): the owning batch is still running.
+
     Retryable busy, not interrupted: the batch that owns the seal is
     still running, so no recovery may be suggested against it. Carries
     the seal path so a waiting caller can poll for its retirement
     without holding the registry locks.
     """
+
+    refusal_class = "busy"
 
     def __init__(
         self, *, pid: int, since: str, journal: Path, note: str | None = None
@@ -1490,9 +1532,13 @@ class _SealInProgress(Refusal):
 class _LockBusy(Refusal):
     """A bounded lock wait elapsed without acquiring the requested lock."""
 
+    refusal_class = "busy"
+
 
 class _RemoteTransportUnavailable(Refusal):
     """A Git network command never reached the remote, and nothing named its identity."""
+
+    refusal_class = "moment"
 
 
 class _RetirementDeferred(Refusal):
@@ -1526,6 +1572,8 @@ class _ProcessEvidenceChanged(Refusal):
     evidence that a process used a path is never erased by a retry.
     """
 
+    refusal_class = "moment"
+
     found: tuple[tuple[int, str, str, str], ...] = ()
 
 
@@ -1554,6 +1602,8 @@ class _ValidationRunMayUseRow(Refusal):
     The validation-run liveness authority reports this as ``alive``.  Any
     other refusal while reading the same evidence is ``unverifiable``.
     """
+
+    refusal_class = "moment"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2390,12 +2440,14 @@ def _require_coordinator_authorized(args: argparse.Namespace, action: str) -> No
             "worktree creation requires a coordinator assignment. state: REFUSED -- "
             "no worktree or lifecycle record was changed. remedy: ask the coordinator "
             "to assign the slot; an assigned agent may rerun with "
-            "--coordinator-authorized and its own --owner-pid"
+            "--coordinator-authorized and its own --owner-pid",
+            refusal_class="operator",
         )
     raise Refusal(
         f"{action} is coordinator-owned. state: REFUSED -- no worktree or lifecycle "
         "record was changed. remedy: ask the coordinator to perform the operation; a "
-        "coordinator-delegated wrapper may rerun it with --coordinator-authorized"
+        "coordinator-delegated wrapper may rerun it with --coordinator-authorized",
+        refusal_class="operator",
     )
 
 
@@ -6834,7 +6886,8 @@ def _assert_absent_validate_rows_not_held(config: Config, records: Sequence[Acti
                 raise Refusal(
                     f"slot {record.slot} is held: "
                     f"{_as_str(hold_snapshot['reason'], 'slot hold.reason')}; run 'wrkslots "
-                    f"unhold {record.slot}' only when the hold is no longer needed"
+                    f"unhold {record.slot}' only when the hold is no longer needed",
+                    refusal_class="operator",
                 )
         return
     holds: dict[str, Mapping[str, object]] = {}
@@ -6863,7 +6916,8 @@ def _assert_absent_validate_rows_not_held(config: Config, records: Sequence[Acti
             raise Refusal(
                 f"slot {record.slot} is held: "
                 f"{_as_str(selected_hold.get('reason'), 'slot hold.reason')}; run 'wrkslots "
-                f"unhold {record.slot}' only when the hold is no longer needed"
+                f"unhold {record.slot}' only when the hold is no longer needed",
+                refusal_class="operator",
             )
 
 
@@ -7748,7 +7802,8 @@ def _mutation_locks(
             if current != config:
                 raise Refusal(
                     "configuration changed while this command was starting; rerun so it "
-                    "uses one coherent policy"
+                    "uses one coherent policy",
+                    refusal_class="moment",
                 )
 
     global_subject = config.control / "ACTIVE"
@@ -7785,7 +7840,8 @@ def _mutation_locks(
             if current != config:
                 raise Refusal(
                     "configuration changed while this command was starting; rerun so it "
-                    "uses one coherent policy"
+                    "uses one coherent policy",
+                    refusal_class="moment",
                 )
             with _locked(
                 global_subject,
@@ -45232,14 +45288,16 @@ def _refuse_partial_state(
                 raise Refusal(
                     f"interrupted validation-batch seal recorded in {seal_journals[0]}; "
                     "run 'wrkslots recover' first; list blocking journals with "
-                    "'wrkslots classify-create-journals --all-kinds'"
+                    "'wrkslots classify-create-journals --all-kinds'",
+                    refusal_class="operator",
                 )
             first_path, _state, _pid, _since, detail = statuses[0]
             raise Refusal(
                 f"validation-batch seal recorded in {first_path}; its owner "
                 f"cannot be proven dead here ({detail}), so it still binds; "
                 "list blocking journals with "
-                "'wrkslots classify-create-journals --all-kinds'"
+                "'wrkslots classify-create-journals --all-kinds'",
+                refusal_class="busy",
             )
 
 
@@ -93721,7 +93779,8 @@ def _assert_absent_validate_rows_storage(
                 ):
                     continue
                 raise Refusal(
-                    f"validation row {record.slot} still has physical storage at {path}"
+                    f"validation row {record.slot} still has physical storage at {path}",
+                    refusal_class="row",
                 )
         rows.append((record, paths))
 
@@ -93729,7 +93788,10 @@ def _assert_absent_validate_rows_storage(
     try:
         siblings = tuple(validate_root.iterdir()) if validate_root.is_dir() else ()
     except OSError as exc:
-        raise Refusal(f"cannot enumerate possible fenced validation paths: {exc}") from exc
+        raise Refusal(
+            f"cannot enumerate possible fenced validation paths: {exc}",
+            refusal_class="moment",
+        ) from exc
     records_by_slot = {record.slot: record for record in records}
     for sibling in siblings:
         name = sibling.name
@@ -93752,7 +93814,8 @@ def _assert_absent_validate_rows_storage(
                     break
         if matched_slot is not None:
             raise Refusal(
-                f"validation row {matched_slot} has a possible fenced path: {sibling}"
+                f"validation row {matched_slot} has a possible fenced path: {sibling}",
+                refusal_class="row",
             )
 
     vcs = _GitVcs()
@@ -93783,7 +93846,8 @@ def _assert_absent_validate_rows_storage(
             if path in listed_by_repository[repository]:
                 raise Refusal(
                     f"Git still registers absent validation checkout {checkout.name} "
-                    f"at {path}"
+                    f"at {path}",
+                    refusal_class="row",
                 )
     return tuple(rows)
 
@@ -93865,7 +93929,10 @@ def _retained_handles_for_absent_rows(
     matched_paths: set[Path] = set()
     matched_bytes = 0
     if time.monotonic() >= deadline:
-        raise Refusal("retained validation handle census exceeded its time bound")
+        raise Refusal(
+            "retained validation handle census exceeded its time bound",
+            refusal_class="moment",
+        )
     # The clocks are read before the first handle and after the last, so a
     # step of the realtime clock while the handles are read shows in the
     # offsets the handles carry (``_realtime_clock_stepped_back``).
@@ -93887,7 +93954,8 @@ def _retained_handles_for_absent_rows(
                 for directory_entry in entries:
                     if time.monotonic() >= deadline:
                         raise Refusal(
-                            "retained validation handle enumeration exceeded its time bound"
+                            "retained validation handle enumeration exceeded its time bound",
+                            refusal_class="moment",
                         )
                     if not directory_entry.name.endswith(".json"):
                         continue
@@ -93903,10 +93971,16 @@ def _retained_handles_for_absent_rows(
                 f"cannot enumerate retained validation handles: {exc}"
             ) from exc
     if time.monotonic() >= deadline:
-        raise Refusal("retained validation handle enumeration exceeded its time bound")
+        raise Refusal(
+            "retained validation handle enumeration exceeded its time bound",
+            refusal_class="moment",
+        )
     handle_paths.sort()
     if time.monotonic() >= deadline:
-        raise Refusal("retained validation handle enumeration exceeded its time bound")
+        raise Refusal(
+            "retained validation handle enumeration exceeded its time bound",
+            refusal_class="moment",
+        )
     for path in handle_paths:
         try:
             contents, read = _read_regular_file_identity(
@@ -93934,7 +94008,8 @@ def _retained_handles_for_absent_rows(
             )
             if time.monotonic() >= deadline:
                 raise Refusal(
-                    "retained validation handle census exceeded its time bound"
+                    "retained validation handle census exceeded its time bound",
+                    refusal_class="moment",
                 )
             # A service-result sidecar is not a run handle (the canonical
             # handle is ``<unit>.json``; see
@@ -93980,7 +94055,10 @@ def _retained_handles_for_absent_rows(
             # charged as it resolves, so one field's resolution cannot run
             # far past it.
             if time.monotonic() >= deadline:
-                raise Refusal("retained validation handle census exceeded its time bound")
+                raise Refusal(
+                    "retained validation handle census exceeded its time bound",
+                    refusal_class="moment",
+                )
         if not related:
             continue
         # Only handles naming a requested row count toward the census
@@ -93992,10 +94070,13 @@ def _retained_handles_for_absent_rows(
                 raise Refusal(
                     "retained validation handles exceed the file-count census "
                     f"bound of {_RETAINED_HANDLE_COUNT_LIMIT} *.json files in "
-                    f"{handles}"
+                    f"{handles}",
+                    refusal_class="moment",
                 )
             if matched_bytes > _RETAINED_HANDLE_BYTES_LIMIT:
-                raise Refusal(_retained_handle_bytes_refusal(handles))
+                raise Refusal(
+                    _retained_handle_bytes_refusal(handles), refusal_class="moment"
+                )
         unit = value.get("unit")
         if (
             not isinstance(unit, str)
@@ -94047,7 +94128,10 @@ def _retained_handles_for_absent_rows(
         for slot in related:
             matched[slot].append(handle)
     if time.monotonic() >= deadline:
-        raise Refusal("retained validation handle census exceeded its time bound")
+        raise Refusal(
+            "retained validation handle census exceeded its time bound",
+            refusal_class="moment",
+        )
     return {slot: tuple(values) for slot, values in matched.items()}
 
 
@@ -94567,7 +94651,8 @@ def _mount_namespace_reprobed(
             last_refusal = Refusal(
                 f"mount namespace is indeterminate for live PID {pid_dir.name}: "
                 "its mount-namespace link stayed absent but the process was "
-                "not proven exited"
+                "not proven exited",
+                refusal_class="moment",
             )
         if deadline is None:
             deadline = now() + _MOUNT_NAMESPACE_EXIT_BACKSTOP_SECONDS
@@ -94667,11 +94752,15 @@ def _absent_validate_process_snapshot(
 class _MountinfoCensusExceeded(Refusal):
     """The census's distinct-content byte bound refused a mount table.
 
+    Classed ``moment`` (#2104): a later census may fit the bound.
+
     This is a refusal of the WHOLE census, not of one process: the refused
     table was never parsed, so no later read -- another representative of the
     same namespace whose table was charged before included -- may stand in for
     it.  Callers that fall back between representatives must re-raise it.
     """
+
+    refusal_class = "moment"
 
 
 class _MountinfoCensus(dict[str, tuple[tuple[Path, str], ...]]):
@@ -95054,13 +95143,17 @@ class _ReadOnlyCommandBudget:
                     "time bound exceeded",
                     "rerun with a larger --census-seconds where the command "
                     "accepts it, or retry when the host is quieter",
-                )
+                ),
+                refusal_class="moment",
             )
         return remaining
 
     def reserve_input(self, size: int) -> None:
         if size > self.input_remaining:
-            raise Refusal("read-only census exceeded its operation-wide input bound")
+            raise Refusal(
+                "read-only census exceeded its operation-wide input bound",
+                refusal_class="moment",
+            )
         self.input_remaining -= size
 
     def consume_output(self, stdout: bytes, stderr: bytes) -> None:
@@ -95074,7 +95167,8 @@ class _ReadOnlyCommandBudget:
                     "budget exceeded",
                     "retry when fewer processes are churning, or narrow the "
                     "batch and retry",
-                )
+                ),
+                refusal_class="moment",
             )
         if self.stderr_remaining < 0:
             raise Refusal(
@@ -95085,13 +95179,15 @@ class _ReadOnlyCommandBudget:
                     "retry when fewer processes are churning (the census "
                     "output grows with the host's process count, so a "
                     "smaller batch does not help)",
-                )
+                ),
+                refusal_class="moment",
             )
 
     def consume_observation(self) -> None:
         if self.observations_remaining <= 0:
             raise Refusal(
-                "read-only census exceeded its operation-wide observation bound"
+                "read-only census exceeded its operation-wide observation bound",
+                refusal_class="moment",
             )
         self.observations_remaining -= 1
 
@@ -99850,7 +99946,8 @@ def _capture_process_path_census_following(
             raise Refusal(
                 "relevant process evidence changed during three liveness attempts; "
                 "failure: process evidence kept changing (unreadable or "
-                "replaced process); next step: retry the remove"
+                "replaced process); next step: retry the remove",
+                refusal_class="moment",
             )
         return _ProcessPathCensus(
             processes,
@@ -99859,7 +99956,8 @@ def _capture_process_path_census_following(
         )
     raise Refusal(
         "all-process liveness proof is indeterminate because relevant process "
-        "evidence changed during three attempts"
+        "evidence changed during three attempts",
+        refusal_class="moment",
     )
 
 
@@ -99888,7 +99986,8 @@ def _assert_absent_validate_processes_unrelated(
                 if not eden_mount:
                     raise Refusal(
                         f"live process {pid} may still use validation row {slot}: "
-                        f"{kind}={detail}"
+                        f"{kind}={detail}",
+                        refusal_class="moment",
                     )
             match = _absent_validate_privileged_path_match(processes, targets, budget)
             _recheck_thread_group_observations(processes, budget)
@@ -99898,7 +99997,8 @@ def _assert_absent_validate_processes_unrelated(
             raise Refusal(
                 "relevant process evidence changed during three liveness attempts; "
                 "failure: process evidence kept changing (unreadable or "
-                "replaced process); next step: retry the remove"
+                "replaced process); next step: retry the remove",
+                refusal_class="moment",
             )
         if match is not None:
             pid, slot, kind, detail = match
@@ -99924,12 +100024,14 @@ def _assert_absent_validate_processes_unrelated(
             if eden_daemon:
                 return processes
             raise Refusal(
-                f"live process {pid} may still use validation row {slot}: " f"{kind}={detail}"
+                f"live process {pid} may still use validation row {slot}: " f"{kind}={detail}",
+                refusal_class="moment",
             )
         return processes
     raise Refusal(
         "all-process liveness proof is indeterminate because relevant process "
-        "evidence changed during three attempts"
+        "evidence changed during three attempts",
+        refusal_class="moment",
     )
 
 
@@ -100536,7 +100638,8 @@ def _user_systemd_snapshot() -> tuple[Mapping[str, str], ...]:
                 continue
             raise Refusal(
                 "user-systemd unit population, identity, state, or jobs changed during "
-                "three bounded enumeration attempts"
+                "three bounded enumeration attempts",
+                refusal_class="moment",
             )
 
         result: list[dict[str, str]] = []
@@ -101476,15 +101579,43 @@ def _absent_validate_owner_refusal(
     )
 
 
+def _absent_validate_owner_refusal_classed(
+    record: ActiveRecord,
+    *,
+    current_host: str,
+    current_boot: str,
+) -> tuple[str, str] | None:
+    """The owner refusal with its class (#2104), or None.
+
+    A live recorded generation, or a legacy row whose heartbeat has
+    not expired, is ``owner``; a recorded owner on an indeterminate
+    host is decided by the row record and this host's identity, so
+    it is ``row``. The message text is unchanged and shared with
+    audit through ``_absent_validate_owner_refusal``.
+    """
+
+    refusal = _absent_validate_owner_refusal(
+        record, current_host=current_host, current_boot=current_boot
+    )
+    if refusal is None:
+        return None
+    owner = record.owner
+    if owner is not None and owner.host_id != current_host:
+        return refusal, "row"
+    return refusal, "owner"
+
+
 def _assert_absent_validate_owners_dead(records: Sequence[ActiveRecord]) -> None:
     current_host = _host_id()
     current_boot = _boot_id(Path("/proc"))
     for record in records:
-        refusal = _absent_validate_owner_refusal(
+        classed = _absent_validate_owner_refusal_classed(
             record, current_host=current_host, current_boot=current_boot
         )
+        refusal = None if classed is None else classed[0]
+        refusal_class = "owner" if classed is None else classed[1]
         if refusal is not None:
-            raise Refusal(refusal)
+            raise Refusal(refusal, refusal_class=refusal_class)
 
 
 def _assert_absent_validate_rows_safe(
@@ -101659,14 +101790,18 @@ def _append_absent_validate_archives(
 
 def _validate_absent_validate_row(record: ActiveRecord, item: AbsentValidateRow) -> None:
     if record.slot_type != "validate":
-        raise Refusal(f"slot {item.slot} is not a validation row")
+        raise Refusal(f"slot {item.slot} is not a validation row", refusal_class="row")
     if record.machine != item.machine or record.generation != item.generation:
-        raise Refusal(f"validation row {item.machine}/{item.slot} generation changed")
+        raise Refusal(
+            f"validation row {item.machine}/{item.slot} generation changed",
+            refusal_class="row",
+        )
     digest = _record_sha256(record)
     if digest != item.record_sha256:
         raise Refusal(
             f"validation row {item.machine}/{item.slot} changed: expected "
-            f"{item.record_sha256}, found {digest}"
+            f"{item.record_sha256}, found {digest}",
+            refusal_class="row",
         )
 
 
@@ -101677,7 +101812,8 @@ def _assert_absent_validate_row_is_local(record: ActiveRecord) -> None:
     if "" in recorded or len(recorded) != 1:
         raise Refusal(
             f"validation row {record.machine}/{record.slot} has missing or mixed stable "
-            "host identities"
+            "host identities",
+            refusal_class="row",
         )
     expected = next(iter(recorded))
     current = _host_id()
@@ -101699,7 +101835,8 @@ def _assert_absent_validate_row_is_local(record: ActiveRecord) -> None:
             )
         raise Refusal(
             f"validation row {record.machine}/{record.slot} belongs to stable host "
-            f"{expected}, not current host {current}{remedy}"
+            f"{expected}, not current host {current}{remedy}",
+            refusal_class="row",
         )
 
 
@@ -101754,7 +101891,8 @@ def _plan_absent_validate_rows(
     if any(item.machine != config.machine for item in items):
         raise Refusal(
             f"every input row must name selected machine {config.machine}; use --machine "
-            "for another shard"
+            "for another shard",
+            refusal_class="row",
         )
     if prepared is not None:
         # Prove-then-recheck (#2125): the caller replayed the history
@@ -101804,7 +101942,8 @@ def _plan_absent_validate_rows(
                 continue
             raise Refusal(
                 f"validation row {item.machine}/{item.slot} is neither active nor an "
-                "exact prior absent-row recovery"
+                "exact prior absent-row recovery",
+                refusal_class="row",
             )
         _validate_absent_validate_row(record, item)
         _assert_absent_validate_row_is_local(record)
@@ -101955,13 +102094,15 @@ def _recover_absent_validate_rows(
     if config.machine != local_machine:
         raise Refusal(
             f"absent validation rows belong to {config.machine}, but liveness evidence "
-            f"is local to {local_machine}; run this command on {config.machine}"
+            f"is local to {local_machine}; run this command on {config.machine}",
+            refusal_class="row",
         )
     journal_host = _as_str(raw.get("host_id"), "absent-validation-row journal.host_id")
     if not _journal_host_is_local(journal_host):
         raise Refusal(
             "absent-validation-row journal belongs to another host identity; "
-            "resume it on the host that created it"
+            "resume it on the host that created it",
+            refusal_class="row",
         )
     # Under 'wrkslots recover' the host-context handoff runs this in a fresh
     # user service, outside the coordinator's ancestry; its captured runner
@@ -102170,21 +102311,42 @@ def _emit_absent_validate_outcomes(
     output_format: str,
     *,
     lock_seconds: float | None = None,
+    refusal: Refusal | None = None,
 ) -> None:
-    output_rows: list[dict[str, object]] = [
-        {
+    refusal_class: str | None = None
+    if refusal is not None:
+        refusal_class = refusal.refusal_class
+        if refusal_class not in REFUSAL_CLASSES:
+            raise StateError(
+                f"unclassified refusal reached absent-validation-row JSON: {refusal}"
+            )
+    output_rows: list[dict[str, object]] = []
+    for item, outcome, detail in rows:
+        row: dict[str, object] = {
             "machine": item.machine,
             "slot": item.slot,
             "generation": item.generation,
             "outcome": outcome,
             "detail": detail,
         }
-        for item, outcome, detail in rows
-    ]
+        if outcome == "refused":
+            if refusal_class is None:
+                raise StateError(
+                    "refused absent-validation-row outcome reached JSON "
+                    "without a refusal class"
+                )
+            row["refusal_class"] = refusal_class
+            row["retryable"] = _retryable_for(refusal_class)
+        output_rows.append(row)
     payload: dict[str, object] = {
         "schema": 1,
         "rows": output_rows,
     }
+    if refusal_class is not None and any(
+        row["outcome"] == "refused" for row in output_rows
+    ):
+        payload["refusal_class"] = refusal_class
+        payload["retryable"] = _retryable_for(refusal_class)
     if lock_seconds is not None:
         # How long the registry locks were held (#1701): a long
         # hold stalls every other wrkslots command on the host,
@@ -102234,12 +102396,15 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
         if config.machine != local_machine:
             raise Refusal(
                 f"absent validation rows belong to {config.machine}, but liveness evidence "
-                f"is local to {local_machine}; run this command on {config.machine}"
+                f"is local to {local_machine}; run this command on {config.machine}",
+                refusal_class="row",
             )
         if args.apply:
             _require_coordinator_authorized(args, "absent validation row recovery")
             if args.coordinator_pid is None:
-                raise Refusal("--apply requires --coordinator-pid")
+                raise Refusal(
+                    "--apply requires --coordinator-pid", refusal_class="operator"
+                )
             coordinator = _capture_caller_process(args.coordinator_pid, "coordinator")
         else:
             coordinator = None
@@ -102493,10 +102658,14 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                 if raw.get("kind") != "recover-absent-validate-rows":
                     raise Refusal(
                         f"another interrupted mutation is recorded in {path}; "
-                        "run wrkslots recover"
+                        "run wrkslots recover",
+                        refusal_class="operator",
                     )
                 if raw.get("input_sha256") != input_sha256:
-                    raise Refusal("absent-validation-row input differs from the interrupted batch")
+                    raise Refusal(
+                        "absent-validation-row input differs from the interrupted batch",
+                        refusal_class="row",
+                    )
                 _cursor, items = _absent_validate_batch_items(config, raw)
                 journal_keys = {
                     (item.machine, item.slot, item.generation) for item, _record, _entry in items
@@ -102514,7 +102683,8 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                     item = unaccounted[0]
                     raise Refusal(
                         f"validation row {item.machine}/{item.slot} is not in the "
-                        "interrupted batch and has no exact prior recovery"
+                        "interrupted batch and has no exact prior recovery",
+                        refusal_class="row",
                     )
                 if not args.apply:
                     _emit_absent_validate_outcomes(
@@ -102678,7 +102848,9 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                 for item in requested
             ],
             args.format,
+            refusal=exc,
         )
+        exc.absent_rows_emitted = True
         raise
     return 0
 
@@ -107478,7 +107650,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "--format",
         choices=("human", "json"),
         default="human",
-        help="typed per-row outcome format (default: human)",
+        help="typed per-row outcome format (default: human); with json, every refused "
+        "row and a whole-command abort carry refusal_class (busy, moment, owner, "
+        "operator, row) and retryable (false only for row)",
     )
     recover_absent.set_defaults(handler=_cmd_recover_absent_validate_rows)
 
@@ -108376,6 +108550,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 "pid": exc.pid,
                                 "since": exc.since,
                             },
+                            "refusal_class": "busy",
+                            "retryable": True,
                             "status": "busy",
                         },
                         sort_keys=True,
@@ -108392,7 +108568,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "status": "refused",
                         "reason": "lock-busy",
                         "message": str(exc),
+                        "refusal_class": "busy",
                         "remedy": remedy,
+                        "retryable": True,
+                    },
+                    sort_keys=True,
+                )
+            )
+        # A whole-command abort of the absent-validation-row recovery
+        # before its handler could emit rows (config or input refused)
+        # still owes a JSON consumer its typed refusal (#2104).
+        if (
+            getattr(args, "command", None) == "recover-absent-validate-rows"
+            and getattr(args, "format", None) == "json"
+            and not exc.absent_rows_emitted
+            and not isinstance(exc, (_JournalBusy, _LockBusy))
+        ):
+            print(
+                json.dumps(
+                    {
+                        "message": str(exc),
+                        "refusal_class": exc.refusal_class,
+                        "remedy": remedy,
+                        "retryable": _retryable_for(exc.refusal_class),
+                        "schema": 1,
+                        "status": "refused",
                     },
                     sort_keys=True,
                 )
