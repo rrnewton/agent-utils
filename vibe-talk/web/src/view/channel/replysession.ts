@@ -1268,7 +1268,12 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
   /** Stand `mount` at the foot of `pane`, over the rows, their place untouched (`#2063`). The
    * box keeps the room kept for it under its row and is stood at the foot by its own `top`
    * (out of flow, so no row, spacer or scroll position moves, and presses land on it as
-   * drawn), until the box under its row would stand inside the foot itself. */
+   * drawn), until the box under its row would stand inside the foot itself. The lift is
+   * capped at the quoted post's last line (`#2119 vibe-talk-quote-reply-dock-keeps-post-visible`):
+   * the box stands no higher than that post's bottom, so the post stays fully visible and
+   * still and the box overlaps only rows below it; where the post and the box cannot both
+   * fit in the band, the box extends past the foot rather than cover the post. No scroll
+   * is written here, so `#2076`'s top anchor in the same scroll owner is untouched. */
   function dockReplyAtFoot(mount: HTMLElement, pane: { scroller(): HTMLElement; head(): number; foot(): number }): void {
     releaseFootDock();
     const scroller = pane.scroller();
@@ -1279,6 +1284,16 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       const rect = mount.getBoundingClientRect();
       const anchoredTop = rect.top - lift;
       let next = lift + pane.foot() - rect.bottom;
+      // Never over the quoted post (`#2119`): its row is looked up fresh, as a redraw
+      // may have rebuilt it, and only while it stands in the band at all. Below the
+      // band the box at the foot covers nothing the reader can see. Only for a reply
+      // opened with a quote: a plain reply's row is kept clear by `#2395`'s one move
+      // at the open, which this stand must not second-guess.
+      const quoted = replyState.quote && replyState.list && replyState.target ? deps.rowIn(replyState.list, String(replyState.target.id)) : null;
+      if (quoted && deps.shownNode(quoted) && !quoted.hasAttribute("data-window-spacer")) {
+        const post = quoted.getBoundingClientRect();
+        if (post.top < pane.foot() && anchoredTop + next < post.bottom) next = post.bottom - anchoredTop;
+      }
       // Never stood above the pane's head either: in a band too short for the box
       // (a docked panel, a keyboard up) its head stays clear of what floats there,
       // and its foot is the reader's scroll to reach, as before.

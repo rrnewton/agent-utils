@@ -19,8 +19,13 @@ The invariant, counted in frames and conditions, never wall time:
   * the quoted post's top changes by 0 px in every captured frame (at most
     half a pixel of rounding), with its top in the middle of the column and
     low on the screen, at both widths;
-  * low on the screen the reply box is still visible inside the column's band
-    (docked to its foot, over the rows), never by scrolling the post away;
+  * while the box is open, its top never stands above the quoted post's
+    bottom (`#2119 vibe-talk-quote-reply-dock-keeps-post-visible`): the post
+    stays fully visible and still, and the box overlaps only rows below it.
+    Low on the screen the post and the box are too tall for both to fit in
+    the band, so the box stands at the post's last line and extends past
+    the column's foot -- the post's last lines stay visible, and that is
+    the case the low checks name;
   * no page error at any step.
 
 Before the fix the same walk measured -12 px (middle) and -229 px (low) at
@@ -68,9 +73,11 @@ PROBE_JS = """([listId, targetId]) => {
     const sr = scroller.getBoundingClientRect();
     probe.frames.push({
       top: target ? target.getBoundingClientRect().top : null,
+      bottom: target ? target.getBoundingClientRect().bottom : null,
       scrollTop: scroller.scrollTop,
       mountTop: mr.top, mountBottom: mr.bottom, mountHeight: mr.height,
       bandTop: sr.top, bandBottom: sr.bottom,
+      mountHidden: mount.hidden,
       footDocked: mount.hasAttribute('data-foot-docked'),
     });
     if (probe.frames.length < 3000) requestAnimationFrame(step);
@@ -249,8 +256,17 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             cancel_box = cancel.bounding_box()
             check(cancel_box is not None, f"{label}: Cancel has no box to press")
             assert cancel_box is not None
-            page.mouse.click(cancel_box["x"] + cancel_box["width"] / 2,
-                             cancel_box["y"] + cancel_box["height"] / 2)
+            band_bottom = float(page.evaluate(
+                f"() => document.getElementById('{scroller_id}').getBoundingClientRect().bottom"))
+            if cancel_box["y"] + cancel_box["height"] / 2 < band_bottom:
+                page.mouse.click(cancel_box["x"] + cancel_box["width"] / 2,
+                                 cancel_box["y"] + cancel_box["height"] / 2)
+            else:
+                # `#2119`: low on screen the capped box stands at the post's last
+                # line and extends past the foot, so Cancel is drawn below the
+                # window until the reader scrolls. Press it without scrolling:
+                # a scroll here would move the list and measure the harness.
+                page.evaluate("() => document.getElementById('reply-cancel').click()")
             wait_for(page, "() => document.getElementById('reply-text').value === ''"
                            " || document.getElementById('column-reply').hidden"
                            " && document.getElementById('side-reply').hidden",
@@ -273,15 +289,33 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             check(worst <= 0.5,
                   f"{label}: the quoted post moved {worst:.1f}px from {baseline:.1f} across "
                   f"{len(frames)} frames (place={place})")
+            # `#2119`: in every frame while the box is open (opened until Cancel
+            # is pressed), the box never covers the quoted post: its top stands
+            # at or below the post's bottom, so the post's last line shows.
+            covered = 0.0
+            for frame in frames[opened_at:closed_at]:
+                if frame["mountHidden"]:
+                    continue
+                check(frame["bottom"] is not None, f"{label}: the quoted post left the list")
+                covered = max(covered, num(frame, "bottom") - num(frame, "mountTop"))
+            check(covered <= 0.5,
+                  f"{label}: the docked box covers the quoted post's bottom by {covered:.1f}px "
+                  f"(place={place})")
             open_frame = frames[opened_at] if opened_at < len(frames) else frames[-1]
             low = place >= 0.7
             if low:
+                # Too tall for both: the post at 70% leaves less room under its
+                # last line than the box is tall, so the capped box stands at
+                # that line and extends past the column's foot (band bottom).
+                # The post's last lines stay visible; the box's foot is the
+                # reader's scroll to reach, as its anchored place under the
+                # post always was.
                 check(num(open_frame, "mountHeight") > 80
-                      and num(open_frame, "mountBottom") <= num(open_frame, "bandBottom") + 2
-                      and num(open_frame, "mountTop") >= num(open_frame, "bandTop") - 2,
-                      f"{label}: low on screen the box is not visible in the column: {open_frame}")
+                      and num(open_frame, "mountTop") >= num(open_frame, "bottom") - 0.5
+                      and num(open_frame, "mountBottom") > num(open_frame, "bandBottom"),
+                      f"{label}: low on screen the box is not capped at the post's last line: {open_frame}")
             return (f"{label}: quoted post still at {baseline:.1f}px over {len(frames)} frames "
-                    f"(worst {worst:.1f}px"
+                    f"(worst {worst:.1f}px, box covers post by {covered:.1f}px"
                     f"{', box docked at the foot' if open_frame['footDocked'] else ''})")
     finally:
         api.stopping.set()

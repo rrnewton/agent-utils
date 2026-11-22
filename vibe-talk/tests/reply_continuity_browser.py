@@ -511,11 +511,14 @@ class Walk:
 
 def check_under(walk: Walk, measured: Measured, case: str) -> None:
     """The reply's box is open directly under the row, as wide as the list's rows, the channel's box hidden.
-    Docked at the foot instead (`#2063`), where under its row would sit below the foot."""
+    Docked at the foot instead (`#2063`), where under its row would sit below the foot -- capped
+    at the row's last line (`#2119`), so the dock never covers the row it answers."""
     row, mount = measured.box("row"), measured.box("mount")
     if measured.found["docked"] is True:
-        walk.check(abs(mount["bottom"] - measured.number("foot")) <= 2,
-                   f"{case}: the docked box is not at the foot of the list: {mount} foot {measured.number('foot')}")
+        walk.check(abs(mount["bottom"] - measured.number("foot")) <= 2
+                   or mount["top"] >= row["bottom"] - 1,
+                   f"{case}: the docked box is neither at the foot of the list nor capped below its row: "
+                   f"{mount} foot {measured.number('foot')} row {row}")
     else:
         gap = mount["top"] - row["bottom"]
         walk.check(UNDER_PX[0] - 1 <= gap <= UNDER_PX[1] + 1, f"{case}: the box is {gap:.1f}px under its row, not directly under it")
@@ -582,8 +585,14 @@ def reply_case(walk: Walk, index: int, y: float, case: str, scale: int) -> None:
     walk.shot(f"{scale}-{case}")
     moved = moved_row["top"] - row["top"]
     # Cancel, and nothing moves but the box, which goes: the row is where it is, and so the list is where
-    # it was before Reply wherever Reply did not have to move it to show the box.
-    walk.press("#reply-cancel")
+    # it was before Reply wherever Reply did not have to move it to show the box. Low on screen
+    # the capped box extends past the foot (`#2119`), so Cancel is drawn below the list until
+    # the reader scrolls; press it without scrolling there rather than move the list to it.
+    cancel_box = walk.page.locator("#reply-cancel").bounding_box()
+    if cancel_box is not None and cancel_box["y"] + cancel_box["height"] / 2 < after.box("list")["bottom"]:
+        walk.press("#reply-cancel")
+    else:
+        walk.page.evaluate("() => document.getElementById('reply-cancel').click()")
     walk.wait_for(CLOSED, f"{case}: Cancel did not put the box away")
     walk.settled()
     back = walk.measure(index)
@@ -770,7 +779,16 @@ def branch_state(walk: Walk) -> Measured:
 
 
 def tick_branch(walk: Walk, case: str) -> None:
-    walk.press("#reply-branch-row")
+    # Low on screen the capped box extends past the foot (`#2119`), so its tick
+    # row is drawn below the list until the reader scrolls; tick it without
+    # scrolling there rather than move the list to it.
+    branch_box = walk.page.locator("#reply-branch-row").bounding_box()
+    list_bottom = float(walk.page.evaluate(
+        "() => document.getElementById('scroll-area').getBoundingClientRect().bottom"))
+    if branch_box is not None and branch_box["y"] + branch_box["height"] / 2 < list_bottom:
+        walk.press("#reply-branch-row")
+    else:
+        walk.page.evaluate("() => document.getElementById('reply-branch').click()")
     walk.wait_for("() => document.getElementById('reply-branch').checked", f"{case}: a press did not tick the box")
     walk.wait_for("() => !document.getElementById('reply-destination').hidden "
                   "&& document.getElementById('reply-destination').textContent === 'Posts in a new thread on this message, as its first reply.'",
@@ -802,8 +820,16 @@ def new_thread_walk(walk: Walk) -> None:
     tick_branch(walk, "new-thread low")
     after = walk.measure(low)
     check_under(walk, after, "new-thread low")
-    walk.check(after.box("send")["bottom"] <= after.number("height") + 1, "new-thread low: ticked, Send is below the window")
-    walk.press("#reply-cancel")
+    # `#2119`: ticked, Send may stand below the window only where the capped
+    # box stands below its row's last line instead of covering it.
+    walk.check(after.box("send")["bottom"] <= after.number("height") + 1
+               or after.box("mount")["top"] >= after.box("row")["bottom"] - 1,
+               "new-thread low: ticked, Send is below the window and the box covers its row")
+    cancel_box = walk.page.locator("#reply-cancel").bounding_box()
+    if cancel_box is not None and cancel_box["y"] + cancel_box["height"] / 2 < after.box("list")["bottom"]:
+        walk.press("#reply-cancel")
+    else:
+        walk.page.evaluate("() => document.getElementById('reply-cancel').click()")
     walk.wait_for(CLOSED, "new-thread low: Cancel did not put the box away")
     walk.settled()
 

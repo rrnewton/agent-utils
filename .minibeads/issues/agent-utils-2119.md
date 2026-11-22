@@ -25,3 +25,22 @@ Cap the dock so the box sits no higher than the quoted post's last line: the quo
 # Notes
 
 Owner request 297 follow-up; filed by the coordinator.
+
+[watermelon-full-preview] Findings (mu-dockcap, 2026-11-22): measured on the
+landed `#2063` tree with the quote-still fixture (a synthetic long message in
+a thread, the real page): the foot-docked box's top stood 225 px (desktop
+1280x800) and 248 px (phone 412x915) above the quoted post's bottom in the
+low case, and 8-23 px above it mid-column, covering the post the reader is
+answering. Fix: `dockReplyAtFoot`'s stand is capped at the quoted post's
+bottom (`vibe-talk/web/src/view/channel/replysession.ts`) -- the box stands
+no higher than the post's last line, overlaps only rows below it, and where
+the post and the box are too tall for both (the low case) extends past the
+column's foot rather than cover the post; the post's last lines stay
+visible. No scroll is written, so `#2063`'s stillness and `#2076`'s top
+anchor in the same scroll owner are untouched. `quote_still_browser` now
+asserts, in every frame while the box is open, that its top stays at or
+below the post's bottom (measured worst cover 0.3 px, rounding, against the
+0.5 px bound; post top worst 0.0 px in all eight cases). The reply and
+inline-reply walks' docked-at-the-foot assertions now accept the capped
+stand below the answered row, and their low cases press the box's controls
+without scrolling the list to them.

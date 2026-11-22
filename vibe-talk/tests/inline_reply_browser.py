@@ -510,9 +510,12 @@ def check_open(desk: Desk, found: Json, where: str, list_id: str, anchor_id: str
     desk.check(found["anchorId"] == anchor_id, f"{where}: the box is under {found['anchorId']}, not {anchor_id}")
     anchor, mount, log = rect(found, "anchor"), rect(found, "mount"), rect(found, "log")
     if found["docked"] is True:
-        # `#2063`: under its row would sit below the foot, so it stands docked at the foot.
-        desk.check(abs(mount["bottom"] - number(found, "foot")) <= 2,
-                   f"{where}: the docked box is not at the foot of the list: {mount} foot {number(found, 'foot'):.1f}")
+        # `#2063`: under its row would sit below the foot, so it stands docked at the foot --
+        # capped at its row's last line (`#2119`), so the dock never covers that row.
+        row = rect(found, "row")
+        desk.check(abs(mount["bottom"] - number(found, "foot")) <= 2 or mount["top"] >= row["bottom"] - 1,
+                   f"{where}: the docked box is neither at the foot of the list nor capped below its row: "
+                   f"{mount} foot {number(found, 'foot'):.1f} row {row}")
     else:
         gap = mount["top"] - anchor["bottom"]
         desk.check(UNDER_PX[0] - 1 <= gap <= UNDER_PX[1] + 1, f"{where}: the box is {gap:.1f}px under its row, not directly under it")
@@ -533,9 +536,10 @@ def check_held(desk: Desk, before: Json, found: Json, where: str) -> None:
     where under its row would sit below the foot it stands docked at the foot instead."""
     was, now = rect(before, "row")["top"], rect(found, "row")["top"]
     if abs(now - was) <= 1:
-        desk.check(rect(found, "mount")["bottom"] <= number(found, "foot") + 2,
-                   f"{where}: the box is under the foot of the list: "
-                   f"{rect(found, 'mount')} foot {number(found, 'foot'):.1f}")
+        mount = rect(found, "mount")
+        desk.check(mount["bottom"] <= number(found, "foot") + 2 or mount["top"] >= rect(found, "row")["bottom"] - 1,
+                   f"{where}: the box is under the foot of the list and over its row: "
+                   f"{mount} foot {number(found, 'foot'):.1f} row {rect(found, 'row')}")
         return
     desk.check(now < was, f"{where}: the row moved down, from {was:.1f} to {now:.1f}")
     desk.check(abs(rect(found, "mount")["bottom"] - number(found, "foot")) <= 2,
@@ -699,6 +703,11 @@ def phone_walk(desk: Desk, api: ReplyColumnsApi) -> None:
     press_reply(desk, "discord-log", newest, touch=True)
     found = measure(desk, "discord-log", newest)
     check_open(desk, found, f"phone newest {newest}", "discord-log", newest)
+    # `#2119`: the capped box stands below the newest row and past the foot, so
+    # the reader scrolls to it -- as they scroll to the channel's own box at
+    # the foot -- before its Send is judged clear of what floats there.
+    page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; }")
+    desk.settled()
     floating = page.evaluate("""() => ['scroll-tools', 'status-line'].map((id) => document.getElementById(id))
         .filter((n) => !n.hidden && n.getClientRects().length > 0)
         .flatMap((n) => [...n.querySelectorAll('button, .status-text, #status')].filter((b) => b.getClientRects().length > 0))

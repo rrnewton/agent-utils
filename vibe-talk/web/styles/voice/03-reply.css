@@ -236,8 +236,9 @@
   }
 
   /* `#2063 vibe-talk-quote-reply-view-stability`: the box docked to its column's foot rather
-     than scrolled to (painted there by the reply session's own shift of the box, over the
-     rows, whose place never moves to show it). */
+     than scrolled to (stood there by the reply session's own `top`, over the rows, whose
+     place never moves to show it). `#2119`: that stand is capped at the quoted post's
+     bottom, so the dock never covers the post it answers. */
   #column-reply[data-foot-docked],
   #side-reply[data-foot-docked] {
     z-index: 3;
