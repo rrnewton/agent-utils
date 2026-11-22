@@ -2525,8 +2525,8 @@ binaries and refuses if that read-only census is unavailable or incomplete. Use 
 another tool needs the typed per-row outcome.
 
 With `--format json` the result is `{"schema": 1, "rows": [...]}` (plus `lock_seconds` after an
-apply). Each row names `machine`, `slot`, `generation`, `outcome` (`planned`, `recovered`,
-`already-recovered`, or `refused`) and a human-readable `detail`. Every `refused` row also carries
+apply). Each row names `machine`, `slot`, `generation`, `outcome` (the read-only, recovered,
+already-recovered, or refused outcome) and a human-readable `detail`. Every `refused` row also carries
 two typed fields, and when a refusal aborts the whole command the same two fields appear on the
 top-level object (a refusal before any row could be judged, such as an unreadable input file,
 returns a top-level `{"schema": 1, "status": "refused", ...}` object instead):
