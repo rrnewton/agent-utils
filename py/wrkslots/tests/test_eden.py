@@ -3332,6 +3332,8 @@ def test_scoped_finish_ignores_store_wide_journal(tmp_path: Path) -> None:
     def runner(argv: Sequence[str]) -> tuple[int, str, str]:
         args = list(argv)
         seen.append(args)
+        if "config" in args:
+            return (0, "Lane <lane@example.invalid>\n", "")
         if "journal" in args:
             return (0, f"{foreign[:12]} -> {foreign[:12]} other lane\n", "")
         revset = args[args.index("-r") + 1] if "-r" in args else ""
@@ -3634,8 +3636,12 @@ def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
         assert captured is not None
 
     def fresh_scoped() -> tuple[str, ...]:
+        # Ledger/successor accounting only: the candidate judgement
+        # is exercised separately at the end of this test, and wc2's
+        # same-author draft would (correctly) refuse here.
         return wrkslots_cli._eden_scoped_draft_nodes(
-            config, checkout, slot="slot", generation=1, runner=runner
+            config, checkout, slot="slot", generation=1, runner=runner,
+            check_candidates=False,
         )
 
     capture()
