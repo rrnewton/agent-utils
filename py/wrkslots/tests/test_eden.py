@@ -2686,6 +2686,8 @@ class _EdenDraftStub:
         self.hidden_nodes: set[str] = set()
         self.subjects: dict[str, str] = {}
         self.authors: dict[str, str] = {}
+        self.username = "Lane <lane@example.invalid>"
+        self.successors_map: dict[str, list[str]] = {}
 
     def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
         args = list(argv)
@@ -2695,6 +2697,8 @@ class _EdenDraftStub:
             return self.daemon(argv)
         if "status" in args:
             return (0, "", "")
+        if "config" in args:
+            return (0, f"{self.username}\n", "")
         revset = args[args.index("-r") + 1] if "-r" in args else ""
         template = args[args.index("-T") + 1] if "-T" in args else ""
         if revset == "draft() & ::.":
@@ -2715,6 +2719,10 @@ class _EdenDraftStub:
             return (0, f"{node}\n{self.subjects.get(node, '')}", "")
         if revset.startswith("successors(present("):
             node = revset[len("successors(present("):-2]
+            if node in self.successors_map:
+                return (0, "".join(
+                    f"{item}\n" for item in self.successors_map[node]
+                ), "")
             if node in self.hidden_nodes:
                 return (0, "", "")
             return (0, f"{node}\n" if node in self.subjects else "", "")
@@ -2817,6 +2825,154 @@ def test_eden_cli_create_heartbeat_finish_and_migration(
     stub.public_nodes = {own, abandoned}
     args = finish()
     assert args.handler(args) == 0
+
+
+def test_finish_refuses_moved_off_despite_identity_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Effective mount author, not configured identity, scopes (B1).
+
+    The project configures no identity at all; Sapling at the mount
+    is configured as Lane, and a Lane draft moved off the stack
+    still refuses the real finish command.
+    """
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    stub = _EdenDraftStub()
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", stub)
+    current, moved_off = "b" * 40, "a" * 40
+    stub.subjects = {current: "current work", moved_off: "moved off work"}
+    stub.authors = {
+        current: stub.username, moved_off: stub.username,
+    }
+    assert wrkslots_cli._cmd_create(_eden_create_args(root)) == 0
+    stub.stack = [current]
+    stub.public_nodes = {current}
+    stub.candidates = [
+        (moved_off, stub.username, 4_000_000_000, "moved off work")
+    ]
+    args = _cli_args(
+        root, "finish", "eden-a", "--agent", "agent-eden",
+        "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+        "--validation", "mismatch test",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match=moved_off):
+        args.handler(args)
+    record = wrkslots_cli._load_active(config).slots[0]
+    assert record.handoff is None
+
+
+def test_finish_last_error_survives_plain_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed capture clears only through explicit judgement (B2)."""
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    stub = _EdenDraftStub()
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", stub)
+    current = "b" * 40
+    stub.subjects = {current: "current work"}
+    stub.authors = {current: stub.username}
+    assert wrkslots_cli._cmd_create(_eden_create_args(root)) == 0
+    record = wrkslots_cli._load_active(config).slots[0]
+    checkout = record.checkouts[0]
+    ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
+    stub.stack = [current]
+    stub.public_nodes = {current}
+    wrkslots_cli._write_eden_draft_ledger(
+        ledger_path,
+        eden.DraftLedger(
+            slot="eden-a", checkout="main", generation=1,
+            nodes=(current,), captured_at="2026-01-01T00:00:00+00:00",
+            last_error="Sapling accounting failed: boom",
+        ),
+    )
+
+    def finish() -> argparse.Namespace:
+        return _cli_args(
+            root, "finish", "eden-a", "--agent", "agent-eden",
+            "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+            "--validation", "gap test",
+        )
+
+    args = finish()
+    with pytest.raises(wrkslots_cli.Refusal, match="failed draft capture"):
+        args.handler(args)
+    # A plain capture-drafts does not clear the gap either.
+    plain = _cli_args(
+        root, "capture-drafts", "eden-a", "--agent", "agent-eden",
+        "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+    )
+    assert plain.handler(plain) == 0
+    ledger = wrkslots_cli._load_eden_draft_ledger(
+        ledger_path, slot="eden-a", checkout=checkout, generation=1
+    )
+    assert ledger is not None and ledger.last_error is not None
+    args = finish()
+    with pytest.raises(wrkslots_cli.Refusal, match="failed draft capture"):
+        args.handler(args)
+    # A judgement rebuild clears it; finish then passes.
+    rebuild = _cli_args(
+        root, "capture-drafts", "eden-a", "--agent", "agent-eden",
+        "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+        "--rebuild",
+    )
+    assert rebuild.handler(rebuild) == 0
+    ledger = wrkslots_cli._load_eden_draft_ledger(
+        ledger_path, slot="eden-a", checkout=checkout, generation=1
+    )
+    assert ledger is not None and ledger.last_error is None
+    args = finish()
+    assert args.handler(args) == 0
+
+
+def test_rebuild_blanket_never_disowns_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recorded draft's successor needs per-node judgement (S1)."""
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    stub = _EdenDraftStub()
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", stub)
+    recorded, successor = "c" * 40, "d" * 40
+    stub.subjects = {recorded: "own work", successor: "own work rewritten"}
+    stub.authors = {recorded: stub.username, successor: stub.username}
+    stub.successors_map = {recorded: [successor]}
+    assert wrkslots_cli._cmd_create(_eden_create_args(root)) == 0
+    record = wrkslots_cli._load_active(config).slots[0]
+    checkout = record.checkouts[0]
+    ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
+    wrkslots_cli._write_eden_draft_ledger(
+        ledger_path,
+        eden.DraftLedger(
+            slot="eden-a", checkout="main", generation=1,
+            nodes=(recorded,), captured_at="2026-01-01T00:00:00+00:00",
+            last_error=None,
+        ),
+    )
+    stub.candidates = [
+        (recorded, stub.username, 4_000_000_000, "own work"),
+        (successor, stub.username, 4_000_000_000, "own work rewritten"),
+    ]
+
+    def capture(*extra: str) -> argparse.Namespace:
+        return _cli_args(
+            root, "capture-drafts", "eden-a", "--agent", "agent-eden",
+            "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+            *extra,
+        )
+
+    for _ in range(2):
+        blanket = capture(
+            "--rebuild", "--disown", recorded, "--none-of-these-are-mine"
+        )
+        with pytest.raises(wrkslots_cli.Refusal, match="successor"):
+            blanket.handler(blanket)
+    ledger = wrkslots_cli._load_eden_draft_ledger(
+        ledger_path, slot="eden-a", checkout=checkout, generation=1
+    )
+    assert ledger is not None
+    assert successor not in [node for node, _b, _a in ledger.disowned]
 
 
 def test_capture_drafts_needs_owner_and_rebuild_repairs_corrupt(

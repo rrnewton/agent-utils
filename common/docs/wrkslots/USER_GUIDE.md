@@ -3086,19 +3086,30 @@ drafts; wrkslots therefore records each checkout's draft stack
 under the slot's `.eden-state/wrkslots-drafts/` at create,
 heartbeat, write-handoff and finish, and accounts only those
 nodes and their rewrites (each capture is serialised by a
-`<checkout>.json.lock` file beside the ledger). At finish the
-ledger is also unioned with the drafts this working copy has
-sat on according to its own Sapling journal and since left,
-so a stack abandoned between captures is still accounted
-while it remains a draft in the store. A draft that
+`<checkout>.json.lock` file beside the ledger). A stack the
+slot built and then left between captures is caught at finish
+as an unjudged candidate: drafts outside the stack and ledger
+(hidden included) carrying the author Sapling is configured
+with at that mount (`ui.username`, read live) and dated at or
+after the slot's creation refuse finish until an operator
+judges them; obsolete predecessors of the stack or of recorded
+drafts never list. Commit dates can be backdated by
+`sl import` or `metaedit -d`, so an imported draft with an old
+date is a known blind spot of this window. A failed capture is
+recorded in the ledger and is cleared only by an explicit
+capture-drafts judgement, never by a later successful capture.
+A draft that
 became public counts landed even without a Differential
 Revision; a ledger draft that is now hidden stays unaccounted
 and finish names its newest hidden successor with the
 `sl unhide` recovery. A node the store no longer knows
 refuses with the repair `wrkslots capture-drafts <slot>
---rebuild`, which carries every recorded node (it never
-drops one silently; a corrupt ledger is the only thing it
-discards) and re-runs the candidate judgement below.
+--rebuild`, which re-runs the candidate judgement below from
+scratch: a recorded node the operator does not re-include
+leaves the ledger as a recorded disown (attribution only; the
+store commit is never touched), and a corrupt ledger is
+repaired only with `--acknowledge-unreadable-ledger`, which
+carries nothing automatically.
 
 A slot created before this accounting has no ledger, and for
 it the window is wider: everything off the working copy's
@@ -3106,17 +3117,22 @@ current stack at the first capture. Finish therefore refuses
 it, naming `wrkslots capture-drafts <slot>` (owner or
 coordinator only). That first capture lists every shared-store
 draft outside the current stack, of every date, with its
-author and date, and writes nothing until the operator judges
+author and date, marking recorded, successor and hidden
+drafts, and writes nothing until the operator judges
 each one: `--include NODE` for this slot's (repeatable),
-`--disown NODE` for each that is not, or
+`--disown NODE` for each that is not (or `--disown-from FILE`
+with one node per line), or
 `--none-of-these-are-mine` to declare the unrecorded drafts
-of a list an earlier capture already showed in full (the
+of a list an earlier capture already showed (the
 shown list is remembered in a `<checkout>.listing.json`
-marker beside the ledger, and a recorded draft always needs
-its own `--disown`) —
+marker beside the ledger; recorded and successor drafts
+always need their own per-node judgement, and drafts created
+since the last listing simply list again) —
 each declaration is recorded in the ledger per node, with
-who declared it and when, and a hidden recorded draft can
-never be disowned or rebuilt away silently.
+who declared it and when. An explicitly named recorded draft
+may be disowned even when hidden: that is the remedy for a
+ledger polluted with another checkout's drafts, and it
+changes only attribution, never the store.
 
 Drafts of another checkout are not this slot's unaccounted
 work merely for sharing the store, and `--discard-unaccounted`
