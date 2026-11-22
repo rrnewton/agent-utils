@@ -24,3 +24,11 @@ Add refusal_class and retryable to every refused rows[] outcome, and to the top-
 # Notes
 
 Drafted by a consumer's test lane from its reaper logs; filed by the coordinator.
+
+Implemented on mu-refusalclass/2104: classification lives on the exception
+(typed subclasses for busy/moment, raise-site classes elsewhere; a recorded
+owner on an indeterminate host classes as row, its live/heartbeat cases as
+owner); the JSON emitter raises rather than print an unclassed refusal.
+#2088's pre-lock checks call the same raise sites, so their refusals class
+identically; its cli.py hunks adjoin this lane's handler edits and rebase
+cleanly in either order.
