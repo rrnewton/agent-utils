@@ -60,6 +60,8 @@ export interface ReplySessionDependencies {
   knownChannel(id?: string | null): { writable?: boolean } | null;
   /** Move a scroller by a measured delta, or bring a row into view, through the scroll owner (`#1251 scroll-single-owner`). */
   nudge(scroller: HTMLElement, delta: number): void;
+  /** A wheel turn's smooth scroll of a scroller, through the same owner. Optional: only the (b) dock stand uses it. */
+  wheelBy?: (area: HTMLElement, px: number) => void;
   intoView(element: Element, block: string): void;
   setStatus(text: string): void;
   setTextIfChanged(node: HTMLElement, text: string): void;
@@ -1320,6 +1322,20 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     footDock = { mount, scroller, release, place };
     mount.setAttribute("data-foot-docked", "");
     place();
+    // Alternative (b) for the owner's pick, not the shipped (a) stand: where the
+    // capped box still extends past the foot, one deliberate smooth glide at
+    // open brings the quoted post's last line and the whole box into the band
+    // together, so the caret stands in view and typing scrolls nothing further.
+    // It trades the press-frame stillness of (a) for that one glide; the dock
+    // follows it through `onScroll` and hands the box back to its row as the
+    // anchored place comes inside the foot.
+    if (deps.wheelBy) {
+      const quoted = replyState.list && replyState.target ? deps.rowIn(replyState.list, String(replyState.target.id)) : null;
+      const over = mount.getBoundingClientRect().bottom - pane.foot();
+      if (quoted && deps.shownNode(quoted) && quoted.getBoundingClientRect().top < pane.foot() && over > 1) {
+        deps.wheelBy(scroller, Math.round(over));
+      }
+    }
     if (watcher) watcher.observe(mount);
     scroller.addEventListener("scroll", onScroll, { passive: true });
     footDock.onScroll = onScroll;

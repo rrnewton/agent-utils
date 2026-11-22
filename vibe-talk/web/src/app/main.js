@@ -6944,6 +6944,7 @@ const replySession = createReplySession({
   openThreadRootId: () => openThreadRootId(),
   knownChannel: (id) => knownChannel(id),
   nudge: (scroller, delta) => scrollKeeping.nudge(scroller, delta),
+  wheelBy: (area, px) => scrollKeeping.wheelBy(area, px),
   intoView: (element, block) => scrollKeeping.intoView(element, block),
   setStatus: (text) => setStatus(text),
   setTextIfChanged: (node, text) => setTextIfChanged(node, text),
