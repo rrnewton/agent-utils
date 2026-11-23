@@ -104207,6 +104207,7 @@ def _cmd_recover(
                 _emit_absent_validate_outcomes(
                     [(item, "refused", str(exc)) for item, _record, _entry in batch_items],
                     "human",
+                    refusal=exc,
                 )
                 raise
             _emit_absent_validate_outcomes(
