@@ -1053,7 +1053,29 @@ def successor_nodes(
 
     if not nodes:
         return ()
-    return _run_nodes(runner, mount, "successors(" + " + ".join(nodes) + ")")
+    return _batched_revset_nodes(runner, mount, "successors", nodes)
+
+
+def present_successor_nodes_batched(
+    runner: Runner, mount: str, nodes: Sequence[str]
+) -> tuple[str, ...]:
+    """Successors of many nodes in chunked batched queries (S6).
+
+    One Sapling call per 200 nodes, never one per node, so a
+    polluted ledger cannot hold a lock for minutes.
+    """
+
+    found: list[str] = []
+    ordered = sorted(set(nodes))
+    for start in range(0, len(ordered), 200):
+        chunk = ordered[start:start + 200]
+        revset = "successors(" + " + ".join(
+            f"present({node})" for node in chunk
+        ) + ")"
+        for node in _run_nodes(runner, mount, revset):
+            if node not in found:
+                found.append(node)
+    return tuple(found)
 
 
 def present_successor_nodes(runner: Runner, mount: str, node: str) -> tuple[str, ...]:
@@ -1164,49 +1186,86 @@ def draft_candidate_info(
     return tuple(found)
 
 
+def _batched_revset_nodes(
+    runner: Runner, mount: str, kind: str, nodes: Sequence[str]
+) -> tuple[str, ...]:
+    """Nodes of ``kind(nodes)`` with revsets chunked (review S7).
+
+    One argv string per chunk of 200 nodes, so a ledger of any
+    size stays far below the per-argument length limit instead of
+    dying with an uncaught OSError.
+    """
+
+    found: list[str] = []
+    ordered = sorted(set(nodes))
+    for start in range(0, len(ordered), 200):
+        chunk = ordered[start:start + 200]
+        revset = f"{kind}(" + " + ".join(chunk) + ")"
+        for node in _run_nodes(runner, mount, revset):
+            if node not in found:
+                found.append(node)
+    return tuple(found)
+
+
 def unjudged_candidates(
     runner: Runner, mount: str, *,
     own_nodes: Sequence[str], disowned: Sequence[str],
     sibling_nodes: Sequence[str] = (),
-) -> tuple[tuple[str, str, int, str], ...]:
-    """Drafts in the store attributed to no slot's ledger (#2067).
+    sibling_slots: Mapping[str, str] | None = None,
+) -> tuple[tuple[str, str, int, str, str | None], ...]:
+    """Drafts in the store this slot must judge (#2067).
 
     Attribution, not authorship (third cold review): Sapling takes
     the commit author from SL_USER, HGUSER, -u or --config before
     ui.username, so no author reading can scope a slot's drafts.
-    Candidates are store drafts (hidden included) outside this
-    mount's stack that are in no slot's ledger (this slot's,
-    siblings', or this slot's disowned) and are not a visible
-    successor or an obsolete predecessor of any attributed node or
-    of the stack. Anything unattributable must be judged by an
-    operator; it never passes silently. Author and date are
-    returned for the listing only (date marks possibly-own).
+    Each result is (node, author, unix date, subject, recorded_by):
+    recorded_by names the sibling slot whose ledger records the
+    node, else None.
 
-    Bounded Sapling calls, independent of the candidate count:
-    one batched successors query and one batched predecessors
-    query over the attributed set, plus the stack and candidate
-    listings. Any Sapling error raises, so finish refuses.
+    A sibling's recorded node is still listed (fourth review B1):
+    polluted sibling ledgers could otherwise hide this slot's own
+    moved-off draft and orphan it when the sibling rebuilds. Only
+    own nodes and the stack close under successors(); disowned and
+    sibling nodes account only themselves and their predecessors,
+    so a foreign rewrite of a disowned or sibling draft lists
+    again instead of passing silently (review S2). Anything
+    unattributable must be judged; it never passes silently.
+
+    Bounded Sapling calls, independent of the candidate count
+    (chunked batched revsets). Any Sapling error raises, so
+    finish refuses.
     """
 
-    attributed = set(own_nodes) | set(disowned) | set(sibling_nodes)
+    own = set(own_nodes)
+    disowned_set = set(disowned)
+    siblings = set(sibling_nodes)
     stack = set(draft_stack_nodes(runner, mount))
-    accounted = attributed | stack
-    if attributed:
-        accounted.update(successor_nodes(runner, mount, tuple(attributed)))
-    if stack:
-        accounted.update(successor_nodes(runner, mount, tuple(stack)))
-    if accounted:
-        accounted.update(_run_nodes(
-            runner, mount,
-            "predecessors(" + " + ".join(sorted(accounted)) + ")",
+    accounted = own | stack
+    if own:
+        accounted.update(_batched_revset_nodes(
+            runner, mount, "successors", tuple(own)
         ))
-    found: list[tuple[str, str, int, str]] = []
+    if stack:
+        accounted.update(_batched_revset_nodes(
+            runner, mount, "successors", tuple(stack)
+        ))
+    attributed = own | disowned_set | siblings
+    if attributed or stack:
+        accounted.update(_batched_revset_nodes(
+            runner, mount, "predecessors", tuple(attributed | stack)
+        ))
+    accounted |= disowned_set
+    found: list[tuple[str, str, int, str, str | None]] = []
     for node, node_author, when, subject in draft_candidate_info(
         runner, mount, hidden=True
     ):
         if node in accounted:
             continue
-        found.append((node, node_author, when, subject))
+        recorded_by = (
+            (sibling_slots or {}).get(node)
+            if node in siblings else None
+        )
+        found.append((node, node_author, when, subject, recorded_by))
     return tuple(found)
 
 
@@ -1255,6 +1314,7 @@ def classify_drafts(
         return stdout
 
     hidden: list[tuple[str, str]] = []
+    hidden_own: list[tuple[str, str, str]] = []
     if own_nodes is None:
         nodes = list(draft_stack_nodes(runner, mount))
     else:
@@ -1276,7 +1336,11 @@ def classify_drafts(
                     "inclusion) before finishing"
                 )
             latest = latest_hidden_successor(runner, mount, ledger_node)
-            hidden.append(latest if latest is not None else (ledger_node, subject))
+            hidden_node, hidden_subject = (
+                latest if latest is not None else (ledger_node, subject)
+            )
+            hidden.append((hidden_node, hidden_subject))
+            hidden_own.append((ledger_node, hidden_node, hidden_subject))
     # Newest public commits first: `log -l` truncates in rev order
     # (oldest first), so a plain `public()` read misses every recent
     # landing on a large repo (#2067 cold review).
@@ -1323,5 +1387,6 @@ def classify_drafts(
         "open": opened,
         "unaccounted": unaccounted,
         "hidden": hidden,
+        "hidden_own": hidden_own,
         "foreign": foreign,
     }

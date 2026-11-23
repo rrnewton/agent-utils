@@ -3089,25 +3089,27 @@ nodes and their rewrites (each capture is serialised by a
 `<checkout>.json.lock` file beside the ledger). A stack the
 slot built and then left between captures is caught at finish
 as an unjudged candidate: drafts outside the stack and ledger
-(hidden included) carrying the author Sapling is configured
-with at that mount (`ui.username`, read live) and dated at or
-after the slot's creation refuse finish until an operator
-judges them; obsolete predecessors of the stack or of recorded
-drafts never list. Commit dates can be backdated by
-`sl import` or `metaedit -d`, so an imported draft with an old
-date is a known blind spot of this window. A failed capture is
+(hidden included) that no slot's ledger records refuse finish
+until an operator judges them; drafts another slot recorded
+are marked with that slot, obsolete predecessors of the stack
+or of recorded drafts never list, and the creation date only
+marks a candidate as possibly this slot's or predating it
+(commit dates can be backdated, so dates never filter a
+candidate out). A failed capture is
 recorded in the ledger and is cleared only by an explicit
 capture-drafts judgement, never by a later successful capture.
 A draft that
 became public counts landed even without a Differential
 Revision; a ledger draft that is now hidden stays unaccounted
-and finish names its newest hidden successor with the
-`sl unhide` recovery. A node the store no longer knows
+and finish names its newest hidden successor and the ledger
+node to judge (never `sl unhide` a draft you have not proven
+is yours: unhide changes the shared store for every slot).
+A node the store no longer knows
 refuses with the repair `wrkslots capture-drafts <slot>
 --rebuild`, which re-runs the candidate judgement below from
-scratch: a recorded node the operator does not re-include
-leaves the ledger as a recorded disown (attribution only; the
-store commit is never touched), and a corrupt ledger is
+scratch: every recorded node must be re-included or
+explicitly disowned (a recorded node that became public is
+carried out as landed), and a corrupt ledger is
 repaired only with `--acknowledge-unreadable-ledger`, which
 carries nothing automatically.
 

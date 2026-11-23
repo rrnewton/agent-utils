@@ -2831,11 +2831,11 @@ def test_eden_cli_create_heartbeat_finish_and_migration(
 def test_finish_refuses_moved_off_despite_identity_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Effective mount author, not configured identity, scopes (B1).
+    """Attribution scopes with no identity configured at all (B1).
 
-    The project configures no identity at all; Sapling at the mount
-    is configured as Lane, and a Lane draft moved off the stack
-    still refuses the real finish command.
+    The project configures no identity; a draft no slot's ledger
+    records still refuses the real finish command, whatever author
+    Sapling put on it.
     """
     root = _eden_project(tmp_path)
     config = wrkslots_cli._load_config(str(root), "node-a")
@@ -3227,11 +3227,12 @@ def test_bulk_judgement_on_busy_shared_store(
 ) -> None:
     """Busy store, one identity: bulk judgement stays practical (#2067).
 
-    21 sibling checkouts x 5 drafts each under the slot's own author
-    identity list 105 foreign candidates at finish, plus the slot's
-    one moved-off draft. One shown listing plus
-    --none-of-these-are-mine disowns every foreign candidate (each
-    audit-recorded); afterwards no candidate remains unjudged.
+    21 sibling checkouts x 5 drafts each, all dated after the slot
+    was created, list 105 foreign candidates at finish, plus the
+    slot's one moved-off draft. Possibly-yours candidates need
+    per-node judgement, so the bulk path is --disown-from with the
+    listed nodes (each audit-recorded); afterwards no candidate
+    remains unjudged.
     """
     root = _eden_project(tmp_path)
     config = wrkslots_cli._load_config(str(root), "node-a")
@@ -3249,7 +3250,7 @@ def test_bulk_judgement_on_busy_shared_store(
     ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
     ledger_path.unlink()
     stub.candidates = [
-        *((node, author, 1_000_000_000, stub.subjects[node]) for node in foreign),
+        *((node, author, 4_000_000_000, stub.subjects[node]) for node in foreign),
         (abandoned, author, 4_000_000_000, "moved off work"),
     ]
 
@@ -3270,7 +3271,15 @@ def test_bulk_judgement_on_busy_shared_store(
     first = capture()
     with pytest.raises(wrkslots_cli.Refusal, match="no ledger was written"):
         first.handler(first)
-    bulk = capture("--include", abandoned, "--none-of-these-are-mine")
+    disown_file = tmp_path / "foreign-nodes.txt"
+    disown_file.write_text(
+        "# sibling work, judged from the listing\n"
+        + "\n".join(foreign) + "\n",
+        encoding="utf-8",
+    )
+    bulk = capture(
+        "--include", abandoned, "--disown-from", str(disown_file)
+    )
     assert bulk.handler(bulk) == 0
     ledger = wrkslots_cli._load_eden_draft_ledger(
         ledger_path, slot="eden-a", checkout=checkout, generation=1
@@ -3282,6 +3291,92 @@ def test_bulk_judgement_on_busy_shared_store(
         stub, str(checkout.path), own_nodes=ledger.nodes,
         disowned=tuple(node for node, _by, _at in ledger.disowned),
     ) == ()
+
+
+def test_sibling_draft_nodes_reads_other_ledgers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sibling ledgers are read for attribution marks, never written."""
+    config = _scoped_config(tmp_path)
+    checkout = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")
+    sibling_checkout = dataclasses.replace(checkout, name="other")
+    node_a, node_b = "a" * 40, "b" * 40
+    for slot_name, item, nodes in (
+        ("slot", checkout, (node_a,)),
+        ("sibling", sibling_checkout, (node_b,)),
+    ):
+        path = wrkslots_cli._eden_draft_ledger_path(config, item)
+        # The ledger path is per checkout name under one slot dir in
+        # this fake config; write each under its own slot name by
+        # hand through the ledger writer with matching slot fields.
+        wrkslots_cli._write_eden_draft_ledger(
+            path,
+            eden.DraftLedger(
+                slot=slot_name, checkout=item.name, generation=1,
+                nodes=nodes, captured_at=None, last_error=None,
+            ),
+        )
+    record = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")
+    own_record = dataclasses.replace(
+        wrkslots_cli.ActiveRecord(
+            slot="slot", agent="a", task="t", purpose="p",
+            slot_type="agent", machine="node-a", generation=1,
+            created_at="2026-01-01T00:00:00+00:00",
+            heartbeat_at="2026-01-01T00:00:00+00:00",
+            heartbeat_ttl_seconds=60, owner=None,
+            coordinator_lease=None, coordinator_recovery_note=None,  # type: ignore[arg-type]
+            handoff=None, checkouts=(record,),
+        )
+    )
+    sibling_record = dataclasses.replace(
+        own_record, slot="sibling", checkouts=(sibling_checkout,)
+    )
+    state = wrkslots_cli.ActiveState(
+        machine="node-a", revision=1, slots=(own_record, sibling_record)
+    )
+    monkeypatch.setattr(wrkslots_cli, "_load_active", lambda _c: state)
+    nodes, slots = wrkslots_cli._sibling_draft_nodes(config, "slot")
+    assert nodes == (node_b,)
+    assert slots == {node_b: "sibling"}
+
+
+def test_remove_mode_filters_unrelated_candidates(tmp_path: Path) -> None:
+    """Remove recheck: only own successors/descendants refuse (S3)."""
+    config = _scoped_config(tmp_path)
+    checkout = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")
+    own, child, foreign = "a" * 40, "b" * 40, "f" * 40
+    ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
+    wrkslots_cli._write_eden_draft_ledger(
+        ledger_path,
+        eden.DraftLedger(slot="slot", checkout="main", generation=1,
+                         nodes=(own,), captured_at=None, last_error=None),
+    )
+
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        args = list(argv)
+        revset = args[args.index("-r") + 1] if "-r" in args else ""
+        if revset == "draft() & ::.":
+            return (0, "", "")
+        if revset == "draft() - ::.":
+            return (0, f"{child}|L <l@e.invalid>|4000000000 +0000|child work\n"
+                       f"{foreign}|L <l@e.invalid>|4000000000 +0000|foreign work\n", "")
+        if revset.startswith("successors("):
+            return (0, f"{own}\n", "")
+        if revset.startswith("descendants("):
+            return (0, f"{own}\n{child}\n", "")
+        if revset.startswith("predecessors("):
+            return (0, f"{own}\n", "")
+        return (0, "", "")
+
+    with pytest.raises(wrkslots_cli.Refusal) as refused:
+        wrkslots_cli._eden_scoped_draft_nodes(
+            config, checkout, slot="slot", generation=1, runner=runner,
+            created_at="2020-01-01T00:00:00+00:00",
+            candidates_since="2026-01-01T00:00:00+00:00",
+        )
+    message = str(refused.value)
+    assert child in message and foreign not in message
+    assert "no checkout was removed" in message
 
 
 def test_draft_ledger_tmp_leftover_names_manual_remedy(tmp_path: Path) -> None:
@@ -3531,7 +3626,7 @@ def test_rebuild_refuses_unjudged_stack_leaver(tmp_path: Path) -> None:
                          nodes=(recorded,), captured_at=None, last_error=None),
     )
     runner = _candidate_store_runner([], [])
-    with pytest.raises(eden.EdenError, match="left the stack unjudged"):
+    with pytest.raises(eden.EdenError, match="neither on the stack nor judged"):
         wrkslots_cli._capture_eden_draft_ledger(
             config, checkout, slot="slot", generation=1, runner=runner,
             create=False, rebuild=True, replace=True, actor="op",
@@ -3672,7 +3767,7 @@ def test_real_sl_attribution_without_author_match(tmp_path: Path) -> None:
         wrkslots_cli._eden_scoped_draft_nodes(
             config, checkout, slot="slot", generation=1, runner=runner,
             created_at="2020-01-01T00:00:00+00:00",
-            candidates_since="2999-01-01T00:00:00+00:00",
+            candidates_since="2026-01-01T00:00:00+00:00",
         )
 
 
@@ -3782,7 +3877,7 @@ def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
         # same-author draft would (correctly) refuse here.
         return wrkslots_cli._eden_scoped_draft_nodes(
             config, checkout, slot="slot", generation=1, runner=runner,
-            candidates_since="2999-01-01T00:00:00+00:00",
+            judge_candidates=False,
         )
 
     capture()
