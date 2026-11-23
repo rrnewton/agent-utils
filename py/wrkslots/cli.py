@@ -48291,7 +48291,11 @@ def _eden_runner(
     argv: Sequence[str], timeout: float | None = None
 ) -> tuple[int, str, str]:
     # A hung Sapling or Eden call must fail closed promptly, never
-    # hang finish forever (#2067 third cold review).
+    # hang finish forever (#2067 third cold review). An explicit
+    # caller timeout keeps the TimeoutExpired contract the daemon
+    # restart path relies on (a timed-out query is unqueryable,
+    # never started blindly); only the default cap converts to a
+    # failed result, which accounting callers refuse on.
     limit = _EDEN_RUNNER_TIMEOUT_SECONDS if timeout is None else timeout
     try:
         done = subprocess.run(
@@ -48299,6 +48303,8 @@ def _eden_runner(
             timeout=limit,
         )
     except subprocess.TimeoutExpired:
+        if timeout is not None:
+            raise
         return (124, "", f"timed out after {limit:g}s: {' '.join(argv[:4])}")
     return done.returncode, done.stdout, done.stderr
 
