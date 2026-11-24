@@ -18,6 +18,8 @@ result (timeouts only keep a broken run from hanging).
 
 from __future__ import annotations
 
+import fcntl
+import os
 import threading
 import time
 from contextlib import AbstractContextManager
@@ -92,6 +94,42 @@ def _paused_remover(
     return remover, results, fenced, proceed
 
 
+def _intent_contended(config: wrkslots.Config) -> bool:
+    """Whether a writer is waiting on the ACTIVE turnstile right now."""
+
+    intent = wrkslots._registry_intent_path(config.control / "ACTIVE")
+    assert intent is not None
+    fd = os.open(intent, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _remove_validate_with_wait(project: Path, wait_lock: str) -> int:
+    return wrkslots.main(
+        [
+            "--project-root",
+            str(project),
+            "--wait-lock",
+            wait_lock,
+            "remove",
+            "target",
+            "--validate-complete",
+            "--coordinator-authorized",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--expected-generation",
+            "1",
+        ]
+    )
+
+
 def test_fenced_finish_waits_for_a_held_state_lock_and_completes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -100,15 +138,41 @@ def test_fenced_finish_waits_for_a_held_state_lock_and_completes(
     stub_validate_batch_censuses(monkeypatch)
     monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
 
-    remover, results, _fenced, proceed = _paused_remover(project, monkeypatch)
+    # --wait-lock 0 makes every ordinary take fail fast, so only the
+    # fenced bound can carry the revalidate past the holder; on the
+    # old per-take code this same run refuses at the revalidate.
+    fenced = threading.Event()
+    proceed = threading.Event()
+    real_interrupt = wrkslots._interrupt_for_test
+
+    def pausing_interrupt(point: str) -> None:
+        if point == "after-validate-batch-fresh-census":
+            fenced.set()
+            proceed.wait(timeout=300)
+        real_interrupt(point)
+
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", pausing_interrupt)
+    results: list[int] = []
+    remover = threading.Thread(
+        target=lambda: results.append(_remove_validate_with_wait(project, "0")),
+        daemon=True,
+    )
+    remover.start()
+    assert fenced.wait(timeout=120), "remove never fenced its checkout"
     held, release = threading.Event(), threading.Event()
     holder = _hold_state_lock(config, held, release)
     try:
-        # The holder takes the state lock after the fence; the
-        # revalidate must now wait behind it instead of refusing.
         assert held.wait(timeout=120)
         proceed.set()
-        assert remover.is_alive(), "remove refused at its post-fence revalidate"
+        # Proof the remover is blocked on the lock, not merely
+        # running: a writer holds the turnstile intent exclusively
+        # for the whole wait, so a non-blocking probe of it fails
+        # exactly while the remover waits.
+        deadline = time.monotonic() + 120
+        while not _intent_contended(config):
+            assert remover.is_alive(), "remove refused at its post-fence revalidate"
+            assert time.monotonic() < deadline, "remove never waited on the lock"
+            time.sleep(0.05)
     finally:
         proceed.set()
         release.set()
@@ -165,28 +229,169 @@ def test_remove_lock_takes_share_one_overall_deadline(
     monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
 
     real_locks = wrkslots._mutation_locks
-    takes: list[tuple[float, float | None]] = []
+    takes: list[tuple[float, object]] = []
 
     def recording_locks(
         config: wrkslots.Config,
         wait_seconds: float,
         **kwargs: object,
     ) -> AbstractContextManager[None]:
-        deadline = kwargs.get("deadline")
-        takes.append(
-            (wait_seconds, deadline if isinstance(deadline, float) else None)
-        )
+        takes.append((wait_seconds, kwargs.get("lock_budget")))
         return real_locks(config, wait_seconds, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(wrkslots, "_mutation_locks", recording_locks)
     assert remove_completed_validation(project) == 0
-    shared = [deadline for _wait, deadline in takes if deadline is not None]
-    # Seal, registry, completion and seal-retire takes: at least
-    # four, and the pre-fence ones share the driver's one deadline
-    # (post-fence takes wait the fenced bound instead).
+    shared = [budget for _wait, budget in takes if budget is not None]
+    # Seal, registry, revalidate, completion and seal-retire takes:
+    # at least four, and the pre-fence ones share the driver's one
+    # lock-wait budget object (post-fence takes use the fenced bound).
     assert len(takes) >= 4
     assert len(shared) >= 2
-    assert len(set(shared)) == 1
+    assert len({id(budget) for budget in shared}) == 1
+
+
+def test_seal_retire_busy_with_nothing_removed_still_retires_the_seal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The seal-retire take's own wait is fresh, and its busy fallback retires."""
+
+    project = _validate_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    census_ran = threading.Event()
+
+    def refusing_census(
+        paths: object, **_kwargs: object
+    ) -> wrkslots._ProcessPathCensus:
+        census_ran.set()
+        # Fixture duration only: with --wait-lock 1 this puts the
+        # shared deadline in the spent state the review reproduced.
+        time.sleep(1.5)
+        raise wrkslots.Refusal("probe census refusal: nothing is removed")
+
+    monkeypatch.setattr(wrkslots, "_capture_process_path_census", refusing_census)
+    monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
+
+    results: list[int] = []
+    remover = threading.Thread(
+        target=lambda: results.append(_remove_validate_with_wait(project, "1")),
+        daemon=True,
+    )
+    remover.start()
+    assert census_ran.wait(timeout=120)
+    # Hold the state lock across the seal-retire take: nothing was
+    # removed and no finish is outstanding, so the owned seal must
+    # still be retired (without the lock) instead of stranded.
+    held, release = threading.Event(), threading.Event()
+    holder = _hold_state_lock(config, held, release)
+    try:
+        assert held.wait(timeout=120)
+        deadline = time.monotonic() + 120
+        while not _intent_contended(config):
+            assert remover.is_alive(), "remove never reached its seal-retire take"
+            assert time.monotonic() < deadline, "remove never waited to retire"
+            time.sleep(0.05)
+    finally:
+        release.set()
+        remover.join(timeout=120)
+        holder.join(timeout=120)
+    assert results != [0]
+    assert wrkslots._validate_batch_seal_journals(config) == []
+
+
+def test_seal_retire_waits_fresh_after_the_work_passed_the_wait_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Work longer than --wait-lock does not make seal-retire a zero-wait try."""
+
+    project = _validate_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    census_done = threading.Event()
+
+    def slow_shared(
+        paths: object, **_kwargs: object
+    ) -> wrkslots._ProcessPathCensus:
+        # The sleep is fixture duration, not an assertion: it puts
+        # the batch's elapsed time past its --wait-lock budget.
+        time.sleep(1.5)
+        census_done.set()
+        return wrkslots._ProcessPathCensus((), ())
+
+    def fresh(
+        _paths: object, **_kwargs: object
+    ) -> wrkslots._ProcessPathCensus:
+        return wrkslots._ProcessPathCensus((), ())
+
+    monkeypatch.setattr(wrkslots, "_capture_process_path_census", slow_shared)
+    monkeypatch.setattr(wrkslots, "_capture_lsof_process_path_census", slow_shared)
+    monkeypatch.setattr(wrkslots, "_capture_same_uid_process_path_census", fresh)
+    monkeypatch.setattr(
+        wrkslots,
+        "_scoped_validation_run_cgroup_state",
+        lambda _record: ("empty", None, "stubbed empty owner cgroup"),
+    )
+    monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
+
+    completed = threading.Event()
+    real_complete = wrkslots._complete_prepared_private_finish
+
+    def signalling_complete(*args: object, **kwargs: object) -> object:
+        result = real_complete(*args, **kwargs)  # type: ignore[arg-type]
+        completed.set()
+        return result
+
+    monkeypatch.setattr(
+        wrkslots, "_complete_prepared_private_finish", signalling_complete
+    )
+    # Park the seal-retire take (the first lock take after the item
+    # completes) until a holder owns the state lock, so the take
+    # meets it busy deterministically. On the spent-deadline code
+    # that take was a single non-blocking try and the seal was
+    # stranded; the retire take's own fresh wait must carry the
+    # remover past this holder once released.
+    held, release = threading.Event(), threading.Event()
+    real_locks = wrkslots._mutation_locks
+
+    def parking_locks(
+        config_arg: wrkslots.Config,
+        wait_seconds: float,
+        **kwargs: object,
+    ) -> AbstractContextManager[None]:
+        if completed.is_set():
+            held.wait(timeout=120)
+        return real_locks(config_arg, wait_seconds, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots, "_mutation_locks", parking_locks)
+
+    def hold_after_completion() -> None:
+        completed.wait(timeout=300)
+        with wrkslots._locked(
+            config.control / "ACTIVE", exclusive=True, wait_seconds=30
+        ):
+            held.set()
+            release.wait(timeout=300)
+
+    holder = threading.Thread(target=hold_after_completion, daemon=True)
+    holder.start()
+    results: list[int] = []
+    remover = threading.Thread(
+        target=lambda: results.append(_remove_validate_with_wait(project, "1")),
+        daemon=True,
+    )
+    remover.start()
+    assert census_done.wait(timeout=120)
+    try:
+        assert held.wait(timeout=120)
+        deadline = time.monotonic() + 120
+        while not _intent_contended(config):
+            assert remover.is_alive(), "remove never reached its seal-retire take"
+            assert time.monotonic() < deadline, "remove never waited to retire"
+            time.sleep(0.05)
+    finally:
+        release.set()
+        remover.join(timeout=120)
+        holder.join(timeout=120)
+    assert results == [0]
+    assert wrkslots._validate_batch_seal_journals(config) == []
 
 
 def test_remove_deadline_spent_names_lock_waited_and_phase(
@@ -203,14 +408,14 @@ def test_remove_deadline_spent_names_lock_waited_and_phase(
         scope: AbstractContextManager[None] = wrkslots._mutation_locks(
             config, 30.0, deadline=time.monotonic() - 1.0
         )
+        budget = wrkslots._RemoveLockBudget(total=30.0, spent_waiting=5.0)
         with pytest.raises(
             wrkslots._LockBusy, match="take the registry lock"
         ) as excinfo:
             with wrkslots._remove_deadline_locks(
                 scope,
                 "take the registry lock",
-                started=time.monotonic() - 5.0,
-                total=30.0,
+                budget=budget,
                 subject=wrkslots._lock_path(config.control / "ACTIVE"),
             ):
                 pass

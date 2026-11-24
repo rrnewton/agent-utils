@@ -29,3 +29,12 @@ A fenced `wrkslots remove --validate-complete` that finds the worktrees ACTIVE s
 # Notes
 
 Reported by a consuming team (P1); filed by the coordinator. Owner: the lane working on #2125 (history read outside the config lock), as its next commit.
+
+Scope notes from the commit-1 cold review: the deferred completion
+of ordinary (agent) removals waits the same fenced bound after its
+fence, although no seal is involved there -- after a deletion, a
+short wait would strand the same way. The lock-wait budget counts
+only time actually blocked on the locks, not elapsed wall time.
+The Rust edition's ordinary completion still waits `--wait-lock`
+and it has no shared remove budget; that divergence is recorded
+here for the edition cutover.

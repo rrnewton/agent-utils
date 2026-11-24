@@ -7577,6 +7577,10 @@ def _remaining_lock_wait(deadline: float) -> float:
 _FENCED_FINISH_LOCK_WAIT_SECONDS = 600.0
 
 
+class _FencedFinishBusy(Refusal):
+    """The fenced finish's bounded state-lock wait expired (#2146)."""
+
+
 @contextlib.contextmanager
 def _fenced_finish_locks(
     config: Config,
@@ -7584,6 +7588,7 @@ def _fenced_finish_locks(
     journal_path: Path,
     *,
     release_config_after_check: bool = False,
+    sealed: bool = True,
 ) -> Iterator[None]:
     """Take the mutation locks after the path fence, bounded (#2146)."""
 
@@ -7595,11 +7600,16 @@ def _fenced_finish_locks(
     try:
         scope.__enter__()
     except _LockBusy as busy:
-        raise Refusal(
+        kept = (
+            f"the finish journal {journal_path.name} and its validation-batch seal "
+            "are kept"
+            if sealed
+            else f"the finish journal {journal_path.name} is kept"
+        )
+        raise _FencedFinishBusy(
             f"fenced finish waited {_FENCED_FINISH_LOCK_WAIT_SECONDS:.0f}s for the "
             f"state lock to {phase} and it is still busy: {busy}. state: REFUSED -- "
-            f"the finish journal {journal_path.name} and its validation-batch seal "
-            "are kept; run 'wrkslots recover' once the lock is free"
+            f"{kept}; run 'wrkslots recover' once the lock is free"
         ) from busy
     try:
         yield
@@ -7612,28 +7622,40 @@ def _remove_deadline_locks(
     scope: contextlib.AbstractContextManager[None],
     phase: str,
     *,
-    started: float,
-    total: float,
+    budget: _RemoveLockBudget,
     subject: Path,
 ) -> Iterator[None]:
-    """Name a spent overall remove lock deadline at its take (#2146)."""
+    """Name a spent overall remove lock budget at its take (#2146)."""
 
     try:
         scope.__enter__()
     except _LockBusy as busy:
-        waited = max(0.0, time.monotonic() - started)
         raise _LockBusy(
-            f"remove spent its lock wait at {phase}: waited {waited:.1f}s of its "
-            f"{total:.0f}s overall lock budget for {subject} and the lock is still "
-            f"busy: {busy}"
+            f"remove spent its lock wait at {phase}: waited "
+            f"{budget.spent_waiting:.1f}s of its {budget.total:.0f}s overall lock "
+            f"budget for {subject} and the lock is still busy: {busy}"
         ) from busy
     try:
         yield
     finally:
         scope.__exit__(None, None, None)
 
+@dataclasses.dataclass
+class _RemoveLockBudget:
+    """One remove's shared lock-wait budget (#2146).
 
->>>>>>> 404cf813 (wrkslots: a fenced finish waits for the state lock; one deadline per remove)
+    Only time actually blocked acquiring the locks counts against
+    it: census, salvage and deletion time between takes do not, so
+    a slow host does not turn later takes into non-blocking tries.
+    """
+
+    total: float
+    spent_waiting: float = 0.0
+
+    def remaining(self) -> float:
+        return max(0.0, self.total - self.spent_waiting)
+
+
 @contextlib.contextmanager
 def _mutation_locks(
     config: Config,
@@ -7642,12 +7664,24 @@ def _mutation_locks(
     deadline: float | None = None,
     shared: bool = False,
     release_config_after_check: bool = False,
+    lock_budget: _RemoveLockBudget | None = None,
 ) -> Iterator[None]:
+    if lock_budget is not None:
+        deadline = time.monotonic() + lock_budget.remaining()
     effective_deadline = (
         time.monotonic() + _resolved_wait_seconds(wait_seconds)
         if deadline is None
         else deadline
     )
+    enter_started = time.monotonic()
+    entered = False
+
+    def note_entered() -> None:
+        nonlocal entered
+        if not entered:
+            entered = True
+            if lock_budget is not None:
+                lock_budget.spent_waiting += time.monotonic() - enter_started
 
     def check_config() -> None:
         with _locked_config(
@@ -7669,41 +7703,51 @@ def _mutation_locks(
         # validate the configuration (#1367 piece 2b, following #1276);
         # the ACTIVE registry locks below guard the transition itself.
         check_config()
-        with _locked(
-            global_subject,
-            exclusive=not shared,
-            wait_seconds=_remaining_lock_wait(effective_deadline),
-        ):
+        try:
             with _locked(
-                _active_path(config),
+                global_subject,
                 exclusive=not shared,
                 wait_seconds=_remaining_lock_wait(effective_deadline),
             ):
-                yield
+                with _locked(
+                    _active_path(config),
+                    exclusive=not shared,
+                    wait_seconds=_remaining_lock_wait(effective_deadline),
+                ):
+                    note_entered()
+                    yield
+        except BaseException:
+            note_entered()
+            raise
         return
-    with _locked_config(
-        config.config_path,
-        _remaining_lock_wait(effective_deadline),
-        exclusive=not shared,
-        control=config.control,
-    ):
-        current = _load_config(str(config.root), config.machine)
-        if current != config:
-            raise Refusal(
-                "configuration changed while this command was starting; rerun so it "
-                "uses one coherent policy"
-            )
-        with _locked(
-            global_subject,
+    try:
+        with _locked_config(
+            config.config_path,
+            _remaining_lock_wait(effective_deadline),
             exclusive=not shared,
-            wait_seconds=_remaining_lock_wait(effective_deadline),
+            control=config.control,
         ):
+            current = _load_config(str(config.root), config.machine)
+            if current != config:
+                raise Refusal(
+                    "configuration changed while this command was starting; rerun so it "
+                    "uses one coherent policy"
+                )
             with _locked(
-                _active_path(config),
+                global_subject,
                 exclusive=not shared,
                 wait_seconds=_remaining_lock_wait(effective_deadline),
             ):
-                yield
+                with _locked(
+                    _active_path(config),
+                    exclusive=not shared,
+                    wait_seconds=_remaining_lock_wait(effective_deadline),
+                ):
+                    note_entered()
+                    yield
+    except BaseException:
+        note_entered()
+        raise
 
 
 #: Bounded, counted re-gathers when a lock-scope fingerprint changes between
@@ -73836,30 +73880,28 @@ def _cmd_remove_in_scope(
     # Without a prepared removal this keeps the configuration locks while
     # queueing (#2000): removal deletes/salvages judged from the config's
     # layout, salvage remotes and hooks; a prepared removal releases.
-    # One overall deadline for every lock take of a plain remove
-    # (#2146): --wait-lock used to apply per take, so a teardown's
-    # four-plus takes could each wait the full budget. Batch items
-    # keep the deadline their driver set; a plain remove gets one
-    # here, and every take below waits only what remains of it.
-    remove_wait_total = float(args.wait_lock)
-    remove_wait_started = time.monotonic()
-    if wait_deadline is None and agent_batch is None:
-        wait_deadline = remove_wait_started + remove_wait_total
-    elif wait_deadline is not None:
-        remove_wait_started = wait_deadline - remove_wait_total
-    lock_scope = (
-        _mutation_locks(
-            config,
-            args.wait_lock,
-            release_config_after_check=prepared_removal is not None,
-        )
-        if wait_deadline is None
-        else _mutation_locks(
-            config,
-            args.wait_lock,
-            deadline=wait_deadline,
-            release_config_after_check=prepared_removal is not None,
-        )
+    # One overall lock-wait budget for every pre-fence take of a
+    # plain remove (#2146): --wait-lock used to apply per take, so a
+    # teardown's four-plus takes could each wait the full budget.
+    # Only time actually blocked on the locks counts against it.
+    # Batch items keep the budget their driver set; a plain remove
+    # (including the batch-of-one an ordinary agent remove runs as)
+    # gets one here.
+    remove_budget = getattr(args, "_remove_lock_budget", None)
+    if remove_budget is None and (agent_batch is None or single_item):
+        remove_budget = _RemoveLockBudget(total=float(args.wait_lock))
+        if wait_deadline is not None:
+            remove_budget.spent_waiting = max(
+                0.0,
+                remove_budget.total - _remaining_lock_wait(wait_deadline),
+            )
+        args._remove_lock_budget = remove_budget
+    lock_scope = _mutation_locks(
+        config,
+        args.wait_lock,
+        deadline=wait_deadline,
+        release_config_after_check=prepared_removal is not None,
+        lock_budget=remove_budget,
     )
     prepared_private_finish: _PreparedPrivateFinish | None = None
     prepared_deferred_finish: _PreparedDeferredFinish | None = None
@@ -73879,22 +73921,27 @@ def _cmd_remove_in_scope(
                 else frozenset(agent_batch.group_journals)
             ),
             wait_seconds=(
-                _remaining_lock_wait(wait_deadline)
-                if wait_deadline is not None
-                else float(args.wait_lock)
+                remove_budget.remaining()
+                if remove_budget is not None
+                else (
+                    _remaining_lock_wait(wait_deadline)
+                    if wait_deadline is not None
+                    else float(args.wait_lock)
+                )
             ),
             target_slot=args.slot,
         )
-    with (
+    lock_take = (
         _remove_deadline_locks(
             lock_scope,
             "take the registry lock",
-            started=remove_wait_started,
-            total=remove_wait_total,
+            budget=remove_budget,
             subject=_lock_path(config.control / "ACTIVE"),
-        ),
-        _agent_batch_item_deadline(agent_batch),
-    ):
+        )
+        if remove_budget is not None
+        else lock_scope
+    )
+    with lock_take, _agent_batch_item_deadline(agent_batch):
         if prepared_removal is not None:
             # One record commit (#1287): re-check this slot's identity,
             # then write only its attempt, basis and finish-journal
@@ -74544,6 +74591,11 @@ def _cmd_remove_in_scope(
                     proof_fd=proof_fd,
                 )
         except Refusal as exc:
+            if isinstance(exc, _FencedFinishBusy):
+                # The revalidate's own bounded wait expired: a
+                # rollback take would only wait again on the same
+                # lock. The journal and seal are kept for recover.
+                raise
             with _fenced_finish_locks(
                 config,
                 "roll back after the revalidate",
@@ -74664,6 +74716,7 @@ def _finish_removal_tail(
                 "record the completion",
                 prepared_deferred_finish.journal_path,
                 release_config_after_check=True,
+                sealed=False,
             ):
                 _refuse_partial_state(config, allow_validate_batch_seals=True)
                 _complete_deferred_finish(
@@ -74750,6 +74803,7 @@ def _seal_validate_batch_targets(
     owned_seal: list[_RegularFileIdentity],
     *,
     single_validate_complete: bool = False,
+    lock_budget: _RemoveLockBudget | None = None,
 ) -> None:
     """Preflight and seal each eligible target while the mutation locks are held.
 
@@ -74758,7 +74812,7 @@ def _seal_validate_batch_targets(
 
     # Keeps the configuration locks while queueing (#2000): the batch seal is judged from the
     # configuration's validation layout and exclusion policy.
-    with _mutation_locks(config, wait_seconds):
+    with _mutation_locks(config, wait_seconds, lock_budget=lock_budget):
         _refuse_partial_state(config)
         states, archives = _validate_global_state(
             config, require_repository=False
@@ -75162,7 +75216,13 @@ def _remove_validate_batch_grouped(
     except Refusal as exc:
         # Keeps the configuration locks while queueing (#2000): it is part of the validation-
         # removal path, judged from the configuration's layout and salvage policy.
-        with _mutation_locks(config, args.wait_lock):
+        first_prepared = contexts[prepared_slots[0][0]].prepared_finish
+        assert first_prepared is not None
+        with _fenced_finish_locks(
+            config,
+            "roll back after the grouped census",
+            first_prepared.journal_path,
+        ):
             for slot, generation in prepared_slots:
                 prepared = contexts[slot].prepared_finish
                 assert prepared is not None
@@ -75228,7 +75288,12 @@ def _remove_validate_batch_grouped(
             # Keeps the configuration locks while queueing (#2000): it is part of the
             # validation-removal path, judged from the configuration's layout and salvage
             # policy.
-            with _mutation_locks(config, args.wait_lock):
+            # The serial shape (#2146, after #1735): revalidate under
+            # the fenced bound, delete with the lock released, then
+            # re-take it only to record the completion.
+            with _fenced_finish_locks(
+                config, "revalidate the fenced finish", prepared.journal_path
+            ):
                 _refuse_partial_state(
                     config, allow_validate_batch_seals=True
                 )
@@ -75243,35 +75308,46 @@ def _remove_validate_batch_grouped(
                         "private cleanup fence identity changed after its "
                         f"grouped census: {_recheck_fenced_path}"
                     )
-                try:
-                    _grouped_current, _grouped_finish = (
-                        _revalidate_prepared_private_finish(
-                            config,
-                            prepared,
-                            finish,
-                            coordinator=coordinator,
-                            runner=runner,
-                            handoff_writer=handoff_writer,
-                            proof_fd=proof_fd,
-                        )
-                    )
-                    _grouped_journal = _delete_prepared_private_finish(
-                        config, prepared, _grouped_current, _grouped_finish
-                    )
-                    _complete_prepared_private_finish(
+                _grouped_current, _grouped_finish = (
+                    _revalidate_prepared_private_finish(
                         config,
                         prepared,
-                        _grouped_journal,
+                        finish,
                         coordinator=coordinator,
                         runner=runner,
                         handoff_writer=handoff_writer,
                         proof_fd=proof_fd,
                     )
-                except Refusal as exc:
+                )
+            try:
+                _grouped_journal = _delete_prepared_private_finish(
+                    config, prepared, _grouped_current, _grouped_finish
+                )
+            except Refusal as exc:
+                with _fenced_finish_locks(
+                    config,
+                    "roll back after the deletion refusal",
+                    prepared.journal_path,
+                ):
                     if prepared.journal_path.exists():
                         _rollback_prepared_private_finish(config, prepared, exc)
                     _release_prepared_deletion_hold(prepared)
-                    raise
+                raise
+            with _fenced_finish_locks(
+                config, "record the completion", prepared.journal_path
+            ):
+                _refuse_partial_state(
+                    config, allow_validate_batch_seals=True
+                )
+                _complete_prepared_private_finish(
+                    config,
+                    prepared,
+                    _grouped_journal,
+                    coordinator=coordinator,
+                    runner=runner,
+                    handoff_writer=handoff_writer,
+                    proof_fd=proof_fd,
+                )
         except (Refusal, StateError) as exc:
             retained.append(
                 {"slot": slot, "generation": generation, "reason": str(exc)}
@@ -75279,6 +75355,25 @@ def _remove_validate_batch_grouped(
         else:
             removed.append({"slot": slot, "generation": generation})
     return census_count
+
+
+def _batch_finish_outstanding(
+    config: Config, requested: Sequence[tuple[str, int]]
+) -> bool:
+    """Whether this batch's own finish journal is still outstanding (#2146)."""
+
+    try:
+        own = {_finish_journal_path(config, slot) for slot, _generation in requested}
+        own.add(_journal_path(config))
+        for journal_path in _outstanding_journals(config):
+            if journal_path not in own:
+                continue
+            raw = _load_journal(config, selected_path=journal_path)[1]
+            if raw.get("kind") == "finish":
+                return True
+    except (OSError, Refusal, StateError, ValueError):
+        return False
+    return False
 
 
 def _remove_validate_batch(
@@ -75358,13 +75453,19 @@ def _remove_validate_batch(
     coordinator, runner, handoff_writer, proof_fd = _capture_remove_processes(
         args.coordinator_pid
     )
-    # One overall deadline for every pre-fence lock take of this
-    # removal (#2146), shared with each item's remove below; the
-    # post-fence takes wait their own fenced bound instead.
-    remove_deadline = getattr(args, "_wait_deadline", None)
-    if remove_deadline is None:
-        remove_deadline = time.monotonic() + float(args.wait_lock)
-        args._wait_deadline = remove_deadline
+    # One overall lock-wait budget for every pre-fence lock take of
+    # this removal (#2146), shared with each item's remove below;
+    # the post-fence takes wait their own fenced bound instead.
+    remove_budget = getattr(args, "_remove_lock_budget", None)
+    if remove_budget is None:
+        remove_budget = _RemoveLockBudget(total=float(args.wait_lock))
+        preset_deadline = getattr(args, "_wait_deadline", None)
+        if preset_deadline is not None:
+            remove_budget.spent_waiting = max(
+                0.0,
+                remove_budget.total - _remaining_lock_wait(preset_deadline),
+            )
+        args._remove_lock_budget = remove_budget
     retained: list[dict[str, object]] = []
     private_targets: dict[str, _PrivateCleanupTarget] = {}
     removal_proofs: dict[str, _ValidationRemovalProof] = {}
@@ -75380,7 +75481,7 @@ def _remove_validate_batch(
             handoff_writer,
             proof_fd,
             requested,
-            _remaining_lock_wait(remove_deadline),
+            remove_budget.remaining(),
             retained,
             private_targets,
             proof_manifests,
@@ -75388,6 +75489,7 @@ def _remove_validate_batch(
             removal_proofs,
             owned_seal,
             single_validate_complete=single_validate_complete,
+            lock_budget=remove_budget,
         )
         # Lock acquisition and the exact seal/preflight establish which paths
         # the census must cover, but are not census work.  Starting this budget
@@ -75531,7 +75633,16 @@ def _remove_validate_batch(
             # Keeps the configuration locks while queueing (#2000): it is part of the
             # validation-removal path, judged from the configuration's layout and salvage
             # policy.
-            with _mutation_locks(config, args.wait_lock, deadline=remove_deadline):
+            # Post-work cleanup gets its own bounded wait, never the
+            # shared pre-fence budget the work already spent (#2146
+            # review): the fenced bound when this batch sealed any
+            # target, else a fresh --wait-lock.
+            retire_wait = (
+                _FENCED_FINISH_LOCK_WAIT_SECONDS
+                if private_targets
+                else float(args.wait_lock)
+            )
+            with _mutation_locks(config, retire_wait):
                 # A refused invocation may find another operation's seal here; only
                 # the exact file this invocation published is its to retire.
                 loaded_seal = (
@@ -75553,56 +75664,50 @@ def _remove_validate_batch(
                         recovery_kind=_ValidateBatchSealRecoveryKind.SEAL_ONLY,
                         emit=False,
                     )
-        except _LockBusy:
-            # The seal-retire take itself is busy (#2146): while a
-            # finish journal is outstanding the seal stays with it
-            # for recover, and the busy take must not mask the batch
-            # outcome that named the real refusal. With no finish
-            # outstanding, the cleanup below still applies.
-            loaded_seal = (
-                _load_validate_batch_seal_journal(config)
-                if _validate_batch_seal_is_owned(config, owned_seal)
-                else None
-            )
-            has_finish = loaded_seal is not None and any(
-                _as_str(
-                    _load_journal(config, selected_path=journal_path)[1].get("kind"),
-                    "journal.kind",
-                )
-                == "finish"
-                for journal_path in _outstanding_journals(config)
-            )
-            if not has_finish:
-                raise
-        except Refusal:
-            # The cleanup lock itself refused (for example the
-            # configuration changed while this batch was starting,
-            # #1744). A batch that deleted nothing must still release
-            # the exact seal it published -- restoring the sealed
-            # modes and retiring the file without the lock -- instead
-            # of stranding it for the next operation. Once anything
-            # was deleted the seal stays for recover, as designed.
-            if removed:
-                raise
-            if not _validate_batch_seal_is_owned(config, owned_seal):
-                raise
-            if any(
-                _as_str(
-                    _load_journal(config, selected_path=journal_path)[1].get(
-                        "kind"
-                    ),
-                    "journal.kind",
-                )
-                == "finish"
-                for journal_path in _outstanding_journals(config)
+        except Refusal as retire_exc:
+            if isinstance(retire_exc, _LockBusy) and _batch_finish_outstanding(
+                config, requested
             ):
+                # The seal-retire take itself is busy while this
+                # batch's finish journal is outstanding (#2146): the
+                # seal stays with that journal for recover, reported
+                # here, and the batch outcome that named the real
+                # refusal is not masked.
+                print(
+                    "wrkslots: the validation-batch seal is kept with its "
+                    "outstanding finish journal; run 'wrkslots recover' to "
+                    "finish the removal",
+                    file=sys.stderr,
+                )
+            else:
+                # The cleanup lock itself refused (for example the
+                # configuration changed while this batch was starting,
+                # #1744). A batch that deleted nothing must still release
+                # the exact seal it published -- restoring the sealed
+                # modes and retiring the file without the lock -- instead
+                # of stranding it for the next operation. Once anything
+                # was deleted the seal stays for recover, as designed.
+                if removed:
+                    raise
+                if not _validate_batch_seal_is_owned(config, owned_seal):
+                    raise
+                if any(
+                    _as_str(
+                        _load_journal(config, selected_path=journal_path)[1].get(
+                            "kind"
+                        ),
+                        "journal.kind",
+                    )
+                    == "finish"
+                    for journal_path in _outstanding_journals(config)
+                ):
+                    raise
+                _recover_validate_batch_seal_journal(
+                    config,
+                    recovery_kind=_ValidateBatchSealRecoveryKind.SEAL_ONLY,
+                    emit=False,
+                )
                 raise
-            _recover_validate_batch_seal_journal(
-                config,
-                recovery_kind=_ValidateBatchSealRecoveryKind.SEAL_ONLY,
-                emit=False,
-            )
-            raise
     payload = {
         "schema": 1,
         "batch_limit": VALIDATE_REMOVE_BATCH_LIMIT,
