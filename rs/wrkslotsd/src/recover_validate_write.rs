@@ -1107,7 +1107,10 @@ fn classify_rows(
     // Scoped hold check over exactly the planned slots (#2125).
     if !planned.is_empty() {
         let slots: Vec<String> = planned.iter().map(|item| item.row.slot.clone()).collect();
-        classed(assert_rows_not_held(root, cfg, selected, &slots), "operator")?;
+        classed(
+            assert_rows_not_held(root, cfg, selected, &slots),
+            "operator",
+        )?;
         classed(refuse_uncovered_write(cfg, selected, &planned), "operator")?;
     }
     Ok((planned, already, active, archives))
