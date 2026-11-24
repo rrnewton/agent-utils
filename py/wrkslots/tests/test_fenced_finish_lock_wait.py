@@ -18,10 +18,12 @@ result (timeouts only keep a broken run from hanging).
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import os
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import AbstractContextManager
 from pathlib import Path
 
@@ -278,13 +280,15 @@ def test_remove_lock_takes_share_one_overall_deadline(
     real_locks = wrkslots._mutation_locks
     takes: list[tuple[float, object]] = []
 
+    @contextlib.contextmanager
     def recording_locks(
         config: wrkslots.Config,
         wait_seconds: float,
         **kwargs: object,
-    ) -> AbstractContextManager[None]:
-        takes.append((wait_seconds, kwargs.get("lock_budget")))
-        return real_locks(config, wait_seconds, **kwargs)  # type: ignore[arg-type]
+    ) -> Iterator[None]:
+        takes.append((wait_seconds, wrkslots._ACTIVE_REMOVE_LOCK_BUDGET.get()))
+        with real_locks(config, wait_seconds, **kwargs):  # type: ignore[arg-type]
+            yield
 
     monkeypatch.setattr(wrkslots, "_mutation_locks", recording_locks)
     assert remove_completed_validation(project) == 0

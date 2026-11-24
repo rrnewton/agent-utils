@@ -7597,9 +7597,11 @@ def _fenced_finish_locks(
         _FENCED_FINISH_LOCK_WAIT_SECONDS,
         release_config_after_check=release_config_after_check,
     )
+    budget_token = _ACTIVE_REMOVE_LOCK_BUDGET.set(None)
     try:
         scope.__enter__()
     except _LockBusy as busy:
+        _ACTIVE_REMOVE_LOCK_BUDGET.reset(budget_token)
         kept = (
             f"the finish journal {journal_path.name} and its validation-batch seal "
             "are kept"
@@ -7614,7 +7616,10 @@ def _fenced_finish_locks(
     try:
         yield
     finally:
-        scope.__exit__(None, None, None)
+        try:
+            scope.__exit__(None, None, None)
+        finally:
+            _ACTIVE_REMOVE_LOCK_BUDGET.reset(budget_token)
 
 
 @contextlib.contextmanager
@@ -7627,9 +7632,11 @@ def _remove_deadline_locks(
 ) -> Iterator[None]:
     """Name a spent overall remove lock budget at its take (#2146)."""
 
+    budget_token = _ACTIVE_REMOVE_LOCK_BUDGET.set(budget)
     try:
         scope.__enter__()
     except _LockBusy as busy:
+        _ACTIVE_REMOVE_LOCK_BUDGET.reset(budget_token)
         raise _LockBusy(
             f"remove spent its lock wait at {phase}: waited "
             f"{budget.spent_waiting:.1f}s of its {budget.total:.0f}s overall lock "
@@ -7638,7 +7645,10 @@ def _remove_deadline_locks(
     try:
         yield
     finally:
-        scope.__exit__(None, None, None)
+        try:
+            scope.__exit__(None, None, None)
+        finally:
+            _ACTIVE_REMOVE_LOCK_BUDGET.reset(budget_token)
 
 @dataclasses.dataclass
 class _RemoveLockBudget:
@@ -7656,6 +7666,15 @@ class _RemoveLockBudget:
         return max(0.0, self.total - self.spent_waiting)
 
 
+#: The remove lock budget governing this thread's takes, if any.
+#: A context variable, not a `_mutation_locks` parameter, so the
+#: takes' existing call shape (and every test double wrapping it)
+#: is unchanged; fenced takes clear it, as they wait their own bound.
+_ACTIVE_REMOVE_LOCK_BUDGET: contextvars.ContextVar[_RemoveLockBudget | None] = (
+    contextvars.ContextVar("wrkslots_remove_lock_budget", default=None)
+)
+
+
 @contextlib.contextmanager
 def _mutation_locks(
     config: Config,
@@ -7664,9 +7683,9 @@ def _mutation_locks(
     deadline: float | None = None,
     shared: bool = False,
     release_config_after_check: bool = False,
-    lock_budget: _RemoveLockBudget | None = None,
 ) -> Iterator[None]:
-    if lock_budget is not None:
+    lock_budget = _ACTIVE_REMOVE_LOCK_BUDGET.get()
+    if lock_budget is not None and deadline is None:
         deadline = time.monotonic() + lock_budget.remaining()
     effective_deadline = (
         time.monotonic() + _resolved_wait_seconds(wait_seconds)
@@ -73901,7 +73920,6 @@ def _cmd_remove_in_scope(
         args.wait_lock,
         deadline=wait_deadline,
         release_config_after_check=prepared_removal is not None,
-        lock_budget=remove_budget,
     )
     prepared_private_finish: _PreparedPrivateFinish | None = None
     prepared_deferred_finish: _PreparedDeferredFinish | None = None
@@ -74803,7 +74821,6 @@ def _seal_validate_batch_targets(
     owned_seal: list[_RegularFileIdentity],
     *,
     single_validate_complete: bool = False,
-    lock_budget: _RemoveLockBudget | None = None,
 ) -> None:
     """Preflight and seal each eligible target while the mutation locks are held.
 
@@ -74812,7 +74829,7 @@ def _seal_validate_batch_targets(
 
     # Keeps the configuration locks while queueing (#2000): the batch seal is judged from the
     # configuration's validation layout and exclusion policy.
-    with _mutation_locks(config, wait_seconds, lock_budget=lock_budget):
+    with _mutation_locks(config, wait_seconds):
         _refuse_partial_state(config)
         states, archives = _validate_global_state(
             config, require_repository=False
@@ -75493,6 +75510,7 @@ def _remove_validate_batch(
     same_uid_census_count = 0
     live_use_recheck = _LiveUseRecheckBudget()
     owned_seal: list[_RegularFileIdentity] = []
+    _seal_token = _ACTIVE_REMOVE_LOCK_BUDGET.set(remove_budget)
     try:
         _seal_validate_batch_targets(
             config,
@@ -75509,8 +75527,10 @@ def _remove_validate_batch(
             removal_proofs,
             owned_seal,
             single_validate_complete=single_validate_complete,
-            lock_budget=remove_budget,
         )
+    finally:
+        _ACTIVE_REMOVE_LOCK_BUDGET.reset(_seal_token)
+    try:
         # Lock acquisition and the exact seal/preflight establish which paths
         # the census must cover, but are not census work.  Starting this budget
         # before Phase A made a slow registry preflight consume most or all of
