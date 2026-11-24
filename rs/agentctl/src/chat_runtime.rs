@@ -12616,15 +12616,18 @@ and the replies captured for them. The provider's own thread is the complete rec
             .filter(|(record, _)| !record.reply_closed && record.next_reply_ordinal > 1)
             .map(|(record, _)| record.reply_nonce.clone())
             .collect();
+        let settled = self.settled_transcript();
         let mut transcript_text = merge_transcript_blocks(
             &mut scan.by_nonce,
             rendered,
             &transcript,
-            &open_since,
-            &known_nonces,
-            &aliases,
-            &self.settled_transcript(),
-            &started,
+            &TranscriptAttribution {
+                open_since: &open_since,
+                expected_nonces: &known_nonces,
+                aliases: &aliases,
+                settled: &settled,
+                started: &started,
+            },
         );
         let burned = alias_record
             .as_mut()
@@ -15102,18 +15105,22 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             .then(|| request.reply_nonce.clone())
             .into_iter()
             .collect();
+        let open_since: BTreeMap<String, (String, u64)> = answerable_since(&request)
+            .map(|since| (request.reply_nonce.clone(), (key.to_owned(), since)))
+            .into_iter()
+            .collect();
+        let settled = self.settled_transcript();
         let mut transcript_text = merge_transcript_blocks(
             &mut scan.by_nonce,
             rendered,
             &transcript,
-            &answerable_since(&request)
-                .map(|since| (request.reply_nonce.clone(), (key.to_owned(), since)))
-                .into_iter()
-                .collect(),
-            &expected,
-            &alias_routes,
-            &self.settled_transcript(),
-            &started,
+            &TranscriptAttribution {
+                open_since: &open_since,
+                expected_nonces: &expected,
+                aliases: &alias_routes,
+                settled: &settled,
+                started: &started,
+            },
         );
         let found = scan
             .by_nonce
@@ -20856,15 +20863,23 @@ fn transcript_block_nonces<'a>(
         .collect()
 }
 
+/// Which transcript blocks count for one capture, and for which request: the open
+/// requests with the moment each became answerable, every known nonce, the assigned
+/// reply aliases, the blocks a capture settled already, and the requests whose run
+/// has started (#2205).
+struct TranscriptAttribution<'a> {
+    open_since: &'a BTreeMap<String, (String, u64)>,
+    expected_nonces: &'a BTreeSet<String>,
+    aliases: &'a BTreeMap<String, String>,
+    settled: &'a BTreeSet<[u8; 32]>,
+    started: &'a BTreeSet<String>,
+}
+
 fn merge_transcript_blocks(
     by_nonce: &mut BTreeMap<String, NonceScan>,
     rendered: &str,
     transcript: &[TranscriptBlock],
-    open_since: &BTreeMap<String, (String, u64)>,
-    expected_nonces: &BTreeSet<String>,
-    aliases: &BTreeMap<String, String>,
-    settled: &BTreeSet<[u8; 32]>,
-    started: &BTreeSet<String>,
+    attribution: &TranscriptAttribution<'_>,
 ) -> BTreeMap<String, TranscriptText> {
     use agent_harness::replies::{rendered_equivalent, rendered_key};
     let mut merged: BTreeMap<String, TranscriptText> = BTreeMap::new();
@@ -20874,16 +20889,23 @@ fn merge_transcript_blocks(
     // The transcript blocks that count, with their request nonce and whether a capture settled
     // them already. A settled block still pairs with the screen block it renders, so that block
     // is checked under the text stored for it, but it is not added again.
-    let block_nonces = transcript_block_nonces(transcript, expected_nonces, aliases, started);
+    let block_nonces = transcript_block_nonces(
+        transcript,
+        attribution.expected_nonces,
+        attribution.aliases,
+        attribution.started,
+    );
     let candidates: Vec<(&str, &TranscriptBlock, bool)> = transcript
         .iter()
         .zip(&block_nonces)
         .filter_map(|(source, named)| {
             let nonce = (*named)?;
-            let (key, admitted) = open_since.get(nonce)?;
+            let (key, admitted) = attribution.open_since.get(nonce)?;
             let at = source.at_millis?;
             (at >= *admitted).then(|| {
-                let seen = settled.contains(&transcript_digest(key, &source.body));
+                let seen = attribution
+                    .settled
+                    .contains(&transcript_digest(key, &source.body));
                 (nonce, source, seen)
             })
         })
