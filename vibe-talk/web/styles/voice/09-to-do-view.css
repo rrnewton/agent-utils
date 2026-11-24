@@ -728,6 +728,14 @@
   pointer-events: none;
 }
 
+/* `#2209 vibe-talk-saved-chip-covers-header-label`: while the pill has something to
+   say, the list's first seam (its header label) stands below the pill's line instead
+   of under it. Only the seam moves, only while the pill is up: the pane still
+   reserves no band (`#1320`), and rows still pass under the floating line. */
+#screen-main:has(> #channel-freshness-anchor > #channel-freshness:not([hidden]):not([data-idle])) #scroll-area .messages > li:first-child {
+  margin-top: calc(var(--freshness-box) + 0.35rem);
+}
+
 /* `#1862 vibe-talk-floaters-off-text`: a current pill is waited out, as the
    idle status confirmation is (`#1859`): announced, not floated over the
    first card. Warnings carry no mark and draw. */

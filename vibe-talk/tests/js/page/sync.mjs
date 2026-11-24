@@ -567,6 +567,11 @@ test("a refresh the SERVER fails is reported as a failure, not as being offline"
 // over the head of the list and the pane reserves NO room for it at any time — not while it has
 // something to say, and not while it gives way to a pull — so the list never shifts as the pill
 // changes between current, failed, and current again (`#1210`).
+test("`#2209 vibe-talk-saved-chip-covers-header-label`: while the pill is up, the first seam stands below its line", () => {
+  assert.match(CSS_CODE, /#channel-freshness:not\(\[hidden\]\):not\(\[data-idle\]\)\) #scroll-area \.messages > li:first-child\s*\{\s*margin-top:\s*calc\(var\(--freshness-box\)/,
+    "the seam still stands under the freshness pill while it has something to say");
+});
+
 test("the channel pane reserves no room for the freshness pill, whatever it has to say", async () => {
   const page = newPage();
   await signIn(page);
