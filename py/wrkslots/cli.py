@@ -33073,6 +33073,7 @@ def _capture_eden_draft_ledger(
     rebuild: bool = False,
     replace: bool = False,
     clear_error: bool = False,
+    current_nodes: tuple[str, ...] | None = None,
 ) -> eden.DraftLedger | None:
     """Union this mount's current draft stack into its ledger.
 
@@ -33115,7 +33116,10 @@ def _capture_eden_draft_ledger(
         base_disowned = existing.disowned if existing is not None else ()
         mount = str(_stored_path(config, checkout.path, "checkout path"))
         try:
-            current = eden.draft_stack_nodes(runner, mount)
+            current = (
+                current_nodes if current_nodes is not None
+                else eden.draft_stack_nodes(runner, mount)
+            )
         except eden.EdenError as exc:
             # A failed capture never wipes recorded nodes, rebuild
             # included: replace affects only the success path (B2).
@@ -33148,13 +33152,16 @@ def _capture_eden_draft_ledger(
             if dropped:
                 # Recorded nodes that became public classify as
                 # landed anyway: carry them out silently (S8).
-                try:
-                    public_nodes = set(eden._run_nodes(
+                public_nodes: set[str] = set()
+                ordered = sorted(dropped)
+                for start in range(0, len(ordered), 200):
+                    chunk = ordered[start:start + 200]
+                    public_nodes.update(eden._run_nodes(
                         runner, mount,
-                        "public() & (" + " + ".join(sorted(dropped)) + ")",
+                        "public() & (" + " + ".join(
+                            f"present({node})" for node in chunk
+                        ) + ")",
                     ))
-                except eden.EdenError:
-                    public_nodes = set()
                 dropped -= public_nodes
             if dropped:
                 # A recorded node left the stack without judgement
@@ -33246,7 +33253,6 @@ def _eden_scoped_draft_nodes(
     author: str | None = None,
     created_at: str | None = None,
     candidates_since: str | None = None,
-    judge_candidates: bool = True,
 ) -> tuple[str, ...]:
     """This checkout's own draft nodes for finish accounting (#1925).
 
@@ -33303,8 +33309,6 @@ def _eden_scoped_draft_nodes(
     if captured is None:  # the ledger was just proven to exist
         raise StateError(f"Eden draft ledger disappeared: {path}")
     del author  # authorship never scopes drafts (third cold review)
-    if not judge_candidates:
-        return captured.nodes
     mount = str(_stored_path(config, checkout.path, "checkout path"))
 
     def _epoch(raw: str | None) -> int:
@@ -33316,7 +33320,9 @@ def _eden_scoped_draft_nodes(
             return 0
 
     created_epoch = _epoch(created_at)
-    sibling_nodes, sibling_slots = _sibling_draft_nodes(config, slot)
+    sibling_nodes, sibling_slots = _sibling_draft_nodes(
+            config, slot, checkout.repository
+        )
     try:
         candidates = eden.unjudged_candidates(
             runner, mount,
@@ -33338,6 +33344,8 @@ def _eden_scoped_draft_nodes(
                 runner, mount, captured.nodes
             ))
             if captured.nodes:
+                # Candidates are drafts by construction, so this
+                # intersection is the draft() limit (review SF2).
                 related.update(eden._batched_revset_nodes(
                     runner, mount, "descendants", captured.nodes
                 ))
@@ -33353,9 +33361,12 @@ def _eden_scoped_draft_nodes(
     )
 
     def _mark(when: int, recorded_by: str | None) -> str:
+        date_mark = (
+            "possibly-yours" if when >= created_epoch else "predates-slot"
+        )
         if recorded_by is not None:
-            return f"recorded-by={recorded_by}"
-        return "possibly-yours" if when >= created_epoch else "predates-slot"
+            return f"recorded-by={recorded_by} {date_mark}"
+        return date_mark
 
     if existing.last_error is not None:
         lines = [
@@ -33394,7 +33405,7 @@ def _eden_scoped_draft_nodes(
 
 
 def _sibling_draft_nodes(
-    config: Config, slot: str
+    config: Config, slot: str, repository: str | None = None
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     """Draft nodes recorded by other slots' Eden ledgers (#2067).
 
@@ -33416,6 +33427,8 @@ def _sibling_draft_nodes(
             continue
         for sibling in record.checkouts:
             if sibling.vcs != "eden":
+                continue
+            if repository is not None and sibling.repository != repository:
                 continue
             try:
                 ledger = _load_eden_draft_ledger(
@@ -48376,7 +48389,11 @@ def _accounting_runner(runner: eden.Runner) -> eden.Runner:
     (clone, remove, salvage bundle) keep the unbounded runner.
     """
 
+    accepts_timeout = eden._runner_accepts_timeout(runner)
+
     def run(argv: Sequence[str]) -> tuple[int, str, str]:
+        if not accepts_timeout:
+            return runner(argv)
         try:
             return runner(argv, timeout=_EDEN_RUNNER_TIMEOUT_SECONDS)  # type: ignore[call-arg]
         except subprocess.TimeoutExpired:
@@ -48385,8 +48402,8 @@ def _accounting_runner(runner: eden.Runner) -> eden.Runner:
                 f"timed out after {_EDEN_RUNNER_TIMEOUT_SECONDS:g}s: "
                 f"{' '.join(list(argv)[:4])}",
             )
-        except TypeError:
-            return runner(argv)
+        except OSError as exc:
+            return (126, "", f"Sapling call failed: {exc}")
 
     return run
 
@@ -53420,6 +53437,75 @@ def _cmd_release(args: argparse.Namespace) -> int:
     return 0
 
 
+@dataclasses.dataclass(frozen=True)
+class _CaptureGather:
+    """Lock-free judgement data for one Eden checkout (#2067).
+
+    All Sapling calls for capture-drafts happen here, before the
+    mutation lock (fifth review): under the lock the command only
+    re-reads the ledger, compares this fingerprint, and writes.
+    """
+
+    fingerprint: tuple[object, ...]
+    stack: tuple[str, ...]
+    candidates: tuple[tuple[str, str, int, str], ...]
+    unjudged: tuple[tuple[str, str, int, str, "str | None"], ...]
+    sibling_slots: dict[str, str]
+    visible: frozenset[str]
+    recorded_successors: tuple[str, ...]
+
+
+def _capture_fingerprint(
+    existing: eden.DraftLedger | None,
+) -> tuple[object, ...]:
+    if existing is None:
+        return ("missing",)
+    return (
+        "ok", existing.nodes,
+        tuple(node for node, _b, _a in existing.disowned),
+        existing.last_error,
+    )
+
+
+def _gather_capture_judgement(
+    config: Config, record: ActiveRecord, checkout: Checkout
+) -> _CaptureGather:
+    mount = str(_stored_path(config, checkout.path, "checkout path"))
+    ledger_path = _eden_draft_ledger_path(config, checkout)
+    try:
+        existing = _load_eden_draft_ledger(
+            ledger_path, slot=record.slot, checkout=checkout, generation=None
+        )
+        fingerprint = _capture_fingerprint(existing)
+    except (StateError, Refusal, OSError) as exc:
+        existing = None
+        fingerprint = ("unreadable", str(exc))
+    recorded = existing.nodes if existing is not None else ()
+    disowned = tuple(
+        node for node, _b, _a in existing.disowned
+    ) if existing is not None else ()
+    runner = _accounting_runner(_eden_runner)
+    sibling_nodes, sibling_slots = _sibling_draft_nodes(
+        config, record.slot, checkout.repository
+    )
+    return _CaptureGather(
+        fingerprint=fingerprint,
+        stack=eden.draft_stack_nodes(runner, mount),
+        candidates=eden.draft_candidate_info(runner, mount, hidden=True),
+        unjudged=eden.unjudged_candidates(
+            runner, mount, own_nodes=recorded, disowned=disowned,
+            sibling_nodes=sibling_nodes, sibling_slots=sibling_slots,
+        ),
+        sibling_slots=sibling_slots,
+        visible=frozenset(
+            item[0] for item in eden.draft_candidate_info(runner, mount)
+        ),
+        recorded_successors=eden.present_successor_nodes_batched(
+            runner, mount, recorded
+        ),
+    )
+
+
 def _cmd_capture_drafts(args: argparse.Namespace) -> int:
     """Explicit first (or repeat) per-checkout draft capture (#1925).
 
@@ -53451,6 +53537,29 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
         _capture_caller_process(args.coordinator_pid, "coordinator")
         if getattr(args, "coordinator_pid", None) is not None else None
     )
+    pre_gathered: dict[str, _CaptureGather] = {}
+    try:
+        snapshot = _find_record(_load_active(config), args.slot)
+        if owner is not None:
+            _assert_owner_auth(
+                snapshot, str(args.agent), owner,
+                int(args.expected_generation),  # type: ignore[arg-type]
+            )
+            for item in snapshot.checkouts:
+                if item.vcs == "eden":
+                    pre_gathered[item.name] = _gather_capture_judgement(
+                        config, snapshot, item
+                    )
+        elif getattr(args, "coordinator_authorized", False) and coordinator is not None:
+            for item in snapshot.checkouts:
+                if item.vcs == "eden":
+                    pre_gathered[item.name] = _gather_capture_judgement(
+                        config, snapshot, item
+                    )
+    except eden.EdenError as exc:
+        raise Refusal(f"draft capture failed: {exc}") from exc
+    except (StateError, OSError):
+        pre_gathered = {}
     results: list[tuple[str, eden.DraftLedger, tuple[str, ...]]] = []
     # Keeps the configuration locks while queueing (#2000): the draft ledger path and
     # candidates are derived from the configuration's Eden mount root and slot layout.
@@ -53515,15 +53624,20 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
             chosen: tuple[str, ...] = ()
             disowned_now: tuple[str, ...] = ()
             full_judgement = False
+            gather: _CaptureGather | None = None
             if judgement or includes or disowns or args.none_of_these_are_mine:
-                try:
-                    candidates = eden.draft_candidate_info(
-                        _accounting_runner(_eden_runner), mount, hidden=True
-                    )
-                except eden.EdenError as exc:
-                    raise Refusal(
-                        f"draft capture for checkout {checkout.name} failed: {exc}"
-                    ) from exc
+                gather = pre_gathered.get(checkout.name)
+                if gather is not None:
+                    candidates = gather.candidates
+                else:
+                    try:
+                        candidates = eden.draft_candidate_info(
+                            _accounting_runner(_eden_runner), mount, hidden=True
+                        )
+                    except eden.EdenError as exc:
+                        raise Refusal(
+                            f"draft capture for checkout {checkout.name} failed: {exc}"
+                        ) from exc
                 unreadable = False
                 try:
                     existing = _load_eden_draft_ledger(
@@ -53551,31 +53665,46 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                             "every listed candidate with --include or "
                             "--disown; nothing is carried automatically"
                         ) from exc
+                if gather is not None and (
+                    (gather.fingerprint[0] == "unreadable") != unreadable
+                    or (
+                        not unreadable
+                        and _capture_fingerprint(existing) != gather.fingerprint
+                    )
+                ):
+                    raise Refusal(
+                        f"draft ledger for checkout {checkout.name} changed "
+                        "while its judgement was gathered; retry capture-drafts"
+                    )
                 recorded = set(existing.nodes) if existing is not None else set()
                 # The listing is finish's candidate set (S5):
                 # unattributed drafts, plus recorded and successor
                 # nodes for display and per-node judgement.
-                sibling_nodes, sibling_slots = _sibling_draft_nodes(
-                    config, record.slot
-                )
-                try:
-                    unjudged = eden.unjudged_candidates(
-                        _accounting_runner(_eden_runner), mount,
-                        own_nodes=tuple(recorded),
-                        disowned=tuple(
-                            node for node, _b, _a in (
-                                existing.disowned if existing is not None
-                                else ()
-                            )
-                        ),
-                        sibling_nodes=sibling_nodes,
-                        sibling_slots=sibling_slots,
+                if gather is not None:
+                    sibling_slots = gather.sibling_slots
+                    unjudged = gather.unjudged
+                else:
+                    sibling_nodes, sibling_slots = _sibling_draft_nodes(
+                        config, record.slot, checkout.repository
                     )
-                except eden.EdenError as exc:
-                    raise Refusal(
-                        f"draft capture for checkout {checkout.name} "
-                        f"failed: {exc}"
-                    ) from exc
+                    try:
+                        unjudged = eden.unjudged_candidates(
+                            _accounting_runner(_eden_runner), mount,
+                            own_nodes=tuple(recorded),
+                            disowned=tuple(
+                                node for node, _b, _a in (
+                                    existing.disowned if existing is not None
+                                    else ()
+                                )
+                            ),
+                            sibling_nodes=sibling_nodes,
+                            sibling_slots=sibling_slots,
+                        )
+                    except eden.EdenError as exc:
+                        raise Refusal(
+                            f"draft capture for checkout {checkout.name} "
+                            f"failed: {exc}"
+                        ) from exc
                 by_all = {item[0]: item for item in candidates}
                 by_node = {
                     item[0]: (item[0], item[1], item[2], item[3])
@@ -53620,12 +53749,15 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                         and not args.rebuild and not unreadable
                         and existing is not None
                     )
-                    recorded_successors = set(
-                        eden.present_successor_nodes_batched(
-                            _accounting_runner(_eden_runner), mount,
-                            tuple(recorded),
-                        )
-                    ) - recorded
+                    recorded_successors = (
+                        set(gather.recorded_successors) - recorded
+                        if gather is not None else set(
+                            eden.present_successor_nodes_batched(
+                                _accounting_runner(_eden_runner), mount,
+                                tuple(recorded),
+                            )
+                        ) - recorded
+                    )
                     for node in recorded_successors:
                         if node in by_all and node not in by_node:
                             by_node[node] = by_all[node]
@@ -53648,7 +53780,7 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                             node for node in set(by_node) - protected
                             - set(includes)
                             if by_node[node][2] < created_epoch
-                            or node in sibling_slots
+                            and node not in sibling_slots
                         }
                         if args.none_of_these_are_mine else set()
                     )
@@ -53668,18 +53800,21 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                     # The marker is written only where the full list
                     # is printed: a rerun may trust it because the
                     # operator has seen every candidate it names.
-                    try:
-                        visible = {
-                            item[0]
-                            for item in eden.draft_candidate_info(
-                                _accounting_runner(_eden_runner), mount
-                            )
-                        }
-                    except eden.EdenError as exc:
-                        raise Refusal(
-                            f"draft capture for checkout {checkout.name} "
-                            f"failed: {exc}"
-                        ) from exc
+                    if gather is not None:
+                        visible = gather.visible
+                    else:
+                        try:
+                            visible = {
+                                item[0]
+                                for item in eden.draft_candidate_info(
+                                    _accounting_runner(_eden_runner), mount
+                                )
+                            }
+                        except eden.EdenError as exc:
+                            raise Refusal(
+                                f"draft capture for checkout {checkout.name} "
+                                f"failed: {exc}"
+                            ) from exc
                     listing = [
                         f"draft capture for slot {record.slot} checkout "
                         f"{checkout.name}: the shared store holds "
@@ -53760,6 +53895,7 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                     # last_error clears only on a full judgement of
                     # every listed candidate (third cold review).
                     clear_error=full_judgement,
+                    current_nodes=gather.stack if gather is not None else None,
                 )
             except eden.EdenError as exc:
                 raise Refusal(
@@ -71613,6 +71749,16 @@ def _cmd_finish(args: argparse.Namespace) -> int:
             accounting_sink = [dict(entry) for entry in prepared_accounting.accounting]
             _slot_path = prepared_accounting.slot_path
             final_checkouts = prepared_accounting.final_checkouts
+        elif prepared_accounting is not None and any(
+            item.vcs == "eden" for item in record.checkouts
+        ):
+            # Eden accounting is store-sized work: never recompute
+            # it under the mutation lock (fifth review). The state
+            # moved while it was gathered lock-free; retry.
+            raise Refusal(
+                "slot state changed while finish accounting was "
+                "gathered; retry finish"
+            )
         else:
             _slot_path, final_checkouts = _handoff_preconditions(
                 config,

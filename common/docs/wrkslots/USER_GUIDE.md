@@ -3105,8 +3105,11 @@ and finish names its newest hidden successor and the ledger
 node to judge (never `sl unhide` a draft you have not proven
 is yours: unhide changes the shared store for every slot).
 A node the store no longer knows
-refuses with the repair `wrkslots capture-drafts <slot>
---rebuild`, which re-runs the candidate judgement below from
+is reported, never fatal: every ledger-node query wraps its
+hashes in `present()`, so an unknown node (another backing
+repo, a pruned entry) yields nothing instead of aborting, and
+the repair `wrkslots capture-drafts <slot>
+--rebuild` re-runs the candidate judgement below from
 scratch: every recorded node must be re-included or
 explicitly disowned (a recorded node that became public is
 carried out as landed), and a corrupt ledger is
@@ -3127,8 +3130,10 @@ with one node per line), or
 `--none-of-these-are-mine` to declare the unrecorded drafts
 of a list an earlier capture already showed (the
 shown list is remembered in a `<checkout>.listing.json`
-marker beside the ledger; recorded and successor drafts
-always need their own per-node judgement, and drafts created
+marker beside the ledger; recorded, successor, and
+recorded-by-another-slot drafts always need their own
+per-node judgement (`--disown-from FILE` is the bulk form),
+and drafts created
 since the last listing simply list again) —
 each declaration is recorded in the ledger per node, with
 who declared it and when. An explicitly named recorded draft

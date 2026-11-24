@@ -1022,9 +1022,11 @@ def _run_nodes(runner: Runner, mount: str, revset: str) -> tuple[str, ...]:
             f"{stderr.strip() or stdout.strip()}"
         )
     nodes: list[str] = []
+    seen: set[str] = set()
     for line in stdout.splitlines():
         node = line.strip()
-        if node and node not in nodes:
+        if node and node not in seen:
+            seen.add(node)
             nodes.append(node)
     return tuple(nodes)
 
@@ -1191,18 +1193,24 @@ def _batched_revset_nodes(
 ) -> tuple[str, ...]:
     """Nodes of ``kind(nodes)`` with revsets chunked (review S7).
 
-    One argv string per chunk of 200 nodes, so a ledger of any
-    size stays far below the per-argument length limit instead of
-    dying with an uncaught OSError.
+    Every hash is wrapped in ``present()`` (fifth review NB2): a
+    node this store does not know (another backing repo, a pruned
+    ledger entry) then yields nothing instead of aborting the
+    whole query with "unknown revision". One argv string per
+    chunk of 200 nodes stays far below the per-argument limit.
     """
 
     found: list[str] = []
+    seen: set[str] = set()
     ordered = sorted(set(nodes))
     for start in range(0, len(ordered), 200):
         chunk = ordered[start:start + 200]
-        revset = f"{kind}(" + " + ".join(chunk) + ")"
+        revset = f"{kind}(" + " + ".join(
+            f"present({node})" for node in chunk
+        ) + ")"
         for node in _run_nodes(runner, mount, revset):
-            if node not in found:
+            if node not in seen:
+                seen.add(node)
                 found.append(node)
     return tuple(found)
 
@@ -1224,12 +1232,15 @@ def unjudged_candidates(
 
     A sibling's recorded node is still listed (fourth review B1):
     polluted sibling ledgers could otherwise hide this slot's own
-    moved-off draft and orphan it when the sibling rebuilds. Only
-    own nodes and the stack close under successors(); disowned and
-    sibling nodes account only themselves and their predecessors,
-    so a foreign rewrite of a disowned or sibling draft lists
-    again instead of passing silently (review S2). Anything
-    unattributable must be judged; it never passes silently.
+    moved-off draft and orphan it when the sibling rebuilds.
+    Sibling nodes are never accounted and never fed to
+    successors() or predecessors() as known (fifth review NB1:
+    predecessors() includes its input, which hid them). Only own
+    nodes and the stack close under successors(); disowned nodes
+    account only themselves and their predecessors, so a foreign
+    rewrite of a disowned draft lists again instead of passing
+    silently (review S2). Anything unattributable must be judged;
+    it never passes silently.
 
     Bounded Sapling calls, independent of the candidate count
     (chunked batched revsets). Any Sapling error raises, so
@@ -1249,12 +1260,13 @@ def unjudged_candidates(
         accounted.update(_batched_revset_nodes(
             runner, mount, "successors", tuple(stack)
         ))
-    attributed = own | disowned_set | siblings
+    attributed = own | disowned_set
     if attributed or stack:
         accounted.update(_batched_revset_nodes(
             runner, mount, "predecessors", tuple(attributed | stack)
         ))
     accounted |= disowned_set
+    # siblings stay marks only; never accounted (fifth review NB1)
     found: list[tuple[str, str, int, str, str | None]] = []
     for node, node_author, when, subject in draft_candidate_info(
         runner, mount, hidden=True

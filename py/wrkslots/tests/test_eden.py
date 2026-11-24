@@ -2702,6 +2702,39 @@ class _EdenDraftStub:
             return (0, f"{self.username}\n", "")
         revset = args[args.index("-r") + 1] if "-r" in args else ""
         template = args[args.index("-T") + 1] if "-T" in args else ""
+        if revset.startswith(
+            ("successors(", "predecessors(", "descendants(", "public() & (")
+        ):
+            # Real Sapling semantics: predecessors/successors are
+            # inclusive, and a bare unknown hash aborts while
+            # present() never does (fifth cold review).
+            import re as _re2
+            wrapped = _re2.findall(r"present\(([0-9a-f]{40})\)", revset)
+            bare_text = _re2.sub(r"present\([^)]*\)", "", revset)
+            bare = _re2.findall(r"[0-9a-f]{40}", bare_text)
+            known = (
+                set(self.subjects) | set(self.stack) | self.public_nodes
+                | {item[0] for item in self.candidates}
+            )
+            for node in bare:
+                if node not in known:
+                    return (255, "", f"abort: unknown revision '{node}'!")
+            inputs = wrapped + bare
+            if revset.startswith("public()"):
+                result = [node for node in inputs if node in self.public_nodes]
+            elif revset.startswith("successors("):
+                result = [
+                    node for node in inputs
+                    if node not in self.hidden_nodes
+                    or node in self.successors_map
+                ]
+                for node in inputs:
+                    for item in self.successors_map.get(node, []):
+                        if item not in result:
+                            result.append(item)
+            else:
+                result = list(inputs)
+            return (0, "".join(f"{node}\n" for node in result), "")
         if revset == "draft() & ::.":
             return (0, "".join(f"{node}\n" for node in self.stack), "")
         if revset == "draft() - ::.":
@@ -3530,6 +3563,10 @@ def _candidate_store_runner(
         if revset.startswith("successors(present("):
             node = revset[len("successors(present("):-2]
             return (0, f"{node}\n", "")
+        if revset.startswith(("successors(", "predecessors(", "descendants(")):
+            import re as _re3
+            found = _re3.findall(r"[0-9a-f]{40}", revset)
+            return (0, "".join(f"{node}\n" for node in dict.fromkeys(found)), "")
         return (0, "", "")
 
     return runner
@@ -3771,6 +3808,147 @@ def test_real_sl_attribution_without_author_match(tmp_path: Path) -> None:
         )
 
 
+def test_real_sl_sibling_unknown_and_public_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Sapling: sibling marks, unknown nodes, public remove.
+
+    A sibling ledger naming this slot's own moved-off draft lists
+    it as recorded-by (never hidden); a sibling node from another
+    backing repo never aborts; an unknown own node refuses a
+    rebuild naming it; a public own node passes the remove
+    recheck. All on a scratch sharedpath store.
+    """
+    sl = shutil.which("sl")
+    if sl is None:
+        pytest.skip("sl is not available")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["HOME"] = str(home)
+
+    def run(*args: str) -> str:
+        result = subprocess.run(
+            [sl, "--config", "ui.username=Test <t@example.invalid>", *args],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        result = subprocess.run(
+            [sl, "--config", "ui.username=Test <t@example.invalid>",
+             *[str(item) for item in argv[1:]]],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        return (result.returncode, result.stdout, result.stderr)
+
+    backing = tmp_path / "backing"
+    backing.mkdir()
+    run("init", str(backing))
+    (backing / "a.txt").write_text("a\n")
+    run("-R", str(backing), "add", str(backing / "a.txt"))
+    run("-R", str(backing), "commit", "-m", "public base")
+    wc1 = tmp_path / "wc1"
+    run("clone", str(backing), str(wc1))
+    shutil.rmtree(wc1 / ".hg" / "store")
+    (wc1 / ".hg" / "sharedpath").write_text(str(backing / ".hg") + "\n")
+    base_node = run("-R", str(wc1), "log", "-r", ".", "-T", "{node}")
+    (wc1 / "b.txt").write_text("moved off\n")
+    run("-R", str(wc1), "add", str(wc1 / "b.txt"))
+    run("-R", str(wc1), "commit", "-m", "moved off draft")
+    moved_off = run("-R", str(wc1), "log", "-r", ".", "-T", "{node}")
+    run("-R", str(wc1), "goto", base_node)
+    (wc1 / "c.txt").write_text("current\n")
+    run("-R", str(wc1), "add", str(wc1 / "c.txt"))
+    run("-R", str(wc1), "commit", "-m", "current draft")
+
+    config = dataclasses.replace(
+        _scoped_config(tmp_path), eden_mount_root=tmp_path
+    )
+    checkout = dataclasses.replace(
+        wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]"),
+        path=str(wc1), repository=str(backing),
+    )
+    sibling_checkout = dataclasses.replace(
+        checkout, name="other", path=str(tmp_path / "wc2")
+    )
+    ledger_path = wrkslots_cli._eden_draft_ledger_path(config, checkout)
+    sibling_path = wrkslots_cli._eden_draft_ledger_path(
+        config, sibling_checkout
+    )
+
+    def write_ledger(path: Path, slot: str, name: str, nodes: tuple[str, ...]) -> None:
+        wrkslots_cli._write_eden_draft_ledger(
+            path,
+            eden.DraftLedger(
+                slot=slot, checkout=name, generation=1, nodes=nodes,
+                captured_at="2026-11-19T00:00:00+00:00", last_error=None,
+            ),
+        )
+
+    def record(slot: str, item: object) -> object:
+        return dataclasses.replace(
+            wrkslots_cli.ActiveRecord(
+                slot=slot, agent="a", task="t", purpose="p",
+                slot_type="agent", machine="node-a", generation=1,
+                created_at="2026-01-01T00:00:00+00:00",
+                heartbeat_at="2026-01-01T00:00:00+00:00",
+                heartbeat_ttl_seconds=60, owner=None,
+                coordinator_lease=None,  # type: ignore[arg-type]
+                coordinator_recovery_note=None, handoff=None,
+                checkouts=(item,),  # type: ignore[arg-type]
+            )
+        )
+
+    state = wrkslots_cli.ActiveState(
+        machine="node-a", revision=1,
+        slots=(record("slot", checkout), record("sibling", sibling_checkout)),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(wrkslots_cli, "_load_active", lambda _c: state)
+
+    write_ledger(ledger_path, "slot", "main", ())
+    write_ledger(sibling_path, "sibling", "other", (moved_off,))
+    with pytest.raises(wrkslots_cli.Refusal) as refused:
+        wrkslots_cli._eden_scoped_draft_nodes(
+            config, checkout, slot="slot", generation=1, runner=runner,
+            created_at="2020-01-01T00:00:00+00:00",
+        )
+    assert moved_off in str(refused.value)
+    assert "recorded-by=sibling" in str(refused.value)
+
+    # A sibling node this store does not know (another backing)
+    # never aborts; the moved-off draft still lists.
+    write_ledger(sibling_path, "sibling", "other", ("f" * 40,))
+    with pytest.raises(wrkslots_cli.Refusal) as refused:
+        wrkslots_cli._eden_scoped_draft_nodes(
+            config, checkout, slot="slot", generation=1, runner=runner,
+            created_at="2020-01-01T00:00:00+00:00",
+        )
+    assert moved_off in str(refused.value)
+
+    # An unknown node in the slot's own ledger: the rebuild repair
+    # runs and refuses naming it, with --disown the only remedy.
+    unknown = "e" * 40
+    write_ledger(ledger_path, "slot", "main", (unknown,))
+    with pytest.raises(eden.EdenError, match=unknown):
+        wrkslots_cli._capture_eden_draft_ledger(
+            config, checkout, slot="slot", generation=1, runner=runner,
+            create=False, rebuild=True, replace=True, actor="op",
+        )
+
+    # A public own node in the remove recheck passes: it is
+    # classified landed, and no draft candidate is related to it.
+    write_ledger(ledger_path, "slot", "main", (base_node, moved_off))
+    scoped = wrkslots_cli._eden_scoped_draft_nodes(
+        config, checkout, slot="slot", generation=1, runner=runner,
+        created_at="2020-01-01T00:00:00+00:00",
+        candidates_since="2026-01-01T00:00:00+00:00",
+    )
+    assert base_node in scoped
+
+
 def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
     """Real Sapling: two working copies, one backing store (#1925).
 
@@ -3872,13 +4050,14 @@ def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
         assert captured is not None
 
     def fresh_scoped() -> tuple[str, ...]:
-        # Ledger/successor accounting only: the candidate judgement
-        # is exercised separately at the end of this test, and wc2's
-        # same-author draft would (correctly) refuse here.
-        return wrkslots_cli._eden_scoped_draft_nodes(
+        # Ledger accounting only: the candidate judgement is
+        # exercised separately at the end of this test.
+        captured = wrkslots_cli._capture_eden_draft_ledger(
             config, checkout, slot="slot", generation=1, runner=runner,
-            judge_candidates=False,
+            create=False,
         )
+        assert captured is not None
+        return captured.nodes
 
     capture()
     run("-R", wc1, "goto", base_node)
