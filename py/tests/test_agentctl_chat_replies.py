@@ -441,3 +441,24 @@ def test_the_transcript_is_found_from_the_processes_of_the_coordinators_pane(tmp
     nothing = CoordinatorTranscript(lambda: ("claude", "w0:p0", None), logs.append, proc_root=proc)
     assert nothing.blocks() == [] and "no transcript" in logs[-1]
     nothing.settle(["1"])
+
+
+def test_sequenced_blocks_in_one_turn_are_all_extracted_in_order() -> None:
+    # #2205 (Python edition): protocol-v3 IDs number each reply from the
+    # request's nonce (_1, _2, ...); five blocks in one turn, two sharing one
+    # message and one followed by tool output, all extract in order.
+    from agentctl.chat_replies import extract_sequenced_replies
+
+    def seq(ordinal: int, body: str) -> str:
+        return f"<CHAT_REPLY_{FIRST}_{ordinal}>\n{body}\n</CHAT_REPLY_{FIRST}_{ordinal}>"
+
+    text = "\n".join([
+        seq(1, "first"),
+        seq(2, "second") + "\n" + seq(3, "third"),
+        seq(4, "fourth"),
+        "tool output",
+        seq(5, "fifth"),
+    ])
+    assert extract_sequenced_replies(text, {FIRST}) == {
+        FIRST: [(1, "first"), (2, "second"), (3, "third"), (4, "fourth"), (5, "fifth")]
+    }

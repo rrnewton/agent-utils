@@ -18594,6 +18594,399 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(reply_count(&state, &keys[0]), 2);
     }
 
+    // #2205 agentctl-chat-headless-midturn-replies-lost: five well-formed blocks in one
+    // turn, numbered sequentially from the request's assigned ID (two in one assistant
+    // message, one followed by a tool call, one at the end of the turn), are all captured
+    // in order, once. Before the fix only the first (the assigned ID) was stored.
+    #[test]
+    fn sequential_reply_ids_in_one_headless_turn_are_all_captured_in_order() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let state = headless_worker_state_with_log(&fixture);
+        let manager = fixture.manager();
+        let key = admitted_worker_message(&state, 1, "one");
+        state
+            .put_delivery_phase(&key, chat_runtime::RequestPhase::Delivered, None)
+            .expect("deliver");
+        let events = crate::headless::events::directory(&manager.agent_directory("worker"));
+        let mut writer =
+            crate::headless::events::EventWriter::open(&events, "worker").expect("event log");
+        writer
+            .append("turn.started", None, json!({"cause": "input"}))
+            .expect("append");
+        let prompt = state.prompt(&key, "").expect("prompt");
+        assert!(prompt.contains("<CHAT_REPLY_001>"), "{prompt}");
+        let mut routes = RouteCache::from_entries(state.reply_route_entries().expect("routes"));
+        let mut notes = NoteLog::default();
+        let mut transport = None;
+        let mut control = PassControl {
+            transport: &mut transport,
+            stop: None,
+        };
+        let capture = |state: &BridgeState,
+                       routes: &mut RouteCache,
+                       notes: &mut NoteLog,
+                       control: &mut PassControl<'_>| {
+            capture_headless_replies(
+                state,
+                &manager,
+                DrainOptions::default(),
+                routes,
+                notes,
+                control,
+            )
+            .expect("capture headless replies");
+        };
+        let count = |state: &BridgeState| {
+            state.inspect_request(&key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .len()
+        };
+        let bodies = |state: &BridgeState| {
+            state.inspect_request(&key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .iter()
+                .map(|r| r["body"].as_str().unwrap_or("?").to_owned())
+                .collect::<Vec<_>>()
+        };
+        // Block 1 alone.
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_001>\nfirst reply body\n</CHAT_REPLY_001>"}),
+            )
+            .expect("append1");
+        capture(&state, &mut routes, &mut notes, &mut control);
+        // Blocks 2+3 together in one assistant message.
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_002>\nsecond reply body\n</CHAT_REPLY_002>\n<CHAT_REPLY_003>\nthird reply body\n</CHAT_REPLY_003>"}),
+            )
+            .expect("append2");
+        capture(&state, &mut routes, &mut notes, &mut control);
+        // Block 4 alone, followed by a tool call.
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_004>\nfourth reply body\n</CHAT_REPLY_004>"}),
+            )
+            .expect("append4");
+        writer
+            .append(
+                "tool.started",
+                None,
+                json!({"tool": "Bash", "tool_use_id": "t1"}),
+            )
+            .expect("tool");
+        capture(&state, &mut routes, &mut notes, &mut control);
+        // Block 5 at end of turn.
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_005>\nfifth reply body\n</CHAT_REPLY_005>"}),
+            )
+            .expect("append5");
+        writer
+            .append("turn.completed", None, json!({}))
+            .expect("turn end");
+        capture(&state, &mut routes, &mut notes, &mut control);
+        assert_eq!(count(&state), 5, "bodies={:?}", bodies(&state));
+        // A later capture of the same log adds no duplicate.
+        capture(&state, &mut routes, &mut notes, &mut control);
+        assert_eq!(count(&state), 5);
+        let sent = state.sent_replies(Some(&key), 10, false).expect("sent");
+        for body in [
+            "first reply body",
+            "second reply body",
+            "third reply body",
+            "fourth reply body",
+            "fifth reply body",
+        ] {
+            assert!(sent.contains(body), "{sent}");
+        }
+    }
+
+    #[test]
+    fn sequential_reply_ids_at_once_are_captured_by_the_watch_tick_once() {
+        // Variant A: all five blocks appended before any capture, one capture.
+        let fixture = crate::subagents::tests::Fixture::new();
+        let state = headless_worker_state_with_log(&fixture);
+        let manager = fixture.manager();
+        let key = admitted_worker_message(&state, 1, "one");
+        state
+            .put_delivery_phase(&key, chat_runtime::RequestPhase::Delivered, None)
+            .expect("deliver");
+        let events = crate::headless::events::directory(&manager.agent_directory("worker"));
+        let mut writer =
+            crate::headless::events::EventWriter::open(&events, "worker").expect("event log");
+        writer
+            .append("turn.started", None, json!({"cause": "input"}))
+            .expect("append");
+        let prompt = state.prompt(&key, "").expect("prompt");
+        assert!(prompt.contains("<CHAT_REPLY_001>"), "{prompt}");
+        for (text, kind) in [
+            ("<CHAT_REPLY_001>\nfirst reply body\n</CHAT_REPLY_001>", "assistant.text"),
+            ("<CHAT_REPLY_002>\nsecond reply body\n</CHAT_REPLY_002>\n<CHAT_REPLY_003>\nthird reply body\n</CHAT_REPLY_003>", "assistant.text"),
+            ("<CHAT_REPLY_004>\nfourth reply body\n</CHAT_REPLY_004>", "assistant.text"),
+        ] {
+            writer.append(kind, None, json!({"text": text})).expect("append");
+        }
+        writer
+            .append(
+                "tool.started",
+                None,
+                json!({"tool": "Bash", "tool_use_id": "t1"}),
+            )
+            .expect("tool");
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_005>\nfifth reply body\n</CHAT_REPLY_005>"}),
+            )
+            .expect("append5");
+        writer
+            .append("turn.completed", None, json!({}))
+            .expect("end");
+        let mut routes = RouteCache::from_entries(state.reply_route_entries().expect("routes"));
+        let mut notes = NoteLog::default();
+        let mut transport = None;
+        let mut control = PassControl {
+            transport: &mut transport,
+            stop: None,
+        };
+        let mut watch = HeadlessCaptureWatch::default();
+        let scanned = watch
+            .tick(
+                &state,
+                &manager,
+                DrainOptions::default(),
+                &mut routes,
+                &mut notes,
+                &mut control,
+            )
+            .expect("tick");
+        assert!(scanned);
+        let count = state.inspect_request(&key).expect("inspect")["replies"]
+            .as_array()
+            .expect("replies")
+            .len();
+        assert_eq!(count, 5);
+        // The answered set changed, so one more scan may run; after it settles the
+        // watch is quiet, and nothing duplicates.
+        for _ in 0..3 {
+            if !watch
+                .tick(
+                    &state,
+                    &manager,
+                    DrainOptions::default(),
+                    &mut routes,
+                    &mut notes,
+                    &mut control,
+                )
+                .expect("later tick")
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            state.inspect_request(&key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .len(),
+            5
+        );
+    }
+
+    // #2205 guard: a sequential ID attaches only to the request whose run it continues
+    // (the greatest assigned ID below it), never to an earlier request, and an ID below
+    // every assigned ID is captured for nobody: the watch alarms on it instead.
+    #[test]
+    fn a_sequential_reply_id_attaches_only_to_the_run_it_continues() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let state = headless_worker_state_with_log(&fixture);
+        let manager = fixture.manager();
+        let keys = [
+            admitted_worker_message(&state, 1, "one"),
+            admitted_worker_message(&state, 2, "two"),
+        ];
+        for key in &keys {
+            state
+                .put_delivery_phase(key, chat_runtime::RequestPhase::Delivered, None)
+                .expect("deliver");
+        }
+        let events = crate::headless::events::directory(&manager.agent_directory("worker"));
+        let mut writer =
+            crate::headless::events::EventWriter::open(&events, "worker").expect("event log");
+        assert!(state
+            .prompt(&keys[0], "")
+            .expect("prompt one")
+            .contains("<CHAT_REPLY_001>"));
+        assert!(state
+            .prompt(&keys[1], "")
+            .expect("prompt two")
+            .contains("<CHAT_REPLY_002>"));
+        // 003 continues the second request's run (002, started by its first
+        // block), not the first's.
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_002>\nfor two\n</CHAT_REPLY_002>\n<CHAT_REPLY_003>\nalso for two\n</CHAT_REPLY_003>"}),
+            )
+            .expect("append");
+        let mut routes = RouteCache::from_entries(state.reply_route_entries().expect("routes"));
+        let mut notes = NoteLog::default();
+        let mut transport = None;
+        let mut control = PassControl {
+            transport: &mut transport,
+            stop: None,
+        };
+        capture_headless_replies(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut notes,
+            &mut control,
+        )
+        .expect("capture");
+        let count = |key: &str| {
+            state.inspect_request(key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .len()
+        };
+        assert_eq!(count(&keys[0]), 0);
+        assert_eq!(count(&keys[1]), 2);
+    }
+
+    // #2205 on a TUI target: its transcript is read the same way as a headless
+    // event log, so sequential IDs there are captured; a screen-only sequential
+    // block still matches no request and is reported, never guessed.
+    #[test]
+    fn sequential_reply_ids_in_a_tui_transcript_are_all_captured() {
+        let (state, key, _root) = state_with_request();
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        state
+            .put_delivery_phase(&key, chat_runtime::RequestPhase::Delivered, None)
+            .expect("delivered");
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        assert_eq!(candidate.reply_id, "001");
+        let at = Some(candidate.delivered_at_millis);
+        let blocks = ["first", "second", "third"]
+            .iter()
+            .enumerate()
+            .map(|(index, body)| chat_runtime::TranscriptBlock {
+                identifier: format!("00{}", index + 1),
+                body: (*body).to_owned(),
+                at_millis: at,
+            })
+            .collect();
+        let state = state.with_transcript_replies(Box::new(HeldBlocks(blocks)));
+        let capture = state.capture_snapshot("").expect("captured");
+        assert_eq!(capture.replies.len(), 1, "{capture:?}");
+        assert_eq!(capture.replies[0].1, vec![1, 2, 3], "{capture:?}");
+        // Again: no duplicates.
+        let capture = state.capture_snapshot("").expect("captured again");
+        assert!(capture.replies.is_empty(), "{capture:?}");
+        // Screen-only: reported as matching no request, not captured.
+        let (state, key, _root) = state_with_request();
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        state
+            .put_delivery_phase(&key, chat_runtime::RequestPhase::Delivered, None)
+            .expect("delivered");
+        let rendered = "<CHAT_REPLY_002>\nsecond\n</CHAT_REPLY_002>\n";
+        let capture = state.capture_snapshot(rendered).expect("screen capture");
+        assert!(capture.replies.is_empty(), "{capture:?}");
+        assert_eq!(capture.unknown_ids, ["002"], "{capture:?}");
+    }
+
+    // #2205 alarm: an answered request's later printed-but-unsent block, and a block no
+    // request can be named for, are capture misses past the grace, so health degrades.
+    #[test]
+    fn a_printed_but_unsent_block_past_the_grace_alarms_even_after_a_first_reply() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let state = headless_worker_state_with_log(&fixture);
+        let manager = fixture.manager();
+        let key = admitted_worker_message(&state, 1, "one");
+        state
+            .put_delivery_phase(&key, chat_runtime::RequestPhase::Delivered, None)
+            .expect("deliver");
+        let events = crate::headless::events::directory(&manager.agent_directory("worker"));
+        let mut writer =
+            crate::headless::events::EventWriter::open(&events, "worker").expect("event log");
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_001>\nfirst\n</CHAT_REPLY_001>\n<CHAT_REPLY_002>\nnever stored\n</CHAT_REPLY_002>"}),
+            )
+            .expect("append");
+        // Store only the first reply, as the bridge did before the fix, by submitting it
+        // directly; the second block stays printed but unsent.
+        state
+            .submit_reply(&key, "001", "first")
+            .expect("store first");
+        let _ = state.transcript_blocks();
+        let now = chat_runtime::unix_millis() + 3 * 60_000;
+        let unsent = state
+            .printed_unsent_blocks(now, reply_source::CAPTURE_MISS_GRACE)
+            .expect("printed unsent");
+        assert_eq!(unsent.len(), 1, "{unsent:?}");
+        assert_eq!(unsent[0].key, key);
+        assert_eq!(unsent[0].reply_id, "002");
+        // Within the grace, and once stored, it is no miss.
+        assert!(state
+            .printed_unsent_blocks(
+                chat_runtime::unix_millis(),
+                reply_source::CAPTURE_MISS_GRACE
+            )
+            .expect("young")
+            .is_empty());
+        // Once a capture stores it, it is no miss.
+        let mut routes = RouteCache::from_entries(state.reply_route_entries().expect("routes"));
+        let mut notes = NoteLog::default();
+        let mut transport = None;
+        let mut control = PassControl {
+            transport: &mut transport,
+            stop: None,
+        };
+        capture_headless_replies(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut notes,
+            &mut control,
+        )
+        .expect("capture");
+        assert!(state
+            .printed_unsent_blocks(now, reply_source::CAPTURE_MISS_GRACE)
+            .expect("stored")
+            .is_empty());
+    }
+
     #[test]
     fn a_headless_block_already_in_the_log_is_captured_once_its_request_is_delivered() {
         // #1974 re-review: a fast reply lands in the log before its request is marked

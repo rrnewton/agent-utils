@@ -100,6 +100,16 @@ pub(crate) fn find_misses(
         .collect()
 }
 
+/// The `told` map's key for `miss`: its request key, or, for a block no request can be
+/// named for (#2205), its reply ID, so two such blocks are told separately.
+fn told_key(miss: &Miss) -> String {
+    if miss.key.is_empty() {
+        format!("unattributed:{}", miss.reply_id)
+    } else {
+        miss.key.clone()
+    }
+}
+
 /// Store a capture miss's transcript block as its request's reply, with a warning line, so the
 /// service posts it (#2420 C4). Returns whether it was stored; logged either way.
 fn post_missed_block(
@@ -253,11 +263,34 @@ impl ReplySourceWatch {
                 return;
             }
         };
-        let misses = find_misses(&candidates, &state.transcript_blocks(), now, self.grace);
+        let mut misses = find_misses(&candidates, &state.transcript_blocks(), now, self.grace);
+        // Printed but never stored, for answered requests too and under IDs no request
+        // can be named for (#2205): `find_misses` only sees unanswered candidates, so a
+        // request whose first reply landed hid every later block from this watch.
+        match state.printed_unsent_blocks(now, self.grace) {
+            Ok(unsent) => {
+                for entry in unsent {
+                    let miss = Miss {
+                        key: entry.key,
+                        reply_id: entry.reply_id,
+                        block_at_millis: entry.block_at_millis,
+                    };
+                    if !misses
+                        .iter()
+                        .any(|held| held.key == miss.key && held.reply_id == miss.reply_id)
+                    {
+                        misses.push(miss);
+                    }
+                }
+            }
+            Err(error) => service_log(format_args!(
+                "agentctl: printed-but-unsent check skipped: {error}"
+            )),
+        }
         // A miss answered since, by `chat reply` or a later capture, is no longer one; nor is a
         // refused screen table whose request has been answered.
         self.told.retain(|key, told| match told.kind {
-            Kind::Uncaptured => misses.iter().any(|miss| miss.key == *key),
+            Kind::Uncaptured => misses.iter().any(|miss| told_key(miss) == *key),
             // Told once; the posted reply answers its request, so the entry is kept, never
             // dropped and told again (#2420 C3).
             Kind::ScreenTable => true,
@@ -302,37 +335,61 @@ impl ReplySourceWatch {
         }
         let blocks = state.transcript_blocks();
         for miss in &misses {
-            if self.told.contains_key(&miss.key) {
+            if self.told.contains_key(&told_key(miss)) {
                 continue;
             }
             // The block is the coordinator's own reply: it is posted from the transcript with a
             // warning line, never left unsent until the coordinator resends it (#2420 C4,
             // owner decision: warning at most, never hold). Only when it cannot be stored are
-            // the owner and the coordinator told, as before.
-            if post_missed_block(state, miss, &blocks, now) {
+            // the owner and the coordinator told, as before. A block no request can be named
+            // for (#2205) has no request to post to, so it is only told.
+            if !miss.key.is_empty() && post_missed_block(state, miss, &blocks, now) {
                 continue;
             }
-            let line = format!(
-                "the coordinator's transcript has held a reply block for reply ID {} (request \
-                 {}) since {}, but the bridge captured no reply to it",
-                miss.reply_id,
-                miss.key.get(..12).unwrap_or(&miss.key),
-                chat_runtime::utc_timestamp(miss.block_at_millis)
-            );
+            let line = if miss.key.is_empty() {
+                format!(
+                    "the coordinator's transcript has held a reply block for reply ID {} \
+                     since {}, but no request can be named for that ID and the bridge \
+                     captured no reply to it",
+                    miss.reply_id,
+                    chat_runtime::utc_timestamp(miss.block_at_millis)
+                )
+            } else {
+                format!(
+                    "the coordinator's transcript has held a reply block for reply ID {} (request \
+                     {}) since {}, but the bridge captured no reply to it",
+                    miss.reply_id,
+                    miss.key.get(..12).unwrap_or(&miss.key),
+                    chat_runtime::utc_timestamp(miss.block_at_millis)
+                )
+            };
             service_log(format_args!("agentctl: CAPTURE MISS: {line}"));
-            owner.push(format!(
-                "[chat-bridge WARNING] {agent} wrote a reply to your message (reply ID {}) {} min \
-                 ago, but the bridge did not capture it, so it was not posted. {agent} has been \
-                 asked to send it again.",
-                miss.reply_id,
-                now.saturating_sub(miss.block_at_millis) / 60_000
-            ));
+            owner.push(if miss.key.is_empty() {
+                format!(
+                    "[chat-bridge WARNING] {agent} wrote a reply (reply ID {}) {} min ago, but \
+                     no request can be named for that ID and the bridge did not capture it, so \
+                     it was not posted.",
+                    miss.reply_id,
+                    now.saturating_sub(miss.block_at_millis) / 60_000
+                )
+            } else {
+                format!(
+                    "[chat-bridge WARNING] {agent} wrote a reply to your message (reply ID {}) {} min \
+                     ago, but the bridge did not capture it, so it was not posted. {agent} has been \
+                     asked to send it again.",
+                    miss.reply_id,
+                    now.saturating_sub(miss.block_at_millis) / 60_000
+                )
+            });
             self.told.insert(
-                miss.key.clone(),
+                told_key(miss),
                 Told {
                     miss: miss.clone(),
                     kind: Kind::Uncaptured,
-                    coordinator: false,
+                    // No request can be named for an unattributed ID: the owner is
+                    // told above, and there is no request to prompt the coordinator
+                    // about (#2205).
+                    coordinator: miss.key.is_empty(),
                     tried_at_millis: None,
                     attempts: 0,
                 },

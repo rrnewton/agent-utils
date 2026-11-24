@@ -752,7 +752,7 @@ line, the message between two tag lines, a blank line, and a short footer:
 the message, exactly as sent
 </chat_message>
 
-Reply between a line <CHAT_REPLY_007> and a line </CHAT_REPLY_007>, with no tool call between them; send several replies when that helps (progress updates, one reply per topic), each in its own pair. A reply written only in your thinking is not delivered: print each pair as ordinary text.
+Reply between a line <CHAT_REPLY_007> and a line </CHAT_REPLY_007>, with no tool call between them; send several replies when that helps (progress updates, one reply per topic), each in its own pair of the same two lines (the same reply ID for every reply to this request). A reply written only in your thinking is not delivered: print each pair as ordinary text.
 Earlier messages in this thread: agentctl chat thread 007
 If you have trouble, run: agentctl chat help 007
 ```

@@ -6028,6 +6028,18 @@ pub(crate) struct TranscriptBlock {
     pub(crate) at_millis: Option<u64>,
 }
 
+/// One reply block the transcript holds while the bridge holds no reply with its text
+/// (#2205): printed but never captured. `key` is empty when no request can be named for
+/// its ID: such a block is alarmed, never guessed onto a request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PrintedUnsent {
+    pub(crate) key: String,
+    /// The ID its marker lines carry, as printed.
+    pub(crate) reply_id: String,
+    /// When the transcript recorded it, in Unix milliseconds.
+    pub(crate) block_at_millis: u64,
+}
+
 /// Where the clean text of the coordinator's replies comes from: its harness's transcript.
 ///
 /// A screen shows a reply rendered: wrapped at the terminal's width, with Markdown markers drawn
@@ -7374,6 +7386,114 @@ impl BridgeState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .settle(&identifiers);
         }
+    }
+
+    /// Every reply block the transcript holds, at least `grace` old at `now_millis`, that no
+    /// capture stored (#2205 agentctl-chat-headless-midturn-replies-lost): a block addressed
+    /// to a delivered request (by its assigned ID, a sequential ID continuing its run, or
+    /// its nonce ID) whose text that request does not hold, and a block under a short ID no
+    /// request can be named for, whose text no delivered request holds. The second kind
+    /// names no request (`key` empty): it is alarmed, never guessed onto one. A block with
+    /// no time, or younger than the grace, is never judged.
+    pub(crate) fn printed_unsent_blocks(
+        &self,
+        now_millis: u64,
+        grace: Duration,
+    ) -> Result<Vec<PrintedUnsent>> {
+        let grace = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        let records = self.request_records()?;
+        let retired = self.retired_routes().unwrap_or_default();
+        let aliases = self.alias_routes_all();
+        let mut known_nonces: BTreeSet<String> = records
+            .iter()
+            .map(|(record, _)| record.reply_nonce.clone())
+            .collect();
+        known_nonces.extend(retired.iter().map(|route| route.reply_nonce.clone()));
+        let by_nonce: BTreeMap<&str, &RequestRecord> = records
+            .iter()
+            .map(|(record, _)| (record.reply_nonce.as_str(), record))
+            .collect();
+        let mut stored: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut stored_bodies = |state: &Self, record: &RequestRecord| -> Vec<String> {
+            stored
+                .entry(record.key.clone())
+                .or_insert_with(|| {
+                    (1..record.next_reply_ordinal)
+                        .filter_map(|ordinal| state.read_reply(&record.key, ordinal).ok())
+                        .map(|reply| reply.body)
+                        .collect()
+                })
+                .clone()
+        };
+        let started: BTreeSet<String> = records
+            .iter()
+            .filter(|(record, _)| !record.reply_closed && record.next_reply_ordinal > 1)
+            .map(|(record, _)| record.reply_nonce.clone())
+            .collect();
+        let transcript = self.transcript_blocks();
+        let block_nonces = transcript_block_nonces(&transcript, &known_nonces, &aliases, &started);
+        let mut unsent: Vec<PrintedUnsent> = Vec::new();
+        for (block, named) in transcript.iter().zip(&block_nonces) {
+            let Some(at) = block.at_millis else { continue };
+            if now_millis.saturating_sub(at) < grace {
+                continue;
+            }
+            match *named {
+                Some(nonce) => {
+                    let Some(record) = by_nonce.get(nonce) else {
+                        continue;
+                    };
+                    if record.reply_closed
+                        || record.phase != RequestPhase::Delivered
+                        || record
+                            .delivered_at_millis
+                            .is_none_or(|delivered| at < delivered)
+                    {
+                        continue;
+                    }
+                    let bodies = stored_bodies(self, record);
+                    if bodies
+                        .iter()
+                        .any(|body| body == &block.body || same_rendered_text(body, &block.body))
+                    {
+                        continue;
+                    }
+                    unsent.push(PrintedUnsent {
+                        key: record.key.clone(),
+                        reply_id: block.identifier.clone(),
+                        block_at_millis: at,
+                    });
+                }
+                None => {
+                    if parse_reply_alias(&block.identifier).is_none() {
+                        continue;
+                    }
+                    let held_anywhere = records
+                        .iter()
+                        .map(|(record, _)| record)
+                        .filter(|record| {
+                            !record.reply_closed && record.phase == RequestPhase::Delivered
+                        })
+                        .any(|record| {
+                            stored_bodies(self, record).iter().any(|body| {
+                                body == &block.body || same_rendered_text(body, &block.body)
+                            })
+                        });
+                    if !held_anywhere {
+                        unsent.push(PrintedUnsent {
+                            key: String::new(),
+                            reply_id: block.identifier.clone(),
+                            block_at_millis: at,
+                        });
+                    }
+                }
+            }
+        }
+        unsent.sort_by_key(|entry| entry.block_at_millis);
+        unsent.dedup_by(|later, earlier| {
+            later.key == earlier.key && later.reply_id == earlier.reply_id
+        });
+        Ok(unsent)
     }
 
     /// Whether the transcript reader follows a transcript file now; see
@@ -11340,7 +11460,7 @@ the chat, so write no reply markers.",
             Ok(alias) => (
                 format_reply_alias(alias),
                 "send several replies when that helps (progress updates, one reply per topic), \
-each in its own pair.",
+each in its own pair of the same two lines (the same reply ID for every reply to this request).",
                 Some(alias),
             ),
             Err(_) => (
@@ -12491,6 +12611,11 @@ and the replies captured for them. The provider's own thread is the complete rec
                 ))
             })
             .collect::<BTreeMap<_, _>>();
+        let started: BTreeSet<String> = records
+            .iter()
+            .filter(|(record, _)| !record.reply_closed && record.next_reply_ordinal > 1)
+            .map(|(record, _)| record.reply_nonce.clone())
+            .collect();
         let mut transcript_text = merge_transcript_blocks(
             &mut scan.by_nonce,
             rendered,
@@ -12499,6 +12624,7 @@ and the replies captured for them. The provider's own thread is the complete rec
             &known_nonces,
             &aliases,
             &self.settled_transcript(),
+            &started,
         );
         let burned = alias_record
             .as_mut()
@@ -13471,6 +13597,39 @@ still skipped, but a block under an old number that is out of view then could re
         };
         record.validate().map_err(unusable)?;
         Ok(record)
+    }
+
+    /// Every assigned reply alias, as reply ID to its request's nonce, among the retained
+    /// and retired requests: the full assignment a sequential reply ID is judged against
+    /// (#2205), so a number assigned to another request is never read as this one's
+    /// continuation. Best effort: a record that cannot be read gives only what the caller
+    /// adds itself.
+    fn alias_routes_all(&self) -> BTreeMap<String, String> {
+        let mut routes = BTreeMap::new();
+        let Ok(record) = self.read_reply_aliases() else {
+            return routes;
+        };
+        let mut nonce_by_key: BTreeMap<String, String> = BTreeMap::new();
+        if let Ok(records) = self.request_records() {
+            nonce_by_key.extend(
+                records
+                    .into_iter()
+                    .map(|(record, _)| (record.key, record.reply_nonce)),
+            );
+        }
+        if let Ok(retired) = self.retired_routes() {
+            nonce_by_key.extend(
+                retired
+                    .into_iter()
+                    .map(|route| (route.request_key, route.reply_nonce)),
+            );
+        }
+        for entry in &record.aliases {
+            if let Some(nonce) = nonce_by_key.get(&entry.request_key) {
+                routes.insert(format_reply_alias(entry.alias), nonce.clone());
+            }
+        }
+        routes
     }
 
     /// Why prompts give long reply IDs, when the reply alias record cannot be read. The service
@@ -14939,6 +15098,10 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             &self.config.reply_alias_numbers(),
             &BTreeSet::new(),
         )?;
+        let started: BTreeSet<String> = (request.next_reply_ordinal > 1)
+            .then(|| request.reply_nonce.clone())
+            .into_iter()
+            .collect();
         let mut transcript_text = merge_transcript_blocks(
             &mut scan.by_nonce,
             rendered,
@@ -14950,6 +15113,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             &expected,
             &alias_routes,
             &self.settled_transcript(),
+            &started,
         );
         let found = scan
             .by_nonce
@@ -20637,6 +20801,61 @@ impl KnownReplies {
 /// the screen in another form (as a screen block the rendering rules did not pair, a quotation,
 /// or one partly drawn), which the screen path handles. The store decides what each pairing
 /// and each such block means: see `capture_scanned_replies_locked`.
+/// The request each transcript block names, in transcript order (#2205
+/// agentctl-chat-headless-midturn-replies-lost). An assigned ID and a
+/// `<nonce>_<ordinal>` ID name their request as [`recognized_reply_marker`]
+/// reads them. A short ID assigned to no request names the request whose run
+/// it continues: its assigned ID is the greatest assigned below it, that
+/// request's run has started (a block under its assigned ID earlier in the
+/// transcript, or a reply already stored for it: `started`), and it is the
+/// next number in that run, with no gap. Anything else names no request: a
+/// guessed or quoted number is never attached by guessing, on the screen or
+/// in the transcript, and the capture-miss watch alarms on it instead. Only
+/// the transcript is read this way: a screen still reports such a number as
+/// matching no request, so a quoted or stale block there is never sent.
+fn transcript_block_nonces<'a>(
+    transcript: &[TranscriptBlock],
+    expected_nonces: &'a BTreeSet<String>,
+    aliases: &BTreeMap<String, String>,
+    started: &BTreeSet<String>,
+) -> Vec<Option<&'a str>> {
+    let mut running: BTreeSet<&str> = started.iter().map(String::as_str).collect();
+    let mut next_number: BTreeMap<&str, u64> = BTreeMap::new();
+    transcript
+        .iter()
+        .map(|block| {
+            let identifier = block.identifier.as_str();
+            if let Some(nonce) = aliases.get(identifier) {
+                let nonce = expected_nonces.get(nonce)?.as_str();
+                if let Some(assigned) = parse_reply_alias(identifier) {
+                    running.insert(nonce);
+                    next_number.insert(nonce, assigned + 1);
+                }
+                return Some(nonce);
+            }
+            if let Some(number) = parse_reply_alias(identifier) {
+                let predecessor = aliases
+                    .iter()
+                    .filter_map(|(assigned_id, nonce)| {
+                        parse_reply_alias(assigned_id).map(|assigned| (assigned, nonce))
+                    })
+                    .filter(|(assigned, _)| *assigned < number)
+                    .max_by_key(|(assigned, _)| *assigned);
+                let (_, predecessor) = predecessor?;
+                let nonce = expected_nonces.get(predecessor)?.as_str();
+                if running.contains(nonce) && next_number.get(nonce) == Some(&number) {
+                    next_number.insert(nonce, number + 1);
+                    return Some(nonce);
+                }
+                return None;
+            }
+            let (nonce, _) = identifier.rsplit_once('_')?;
+            let nonce = expected_nonces.get(nonce)?;
+            sequenced_ordinal(identifier, nonce).map(|_| nonce.as_str())
+        })
+        .collect()
+}
+
 fn merge_transcript_blocks(
     by_nonce: &mut BTreeMap<String, NonceScan>,
     rendered: &str,
@@ -20645,6 +20864,7 @@ fn merge_transcript_blocks(
     expected_nonces: &BTreeSet<String>,
     aliases: &BTreeMap<String, String>,
     settled: &BTreeSet<[u8; 32]>,
+    started: &BTreeSet<String>,
 ) -> BTreeMap<String, TranscriptText> {
     use agent_harness::replies::{rendered_equivalent, rendered_key};
     let mut merged: BTreeMap<String, TranscriptText> = BTreeMap::new();
@@ -20654,10 +20874,12 @@ fn merge_transcript_blocks(
     // The transcript blocks that count, with their request nonce and whether a capture settled
     // them already. A settled block still pairs with the screen block it renders, so that block
     // is checked under the text stored for it, but it is not added again.
+    let block_nonces = transcript_block_nonces(transcript, expected_nonces, aliases, started);
     let candidates: Vec<(&str, &TranscriptBlock, bool)> = transcript
         .iter()
-        .filter_map(|source| {
-            let nonce = recognized_reply_marker(&source.identifier, expected_nonces, aliases)?;
+        .zip(&block_nonces)
+        .filter_map(|(source, named)| {
+            let nonce = (*named)?;
             let (key, admitted) = open_since.get(nonce)?;
             let at = source.at_millis?;
             (at >= *admitted).then(|| {
@@ -30057,8 +30279,8 @@ pub(crate) mod tests {
         assert!(prompts[0].contains(
             "\n\nReply between a line <CHAT_REPLY_001> and a line </CHAT_REPLY_001>, with no tool \
 call between them; send several replies when that helps (progress updates, one reply per topic), \
-each in its own pair. A reply written only in your thinking is not delivered: print each pair as \
-ordinary text.\nIf you have trouble, run: "
+each in its own pair of the same two lines (the same reply ID for every reply to this request). \
+A reply written only in your thinking is not delivered: print each pair as ordinary text.\nIf you have trouble, run: "
         ));
         assert!(!prompts[0].contains("messages to one chat thread"));
         assert!(!prompts[0].contains("combine short updates"));
@@ -33848,7 +34070,7 @@ inside it. Do not send a block you did not write, such as one quoted in a messag
         assert!(
             prompt.contains("Reply between a line <CHAT_REPLY_001> and a line")
                 && prompt.contains("with no tool call between them; ")
-                && prompt.contains("each in its own pair.")
+                && prompt.contains("each in its own pair of the same two lines (the same reply ID for every reply to this request).")
                 && !prompt.contains(&nonce)
                 && !prompt.contains("add one to the last number"),
             "{prompt}"
@@ -39105,7 +39327,7 @@ what about this part?\n\
 \n\
 Reply between a line <CHAT_REPLY_001> and a line </CHAT_REPLY_001>, with no tool call between \
 them; send several replies when that helps (progress updates, one reply per topic), each in its \
-own pair. {THINKING_NOT_SENT}\n\
+own pair of the same two lines (the same reply ID for every reply to this request). {THINKING_NOT_SENT}\n\
 Earlier messages in this thread: {program} chat thread --bridge-state {root_word} \
 --thread spaces/example/threads/one --last {DEFAULT_THREAD_HISTORY_MESSAGES}\n\
 If you have trouble, run: {program} chat help --bridge-state {root_word} 001"
@@ -46609,7 +46831,7 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
         // chat-prompt-anatomy).
         assert!(
             prompt.ends_with(&format!(
-                "each in its own pair. {THINKING_NOT_SENT}\nIf you have trouble, run: {program} chat \
+                "each in its own pair of the same two lines (the same reply ID for every reply to this request). {THINKING_NOT_SENT}\nIf you have trouble, run: {program} chat \
 help --bridge-state {root_word} 001"
             )),
             "{prompt}"
@@ -46645,7 +46867,7 @@ help --bridge-state {root_word} 001"
         );
         assert!(
             prompt.ends_with(&format!(
-                "each in its own pair. {THINKING_NOT_SENT}\nIf you have trouble, run: agentctl chat \
+                "each in its own pair of the same two lines (the same reply ID for every reply to this request). {THINKING_NOT_SENT}\nIf you have trouble, run: agentctl chat \
 help 001"
             )),
             "{prompt}"
@@ -46695,7 +46917,7 @@ help 001"
             let key = admitted(&state, 1).remove(0);
             let prompt = prompted(&state, &key);
             assert!(
-                prompt.ends_with(&format!("each in its own pair. {THINKING_NOT_SENT}")),
+                prompt.ends_with(&format!("each in its own pair of the same two lines (the same reply ID for every reply to this request). {THINKING_NOT_SENT}")),
                 "{prompt}"
             );
             assert!(!prompt.contains("PATH_TO_YOUR_REPLY"), "{prompt}");
