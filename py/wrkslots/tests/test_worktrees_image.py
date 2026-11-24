@@ -457,6 +457,11 @@ def test_validate_mount_fence_refuses_when_the_unmount_fails(
     failing = _FakeMounts(fail_umount=True)
     monkeypatch.setattr(worktreesimage, "_run", failing.run)
     monkeypatch.setattr(worktreesimage, "_sleep", lambda seconds: None)
+    # Hermetic (#2182): the busy retry scans holders; never read the
+    # host's real /proc for a fake mount table.
+    monkeypatch.setattr(
+        worktreesimage, "scan_mount_holders", lambda target, **_kw: []
+    )
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 777)
     monkeypatch.setattr(
         slotimage,
@@ -494,6 +499,10 @@ def test_remove_refuses_when_the_bind_unmount_fails_and_a_retry_finishes(
     failing = _FakeMounts(fail_umount=True)
     monkeypatch.setattr(worktreesimage, "_run", failing.run)
     monkeypatch.setattr(worktreesimage, "_sleep", lambda seconds: None)
+    # Hermetic (#2182): as above, the busy retry must not scan /proc.
+    monkeypatch.setattr(
+        worktreesimage, "scan_mount_holders", lambda target, **_kw: []
+    )
     with pytest.raises(OSError):
         cli._remove_slot_directory(config, slot_path)
     # Nothing was dropped: slot, subvolume and record are all still there.
@@ -709,8 +718,11 @@ def test_unmount_busy_clears_on_a_bounded_retry(
     monkeypatch.setattr(worktreesimage, "_run", busy.run)
     monkeypatch.setattr(slotimage, "mount_table", lambda: [_bind_entry(target)])
     waits: list[float] = []
+    # Hermetic (#2182): judge holders from an empty fake process tree.
+    proc = tmp_path / "proc"
+    proc.mkdir()
 
-    worktreesimage.unmount_bind(target, sleeper=waits.append)
+    worktreesimage.unmount_bind(target, sleeper=waits.append, proc_root=proc)
     assert busy.umounts == 3
     # No holder exists, so each re-check wait ends on its first rescan.
     assert len(waits) == 2
