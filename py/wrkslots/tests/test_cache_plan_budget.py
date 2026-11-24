@@ -264,14 +264,14 @@ def test_walk_that_outlasts_its_wall_share_stops_listing(
     _chain(root, 30)
     ticks = iter(range(1_000))
     monkeypatch.setattr(
-        cli, "time", types.SimpleNamespace(monotonic=lambda: float(next(ticks)))
+        cli, "_process_cpu_seconds", lambda: float(next(ticks))
     )
     budget = cli._CachePlanBudget(cli._AuditWorkBudget(1_000), 4.0, 8.0, spent=1.0)
     with _counted_listings(monkeypatch) as listed:
         with pytest.raises(cli._CachePlanExhausted) as refused:
             cli._expand_cache_globs(root, ("ignored/**/target",), budget)
     assert str(refused.value) == (
-        "cache planning exhausted this subject's fixed wall allowance of 8 "
+        "cache planning exhausted this subject's CPU work budget of 8 "
         "seconds; no cache total can be published within this allowance"
     )
     # The walk starts at tick 0 and reads one tick per listing: the checks at
@@ -292,7 +292,7 @@ def test_expired_wall_share_refuses_before_any_listing_or_git(
             raise AssertionError("Git ran after the planning allowance expired")
 
     expired = (
-        "cache planning exhausted this subject's fixed wall allowance of 2.5 "
+        "cache planning exhausted this subject's CPU work budget of 2.5 "
         "seconds; no cache total can be published within this allowance"
     )
     with _counted_listings(monkeypatch) as listed:
@@ -497,8 +497,8 @@ def test_planning_total_bounds_every_subject_and_says_so(
     for slot in ("a-deep", "b-cheap"):
         assert rows[slot]["cache_status"] == "error", rows[slot]
         assert rows[slot]["cache_error"] == (
-            "cache planning exhausted the audit's total planning allowance of 1e-06 "
-            "seconds before this subject's fixed wall allowance of 1000 seconds; no "
+            "cache planning exhausted the audit's total planning CPU allowance of 1e-06 "
+            "seconds before this subject's CPU work budget of 1000 seconds; no "
             "cache total can be published within this allowance"
         )
 

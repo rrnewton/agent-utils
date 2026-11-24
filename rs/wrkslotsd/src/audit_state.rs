@@ -677,6 +677,47 @@ fn fmt_g(value: f64) -> String {
 }
 
 #[cfg(test)]
+mod census_budget_tests {
+    use super::{process_cpu_seconds, wall_backstop_seconds, CensusBudget};
+
+    fn budget(cpu_elapsed: f64, wall_elapsed: f64) -> CensusBudget {
+        CensusBudget {
+            cpu_limit: 5.0,
+            wall_limit: wall_backstop_seconds(5.0),
+            cpu_started: process_cpu_seconds() - cpu_elapsed,
+            wall_started: std::time::Instant::now()
+                - std::time::Duration::from_secs_f64(wall_elapsed),
+        }
+    }
+
+    #[test]
+    fn wall_beyond_old_budget_under_cpu_budget_does_not_expire() {
+        // Wall past the old 5-second wall budget, CPU under: no expiry.
+        assert_eq!(budget(2.0, 10.0).expired(), None);
+    }
+
+    #[test]
+    fn cpu_over_budget_names_cpu_budget() {
+        let over = budget(6.0, 1.0);
+        assert_eq!(over.expired(), Some("cpu"));
+        let text = over.timeout_text("traversal");
+        assert!(text.contains("CPU work budget of 5 seconds"), "{text}");
+        assert!(text.contains("CPU 6.0 seconds"), "{text}");
+    }
+
+    #[test]
+    fn wall_past_backstop_names_hang_backstop() {
+        let over = budget(1.0, 400.0);
+        assert_eq!(over.expired(), Some("wall"));
+        let text = over.timeout_text("traversal");
+        assert!(
+            text.contains("wall-clock hang backstop of 300 seconds"),
+            "{text}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod fmt_g_tests {
     use super::fmt_g;
 
@@ -717,15 +758,15 @@ impl PlanBudget {
         if self.spent + walking >= self.seconds {
             if self.seconds < self.wall_total && self.plan_total.is_finite() {
                 return Err(format!(
-                    "cache planning exhausted the audit's total planning allowance of {} \
-                     seconds before this subject's fixed wall allowance of {} seconds; \
+                    "cache planning exhausted the audit's total planning CPU allowance of {} \
+                     seconds before this subject's CPU work budget of {} seconds; \
                      no cache total can be published within this allowance",
                     fmt_g(self.plan_total),
                     fmt_g(self.wall_total)
                 ));
             }
             return Err(format!(
-                "cache planning exhausted this subject's fixed wall allowance of {} \
+                "cache planning exhausted this subject's CPU work budget of {} \
                  seconds; no cache total can be published within this allowance",
                 fmt_g(self.wall_total)
             ));
@@ -758,9 +799,9 @@ fn expand_cache_globs(
     globs: &[String],
     budget: &mut PlanBudget,
 ) -> Result<Vec<Vec<PathBuf>>> {
-    let started = std::time::Instant::now();
+    let started = process_cpu_seconds();
     let outcome = expand_cache_globs_walk(checkout_path, globs, budget, started);
-    budget.spent += started.elapsed().as_secs_f64();
+    budget.spent += process_cpu_seconds() - started;
     outcome
 }
 
@@ -773,7 +814,7 @@ fn expand_cache_globs_walk(
     checkout_path: &Path,
     globs: &[String],
     budget: &mut PlanBudget,
-    started: std::time::Instant,
+    started: f64,
 ) -> Result<Vec<Vec<PathBuf>>> {
     use std::collections::BTreeSet;
     let parts: Vec<Vec<String>> = globs.iter().map(|item| glob_parts(item)).collect();
@@ -807,7 +848,7 @@ fn expand_cache_globs_walk(
         {
             continue;
         }
-        budget.debit(started.elapsed().as_secs_f64())?;
+        budget.debit(process_cpu_seconds() - started)?;
         let Ok(listing) = std::fs::read_dir(&directory) else {
             continue;
         };
@@ -1659,10 +1700,11 @@ fn nested_git_run(
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
     let started = std::time::Instant::now();
+    let cpu_before = process_cpu_seconds();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            budget.spent_seconds += started.elapsed().as_secs_f64();
+            budget.spent_seconds += process_cpu_seconds() - cpu_before;
             return Err(refuse(format!("cannot execute Git: {error}")));
         }
     };
@@ -1683,12 +1725,15 @@ fn nested_git_run(
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
-                if started.elapsed().as_secs_f64() >= seconds {
+                let live = live_pid_cpu_seconds(child.id()).unwrap_or(0.0);
+                let cpu_elapsed = process_cpu_seconds() - cpu_before + live;
+                let wall_elapsed = started.elapsed().as_secs_f64();
+                if cpu_elapsed >= seconds || wall_elapsed >= wall_backstop_seconds(seconds) {
                     let _ = child.kill();
                     let _ = child.wait();
-                    budget.spent_seconds += started.elapsed().as_secs_f64();
+                    budget.spent_seconds += process_cpu_seconds() - cpu_before;
                     return Err(refuse(format!(
-                        "git {} did not finish within {} seconds",
+                        "git {} did not finish within {} CPU seconds",
                         args_text.join(" "),
                         fmt_g(seconds)
                     )));
@@ -1698,7 +1743,7 @@ fn nested_git_run(
             Err(error) => break Err(error),
         }
     };
-    budget.spent_seconds += started.elapsed().as_secs_f64();
+    budget.spent_seconds += process_cpu_seconds() - cpu_before;
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
     match status {
@@ -2223,7 +2268,7 @@ enum NestedJudgment {
 fn judge_audited_nested(
     root: &Path,
     relatives: &[String],
-    deadline: std::time::Instant,
+    deadline: CensusBudget,
 ) -> NestedJudgment {
     let mut dotgits: Vec<PathBuf> = relatives
         .iter()
@@ -2253,19 +2298,17 @@ fn judge_audited_nested(
     if dotgits.is_empty() {
         return NestedJudgment::Clean;
     }
-    let remaining = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .as_secs_f64();
+    let remaining = (deadline.cpu_limit - deadline.cpu_elapsed()).max(0.0);
     let mut budget = NestedGitBudget {
         total_seconds: remaining.min(900.0),
         spent_seconds: 0.0,
     };
     for dotgit in &dotgits {
-        if std::time::Instant::now() >= deadline {
+        if deadline.expired().is_some() {
             return NestedJudgment::TimedOut;
         }
         if let Err(error) = judge_nested_git(dotgit, root, &mut budget) {
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired().is_some() {
                 return NestedJudgment::TimedOut;
             }
             return NestedJudgment::Refused(error);
@@ -2886,15 +2929,113 @@ fn open_absolute_dir(path: &Path, label: &str) -> Result<std::fs::File> {
     Ok(current)
 }
 
-/// A census failure: refusal text, or the wall allowance expired.
-enum CensusFault {
-    Refuse(String),
-    Timeout,
+/// Clock ticks per second for /proc stat CPU fields.
+fn clock_ticks_per_second() -> f64 {
+    std::fs::read_to_string("/proc/self/stat")
+        .map(|_| 100.0)
+        .unwrap_or(100.0)
 }
 
-fn check_deadline(deadline: std::time::Instant) -> std::result::Result<(), CensusFault> {
-    if std::time::Instant::now() >= deadline {
-        return Err(CensusFault::Timeout);
+/// CPU ticks (utime + stime, plus children for self) from one stat text.
+fn stat_cpu_ticks(text: &str, include_children: bool) -> Option<i64> {
+    let fields: Vec<&str> = text.rsplit(')').next()?.split_whitespace().collect();
+    let own: i64 =
+        fields.get(11)?.parse::<i64>().ok()? + fields.get(12)?.parse::<i64>().ok()?;
+    if !include_children {
+        return Some(own);
+    }
+    let children: i64 =
+        fields.get(13)?.parse::<i64>().ok()? + fields.get(14)?.parse::<i64>().ok()?;
+    Some(own + children)
+}
+
+/// Own CPU plus reaped children (user + system) in seconds (#2219).
+fn process_cpu_seconds() -> f64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0.0;
+    };
+    let Some(ticks) = stat_cpu_ticks(&text, true) else {
+        return 0.0;
+    };
+    ticks as f64 / clock_ticks_per_second()
+}
+
+/// Live CPU (user + system) of one running process, if readable.
+fn live_pid_cpu_seconds(pid: u32) -> Option<f64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let ticks = stat_cpu_ticks(&text, false)?;
+    Some(ticks as f64 / clock_ticks_per_second())
+}
+
+fn wall_backstop_seconds(cpu_limit: f64) -> f64 {
+    (10.0 * cpu_limit).max(300.0)
+}
+
+/// Cache-census CPU work budget plus wall hang backstop (#2219).
+#[derive(Clone, Copy)]
+struct CensusBudget {
+    cpu_limit: f64,
+    wall_limit: f64,
+    cpu_started: f64,
+    wall_started: std::time::Instant,
+}
+
+impl CensusBudget {
+    fn start(cpu_seconds: f64) -> Self {
+        Self {
+            cpu_limit: cpu_seconds,
+            wall_limit: wall_backstop_seconds(cpu_seconds),
+            cpu_started: process_cpu_seconds(),
+            wall_started: std::time::Instant::now(),
+        }
+    }
+
+    fn cpu_elapsed(&self) -> f64 {
+        (process_cpu_seconds() - self.cpu_started).max(0.0)
+    }
+
+    fn wall_elapsed(&self) -> f64 {
+        self.wall_started.elapsed().as_secs_f64()
+    }
+
+    fn expired(&self) -> Option<&'static str> {
+        if self.cpu_elapsed() >= self.cpu_limit {
+            Some("cpu")
+        } else if self.wall_elapsed() >= self.wall_limit {
+            Some("wall")
+        } else {
+            None
+        }
+    }
+
+    fn timeout_text(&self, operation: &str) -> String {
+        if self.expired() == Some("wall") {
+            format!(
+                "cache census {operation} exceeded its wall-clock hang backstop of {} seconds (CPU {:.1} seconds, wall {:.1} seconds)",
+                fmt_g(self.wall_limit),
+                self.cpu_elapsed(),
+                self.wall_elapsed()
+            )
+        } else {
+            format!(
+                "cache census {operation} exceeded its CPU work budget of {} seconds (CPU {:.1} seconds, wall {:.1} seconds)",
+                fmt_g(self.cpu_limit),
+                self.cpu_elapsed(),
+                self.wall_elapsed()
+            )
+        }
+    }
+}
+
+/// A census failure: refusal text, or the budget expired.
+enum CensusFault {
+    Refuse(String),
+    Timeout(String),
+}
+
+fn check_deadline(deadline: CensusBudget) -> std::result::Result<(), CensusFault> {
+    if deadline.expired().is_some() {
+        return Err(CensusFault::Timeout(deadline.timeout_text("traversal")));
     }
     Ok(())
 }
@@ -2927,7 +3068,7 @@ fn open_cache_relative(
     cache: &CacheRoot,
     root_identity: &[i64; 5],
     relative: &str,
-    deadline: std::time::Instant,
+    deadline: CensusBudget,
 ) -> std::result::Result<(std::fs::File, std::fs::Metadata, i64), CensusFault> {
     use std::os::unix::fs::MetadataExt as _;
     let relative_path = Path::new(relative);
@@ -3220,13 +3361,11 @@ fn validate_root_record(
     value: &serde_json::Map<String, Value>,
     cache: &CacheRoot,
     identity: &[i64; 5],
-    deadline: std::time::Instant,
+    deadline: CensusBudget,
 ) -> std::result::Result<serde_json::Map<String, Value>, StoredRoot> {
     let refuse_deadline = || -> std::result::Result<(), StoredRoot> {
-        if std::time::Instant::now() >= deadline {
-            return Err(StoredRoot::Refuse(
-                "cache census root validation exhausted the fixed wall allowance".to_string(),
-            ));
+        if deadline.expired().is_some() {
+            return Err(StoredRoot::Refuse(deadline.timeout_text("root validation")));
         }
         Ok(())
     };
@@ -3465,7 +3604,7 @@ fn finalize_of(root: &serde_json::Map<String, Value>, field: &str) -> i64 {
 fn judge_verified_nested(
     cache: &CacheRoot,
     root: &serde_json::Map<String, Value>,
-    deadline: std::time::Instant,
+    deadline: CensusBudget,
 ) -> std::result::Result<Option<String>, CensusFault> {
     if !cache.validation_complete {
         return Ok(None);
@@ -3489,7 +3628,9 @@ fn judge_verified_nested(
     match judge_audited_nested(&cache.path, &relatives, deadline) {
         NestedJudgment::Clean => Ok(None),
         NestedJudgment::Refused(error) => Ok(Some(error)),
-        NestedJudgment::TimedOut => Err(CensusFault::Timeout),
+        NestedJudgment::TimedOut => Err(CensusFault::Timeout(
+            deadline.timeout_text("nested-Git judgment"),
+        )),
     }
 }
 
@@ -3541,18 +3682,17 @@ fn census_bound(
             }
         }
     }
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs_f64(request.wall_seconds);
+    let deadline = CensusBudget::start(request.wall_seconds);
     let mut budget = WorkBudget {
         limit: request.work_limit,
         consumed: 0,
     };
-    let wall = request.wall_seconds;
-    let binding_expired = format!(
-        "cache census root binding exhausted the fixed wall allowance of {} seconds; \
-         no cache total can be published within this allowance",
-        fmt_g(wall)
-    );
+    let binding_expired = |deadline: CensusBudget| -> String {
+        format!(
+            "{}; no cache total can be published within this allowance",
+            deadline.timeout_text("root binding")
+        )
+    };
     let mut subject_errors: BTreeMap<String, String> = subjects
         .iter()
         .filter_map(|subject| {
@@ -3586,21 +3726,18 @@ fn census_bound(
         sorted.sort_by(|a, b| a.path.to_string_lossy().cmp(&b.path.to_string_lossy()));
         let keys = root_keys.entry(subject_key.to_string()).or_default();
         for cache in &sorted {
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired().is_some() {
                 subject_errors
                     .entry(subject_key.to_string())
-                    .or_insert_with(|| binding_expired.clone());
+                    .or_insert_with(|| binding_expired(deadline));
                 break;
             }
             let identity = match bind_root_identity(cache, mounts, deadline) {
                 Ok(identity) => identity,
-                Err(CensusFault::Timeout) => {
+                Err(CensusFault::Timeout(message)) => {
                     subject_errors
                         .entry(subject_key.to_string())
-                        .or_insert_with(|| {
-                            "cache census root binding exceeded the fixed wall allowance"
-                                .to_string()
-                        });
+                        .or_insert(message);
                     break;
                 }
                 Err(CensusFault::Refuse(error)) => {
@@ -3610,10 +3747,10 @@ fn census_bound(
                     continue;
                 }
             };
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired().is_some() {
                 subject_errors
                     .entry(subject_key.to_string())
-                    .or_insert_with(|| binding_expired.clone());
+                    .or_insert_with(|| binding_expired(deadline));
                 break;
             }
             if let Some(obsolete) =
@@ -3643,10 +3780,10 @@ fn census_bound(
                 },
                 None => new_root_record(cache, &identity),
             };
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired().is_some() {
                 subject_errors
                     .entry(subject_key.to_string())
-                    .or_insert_with(|| binding_expired.clone());
+                    .or_insert_with(|| binding_expired(deadline));
                 break;
             }
             keys.push(key.clone());
@@ -3724,7 +3861,7 @@ fn census_bound(
         }
         match outcome {
             Ok(()) => {}
-            Err(CensusFault::Timeout) => {
+            Err(CensusFault::Timeout(message)) => {
                 if finalize {
                     record.insert("status".to_string(), Value::String("partial".to_string()));
                     if let Some(item) = root_items.get_mut(key) {
@@ -3737,9 +3874,7 @@ fn census_bound(
                     root_results.insert(
                         key.to_string(),
                         CacheMeasurement::error(format!(
-                            "cache census traversal exhausted the fixed wall allowance of {} seconds; \
-                             no cache total can be published within this allowance",
-                            fmt_g(wall)
+                            "{message}; no cache total can be published within this allowance"
                         )),
                     );
                 }
@@ -3766,7 +3901,7 @@ fn census_bound(
     let mut next_subject: Option<String> = ordered.first().cloned();
     let mut attempted: BTreeSet<String> = BTreeSet::new();
     for (index, subject_key) in ordered.iter().enumerate() {
-        if budget.remaining() <= 0 || std::time::Instant::now() >= deadline {
+        if budget.remaining() <= 0 || deadline.expired().is_some() {
             break;
         }
         next_subject = Some(ordered[(index + 1) % ordered.len()].clone());
@@ -3882,7 +4017,7 @@ fn census_bound(
             root_results
                 .get(key)
                 .is_some_and(|result| result.status == "complete")
-        }) && std::time::Instant::now() < deadline;
+        }) && deadline.expired().is_none();
         if !completed {
             // Even roots which passed are only staged until this
             // subject's whole sweep passes together.
@@ -3912,9 +4047,8 @@ fn census_bound(
                 subject_errors.insert(
                     subject_key.clone(),
                     format!(
-                        "fresh cache finalization exceeded the fixed wall allowance of {} seconds; \
-                         no cache total can be published within this allowance",
-                        fmt_g(wall)
+                        "{}; no cache total can be published within this allowance",
+                        deadline.timeout_text("fresh cache finalization")
                     ),
                 );
             } else {
@@ -4057,7 +4191,7 @@ fn cache_census(
 fn bind_root_identity(
     cache: &CacheRoot,
     mounts: &[(i64, PathBuf)],
-    deadline: std::time::Instant,
+    deadline: CensusBudget,
 ) -> std::result::Result<Option<[i64; 5]>, CensusFault> {
     check_deadline(deadline)?;
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -4066,17 +4200,28 @@ fn bind_root_identity(
     std::thread::spawn(move || {
         let _ = sender.send(bind_root_identity_direct(&cache, &mounts));
     });
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    match receiver.recv_timeout(remaining) {
-        Ok(Ok(identity)) => {
-            check_deadline(deadline)?;
-            Ok(identity)
+    loop {
+        if deadline.expired().is_some() {
+            return Err(CensusFault::Timeout(
+                deadline.timeout_text("root binding"),
+            ));
         }
-        Ok(Err(error)) => Err(CensusFault::Refuse(error)),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(CensusFault::Timeout),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(CensusFault::Refuse(
-            "cache census root-binding worker failed".to_string(),
-        )),
+        let remaining_wall = (deadline.wall_limit - deadline.wall_elapsed()).max(0.0);
+        match receiver.recv_timeout(std::time::Duration::from_secs_f64(
+            remaining_wall.min(0.05),
+        )) {
+            Ok(Ok(identity)) => {
+                check_deadline(deadline)?;
+                return Ok(identity);
+            }
+            Ok(Err(error)) => return Err(CensusFault::Refuse(error)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(CensusFault::Refuse(
+                    "cache census root-binding worker failed".to_string(),
+                ))
+            }
+        }
     }
 }
 
@@ -4227,14 +4372,14 @@ fn resume_root(
     identity: &[i64; 5],
     root: &mut serde_json::Map<String, Value>,
     budget: &mut WorkBudget,
-    deadline: std::time::Instant,
+    deadline: CensusBudget,
     finalize: bool,
 ) -> std::result::Result<bool, CensusFault> {
     use std::os::unix::ffi::OsStrExt as _;
     check_deadline(deadline)?;
     while budget.remaining() > 0 {
-        if std::time::Instant::now() >= deadline {
-            return Err(CensusFault::Timeout);
+        if deadline.expired().is_some() {
+            return Err(CensusFault::Timeout(deadline.timeout_text("traversal")));
         }
         let phase = root
             .get("phase")
@@ -4524,8 +4669,10 @@ fn resume_root(
                 let mut stream = DirStream::open(&dir, cursor, label)?;
                 let mut complete = false;
                 while budget.remaining() > 0 {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(CensusFault::Timeout);
+                    if deadline.expired().is_some() {
+                        return Err(CensusFault::Timeout(
+                            deadline.timeout_text("traversal"),
+                        ));
                     }
                     let Some((name, next_cursor)) = stream.next_entry()? else {
                         complete = true;
@@ -6536,7 +6683,7 @@ fn cache_size_unknown_reason(status: Option<&str>, error: Option<&str>) -> Optio
         }
         let option = if error.contains("directory listings") || error.contains("work units") {
             "--cache-work-limit"
-        } else if error.contains("total planning allowance") {
+        } else if error.contains("total planning") {
             "--cache-plan-total-seconds"
         } else {
             "--cache-wall-seconds"

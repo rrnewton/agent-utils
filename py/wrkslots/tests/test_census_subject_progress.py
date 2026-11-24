@@ -378,11 +378,11 @@ def _install_final_stat_clock(monkeypatch: pytest.MonkeyPatch) -> FinalStatClock
         root: dict[str, object],
         *,
         budget: cli._AuditWorkBudget,
-        deadline: float,
+        deadline: cli._CensusBudget,
         finalize: bool = True,
     ) -> bool:
         clock.finalizing = finalize and root["phase"] == "finalize"
-        clock.deadline = deadline
+        clock.deadline = deadline.cpu_started + deadline.cpu_limit
         try:
             return original_resume(
                 cache,
@@ -419,12 +419,13 @@ def _install_final_stat_clock(monkeypatch: pytest.MonkeyPatch) -> FinalStatClock
 
     monkeypatch.setattr(cli, "_resume_audit_cache_root", resume)
     monkeypatch.setattr(os, "stat", observe_stat)
-    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(cli, "_process_cpu_seconds", clock.monotonic)
+    monkeypatch.setattr(cli, "_wall_now", lambda: 0.0)
     return clock
 
 
 @pytest.mark.parametrize("expire_at", (2, 3))
-def test_full_finalization_wall_expiry_is_terminal_and_retry_is_fresh(
+def test_full_finalization_cpu_expiry_is_terminal_and_retry_is_fresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expire_at: int
 ) -> None:
     fixture = _fixture(tmp_path, {"subject": (1, 1, 1)})
@@ -436,7 +437,7 @@ def test_full_finalization_wall_expiry_is_terminal_and_retry_is_fresh(
 
     assert measured["subject"].status == "error"
     assert measured["subject"].error is not None
-    assert "fixed wall allowance of 5 seconds" in measured["subject"].error
+    assert "CPU work budget of 5 seconds" in measured["subject"].error
     assert counters["entries_finalized"] == expire_at
     assert counters["directories_finalized"] == expire_at
     assert counters["work_consumed"] == expire_at * 2
@@ -500,31 +501,36 @@ def test_interrupted_opportunistic_sweep_retains_staging_but_no_completion(
         assert counters["directories_finalized"] == 3
 
 
-def test_root_binding_remains_inside_the_unchanged_wall_allowance(
+def test_root_binding_remains_inside_the_unchanged_cpu_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fixture = _fixture(tmp_path, {"subject": (1, 1, 1), "empty": ()})
     original_identity = cli._audit_cache_root_identity
-    now = 0.0
+    cpu_now = [0.0]
     bindings = 0
 
     def slow_identity(
-        config: cli.Config, cache: cli.CacheDirectory, *, deadline: float | None = None
+        config: cli.Config,
+        cache: cli.CacheDirectory,
+        *,
+        deadline: cli._CensusBudget | None = None,
     ) -> tuple[int, int, int, int, int] | None:
-        nonlocal now, bindings
+        nonlocal bindings
         identity = original_identity(config, cache, deadline=deadline)
-        now += 2.0
+        cpu_now[0] += 2.0
         bindings += 1
         return identity
 
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(cli, "_process_cpu_seconds", lambda: cpu_now[0])
+    monkeypatch.setattr(cli, "_wall_now", lambda: 0.0)
     monkeypatch.setattr(cli, "_audit_cache_root_identity", slow_identity)
 
     for _ in range(2):
+        cpu_now[0] = 0.0
         measured, counters = fixture.run(100000)
         assert measured["subject"].status == "error"
         assert measured["subject"].bytes is None
-        assert "root binding exhausted the fixed wall allowance of 5 seconds" in (
+        assert "root binding exceeded its CPU work budget of 5 seconds" in (
             measured["subject"].error or ""
         )
         assert counters["work_consumed"] == 0

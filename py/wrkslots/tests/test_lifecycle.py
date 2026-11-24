@@ -64378,15 +64378,21 @@ def test_item_budget_scales_with_salvage_units() -> None:
     )
 
 
-def test_item_budget_refusal_names_the_phase() -> None:
+def test_item_budget_refusal_names_the_phase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """#954: a budget refusal names the phase in progress when it ran out."""
 
+    cpu = [100.0]
+    monkeypatch.setattr(wrkslots, "_process_cpu_seconds", lambda: cpu[0])
+    monkeypatch.setattr(wrkslots, "_wall_now", lambda: 0.0)
     context = wrkslots._AgentRemoveBatchContext({}, item_seconds=0.01)
     with wrkslots._agent_batch_item_deadline(context):
         wrkslots._set_item_phase("salvage")
-        time.sleep(0.05)
+        cpu[0] += 1.0
         with pytest.raises(wrkslots.Refusal) as caught:
             wrkslots._item_seconds_left("a git command")
+    assert "CPU work budget" in str(caught.value)
     assert "(budget phase when it ran out: salvage)" in str(caught.value)
 
 

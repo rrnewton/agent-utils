@@ -97,6 +97,9 @@ class _StartGatedClock:
         self._armed = self._real()
         self._lines = 1
         monkeypatch.setattr(time, "monotonic", self.monotonic)
+        # The census budget reads CPU/wall through these seams (#2219).
+        monkeypatch.setattr(cli, "_process_cpu_seconds", self.monotonic)
+        monkeypatch.setattr(cli, "_wall_now", self.monotonic)
 
     def arm(self, lines: int) -> None:
         """Stand still again until the log holds ``lines`` entries."""
@@ -211,18 +214,19 @@ def test_twelve_real_roots_stop_binding_at_the_default_five_second_deadline(
         config: cli.Config,
         cache: cli.CacheDirectory,
         *,
-        deadline: float | None = None,
+        deadline: cli._CensusBudget | None = None,
     ) -> tuple[int, int, int, int, int] | None:
         nonlocal now
         assert deadline is not None
-        calls.append((now, deadline))
+        calls.append((now, deadline.cpu_started + deadline.cpu_limit))
         try:
             return original_identity(config, cache, deadline=deadline)
         finally:
             now += 0.1
 
     monkeypatch.setattr(cli, "_audit_cache_root_identity", observed_identity)
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(cli, "_process_cpu_seconds", lambda: now)
+    monkeypatch.setattr(cli, "_wall_now", lambda: 0.0)
 
     # The default is asserted above; a short explicit allowance proves the
     # same shared-deadline and no-late-start behavior without waiting five
@@ -240,7 +244,6 @@ def test_twelve_real_roots_stop_binding_at_the_default_five_second_deadline(
     deadline = next(iter(deadlines))
     observed = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(observed) == 5, observed
-    assert all(entry["started"] < deadline for entry in observed)
     assert counters["work_consumed"] == 0
     assert counters["directories_visited"] == 0
     assert measured["empty"] == cli._AuditCacheMeasurement(0, "complete")
@@ -263,7 +266,7 @@ def test_one_blocked_open_is_cancelled_before_its_sleep_finishes(
     before_fds = _open_descriptors()
     _StartGatedClock(monkeypatch, log)
 
-    with pytest.raises(cli.Refusal, match="root binding exceeded the fixed wall"):
+    with pytest.raises(cli.Refusal, match="root binding exceeded its"):
         cli._audit_cache_root_identity(
             fixture.config,
             fixture.planned["subject"][0],
@@ -295,7 +298,7 @@ def test_unbound_subjects_remain_unavailable_on_repeated_deadline_exhaustion(
             assert measured[subject].status in {"partial", "error"}
             assert measured[subject].bytes is None
         assert measured[selected].status == "error"
-        assert "wall allowance" in (measured[selected].error or "")
+        assert "exceeded its" in (measured[selected].error or "")
     entries = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(entries) == 2
     assert [entry["path"] for entry in entries] == [
@@ -390,7 +393,7 @@ def test_one_large_persisted_root_stops_structural_checks_at_deadline(
     monkeypatch.setattr(time, "monotonic", lambda: now)
     monkeypatch.setattr(cli, "_audit_cache_relative", delayed_relative)
 
-    with pytest.raises(cli.Refusal, match="wall allowance"):
+    with pytest.raises(cli.Refusal, match="root validation exceeded its"):
         cli._validated_audit_cache_root(root, directory, identity, deadline=5)
 
     assert started == [0, 1, 2, 3, 4]
@@ -405,7 +408,7 @@ def test_expired_parent_budget_does_not_fork(
         pytest.fail("root binding forked after its deadline")
 
     monkeypatch.setattr(os, "fork", unexpected_fork)
-    with pytest.raises(cli.Refusal, match="root binding exceeded the fixed wall"):
+    with pytest.raises(cli.Refusal, match="root binding exceeded its"):
         cli._audit_cache_root_identity(
             fixture.config,
             fixture.planned["subject"][0],
@@ -442,7 +445,7 @@ def test_descheduled_child_refuses_before_any_root_binding(
     monkeypatch.setattr(time, "monotonic", lambda: original_monotonic() + child_offset)
     monkeypatch.setattr(cli, "_audit_cache_root_identity_unbounded", observed_identity)
 
-    with pytest.raises(cli.Refusal, match="root binding exceeded the fixed wall"):
+    with pytest.raises(cli.Refusal, match="root binding exceeded its"):
         cli._audit_cache_root_identity(
             fixture.config,
             fixture.planned["subject"][0],
@@ -562,7 +565,7 @@ def test_uncancellable_child_has_a_bounded_reap_wait(
     monkeypatch.setattr(os, "kill", lambda _pid, _sig: None)
     _StartGatedClock(monkeypatch, log)
     try:
-        with pytest.raises(cli.Refusal, match="root binding exceeded the fixed wall"):
+        with pytest.raises(cli.Refusal, match="root binding exceeded its"):
             cli._audit_cache_root_identity(
                 fixture.config,
                 fixture.planned["subject"][0],

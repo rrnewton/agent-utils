@@ -52,6 +52,41 @@ from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, 
 from wrkslots import __version__, eden, imagecmd, sandbox, slotimage, sockdiag, worktreesimage, yamlconfig
 
 VERSION = __version__
+
+# Injectable clocks for work budgets (#2219). Production reads the real
+# clocks; deterministic tests replace these two functions with fakes.
+def _wall_now() -> float:
+    return time.monotonic()
+
+
+def _process_cpu_seconds() -> float:
+    """Own CPU plus reaped children (user + system)."""
+
+    own = resource.getrusage(resource.RUSAGE_SELF)
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime
+
+
+def _live_pid_cpu_seconds(pid: int) -> float | None:
+    """Live CPU (user + system) of one running process, if readable."""
+
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(
+            encoding="utf-8", errors="surrogateescape"
+        )
+        fields = text.rsplit(")", 1)[1].split()
+        ticks = int(fields[11]) + int(fields[12])
+    except (OSError, ValueError, IndexError):
+        return None
+    return ticks / os.sysconf("SC_CLK_TCK")
+
+
+def _wall_backstop_seconds(cpu_limit: float) -> float:
+    """Generous wall hang backstop for a CPU work budget (#2219)."""
+
+    return max(10.0 * cpu_limit, 300.0)
+
+
 SCHEMA = 2
 HANDOFF_SIDECAR_LEGACY_SCHEMA = 1
 HANDOFF_SIDECAR_SCHEMA = 2
@@ -19418,22 +19453,34 @@ def _git_config_quoted(value: str, what: str) -> bytes:
 
 @dataclasses.dataclass
 class _ItemDeadline:
-    """The pre-deletion budget of one remove-agent-batch item.
+    """The pre-deletion budget of one remove-agent-batch item (#2219).
 
-    See _AGENT_REMOVE_BATCH_ITEM_SECONDS.  ``state`` is ``active`` while the
-    budget bounds work, ``paused`` across a stretch that must not be
-    interrupted, and ``ended`` once deletion may begin.
+    ``seconds`` is the CPU work budget (own CPU plus waited children);
+    ``wall_seconds`` is the separate wall-clock hang backstop.  ``state``
+    is ``active`` while the budget bounds work, ``paused`` across a stretch
+    that must not be interrupted (both clocks keep running), and ``ended``
+    once deletion may begin.  ``started_at``/``wall_started`` keep wall
+    elapsed for the ``seconds_before_deletion`` report field.
     """
 
     seconds: float
     started_at: float
+    cpu_started: float = 0.0
+    wall_started: float = 0.0
+    wall_seconds: float = 0.0
     state: str = "active"
     seconds_before_deletion: float | None = None
     phase: str = "pre-deletion checks"
 
     @property
     def expires_at(self) -> float:
-        return self.started_at + self.seconds
+        return self.wall_started + self.wall_seconds
+
+    def cpu_elapsed(self) -> float:
+        return max(0.0, _process_cpu_seconds() - self.cpu_started)
+
+    def wall_elapsed(self) -> float:
+        return max(0.0, _wall_now() - self.wall_started)
 
 
 # Set only while one remove-agent-batch item holds the registry lock.
@@ -19844,32 +19891,86 @@ def _set_item_phase(phase: str) -> None:
         deadline.phase = phase
 
 
+def _new_item_deadline(seconds: float) -> _ItemDeadline:
+    wall = _wall_now()
+    return _ItemDeadline(
+        seconds,
+        wall,
+        cpu_started=_process_cpu_seconds(),
+        wall_started=wall,
+        wall_seconds=_wall_backstop_seconds(seconds),
+    )
+
+
 def _item_budget_refusal(what: str) -> Refusal:
     deadline = _ITEM_DEADLINE.get()
     seconds = _AGENT_REMOVE_BATCH_ITEM_SECONDS if deadline is None else deadline.seconds
     phase = "pre-deletion checks" if deadline is None else deadline.phase
+    measured = ""
+    if deadline is not None:
+        measured = (
+            f" (CPU {deadline.cpu_elapsed():.1f} seconds, "
+            f"wall {deadline.wall_elapsed():.1f} seconds)"
+        )
     return Refusal(
-        f"this remove-agent-batch item used its {seconds:g}-second budget for work "
-        f"before deletion at {what}; nothing in the slot was deleted and the slot "
-        "was kept; retry it later, or remove it alone with 'wrkslots remove "
+        f"this remove-agent-batch item used its {seconds:g}-second CPU work "
+        f"budget for work before deletion at {what}{measured}; nothing in the "
+        "slot was deleted and the slot was kept; retry it later, or remove it "
+        "alone with 'wrkslots remove --no-lock-budget', which has no such "
+        f"budget (budget phase when it ran out: {phase})"
+    )
+
+
+def _item_backstop_refusal(what: str) -> Refusal:
+    deadline = _ITEM_DEADLINE.get()
+    seconds = _AGENT_REMOVE_BATCH_ITEM_SECONDS if deadline is None else deadline.seconds
+    wall = _wall_backstop_seconds(seconds) if deadline is None else deadline.wall_seconds
+    phase = "pre-deletion checks" if deadline is None else deadline.phase
+    measured = ""
+    if deadline is not None:
+        measured = (
+            f" (CPU {deadline.cpu_elapsed():.1f} seconds, "
+            f"wall {deadline.wall_elapsed():.1f} seconds)"
+        )
+    return Refusal(
+        f"this remove-agent-batch item exceeded its {wall:g}-second "
+        f"wall-clock hang backstop before deletion at {what}{measured}; "
+        "nothing in the slot was deleted and the slot was kept; retry it "
+        "later, or remove it alone with 'wrkslots remove "
         "--no-lock-budget', which has no such budget "
         f"(budget phase when it ran out: {phase})"
     )
 
 
 def _item_seconds_left(what: str) -> float | None:
-    """Return the item budget left for ``what``, or None when no budget applies.
+    """CPU seconds left for ``what``, or None when no budget applies (#2219).
 
-    Raises Refusal when the budget of the current remove-agent-batch item is
-    already spent.
+    Raises the CPU refusal when the work budget is spent and the backstop
+    refusal when the wall hang backstop is spent.
     """
 
     deadline = _ITEM_DEADLINE.get()
     if deadline is None or deadline.state != "active":
         return None
-    remaining = deadline.expires_at - time.monotonic()
+    if deadline.wall_elapsed() >= deadline.wall_seconds:
+        raise _item_backstop_refusal(what)
+    remaining = deadline.seconds - deadline.cpu_elapsed()
     if remaining <= 0:
         raise _item_budget_refusal(what)
+    return remaining
+
+
+def _item_wall_seconds_left(what: str) -> float | None:
+    """Wall-backstop seconds left for ``what`` (#2219)."""
+
+    deadline = _ITEM_DEADLINE.get()
+    if deadline is None or deadline.state != "active":
+        return None
+    if deadline.cpu_elapsed() >= deadline.seconds:
+        raise _item_budget_refusal(what)
+    remaining = deadline.wall_seconds - deadline.wall_elapsed()
+    if remaining <= 0:
+        raise _item_backstop_refusal(what)
     return remaining
 
 
@@ -19895,7 +19996,7 @@ def _end_item_deadline() -> None:
         return
     if deadline.state == "active":
         _item_seconds_left("the first deletion")
-    deadline.seconds_before_deletion = time.monotonic() - deadline.started_at
+    deadline.seconds_before_deletion = _wall_now() - deadline.wall_started
     deadline.state = "ended"
 
 
@@ -20003,21 +20104,105 @@ def _communicate_within(
     seconds: float,
     what: str,
     timeout_refusal: Refusal | None,
+    cpu_refusal: Refusal | None = None,
 ) -> tuple[_Stream, _Stream]:
-    """Communicate with ``process`` for at most ``seconds``, as
-    _run_within_item_budget describes."""
+    """Communicate within a CPU work budget plus a wall bound (#2219).
+
+    With ``timeout_refusal`` set, ``seconds`` is this command's own wall
+    bound (for example a network timeout, which stays on wall time); the
+    item CPU budget still applies.  Otherwise ``seconds`` is CPU seconds
+    for this command and the wall bound is the hang backstop.  A running
+    child's CPU is sampled live from /proc, since reaped-children CPU
+    only appears after it exits.
+    """
+
+    item = _ITEM_DEADLINE.get()
+    item_active = item if item is not None and item.state == "active" else None
+    start_cpu = _process_cpu_seconds()
+    start_wall = _wall_now()
+    if timeout_refusal is not None:
+        wall_allowance = max(0.0, seconds)
+        cpu_allowance: float | None = None
+    elif item_active is not None:
+        wall_allowance = max(
+            0.0, item_active.wall_seconds - item_active.wall_elapsed()
+        )
+        cpu_allowance = None
+    else:
+        wall_allowance = _wall_backstop_seconds(max(0.0, seconds))
+        cpu_allowance = max(0.0, seconds)
+    outcome: list[tuple[_Stream, _Stream]] = []
+    failure: list[BaseException] = []
+
+    def collect() -> None:
+        try:
+            outcome.append(process.communicate(data))  # type: ignore[arg-type]
+        except BaseException as exc:
+            failure.append(exc)
+
+    waiter = threading.Thread(target=collect, daemon=True)
+    waiter.start()
+
+    def kill_group() -> None:
+        # The waiter thread owns communicate(); kill by group only.
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGTERM)
+        waiter.join(_AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS)
+        if process.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+            waiter.join(_AGENT_REMOVE_BATCH_REAP_SECONDS)
 
     try:
-        stdout, stderr = process.communicate(data, timeout=max(0.0, seconds))
-    except subprocess.TimeoutExpired:
-        _stop_process_group(process)
-        if timeout_refusal is not None:
-            raise timeout_refusal from None
-        raise _item_budget_refusal(what) from None
+        while waiter.is_alive():
+            waiter.join(0.05)
+            if not waiter.is_alive():
+                break
+            live = _live_pid_cpu_seconds(process.pid) or 0.0
+            if item_active is not None:
+                # cpu_started already includes own delta; live adds child.
+                total = _process_cpu_seconds() - item_active.cpu_started + live
+                if total >= item_active.seconds:
+                    kill_group()
+                    raise (
+                        cpu_refusal
+                        if cpu_refusal is not None
+                        else _item_budget_refusal(what)
+                    ) from None
+            elif cpu_allowance is not None:
+                elapsed = _process_cpu_seconds() - start_cpu + live
+                if elapsed >= cpu_allowance:
+                    kill_group()
+                    raise (
+                        cpu_refusal
+                        if cpu_refusal is not None
+                        else _item_budget_refusal(what)
+                    ) from None
+            if timeout_refusal is None and cpu_allowance is None:
+                # Item-active path: also enforce this command's own CPU
+                # allowance (for example a nested-Git sub-budget).
+                elapsed_cmd = _process_cpu_seconds() - start_cpu + live
+                if elapsed_cmd >= max(0.0, seconds):
+                    kill_group()
+                    raise (
+                        cpu_refusal
+                        if cpu_refusal is not None
+                        else _item_budget_refusal(what)
+                    ) from None
+            if _wall_now() - start_wall >= wall_allowance:
+                kill_group()
+                if timeout_refusal is not None:
+                    raise timeout_refusal from None
+                if item_active is not None:
+                    raise _item_backstop_refusal(what) from None
+                raise _item_budget_refusal(what) from None
     except BaseException:
-        _stop_process_group(process)
+        if process.poll() is None and waiter.is_alive():
+            kill_group()
         raise
-    return stdout, stderr
+    if failure:
+        raise failure[0]
+    return outcome[0]
 
 
 @contextlib.contextmanager
@@ -20038,7 +20223,7 @@ def _agent_batch_item_deadline(
         return
     deadline = agent_batch.active_item_deadline
     if deadline is None:
-        deadline = _ItemDeadline(agent_batch.item_seconds, time.monotonic())
+        deadline = _new_item_deadline(agent_batch.item_seconds)
         agent_batch.active_item_deadline = deadline
     token = _ITEM_DEADLINE.set(deadline)
     try:
@@ -21917,7 +22102,7 @@ def _credential_pacing_deadline(what: str) -> float:
     """Return the monotonic deadline for waiting on a credential slot."""
 
     deadline = time.monotonic() + _CREDENTIAL_PACING_WAIT_SECONDS
-    item_left = _item_seconds_left(what)
+    item_left = _item_wall_seconds_left(what)
     if item_left is not None:
         deadline = min(deadline, time.monotonic() + item_left)
     return deadline
@@ -22162,10 +22347,13 @@ class _GitVcs:
 
         if (timeout_seconds is None) != (timeout_refusal is None):
             raise StateError("a Git timeout needs both its bound and its refusal")
-        seconds = _item_seconds_left(what)
-        if timeout_seconds is not None and (seconds is None or timeout_seconds < seconds):
+        cpu_left = _item_seconds_left(what)
+        wall_left = _item_wall_seconds_left(what)
+        if timeout_seconds is not None and (
+            wall_left is None or timeout_seconds < wall_left
+        ):
             return timeout_seconds, Refusal(str(timeout_refusal))
-        return seconds, None
+        return cpu_left, None
 
     @staticmethod
     def _run_bytes(
@@ -56820,7 +57008,7 @@ def _cache_size_unknown_reason(status: object, error: object) -> str | None:
             return None
         if "directory listings" in error or "work units" in error:
             option = "--cache-work-limit"
-        elif "total planning allowance" in error:
+        elif "total planning" in error:
             option = "--cache-plan-total-seconds"
         else:
             option = "--cache-wall-seconds"
@@ -56856,13 +57044,13 @@ class _CachePlanBudget:
         if self.spent + walking >= self.seconds:
             if self.seconds < self.wall_seconds and math.isfinite(self.total_seconds):
                 raise _CachePlanExhausted(
-                    "cache planning exhausted the audit's total planning allowance of "
-                    f"{self.total_seconds:g} seconds before this subject's fixed wall "
-                    f"allowance of {self.wall_seconds:g} seconds; no cache total can be "
-                    "published within this allowance"
+                    "cache planning exhausted the audit's total planning CPU "
+                    f"allowance of {self.total_seconds:g} seconds before this "
+                    f"subject's CPU work budget of {self.wall_seconds:g} "
+                    "seconds; no cache total can be published within this allowance"
                 )
             raise _CachePlanExhausted(
-                "cache planning exhausted this subject's fixed wall allowance of "
+                "cache planning exhausted this subject's CPU work budget of "
                 f"{self.wall_seconds:g} seconds; no cache total can be published "
                 "within this allowance"
             )
@@ -56902,12 +57090,12 @@ def _expand_cache_globs(
     interrupted.
     """
 
-    started = time.monotonic()
+    started = _process_cpu_seconds()
     try:
         return _expand_cache_globs_walk(root, cache_globs, budget, started)
     finally:
         if budget is not None:
-            budget.spent += time.monotonic() - started
+            budget.spent += _process_cpu_seconds() - started
 
 
 def _expand_cache_globs_walk(
@@ -56943,7 +57131,7 @@ def _expand_cache_globs_walk(
         if all(position == len(parts[index]) for index, position in positions):
             continue
         if budget is not None:
-            budget.debit(time.monotonic() - started)
+            budget.debit(_process_cpu_seconds() - started)
         try:
             with os.scandir(directory) as listing:
                 entries = list(listing)
@@ -57670,9 +57858,7 @@ def _allocated_cache_bytes(
 
 
 def _audit_cpu_seconds() -> float:
-    own = resource.getrusage(resource.RUSAGE_SELF)
-    children = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime
+    return _process_cpu_seconds()
 
 
 @dataclasses.dataclass
@@ -57813,13 +57999,99 @@ def _audit_directory_stream(
             )
 
 
-def _audit_cache_check_deadline(deadline: float | None) -> None:
-    if deadline is not None and time.monotonic() >= deadline:
-        raise _AuditCacheTimeout("cache census traversal exhausted the fixed wall allowance")
+@dataclasses.dataclass
+class _CensusBudget:
+    """Cache-census CPU work budget plus wall hang backstop (#2219)."""
+
+    cpu_limit: float
+    wall_limit: float
+    cpu_started: float
+    wall_started: float
+    fork_elapsed: float = 0.0
+
+    @classmethod
+    def start(cls, cpu_seconds: float) -> "_CensusBudget":
+        return cls(
+            cpu_seconds,
+            _wall_backstop_seconds(cpu_seconds),
+            _process_cpu_seconds(),
+            _wall_now(),
+        )
+
+    def cpu_elapsed(self) -> float:
+        return max(0.0, _process_cpu_seconds() - self.cpu_started)
+
+    def wall_elapsed(self) -> float:
+        return max(0.0, _wall_now() - self.wall_started)
+
+    def expired(self) -> str | None:
+        if self.cpu_elapsed() >= self.cpu_limit:
+            return "cpu"
+        if self.wall_elapsed() >= self.wall_limit:
+            return "wall"
+        return None
+
+    def timeout(self, operation: str) -> "_AuditCacheTimeout":
+        kind = self.expired() or "cpu"
+        if kind == "wall":
+            return _AuditCacheTimeout(
+                f"cache census {operation} exceeded its wall-clock hang "
+                f"backstop of {self.wall_limit:g} seconds "
+                f"(CPU {self.cpu_elapsed():.1f} seconds, "
+                f"wall {self.wall_elapsed():.1f} seconds)",
+                kind="wall",
+            )
+        return _AuditCacheTimeout(
+            f"cache census {operation} exceeded its CPU work budget of "
+            f"{self.cpu_limit:g} seconds "
+            f"(CPU {self.cpu_elapsed():.1f} seconds, "
+            f"wall {self.wall_elapsed():.1f} seconds)",
+            kind="cpu",
+        )
+
+    def check(self, operation: str = "traversal") -> None:
+        if self.expired() is not None:
+            raise self.timeout(operation)
+
+    def forked(self) -> "_CensusBudget":
+        """Copy for a forked worker whose CPU clock restarted at fork."""
+
+        elapsed = self.cpu_elapsed()
+        return _CensusBudget(
+            self.cpu_limit,
+            self.wall_limit,
+            _process_cpu_seconds() - elapsed,
+            self.wall_started,
+            fork_elapsed=elapsed,
+        )
+
+    def adopt_fork(self) -> None:
+        """Re-baseline in the forked child from the parent's elapsed."""
+
+        self.cpu_started = _process_cpu_seconds() - self.fork_elapsed
+
+
+def _coerce_census_budget(
+    deadline: "_CensusBudget | float | None",
+) -> "_CensusBudget | None":
+    """Accept a legacy absolute wall deadline as a dual-limit budget."""
+
+    if deadline is None or isinstance(deadline, _CensusBudget):
+        return deadline
+    remaining = max(0.0, float(deadline) - _wall_now())
+    return _CensusBudget(
+        remaining, remaining, _process_cpu_seconds(), _wall_now()
+    )
+
+
+def _audit_cache_check_deadline(budget: _CensusBudget | None) -> None:
+    budget = _coerce_census_budget(budget)
+    if budget is not None:
+        budget.check("traversal")
 
 
 def _open_absolute_directory_nofollow(
-    path: Path, label: str, *, deadline: float | None = None
+    path: Path, label: str, *, deadline: _CensusBudget | None = None
 ) -> int:
     if not path.is_absolute() or ".." in path.parts:
         raise Refusal(f"{label} must be a canonical absolute directory")
@@ -58329,23 +58601,29 @@ def _audit_cache_root_identity_unbounded(
 class _AuditCacheTimeout(Refusal):
     """The shared execution allowance expired, possibly during a syscall."""
 
+    def __init__(self, message: str, *, kind: str = "cpu") -> None:
+        super().__init__(message)
+        self.kind = kind
+
 
 def _run_audit_cache_worker(
     operation: str,
     work: Callable[[], Mapping[str, object]],
     *,
-    deadline: float,
+    deadline: _CensusBudget | float,
     result_limit: int,
 ) -> Mapping[str, object]:
-    """Bound filesystem execution and its result transfer by one deadline.
+    """Bound filesystem execution and its result transfer by one budget.
 
     No inherited registry or state locks survive in the child. Its private pipe
     carries bounded JSON; a killed or late worker supplies no completion evidence.
     """
 
-    expired = f"cache census {operation} exceeded the fixed wall allowance"
-    if time.monotonic() >= deadline:
-        raise _AuditCacheTimeout(expired)
+    coerced = _coerce_census_budget(deadline)
+    assert coerced is not None
+    deadline = coerced
+    deadline.check(operation)
+    deadline.fork_elapsed = deadline.cpu_elapsed()
     read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
     pid: int | None = None
     pid_fd: int | None = None
@@ -58353,6 +58631,7 @@ def _run_audit_cache_worker(
     try:
         pid = os.fork()
         if pid == 0:
+            deadline.adopt_fork()
             try:
                 # Do not keep a parent's lifecycle lock alive if a filesystem
                 # operation remains uninterruptible after cancellation.
@@ -58366,7 +58645,7 @@ def _run_audit_cache_worker(
                                 raise
                 try:
                     # A descheduled child must not start late work either.
-                    if time.monotonic() >= deadline:
+                    if deadline.expired() is not None:
                         os._exit(2)
                     payload: dict[str, object] = {"value": work()}
                 except _AuditCacheTimeout:
@@ -58385,7 +58664,7 @@ def _run_audit_cache_worker(
                 def flush() -> None:
                     offset = 0
                     while offset < len(buffer):
-                        if time.monotonic() >= deadline:
+                        if deadline.expired() is not None:
                             os._exit(2)
                         written = os.write(write_fd, memoryview(buffer)[offset:])
                         if written <= 0:
@@ -58394,7 +58673,7 @@ def _run_audit_cache_worker(
                     buffer.clear()
 
                 for fragment in encoder.iterencode(payload):
-                    if time.monotonic() >= deadline:
+                    if deadline.expired() is not None:
                         os._exit(2)
                     encoded = fragment.encode("ascii")
                     encoded_size += len(encoded)
@@ -58417,10 +58696,15 @@ def _run_audit_cache_worker(
             selector.register(read_fd, selectors.EVENT_READ, "result")
             selector.register(pid_fd, selectors.EVENT_READ, "exit")
             while not (eof and exited):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise _AuditCacheTimeout(expired)
-                for key, _events in selector.select(remaining):
+                live = _live_pid_cpu_seconds(pid) if pid is not None else None
+                if live is not None and (
+                    deadline.cpu_elapsed() + live >= deadline.cpu_limit
+                ):
+                    raise deadline.timeout(operation)
+                remaining = deadline.wall_limit - deadline.wall_elapsed()
+                if remaining <= 0 or deadline.expired() is not None:
+                    raise deadline.timeout(operation)
+                for key, _events in selector.select(min(remaining, 0.05)):
                     if key.data == "exit":
                         exited = True
                         selector.unregister(pid_fd)
@@ -58434,8 +58718,8 @@ def _run_audit_cache_worker(
                             raise Refusal(f"cache census {operation} result is oversized")
             _waited, status = os.waitpid(pid, 0)
             reaped = True
-        if time.monotonic() >= deadline or status == 2 << 8:
-            raise _AuditCacheTimeout(expired)
+        if deadline.expired() is not None or status == 2 << 8:
+            raise deadline.timeout(operation)
         if status == 3 << 8:
             raise Refusal(f"cache census {operation} result is oversized")
         if status != 0:
@@ -58444,8 +58728,8 @@ def _run_audit_cache_worker(
             packet = json.loads(received)
         except (ValueError, RecursionError) as exc:
             raise Refusal(f"invalid cache census {operation} result") from exc
-        if time.monotonic() >= deadline:
-            raise _AuditCacheTimeout(expired)
+        if deadline.expired() is not None:
+            raise deadline.timeout(operation)
         if not isinstance(packet, dict):
             raise Refusal(f"invalid cache census {operation} result")
         if set(packet) == {"error"} and isinstance(packet["error"], str):
@@ -58481,7 +58765,7 @@ def _audit_cache_root_identity(
     config: Config,
     cache: CacheDirectory,
     *,
-    deadline: float | None = None,
+    deadline: _CensusBudget | None = None,
 ) -> tuple[int, int, int, int, int] | None:
     if deadline is None:
         return _audit_cache_root_identity_unbounded(config, cache)
@@ -58566,13 +58850,15 @@ def _validated_audit_cache_root(
     cache: CacheDirectory,
     identity: Sequence[int],
     *,
-    deadline: float | None = None,
+    deadline: _CensusBudget | None = None,
 ) -> dict[str, object]:
     """Accept persisted progress only when every structural invariant holds."""
 
+    deadline = _coerce_census_budget(deadline)
+
     def check_deadline() -> None:
-        if deadline is not None and time.monotonic() >= deadline:
-            raise Refusal("cache census root validation exhausted the fixed wall allowance")
+        if deadline is not None and deadline.expired() is not None:
+            raise deadline.timeout("root validation")
 
     check_deadline()
     required = {
@@ -58839,7 +59125,7 @@ def _open_audit_cache_child(
     cache: CacheDirectory,
     label: Path,
     *,
-    deadline: float | None = None,
+    deadline: _CensusBudget | None = None,
 ) -> tuple[int, os.stat_result, int]:
     """Open one child and close it on every failure before ownership transfer."""
 
@@ -58867,7 +59153,7 @@ def _open_audit_cache_relative(
     root_identity: Sequence[int],
     relative: str,
     *,
-    deadline: float | None = None,
+    deadline: _CensusBudget | None = None,
 ) -> tuple[int, os.stat_result, int]:
     """Open a descendant through exact checkout and cache-root identities."""
 
@@ -59007,7 +59293,7 @@ def _resume_audit_cache_root(
     root: dict[str, object],
     *,
     budget: _AuditWorkBudget,
-    deadline: float,
+    deadline: _CensusBudget,
     finalize: bool = True,
 ) -> bool:
     """Isolate traversal while retaining work already done on every failure."""
@@ -59122,14 +59408,17 @@ def _resume_audit_cache_root_unbounded(
     root: dict[str, object],
     *,
     budget: _AuditWorkBudget,
-    deadline: float,
+    deadline: _CensusBudget,
     finalize: bool = True,
 ) -> bool:
     """Advance one exact root without turning an incomplete count into zero."""
 
+    coerced = _coerce_census_budget(deadline)
+    assert coerced is not None
+    deadline = coerced
     if cache.nested_git not in {_NESTED_GIT_REFUSE, _NESTED_GIT_VALIDATION_COMPLETE}:
         raise StateError(f"cache census has unknown nested-Git policy {cache.nested_git!r}")
-    while budget.remaining > 0 and time.monotonic() < deadline:
+    while budget.remaining > 0 and deadline.expired() is None:
         phase = _as_str(root.get("phase"), "cache census phase")
         if phase not in {"measure", "verify", "finalize"}:
             raise StateError(f"cache census has invalid phase {phase!r}")
@@ -59387,7 +59676,7 @@ def _resume_audit_cache_root_unbounded(
             with _audit_directory_stream(
                 fd, cursor, str(cache.path / relative)
             ) as next_entry:
-                while budget.remaining > 0 and time.monotonic() < deadline:
+                while budget.remaining > 0 and deadline.expired() is None:
                     item = next_entry()
                     if item is None:
                         complete = True
@@ -59466,7 +59755,7 @@ def _judge_audited_nested_repositories(
     cache: CacheDirectory,
     root: Mapping[str, object],
     *,
-    deadline: float,
+    deadline: _CensusBudget,
 ) -> str | None:
     """Judge a verified validation cache's nested repositories as removal would.
 
@@ -59475,10 +59764,13 @@ def _judge_audited_nested_repositories(
     first), and refuses at the first that is not disposable.  This runs the same
     judgment over the entries the census just verified and finalized, in the
     same order, and returns that refusal's message; None when every one is
-    disposable.  A judgment the wall allowance cuts short is a timeout, never
+    disposable.  A judgment the budget cuts short is a timeout, never
     a verdict.
     """
 
+    coerced = _coerce_census_budget(deadline)
+    assert coerced is not None
+    deadline = coerced
     if cache.nested_git != _NESTED_GIT_VALIDATION_COMPLETE:
         return None
     relatives = sorted(
@@ -59494,7 +59786,10 @@ def _judge_audited_nested_repositories(
         key=lambda relative: Path(relative).parts,
     )
     budget = _NestedGitBudget(
-        min(_NESTED_GIT_REMOVAL_SECONDS, max(0.0, deadline - time.monotonic()))
+        min(
+            _NESTED_GIT_REMOVAL_SECONDS,
+            max(0.0, deadline.cpu_limit - deadline.cpu_elapsed()),
+        )
     )
     for relative in relatives:
         if Path(relative).name != ".git":
@@ -59508,10 +59803,8 @@ def _judge_audited_nested_repositories(
                 validation_complete=True,
             )
         except Refusal as exc:
-            if time.monotonic() >= deadline:
-                raise _AuditCacheTimeout(
-                    "cache census nested-Git judgment exhausted the fixed wall allowance"
-                ) from exc
+            if deadline.expired() is not None:
+                raise deadline.timeout("nested-Git judgment") from exc
             return str(exc)
     return None
 
@@ -59555,7 +59848,7 @@ def _audit_cache_census_bound(
             if isinstance(path, str) and path in planned_paths:
                 roots[key] = value
                 previous_keys_by_path.setdefault(path, []).append(key)
-    deadline = time.monotonic() + wall_seconds
+    deadline = _CensusBudget.start(wall_seconds)
     budget = _AuditWorkBudget(work_limit)
     root_results: dict[str, _AuditCacheMeasurement] = {}
     root_keys: dict[str, list[str]] = {subject: [] for subject in planned}
@@ -59574,11 +59867,11 @@ def _audit_cache_census_bound(
         start = ordered_subjects.index(requested_next)
         ordered_subjects = ordered_subjects[start:] + ordered_subjects[:start]
 
-    binding_expired = (
-        "cache census root binding exhausted the fixed wall allowance "
-        f"of {wall_seconds:g} seconds; no cache total can be published "
-        "within this allowance"
-    )
+    def binding_expired() -> str:
+        return (
+            f"{deadline.timeout('root binding')}; no cache total can be "
+            "published within this allowance"
+        )
 
     def bind_subject(subject: str) -> None:
         # Binding and structural validation belong to this subject's fair turn.
@@ -59586,16 +59879,16 @@ def _audit_cache_census_bound(
         caches = planned[subject]
         subject_keys = root_keys[subject]
         for cache in sorted(caches, key=lambda value: str(value.path)):
-            if time.monotonic() >= deadline:
-                subject_errors.setdefault(subject, binding_expired)
+            if deadline.expired() is not None:
+                subject_errors.setdefault(subject, binding_expired())
                 break
             try:
                 identity = _audit_cache_root_identity(config, cache, deadline=deadline)
             except (OSError, Refusal, StateError) as exc:
                 subject_errors.setdefault(subject, str(exc))
                 continue
-            if time.monotonic() >= deadline:
-                subject_errors.setdefault(subject, binding_expired)
+            if deadline.expired() is not None:
+                subject_errors.setdefault(subject, binding_expired())
                 break
             for obsolete in previous_keys_by_path.pop(str(cache.path), ()):
                 roots.pop(obsolete, None)
@@ -59617,8 +59910,8 @@ def _audit_cache_census_bound(
             except Refusal as exc:
                 subject_errors.setdefault(subject, str(exc))
                 break
-            if time.monotonic() >= deadline:
-                subject_errors.setdefault(subject, binding_expired)
+            if deadline.expired() is not None:
+                subject_errors.setdefault(subject, binding_expired())
                 break
             subject_keys.append(key)
             if root.get("phase") == "finalize" and root.get("status") != "complete":
@@ -59707,9 +60000,8 @@ def _audit_cache_census_bound(
                 roots.pop(key, None)
                 root_results[key] = _AuditCacheMeasurement(
                     None, "error",
-                    "cache census traversal exhausted the fixed wall allowance "
-                    f"of {wall_seconds:g} seconds; no cache total can be published "
-                    "within this allowance",
+                    f"{deadline.timeout('traversal')}; no cache total can be "
+                    "published within this allowance",
                 )
         except (OSError, Refusal, StateError) as exc:
             roots.pop(key, None)
@@ -59746,7 +60038,7 @@ def _audit_cache_census_bound(
     # No completed subset may force its peers back through verification forever.
     next_subject = ordered_subjects[0] if ordered_subjects else None
     for index, subject in enumerate(ordered_subjects):
-        if budget.remaining <= 0 or time.monotonic() >= deadline:
+        if budget.remaining <= 0 or deadline.expired() is not None:
             break
         next_subject = ordered_subjects[(index + 1) % len(ordered_subjects)]
         if subject in subject_errors or not planned[subject]:
@@ -59788,7 +60080,7 @@ def _audit_cache_census_bound(
                 break
         completed = (
             all(root_results[key].status == "complete" for key in keys)
-            and time.monotonic() < deadline
+            and deadline.expired() is None
         )
         if not completed:
             # Even roots which passed are only staged until this subject's whole
@@ -59801,9 +60093,8 @@ def _audit_cache_census_bound(
                 continue
             if full_attempt:
                 subject_errors[subject] = (
-                    "fresh cache finalization exceeded the fixed wall allowance "
-                    f"of {wall_seconds:g} seconds; no cache total can be published "
-                    "within this allowance"
+                    f"{deadline.timeout('fresh cache finalization')}; "
+                    "no cache total can be published within this allowance"
                 )
             else:
                 next_subject = subject
@@ -60214,9 +60505,9 @@ _NESTED_GIT_REMOTE_PROGRAMS = (
 
 @dataclasses.dataclass
 class _NestedGitBudget:
-    """One removal-wide allowance of time spent inside nested-judgment Git commands.
+    """One removal-wide CPU allowance inside nested-judgment Git (#2219).
 
-    Only time inside those commands is charged, so a removal that deletes a
+    Only CPU inside those commands is charged, so a removal that deletes a
     large cache between two judgments does not spend the allowance deleting.
     """
 
@@ -60224,7 +60515,7 @@ class _NestedGitBudget:
     spent_seconds: float = dataclasses.field(init=False, default=0.0)
 
     def command_seconds(self) -> float:
-        """Return the bound for the next Git command, or zero once the allowance is spent."""
+        """Return the CPU bound for the next Git command, or zero once spent."""
 
         return max(
             0.0,
@@ -60232,7 +60523,7 @@ class _NestedGitBudget:
         )
 
     def charge(self, seconds: float) -> None:
-        """Charge the wall time one Git command took."""
+        """Charge the CPU time one Git command took."""
 
         self.spent_seconds += max(0.0, seconds)
 
@@ -60690,27 +60981,42 @@ def _judge_nested_git_repository_unchecked(
         selected_env = user_env if user_config else env
         if extra_env:
             selected_env = {**selected_env, **extra_env}
-        started = time.monotonic()
+        cpu_before = _process_cpu_seconds()
+        nested_refusal = refuse(
+            f"git {' '.join(args)} did not finish within {seconds:g} CPU seconds"
+        )
         try:
-            return subprocess.run(
+            process = subprocess.Popen(
                 command,
-                input=stdin,
-                capture_output=True,
-                check=False,
-                env=selected_env,
+                stdin=subprocess.PIPE if stdin is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=dict(selected_env),
                 cwd="/",
-                timeout=seconds,
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired as exc:
-            if limited_by_item:
-                raise _item_budget_refusal(item_what) from exc
-            raise refuse(
-                f"git {' '.join(args)} did not finish within {seconds:g} seconds"
-            ) from exc
+        except OSError as exc:
+            raise refuse(f"cannot execute Git: {exc}") from exc
+        try:
+            stdout, stderr = _communicate_within(
+                process,
+                stdin,
+                seconds=seconds,
+                what=item_what,
+                timeout_refusal=None,
+                cpu_refusal=(
+                    _item_budget_refusal(item_what)
+                    if limited_by_item
+                    else nested_refusal
+                ),
+            )
+            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        except Refusal:
+            raise
         except OSError as exc:
             raise refuse(f"cannot execute Git: {exc}") from exc
         finally:
-            budget.charge(time.monotonic() - started)
+            budget.charge(_process_cpu_seconds() - cpu_before)
 
     def detail(completed: subprocess.CompletedProcess[bytes]) -> str:
         text = (completed.stderr or completed.stdout).decode(errors="replace").strip()
@@ -77435,9 +77741,7 @@ def _run_bounded_scan(
     wall clock: a scan descheduled by host load has spent no budget, so a
     loaded host no longer trips the bound on a healthy scan, while a scan
     that is genuinely burning CPU (or wedged past ``wall_multiplier`` times
-    the budget in wall time) still refuses.  Callers whose ``seconds`` is a
-    hard wall budget (the remaining item budget) pass ``wall_multiplier=1``
-    so the wall bound stays exactly that budget.
+    the budget in wall time) still refuses as a hang.
     """
 
     cancel = threading.Event()
@@ -77457,9 +77761,9 @@ def _run_bounded_scan(
         daemon=True,
     )
     thread.start()
-    wall_deadline = time.monotonic() + max(0.0, seconds) * wall_multiplier
+    wall_deadline = _wall_now() + max(0.0, seconds) * wall_multiplier
     while thread.is_alive():
-        remaining_wall = wall_deadline - time.monotonic()
+        remaining_wall = wall_deadline - _wall_now()
         if remaining_wall <= 0:
             break
         thread.join(min(0.05, remaining_wall))
@@ -77492,25 +77796,36 @@ def _run_item_scan(
     if seconds is None:
         seconds = _proc_scan_bound_seconds()
     item_left = _item_seconds_left(what)
+    wall_left = _item_wall_seconds_left(what)
     limited_by_item = item_left is not None and item_left < seconds
     wait = (item_left if limited_by_item and item_left is not None else seconds) + grace
+    # Wall bound: the item hang backstop when an item applies, else the
+    # scan's own generous multiple (#2219).
+    if wall_left is not None and wait > 0:
+        multiplier = max(1.0, wall_left / wait)
+    else:
+        multiplier = 8.0
 
     def timed_out() -> Refusal:
+        deadline = _ITEM_DEADLINE.get()
+        if (
+            deadline is not None
+            and deadline.state == "active"
+            and deadline.wall_elapsed() >= deadline.wall_seconds
+        ):
+            return _item_backstop_refusal(what)
         if limited_by_item:
             return _item_budget_refusal(what)
         return Refusal(
             f"process use is indeterminate because {what} exceeded its "
-            f"{seconds:g}-second bound"
+            f"{seconds:g}-second CPU bound"
         )
 
     return _run_bounded_scan(
         work,
         seconds=wait,
         on_timeout=timed_out,
-        # The item budget bounds how long the registry lock may be held in
-        # wall time; when it is the limiter it stays a wall bound.  The
-        # scan's own bound is CPU time (see _run_bounded_scan).
-        wall_multiplier=1.0 if limited_by_item else 8.0,
+        wall_multiplier=multiplier,
     )
 
 
@@ -77542,6 +77857,7 @@ class _GroupedMember:
     deadline: _ItemDeadline | None
     item_seconds: float
     paused_at: float
+    paused_cpu: float = 0.0
 
 
 @dataclasses.dataclass
@@ -77696,7 +78012,8 @@ class _AgentRemoveBatchContext:
                 finish=continuation,
                 deadline=self.active_item_deadline,
                 item_seconds=self.item_seconds,
-                paused_at=time.monotonic(),
+                paused_at=_wall_now(),
+                paused_cpu=_process_cpu_seconds(),
             )
         )
 
@@ -77767,7 +78084,9 @@ class _AgentRemoveBatchContext:
         if deadline is not None:
             # The budget bounds this member's own work: the time it waited
             # for the rest of its group is not charged.
-            deadline.started_at += time.monotonic() - member.paused_at
+            deadline.started_at += _wall_now() - member.paused_at
+            deadline.wall_started += _wall_now() - member.paused_at
+            deadline.cpu_started += _process_cpu_seconds() - member.paused_cpu
         self.active_item_deadline = deadline
         self.item_seconds = member.item_seconds
         self.nested_git_evidence.clear()
@@ -104830,10 +105149,12 @@ usage or audit gate unknown, 3 fail-closed refusal.
         default=_AUDIT_CACHE_WALL_SECONDS,
         metavar="SECONDS",
         help=(
-            "cache binding/traversal wall budget in seconds, and separately the per-subject "
-            "budget for walking directories to expand cache globs (each subject gets the "
-            "full allowance, not a share divided by the subject count), excluding Git "
-            "observations and state I/O; unfinished work is null/partial, "
+            "cache binding/traversal CPU work budget in seconds (own CPU plus "
+            "waited children, with a generous wall-clock hang backstop), and "
+            "separately the per-subject CPU budget for walking directories to "
+            "expand cache globs (each subject gets the full allowance, not a "
+            "share divided by the subject count), excluding Git observations "
+            "and state I/O; unfinished work is null/partial, "
             "a planning or full finalization timeout is null/error "
             f"(default: {_AUDIT_CACHE_WALL_SECONDS:g})"
         ),

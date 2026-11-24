@@ -37,3 +37,12 @@ The owner's hot-machine rule (2026-11-21) says normal work must be designed to r
 # Notes
 
 Related: #1765 (load-sensitive gate tests, step 1 quarantine). Raised by a consumer team's lead on 2026-11-24, who pointed at the hot-machine rule.
+
+Resolution audit (converted = CPU work budget at the same nominal limit plus a wall hang backstop of 10x, at least 300 seconds; refusals name the tripped limit with measured CPU/wall values; no persisted field added or renamed):
+
+- Converted: remove-agent-batch per-item budget (`_ItemDeadline`, 60 seconds plus salvage scaling) including the /proc scan after the path fence; cache-census binding/traversal/root-validation/nested-Git/finalization budget (5 seconds); cache-glob planning budget and audit planning total; nested-Git judgment budget (120 seconds per command, 900 total). Python (`py/wrkslots/cli.py`) and Rust (`rs/wrkslotsd/src/audit_state.rs`) mirror each other. A running child's CPU is sampled live from `/proc/<pid>/stat`; reaped children count through the process CPU total.
+- Already CPU: the standalone /proc scan bound (thread CPU with a wall multiple); kept, with hang wording aligned.
+- Kept on wall time (waiting, not work): registry-lock waits, live-holder exit waits and evidence freshness, credential pacing, remote list/fetch and proof ages, Eden daemon and sandbox manager waits, short terminate/reap probes, and all byte/count/observation limits (already load-invariant). The validate-remove census operation bound stays on wall time: it bounds privileged helper processes and the seal window, whose finiteness is intentional.
+- Follow-ups (still wall-bounded work, deliberately left for a separate change): the reclaimable-output walk (20 seconds), the retained-handle census (30 seconds), unit-resolution judgments (20 seconds), and operator `--scan-timeout` / `--census-seconds` bounds.
+
+Deterministic proof: `py/wrkslots/tests/test_cpu_time_budgets.py` injects CPU and wall clocks (under-budget completion with wall past the old budget, CPU refusal, backstop refusal, census completion), plus `census_budget_tests` in the Rust edition. The three named hot-host tests pass focused; full gating evidence is recorded with the landing.

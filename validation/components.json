@@ -455,6 +455,7 @@
         "py/wrkslots/tests/test_cli_compat_rust.py",
         "py/wrkslots/tests/test_config_lock_split.py",
         "py/wrkslots/tests/test_config_validate_rust.py",
+        "py/wrkslots/tests/test_cpu_time_budgets.py",
         "py/wrkslots/tests/test_create_image_failopen_rust.py",
         "py/wrkslots/tests/test_create_lock_scope.py",
         "py/wrkslots/tests/test_create_offline.py",

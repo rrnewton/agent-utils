@@ -872,8 +872,8 @@ def test_audit_census_wall_timeout_matches_python(tmp_path: Path) -> None:
     assert _scrub(rust_payload) == _scrub(python_payload)
     row = _rows(python_payload)[0]
     assert row["cache_status"] == "error"
-    assert "fixed wall allowance" in str(row["cache_error"])
-    # #1106: the wall allowance, the one that depends on host load, no longer
+    assert "CPU work budget" in str(row["cache_error"])
+    # #1106: the allowance that depends on host load no longer
     # decides the verdict.
     assert row["verdict"] == "DELETABLE"
     assert row["size_known"] is False
@@ -905,8 +905,8 @@ def test_audit_planning_total_matches_python(tmp_path: Path) -> None:
     assert _scrub(rust_payload) == _scrub(python_payload)
     row = _rows(python_payload)[0]
     assert row["cache_status"] == "error"
-    assert "total planning allowance of 1e-06 seconds before this subject's fixed wall " \
-        "allowance of 60 seconds" in str(row["cache_error"])
+    assert "total planning CPU allowance of 1e-06 seconds before this subject's CPU " \
+        "work budget of 60 seconds" in str(row["cache_error"])
     assert row["verdict"] == "DELETABLE"
     assert str(row["size_unknown_reason"]).endswith(
         "; rerun audit with a larger --cache-plan-total-seconds for a complete total"

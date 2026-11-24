@@ -44,10 +44,11 @@ def _observe_traversal(monkeypatch: pytest.MonkeyPatch) -> TraversalObservation:
 
     def tagged(
         cache: cli.CacheDirectory, identity: Sequence[int], root: dict[str, object],
-        *, budget: cli._AuditWorkBudget, deadline: float, finalize: bool = True,
+        *, budget: cli._AuditWorkBudget, deadline: cli._CensusBudget,
+        finalize: bool = True,
     ) -> bool:
         observation.active = True
-        observation.deadline = deadline
+        observation.deadline = deadline.cpu_started + deadline.cpu_limit
         observation.budget = budget
         try:
             return original(
@@ -211,13 +212,14 @@ def test_expiry_after_first_real_open_prevents_second_traversal_open(
             clock.now = observation.deadline + 1
         return fd
 
-    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(cli, "_process_cpu_seconds", clock.monotonic)
+    monkeypatch.setattr(cli, "_wall_now", lambda: 0.0)
     monkeypatch.setattr(os, "open", expire_after_open)
     measured, _counters = _measure(fixture)
     assert _events(log) == [{"began": 0.0, "deadline": 5.0}]
     assert measured["subject"].status == "error"
     assert measured["subject"].bytes is None
-    assert "wall allowance" in (measured["subject"].error or "")
+    assert "CPU work budget" in (measured["subject"].error or "")
 
 
 def test_worker_rejects_oversized_real_child_result_and_reaps(
@@ -249,7 +251,7 @@ def test_worker_rejects_result_when_decoding_finishes_after_deadline(
             return decoded
 
         patched.setattr(json, "loads", late_decode)
-        with pytest.raises(cli.Refusal, match="wall allowance"):
+        with pytest.raises(cli.Refusal, match="hang backstop"):
             cli._run_audit_cache_worker(
                 "test late result", lambda: {"complete": True},
                 deadline=5, result_limit=64,
