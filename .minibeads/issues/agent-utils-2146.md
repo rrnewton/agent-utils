@@ -17,11 +17,13 @@ A fenced `wrkslots remove --validate-complete` that finds the worktrees ACTIVE s
 
 - After the fence, a finish must complete or roll back, never just exit: wait for the revalidate/rollback lock, bounded (about 600 s), while holding the writer-intent turnstile so new writers queue behind it, instead of refusing. Only when the bound expires refuse, leaving the journal for recover with a clear message.
 - Waiting for a lock is not work under a lock; keep the work done once the lock is held constant-time (owner rule).
+- One overall lock deadline for a whole remove (added by the coordinator from the same consumer report): `--wait-lock` used to apply per lock take, and a teardown remove takes the locks at least four times, so its worst case was about four times the wait plus census plus deletion. Every pre-fence take of one remove now waits only what remains of a single overall deadline, and a take that finds it spent refuses with a named reason (the lock, the waited time, the phase). After the fence, the bounded finish wait above governs instead, so a spent pre-fence budget can never strand a seal.
 - Second part: shorten the audit's lock hold: snapshot under the lock, validate the event chain outside it, and re-check with an O(1) generation compare.
 
 # Acceptance Criteria
 
 - Test: a fenced finish meets a held state lock that is released within the bound -> the finish completes; held past the bound -> a clear refusal with the journal kept for recover; in neither case is a seal left without its finish journal.
+- Test: a remove whose lock takes are counted shows at least four takes sharing the one overall deadline, and a take that finds the deadline spent refuses naming the lock, the waited time and the phase. No test decides pass/fail on wall-clock time.
 - The audit's measured lock hold on a large registry drops, with the before and after numbers recorded.
 
 # Notes
