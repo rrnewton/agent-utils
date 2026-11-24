@@ -33344,11 +33344,17 @@ def _eden_scoped_draft_nodes(
                 runner, mount, captured.nodes
             ))
             if captured.nodes:
-                # Candidates are drafts by construction, so this
-                # intersection is the draft() limit (review SF2).
-                related.update(eden._batched_revset_nodes(
-                    runner, mount, "descendants", captured.nodes
-                ))
+                # draft() inside the revset, so Sapling never
+                # streams public history under the lock (review 6 A).
+                ordered = sorted(set(captured.nodes))
+                for start in range(0, len(ordered), 200):
+                    chunk = ordered[start:start + 200]
+                    related.update(eden._run_nodes(
+                        runner, mount,
+                        "draft() & descendants(" + " + ".join(
+                            f"present({node})" for node in chunk
+                        ) + ")",
+                    ))
         except eden.EdenError as exc:
             raise Refusal(str(exc)) from exc
         candidates = tuple(
@@ -33396,9 +33402,11 @@ def _eden_scoped_draft_nodes(
             "for this slot's (repeatable, required for possibly-yours), "
             "'--disown NODE' for each one that is not (recorded in the "
             "ledger), or, after the listing it prints, "
-            "'--none-of-these-are-mine' to disown the predates-slot and "
-            "recorded-by candidates at once (each still recorded per "
-            "node). Then rerun"
+            "'--none-of-these-are-mine' to disown the predates-slot "
+            "candidates at once (each still recorded per node); a "
+            "recorded-by candidate is cleared only by its own "
+            "'--disown NODE' or a '--disown-from FILE' listing it. "
+            "Then rerun"
         )
         raise Refusal("\n".join(lines))
     return captured.nodes

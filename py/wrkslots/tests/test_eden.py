@@ -3009,6 +3009,45 @@ def test_rebuild_blanket_never_disowns_successor(
     assert successor not in [node for node, _b, _a in ledger.disowned]
 
 
+def test_blanket_never_clears_recorded_by_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--none-of-these-are-mine never disowns a sibling's draft (E1)."""
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    stub = _EdenDraftStub()
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", stub)
+    sibling_node = "f" * 40
+    stub.subjects = {sibling_node: "sibling work"}
+    stub.authors = {sibling_node: stub.username}
+    monkeypatch.setattr(
+        wrkslots_cli, "_sibling_draft_nodes",
+        lambda _c, _s, _r=None: ((sibling_node,), {sibling_node: "sibling"}),
+    )
+    assert wrkslots_cli._cmd_create(_eden_create_args(root)) == 0
+    record = wrkslots_cli._load_active(config).slots[0]
+    ledger_path = wrkslots_cli._eden_draft_ledger_path(
+        config, record.checkouts[0]
+    )
+    ledger_path.unlink()
+    stub.candidates = [
+        (sibling_node, stub.username, 4_000_000_000, "sibling work")
+    ]
+
+    def capture(*extra: str) -> argparse.Namespace:
+        return _cli_args(
+            root, "capture-drafts", "eden-a", "--agent", "agent-eden",
+            "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+            *extra,
+        )
+
+    for _ in range(2):
+        blanket = capture("--none-of-these-are-mine")
+        with pytest.raises(wrkslots_cli.Refusal, match="recorded-by=sibling"):
+            blanket.handler(blanket)
+    assert not ledger_path.exists()
+
+
 def test_capture_drafts_needs_owner_and_rebuild_repairs_corrupt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3395,7 +3434,7 @@ def test_remove_mode_filters_unrelated_candidates(tmp_path: Path) -> None:
                        f"{foreign}|L <l@e.invalid>|4000000000 +0000|foreign work\n", "")
         if revset.startswith("successors("):
             return (0, f"{own}\n", "")
-        if revset.startswith("descendants("):
+        if "descendants(" in revset:
             return (0, f"{own}\n{child}\n", "")
         if revset.startswith("predecessors("):
             return (0, f"{own}\n", "")
@@ -3918,15 +3957,34 @@ def test_real_sl_sibling_unknown_and_public_nodes(
     assert moved_off in str(refused.value)
     assert "recorded-by=sibling" in str(refused.value)
 
-    # A sibling node this store does not know (another backing)
-    # never aborts; the moved-off draft still lists.
-    write_ledger(sibling_path, "sibling", "other", ("f" * 40,))
+    # A sibling on a different backing repo never aborts: its
+    # real draft node is unknown to this store, and the
+    # same-backing filter keeps it out of every query.
+    backing2 = tmp_path / "backing2"
+    backing2.mkdir()
+    run("init", str(backing2))
+    (backing2 / "x.txt").write_text("x\n")
+    run("-R", str(backing2), "add", str(backing2 / "x.txt"))
+    run("-R", str(backing2), "commit", "-m", "other backing draft")
+    other_node = run(
+        "-R", str(backing2), "log", "-r", ".", "-T", "{node}"
+    )
+    other_checkout = dataclasses.replace(
+        sibling_checkout, repository=str(backing2)
+    )
+    state = wrkslots_cli.ActiveState(
+        machine="node-a", revision=1,
+        slots=(record("slot", checkout), record("sibling", other_checkout)),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(wrkslots_cli, "_load_active", lambda _c: state)
+    write_ledger(sibling_path, "sibling", "other", (other_node,))
     with pytest.raises(wrkslots_cli.Refusal) as refused:
         wrkslots_cli._eden_scoped_draft_nodes(
             config, checkout, slot="slot", generation=1, runner=runner,
             created_at="2020-01-01T00:00:00+00:00",
         )
     assert moved_off in str(refused.value)
+    assert "unknown revision" not in str(refused.value)
 
     # An unknown node in the slot's own ledger: the rebuild repair
     # runs and refuses naming it, with --disown the only remedy.
@@ -3940,7 +3998,9 @@ def test_real_sl_sibling_unknown_and_public_nodes(
 
     # A public own node in the remove recheck passes: it is
     # classified landed, and no draft candidate is related to it.
-    write_ledger(ledger_path, "slot", "main", (base_node, moved_off))
+    write_ledger(
+        ledger_path, "slot", "main", tuple(sorted((base_node, moved_off)))
+    )
     scoped = wrkslots_cli._eden_scoped_draft_nodes(
         config, checkout, slot="slot", generation=1, runner=runner,
         created_at="2020-01-01T00:00:00+00:00",
