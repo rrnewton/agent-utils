@@ -63,7 +63,7 @@
      clamp at all in a browser (it reads as none and shows every line), so the folded body is
      hidden outright there instead. Overwritten per reader; see `applyCollapsedLines`. */
   --collapsed-lines: 3;
-  --dock: #191c22;
+  --dock: #0e1015;
   --ok: #5bd98a;
   --idle: #6b7484;
   /* `#54 resume-recovery`. A call that was dropped while the page was in the background is not a

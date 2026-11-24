@@ -378,7 +378,7 @@ test("`#1845 vibe-talk-appearance-setting`: Appearance defaults to System, resol
   assert.equal(effectiveTheme("dark", false), "dark", "Dark overrides a light system");
   assert.equal(effectiveTheme("system", true), "dark", "System follows a dark system");
   assert.equal(effectiveTheme("system", false), "light", "System follows a light system");
-  assert.equal(themeColorFor("dark"), "#14161a");
+  assert.equal(themeColorFor("dark"), "#0a0b0e");
   assert.equal(themeColorFor("light"), "#f6f7f9");
   assert.equal(DEVICE_SETTINGS.appearance.key, "vibe-talk.voice.appearance");
   assert.ok(SYNCED_SETTING_KEYS.includes(DEVICE_SETTINGS.appearance.key), "the choice is not synced");
@@ -453,7 +453,7 @@ test("`#2155 vibe-talk-theme-settings-pane`: groups cover every token once, Extr
   assert.equal(EXTRA_DARK_TOKENS["--bg"], "#000000");
   assert.equal(EXTRA_DARK_TOKENS["--discuss-head-bg"], "#2e2340", "the second highlight, distinct from the accent");
   assert.equal(defaultTokensFor("dark", "blue", "extra")["--bg"], "#000000");
-  assert.equal(defaultTokensFor("dark", "blue", "standard")["--bg"], "#14161a");
+  assert.equal(defaultTokensFor("dark", "blue", "standard")["--bg"], "#0a0b0e");
   assert.equal(defaultTokensFor("light", "blue", "extra")["--bg"], "#f6f7f9", "Extra touches dark only");
   const seeded = defaultTokensFor("dark", "teal", "standard");
   assert.equal(seeded["--discuss-head-bg"], "#1d4a42", "Custom seeds from the effective Default, preset included");

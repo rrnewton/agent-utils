@@ -122,7 +122,7 @@ def main() -> int:
                 check("Page background" in labels and "Message card" in labels, "editor rows use plain labels, not token names")
                 groups = page.evaluate("() => document.querySelectorAll('#theme-groups .theme-group').length")
                 check(groups == 13, f"editor shows 13 editable groups (code colours not in Custom v1), saw {groups}")
-                check(bg(page) == "#14161a", f"standard dark bg before Extra: {bg(page)}")
+                check(bg(page) == "#0a0b0e", f"standard dark bg before Extra: {bg(page)}")
 
                 # Extra dark: the Dark Default variant, true black.
                 page.select_option("#theme-mode", "extra")
@@ -146,13 +146,13 @@ def main() -> int:
                     args.screenshots.mkdir(parents=True, exist_ok=True)
                     page.screenshot(path=str(args.screenshots / "theme-editor-dark-extra.png"))
                 page.select_option("#theme-mode", "legacy")
-                page.wait_for_function("() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#14161a'", timeout=STATE_MS)
+                page.wait_for_function("() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#0a0b0e'", timeout=STATE_MS)
 
                 # A premade palette paints its scheme (Discord-like dark from the survey).
                 page.select_option("#theme-mode", "discord-dark")
                 page.wait_for_function("() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#313338'", timeout=STATE_MS)
                 page.select_option("#theme-mode", "legacy")
-                page.wait_for_function("() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#14161a'", timeout=STATE_MS)
+                page.wait_for_function("() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#0a0b0e'", timeout=STATE_MS)
 
                 # Custom: seeded from the Default, then the reader's colour wins.
                 page.select_option("#theme-mode", "custom")

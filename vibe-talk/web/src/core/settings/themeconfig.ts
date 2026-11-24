@@ -247,7 +247,7 @@ export function defaultTokensFor(
     ...THEME_TOKENS[scheme],
     "--on-accent": "#ffffff",
     "--accent-bright": scheme === "dark" ? "#5b9dd9" : "#5b9dd9",
-    "--discuss-head-bg": scheme === "dark" ? "#1d2026" : "#ffffff",
+    "--discuss-head-bg": scheme === "dark" ? "#12141a" : "#ffffff",
     ...COLOUR_PRESETS[preset][scheme],
   };
   if (scheme === "dark" && themePreset === "extra") Object.assign(merged, EXTRA_DARK_TOKENS);
