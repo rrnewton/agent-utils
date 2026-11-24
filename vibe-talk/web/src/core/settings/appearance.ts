@@ -22,7 +22,7 @@ export function effectiveTheme(choice: Appearance, systemDark: boolean): Effecti
 
 /** The PWA chrome colour for a theme: each scheme's `--bg` (web/style.css). */
 export function themeColorFor(theme: EffectiveTheme): string {
-  return theme === "dark" ? "#14161a" : "#f6f7f9";
+  return theme === "dark" ? "#0a0b0e" : "#f6f7f9";
 }
 
 /** Each scheme's `:root` colours (web/style.css and web/styles/voice/00-frame.css), set inline
@@ -30,11 +30,11 @@ export function themeColorFor(theme: EffectiveTheme): string {
  * a second declaration of them in the sheets. System clears them and the sheets decide. */
 export const THEME_TOKENS: Readonly<Record<EffectiveTheme, Readonly<Record<string, string>>>> = Object.freeze({
   dark: Object.freeze({
-    "--bg": "#14161a", "--panel": "#1d2026", "--edge": "#2c313a", "--ink": "#e7e9ee",
+    "--bg": "#0a0b0e", "--panel": "#12141a", "--edge": "#2c313a", "--ink": "#e7e9ee",
     "--muted": "#99a1b0", "--accent": "#5b9dd9", "--warn": "#d98a5b",
     "--mine": "#000000", "--mine-edge": "#33587b", "--muted-on-mine": "#b4bcc8",
     "--warn-on-mine": "#e8a27a", "--theirs": "#000000", "--third": "#000000",
-    "--third-edge": "#3b3529", "--dock": "#191c22", "--ok": "#5bd98a", "--idle": "#6b7484",
+    "--third-edge": "#3b3529", "--dock": "#0e1015", "--ok": "#5bd98a", "--idle": "#6b7484",
     "--paused": "#9b8cf0", "--row-hover": "#262c36", "--summary-fail-ink": "#ff9aa2",
     "--pin-ink": "#f0c75e", "--pin-edge": "#d4a63a", "--pin-bg": "#3a3017",
     "--hit-bg": "#6b5410", "--hit-ink": "#fff4c7", "--reply-tint": "#181e25",

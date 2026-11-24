@@ -23,7 +23,7 @@ export const COLOUR_PRESETS: Readonly<Record<ColourTheme, Readonly<Record<Effect
     dark: Object.freeze({
       "--accent": "#5b9dd9", "--on-accent": "#ffffff", "--accent-bright": "#5b9dd9",
       "--mine": "#000000", "--mine-edge": "#33587b", "--muted-on-mine": "#b4bcc8",
-      "--row-hover": "#262c36", "--reply-tint": "#181e25", "--discuss-head-bg": "#1d2026",
+      "--row-hover": "#262c36", "--reply-tint": "#181e25", "--discuss-head-bg": "#12141a",
     }),
     light: Object.freeze({
       "--accent": "#24618f", "--on-accent": "#ffffff", "--accent-bright": "#5b9dd9",
@@ -38,7 +38,7 @@ export const COLOUR_PRESETS: Readonly<Record<ColourTheme, Readonly<Record<Effect
     dark: Object.freeze({
       "--accent": "#5b9dd9", "--on-accent": "#14161a", "--accent-bright": "#5b9dd9",
       "--mine": "#000000", "--mine-edge": "#33587b", "--muted-on-mine": "#b4bcc8",
-      "--row-hover": "#262c36", "--reply-tint": "#181e25", "--discuss-head-bg": "#1d2026",
+      "--row-hover": "#262c36", "--reply-tint": "#181e25", "--discuss-head-bg": "#12141a",
     }),
     light: Object.freeze({
       "--accent": "#24618f", "--on-accent": "#ffffff", "--accent-bright": "#5b9dd9",

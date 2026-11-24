@@ -47,8 +47,8 @@ def write_build_stamp(folder: Path, page_build: str) -> Path:
 STATE_MS = 30_000
 # preset -> (dark accent, light accent, dark discuss head, light discuss head)
 PRESETS = {
-    "blue": ("rgb(91, 157, 217)", "rgb(36, 97, 143)", "rgb(29, 32, 38)", "rgb(255, 255, 255)"),
-    "blue-hc": ("rgb(91, 157, 217)", "rgb(36, 97, 143)", "rgb(29, 32, 38)", "rgb(255, 255, 255)"),
+    "blue": ("rgb(91, 157, 217)", "rgb(36, 97, 143)", "rgb(18, 20, 26)", "rgb(255, 255, 255)"),
+    "blue-hc": ("rgb(91, 157, 217)", "rgb(36, 97, 143)", "rgb(18, 20, 26)", "rgb(255, 255, 255)"),
     "teal": ("rgb(76, 194, 176)", "rgb(15, 118, 110)", "rgb(29, 74, 66)", "rgb(217, 240, 234)"),
     "plum": ("rgb(207, 159, 224)", "rgb(126, 58, 158)", "rgb(74, 45, 99)", "rgb(236, 217, 247)"),
     "amber": ("rgb(232, 179, 75)", "rgb(138, 90, 0)", "rgb(92, 66, 28)", "rgb(247, 234, 208)"),

@@ -3024,7 +3024,7 @@ test("`#1845 vibe-talk-appearance-setting`: each Appearance choice is applied, k
   // The shell paints before the bundle: the init script stands before the stylesheets.
   const initAt = HTML.indexOf("data-appearance-init");
   assert.ok(initAt >= 0 && initAt < HTML.indexOf('rel="stylesheet"'), "the pre-paint script does not stand before the stylesheet");
-  assert.match(HTML, /<meta name="theme-color" content="#14161a" \/>/, "the shell has no theme-color to keep in sync");
+  assert.match(HTML, /<meta name="theme-color" content="#0a0b0e" \/>/, "the shell has no theme-color to keep in sync");
 });
 
 test("`#1961 vibe-talk-colour-themes`: a Colour theme choice is applied, kept, and repaints the accent family", async () => {

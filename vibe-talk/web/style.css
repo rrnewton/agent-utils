@@ -4,8 +4,8 @@
  * until `#302 root-is-the-app`; the rules only that page used went with it.
  */
 :root {
-  --bg: #14161a;
-  --panel: #1d2026;
+  --bg: #0a0b0e;
+  --panel: #12141a;
   --edge: #2c313a;
   --ink: #e7e9ee;
   --muted: #99a1b0;
@@ -15,7 +15,7 @@
      (before any script) already paint the look the page has always had. */
   --on-accent: #ffffff;
   --accent-bright: #5b9dd9;
-  --discuss-head-bg: #1d2026;
+  --discuss-head-bg: #12141a;
   --warn: #d98a5b;
 }
 

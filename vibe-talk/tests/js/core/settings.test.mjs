@@ -371,7 +371,7 @@ test("`#1845 vibe-talk-appearance-setting`: Appearance defaults to System, resol
   assert.equal(effectiveTheme("dark", false), "dark", "Dark overrides a light system");
   assert.equal(effectiveTheme("system", true), "dark", "System follows a dark system");
   assert.equal(effectiveTheme("system", false), "light", "System follows a light system");
-  assert.equal(themeColorFor("dark"), "#14161a");
+  assert.equal(themeColorFor("dark"), "#0a0b0e");
   assert.equal(themeColorFor("light"), "#f6f7f9");
   assert.equal(DEVICE_SETTINGS.appearance.key, "vibe-talk.voice.appearance");
   assert.ok(SYNCED_SETTING_KEYS.includes(DEVICE_SETTINGS.appearance.key), "the choice is not synced");
