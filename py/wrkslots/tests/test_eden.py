@@ -3301,7 +3301,7 @@ def test_sibling_draft_nodes_reads_other_ledgers(
     checkout = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")
     sibling_checkout = dataclasses.replace(checkout, name="other")
     node_a, node_b = "a" * 40, "b" * 40
-    for slot_name, item, nodes in (
+    for slot_name, item, slot_nodes in (
         ("slot", checkout, (node_a,)),
         ("sibling", sibling_checkout, (node_b,)),
     ):
@@ -3313,7 +3313,7 @@ def test_sibling_draft_nodes_reads_other_ledgers(
             path,
             eden.DraftLedger(
                 slot=slot_name, checkout=item.name, generation=1,
-                nodes=nodes, captured_at=None, last_error=None,
+                nodes=slot_nodes, captured_at=None, last_error=None,
             ),
         )
     record = wrkslots_cli._checkout_from_obj(_eden_obj(), "row.checkouts[0]")

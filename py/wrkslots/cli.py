@@ -71495,6 +71495,7 @@ def _prepare_finish_accounting(
     config: Config, slot: str
 ) -> _PreparedFinishAccounting | None:
     """Gather finish accounting lock-free; None means use the locked path."""
+    record: ActiveRecord | None = None
     try:
         vcs = _GitVcs()
         record = _find_record(_load_active(config), slot)
@@ -71513,9 +71514,16 @@ def _prepare_finish_accounting(
             accounting=tuple(sink),
         )
     except Refusal:
-        # An accounting refusal is the verdict, not a preparation
-        # failure: never recompute it under the mutation lock (S6).
-        raise
+        # An Eden accounting refusal is the verdict, not a
+        # preparation failure: never recompute it under the
+        # mutation lock (S6). Other slots' refusals keep the old
+        # behaviour: the locked path recomputes them with the
+        # caller's full modes (ignored handling, discard, ...).
+        if record is not None and any(
+            item.vcs == "eden" for item in record.checkouts
+        ):
+            raise
+        return None
     except Exception:
         return None
 
