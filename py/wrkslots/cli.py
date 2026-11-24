@@ -75291,34 +75291,50 @@ def _remove_validate_batch_grouped(
             # The serial shape (#2146, after #1735): revalidate under
             # the fenced bound, delete with the lock released, then
             # re-take it only to record the completion.
-            with _fenced_finish_locks(
-                config, "revalidate the fenced finish", prepared.journal_path
-            ):
-                _refuse_partial_state(
-                    config, allow_validate_batch_seals=True
-                )
-                _recheck_fenced_path = _finish_fenced_slot(
-                    config, prepared.record, prepared.journal
-                )
-                if (
-                    _private_cleanup_fence_identity(config, _recheck_fenced_path)
-                    != private_cleanup.target.identity
+            try:
+                with _fenced_finish_locks(
+                    config, "revalidate the fenced finish", prepared.journal_path
                 ):
-                    raise Refusal(
-                        "private cleanup fence identity changed after its "
-                        f"grouped census: {_recheck_fenced_path}"
+                    _refuse_partial_state(
+                        config, allow_validate_batch_seals=True
                     )
-                _grouped_current, _grouped_finish = (
-                    _revalidate_prepared_private_finish(
-                        config,
-                        prepared,
-                        finish,
-                        coordinator=coordinator,
-                        runner=runner,
-                        handoff_writer=handoff_writer,
-                        proof_fd=proof_fd,
+                    _recheck_fenced_path = _finish_fenced_slot(
+                        config, prepared.record, prepared.journal
                     )
-                )
+                    if (
+                        _private_cleanup_fence_identity(config, _recheck_fenced_path)
+                        != private_cleanup.target.identity
+                    ):
+                        raise Refusal(
+                            "private cleanup fence identity changed after its "
+                            f"grouped census: {_recheck_fenced_path}"
+                        )
+                    _grouped_current, _grouped_finish = (
+                        _revalidate_prepared_private_finish(
+                            config,
+                            prepared,
+                            finish,
+                            coordinator=coordinator,
+                            runner=runner,
+                            handoff_writer=handoff_writer,
+                            proof_fd=proof_fd,
+                        )
+                    )
+            except Refusal as exc:
+                if isinstance(exc, _FencedFinishBusy):
+                    raise
+                # Exactly as the serial path: a refused revalidate
+                # rolls its fence back and releases the hold, so no
+                # slot stays fenced behind the batch seal.
+                with _fenced_finish_locks(
+                    config,
+                    "roll back after the revalidate",
+                    prepared.journal_path,
+                ):
+                    if prepared.journal_path.exists():
+                        _rollback_prepared_private_finish(config, prepared, exc)
+                    _release_prepared_deletion_hold(prepared)
+                raise
             try:
                 _grouped_journal = _delete_prepared_private_finish(
                     config, prepared, _grouped_current, _grouped_finish
@@ -75358,13 +75374,17 @@ def _remove_validate_batch_grouped(
 
 
 def _batch_finish_outstanding(
-    config: Config, requested: Sequence[tuple[str, int]]
+    config: Config,
+    requested: Sequence[tuple[str, int]],
+    *,
+    include_shared: bool = False,
 ) -> bool:
     """Whether this batch's own finish journal is still outstanding (#2146)."""
 
     try:
         own = {_finish_journal_path(config, slot) for slot, _generation in requested}
-        own.add(_journal_path(config))
+        if include_shared:
+            own.add(_journal_path(config))
         for journal_path in _outstanding_journals(config):
             if journal_path not in own:
                 continue
@@ -75666,7 +75686,7 @@ def _remove_validate_batch(
                     )
         except Refusal as retire_exc:
             if isinstance(retire_exc, _LockBusy) and _batch_finish_outstanding(
-                config, requested
+                config, requested, include_shared=not single_validate_complete
             ):
                 # The seal-retire take itself is busy while this
                 # batch's finish journal is outstanding (#2146): the

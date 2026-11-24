@@ -33,6 +33,7 @@ from wrkslots.tests.test_lifecycle import (
     create,
     make_project,
     mark_owner_dead,
+    prepare_dead_validate_slots,
     remove_completed_validation,
     set_liveness,
     stub_validate_batch_censuses,
@@ -221,6 +222,52 @@ def test_fenced_finish_refuses_at_the_bound_with_journal_and_seal_kept(
     ]
 
 
+def test_grouped_revalidate_refusal_rolls_its_fence_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A grouped slot whose revalidate refuses is rolled back, not left fenced."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    prepare_dead_validate_slots(project, ["a", "b"])
+    config = wrkslots._load_config(str(project), "testhost")
+    stub_validate_batch_censuses(monkeypatch)
+    monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
+
+    real_revalidate = wrkslots._revalidate_prepared_private_finish
+
+    def refusing_revalidate(
+        config_arg: wrkslots.Config, prepared: object, *args: object, **kwargs: object
+    ) -> object:
+        if prepared.record.slot == "a":  # type: ignore[attr-defined]
+            raise wrkslots.Refusal("probe revalidate refusal")
+        return real_revalidate(config_arg, prepared, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        wrkslots, "_revalidate_prepared_private_finish", refusing_revalidate
+    )
+    result = wrkslots.main(
+        [
+            "--project-root",
+            str(project),
+            "remove-validate-batch",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--slot",
+            "a=1",
+            "--slot",
+            "b=1",
+        ]
+    )
+    assert result != 0
+    # Slot a was rolled back (still active, fence restored, no
+    # journal), slot b was removed, and no seal outlives its batch.
+    assert [row["slot"] for row in active_slots(project) if isinstance(row, dict)] == [
+        "a"
+    ]
+    assert wrkslots._validate_batch_seal_journals(config) == []
+    assert wrkslots._outstanding_journals(config) == []
+
+
 def test_remove_lock_takes_share_one_overall_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -259,12 +306,17 @@ def test_seal_retire_busy_with_nothing_removed_still_retires_the_seal(
     config = wrkslots._load_config(str(project), "testhost")
     census_ran = threading.Event()
 
+    held, release = threading.Event(), threading.Event()
+
     def refusing_census(
         paths: object, **_kwargs: object
     ) -> wrkslots._ProcessPathCensus:
         census_ran.set()
-        # Fixture duration only: with --wait-lock 1 this puts the
-        # shared deadline in the spent state the review reproduced.
+        # Park until the holder owns the state lock (deterministic
+        # ordering), then let wall time pass the old shared deadline:
+        # the retire take certainly meets the holder busy, in the
+        # spent state the review reproduced.
+        held.wait(timeout=300)
         time.sleep(1.5)
         raise wrkslots.Refusal("probe census refusal: nothing is removed")
 
@@ -281,7 +333,6 @@ def test_seal_retire_busy_with_nothing_removed_still_retires_the_seal(
     # Hold the state lock across the seal-retire take: nothing was
     # removed and no finish is outstanding, so the owned seal must
     # still be retired (without the lock) instead of stranded.
-    held, release = threading.Event(), threading.Event()
     holder = _hold_state_lock(config, held, release)
     try:
         assert held.wait(timeout=120)
