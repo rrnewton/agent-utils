@@ -728,12 +728,12 @@
   pointer-events: none;
 }
 
-/* `#2209 vibe-talk-saved-chip-covers-header-label`: while the pill has something to
-   say, the list's first seam (its header label) stands below the pill's line instead
-   of under it. Only the seam moves, only while the pill is up: the pane still
-   reserves no band (`#1320`), and rows still pass under the floating line. */
-#screen-main:has(> #channel-freshness-anchor > #channel-freshness:not([hidden]):not([data-idle])) #scroll-area .messages > li:first-child {
-  margin-top: calc(var(--freshness-box) + 0.35rem);
+/* `#2209 vibe-talk-saved-chip-covers-header-label`: when the head of the list is a
+   seam (its label centred on the pill's own line), the pill's line stands below the
+   seam instead of over it. The list never moves (`#1210`, `#1320`): only the pill
+   gives way, and message rows still pass under it as they scroll. */
+#screen-main:not([hidden]):not([data-searching]):has(#discord-log > li.seam:first-child, #discord-log > li:first-child > .row-seam):has(#channel-freshness-anchor > #channel-freshness:not([hidden]):not([data-idle])) #channel-freshness-anchor {
+  transform: translateY(35px);
 }
 
 /* `#1862 vibe-talk-floaters-off-text`: a current pill is waited out, as the
