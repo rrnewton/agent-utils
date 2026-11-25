@@ -53551,7 +53551,7 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
         if owner is not None:
             _assert_owner_auth(
                 snapshot, str(args.agent), owner,
-                int(args.expected_generation),  # type: ignore[arg-type]
+                int(args.expected_generation),
             )
             for item in snapshot.checkouts:
                 if item.vcs == "eden":
@@ -53812,12 +53812,12 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
                         visible = gather.visible
                     else:
                         try:
-                            visible = {
+                            visible = frozenset(
                                 item[0]
                                 for item in eden.draft_candidate_info(
                                     _accounting_runner(_eden_runner), mount
                                 )
-                            }
+                            )
                         except eden.EdenError as exc:
                             raise Refusal(
                                 f"draft capture for checkout {checkout.name} "
