@@ -735,6 +735,12 @@
 #screen-main:not([hidden]):not([data-searching]):has(#discord-log > li.seam:first-child, #discord-log > li:first-child > .row-seam):has(#channel-freshness-anchor > #channel-freshness:not([hidden]):not([data-idle])) #channel-freshness-anchor {
   transform: translateY(35px);
 }
+/* The search glass does not ride the pill's line down: it counter-translates by the
+   same 35px, so it sits in one place whether the pill shows or not (as on main). */
+#screen-main:not([hidden]):not([data-searching]):has(#discord-log > li.seam:first-child, #discord-log > li:first-child > .row-seam):has(#channel-freshness-anchor > #channel-freshness:not([hidden]):not([data-idle])) #search-float {
+  transform: translateY(calc(-50% - 35px));
+}
+
 /* Option C (liaison, awaiting the owner's pick): while the pill is up, the head's
    day separator hides rather than sit half under the pill; it returns, unmoved,
    the moment the pill goes. `visibility` keeps its layout, so nothing shifts. */
