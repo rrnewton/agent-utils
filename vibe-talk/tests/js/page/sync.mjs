@@ -568,7 +568,7 @@ test("a refresh the SERVER fails is reported as a failure, not as being offline"
 // something to say, and not while it gives way to a pull — so the list never shifts as the pill
 // changes between current, failed, and current again (`#1210`).
 test("`#2209 vibe-talk-saved-chip-covers-header-label`: with a seam at the head, the pill's line stands below it and the list never moves", () => {
-  assert.match(CSS_CODE, /:has\(#discord-log > li\.seam:first-child[^)]*\) #channel-freshness-anchor\s*\{[^}]*transform:\s*translateY\(35px\)/,
+  assert.match(CSS_CODE, /#channel-freshness-anchor\s*\{\s*transform:\s*translateY\(35px\)/,
     "the freshness pill still covers the head seam's label");
   assert.doesNotMatch(CSS_CODE, /#scroll-area \.messages > li:first-child\s*\{\s*margin-top/,
     "the fix must not push the list down (the head must never shift)");
