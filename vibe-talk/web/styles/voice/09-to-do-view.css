@@ -735,6 +735,12 @@
 #screen-main:not([hidden]):not([data-searching]):has(#discord-log > li.seam:first-child, #discord-log > li:first-child > .row-seam):has(#channel-freshness-anchor > #channel-freshness:not([hidden]):not([data-idle])) #channel-freshness-anchor {
   transform: translateY(35px);
 }
+/* Option C (liaison, awaiting the owner's pick): while the pill is up, the head's
+   day separator hides rather than sit half under the pill; it returns, unmoved,
+   the moment the pill goes. `visibility` keeps its layout, so nothing shifts. */
+#screen-main:not([hidden]):has(#channel-freshness-anchor > #channel-freshness:not([hidden]):not([data-idle])) #discord-log > li:first-child > .row-seam {
+  visibility: hidden;
+}
 
 /* `#1862 vibe-talk-floaters-off-text`: a current pill is waited out, as the
    idle status confirmation is (`#1859`): announced, not floated over the

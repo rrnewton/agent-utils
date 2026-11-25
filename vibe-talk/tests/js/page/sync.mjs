@@ -567,6 +567,11 @@ test("a refresh the SERVER fails is reported as a failure, not as being offline"
 // over the head of the list and the pane reserves NO room for it at any time — not while it has
 // something to say, and not while it gives way to a pull — so the list never shifts as the pill
 // changes between current, failed, and current again (`#1210`).
+test("`#2209 option C`: while the pill is up, the head's day separator hides and returns unmoved", () => {
+  assert.match(CSS_CODE, /#discord-log > li:first-child > \.row-seam\s*\{\s*visibility:\s*hidden/,
+    "the day separator still sits under the freshness pill while it shows");
+});
+
 test("`#2209 vibe-talk-saved-chip-covers-header-label`: with a seam at the head, the pill's line stands below it and the list never moves", () => {
   assert.match(CSS_CODE, /#channel-freshness-anchor\s*\{\s*transform:\s*translateY\(35px\)/,
     "the freshness pill still covers the head seam's label");
