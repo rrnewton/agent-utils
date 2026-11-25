@@ -75528,9 +75528,6 @@ def _remove_validate_batch(
             owned_seal,
             single_validate_complete=single_validate_complete,
         )
-    finally:
-        _ACTIVE_REMOVE_LOCK_BUDGET.reset(_seal_token)
-    try:
         # Lock acquisition and the exact seal/preflight establish which paths
         # the census must cover, but are not census work.  Starting this budget
         # before Phase A made a slow registry preflight consume most or all of
@@ -75669,6 +75666,9 @@ def _remove_validate_batch(
                     private_cleanup.same_uid_census_performed
                 )
     finally:
+        # The budget governed only the seal take above; the retire
+        # take below waits its own bound, never the budget.
+        _ACTIVE_REMOVE_LOCK_BUDGET.reset(_seal_token)
         try:
             # Keeps the configuration locks while queueing (#2000): it is part of the
             # validation-removal path, judged from the configuration's layout and salvage
