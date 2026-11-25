@@ -915,8 +915,24 @@ GEOMETRY_JS = """() => {""" + f"""
         const glass = document.getElementById('search-toggle');
         if (!shown(glass)) return [`${layout}: the search glass is not on screen`];
         const g = box(glass), found = [], mid = (r) => (r.top + r.bottom) / 2;
-        const off = mid(g) - mid(p);
-        if (Math.abs(off) > 1.5) found.push(`${layout}: the glass is centred ${off.toFixed(1)}px off the pill's line`);
+        // `#2209 vibe-talk-saved-chip-covers-header-label`: the glass keeps one fixed spot
+        // whether the pill shows or not, as it does on main. It used to be asserted centred
+        // on the pill's line, from the old layout where the pill sat on the top seam level
+        // with the glass; with the pill's line now standing below a head seam, that
+        // premise no longer holds, so the check is the fixed spot instead: record the
+        // glass's place with the pill gone, and hold it to that place with the pill up.
+        const pillUp = shown(pill) && !pill.hasAttribute('data-idle');
+        if (!pillUp) window.__glassHome = {top: g.top, left: g.left};
+        const home = window.__glassHome;
+        if (home && (Math.abs(g.top - home.top) > 1.5 || Math.abs(g.left - home.left) > 1.5)) {
+            found.push(`${layout}: the glass moved ${Math.abs(g.top - home.top).toFixed(1)}px from its fixed spot`);
+        }
+        // ...and it never overlaps the pill or the count header at the head of the list.
+        const summary = document.querySelector('#pane-discord .seam-summary, #discord-log > li.seam');
+        const countHeader = summary ? (summary.querySelector('.seam-label') || summary) : null;
+        if (countHeader && shown(countHeader) && meets(g, box(countHeader))) {
+            found.push(`${layout}: the glass overlaps the count header`);
+        }
         // `#211 link-filter`: drawn larger than the pill since the owner called the pill-sized one
         // "very small", and still a disc.
         if (g.height < GLASS_MIN_PX || g.height < p.height + 8 || Math.abs(g.width - g.height) > 0.5) {
