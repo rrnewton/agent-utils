@@ -116,7 +116,7 @@ def test_remove_refuses_when_a_slow_census_spends_the_lock_budget(
     with pytest.raises(wrkslots_cli.Refusal) as refused:
         _python_remove(root, budget_seconds=None)
     message = str(refused.value)
-    assert "used its 1-second budget for work before deletion" in message
+    assert "used its 1-second CPU work budget for work before deletion" in message
     assert "'wrkslots remove --no-lock-budget'" in message
     assert home.exists()
     assert (root / "worktrees" / "slot-a" / "repo").is_dir()

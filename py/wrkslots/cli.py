@@ -20136,12 +20136,20 @@ def _communicate_within(
 
     def collect() -> None:
         try:
-            outcome.append(process.communicate(data))  # type: ignore[arg-type]
+            outcome.append(process.communicate(data))
         except BaseException as exc:
             failure.append(exc)
 
     waiter = threading.Thread(target=collect, daemon=True)
     waiter.start()
+    if wall_allowance <= 0.0 or (cpu_allowance is not None and cpu_allowance <= 0.0):
+        # An already-spent bound refuses before any poll interval passes.
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        waiter.join(_AGENT_REMOVE_BATCH_REAP_SECONDS)
+        if timeout_refusal is not None:
+            raise timeout_refusal from None
+        raise _item_budget_refusal(what) from None
 
     def kill_group() -> None:
         # The waiter thread owns communicate(); kill by group only.
@@ -58084,14 +58092,14 @@ def _coerce_census_budget(
     )
 
 
-def _audit_cache_check_deadline(budget: _CensusBudget | None) -> None:
+def _audit_cache_check_deadline(budget: _CensusBudget | float | None) -> None:
     budget = _coerce_census_budget(budget)
     if budget is not None:
         budget.check("traversal")
 
 
 def _open_absolute_directory_nofollow(
-    path: Path, label: str, *, deadline: _CensusBudget | None = None
+    path: Path, label: str, *, deadline: _CensusBudget | float | None = None
 ) -> int:
     if not path.is_absolute() or ".." in path.parts:
         raise Refusal(f"{label} must be a canonical absolute directory")
@@ -58765,7 +58773,7 @@ def _audit_cache_root_identity(
     config: Config,
     cache: CacheDirectory,
     *,
-    deadline: _CensusBudget | None = None,
+    deadline: _CensusBudget | float | None = None,
 ) -> tuple[int, int, int, int, int] | None:
     if deadline is None:
         return _audit_cache_root_identity_unbounded(config, cache)
@@ -58850,7 +58858,7 @@ def _validated_audit_cache_root(
     cache: CacheDirectory,
     identity: Sequence[int],
     *,
-    deadline: _CensusBudget | None = None,
+    deadline: _CensusBudget | float | None = None,
 ) -> dict[str, object]:
     """Accept persisted progress only when every structural invariant holds."""
 
@@ -59125,7 +59133,7 @@ def _open_audit_cache_child(
     cache: CacheDirectory,
     label: Path,
     *,
-    deadline: _CensusBudget | None = None,
+    deadline: _CensusBudget | float | None = None,
 ) -> tuple[int, os.stat_result, int]:
     """Open one child and close it on every failure before ownership transfer."""
 
@@ -59153,7 +59161,7 @@ def _open_audit_cache_relative(
     root_identity: Sequence[int],
     relative: str,
     *,
-    deadline: _CensusBudget | None = None,
+    deadline: _CensusBudget | float | None = None,
 ) -> tuple[int, os.stat_result, int]:
     """Open a descendant through exact checkout and cache-root identities."""
 
@@ -59293,7 +59301,7 @@ def _resume_audit_cache_root(
     root: dict[str, object],
     *,
     budget: _AuditWorkBudget,
-    deadline: _CensusBudget,
+    deadline: _CensusBudget | float,
     finalize: bool = True,
 ) -> bool:
     """Isolate traversal while retaining work already done on every failure."""
@@ -59408,7 +59416,7 @@ def _resume_audit_cache_root_unbounded(
     root: dict[str, object],
     *,
     budget: _AuditWorkBudget,
-    deadline: _CensusBudget,
+    deadline: _CensusBudget | float,
     finalize: bool = True,
 ) -> bool:
     """Advance one exact root without turning an incomplete count into zero."""
@@ -59755,7 +59763,7 @@ def _judge_audited_nested_repositories(
     cache: CacheDirectory,
     root: Mapping[str, object],
     *,
-    deadline: _CensusBudget,
+    deadline: _CensusBudget | float,
 ) -> str | None:
     """Judge a verified validation cache's nested repositories as removal would.
 

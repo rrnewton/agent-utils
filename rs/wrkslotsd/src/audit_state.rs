@@ -2939,8 +2939,7 @@ fn clock_ticks_per_second() -> f64 {
 /// CPU ticks (utime + stime, plus children for self) from one stat text.
 fn stat_cpu_ticks(text: &str, include_children: bool) -> Option<i64> {
     let fields: Vec<&str> = text.rsplit(')').next()?.split_whitespace().collect();
-    let own: i64 =
-        fields.get(11)?.parse::<i64>().ok()? + fields.get(12)?.parse::<i64>().ok()?;
+    let own: i64 = fields.get(11)?.parse::<i64>().ok()? + fields.get(12)?.parse::<i64>().ok()?;
     if !include_children {
         return Some(own);
     }
@@ -2951,13 +2950,18 @@ fn stat_cpu_ticks(text: &str, include_children: bool) -> Option<i64> {
 
 /// Own CPU plus reaped children (user + system) in seconds (#2219).
 fn process_cpu_seconds() -> f64 {
-    let Ok(text) = std::fs::read_to_string("/proc/self/stat") else {
-        return 0.0;
-    };
-    let Some(ticks) = stat_cpu_ticks(&text, true) else {
-        return 0.0;
-    };
-    ticks as f64 / clock_ticks_per_second()
+    // Process CPU at nanosecond resolution; children from /proc ticks.
+    let process = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    let own = process.tv_sec as f64 + process.tv_nsec as f64 / 1e9;
+    let children = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|text| {
+            let total = stat_cpu_ticks(&text, true)?;
+            let own_ticks = stat_cpu_ticks(&text, false)?;
+            Some((total - own_ticks) as f64 / clock_ticks_per_second())
+        })
+        .unwrap_or(0.0);
+    own + children
 }
 
 /// Live CPU (user + system) of one running process, if readable.
@@ -4202,14 +4206,10 @@ fn bind_root_identity(
     });
     loop {
         if deadline.expired().is_some() {
-            return Err(CensusFault::Timeout(
-                deadline.timeout_text("root binding"),
-            ));
+            return Err(CensusFault::Timeout(deadline.timeout_text("root binding")));
         }
         let remaining_wall = (deadline.wall_limit - deadline.wall_elapsed()).max(0.0);
-        match receiver.recv_timeout(std::time::Duration::from_secs_f64(
-            remaining_wall.min(0.05),
-        )) {
+        match receiver.recv_timeout(std::time::Duration::from_secs_f64(remaining_wall.min(0.05))) {
             Ok(Ok(identity)) => {
                 check_deadline(deadline)?;
                 return Ok(identity);
@@ -4670,9 +4670,7 @@ fn resume_root(
                 let mut complete = false;
                 while budget.remaining() > 0 {
                     if deadline.expired().is_some() {
-                        return Err(CensusFault::Timeout(
-                            deadline.timeout_text("traversal"),
-                        ));
+                        return Err(CensusFault::Timeout(deadline.timeout_text("traversal")));
                     }
                     let Some((name, next_cursor)) = stream.next_entry()? else {
                         complete = true;

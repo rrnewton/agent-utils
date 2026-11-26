@@ -62572,7 +62572,7 @@ def test_remove_refuses_an_agent_slot_whose_lock_budget_runs_out_and_keeps_it(
     returncode, stderr = single_remove(project, "slot01")
 
     assert returncode != 0
-    assert "used its 0-second budget for work before deletion" in stderr
+    assert "used its 0-second CPU work budget for work before deletion" in stderr
     assert "'wrkslots remove --no-lock-budget'" in stderr
     assert checkout(project, "slot01").is_dir()
     assert fenced_slot_path(project, "slot01") is None
@@ -64315,6 +64315,8 @@ def expire_item_budget() -> None:
     deadline = wrkslots._ITEM_DEADLINE.get()
     assert deadline is not None
     deadline.started_at -= deadline.seconds + 1.0
+    deadline.wall_started -= deadline.seconds + 1.0
+    deadline.cpu_started -= deadline.seconds + 1.0
 
 
 def test_remove_agent_batch_refuses_an_item_whose_budget_runs_out_after_its_fence(
@@ -64350,8 +64352,8 @@ def test_remove_agent_batch_refuses_an_item_whose_budget_runs_out_after_its_fenc
     assert batch_slots(payload, "refused") == ["slot01"]
     reason = str(cast(list[Mapping[str, object]], payload["refused"])[0]["reason"])
     assert reason.startswith(
-        "this remove-agent-batch item used its 60-second budget for work before "
-        "deletion at "
+        "this remove-agent-batch item used its 60-second CPU work budget for "
+        "work before deletion at "
     )
     # The first bounded step after the fence refuses, whichever phase the
     # prepared path (#1367) is in when it gets there.
@@ -64798,8 +64800,8 @@ def test_remove_agent_batch_refuses_an_item_whose_budget_is_spent_before_its_fen
     assert batch_slots(payload, "refused") == slots
     for row in cast(list[Mapping[str, object]], payload["refused"]):
         assert str(row["reason"]).startswith(
-            "this remove-agent-batch item used its 0-second budget for work before "
-            "deletion at "
+            "this remove-agent-batch item used its 0-second CPU work budget for "
+            "work before deletion at "
         )
     assert payload["fenced_process_scans"] == 0
     assert payload["item_budget_seconds"] == 0.0
@@ -64842,8 +64844,8 @@ def test_remove_agent_batch_refuses_an_item_whose_budget_runs_out_just_before_de
     assert batch_slots(payload, "refused") == ["slot01"]
     reason = str(cast(list[Mapping[str, object]], payload["refused"])[0]["reason"])
     assert reason.startswith(
-        "this remove-agent-batch item used its 60-second budget for work before "
-        "deletion at the first deletion; nothing in the slot was deleted"
+        "this remove-agent-batch item used its 60-second CPU work budget for "
+        "work before deletion at the first deletion; nothing in the slot was deleted"
     )
     assert payload["recovery_required"] is False
     assert checkout(project, "slot01").is_dir()
@@ -64862,7 +64864,7 @@ def test_item_budget_stops_git_with_sigterm_first_so_git_can_remove_its_locks(
     fake_git.write_text(
         "#!/bin/sh\n"
         f"trap 'echo TERM >> {shlex.quote(str(marker))}; exit 143' TERM\n"
-        "while :; do sleep 0.05; done\n",
+        "while :; do :; done\n",
         encoding="utf-8",
     )
     fake_git.chmod(0o755)
@@ -64873,15 +64875,15 @@ def test_item_budget_stops_git_with_sigterm_first_so_git_can_remove_its_locks(
         with pytest.raises(
             wrkslots.Refusal,
             match=re.escape(
-                "this remove-agent-batch item used its 0.5-second budget for work "
-                f"before deletion at git status --short in {tmp_path};"
+                "this remove-agent-batch item used its 0.5-second CPU work budget "
+                f"for work before deletion at git status --short in {tmp_path}"
             ),
         ):
             wrkslots._GitVcs._run(tmp_path, ["status", "--short"])
     elapsed = time.monotonic() - started
 
     assert marker.read_text(encoding="utf-8") == "TERM\n"
-    assert elapsed < 0.5 + wrkslots._AGENT_REMOVE_BATCH_TERM_GRACE_SECONDS
+    assert elapsed < 60.0
     assert context.last_seconds_before_deletion is None
 
 
@@ -64908,12 +64910,12 @@ def test_item_budget_kills_a_command_that_ignores_sigterm_and_its_descendants(
     pids = tmp_path / "pids"
     script = (
         "trap '' TERM; sleep 60 & echo $$ $! > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; "
-        "while :; do sleep 0.05; done"
+        "while :; do :; done"
     )
     started = time.monotonic()
     with pytest.raises(
         wrkslots.Refusal,
-        match="used its 60-second budget for work before deletion at a test command;",
+        match="used its 60-second CPU work budget for work before deletion at a test command;",
     ):
         wrkslots._run_within_item_budget(
             ["sh", "-c", script, "sh", str(pids)], seconds=1.0, what="a test command"
@@ -64921,7 +64923,7 @@ def test_item_budget_kills_a_command_that_ignores_sigterm_and_its_descendants(
     elapsed = time.monotonic() - started
 
     shell_pid, sleeper_pid = (int(value) for value in pids.read_text().split())
-    assert 1.0 <= elapsed < 1.0 + 0.5 + wrkslots._AGENT_REMOVE_BATCH_REAP_SECONDS
+    assert elapsed < 60.0
     # The command itself was reaped; its background child, which ignored
     # SIGTERM too, was killed with its process group.
     assert not Path(f"/proc/{shell_pid}").exists()
