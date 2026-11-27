@@ -1179,6 +1179,59 @@ registration is pruned and its branch deleted. The per-file emptying walks are s
 large validation tree goes in one operation instead of file by file. Slots without that backing
 keep the previous path unchanged.
 
+### Prompt, deterministic teardown: `--unit-proof` (#2392)
+
+`wrkslots remove SLOT --validate-complete --unit-proof --coordinator-pid P --expected-generation G`
+removes a validate slot on a worktrees-image bind with no process census. Each step finishes
+within a fixed bound or returns a named result; nothing loops until the process table settles.
+
+1. **Kill.** `cgroup.kill` on the validation's slice `validate-SLOT.slice`, then a wait driven by
+   `cgroup.events`, at most 60 seconds, for it to empty. Removal of the cgroup counts as empty.
+   Past the bound: `cgroup-not-empty`, listing the remaining tasks and their states. An absent
+   slice (the validation was not launched under it) prints `slice-absent: kill skipped`, and the
+   later steps still run.
+2. **Unmount the host binds once, never lazily.** `EBUSY` means some process in this mount
+   namespace still has its directory, root or an open file beneath the checkout:
+   `checkout-in-use-through-host-path`.
+3. **One pass over the same-UID mount namespaces,** at most 10 seconds
+   (`namespace-scan-incomplete`): each process's `/proc/PID/ns/mnt` once, in PID order, each
+   namespace's mount table once. Any other mount of the subvolume, or of a directory in it, is
+   `checkout-mounted-in-another-namespace`. A same-UID process whose namespace the kernel hides
+   (it made itself non-dumpable) passes only when its `comm` and `argv[0]` match a fixed list:
+   the user's systemd manager, `(sd-pam)`, `sshd`, `gnome-keyring-daemon` and the `buck2`
+   client. Any other is `namespace-unreadable:COMM`. A buck2 client that holds the checkout in
+   the host namespace is still caught by step 2; buck2 clients create no private mount namespace.
+4. **Delete** the subvolume with the existing `sudo -n btrfs subvolume delete`, which is O(1),
+   bounded at 120 seconds (`delete-timeout`, `delete-refused`).
+
+A slot that cannot take this path (a per-slot disk image, the direct layout, no bind,
+initialized submodules) is refused as `slot-not-unit-proof-placed`. There is no file-by-file
+fallback. Every refusal re-establishes the bind and deletes nothing. Each teardown prints one
+line, for example:
+
+```text
+unit-proof slot=validate-fresh-... result=retired at=2026-11-28T15:00:00+00:00 load1=241.3 kill=killed kill_wait_s=0.01 unmount_s=0.05 scan_s=0.71 namespaces=140 unreadable="..." unreadable-allowed="sshd x1, systemd x1" delete_s=0.2 referenced_bytes=31457280 remove_s=3.1
+```
+
+**The result names are a stable interface: new ones may be added, none is ever renamed.** They
+are `retired`, `cgroup-not-empty`, `checkout-in-use-through-host-path`,
+`checkout-mounted-in-another-namespace`, `namespace-scan-incomplete`, `namespace-unreadable`,
+`delete-timeout`, `delete-refused`, `slot-not-unit-proof-placed` and `teardown-stuck`.
+
+`wrkslots sweep-validate-teardowns --coordinator-pid P` re-attempts exactly the slots whose last
+unit-proof result was transient, once each per sweep, with the same bounds. A slot that fails
+three sweeps in a row is reported as `teardown-stuck` and left for a person. The last results are
+kept host-locally in `$XDG_STATE_HOME/wrkslots/validate-teardowns/` (default `~/.local/state`),
+one file per slot, outside the registry and the control directory.
+
+What the proof assumes, as the census does: the owner's other processes cooperate. These are
+not detected:
+- a same-UID process that reaches into a running validation through `/proc/PID/root`, `cwd` or
+  `fd`, or ptrace, and keeps a reference;
+- a hold through the worktrees image's own root path, which only wrkslots uses;
+- a private mount-namespace copy held by an allow-listed non-dumpable process;
+- a mount namespace with no live process.
+
 ## Slot-state homes
 
 A slot's private state home (`slot-state/<slot_type>/<slot>` under the control

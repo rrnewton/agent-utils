@@ -49,7 +49,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
 
-from wrkslots import __version__, eden, imagecmd, sandbox, slotimage, sockdiag, worktreesimage, yamlconfig
+from wrkslots import __version__, eden, imagecmd, sandbox, slotimage, sockdiag, unitproof, worktreesimage, yamlconfig
 
 VERSION = __version__
 
@@ -71312,6 +71312,37 @@ def _still_registered_in(
     return None
 
 
+def _unit_proof_subvolume_identity(
+    mount_dir: Path, subvolume: str, fenced_slot: Path
+) -> tuple[str, str] | None:
+    """``(MAJOR:MINOR, root)`` the namespace pass looks for.
+
+    The live bind's own mountinfo identity is preferred; without a bind
+    mounted (an earlier attempt's rebind failed), the image mount's
+    device and the subvolume's path below the image root.
+    """
+
+    live = worktreesimage.bind_identity(fenced_slot)
+    if live is not None and live[1] != "/":
+        return live
+    image = worktreesimage.bind_identity(mount_dir)
+    if image is None:
+        return None
+    device, image_root = image
+    base = image_root.rstrip("/")
+    return device, f"{base}/{subvolume.strip('/')}"
+
+
+def _unit_proof_rebind(
+    config: Config, mount_dir: Path, bind_slot: str, fenced_slot: Path
+) -> None:
+    """Re-establish a unit-proof slot's bind after a refusal, idempotently."""
+
+    if worktreesimage.bind_identity(fenced_slot) is None:
+        worktreesimage.bind_slot(config.control, mount_dir, bind_slot, fenced_slot)
+    _refresh_owned_mounts(config)
+
+
 def _validate_subvolume_delete_first(
     config: Config,
     record: ActiveRecord,
@@ -71325,6 +71356,7 @@ def _validate_subvolume_delete_first(
     removing: set[str],
     journal_path: Path,
     registration_probe: bool = True,
+    unit_proof: _PrivateCleanupContext | None = None,
 ) -> bool:
     """Delete a subvolume-backed validate slot subvolume-first (#1746).
 
@@ -71339,11 +71371,29 @@ def _validate_subvolume_delete_first(
     updated exactly as the per-checkout loop would have done.  A
     refusal after the bind is unmounted re-establishes the bind and
     deletes nothing.
+
+    With ``unit_proof`` (the unit-proof teardown) there is no fallback:
+    a slot that cannot take this path is refused as
+    ``slot-not-unit-proof-placed``; the bind comes down by one unlazy
+    unmount whose ``EBUSY`` refuses (``checkout-in-use-through-host-path``);
+    one bounded pass over the same-UID mount namespaces must find no
+    other mount of the subvolume; and the delete is the existing O(1)
+    privileged ``btrfs subvolume delete``.  Every refusal re-establishes
+    the bind and deletes nothing.
     """
+
+    def not_placed(reason: str) -> Refusal:
+        return Refusal(
+            f"{unitproof.NOT_PLACED}: validate slot {record.slot} {reason}; "
+            "nothing was deleted (unit-proof teardown never falls back to a "
+            "file-by-file delete; use the ordinary remove for this slot)"
+        )
 
     if record.slot_type != "validate":
         return False
     if _slot_image_at(config, fenced_slot) is not None:
+        if unit_proof is not None:
+            raise not_placed("is a per-slot disk image, not a worktrees-image bind")
         return False
     bind_slot = _worktrees_bind_slot(config, fenced_slot)
     direct = (
@@ -71353,9 +71403,21 @@ def _validate_subvolume_delete_first(
         and worktreesimage.is_subvolume(fenced_slot)
     )
     if bind_slot is None and not direct:
+        if unit_proof is not None:
+            raise not_placed("has no worktrees-image bind")
         return False
+    if unit_proof is not None and bind_slot is None:
+        raise not_placed(
+            "is in the direct layout: no host bind exists whose unlazy unmount "
+            "could prove the checkout unused"
+        )
     for checkout in moved_checkouts:
         if vcs.initialized_submodules(moved_paths[checkout.name]):
+            if unit_proof is not None:
+                raise not_placed(
+                    f"checkout {checkout.name} has initialized submodules, whose "
+                    "shared admin only 'git worktree remove' cleans up"
+                )
             return False
     # #1766: judge every repository registration of every checkout
     # before anything irreversible.  A locked registration makes prune
@@ -71380,11 +71442,35 @@ def _validate_subvolume_delete_first(
         )
     mount_dir: Path | None = None
     records: dict[str, worktreesimage.BindRecord] = {}
+    report = unit_proof.unit_proof_report if unit_proof is not None else {}
+    identity: tuple[str, str] | None = None
     if bind_slot is not None:
         mount_dir = worktreesimage.image_mount_dir(config.control)
         try:
             records = worktreesimage.load_bind_records(config.control)
-            worktreesimage.umount_point(fenced_slot)
+            if unit_proof is None:
+                worktreesimage.umount_point(fenced_slot)
+            else:
+                if bind_slot not in records:
+                    raise not_placed(f"has no bind record for {bind_slot}")
+                identity = _unit_proof_subvolume_identity(
+                    mount_dir, records[bind_slot].subvolume, fenced_slot
+                )
+                if identity is None:
+                    raise not_placed(
+                        "has no readable mount identity (device and subvolume "
+                        "root) to scan the mount namespaces for"
+                    )
+                started = time.monotonic()
+                try:
+                    worktreesimage.unmount_bind_once(fenced_slot)
+                except worktreesimage.WorktreesImageBusy as exc:
+                    _unit_proof_rebind(config, mount_dir, bind_slot, fenced_slot)
+                    raise Refusal(
+                        f"{unitproof.CHECKOUT_IN_USE}: {exc}; the bind is in "
+                        f"place and nothing was deleted (slot {record.slot})"
+                    ) from exc
+                report["unmount_seconds"] = round(time.monotonic() - started, 3)
         except worktreesimage.WorktreesImageError as exc:
             raise Refusal(
                 f"cannot unmount the worktrees-image bind at {fenced_slot}: {exc}"
@@ -71399,6 +71485,46 @@ def _validate_subvolume_delete_first(
                 "re-established and nothing was deleted - reclaim the "
                 "original or switch layout before removing the slot"
             )
+        if unit_proof is not None:
+            assert identity is not None
+            scan = unitproof.scan_namespaces_for_mount(identity[0], identity[1])
+            report["namespace_scan"] = {
+                "complete": scan.complete,
+                "seconds": scan.seconds,
+                "namespaces": scan.namespaces,
+                "same_uid_processes": scan.same_uid,
+                "holders": scan.holders,
+                "unreadable": scan.unreadable,
+            }
+            problem: tuple[str, str] | None = None
+            if not scan.complete:
+                problem = (
+                    unitproof.SCAN_INCOMPLETE,
+                    f"the one namespace pass passed its "
+                    f"{unitproof.NAMESPACE_SCAN_SECONDS:g}s bound after "
+                    f"{scan.describe()}",
+                )
+            elif scan.holders:
+                problem = (
+                    unitproof.MOUNTED_ELSEWHERE,
+                    "the subvolume is still mounted in "
+                    + "; ".join(scan.holders[:8])
+                    + f" ({scan.describe()})",
+                )
+            elif scan.unreadable_refused:
+                pid, comm = scan.unreadable_refused[0]
+                problem = (
+                    f"{unitproof.NAMESPACE_UNREADABLE}:{comm}",
+                    f"same-UID process {pid} ({comm}) hides its mount namespace "
+                    "and is not on the allow-list; unreadable: "
+                    + ", ".join(scan.unreadable),
+                )
+            if problem is not None:
+                _unit_proof_rebind(config, mount_dir, bind_slot, fenced_slot)
+                raise Refusal(
+                    f"{problem[0]}: {problem[1]}; the bind was re-established "
+                    f"and nothing was deleted (slot {record.slot})"
+                )
     for checkout in moved_checkouts:
         removing.add(checkout.name)
     journal["removing"] = sorted(removing)
@@ -71406,9 +71532,20 @@ def _validate_subvolume_delete_first(
     try:
         if bind_slot is not None:
             assert mount_dir is not None
-            worktreesimage.delete_slot_subvolume(
-                mount_dir / records[bind_slot].subvolume
-            )
+            subvolume_path = mount_dir / records[bind_slot].subvolume
+            if unit_proof is not None:
+                report["referenced_bytes"] = worktreesimage.qgroup_referenced_bytes(
+                    mount_dir, subvolume_path
+                )
+                report["delete"] = (
+                    "existing privileged path: sudo -n btrfs subvolume delete "
+                    f"(bound {worktreesimage._SUDO_TIMEOUT_SECONDS:g}s; "
+                    "user_subvol_rm_allowed not used)"
+                )
+                started = time.monotonic()
+            worktreesimage.delete_slot_subvolume(subvolume_path)
+            if unit_proof is not None:
+                report["delete_seconds"] = round(time.monotonic() - started, 3)
             worktreesimage.forget_bind(config.control, bind_slot)
         else:
             worktreesimage.delete_slot_subvolume(fenced_slot)
@@ -71416,6 +71553,16 @@ def _validate_subvolume_delete_first(
         if bind_slot is not None:
             assert mount_dir is not None
             worktreesimage.bind_slot(config.control, mount_dir, bind_slot, fenced_slot)
+        if unit_proof is not None:
+            name = (
+                unitproof.DELETE_TIMEOUT
+                if "timed out" in str(exc)
+                else unitproof.DELETE_REFUSED
+            )
+            raise Refusal(
+                f"{name}: btrfs subvolume delete for validate slot {record.slot}: "
+                f"{exc}; the bind was re-established and the slot is preserved"
+            ) from exc
         raise Refusal(
             f"btrfs subvolume delete refused for validate slot {record.slot}: "
             f"{exc}; nothing was deleted and the slot is preserved"
@@ -71638,7 +71785,18 @@ def _finish_remove_paths(
         allow_live_validate_owner=finish.allow_live_validate_owner,
         owner_consented=finish.owner_consented,
     )
-    if (
+    if finish.private_cleanup is not None and finish.private_cleanup.unit_proof:
+        # Unit-proof teardown: the slice was killed and proven empty
+        # before this finish began, and _validate_subvolume_delete_first
+        # proves the checkout unreachable (unlazy unmount, one bounded
+        # namespace pass) before it deletes.  No census runs here, and a
+        # slot that cannot take that path is refused by name there.
+        if record.slot_type != "validate":
+            raise Refusal(
+                f"{unitproof.NOT_PLACED}: --unit-proof applies only to validate slots; "
+                f"{record.slot} is {record.slot_type}"
+            )
+    elif (
         finish.absent_slot
         and record.owner is not None
         and _process_state(record.owner)[0] == "dead"
@@ -72075,6 +72233,12 @@ def _finish_remove_paths(
                 removed=removed,
                 removing=removing,
                 journal_path=journal_path,
+                unit_proof=(
+                    finish.private_cleanup
+                    if finish.private_cleanup is not None
+                    and finish.private_cleanup.unit_proof
+                    else None
+                ),
             )
             if subvolume_deleted:
                 remaining = ()
@@ -74462,6 +74626,16 @@ def _cmd_remove(
     _reset_dead_mount_findings()
     if (
         private_cleanup is None
+        and bool(getattr(args, "unit_proof", False))
+        and not bool(getattr(args, "validate_complete", False))
+        and getattr(args, "validation_proof_manifest", None) is None
+    ):
+        raise Refusal(
+            "--unit-proof applies only to validation removal (remove --validate-complete "
+            "or remove --validation-proof-manifest)"
+        )
+    if (
+        private_cleanup is None
         and agent_batch is None
         and getattr(args, "census_seconds", None) is not None
         and not bool(getattr(args, "validate_complete", False))
@@ -75119,6 +75293,9 @@ def _cmd_remove_in_scope(
             ),
         )
         retained = _as_list(payload["retained"], "validation removal result.retained")
+        if emit and "unit_proof" in payload:
+            for report in _as_list(payload["unit_proof"], "validation removal result.unit_proof"):
+                print(_unit_proof_line(_as_mapping(report, "unit-proof report")))
         if retained:
             row = _as_mapping(retained[0], "validation removal result.retained[0]")
             raise Refusal(
@@ -75884,9 +76061,14 @@ def _cmd_remove_in_scope(
                     f"private cleanup fence identity changed before its fresh census: "
                     f"{fenced_slot}"
                 )
-            private_cleanup.same_uid_census_performed = True
             record = prepared_private_finish.record
-            if (
+            if private_cleanup.unit_proof:
+                # Unit-proof teardown: no census.  The slice was killed and
+                # proven empty before the seal's context was made, and the
+                # delete step proves the checkout unreachable (unlazy
+                # unmount, one bounded namespace pass) before it deletes.
+                private_cleanup.fresh_census = _ProcessPathCensus((), ())
+            elif (
                 record.slot_type == "validate"
                 and record.owner is not None
                 and _process_state(record.owner)[0] == "dead"
@@ -75896,6 +76078,7 @@ def _cmd_remove_in_scope(
                 # Validation teardown closure (B2-B) outside the locks,
                 # like the census it replaces; the locked completion
                 # below sees the proven empty census.
+                private_cleanup.same_uid_census_performed = True
                 _assert_validate_teardown_unused(
                     config,
                     record,
@@ -75904,6 +76087,7 @@ def _cmd_remove_in_scope(
                 )
                 private_cleanup.fresh_census = _ProcessPathCensus((), ())
             else:
+                private_cleanup.same_uid_census_performed = True
                 private_cleanup.fresh_census = _capture_same_uid_process_path_census(
                     (fenced_slot,), budget=private_cleanup.census_budget
                 )
@@ -76759,6 +76943,8 @@ def _remove_validate_batch(
     args: argparse.Namespace, *, single_validate_complete: bool = False
 ) -> dict[str, object]:
     requested = tuple(_parse_validate_batch_slot(raw) for raw in args.slots)
+    unit_proof = bool(getattr(args, "unit_proof", False))
+    unit_proof_reports: dict[str, dict[str, object]] = {}
     if len(requested) > VALIDATE_REMOVE_BATCH_LIMIT:
         raise Refusal(
             f"remove-validate-batch accepts at most {VALIDATE_REMOVE_BATCH_LIMIT} slots; "
@@ -76894,12 +77080,39 @@ def _remove_validate_batch(
             if private_targets
             else "",
         )
+        if unit_proof:
+            # Unit-proof step 1, per sealed slot: kill the validation's
+            # slice and wait, bounded and event-driven, until it is empty.
+            # A slot whose slice stays populated is retained by name; no
+            # census follows for any slot.
+            for slot, generation in requested:
+                if slot not in private_targets:
+                    continue
+                report = unit_proof_reports.setdefault(slot, {"slot": slot})
+                try:
+                    _unit_proof_kill_step(slot, report)
+                except unitproof.UnitProofError as exc:
+                    report["result"] = exc.result
+                    retained.append(
+                        {
+                            "slot": slot,
+                            "generation": generation,
+                            "reason": (
+                                f"{exc}; nothing was unmounted or deleted "
+                                f"(slot {slot})"
+                            ),
+                        }
+                    )
+                    del private_targets[slot]
+                    continue
         private_paths = [
             private_target.path for private_target in private_targets.values()
         ]
-        shared_census_count = int(bool(private_paths))
+        shared_census_count = int(bool(private_paths)) if not unit_proof else 0
         shared_census_refusal: str | None = None
-        if private_paths:
+        if private_paths and unit_proof:
+            privileged_census = _ProcessPathCensus((), ())
+        elif private_paths:
             try:
                 privileged_census = _capture_process_path_census(
                     private_paths,
@@ -76929,7 +77142,7 @@ def _remove_validate_batch(
             if slot in private_targets and shared_census_refusal is None
         ]
         serial_slots: Sequence[tuple[str, int]] = requested
-        if len(eligible) > 1 and not removal_proofs:
+        if len(eligible) > 1 and not removal_proofs and not unit_proof:
             same_uid_census_count += _remove_validate_batch_grouped(
                 args,
                 config=config,
@@ -76974,7 +77187,10 @@ def _remove_validate_batch(
                 census_budget,
                 scoped_finish=single_validate_complete,
                 live_use_recheck=live_use_recheck,
+                unit_proof=unit_proof,
+                unit_proof_report=unit_proof_reports.setdefault(slot, {"slot": slot}),
             )
+            item_started = time.monotonic()
             try:
                 _cmd_remove(
                     item_args,
@@ -76983,6 +77199,10 @@ def _remove_validate_batch(
                     emit=False,
                 )
             except (Refusal, StateError) as exc:
+                if unit_proof:
+                    private_cleanup.unit_proof_report["result"] = (
+                        _unit_proof_result_name(str(exc))
+                    )
                 retained.append(
                     {"slot": slot, "generation": generation, "reason": str(exc)}
                 )
@@ -77003,7 +77223,13 @@ def _remove_validate_batch(
                     break
             else:
                 removed.append({"slot": slot, "generation": generation})
+                if unit_proof:
+                    private_cleanup.unit_proof_report["result"] = unitproof.RETIRED
             finally:
+                if unit_proof:
+                    private_cleanup.unit_proof_report["remove_seconds"] = round(
+                        time.monotonic() - item_started, 3
+                    )
                 same_uid_census_count += int(
                     private_cleanup.same_uid_census_performed
                 )
@@ -77090,6 +77316,14 @@ def _remove_validate_batch(
                     emit=False,
                 )
                 raise
+    if unit_proof:
+        _record_unit_proof_results(
+            config,
+            requested,
+            unit_proof_reports,
+            retained,
+            swept=bool(getattr(args, "unit_proof_swept", False)),
+        )
     payload = {
         "schema": 1,
         "batch_limit": VALIDATE_REMOVE_BATCH_LIMIT,
@@ -77100,7 +77334,261 @@ def _remove_validate_batch(
         "removed": removed,
         "retained": retained,
     }
+    if unit_proof:
+        payload["unit_proof"] = [
+            unit_proof_reports[slot]
+            for slot, _generation in requested
+            if slot in unit_proof_reports
+        ]
     return payload
+
+
+def _unit_proof_kill_step(
+    slot: str,
+    report: dict[str, object],
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    uid: int | None = None,
+    unified: bool | None = None,
+) -> None:
+    """Unit-proof step 1 for one slot: kill its slice, wait bounded for empty.
+
+    An absent slice (validation boxes not yet launched under
+    ``validate-SLOT.slice``: the consumer's ``--slice`` adoption is the named
+    dependency) or an already-empty one is recorded and the later steps
+    still run; the proof is never skipped.  Raises ``UnitProofError``
+    (``cgroup-not-empty``) when the slice stays populated past the bound.
+    """
+
+    slice_name = _validate_slice_name(slot)
+    report["slice"] = slice_name
+    try:
+        # Recorded per teardown so an acceptance verdict can be computed
+        # from the result lines alone ("hot" = load1 >= 237 for the run).
+        report["load1"] = float(Path("/proc/loadavg").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        report["load1"] = None
+    report["at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    kill = unitproof.kill_and_wait_empty(
+        unitproof.slice_cgroup_dir(slice_name, uid=uid, cgroup_root=cgroup_root),
+        unified=unified,
+    )
+    report["kill"] = (
+        unitproof.SLICE_ABSENT_NOTE if kill.state == "absent" else kill.state
+    )
+    report["kill_wait_seconds"] = kill.seconds
+
+
+def _unit_proof_line(report: Mapping[str, object]) -> str:
+    """One ``unit-proof ...`` result line: the result name, then each step."""
+
+    scan = report.get("namespace_scan")
+    scan_map = scan if isinstance(scan, Mapping) else {}
+    unreadable = scan_map.get("unreadable")
+    fields = [
+        ("slot", report.get("slot")),
+        ("result", report.get("result")),
+        ("at", report.get("at")),
+        ("load1", report.get("load1")),
+        ("kill", report.get("kill")),
+        ("kill_wait_s", report.get("kill_wait_seconds")),
+        ("unmount_s", report.get("unmount_seconds")),
+        ("scan_s", scan_map.get("seconds")),
+        ("namespaces", scan_map.get("namespaces")),
+        (
+            "unreadable",
+            ",".join(str(item) for item in unreadable)
+            if isinstance(unreadable, list)
+            else None,
+        ),
+        (
+            "unreadable-allowed",
+            unitproof.unreadable_allowed_counts([str(item) for item in unreadable])
+            if isinstance(unreadable, list)
+            else None,
+        ),
+        ("delete_s", report.get("delete_seconds")),
+        ("referenced_bytes", report.get("referenced_bytes")),
+        ("remove_s", report.get("remove_seconds")),
+        ("attempts", report.get("attempts")),
+    ]
+    rendered = " ".join(
+        f"{key}={json.dumps(value) if isinstance(value, str) and ' ' in value else value}"
+        for key, value in fields
+        if value is not None
+    )
+    return f"unit-proof {rendered}"
+
+
+def _unit_proof_result_name(reason: str) -> str:
+    """The named result a unit-proof refusal text starts with.
+
+    A refusal raised by a check outside the unit-proof steps (a moved
+    registration, a lock, a changed record) is ``refused-before-proof``:
+    it names no unit-proof result and the sweep does not re-attempt it.
+    """
+
+    head = reason.split(":", 1)[0].strip()
+    if head in unitproof.RESULT_NAMES:
+        return head
+    if head.startswith(f"{unitproof.NAMESPACE_UNREADABLE}"):
+        return unitproof.NAMESPACE_UNREADABLE
+    return "refused-before-proof"
+
+
+def _record_unit_proof_results(
+    config: Config,
+    requested: Sequence[tuple[str, int]],
+    reports: Mapping[str, dict[str, object]],
+    retained: Sequence[Mapping[str, object]],
+    *,
+    swept: bool,
+) -> None:
+    """Keep each slot's last unit-proof result for the sweep (outside the registry).
+
+    ``retired`` clears the slot's file; a sweepable result stores it with
+    the attempt count; any other result stores it too, so the sweep
+    report lists it, but the sweep never re-attempts it.
+    """
+
+    reasons = {
+        str(row.get("slot")): str(row.get("reason", "")) for row in retained
+    }
+    for slot, generation in requested:
+        report = reports.get(slot)
+        if report is None:
+            continue
+        result = str(report.get("result") or _unit_proof_result_name(reasons.get(slot, "")))
+        report["result"] = result
+        try:
+            state = unitproof.record_teardown_result(
+                config.control,
+                slot,
+                generation,
+                result,
+                reasons.get(slot, ""),
+                swept=swept,
+            )
+        except OSError as exc:
+            report["state_error"] = f"cannot record the teardown result: {exc}"
+            continue
+        if state is not None:
+            report["attempts"] = state["attempts"]
+
+
+def _cmd_sweep_validate_teardowns(args: argparse.Namespace) -> int:
+    """Re-attempt the slots whose last unit-proof teardown was transiently refused."""
+
+    if args.limit < 1:
+        raise Refusal("--limit must be at least 1")
+    config = _load_config(args.project_root, args.machine)
+    states = unitproof.list_teardown_states(config.control)
+    due, stuck = unitproof.sweep_candidates(states)
+    active = {
+        record.slot: record
+        for record in _load_active_snapshot(config).slots
+        if record.machine == config.machine
+    }
+    rows: list[dict[str, object]] = []
+    for state in stuck:
+        rows.append(
+            {
+                "slot": state.get("slot"),
+                "generation": state.get("generation"),
+                "result": unitproof.TEARDOWN_STUCK,
+                "last_result": state.get("result"),
+                "attempts": state.get("attempts"),
+                "detail": state.get("detail"),
+            }
+        )
+    failures = 0
+
+    def now() -> str:
+        return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+    for row in rows:
+        row["at"] = now()
+    for state in due[: args.limit]:
+        slot = str(state.get("slot"))
+        generation = state.get("generation")
+        record = active.get(slot)
+        if record is None or not isinstance(generation, int) or record.generation != generation:
+            unitproof.record_teardown_result(
+                config.control, slot, 0, unitproof.RETIRED, "row gone or generation changed"
+            )
+            rows.append(
+                {"slot": slot, "generation": generation, "result": "row-gone", "attempts": None,
+                 "at": now()}
+            )
+            continue
+        words = []
+        if args.project_root is not None:
+            words += ["--project-root", str(args.project_root)]
+        if args.machine is not None:
+            words += ["--machine", str(args.machine)]
+        words += [
+            "--wait-lock",
+            f"{args.wait_lock:g}",
+            "remove",
+            slot,
+            "--validate-complete",
+            "--unit-proof",
+            "--coordinator-pid",
+            str(args.coordinator_pid),
+            "--expected-generation",
+            str(generation),
+        ]
+        item = _build_parser().parse_args(words)
+        item.unit_proof_swept = True
+        item.wait_lock_defaulted = bool(getattr(args, "wait_lock_defaulted", False))
+        started = time.monotonic()
+        try:
+            _cmd_remove(item, emit=False)
+        except (Refusal, StateError) as exc:
+            failures += 1
+            latest = unitproof.load_teardown_state(config.control, slot) or {}
+            rows.append(
+                {
+                    "slot": slot,
+                    "generation": generation,
+                    "result": latest.get("result") or _unit_proof_result_name(str(exc)),
+                    "attempts": latest.get("attempts"),
+                    "seconds": round(time.monotonic() - started, 3),
+                    "detail": str(exc)[:2000],
+                    "at": now(),
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "slot": slot,
+                    "generation": generation,
+                    "result": unitproof.RETIRED,
+                    "attempts": None,
+                    "seconds": round(time.monotonic() - started, 3),
+                    "at": now(),
+                }
+            )
+    payload = {
+        "schema": 1,
+        "due": len(due),
+        "attempted": min(len(due), args.limit),
+        "stuck": len(stuck),
+        "rows": rows,
+    }
+    if args.format == "json":
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        if not rows:
+            print("sweep-validate-teardowns: nothing due")
+        for row in rows:
+            extra = f" attempts={row['attempts']}" if row.get("attempts") is not None else ""
+            seconds = f" seconds={row['seconds']}" if row.get("seconds") is not None else ""
+            print(
+                f"sweep slot={row['slot']} result={row['result']} at={row['at']}"
+                f"{extra}{seconds}"
+            )
+    return 0 if failures == 0 else 1
 
 
 def _cmd_remove_validate_batch(args: argparse.Namespace) -> int:
@@ -100542,6 +101030,13 @@ class _PrivateCleanupContext:
     live_use_recheck: _LiveUseRecheckBudget = dataclasses.field(
         default_factory=_LiveUseRecheckBudget
     )
+    # Unit-proof teardown (owner directive 2026-11-27): the slice was
+    # killed and proven empty before this context was made; no census
+    # runs, and the delete step proves the checkout unreachable by an
+    # unlazy unmount plus one bounded namespace pass. ``unit_proof_report``
+    # collects the step timings and counts for the result line.
+    unit_proof: bool = False
+    unit_proof_report: dict[str, object] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -108204,6 +108699,25 @@ usage or audit gate unknown, 3 fail-closed refusal.
         ),
     )
     remove.add_argument(
+        "--unit-proof",
+        action="store_true",
+        help=(
+            "with --validate-complete (or a validation proof manifest) on a worktrees-image "
+            "bind slot: prompt, deterministic teardown with no process census. 1) cgroup.kill "
+            "validate-SLOT.slice and wait, event-driven, at most 60 s for it to empty "
+            "(cgroup-not-empty); an absent slice prints 'slice-absent: kill skipped' and the "
+            "later steps still run. 2) unmount the host binds once, never lazily; EBUSY refuses "
+            "(checkout-in-use-through-host-path). 3) one pass over the same-UID mount "
+            "namespaces, at most 10 s (namespace-scan-incomplete), refusing any other mount of "
+            "the subvolume (checkout-mounted-in-another-namespace) or an unreadable namespace "
+            "outside a fixed allow-list (namespace-unreadable:COMM). 4) the existing O(1) "
+            "privileged btrfs subvolume delete (delete-timeout, delete-refused). A slot that "
+            "cannot take this path is refused as slot-not-unit-proof-placed; there is no "
+            "file-by-file fallback. Each refusal re-establishes the bind and deletes nothing; "
+            "the result is kept for 'sweep-validate-teardowns'"
+        ),
+    )
+    remove.add_argument(
         "--coordinator-pid",
         type=int,
         required=True,
@@ -108471,6 +108985,44 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "--format", choices=("human", "json"), default="human"
     )
     remove_validate_batch.set_defaults(handler=_cmd_remove_validate_batch)
+
+    sweep_teardowns = subparsers.add_parser(
+        "sweep-validate-teardowns",
+        help="re-attempt validate slots whose last unit-proof teardown was refused",
+        description=(
+            "Re-run 'remove --validate-complete --unit-proof' for exactly the slots whose last "
+            "unit-proof teardown ended in a transient named result (cgroup-not-empty, "
+            "checkout-in-use-through-host-path, checkout-mounted-in-another-namespace, "
+            "namespace-scan-incomplete, namespace-unreadable, delete-timeout, delete-refused), "
+            "as recorded host-locally in $XDG_STATE_HOME/wrkslots/validate-teardowns/<project "
+            "key>/ (default ~/.local/state; one file per slot, outside the registry and the "
+            "control directory). Idempotent and bounded: each slot is attempted once "
+            f"per sweep with the same per-step bounds; a slot that failed "
+            f"{unitproof.SWEEP_ATTEMPT_LIMIT} sweeps in a row is reported as teardown-stuck "
+            "and left for a person; a slot whose row is gone, or whose generation changed, has "
+            "its result file dropped. Never touches a slot in any other state. Exit status is "
+            "0 when every attempted slot retired (or none was due), 1 otherwise."
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    sweep_teardowns.add_argument(
+        "--coordinator-pid",
+        type=int,
+        required=True,
+        metavar="PID",
+        help="live current coordinator PID recorded with each removal",
+    )
+    sweep_teardowns.add_argument(
+        "--limit",
+        type=int,
+        default=VALIDATE_REMOVE_BATCH_LIMIT,
+        metavar="N",
+        help=f"attempt at most N slots this sweep (default {VALIDATE_REMOVE_BATCH_LIMIT})",
+    )
+    sweep_teardowns.add_argument(
+        "--format", choices=("human", "json"), default="human"
+    )
+    sweep_teardowns.set_defaults(handler=_cmd_sweep_validate_teardowns)
 
     remove_agent_batch = subparsers.add_parser(
         "remove-agent-batch",

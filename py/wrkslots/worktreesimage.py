@@ -1640,6 +1640,73 @@ def unmount_bind(
     ) from last_error
 
 
+#: Bound on stacked layers one unit-proof unmount takes down per view.
+UNMOUNT_ONCE_LAYERS = 4
+
+
+class WorktreesImageBusy(WorktreesImageError):
+    """A non-lazy unmount answered ``EBUSY``: something still uses the bind."""
+
+
+def unmount_bind_once(target: Path) -> list[Path]:
+    """Unmount the bind at ``target`` and its peer views ONCE, never lazily.
+
+    The unit-proof teardown's step 2: the kernel's ``EBUSY`` is the whole
+    answer, so a busy view raises :class:`WorktreesImageBusy` at once, with
+    no holder scan and no retry (contrast :func:`unmount_bind`). Views are
+    privatised first exactly as :func:`unmount_bind` does (#1733). Returns
+    the views that were unmounted; an already-unmounted target returns ``[]``.
+    """
+
+    try:
+        table = slotimage.mount_table()
+    except slotimage.ImageError as exc:
+        raise WorktreesImageError(f"cannot read the mount table: {exc}") from exc
+    views = peer_views(target, table)
+    mounted = {entry.mount_point for entry in table}
+    if not any(view in mounted for view in views):
+        return []
+    for view in views:
+        if view in mounted:
+            _run(["mount", "--make-private", str(view)], sudo=True)
+    unmounted: list[Path] = []
+    for view in views:
+        # A doubled bind (#2039) stacks layers at one point: at most
+        # UNMOUNT_ONCE_LAYERS non-lazy unmounts per view, then the caller's
+        # "nothing mounted, nothing beneath" check decides.
+        for _layer in range(UNMOUNT_ONCE_LAYERS):
+            try:
+                fresh = {entry.mount_point for entry in slotimage.mount_table()}
+            except slotimage.ImageError:
+                fresh = mounted if not unmounted else set()
+            if view not in fresh:
+                break
+            try:
+                _run(["umount", str(view)], sudo=True)
+            except WorktreesImageError as exc:
+                if "busy" in str(exc).lower():
+                    raise WorktreesImageBusy(
+                        f"umount {view}: target is busy (a process in this mount "
+                        "namespace still has a file, directory or root beneath it)"
+                    ) from exc
+                raise
+            unmounted.append(view)
+    return unmounted
+
+
+def bind_identity(target: Path) -> tuple[str, str] | None:
+    """``(MAJOR:MINOR, root)`` of the mount at ``target`` in this namespace."""
+
+    try:
+        table = slotimage.mount_table()
+    except slotimage.ImageError:
+        return None
+    top = _top_entry(target, table)
+    if top is None:
+        return None
+    return top.device, top.root
+
+
 def removal_journaled_slots(control: Path) -> set[str]:
     """Slots with an outstanding removal journal in ``control``.
 
