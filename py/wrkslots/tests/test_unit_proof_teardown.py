@@ -13,6 +13,7 @@ import argparse
 import ast
 import json
 import os
+import subprocess
 import threading
 import time
 import types
@@ -42,6 +43,7 @@ def test_result_names_are_a_stable_interface() -> None:
         "delete-refused",
         "slot-not-unit-proof-placed",
         "teardown-stuck",
+        "refused-before-proof",
     )
     assert unitproof.SLICE_ABSENT_NOTE == "slice-absent: kill skipped"
     assert unitproof.NOT_PLACED not in unitproof.SWEEPABLE_RESULTS
@@ -301,15 +303,21 @@ def _unit_proof_stubs(
 
     def identity(path: Path) -> tuple[str, str] | None:
         if path == fenced:
-            return ("0:83", "/slots/slot01") if mounted["yes"] else None
+            return ("0:83", "/slot01") if mounted["yes"] else None
         return ("0:83", "/")
 
+    # Real bind records name one subvolume directly under the image root.
+    monkeypatch.setattr(
+        worktreesimage,
+        "load_bind_records",
+        lambda *_a: {"slot01": worktreesimage.BindRecord("slot01")},
+    )
     monkeypatch.setattr(worktreesimage, "unmount_bind_once", unmount_once)
     monkeypatch.setattr(worktreesimage, "bind_identity", identity)
     monkeypatch.setattr(
         worktreesimage, "umount_point", lambda *_a: calls.append("ordinary-umount")
     )
-    monkeypatch.setattr(worktreesimage, "qgroup_referenced_bytes", lambda *_a: 4096)
+    monkeypatch.setattr(worktreesimage, "qgroup_referenced_bytes", lambda *_a, **_k: 4096)
     scanned = scan or unitproof.NamespaceScan(True, 0.01, 50, 20, 3, [], [], [])
 
     def fake_scan(device: str, root: str) -> unitproof.NamespaceScan:
@@ -351,7 +359,7 @@ def test_unit_proof_retires_with_one_unmount_one_scan_one_delete(
     assert _run(state, tmp_path, report) is True
     order = [c for c in calls if c.split()[0] in {"unmount-once", "scan", "delete-subvolume"}]
     assert [c.split()[0] for c in order] == ["unmount-once", "scan", "delete-subvolume"]
-    assert "scan 0:83 /slots/slot01" in calls
+    assert "scan 0:83 /slot01" in calls
     assert "ordinary-umount" not in calls  # never the retrying unmount
     assert "cache-walk" not in calls and "remove-worktree" not in calls
     assert report["referenced_bytes"] == 4096
@@ -388,7 +396,7 @@ def test_unit_proof_mount_in_another_namespace_refuses_and_rebinds(
     assert not any(c.startswith("delete-subvolume") for c in calls)
     assert report["namespace_scan"] == {
         "complete": True, "seconds": 0.01, "namespaces": 3, "same_uid_processes": 20,
-        "holders": ["mnt:[9] (pid 99) at /box/checkout"], "unreadable": [],
+        "holders": ["mnt:[9] (pid 99) at /box/checkout"], "unreadable": [], "unknown": [],
     }
 
 
@@ -641,3 +649,218 @@ def test_sweep_human_lines_carry_the_result_and_a_timestamp(
     assert out.startswith("sweep slot=gone result=row-gone at=20")
     assert wrkslots.main(argv) == 0
     assert capsys.readouterr().out == "sweep-validate-teardowns: nothing due\n"
+
+
+# ------------------------------------------------ review fixes F3-F7 (#2392)
+
+
+def test_f3_unit_proof_fence_uses_one_unmount_and_names_ebusy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        worktreesimage, "load_bind_records", lambda *_a: {"s1": worktreesimage.BindRecord("s1")}
+    )
+
+    def once(_p: Path) -> list[Path]:
+        calls.append("once")
+        raise worktreesimage.WorktreesImageBusy("umount x: target is busy")
+
+    monkeypatch.setattr(worktreesimage, "unmount_bind_once", once)
+    monkeypatch.setattr(worktreesimage, "unmount_bind", lambda *_a, **_k: calls.append("retrying"))
+    with pytest.raises(worktreesimage.WorktreesImageBusy):
+        worktreesimage.relocate_bind(tmp_path, tmp_path, "s1", tmp_path / "a", tmp_path / "b", once=True)
+    assert calls == ["once"]  # never the retrying, holder-scanning unmount
+    # The fence maps it to the named result only in unit-proof mode.
+    monkeypatch.setattr(wrkslots, "_slot_image_at", lambda *_a: None)
+    monkeypatch.setattr(wrkslots, "_worktrees_bind_slot", lambda *_a: "s1")
+    monkeypatch.setattr(wrkslots, "_refresh_owned_mounts", lambda *_a: None)
+    monkeypatch.setattr(worktreesimage, "image_mount_dir", lambda *_a: tmp_path)
+
+    def relocate(*_a: object, once: bool = False) -> None:
+        raise worktreesimage.WorktreesImageBusy("umount x: target is busy")
+
+    monkeypatch.setattr(worktreesimage, "relocate_bind", relocate)
+    config = cast(wrkslots.Config, types.SimpleNamespace(control=tmp_path))
+    token = wrkslots._UNIT_PROOF_FENCE.set(True)
+    try:
+        with pytest.raises(wrkslots._UnitProofFenceBusy):
+            wrkslots._rename_slot_path(config, tmp_path / "a", tmp_path / "b")
+    finally:
+        wrkslots._UNIT_PROOF_FENCE.reset(token)
+    with pytest.raises(OSError) as ordinary:
+        wrkslots._rename_slot_path(config, tmp_path / "a", tmp_path / "b")
+    assert not isinstance(ordinary.value, wrkslots._UnitProofFenceBusy)
+    source = Path(wrkslots.__file__).read_text(encoding="utf-8")
+    assert "except _UnitProofFenceBusy as exc:\n            raise Refusal(\n                f\"{unitproof.CHECKOUT_IN_USE}:" in source
+    assert wrkslots._unit_proof_result_name(
+        "checkout-in-use-through-host-path: umount x: target is busy; ..."
+    ) in unitproof.SWEEPABLE_RESULTS
+
+
+def test_f4_remaining_task_listing_is_bounded(tmp_path: Path) -> None:
+    cgroup = tmp_path / "cg"
+    for index in range(unitproof.REMAINING_TASKS_CGROUPS + 10):
+        (cgroup / f"c{index}").mkdir(parents=True)
+    listed = unitproof._remaining_tasks(cgroup)
+    assert listed[-1] == "(listing stopped at its bound)"
+    ticks = iter(float(n) for n in range(0, 1000, 5))
+    assert unitproof._remaining_tasks(cgroup, lambda: next(ticks))[-1] == "(listing stopped at its bound)"
+
+
+def test_f4_qgroup_telemetry_commands_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[object] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> types.SimpleNamespace:
+        seen.append(kwargs.get("timeout"))
+        return types.SimpleNamespace(returncode=0, stdout="5\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    worktreesimage.qgroup_referenced_bytes(Path("/m"), Path("/m/s"), timeout_seconds=10.0)
+    assert seen == [10.0, 10.0]  # the rootid read included, which had no bound
+
+
+def test_f4_scan_checks_its_deadline_before_answering_complete(tmp_path: Path) -> None:
+    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST)})
+    # The start and the one per-process check read 0; the slow final read
+    # and parse are over the bound by the time the answer is formed.
+    readings = iter([0.0, 0.0] + [99.0] * 10)
+    scan = unitproof.scan_namespaces_for_mount(
+        "0:83", "/slots/slot01", proc_root=proc, bound_seconds=10, clock=lambda: next(readings)
+    )
+    assert not scan.complete
+
+
+def test_f4_oversized_mount_table_is_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST * 50)})
+    monkeypatch.setattr(unitproof, "MOUNTINFO_BYTES_LIMIT", 100)
+    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
+    assert not scan.complete and "size bound" in scan.unknown[0]
+
+
+def test_f5_unreadable_table_of_a_live_process_is_unknown_not_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST)})
+    (proc / "10" / "stat").write_text("10 (sh) S 1 1 1", encoding="utf-8")
+    real_open = open
+
+    def guarded_open(file: object, *args: object, **kwargs: object) -> object:
+        if str(file).endswith("/10/mountinfo"):
+            raise PermissionError(13, "Permission denied")
+        return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
+    assert not scan.complete
+    assert scan.unknown == ["namespace mnt:[1] (pid 10): mount table unreadable"]
+
+
+def test_f5_missing_namespace_link_counts_only_for_exited_processes(tmp_path: Path) -> None:
+    proc = tmp_path / "proc"
+    for pid, state in ((10, "Z"), (11, "S")):
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "stat").write_text(f"{pid} (sh) {state} 1", encoding="utf-8")
+    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
+    assert not scan.complete
+    assert scan.unknown == ["pid 11: no namespace link but not exited"]  # the zombie is fine
+
+
+def test_f6_sweep_counts_failures_that_never_reach_the_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    control = tmp_path / "control"
+    control.mkdir()
+    unitproof.record_teardown_result(control, "due", 4, "checkout-in-use-through-host-path", "x")
+    config = types.SimpleNamespace(control=control, machine="m1")
+    monkeypatch.setattr(wrkslots, "_load_config", lambda *_a, **_k: config)
+    monkeypatch.setattr(
+        wrkslots,
+        "_load_active_snapshot",
+        lambda _c, **_k: types.SimpleNamespace(
+            slots=[types.SimpleNamespace(slot="due", generation=4, machine="m1")]
+        ),
+    )
+
+    def lock_refusal(_item: object, *, emit: bool) -> int:
+        raise wrkslots.Refusal("state lock is busy for ACTIVE; retry")
+
+    monkeypatch.setattr(wrkslots, "_cmd_remove", lock_refusal)
+    argv = ["sweep-validate-teardowns", "--coordinator-pid", str(os.getpid()), "--format", "json"]
+    results = []
+    for _ in range(4):
+        wrkslots.main(argv)
+        results.append(json.loads(capsys.readouterr().out)["rows"][0])
+    assert [r["result"] for r in results[:3]] == ["refused-before-proof"] * 3  # the current outcome
+    assert [r["attempts"] for r in results[:3]] == [1, 2, 3]
+    assert results[3]["result"] == "teardown-stuck"
+
+
+def test_f6_stuck_row_of_a_gone_slot_is_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    control = tmp_path / "control"
+    control.mkdir()
+    for _ in range(3):
+        unitproof.record_teardown_result(control, "old", 1, "delete-timeout", "x", swept=True)
+    monkeypatch.setattr(
+        wrkslots, "_load_config", lambda *_a, **_k: types.SimpleNamespace(control=control, machine="m1")
+    )
+    monkeypatch.setattr(
+        wrkslots, "_load_active_snapshot", lambda _c, **_k: types.SimpleNamespace(slots=[])
+    )
+    wrkslots.main(["sweep-validate-teardowns", "--coordinator-pid", str(os.getpid()), "--format", "json"])
+    assert json.loads(capsys.readouterr().out)["rows"][0]["result"] == "row-gone"
+    assert unitproof.load_teardown_state(control, "old") is None
+
+
+def test_f7_result_directory_inside_control_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control = tmp_path / "control"
+    control.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(control / "state"))
+    with pytest.raises(unitproof.UnitProofError, match="overlaps the control directory"):
+        unitproof.record_teardown_result(control, "s1", 1, "cgroup-not-empty", "x")
+    assert not (control / "state").exists()  # nothing written under control
+    alias = tmp_path / "alias"
+    alias.symlink_to(control)
+    monkeypatch.setenv("XDG_STATE_HOME", str(alias))
+    with pytest.raises(wrkslots.Refusal, match="overlaps"):
+        wrkslots._assert_teardown_state_dir_outside(
+            cast(wrkslots.Config, types.SimpleNamespace(control=control))
+        )
+
+
+def test_identity_must_match_the_record_and_be_one_subvolume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fenced = tmp_path / "fenced"
+    shown = {"bind": ("0:83", "/other-subvolume")}
+    monkeypatch.setattr(
+        worktreesimage,
+        "bind_identity",
+        lambda path: shown["bind"] if path == fenced else ("0:83", "/"),
+    )
+    assert wrkslots._unit_proof_subvolume_identity(tmp_path, "slot01", fenced) is None
+    shown["bind"] = ("0:83", "/slot01")
+    assert wrkslots._unit_proof_subvolume_identity(tmp_path, "slot01", fenced) == ("0:83", "/slot01")
+    for bad in ("a/b", "..", "", " slot01"):
+        assert wrkslots._unit_proof_subvolume_identity(tmp_path, bad, fenced) is None
+
+
+def test_a_deleted_subvolume_is_never_rebound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, calls = _unit_proof_stubs(monkeypatch, tmp_path)
+
+    def forget_fails(*_a: object, **_k: object) -> None:
+        raise worktreesimage.WorktreesImageError("records lock timed out")
+
+    monkeypatch.setattr(worktreesimage, "forget_bind", forget_fails)
+    calls.clear()
+    with pytest.raises(wrkslots.Refusal, match="is deleted, but its bind record"):
+        _run(state, tmp_path, {})
+    assert "rebind" not in calls

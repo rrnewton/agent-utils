@@ -1190,13 +1190,17 @@ within a fixed bound or returns a named result; nothing loops until the process 
    Past the bound: `cgroup-not-empty`, listing the remaining tasks and their states. An absent
    slice (the validation was not launched under it) prints `slice-absent: kill skipped`, and the
    later steps still run.
-2. **Unmount the host binds once, never lazily.** `EBUSY` means some process in this mount
-   namespace still has its directory, root or an open file beneath the checkout:
-   `checkout-in-use-through-host-path`.
+2. **Unmount the host binds once, never lazily**, both when the path fence moves the bind and
+   when the delete step takes it down. `EBUSY` means some process in this mount namespace still
+   has its directory, root or an open file beneath the checkout:
+   `checkout-in-use-through-host-path`. No holder scan and no retry run.
 3. **One pass over the same-UID mount namespaces,** at most 10 seconds
    (`namespace-scan-incomplete`): each process's `/proc/PID/ns/mnt` once, in PID order, each
    namespace's mount table once. Any other mount of the subvolume, or of a directory in it, is
-   `checkout-mounted-in-another-namespace`. A same-UID process whose namespace the kernel hides
+   `checkout-mounted-in-another-namespace`. Evidence that cannot be read for a reason other than
+   the process having exited (an unreadable mount table, a missing namespace link on a live
+   process, a mount table over its size bound) is never read as absence: the pass is
+   `namespace-scan-incomplete`. A same-UID process whose namespace the kernel hides
    (it made itself non-dumpable) passes only when its `comm` and `argv[0]` match a fixed list:
    the user's systemd manager, `(sd-pam)`, `sshd`, `gnome-keyring-daemon` and the `buck2`
    client. Any other is `namespace-unreadable:COMM`. A buck2 client that holds the checkout in
@@ -1216,13 +1220,17 @@ unit-proof slot=validate-fresh-... result=retired at=2026-11-28T15:00:00+00:00 l
 **The result names are a stable interface: new ones may be added, none is ever renamed.** They
 are `retired`, `cgroup-not-empty`, `checkout-in-use-through-host-path`,
 `checkout-mounted-in-another-namespace`, `namespace-scan-incomplete`, `namespace-unreadable`,
-`delete-timeout`, `delete-refused`, `slot-not-unit-proof-placed` and `teardown-stuck`.
+`delete-timeout`, `delete-refused`, `slot-not-unit-proof-placed`, `teardown-stuck` and
+`refused-before-proof` (a lock, journal or preflight refusal before the teardown's own steps).
 
 `wrkslots sweep-validate-teardowns --coordinator-pid P` re-attempts exactly the slots whose last
 unit-proof result was transient, once each per sweep, with the same bounds. A slot that fails
-three sweeps in a row is reported as `teardown-stuck` and left for a person. The last results are
-kept host-locally in `$XDG_STATE_HOME/wrkslots/validate-teardowns/` (default `~/.local/state`),
-one file per slot, outside the registry and the control directory.
+three sweeps in a row is reported as `teardown-stuck` and left for a person; every failed
+attempt counts once, including one refused before the teardown began, and each sweep line names
+that attempt's own result. The last results are kept host-locally in
+`$XDG_STATE_HOME/wrkslots/validate-teardowns/` (default `~/.local/state`), one file per slot,
+outside the registry and the control directory; a state directory that resolves into the control
+directory is refused before anything is written.
 
 What the proof assumes, as the census does: the owner's other processes cooperate. These are
 not detected:

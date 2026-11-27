@@ -576,19 +576,22 @@ def ensure_image_mounted(
 _SUDO_TIMEOUT_SECONDS = 120.0
 
 
-def _run(argv: list[str], *, sudo: bool = False) -> subprocess.CompletedProcess[str]:
+def _run(
+    argv: list[str], *, sudo: bool = False, timeout: float | None = None
+) -> subprocess.CompletedProcess[str]:
     command = (["sudo", "-n"] if sudo else []) + argv
+    bound = timeout if timeout is not None else (_SUDO_TIMEOUT_SECONDS if sudo else None)
     try:
         result = subprocess.run(
             command,
             capture_output=True,
             text=True,
             check=False,
-            timeout=_SUDO_TIMEOUT_SECONDS if sudo else None,
+            timeout=bound,
         )
     except subprocess.TimeoutExpired:
         raise WorktreesImageError(
-            f"{' '.join(command)} timed out after {_SUDO_TIMEOUT_SECONDS:g}s"
+            f"{' '.join(command)} timed out after {bound:g}s"
         ) from None
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
@@ -609,16 +612,25 @@ def _parse_qgroup_referenced(text: str, qgroupid: str) -> int | None:
     return None
 
 
-def qgroup_referenced_bytes(mount_point: Path, subvolume: Path) -> int | None:
-    """Referenced bytes of one subvolume, or None when unavailable."""
+def qgroup_referenced_bytes(
+    mount_point: Path, subvolume: Path, *, timeout_seconds: float | None = None
+) -> int | None:
+    """Referenced bytes of one subvolume, or None when unavailable.
 
+    Each command is bounded: by ``timeout_seconds`` when given (the
+    unit-proof teardown's telemetry passes a short bound, #2392 F4),
+    otherwise by the privileged-command bound.
+    """
+
+    bound = _SUDO_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
         rootid = _run(
-            ["btrfs", "inspect-internal", "rootid", str(subvolume)]
+            ["btrfs", "inspect-internal", "rootid", str(subvolume)], timeout=bound
         ).stdout.strip()
         output = _run(
             ["btrfs", "qgroup", "show", "-re", "--raw", str(mount_point)],
             sudo=True,
+            timeout=bound,
         ).stdout
     except WorktreesImageError:
         return None
@@ -2266,8 +2278,20 @@ def _collapse_slot(
         )
 
 
-def relocate_bind(control: Path, mount_dir: Path, slot: str, source: Path, destination: Path) -> None:
+def relocate_bind(
+    control: Path,
+    mount_dir: Path,
+    slot: str,
+    source: Path,
+    destination: Path,
+    *,
+    once: bool = False,
+) -> None:
     """Move a slot's bind from ``source`` to ``destination``; record follows.
+
+    With ``once`` (the unit-proof teardown, #2392 F3) the bind comes down by
+    one non-lazy unmount with no holder scan or retry, and ``EBUSY`` raises
+    :class:`WorktreesImageBusy`, leaving everything at ``source``.
 
     A mount point cannot be renamed, so the bind is unmounted, the empty
     mount point renamed, and the subvolume bound again at the destination.
@@ -2284,7 +2308,10 @@ def relocate_bind(control: Path, mount_dir: Path, slot: str, source: Path, desti
     current = load_bind_records(control).get(slot)
     if current is None:
         raise WorktreesImageError(f"slot {slot} has no recorded worktrees-image bind")
-    unmount_bind(source)
+    if once:
+        unmount_bind_once(source)
+    else:
+        unmount_bind(source)
     try:
         source.rename(destination)
     except OSError:

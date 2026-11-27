@@ -61,6 +61,9 @@ NAMESPACE_UNREADABLE = "namespace-unreadable"
 DELETE_TIMEOUT = "delete-timeout"
 DELETE_REFUSED = "delete-refused"
 NOT_PLACED = "slot-not-unit-proof-placed"
+#: A refusal from a check outside the unit-proof steps (a lock, a journal, a
+#: preflight); transient, so the sweep re-attempts and counts it (#2392 F6).
+REFUSED_BEFORE_PROOF = "refused-before-proof"
 TEARDOWN_STUCK = "teardown-stuck"
 
 RESULT_NAMES = (
@@ -74,6 +77,7 @@ RESULT_NAMES = (
     DELETE_REFUSED,
     NOT_PLACED,
     TEARDOWN_STUCK,
+    REFUSED_BEFORE_PROOF,
 )
 
 #: Results the sweep re-attempts.  ``slot-not-unit-proof-placed`` is not
@@ -88,6 +92,7 @@ SWEEPABLE_RESULTS = frozenset(
         NAMESPACE_UNREADABLE,
         DELETE_TIMEOUT,
         DELETE_REFUSED,
+        REFUSED_BEFORE_PROOF,
     }
 )
 
@@ -198,21 +203,43 @@ def _populated(events_text: str) -> str | None:
     return None
 
 
-def _remaining_tasks(cgroup_dir: Path, limit: int = 32) -> list[str]:
-    """``pid:state:comm`` of tasks still in the subtree, for the result text."""
+#: Bounds on the diagnostic listing of remaining tasks (#2392 F4): it runs
+#: after the wait's deadline, so it visits at most this many cgroups and
+#: tasks, within this many seconds, and says when it stopped early.
+REMAINING_TASKS_CGROUPS = 256
+REMAINING_TASKS_LIMIT = 32
+REMAINING_TASKS_SECONDS = 2.0
+
+
+def _remaining_tasks(
+    cgroup_dir: Path, clock: Callable[[], float] = time.monotonic
+) -> list[str]:
+    """``pid:state:comm`` of tasks still in the subtree, bounded, for the result text."""
 
     found: list[str] = []
-    try:
-        walk = list(os.walk(cgroup_dir))
-    except OSError:
-        return found
-    for directory, _subdirs, _files in walk:
+    started = clock()
+    pending = [cgroup_dir]
+    visited = 0
+    while pending:
+        if visited >= REMAINING_TASKS_CGROUPS or clock() - started > REMAINING_TASKS_SECONDS:
+            found.append("(listing stopped at its bound)")
+            return found
+        directory = pending.pop()
+        visited += 1
         try:
-            pids = Path(directory, "cgroup.procs").read_text(encoding="ascii").split()
+            with os.scandir(directory) as entries:
+                pending.extend(
+                    Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)
+                )
+        except OSError:
+            pass
+        try:
+            pids = (directory / "cgroup.procs").read_text(encoding="ascii").split()
         except OSError:
             continue
         for pid in pids:
-            if len(found) >= limit:
+            if len(found) >= REMAINING_TASKS_LIMIT:
+                found.append("(more tasks not listed)")
                 return found
             try:
                 stat_text = Path(f"/proc/{pid}/stat").read_text(
@@ -268,10 +295,10 @@ def kill_and_wait_empty(
         try:
             with open(cgroup_dir / "cgroup.kill", "w", encoding="ascii") as handle:
                 handle.write("1")
-        except FileNotFoundError:
-            return KillResult("absent", round(clock() - start, 3))
         except OSError as exc:
-            if exc.errno == errno.ENODEV:
+            if exc.errno in (errno.ENOENT, errno.ENODEV) and not cgroup_dir.exists():
+                # Removed between the read and the kill: a populated cgroup
+                # cannot be removed, so it emptied first.
                 return KillResult("absent", round(clock() - start, 3))
             raise UnitProofError(CGROUP_NOT_EMPTY, f"cannot write {cgroup_dir}/cgroup.kill: {exc}") from exc
         poller = select.poll()
@@ -291,7 +318,7 @@ def kill_and_wait_empty(
                 return KillResult("killed", round(clock() - start, 3))
             left = bound_seconds - (clock() - start)
             if left <= 0:
-                tasks = _remaining_tasks(cgroup_dir)
+                tasks = _remaining_tasks(cgroup_dir, clock)
                 raise UnitProofError(
                     CGROUP_NOT_EMPTY,
                     f"{cgroup_dir} still populated {bound_seconds:g}s after cgroup.kill; "
@@ -331,14 +358,18 @@ class NamespaceScan:
     unreadable: list[str]
     #: The subset of ``unreadable`` not on ``UNREADABLE_ALLOW_LIST``.
     unreadable_refused: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+    #: Evidence that could not be read for a reason other than exit (#2392
+    #: F5); any entry makes the pass incomplete.
+    unknown: list[str] = dataclasses.field(default_factory=list)
 
     def describe(self) -> str:
         """One line for a refusal: namespaces, processes, time, unreadable PIDs."""
 
+        unknown = f"; unknown evidence: {'; '.join(self.unknown[:8])}" if self.unknown else ""
         return (
             f"{self.namespaces} namespaces of {self.same_uid} same-UID processes "
             f"({self.processes_seen} seen) in {self.seconds:.3f}s; "
-            f"unreadable: {', '.join(self.unreadable) or 'none'}"
+            f"unreadable: {', '.join(self.unreadable) or 'none'}{unknown}"
         )
 
 
@@ -402,6 +433,25 @@ def _matching_mounts(data: bytes, device: bytes, root: bytes) -> list[str]:
     return found
 
 
+#: Bound on one namespace's mount table (#2392 F4); larger is incomplete.
+MOUNTINFO_BYTES_LIMIT = 64 * 1024 * 1024
+
+
+def _process_gone_or_zombie(pid_dir: Path) -> bool:
+    """True when the process left no namespaces: gone, or a zombie (state Z or X)."""
+
+    try:
+        text = (pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        return text[text.rindex(")") + 2 :].split(" ", 1)[0] in {"Z", "X"}
+    except ValueError:
+        return False
+
+
 def scan_namespaces_for_mount(
     device: str,
     root: str,
@@ -416,68 +466,92 @@ def scan_namespaces_for_mount(
     ``device`` is the ``MAJOR:MINOR`` and ``root`` the subvolume path that
     the checkout's host bind showed (fields 3 and 4 of its mountinfo line).
     The pass visits each process once, in ascending PID order, reads each
-    distinct namespace's mount table once, and stops at the bound with
-    ``complete=False``.  It never repeats.
+    distinct namespace's mount table once (bounded in size), and stops at
+    the bound with ``complete=False``.  It never repeats.
+
+    Unknown evidence is never read as absence (#2392 F5): a process that
+    cannot be inspected for a reason other than having exited, or a
+    namespace whose table could not be read while its process still exists,
+    makes the pass incomplete and is listed in ``unknown``. The deadline is
+    checked once more before a complete result is returned.
     """
 
     owner = os.getuid() if uid is None else uid
     start = clock()
     device_b = device.encode()
     root_b = _escape_mountinfo(root).encode("utf-8", errors="surrogateescape")
-    try:
-        pids = sorted(int(name) for name in os.listdir(proc_root) if name.isdigit())
-    except OSError:
-        return NamespaceScan(False, round(clock() - start, 3), 0, 0, 0, [], [], [])
     seen_namespaces: set[str] = set()
+    unread_namespaces: dict[str, str] = {}
     holders: list[str] = []
     unreadable: list[str] = []
     refused: list[tuple[str, str]] = []
+    unknown: list[str] = []
     same_uid = 0
     visited = 0
+
+    def result(complete: bool) -> NamespaceScan:
+        evidence_unknown = unknown + [
+            f"namespace {namespace} (pid {pid}): mount table unreadable"
+            for namespace, pid in unread_namespaces.items()
+        ]
+        done = complete and not evidence_unknown and clock() - start <= bound_seconds
+        return NamespaceScan(
+            done, round(clock() - start, 3), visited, same_uid,
+            len(seen_namespaces), holders, unreadable, refused, evidence_unknown,
+        )
+
+    try:
+        pids = sorted(int(name) for name in os.listdir(proc_root) if name.isdigit())
+    except OSError as exc:
+        unknown.append(f"{proc_root}: {exc.strerror}")
+        return result(False)
     for pid in pids:
         if clock() - start > bound_seconds:
-            return NamespaceScan(
-                False, round(clock() - start, 3), visited, same_uid,
-                len(seen_namespaces), holders, unreadable, refused,
-            )
+            return result(False)
         visited += 1
         pid_dir = proc_root / str(pid)
         try:
             if os.stat(pid_dir).st_uid != owner:
                 continue
-        except OSError:
-            continue  # vanished
+        except FileNotFoundError:
+            continue  # exited
+        except OSError as exc:
+            unknown.append(f"pid {pid}: stat {exc.strerror}")
+            continue
         same_uid += 1
         try:
             namespace = os.readlink(pid_dir / "ns" / "mnt")
         except FileNotFoundError:
-            continue  # vanished, or a zombie (no namespaces left)
+            if not _process_gone_or_zombie(pid_dir):
+                unknown.append(f"pid {pid}: no namespace link but not exited")
+            continue
         except PermissionError:
             comm, argv0 = _comm_and_argv0(pid_dir)
             unreadable.append(f"{pid}:{comm}:{argv0}")
             if not unreadable_allowed(comm, argv0):
                 refused.append((str(pid), comm))
             continue
-        except OSError:
-            # ENOENT on a still-listed pid is a zombie or an exiting task:
-            # its namespaces and fs references are already released.
+        except OSError as exc:
+            unknown.append(f"pid {pid}: readlink {exc.strerror}")
             continue
         if namespace in seen_namespaces:
             continue
         try:
             with open(pid_dir / "mountinfo", "rb") as handle:
-                data = handle.read()
+                data = handle.read(MOUNTINFO_BYTES_LIMIT + 1)
         except OSError:
-            # Vanished between the link and the table: a later process of
-            # the same namespace, if any, still gets it read.
+            if _process_gone_or_zombie(pid_dir):
+                continue  # exited after its link was read
+            unread_namespaces.setdefault(namespace, str(pid))
+            continue
+        if len(data) > MOUNTINFO_BYTES_LIMIT:
+            unknown.append(f"namespace {namespace} (pid {pid}): mount table over its size bound")
             continue
         seen_namespaces.add(namespace)
+        unread_namespaces.pop(namespace, None)
         for mount_point in _matching_mounts(data, device_b, root_b):
             holders.append(f"{namespace} (pid {pid}) at {mount_point}")
-    return NamespaceScan(
-        True, round(clock() - start, 3), visited, same_uid,
-        len(seen_namespaces), holders, unreadable, refused,
-    )
+    return result(True)
 
 
 # ------------------------------------------------------------- sweep state
@@ -503,6 +577,28 @@ def teardown_state_dir(control: Path) -> Path:
             base = candidate
     key = hashlib.sha256(os.fsencode(str(control.resolve()))).hexdigest()[:16]
     return base / "wrkslots" / "validate-teardowns" / key
+
+
+def assert_state_dir_outside(control: Path) -> None:
+    """Refuse a result directory that overlaps ``control`` (#2392 F7).
+
+    Both paths are resolved (symlinks included) before the comparison, so an
+    ``XDG_STATE_HOME`` under the control directory, or one that resolves
+    there through a symlink, is refused before anything is written.
+    """
+
+    state = teardown_state_dir(control).resolve(strict=False)
+    resolved_control = control.resolve(strict=False)
+    if (
+        state == resolved_control
+        or resolved_control in state.parents
+        or state in resolved_control.parents
+    ):
+        raise UnitProofError(
+            NOT_PLACED,
+            f"the unit-proof result directory {state} overlaps the control directory "
+            f"{resolved_control}; set XDG_STATE_HOME outside it",
+        )
 
 
 def _state_path(control: Path, slot: str) -> Path:
@@ -555,6 +651,7 @@ def record_teardown_result(
     sweep raises it and a fresh teardown by the launcher starts it at 0.
     """
 
+    assert_state_dir_outside(control)
     path = _state_path(control, slot)
     if result == RETIRED:
         try:
