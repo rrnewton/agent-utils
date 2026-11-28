@@ -40,6 +40,7 @@ import argparse
 import os
 import tempfile
 import threading
+import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -134,6 +135,24 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--size", choices=[size[0] for size in SIZES], action="append",
                         help="walk only at these sizes, repeatable (default: all)")
     return parser.parse_args()
+
+
+def hovered_rows(desk: Desk) -> dict[str, object]:
+    """`#2473 bridge-even-hover-resample`: the runner's rows read once the triangle under the mouse
+    is at full strength with its rectangle drawn, and that same read is what the walk checks. A second
+    sample after a settle (the wait's own re-check, then a settle and a third read) could catch the
+    hover gone for a moment on a hot host, and failed a page that hovers as it should. Bounded by the
+    hang backstop, never a budget (#2077); the last read comes back if it never holds, so the checks
+    say what was drawn."""
+    deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
+    while True:
+        found = desk.page.evaluate(ROWS_JS, RUNNER)
+        assert isinstance(found, dict)
+        held = (float(str(found["markOpacity"])) >= 0.99
+                and str(found["buttonBg"]) not in ("rgba(0, 0, 0, 0)", "transparent"))
+        if held or time.monotonic() >= deadline:
+            return found
+        desk.page.wait_for_timeout(25)
 
 
 def main() -> int:
@@ -313,11 +332,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 page.evaluate("() => document.activeElement && document.activeElement.blur()")
             if not touch:
                 page.mouse.move(button["left"] + button["width"] / 2, button["top"] + button["height"] / 2)
-                desk.wait_for(f"() => parseFloat(getComputedStyle(document.querySelector(\"#side-cards > li[data-unpack-thread='{RUNNER}'] .unpack-pack-mark\")).opacity) >= 0.99",
-                              "the triangle under the mouse did not come to full strength")
-                desk.settled()
-                hovered = page.evaluate(ROWS_JS, RUNNER)
-                assert isinstance(hovered, dict)
+                hovered = hovered_rows(desk)
                 desk.check(float(str(hovered["markOpacity"])) >= 0.99,
                            f"the triangle under the mouse is at opacity {hovered['markOpacity']}")
                 desk.check(str(hovered["buttonBg"]) not in ("rgba(0, 0, 0, 0)", "transparent"),
