@@ -478,6 +478,112 @@ fn legacy_applies(row: &PyValue) -> bool {
         && present(row, "full_coverage").is_none()
 }
 
+/// Days from civil date (Howard Hinnant's algorithm), for
+/// `finished_at` ordering without a datetime dependency.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = i64::from((month + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parse an ISO-8601 timestamp with an explicit offset (`Z` or
+/// `±HH:MM[:SS]`) to epoch microseconds. Naive timestamps (no
+/// offset), malformed text, and out-of-range fields return `None`,
+/// matching the authority's event-time rule.
+fn parse_event_time(text: &str) -> Option<i64> {
+    let (date, rest) = text.split_once('T').or_else(|| text.split_once(' '))?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (time, offset_seconds) = if let Some(stripped) = rest.strip_suffix('Z') {
+        (stripped, 0_i64)
+    } else {
+        let split = rest.rfind(['+', '-'])?;
+        if split == 0 {
+            return None;
+        }
+        let (time, offset) = rest.split_at(split);
+        let sign: i64 = if offset.starts_with('-') { -1 } else { 1 };
+        let mut parts = offset[1..].split(':');
+        let oh: i64 = parts.next()?.parse().ok()?;
+        let om: i64 = parts.next().map_or(Some(0), |p| p.parse().ok())?;
+        let os: i64 = parts.next().map_or(Some(0), |p| p.parse().ok())?;
+        if parts.next().is_some() || oh > 23 || om > 59 || os > 60 {
+            return None;
+        }
+        (time, sign * (oh * 3600 + om * 60 + os))
+    };
+    let (hms, micros) = match time.split_once('.') {
+        Some((hms, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut digits = frac.to_owned();
+            while digits.len() < 6 {
+                digits.push('0');
+            }
+            digits.truncate(6);
+            (hms, digits.parse::<i64>().ok()?)
+        }
+        None => (time, 0_i64),
+    };
+    let mut time_parts = hms.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next().map_or(Some(0), |p| p.parse().ok())?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(
+        ((days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds) * 1_000_000)
+            + micros,
+    )
+}
+
+/// The row's event time (`finished_at`) as epoch microseconds, or
+/// `None` when absent, unparsable, or offset-naive.
+pub fn event_time_micros(row: &PyValue) -> Option<i64> {
+    parse_event_time(str_of(row, "finished_at")?)
+}
+
+/// Whether `row` is a qualified measurement for the qualified-rows
+/// view: a HARD green (derived class, label never trusted), built by
+/// the policy builder, `result == "pass"`, a positive executed test
+/// count, complete gate accounting, and a parseable event time.
+/// This is a measurement population, not a landing verdict; the
+/// admission clause family stays skipped exactly as documented at
+/// the module level.
+pub fn is_qualified_measurement(row: &PyValue, policy: &Policy) -> bool {
+    derive_green_class(row).as_deref() == Some("hard")
+        && builder_ok(row, policy)
+        && str_of(row, "result") == Some("pass")
+        && executed_ok(row)
+        && match schema_of(row) {
+            Some(schema) => gates_complete(row, schema).0,
+            None => false,
+        }
+        && event_time_micros(row).is_some()
+}
+
+/// Qualified-rows order: event time, then commit, slot, log file.
+pub fn qualified_sort_key(row: &PyValue) -> (i64, String, String, String) {
+    (
+        event_time_micros(row).unwrap_or(i64::MAX),
+        str_of(row, "commit").unwrap_or("").to_owned(),
+        str_of(row, "slot").unwrap_or("").to_owned(),
+        str_of(row, "log_file").unwrap_or("").to_owned(),
+    )
+}
+
 /// Whether one row qualifies as a full green for exact `sha`, with a
 /// stable short reason. Clauses run in authority order and the first
 /// refusal names the reason; see the module documentation for the
@@ -1120,6 +1226,52 @@ mod tests {
         );
         let outcome = assess(&[timed_out, happy()], SHA, &Policy::default());
         assert_eq!(outcome.verdict, Verdict::NotQualified);
+    }
+
+    #[test]
+    fn qualified_measurement_needs_hard_pass_with_time() {
+        assert!(is_qualified_measurement(&happy(), &Policy::default()));
+        // Zero executed is not a measurement.
+        assert!(!is_qualified_measurement(
+            &set(&happy(), "executed_tests", int(0)),
+            &Policy::default()
+        ));
+        // Naive and missing event times never qualify.
+        assert!(!is_qualified_measurement(
+            &set(&happy(), "finished_at", s("2030-01-01T00:00:00")),
+            &Policy::default()
+        ));
+        assert!(!is_qualified_measurement(
+            &remove(&happy(), "finished_at"),
+            &Policy::default()
+        ));
+        // A soft (inherited) green is not a measurement at this head,
+        // even stamped hard.
+        let other = hex40("d");
+        let soft = set(&happy(), "validated_head_sha", other.clone());
+        let soft = set(
+            &soft,
+            "inherited_from",
+            PyValue::Object(vec![
+                ("delta_kind".to_owned(), s("rebase-only")),
+                ("branch_commits".to_owned(), int(0)),
+                ("upstream_commits".to_owned(), int(0)),
+            ]),
+        );
+        let soft = set(&soft, "green_class", s("hard"));
+        assert!(!is_qualified_measurement(&soft, &Policy::default()));
+    }
+
+    #[test]
+    fn event_time_parsing_orders_by_instant() {
+        let at = |text: &str| parse_event_time(text);
+        assert_eq!(at("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(at("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(at("1970-01-01T00:00:00.5Z"), Some(500_000));
+        assert!(at("2026-11-01T00:00:00Z") < at("2026-11-01T00:00:01-00:30"));
+        assert_eq!(at("2026-11-01T00:00:00"), None);
+        assert_eq!(at("not-a-time"), None);
+        assert_eq!(at("2026-13-01T00:00:00Z"), None);
     }
 
     #[test]

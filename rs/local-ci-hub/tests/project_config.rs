@@ -212,6 +212,84 @@ fn toml_config_drives_receipt_verify_end_to_end() {
 }
 
 #[test]
+fn commit_verdict_labels_never_call_a_targeted_pass() {
+    let repo = std::env::temp_dir().join(format!("local-ci-hub-cv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(repo.join("ledger/team-a/host-1")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main", "."]);
+    let whole_commit = "a".repeat(40);
+    let targeted_commit = "b".repeat(40);
+    let envelope = |id: &str, commit: &str, legacy: String| {
+        [
+            "{\"schema\":\"validate-ledger/v1\",\"event_id\":\"",
+            id,
+            "\",\"event_type\":\"run.result\",",
+            "\"emitted_at\":\"2026-11-01T00:01:00Z\",\"team\":\"team-a\",\"host\":\"host-1\",\"run_id\":\"run-1\",",
+            "\"producer\":{\"source\":\"observed\",\"tool\":\"fixture\",\"tool_version\":\"1\"},",
+            "\"commit\":\"",
+            commit,
+            "\",\"outcome\":\"pass\",\"legacy_row\":",
+            legacy.as_str(),
+            "}",
+        ]
+        .concat()
+    };
+    let targeted_legacy = qualifying_row(&targeted_commit)
+        .replace("\"profile\":\"full\"", "\"profile\":\"only-portable\"")
+        .replace("\"selection_mode\":\"full\"", "\"selection_mode\":\"only\"");
+    let lines = format!(
+        "{}\n{}\n",
+        envelope("e1", &whole_commit, qualifying_row(&whole_commit)),
+        envelope("e2", &targeted_commit, targeted_legacy),
+    );
+    std::fs::write(repo.join("ledger/team-a/host-1/2026-11.jsonl"), lines).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "toy: ledger"]);
+    let repo_arg = format!("--repo={}", repo.display());
+
+    // Whole pass: PASS, exit 0.
+    let out = hub(&[
+        repo_arg.clone(),
+        "ledger".into(),
+        "commit-verdict".into(),
+        whole_commit[..12].to_owned(),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.starts_with("PASS"), "{text}");
+    assert!(text.contains("whole=1"), "{text}");
+
+    // Targeted pass: TARGETED-ONLY, exit 4, never PASS.
+    let out = hub(&[
+        repo_arg.clone(),
+        "ledger".into(),
+        "commit-verdict".into(),
+        targeted_commit.clone(),
+    ]);
+    assert_eq!(out.status.code(), Some(4));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.starts_with("TARGETED-ONLY"), "{text}");
+
+    // Unknown id: NO-VERDICT, exit 3, and it outranks a PASS beside it.
+    let out = hub(&[
+        repo_arg,
+        "ledger".into(),
+        "commit-verdict".into(),
+        whole_commit[..12].to_owned(),
+        "c".repeat(40),
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("NO-VERDICT"), "{text}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
 fn config_extension_selects_the_format() {
     let out = hub(&[
         "--config=nowhere.yaml".into(),

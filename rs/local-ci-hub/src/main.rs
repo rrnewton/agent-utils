@@ -22,7 +22,9 @@ use local_ci_hub::index::{Cursor, Index};
 use local_ci_hub::project_config::ProjectConfig;
 use local_ci_hub::pyjson::{dumps_sorted, PyValue};
 use local_ci_hub::store::{GitStore, ReadLimits, Role, Store};
-use local_ci_hub::verdict::{assess, Policy, Verdict};
+use local_ci_hub::verdict::{
+    assess, is_qualified_measurement, qualified_sort_key, Policy, Verdict,
+};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command as ProcCommand;
@@ -133,6 +135,19 @@ enum LedgerAction {
     DigestRows,
     /// Print one verdict object per distinct row commit, sorted by commit.
     Verdicts,
+    /// Print the qualified measurement rows themselves, in event
+    /// time order: HARD greens with a positive executed count and
+    /// complete gate accounting (the green-timing population).
+    QualifiedRows,
+    /// Print one scope-aware verdict label per queried commit id
+    /// (prefix match either way): PASS, FAIL, NO-VERDICT,
+    /// TARGETED-ONLY or SCOPE-UNDECLARED. A targeted run never
+    /// reads as PASS. Exit is the worst verdict's code.
+    CommitVerdict {
+        /// Commit ids (full or unambiguous prefixes) to judge.
+        #[arg(required = true)]
+        commits: Vec<String>,
+    },
 }
 
 struct Loaded {
@@ -340,6 +355,87 @@ fn load(eff: &Effective) -> Result<Loaded, String> {
     })
 }
 
+/// Load expanded `run.result` envelopes straight from the read
+/// authority (no index): commit-verdict labels judge envelopes, not
+/// folded rows, exactly as the authority's tool scans ledger lines.
+fn load_result_envelopes(eff: &Effective) -> Result<Vec<PyValue>, String> {
+    let authority = "git-lcd".to_owned();
+    let mut store = GitStore::new(authority, Role::Record, eff.repo.clone(), &eff.git_ref);
+    if let Some(root) = &eff.evidence_root {
+        store = store.with_evidence_root(root.clone());
+    }
+    let config = ExpandConfig {
+        binding_tree_field: eff.binding_tree_field.clone(),
+    };
+    let mut cursor = Cursor {
+        authority: "git-lcd".to_owned(),
+        head: String::new(),
+        shards: std::collections::BTreeMap::new(),
+    };
+    let mut envelopes: Vec<PyValue> = Vec::new();
+    loop {
+        let page = store
+            .read_from(&cursor, ReadLimits::default())
+            .map_err(|e| format!("{e}"))?;
+        for shard_event in &page.events {
+            let event = match &eff.evidence_root {
+                Some(root) => {
+                    expand_line_with(&shard_event.line, &FileEvidence::new(root.clone()), &config)
+                }
+                None => expand_line_with(&shard_event.line, &NoEvidence, &config),
+            }
+            .map_err(|r| format!("{r}"))?;
+            if event.get("event_type").and_then(PyValue::as_str) == Some("run.result") {
+                envelopes.push(event.value.clone());
+            }
+        }
+        cursor = page.next_cursor.clone();
+        if !page.more {
+            break;
+        }
+    }
+    Ok(envelopes)
+}
+
+/// Print scope-aware verdict labels for the queried commit ids and
+/// exit with the worst verdict's code. Runs on raw envelopes, so it
+/// never touches the index.
+fn run_commit_verdict(eff: &Effective, commits: &[String]) -> ! {
+    let envelopes = match load_result_envelopes(eff) {
+        Ok(envelopes) => envelopes,
+        Err(error) => {
+            eprintln!("local-ci-hub: {error}");
+            std::process::exit(2);
+        }
+    };
+    let mut worst = local_ci_hub::commit_verdict::CommitVerdict::Pass;
+    for id in commits {
+        let rows: Vec<PyValue> = envelopes
+            .iter()
+            .filter(|row| {
+                matches!(row.get("commit"), Some(PyValue::Str(stored))
+                    if stored.starts_with(id.as_str()) || id.starts_with(stored.as_str()))
+            })
+            .cloned()
+            .collect();
+        let verdict = local_ci_hub::commit_verdict::classify(&rows);
+        if verdict.rank() > worst.rank() {
+            worst = verdict;
+        }
+        if rows.is_empty() {
+            println!("{:<16} {}", verdict.label(), id);
+        } else {
+            println!(
+                "{:<16} {} {}",
+                verdict.label(),
+                id,
+                local_ci_hub::commit_verdict::detail(&rows)
+            );
+        }
+    }
+    std::process::exit(worst.exit_code());
+}
+
 fn resolve_commit(eff: &Effective, commit: &str) -> String {
     if commit != "HEAD" && commit != "@" {
         return commit.to_owned();
@@ -414,6 +510,12 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Command::Ledger {
+        action: LedgerAction::CommitVerdict { commits },
+    } = command
+    {
+        run_commit_verdict(&eff, commits);
+    }
     let loaded = match load(&eff) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -485,6 +587,9 @@ fn main() {
                 Verdict::NoResult => 2,
             });
         }
+        Command::Ledger {
+            action: LedgerAction::CommitVerdict { commits },
+        } => run_commit_verdict(&eff, commits),
         Command::Ledger {
             action: LedgerAction::Rows { terminals },
         } => {
@@ -577,6 +682,25 @@ fn main() {
             }) {
                 eprintln!("local-ci-hub: {error}");
                 std::process::exit(2);
+            }
+        }
+        Command::Ledger {
+            action: LedgerAction::QualifiedRows,
+        } => {
+            let active_policy = policy(&eff);
+            let mut selected: Vec<PyValue> = Vec::new();
+            if let Err(error) = loaded.index.for_each_row(|row| {
+                if is_qualified_measurement(&row, &active_policy) {
+                    selected.push(row);
+                }
+                Ok(())
+            }) {
+                eprintln!("local-ci-hub: {error}");
+                std::process::exit(2);
+            }
+            selected.sort_by_key(qualified_sort_key);
+            for row in &selected {
+                println!("{}", dumps_sorted(row));
             }
         }
     }
