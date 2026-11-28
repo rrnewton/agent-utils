@@ -446,47 +446,78 @@ TAPPABLE_JS = """() => { const a = document.getElementById('scroll-area'); const
   out.sort((x, y) => y[0] - x[0]); return out.map((one) => one[1]); }"""
 
 
+# `#2507`: the far cards' seams standing, by the card each grows.
+SEAM_IDS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-hit-seam]')]
+  .filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0).map((li) => li.getAttribute('data-hit-seam'))"""
+
 # `#2507`: the far cards standing (drawn, not hidden by the filter), by id.
 STANDING_CARDS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-server-hit="card"]')]
   .filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0).map((li) => li.getAttribute('data-id'))"""
 
-# A standing far card in the screen's middle band, one of `prefer` where one stands, and the move that puts
-# its top 40% of its height above the list's top edge: [id, dy] or null.
+# A standing far card in the screen's middle band, one of `prefer` where one stands, and the move that puts it
+# across the list's top edge with its own seam clear of the search bar and its chips floating over the
+# list's head (`#search-float` and the bucket chip row under it, `#search-bucket-row`): its bottom 4 px
+# below them, or 4 px across the edge if that is lower. Answers [id, dy] or null.
 EDGE_PICK_JS = """(prefer) => { const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect(); const foot = b.top + a.clientHeight;
+  let clear = b.top; for (const one of document.querySelectorAll('#search-float, #search-float *, #search-bucket-row, #search-bucket-row *')) {
+    if (one.getClientRects().length === 0) continue; const r = one.getBoundingClientRect();
+    if (r.bottom > clear && r.top < b.top + a.clientHeight / 2) clear = r.bottom; }
   const cards = [...document.querySelectorAll('#discord-log > li[data-server-hit="card"]')]
     .filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0)
     .map((li) => { const r = li.getBoundingClientRect(); return { id: li.getAttribute('data-id'), top: r.top, h: r.bottom - r.top }; })
-    .filter((one) => one.top > b.top + 40 && one.top + one.h < foot - 200);
+    .filter((one) => one.top > clear + 8 && one.top + one.h < foot - 40);
   const chosen = cards.find((one) => prefer.includes(one.id)) || cards[0];
-  return chosen ? [chosen.id, chosen.top - (b.top - Math.round(chosen.h * 0.4))] : null; }"""
+  if (!chosen) return null; const wanted = Math.min(b.top - 4, clear + 4 - chosen.h);
+  return [chosen.id, chosen.top - wanted]; }"""
 
 # The card `id` against the list's top edge: whether it stands across it, its own seam's button wholly on
-# screen and uncovered, and the drawn rows above it (by id) for the jump.
+# screen and uncovered, and the move that would put its bottom 4 px below what floats over the list's head
+# now (`#search-float` and the bucket chip row), or 4 px across the edge if that is lower.
 EDGE_STATE_JS = """(id) => { const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect(); const foot = b.top + a.clientHeight;
   const li = document.querySelector(`#discord-log > li[data-id="${id}"][data-server-hit="card"]`); if (!li) return null;
   const r = li.getBoundingClientRect(); const seam = document.querySelector(`#discord-log > li[data-hit-seam="${id}"]`);
-  const button = seam && seam.querySelector('button'); let tappable = false;
+  let clear = b.top; for (const one of document.querySelectorAll('#search-float, #search-float *, #search-bucket-row, #search-bucket-row *')) {
+    if (one.getClientRects().length === 0) continue; const box = one.getBoundingClientRect();
+    if (box.bottom > clear && box.top < b.top + a.clientHeight / 2) clear = box.bottom; }
+  const button = seam && seam.querySelector('button'); let tappable = false; let over = null; let at = null;
   if (button) { const c = button.getBoundingClientRect(); const hit = document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2);
-    tappable = !!hit && button.contains(hit) && c.top >= b.top && c.bottom <= foot; }
-  const above = []; for (let one = li.previousElementSibling; one && above.length < 3; one = one.previousElementSibling) {
-    if (one.hasAttribute('data-id') && one.getClientRects().length > 0 && !one.classList.contains('search-hidden')) above.push(one.getAttribute('data-id')); }
-  return { across: r.top < b.top - 2 && r.bottom > b.top + 2, tappable, above }; }"""
+    tappable = !!hit && button.contains(hit) && c.top >= b.top && c.bottom <= foot;
+    over = hit ? `${hit.tagName}#${hit.id}` : null; at = [Math.round(c.top), Math.round(c.bottom)]; }
+  const wanted = Math.min(b.top - 4, clear + 4 - (r.bottom - r.top));
+  return { across: r.top < b.top - 2 && r.bottom > b.top + 2, tappable, dy: r.top - wanted, over, at,
+    card: [Math.round(r.top), Math.round(r.bottom)], edge: Math.round(b.top), clear: Math.round(clear) }; }"""
+
+# `#2507`: what stands where a grown far card stood: its hit's row where shown, else the next row drawn below
+# it (the rows closing up into a place the filter emptied): {id, top, hit} or null.
+IN_PLACE_JS = """(id) => { const shown = (li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0;
+  const row = document.querySelector(`#discord-log > li[data-id="${id}"]`); if (!row) return null;
+  if (shown(row)) return { id, top: row.getBoundingClientRect().top, hit: true };
+  for (let one = row.nextElementSibling; one; one = one.nextElementSibling) {
+    if (shown(one)) return { id: one.getAttribute('data-id') || one.getAttribute('data-hit-seam') || '?', top: one.getBoundingClientRect().top, hit: false }; }
+  return null; }"""
 
 
-def edge_card(page: Page, prefer: list[str], label: str) -> tuple[str, list[str]]:
+def edge_card(page: Page, prefer: list[str], label: str) -> str:
     """Put a standing far card across the list's top edge (one of `prefer` where one stands) by the scroll
-    owner, then hand the list back quiet: answers the card and the drawn rows above it."""
+    owner, then hand the list back quiet: answers the card."""
     pick = page.evaluate(EDGE_PICK_JS, prefer)
     check(isinstance(pick, list), f"{label}: no far card stood in the screen's middle to put at the top edge")
     target, dy = str(pick[0]), float(pick[1])
-    page.evaluate(OWNER_MOVE_JS, dy)
-    frames(page, 3)
-    quiet(page)
-    state = page.evaluate(EDGE_STATE_JS, target)
-    check(isinstance(state, dict) and bool(state["across"]), f"{label}: far card {target} does not stand across the list's top edge: {state}")
-    check(bool(state["tappable"]), f"{label}: far card {target}'s seam is not wholly on screen and uncovered at the top edge")
-    check(bool(state["above"]), f"{label}: no drawn row stands above far card {target}")
-    return target, [str(one) for one in state["above"]]
+    states = []
+    # What floats over the list's head may itself move with the list (its chips settle after a move): the
+    # placement is measured again and corrected until the card stands across the edge with its seam clear.
+    for _ in range(4):
+        page.evaluate(OWNER_MOVE_JS, dy)
+        frames(page, 3)
+        quiet(page)
+        state = page.evaluate(EDGE_STATE_JS, target)
+        states.append(state)
+        check(isinstance(state, dict), f"{label}: far card {target} is gone while being put at the top edge")
+        if state["across"] and state["tappable"]:
+            return target
+        dy = float(state["dy"])
+    check(False, f"{label}: far card {target} could not stand across the list's top edge with its seam clear: {states}")
+    return target
 
 
 def tappable_card(page: Page, avoid: set[object] | None = None) -> str | None:
@@ -497,12 +528,28 @@ def tappable_card(page: Page, avoid: set[object] | None = None) -> str | None:
     return None
 
 
-def tap_still(page: Page, target: str, touch: bool, label: str) -> None:
-    """Tap `target`'s seam, checking the tap scrolled nothing (no input stamp from a scroll into view)."""
+def tap_seam_at(page: Page, target: str, touch: bool) -> None:
+    """The reader taps a far card's seam where it stands on screen, by touch or a click: no scroll into view
+    first (`#2507`: a seam just under the list's top edge is in view, inside the list's scroll padding)."""
+    spot = page.evaluate(f"""() => {{ const b = document.querySelector('#discord-log > li[data-hit-seam="{target}"] button');
+        if (!b) return null; const r = b.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }}""")
+    check(isinstance(spot, list), f"far card {target}'s seam has no button to tap")
+    if touch:
+        page.touchscreen.tap(float(spot[0]), float(spot[1]))
+    else:
+        page.mouse.click(float(spot[0]), float(spot[1]))
+
+
+def tap_still(page: Page, target: str, touch: bool, label: str, at_point: bool = False) -> None:
+    """Tap `target`'s seam, checking the tap scrolled nothing (no input stamp from a scroll into view); with
+    `at_point`, where it stands (`tap_seam_at`)."""
     page.evaluate(WRITERS_JS)
     written = int(page.evaluate("() => window.__writersTotal || 0"))
     before = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
-    tap_seam(page, target, touch)
+    if at_point:
+        tap_seam_at(page, target, touch)
+    else:
+        tap_seam(page, target, touch)
     after = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
     check(abs(after - before) <= 1, f"{label}: tapping {target}'s seam scrolled the list {after - before:.1f} px "
           f"(writes since: {page.evaluate('(n) => (window.__writers || []).slice(-Math.max(1, (window.__writersTotal || 0) - n))', written)})")
@@ -899,6 +946,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         page.click("#author-filter")
                         browser_waits.wait_until(page, "() => document.getElementById('author-filter').getAttribute('data-author') === 'mine'",
                                                  f"{label}: the author filter did not turn to Mine")
+                        # The chip naming where the press landed floats over the list's head until it goes.
+                        browser_waits.wait_until(page, "() => document.getElementById('author-filter-chip').hidden",
+                                                 f"{label}: the author chip did not go")
                     api.hold.set()
                     settle(page)
                     api.hold.clear()
@@ -906,42 +956,41 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     # The top-edge case (review 7bb8): a far card across the list's top edge, the reader's top row
                     # and the scroll keeper's anchor, grown by its own seam. The card the filter would hide where
                     # one stands (the review's case; none may stand), else one it passes.
-                    target, rows_above = edge_card(page, filtered_out, label)
+                    target = edge_card(page, filtered_out, label)
                     card_top = float(page.evaluate(TOP_JS, target))
-                    above_before = {mid: float(page.evaluate(ANY_TOP_JS, mid) or 0.0) for mid in rows_above}
                     asked = api.count("grow")
-                    tap_still(page, target, touch, label)
+                    tap_still(page, target, touch, label, at_point=True)
                     wait_asked(page, api, "grow", asked)
                     check(api.count("grow") == asked + 1, f"{label}: the seam tap asked {api.count('grow') - asked} growth reads, not one")
                     api.hold.set()
                     wait_grown(page, target, label)
                     settle(page)
                     frames(page, 4)
-                    above_after = {mid: page.evaluate(ANY_TOP_JS, mid) for mid in above_before}
-                    jump = max((abs(float(now) - above_before[mid]) if now is not None else float("inf")
-                                for mid, now in above_after.items()), default=0.0)
-                    check(rule_370(jump), f"{label}: the growth of {target} at the list's top edge moved the rows above it {jump:.2f} px "
-                          f"(its card {'one the filter hides' if target in filtered_out else 'one the filter passes'})")
-                    grown_top = page.evaluate(f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{target}"]');
-                        return li && li.getClientRects().length > 0 ? li.getBoundingClientRect().top : null; }}""")
-                    check(grown_top is not None, f"{label}: the grown hit {target} is hidden by the filter: its card should not have stood")
-                    moved = abs(float(grown_top) - card_top)
-                    check(rule_370(moved), f"{label}: the grown hit {target} at the list's top edge moved {moved:.2f} px from its card")
+                    # What stands in the card's place now: the grown hit, or (were it hidden by the filter) the row
+                    # closing up into its place. Either holds the card's top (rule 370; guard (a)'s case for the second).
+                    place = page.evaluate(IN_PLACE_JS, target)
+                    check(isinstance(place, dict), f"{label}: nothing stands where far card {target} stood after its growth")
+                    moved = abs(float(place["top"]) - card_top)
+                    check(rule_370(moved), f"{label}: the growth of {target} at the list's top edge moved "
+                          f"{'its hit' if place['hit'] else 'the row closing up into its place (' + str(place['id']) + ')'} "
+                          f"{moved:.2f} px (its card {'one the filter hides' if target in filtered_out else 'one the filter passes'})")
+                    check(bool(place["hit"]), f"{label}: the grown hit {target} is hidden by the filter: its card should not have stood")
                     # The cards, their seams and the bucket chip's count are the hits the filter passes, and only those.
                     standing = page.evaluate(STANDING_CARDS_JS)
                     hidden_cards = sorted(set(standing) - wanted_ids)
                     check(not hidden_cards, f"{label}: {len(hidden_cards)} far cards the filter would hide stand: {hidden_cards[:6]}")
                     check(len(standing) == len(wanted_ids) - 1,
                           f"{label}: {len(standing)} far cards stand after the growth, not {len(wanted_ids) - 1}")
-                    seams = page.evaluate(SEAMS_JS)
-                    check(len(seams) == len(standing), f"{label}: {len(seams)} seams stand for {len(standing)} far cards")
+                    seams = page.evaluate(SEAM_IDS_JS)
+                    check(set(seams) == set(standing), f"{label}: the standing seams belong to {sorted(set(seams) - set(standing))[:6]} "
+                          f"(no standing card), and {sorted(set(standing) - set(seams))[:6]} stand with none")
                     chip = str(page.evaluate("() => document.getElementById('search-bucket-main').textContent || ''")).strip()
                     said = int(chip.split()[0]) if chip[:1].isdigit() else -1
                     check(said == len(wanted_ids), f"{label}: the bucket chip says {chip!r}, not {len(wanted_ids)} (the hits the filter passes)")
                     notes.append(f"{scene}: with {'Links on' if scene == 'links' else 'Mine chosen'}, {len(wanted_ids)} of {len(HIT_INDEXES)} "
-                                 f"far hits stand as cards (the others drawn nowhere), seams and the chip ({chip!r}) the same; the "
-                                 f"growth of {target} across the list's top edge held the rows above within {jump:.2f} px and its hit "
-                                 f"within {moved:.2f} px of its card")
+                                 f"far hits stand as cards (the others drawn nowhere: no card, no seam; {len(standing)} after the growth, "
+                                 f"{len(seams)} seams, all theirs), the chip says {chip!r}; the "
+                                 f"growth of {target} across the list's top edge held its hit within {moved:.2f} px of its card")
                 elif scene == "closed":
                     # Review 2c99 T6: every loaded row hidden, and the reader does not scroll: the clear keeps today's
                     # close (the emptied list's own place, the newest), and nothing is folded.
