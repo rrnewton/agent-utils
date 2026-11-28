@@ -3992,9 +3992,9 @@ def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_re
 def test_real_kernel_twin_timeout_takes_down_the_whole_namespace_tree(tmp_path: Path) -> None:
     """seat U1: the twin's timeout contains its forked process tree. A deliberately
     waiting fixture (the same unshare invocation; its namespace init forks two waiters
-    and waits forever) is timed out by subprocess.run, which kills the wrapper; every
-    recorded descendant -- found on the host by its unique command line -- must then be
-    gone. Same named capability skip as the twin; anything else fails. Named residual: a
+    and waits forever) hits a timeout (Popen.wait(timeout=1)), and its wrapper is then
+    killed exactly as subprocess.run kills it on a timeout (kill + wait); every recorded
+    descendant -- found on the host by its unique command line -- must then be gone. Same named capability skip as the twin; anything else fails. Named residual: a
     task in uninterruptible sleep outlives SIGKILL until its kernel call returns; the
     waiters here are interruptible, and a residual of that kind would FAIL this test,
     never skip it."""
@@ -4015,14 +4015,29 @@ def test_real_kernel_twin_timeout_takes_down_the_whole_namespace_tree(tmp_path: 
     marker = f"3600.{os.getpid() % 100000}{time.monotonic_ns() % 1000}"
     ready = tmp_path / "ready"
     script = (f'sleep {marker} & sleep {marker} & touch "{ready}"; wait')
+    waiters: list[int] = []
     process = subprocess.Popen(_TWIN_UNSHARE + ["sh", "-c", script])
+    try:
+        _assert_the_namespace_tree_dies_with_its_wrapper(process, ready, marker, waiters)
+    finally:
+        # A regression (the containment flag removed) fails the assertion above and
+        # would leave the fixture's own waiters alive: end exactly those, by their
+        # recorded literal pids (the seat's P3 on afe932e9).
+        for pid in waiters:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+def _assert_the_namespace_tree_dies_with_its_wrapper(
+    process: subprocess.Popen[bytes], ready: Path, marker: str, waiters: list[int]
+) -> None:
     try:
         deadline = time.monotonic() + 60
         while not ready.exists():
             assert process.poll() is None, f"the fixture exited early: {process.returncode}"
             assert time.monotonic() < deadline, "the waiting fixture was not ready within 60s"
             time.sleep(0.05)
-        waiters = _processes_running(["sleep", marker])
+        waiters.extend(_processes_running(["sleep", marker]))
         assert len(waiters) == 2, waiters  # the recorded descendants, by host pid
         with pytest.raises(subprocess.TimeoutExpired):
             process.wait(timeout=1)  # it waits forever: the timeout path
