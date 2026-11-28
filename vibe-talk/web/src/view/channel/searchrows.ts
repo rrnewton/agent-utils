@@ -589,7 +589,8 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
         // `#2200`: server-placed rows follow their bucket even on the fast
         // pass, so an edited query never leaves a toggled-off bucket's rows
         // standing while the full pass is still to come.
-        if (row.hasAttribute("data-server-hit")) {
+        // `#2426` R4: a far result's seam (`data-hit-seam`) stands with its card's bucket, as the card does.
+        if (row.hasAttribute("data-server-hit") || row.hasAttribute("data-hit-seam")) {
           const bucket = row.getAttribute("data-bucket");
           const on = !deps.bucketOn || bucket === null ? null : deps.bucketOn(bucket);
           if (on === false) hide(row as SearchRow, true);
@@ -719,7 +720,8 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
         // exempt from the filter: it stands exactly when its bucket stands,
         // so a stale placed row of an edited query or a toggled-off bucket
         // never lingers in the timeline.
-        if (row.hasAttribute("data-server-hit")) {
+        // `#2426` R4: and a far result's seam with its card's bucket, never judged by the words.
+        if (row.hasAttribute("data-server-hit") || row.hasAttribute("data-hit-seam")) {
           const bucket = row.getAttribute("data-bucket");
           const on = !deps.bucketOn || bucket === null ? null : deps.bucketOn(bucket);
           setSearchHidden(row as SearchRow, on === false);

@@ -371,6 +371,12 @@ export interface TimelineView {
    * islands, the server lacks the read or the target, or the reader went elsewhere meanwhile.
    */
   jumpAround(target: string, place?: (box: HTMLElement) => void): Promise<boolean>;
+  /** `#2426` R4: a search hit sent whole, folded as an island of one with no read. */
+  foldHitAsIsland(hit: Message): boolean;
+  /** `#2426` R4: a far search hit's island grows by one around read. */
+  growAround(target: string): Promise<boolean>;
+  /** `#2426` R4: the seams of the current view's held history, oldest first. */
+  viewGaps(): readonly { olderMs: number; newerMs: number }[];
   loadCanon(channel: string): void;
   drawProjection(): boolean;
   walkCursorOwed(): boolean;
@@ -538,6 +544,7 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
     pinned: () => new Set([...residencyPins(),
       ...[...el("discord-log").children].filter((row) => row.hasAttribute("data-server-hit")).flatMap((row) => idsOf(row))]),
     searchOpen: () => searchOffered(),
+    filtering: () => searchField.open(),
     budget: () => {
       const view = selection().view;
       if (!providerFacts.threading() || (view !== "main" && view !== "flat") || screens.view() !== "discord") return null;
@@ -2046,30 +2053,89 @@ async function jumpAroundFrom(target: string, view: string, context: string): Pr
   const around = (payload as { around?: { held?: unknown; more_below?: unknown } }).around;
   if (!around || around.held !== true || context !== channelContextKey() || selection().view !== view) return false;
   preservingScroll(() => {
-    const before = timelineRows().messages.map((row) => ({ id: String(row.id), ms: timeOf(row, "timestamp") }));
-    const arrived = foldAroundPage(payload);
-    const stretch = arrived.map((row) => ({ id: String(row.id), ms: timeOf(row, "timestamp") })).sort((a, b) => a.ms - b.ms);
-    const cover = channelStore.current().views.get(viewKey());
-    if (cover) {
-      const placed = placeStretch(before, cover.gaps || [], stretch);
-      if (placed.gaps.length) cover.gaps = placed.gaps;
-      else delete cover.gaps;
-      if (placed.lowersFloor && placed.floorMs !== null) {
-        const more = around.more_below !== false;
-        cover.floor = more ? placed.floorMs : null;
-        cover.more = more;
-        cover.cursor = payload.next_before || null;
-        olderPages().cursor = payload.next_before || null;
-        olderPages().moreAbove = more;
-        olderPages().aroundSeed = null;
-      }
-    }
+    landStretch(payload, around.more_below !== false, null);
     // The landing that follows (in the same task, before any paint) centres the message where the
     // box was centred (`place`), so it takes the box's place.
     islandRedraw();
+    // `#2426` R4, as `#262`: where the search's filter chooses rows, its pass over the rows that just
+    // arrived runs inside the same anchored mutation: drawn and only then hidden, they would take
+    // their height away outside it and move the reader.
+    if (readRunsSuspended()) applySearch();
   });
   saveChannelScope();
   return timelineRows().messages.some((row) => String(row.id) === target);
+}
+
+/**
+ * Fold `payload`'s messages into the store and place them as an island of the view (islands.ts
+ * `placeStretch`): under everything held the floor moves down to them, with an uncounted seam above
+ * the held rows; touching what is held, the held stretch grows; inside a seam, it narrows or splits.
+ * `moreBelow` says whether older history exists below the stretch; `seed` is the message a step back
+ * from under the new floor reads around when the payload brought no cursor (R4's island of one).
+ */
+function landStretch(payload: TimelineResponse, moreBelow: boolean, seed: string | null): void {
+  const before = timelineRows().messages.map((row) => ({ id: String(row.id), ms: timeOf(row, "timestamp") }));
+  const arrived = foldAroundPage(payload);
+  const stretch = arrived.map((row) => ({ id: String(row.id), ms: timeOf(row, "timestamp") })).sort((a, b) => a.ms - b.ms);
+  const cover = channelStore.current().views.get(viewKey());
+  if (!cover) return;
+  const placed = placeStretch(before, cover.gaps || [], stretch);
+  if (placed.gaps.length) cover.gaps = placed.gaps;
+  else delete cover.gaps;
+  if (placed.lowersFloor && placed.floorMs !== null) {
+    cover.floor = moreBelow ? placed.floorMs : null;
+    cover.more = moreBelow;
+    cover.cursor = payload.next_before || null;
+    olderPages().cursor = payload.next_before || null;
+    olderPages().moreAbove = moreBelow;
+    olderPages().aroundSeed = payload.next_before ? null : seed;
+  }
+}
+
+/**
+ * `#2426` R4: a search hit the server sent whole, folded into the store as an island of one with no
+ * read (the reader's act asked for it: a clear with the reader on it). False where islands do not
+ * apply (another view, another channel, a message the view does not show).
+ */
+function foldHitAsIsland(hit: Message): boolean {
+  const view = selection().view;
+  if (!providerFacts.threading() || (view !== "main" && view !== "flat") || screens.view() !== "discord") return false;
+  if (String(hit.channel_id || "") !== String(selectedChannelId())) return false;
+  const id = String(hit.id);
+  const held = () => timelineRows().messages.some((row) => String(row.id) === id);
+  if (held()) return true;
+  if (!inView(hit, view, selection().threadId)) return false;
+  preservingScroll(() => {
+    landStretch({ messages: [hit], threads: [], next_before: null } as unknown as TimelineResponse, true, id);
+    islandRedraw();
+    if (readRunsSuspended()) applySearch();
+  });
+  saveChannelScope();
+  return held();
+}
+
+/**
+ * `#2426` R4: a far search hit's island grows by around: one id-based read of the hit and its
+ * neighbours, landed as an island. False when the read failed, brought nothing, or the reader left.
+ */
+async function growAround(target: string): Promise<boolean> {
+  const view = selection().view;
+  if (!providerFacts.threading() || (view !== "main" && view !== "flat")) return false;
+  // Anchored on the hit itself (liaison 1165, rule 370): the card gives way to the hit's real row,
+  // which stands where the card stood.
+  const area = el("scroll-area");
+  const card = [...el("discord-log").children].find((row) => idsOf(row).includes(target) || row.getAttribute("data-id") === target);
+  // The hit is the anchor when it stands on screen (the reader is at it); otherwise the row being read
+  // holds, as for every landing (preservingScroll in jumpAroundFrom).
+  const box = area.getBoundingClientRect();
+  const cardBox = card ? card.getBoundingClientRect() : null;
+  const top = cardBox && cardBox.height > 0 && cardBox.bottom > box.top && cardBox.top < box.top + (area.clientHeight || 0) ? cardBox.top : null;
+  const grown = await jumpAroundFrom(target, view, channelContextKey());
+  if (grown && top !== null) {
+    const row = [...el("discord-log").children].find((one) => !one.hasAttribute("data-server-hit") && idsOf(one).includes(target));
+    if (row) deps.nudge(area, row.getBoundingClientRect().top - top);
+  }
+  return grown;
 }
 
 /** The reader has arrived at the top of what is loaded. Take the next step for them. */
@@ -3042,7 +3108,7 @@ function readRunsSuspended() {
 
   return {
     placeReplyTarget,
-    jumpAround, loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows,
+    jumpAround, foldHitAsIsland, growAround, viewGaps: () => channelStore.current().views.get(viewKey())?.gaps || [], loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows,
     rowsAsDrawn, applyTimelinePage,
     renderCachedTimeline, mutationAwaitsRead, loadTimeline, foldLateTimelinePage,
     loadOlderTimeline, foldLiveMessage, inView, projectView, holdingMessage, foldTimelinePage, foldTimelineDelta,

@@ -8018,6 +8018,11 @@ const olderWalks = mountOlderWalks({
     return node !== null && messageMatches(node, message);
   },
   serverCardNode: (hit) => discordNode(/** @type {any} */ ([hit])),
+  // `#2426` R4: a far hit's island grows by around, or is folded whole on the reader's act.
+  growAround: (target) => timelineView.growAround(target),
+  foldHitAsIsland: (hit) => timelineView.foldHitAsIsland(/** @type {any} */ (hit)),
+  viewGaps: () => timelineView.viewGaps(),
+  foundRow: () => filterPlaceOwner.foundRow(),
   keepingCardPlace, walkCursorOwed: timelineView.walkCursorOwed, loadOlder: timelineView.loadOlder,
   guardQuietly: (fn) => guardQuietly(fn), renderJumpNewest, applySearch, refreshSearchCount: () => refreshSearchCount(), preservingScroll, inputStamp: () => scrollKeeping.inputStamp(), beginUserChange: () => scrollKeeping.beginUserChange(), toPosition: (area, top) => scrollKeeping.toPosition(area, top), intoView: (element, block) => scrollKeeping.intoView(element, block), setStatus,
   columnWork, columns, sideShowing, inColumn, columnSteps: () => /** @type {any} */ (columnSteps()), filterChanges,

@@ -154,6 +154,8 @@ export interface FilterPlace {
   filterState(): FilterState;
   endFilterWalk(): void;
   anchorAt(row: HTMLElement, selection?: FilterMark | null): FilterAnchor;
+  /** `#2426` R4: the row a clear would hold as the message the reader found (`#2423`), or null. */
+  foundRow(): HTMLElement | null;
   anchorHolder(anchor: FilterAnchor): HTMLElement | null;
   anchorRow(anchor: FilterAnchor): HTMLElement | null;
   nearestShownRow(anchor: FilterAnchor): HTMLElement | null;
@@ -532,6 +534,9 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
    * @param {() => T} change
    * @returns {T}
    */
+  /** `#2426` R4: the found message measured by the change under way (`keepingFilterPlace`), or null. */
+  let measuredFound: FilterAnchor | null = null;
+
   function keepingFilterPlace<T>(change: () => T, tapped: HTMLElement | null = null, clearing = false): T {
     if (filterChanges.changing()) return change();
     /** @type {Array<[ColumnFields, FilterAnchor | null, boolean, boolean, FilterAnchor | null]>} */
@@ -551,7 +556,16 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     });
     // A walk back for an earlier change is over: this one decides where the reader goes.
     endFilterWalk();
-    const result = filterChanges.whileChanging(change);
+    // `#2426` R4: the found message as measured before the change, for a change that asks which row it
+    // is (`foundRow`: a far search card folded into the list so this very hold keeps it).
+    const foundBefore = kept.map((one) => one[4]).find((one) => one !== null && one.row !== null) || null;
+    measuredFound = foundBefore;
+    let result: T;
+    try {
+      result = filterChanges.whileChanging(change);
+    } finally {
+      measuredFound = null;
+    }
     // `#2423` (owner 2026-11-27, rule 370): the search's words cleared — Escape, the X, the
     // magnifier, the field emptied. The message the reader found keeps its top exactly, as a tapped
     // row does (with the room the list lacks where it cannot scroll that far), not the place the
@@ -805,5 +819,9 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     filterState, endFilterWalk, anchorAt, anchorHolder, anchorRow, nearestShownRow,
     currentFilterHold, heldFilterRow, readerActed, followsNewest, keepFilterHold, filterAnchor,
     keepingFilterPlace, placeFilterAnchor, settlePendingFilterPlace, holdFilterRow, holdFastPassRow,
+    foundRow: () => {
+      const found = measuredFound || foundAnchor();
+      return found && found.row ? found.row : null;
+    },
   };
 }
