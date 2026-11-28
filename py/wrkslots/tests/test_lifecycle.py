@@ -64845,8 +64845,9 @@ def test_remove_agent_batch_refuses_an_item_whose_budget_runs_out_just_before_de
     reason = str(cast(list[Mapping[str, object]], payload["refused"])[0]["reason"])
     assert reason.startswith(
         "this remove-agent-batch item used its 60-second CPU work budget for "
-        "work before deletion at the first deletion; nothing in the slot was deleted"
+        "work before deletion at the first deletion"
     )
+    assert "; nothing in the slot was deleted" in reason
     assert payload["recovery_required"] is False
     assert checkout(project, "slot01").is_dir()
     assert fenced_slot_path(project, "slot01") is None
