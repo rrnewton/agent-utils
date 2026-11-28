@@ -746,11 +746,26 @@ def _unescape(value: str) -> str:
     return value
 
 
+#: Bound on one read of this process's mount table.
+MOUNTINFO_BYTES_LIMIT = 64 * 1024 * 1024
+
+
 def mount_table(mountinfo: Path = Path("/proc/self/mountinfo")) -> list[MountEntry]:
-    """Parse the calling process's mount table."""
+    """Parse the calling process's mount table.
+
+    Inside a supervise scope (#2392 seat B6) the read runs in a killable child;
+    its timeout or a tainted scope propagates (never read as an empty table).
+    """
+
+    from wrkslots import supervise
 
     try:
-        text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
+        if mountinfo == Path("/proc/self/mountinfo"):
+            text = supervise.read_self_mountinfo(MOUNTINFO_BYTES_LIMIT)
+        else:
+            text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
+    except (supervise.Tainted, supervise.SupervisedTimeout):
+        raise
     except OSError as exc:
         raise ImageError(f"cannot read {mountinfo}: {exc}") from exc
     return _parse_mount_table(text)

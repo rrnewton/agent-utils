@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import contextvars
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -24,7 +27,7 @@ from typing import cast
 import pytest
 
 from wrkslots import cli as wrkslots
-from wrkslots import unitproof, worktreesimage
+from wrkslots import slotimage, supervise, unitproof, worktreesimage
 from wrkslots.tests import test_lifecycle as t
 
 # ------------------------------------------------------------------ names
@@ -46,6 +49,8 @@ def test_result_names_are_a_stable_interface() -> None:
         "teardown-stuck",
         "refused-before-proof",
         "outside-proof-retained",
+        "kill-timeout",  # #2392 seat B6 (new names, appended)
+        "unmount-timeout",
     )
     assert unitproof.SLICE_ABSENT_NOTE == "slice-absent: kill skipped"
     assert unitproof.NOT_PLACED not in unitproof.SWEEPABLE_RESULTS
@@ -229,7 +234,7 @@ def _hidden(proc: Path, pid: int, comm: str, cgroup: str, start_ticks: int) -> N
 def test_f5_unreadable_namespaces_refuse_by_default_and_accept_only_bound_processes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#2392 seat F5 (lead-014 option (a)): every unreadable namespace refuses unless the
+    """#2392 seat F5 (the lead option (a)): every unreadable namespace refuses unless the
     operator accepted its comm AND it sits in its cgroup role AND it predates the slot."""
 
     pids: dict[int, tuple[str, str | None]] = {
@@ -390,7 +395,7 @@ def test_unit_proof_retires_with_one_unmount_one_scan_one_delete(
 def test_unit_proof_subvolume_delete_is_the_only_deleter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """#2392 (seat F1/F2, lead-014 D3/C10): after the whole-subvolume delete the
+    """#2392 (seat F1/F2, the lead D3/C10): after the whole-subvolume delete the
     unit-proof path runs no `git worktree prune` (repository-wide) and deletes no
     branch; the registration and the branch stay and are reported pending."""
 
@@ -519,7 +524,9 @@ def test_unit_proof_delete_failures_are_named(
     assert "rebind" in calls
 
 
-@pytest.mark.parametrize("placement", ["slot-image", "no-bind", "direct", "submodules"])
+@pytest.mark.parametrize(
+    "placement", ["slot-image", "no-bind", "direct", "shared-or-embedded-submodule"]
+)
 def test_unit_proof_never_falls_back_to_a_file_by_file_delete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, placement: str
 ) -> None:
@@ -535,8 +542,13 @@ def test_unit_proof_never_falls_back_to_a_file_by_file_delete(
         )
         monkeypatch.setattr(worktreesimage, "is_subvolume", lambda *_a: True)
     else:
-        vcs = state["vcs"]
-        monkeypatch.setattr(type(vcs), "initialized_submodules", lambda _self, _path: ["sub"])
+        # #2392 (reviews of 2026-11-28): a PRIVATE submodule is taken; a
+        # shared, embedded or unclassifiable one still refuses here (the
+        # classification itself is tested on real Git below).
+        monkeypatch.setattr(
+            wrkslots, "_unit_proof_submodules",
+            lambda _v, _p: ([], ["submodule sub has shared admin (a linked worktree of /m)"]),
+        )
     with pytest.raises(wrkslots.Refusal) as excinfo:
         _run(state, tmp_path, {})
     assert str(excinfo.value).startswith("slot-not-unit-proof-placed: ")
@@ -555,10 +567,9 @@ def _callers(source: str, attribute: str) -> set[str]:
             name = owner
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 name = child.name
-            if (
-                isinstance(child, ast.Call)
-                and isinstance(child.func, ast.Attribute)
-                and child.func.attr == attribute
+            if isinstance(child, ast.Call) and (
+                (isinstance(child.func, ast.Attribute) and child.func.attr == attribute)
+                or (isinstance(child.func, ast.Name) and child.func.id == attribute)
             ):
                 found.add(owner)
             visit(child, name)
@@ -572,8 +583,12 @@ def test_call_sites_of_the_unit_proof_primitives_are_pinned() -> None:
     # The unit-proof unmount and the namespace pass run only inside the
     # delete step, after the slice proof; nothing else may call them.
     assert _callers(source, "unmount_bind_once") == {"_validate_subvolume_delete_first"}
-    assert _callers(source, "scan_namespaces_for_mount") == {"_validate_subvolume_delete_first"}
+    # #2392 seat B6: each goes through its supervised form (a killable child
+    # inside a unit-proof scope), whose only caller is the step itself.
+    assert _callers(source, "scan_namespaces_for_mount") == {"_supervised_scan"}
+    assert _callers(source, "_supervised_scan") == {"_validate_subvolume_delete_first"}
     assert _callers(source, "kill_and_wait_empty") == {"_unit_proof_kill_step"}
+    assert _callers(source, "_supervised_kill") == {"_unit_proof_kill_step"}
     # The O(1) subvolume delete: a new caller must be added here on purpose.
     # _remove_slot_directory is the pre-existing agent/whole-slot path; the
     # unit-proof mode reaches the delete only through the subvolume-first step.
@@ -739,7 +754,7 @@ def test_f3_unit_proof_fence_uses_one_unmount_and_names_ebusy(
     monkeypatch.setattr(wrkslots, "_refresh_owned_mounts", lambda *_a: None)
     monkeypatch.setattr(worktreesimage, "image_mount_dir", lambda *_a: tmp_path)
 
-    def relocate(*_a: object, once: bool = False) -> None:
+    def relocate(*_a: object, once: bool = False, **_k: object) -> None:
         raise worktreesimage.WorktreesImageBusy("umount x: target is busy")
 
     monkeypatch.setattr(worktreesimage, "relocate_bind", relocate)
@@ -935,7 +950,8 @@ def _interrupted_unit_proof_teardown(
     tmp_path: Path, *, point: str = "after-path-fence", extra: tuple[str, ...] = ()
 ) -> tuple[Path, Path, Path, Path]:
     """A validate slot on an UNSUPPORTED placement (a plain worktree, no bind) whose
-    unit-proof teardown is interrupted at ``point``, beside an unrelated MISSING
+    unit-proof teardown is interrupted at ``point`` (admitted as a row that lost its
+    placement after the admission preflight would be; the delete step then refuses), beside an unrelated MISSING
     registration (the F2 sentinel a repository-wide prune would delete).
 
     Returns (project, repository, finish journal, sentinel path)."""
@@ -951,7 +967,8 @@ def _interrupted_unit_proof_teardown(
     interrupted = t.raw_command_with_census_authority_stub(
         project, "remove", "val1", "--validate-complete", "--unit-proof",
         "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
-        "--expected-generation", "1", *extra, env={"WRKSLOTS_TEST_INTERRUPT": point},
+        "--expected-generation", "1", *extra,
+        env={"WRKSLOTS_TEST_INTERRUPT": point, "WRKSLOTS_TEST_PAST_PLACEMENT_PREFLIGHT": "1"},
     )
     assert interrupted.returncode == 86, interrupted.stderr
     (journal,) = list(t.control_directory(project).glob("FINISH.*val1.journal"))
@@ -970,7 +987,7 @@ def _held(project: Path) -> bool:
 def test_p1_1_the_exact_bug_scenario_keeps_policy_hold_and_every_registration(
     tmp_path: Path,
 ) -> None:
-    """lead-014 condition 1: interrupted unit-proof teardown on an unsupported placement,
+    """the lead condition 1: interrupted unit-proof teardown on an unsupported placement,
     then a NEW recover. Recovery runs in unit-proof mode (it refuses by the placement
     name instead of falling back to git worktree remove / branch delete / prune); the
     refusal's fence rollback clears the journal and the paired-seal recorder writes it
@@ -994,7 +1011,7 @@ def test_p1_1_the_exact_bug_scenario_keeps_policy_hold_and_every_registration(
 
 
 def test_p1_1_no_ordinary_finish_and_no_unhold_while_the_journal_exists(tmp_path: Path) -> None:
-    """lead-014 condition 4 (both sides): unhold refuses by name; the echoed flag releases."""
+    """the lead condition 4 (both sides): unhold refuses by name; the echoed flag releases."""
 
     project, _repository, journal, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
     refused = t.raw_command(project, "unhold", "val1")
@@ -1038,7 +1055,7 @@ def test_p1_2_registration_loss_under_the_policy_is_outside_the_proof(tmp_path: 
 
 
 def test_p1_1_x_extension_over_its_limit_refuses_by_name_never_truncates() -> None:
-    """lead-014 condition 3."""
+    """the lead condition 3."""
 
     small = wrkslots._with_removal_policy({"x": {"a": 1}}, ("systemd", "systemd"))
     extension = cast("dict[str, object]", small["x"])
@@ -1242,11 +1259,9 @@ def test_b5_recovery_census_refusal_rolls_back_a_bound_fence_with_the_one_shot_u
 
     project, _repository, journal, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
     fenced = next(t.control_directory(project).parent.glob("**/.val1.fenced.*"))
-    # The stubs the subprocess launcher installs, in-process.
-    monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
-    monkeypatch.setattr(wrkslots, "_scoped_validation_run_cgroup_state", lambda _r: ("empty", None, "stub"))
-    monkeypatch.setattr(wrkslots, "_validation_run_host_evidence", lambda: ((), ()))
-    monkeypatch.setattr(wrkslots, "_assert_host_process_view", lambda: None)
+    # The stubs the subprocess launcher installs, in-process (supervised steps in-
+    # process too, so the refusing census below applies).
+    _in_process_recovery_stubs(monkeypatch)
 
     class Census:
         def assert_slot_unused(self, *_a: object, **_k: object) -> None:
@@ -1261,7 +1276,7 @@ def test_b5_recovery_census_refusal_rolls_back_a_bound_fence_with_the_one_shot_u
     monkeypatch.setattr(wrkslots, "_refresh_owned_mounts", lambda *_a: None)
     relocations: list[bool] = []
 
-    def relocate(*_a: object, once: bool = False) -> None:
+    def relocate(*_a: object, once: bool = False, **_k: object) -> None:
         relocations.append(once)
         raise worktreesimage.WorktreesImageBusy("umount x: target is busy")
 
@@ -1289,7 +1304,14 @@ def test_b5_recovery_census_refusal_rolls_back_a_bound_fence_with_the_one_shot_u
 
 
 def _in_process_recovery_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The stubs the subprocess census launcher installs, for an in-process recover."""
+    """The stubs the subprocess census launcher installs, for an in-process recover.
+
+    Supervised calls run in-process here (supervise.IN_PROCESS), so these fakes
+    apply; the supervisor itself is tested with real children below (seat B6)."""
+
+    monkeypatch.setattr(
+        supervise, "IN_PROCESS", contextvars.ContextVar("wrkslots_supervise_in_process", default=True)
+    )
 
     monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
     monkeypatch.setattr(
@@ -1408,7 +1430,9 @@ def test_b1_an_unrelated_recover_never_releases_a_hold_published_before_its_jour
     interrupted = t.raw_command_with_census_authority_stub(
         project, "remove", "val1", "--validate-complete", "--unit-proof",
         "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
-        "--expected-generation", "1", env={"WRKSLOTS_TEST_INTERRUPT": "after-unit-proof-hold"},
+        "--expected-generation", "1",
+        env={"WRKSLOTS_TEST_INTERRUPT": "after-unit-proof-hold",
+             "WRKSLOTS_TEST_PAST_PLACEMENT_PREFLIGHT": "1"},
     )
     assert interrupted.returncode == 86, interrupted.stderr
     assert not list(t.control_directory(project).glob("FINISH.*val1.journal"))
@@ -1435,7 +1459,9 @@ def test_b1_the_sweep_releases_only_under_the_locks_and_only_as_its_owner(
     interrupted = t.raw_command_with_census_authority_stub(
         project, "remove", "val1", "--validate-complete", "--unit-proof",
         "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
-        "--expected-generation", "1", env={"WRKSLOTS_TEST_INTERRUPT": "after-unit-proof-hold"},
+        "--expected-generation", "1",
+        env={"WRKSLOTS_TEST_INTERRUPT": "after-unit-proof-hold",
+             "WRKSLOTS_TEST_PAST_PLACEMENT_PREFLIGHT": "1"},
     )
     assert interrupted.returncode == 86, interrupted.stderr
     config = wrkslots._load_config(str(project), "testhost")
@@ -1488,6 +1514,10 @@ def test_b1_the_teardown_publishes_hold_and_journal_inside_one_lock_scope(
         return real_release(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(wrkslots, "_mutation_locks_unmarked", counting)
+    monkeypatch.setattr(
+        wrkslots, "_assert_unit_proof_placement",
+        lambda _c, record, _v: wrkslots._assert_unit_proof_representation(record),
+    )
     _in_process_recovery_stubs(monkeypatch)
     wrkslots.main(
         ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
@@ -1626,6 +1656,10 @@ def test_b3_the_fence_records_the_host_directory_beneath_the_bind(
         wrkslots, "_worktrees_bind_slot", lambda _c, path: "val1" if Path(path) == canonical else None
     )
     monkeypatch.setattr(worktreesimage, "relocate_bind", relocate)
+    monkeypatch.setattr(
+        worktreesimage, "load_bind_records",
+        lambda *_a: {"val1": worktreesimage.BindRecord("val1")},
+    )
     monkeypatch.setattr(worktreesimage, "image_mount_dir", lambda *_a: tmp_path)
     monkeypatch.setattr(wrkslots, "_refresh_owned_mounts", lambda *_a: None)
     monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
@@ -1642,3 +1676,454 @@ def test_b3_the_fence_records_the_host_directory_beneath_the_bind(
     assert _policy(journal) == {
         "policy": "unit-proof", "accept_unreadable": [], "fenced_underlay": seen[0],
     }
+
+
+# ------------------------------------------- a twice-bound validate row
+
+
+def test_twin_host_binds_are_both_unmounted_once_and_the_pass_then_finds_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A validate subvolume bound twice on the host (its recorded path and an alias path
+    under a second tree that mirrors the first), the recorded view doubled (#2039):
+    step 2 finds every view by the mount table's device and subvolume root (fields 3 and
+    4), not by the recorded path, privatises each and unmounts each layer once, never
+    lazily; the namespace pass then reads the host table too and finds no mount of the
+    subvolume, so it does not refuse. A host view that refused would have been EBUSY,
+    checkout-in-use-through-host-path, before the pass."""
+
+    recorded = tmp_path / "home/work/proj/worktrees/validate/.v11.fenced.1.f"
+    alias = tmp_path / "data/mirror/work/proj/worktrees/validate/.v11.fenced.1.f"
+    other = tmp_path / "home/work/proj/worktrees/validate/v12"
+
+    def entry(point: Path, root: str) -> slotimage.MountEntry:
+        return slotimage.MountEntry(point, "btrfs", "/dev/loop0", device="0:83", root=root)
+
+    table = [
+        entry(alias, "/v11"),
+        entry(recorded, "/v11"),
+        entry(recorded, "/v11"),  # a doubled layer
+        entry(other, "/v12"),
+    ]
+    commands: list[list[str]] = []
+
+    def run(argv: list[str], *, sudo: bool = False, **_k: object) -> None:
+        commands.append(argv)
+        if argv[0] == "umount":
+            point = Path(argv[1])
+            index = max(i for i, item in enumerate(table) if item.mount_point == point)
+            del table[index]
+
+    monkeypatch.setattr(slotimage, "mount_table", lambda *_a, **_k: list(table))
+    monkeypatch.setattr(worktreesimage, "_run", run)
+    unmounted = worktreesimage.unmount_bind_once(recorded)
+    assert commands == [
+        ["mount", "--make-private", str(alias)],
+        ["mount", "--make-private", str(recorded)],
+        ["umount", str(alias)],
+        ["umount", str(recorded)],
+        ["umount", str(recorded)],
+    ]
+    assert unmounted == [alias, recorded, recorded]
+    assert [item.mount_point for item in table] == [other]  # only the other subvolume stays
+    host = "".join(
+        f"{40 + index} 22 0:83 {item.root} {item.mount_point} rw - btrfs /dev/loop0 rw\n"
+        for index, item in enumerate(table)
+    )
+    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST + host), 11: ("mnt:[1]", _HOST + host)})
+    scan = unitproof.scan_namespaces_for_mount("0:83", "/v11", proc_root=proc)
+    assert scan.complete and scan.holders == []  # the host's own views are gone
+
+
+# ------------------------------------------------ #2392 seat B6: the supervisor (real children)
+
+
+def _start_ticks(pid: int) -> int:
+    return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+
+
+def _reap_literal(pid: int) -> None:
+    """End a helper this test abandoned, by its literal pid only."""
+
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and Path(f"/proc/{pid}").exists():
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        if state == "Z":
+            break
+        time.sleep(0.02)
+
+
+def test_b6_a_supervised_call_returns_its_result_and_reports_its_identity_first() -> None:
+    with supervise.scope():
+        assert supervise.call("sleep", {"seconds": 0}, timeout=30, result="kill-timeout") == {
+            "slept": True
+        }
+        assert supervise.abandoned() == []
+        text = supervise.read_self_mountinfo(64 << 20)
+    assert " - " in text.splitlines()[0]  # a mount table, read by the child
+
+
+def test_b6_a_step_that_does_not_finish_is_killed_reaped_and_named_within_its_bound() -> None:
+    with supervise.scope():
+        started = time.monotonic()
+        with pytest.raises(supervise.SupervisedTimeout) as caught:
+            supervise.call("sleep", {"seconds": 600}, timeout=0.5, result="kill-timeout")
+        elapsed = time.monotonic() - started
+        assert not isinstance(caught.value, supervise.Abandoned)
+        assert caught.value.result == "kill-timeout"
+        assert "killed and reaped" in str(caught.value)
+        assert elapsed < 0.5 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 2.0
+        assert supervise.abandoned() == []  # reaped: the scope stays usable
+        assert supervise.call("sleep", {"seconds": 0}, timeout=30, result="x") == {"slept": True}
+
+
+def test_b6_an_unkillable_child_is_abandoned_by_pid_and_start_and_taints_the_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child that SIGKILL cannot end (uninterruptible sleep; simulated here by a kill
+    that reaches nothing) never holds the parent: after the fixed grace it is abandoned,
+    reported by its own pid, start time and boot id, and every later supervised call in
+    the scope refuses at once without spawning."""
+
+    monkeypatch.setattr(os, "killpg", lambda *_a: None)
+    with supervise.scope():
+        started = time.monotonic()
+        with pytest.raises(supervise.Abandoned) as caught:
+            supervise.call("sleep", {"seconds": 600}, timeout=0.3, result="namespace-scan-incomplete")
+        elapsed = time.monotonic() - started
+        helper = caught.value.helper
+        try:
+            assert elapsed < 0.3 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 2.0
+            assert helper.op == "sleep" and helper.result == "namespace-scan-incomplete"
+            assert helper.start == _start_ticks(helper.pid)  # the child's own report
+            assert helper.boot_id == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            assert "was not reaped after SIGKILL" in str(caught.value)
+            assert supervise.abandoned() == [helper]
+            spawned: list[object] = []
+            real_popen = subprocess.Popen
+            monkeypatch.setattr(
+                subprocess, "Popen",
+                lambda *a, **k: spawned.append(a) or real_popen(*a, **k),  # type: ignore[func-returns-value]
+            )
+            again = time.monotonic()
+            with pytest.raises(supervise.Tainted, match=f"helper sleep:{helper.pid} of this command"):
+                supervise.read_self_mountinfo(1 << 20)
+            assert spawned == [] and time.monotonic() - again < 0.5
+        finally:
+            _reap_literal(helper.pid)
+
+
+def test_b6_a_privileged_command_that_times_out_is_always_abandoned() -> None:
+    """An exec child (the sudo -n helper form) that times out is tracked as abandoned
+    even when it was reaped: the root command it ran can outlive sudo."""
+
+    with supervise.scope():
+        with pytest.raises(supervise.Abandoned) as caught:
+            supervise.run_command(["sleep", "600"], op="delete", timeout=0.3, result="delete-timeout")
+        helper = caught.value.helper
+        try:
+            assert helper.op == "delete" and helper.result == "delete-timeout"
+            assert "may still be running, so it is tracked as abandoned" in str(caught.value) or (
+                "not reaped" in str(caught.value)
+            )
+            with pytest.raises(supervise.Tainted):
+                supervise.run_command(["true"], op="mount", timeout=5, result="unmount-timeout")
+        finally:
+            _reap_literal(helper.pid)
+    with supervise.scope():  # a new command starts untainted
+        done = supervise.run_command(["echo", "ok"], op="mount", timeout=30, result="unmount-timeout")
+        assert done.returncode == 0 and done.stdout.strip() == "ok"
+
+
+def test_b6_the_alive_check_is_same_boot_same_pid_same_start() -> None:
+    sleeper = subprocess.Popen(["sleep", "600"])
+    try:
+        start = _start_ticks(sleeper.pid)
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        with supervise.scope():
+            alive = supervise.helpers_alive(
+                [
+                    {"op": "delete", "pid": sleeper.pid, "start": start, "boot_id": boot, "at": "t"},
+                    {"op": "delete", "pid": sleeper.pid, "start": start + 1, "boot_id": boot, "at": "t"},
+                    {"op": "delete", "pid": sleeper.pid, "start": start, "boot_id": "other", "at": "t"},
+                ]
+            )
+        assert alive == [True, False, False]
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_b6_mount_table_reads_inside_a_scope_go_through_a_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned: list[str] = []
+    real = supervise._spawn
+
+    def counting(mode: str, op: str, *args: object, **kwargs: object) -> object:
+        spawned.append(op)
+        return real(mode, op, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(supervise, "_spawn", counting)
+    direct = slotimage.mount_table()
+    assert spawned == []
+    with supervise.scope():
+        supervised = slotimage.mount_table()
+        worktreesimage.mount_id_at(Path("/"))
+    assert spawned == ["mountinfo", "mountinfo"]
+    assert {entry.mount_point for entry in supervised} >= {Path("/")}
+    assert len(supervised) > 0 and len(direct) > 0
+
+
+def test_b6_recovery_refuses_while_an_abandoned_helper_runs_and_rederives_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real entry (recover): the journal records an abandoned helper that still runs, so
+    recovery refuses helper-still-running and changes nothing; once it has exited, the
+    record is cleared and recovery goes on (here to the placement refusal)."""
+
+    project, _repository, journal_path, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    sleeper = subprocess.Popen(["sleep", "600"])
+    try:
+        config = wrkslots._load_config(str(project), "testhost")
+        helper = {
+            "op": "delete", "pid": sleeper.pid, "start": _start_ticks(sleeper.pid),
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "at": "2026-11-28T11:00:00Z",
+        }
+        journal = cast("dict[str, object]", json.loads(journal_path.read_text(encoding="utf-8")))
+        wrkslots._write_journal(
+            config, wrkslots._with_removal_policy_member(journal, "abandoned", [helper]),
+            journal_path=journal_path,
+        )
+        _in_process_recovery_stubs(monkeypatch)
+        argv = ["--project-root", str(project), "recover", "--coordinator-authorized",
+                "--coordinator-pid", str(os.getpid())]
+        assert wrkslots.main(argv) != 0
+        output = capsys.readouterr()
+        assert f"helper-still-running: delete:{sleeper.pid}" in output.err
+        assert cast("dict[str, object]", _policy(journal_path))["abandoned"] == [helper]
+        assert _held(project)
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    assert wrkslots.main(argv) != 0
+    output = capsys.readouterr()
+    assert "have exited; recovery re-derives the bind and subvolume state" in output.err
+    assert "slot-not-unit-proof-placed" in output.err  # it went on
+    # (The refused recovery's paired-seal restore may write the earlier journal
+    # copy back, record included; every recovery re-checks it, and a helper that
+    # has exited never blocks.)
+
+
+def test_b6_the_command_returns_within_its_bound_when_the_kill_step_hangs_unkillably(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real entry (remove --validate-complete --unit-proof): the kill step's child never
+    finishes and cannot be killed. The command still returns within the step bound plus
+    the fixed grace, names kill-timeout with the abandoned helper's pid, and nothing was
+    sealed into a journal for the slot."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    monkeypatch.setattr(
+        wrkslots, "_assert_unit_proof_placement",
+        lambda _c, record, _v: wrkslots._assert_unit_proof_representation(record),
+    )
+    monkeypatch.setattr(unitproof, "EMPTY_WAIT_SECONDS", 0.3)
+    monkeypatch.setattr(unitproof, "STEP_MARGIN_SECONDS", 0.2)
+    monkeypatch.setattr(os, "killpg", lambda *_a: None)  # uninterruptible, as far as we can tell
+    real_call = supervise.call
+
+    def hanging(op: str, payload: object, **kwargs: object) -> object:
+        if op == "kill":
+            return real_call("sleep", {"seconds": 600}, **kwargs)  # type: ignore[arg-type]
+        return real_call(op, payload, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(supervise, "call", hanging)
+    started = time.monotonic()
+    code = wrkslots.main(
+        ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
+         "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+         "--expected-generation", "1"]
+    )
+    elapsed = time.monotonic() - started
+    output = capsys.readouterr()
+    import re
+
+    abandoned = re.search(r"abandoned=sleep:(\d+)", output.out + output.err)
+    try:
+        assert code != 0
+        assert "result=kill-timeout" in output.out
+        assert abandoned is not None
+        assert elapsed < 0.5 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 20.0
+        assert not list(t.control_directory(project).glob("FINISH.*val1.journal"))
+    finally:
+        if abandoned is not None:
+            _reap_literal(int(abandoned.group(1)))
+
+
+def test_preflight_refuses_an_unplaced_row_before_the_kill_the_seal_and_the_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Admission (the lead's review of 2026-11-28): a validate row with no worktrees-image bind, or
+    one whose submodule the teardown cannot take, refuses slot-not-unit-proof-placed
+    before step 1: no kill, no seal journal, no hold, no finish journal."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    killed: list[str] = []
+    monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", lambda slot, *_a, **_k: killed.append(slot))
+    _in_process_recovery_stubs(monkeypatch)
+    argv = ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
+            "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+            "--expected-generation", "1"]
+    assert wrkslots.main(argv) != 0
+    output = capsys.readouterr()
+    assert "slot-not-unit-proof-placed: validate slot val1 has no worktrees-image bind; nothing was killed, sealed or deleted" in output.out + output.err
+    # Placed on a bind, but a submodule refuses: the same name, the same point.
+    canonical = wrkslots._slot_directory(
+        wrkslots._load_config(str(project), "testhost"), "val1", "validate"
+    )
+    monkeypatch.setattr(
+        wrkslots, "_worktrees_bind_slot", lambda _c, path: "val1" if Path(path) == canonical else None
+    )
+    monkeypatch.setattr(
+        worktreesimage, "load_bind_records", lambda *_a: {"val1": worktreesimage.BindRecord("val1")}
+    )
+    monkeypatch.setattr(
+        wrkslots, "_unit_proof_submodules",
+        lambda _v, _p: ([], ["submodule mod keeps its repository inside the checkout (x)"]),
+    )
+    assert wrkslots.main(argv) != 0
+    output = capsys.readouterr()
+    assert "slot-not-unit-proof-placed: validate slot val1 checkout product: submodule mod keeps its repository inside the checkout" in output.out + output.err
+    assert killed == []
+    assert not list(t.control_directory(project).glob("FINISH.*"))
+    assert not _held(project)
+
+
+def _git_quiet(cwd: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+    done = subprocess.run(
+        ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=T",
+         "-c", "protocol.file.allow=always", "-c", "commit.gpgsign=false", "-C", str(cwd), *args],
+        capture_output=True, text=True, check=True, env=env, timeout=120,
+    )
+    return done.stdout
+
+
+def test_submodules_are_classified_private_shared_or_embedded_on_real_git(tmp_path: Path) -> None:
+    """Git's own layouts: a submodule initialized in a linked worktree keeps its Git
+    directory under that worktree's admin entry (PRIVATE: allowed, reported pending);
+    one checked out as a linked worktree of the module repository is SHARED, and one
+    with its repository inside the checkout is EMBEDDED (both refuse)."""
+
+    module = tmp_path / "module"
+    module.mkdir()
+    _git_quiet(module, "init", "-q", "-b", "main")
+    (module / "m.txt").write_text("m\n", encoding="utf-8")
+    _git_quiet(module, "add", "m.txt")
+    _git_quiet(module, "commit", "-q", "-m", "m")
+    superproject = tmp_path / "super"
+    superproject.mkdir()
+    _git_quiet(superproject, "init", "-q", "-b", "main")
+    _git_quiet(superproject, "submodule", "add", "-q", str(module), "mod")
+    _git_quiet(superproject, "commit", "-q", "-m", "with a submodule")
+    vcs = wrkslots._GitVcs()
+
+    private_tree = tmp_path / "private"
+    _git_quiet(superproject, "worktree", "add", "-q", "--detach", str(private_tree))
+    _git_quiet(private_tree, "submodule", "update", "-q", "--init")
+    private, refusals = wrkslots._unit_proof_submodules(vcs, private_tree)
+    assert refusals == []
+    assert [relative for relative, _ in private] == ["mod"]
+    assert private[0][1] == (superproject / ".git/worktrees/private/modules/mod").resolve()
+    assert wrkslots._bounded_tree_bytes(private[0][1]).isdigit()
+
+    shared_tree = tmp_path / "shared"
+    _git_quiet(superproject, "worktree", "add", "-q", "--detach", str(shared_tree))
+    (shared_tree / "mod").rmdir()
+    _git_quiet(module, "worktree", "add", "-q", "--detach", str(shared_tree / "mod"))
+    _private, refusals = wrkslots._unit_proof_submodules(vcs, shared_tree)
+    assert len(refusals) == 1 and "has shared admin" in refusals[0]
+
+    embedded_tree = tmp_path / "embedded"
+    _git_quiet(superproject, "worktree", "add", "-q", "--detach", str(embedded_tree))
+    (embedded_tree / "mod").rmdir()
+    _git_quiet(tmp_path, "clone", "-q", str(module), str(embedded_tree / "mod"))
+    _private, refusals = wrkslots._unit_proof_submodules(vcs, embedded_tree)
+    assert len(refusals) == 1 and "keeps its repository inside the checkout" in refusals[0]
+
+
+def test_private_submodule_admin_is_reported_pending_with_its_size_after_the_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The delete step with a PRIVATE submodule: the subvolume delete runs, the submodule's
+    admin directory is kept (never deleted, no git command) and named with its size, and
+    the unit-proof line counts it."""
+
+    state, calls = _unit_proof_stubs(monkeypatch, tmp_path)
+    admin = tmp_path / "admin" / "modules" / "mod"
+    (admin / "objects").mkdir(parents=True)
+    (admin / "objects" / "pack").write_bytes(b"x" * 8192)
+    monkeypatch.setattr(wrkslots, "_unit_proof_submodules", lambda _v, _p: ([("mod", admin)], []))
+    report: dict[str, object] = {}
+    assert _run(state, tmp_path, report) is True
+    err = capsys.readouterr().err
+    assert f"submodule-admin-pending: {admin} bytes=" in err
+    size = err.split(f"submodule-admin-pending: {admin} bytes=", 1)[1].split()[0]
+    assert size.isdigit() and int(size) >= 8192
+    assert report["submodules_pending"] == 1
+    assert (admin / "objects" / "pack").read_bytes() == b"x" * 8192  # kept
+    assert "submodules_pending=1" in wrkslots._unit_proof_line({**report, "slot": "s"})
+
+
+def test_a_nested_private_submodule_is_private_too_and_classification_is_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lead's conditions (1) and (3): a submodule of a submodule, initialized
+    recursively in a linked worktree, keeps its Git directory under the superproject
+    worktree's admin entry (.../modules/mod/modules/inner): PRIVATE. Every submodule is
+    exactly one of PRIVATE, SHARED, EMBEDDED; one Git cannot open is refused by name."""
+
+    inner = tmp_path / "inner"
+    inner.mkdir()
+    _git_quiet(inner, "init", "-q", "-b", "main")
+    (inner / "i.txt").write_text("i\n", encoding="utf-8")
+    _git_quiet(inner, "add", "i.txt")
+    _git_quiet(inner, "commit", "-q", "-m", "i")
+    module = tmp_path / "module"
+    module.mkdir()
+    _git_quiet(module, "init", "-q", "-b", "main")
+    _git_quiet(module, "submodule", "add", "-q", str(inner), "inner")
+    _git_quiet(module, "commit", "-q", "-m", "with inner")
+    superproject = tmp_path / "super"
+    superproject.mkdir()
+    _git_quiet(superproject, "init", "-q", "-b", "main")
+    _git_quiet(superproject, "submodule", "add", "-q", str(module), "mod")
+    _git_quiet(superproject, "commit", "-q", "-m", "with mod")
+    tree = tmp_path / "tree"
+    _git_quiet(superproject, "worktree", "add", "-q", "--detach", str(tree))
+    _git_quiet(tree, "submodule", "update", "-q", "--init", "--recursive")
+    vcs = wrkslots._GitVcs()
+    private, refusals = wrkslots._unit_proof_submodules(vcs, tree)
+    assert refusals == []
+    admin = (superproject / ".git/worktrees/tree").resolve()
+    assert sorted(private) == [
+        ("mod", admin / "modules/mod"),
+        ("mod/inner", admin / "modules/mod/modules/inner"),
+    ]
+    # Unclassifiable (Git cannot open it): refused by name, never taken as private.
+    real = wrkslots._submodule_git_dirs
+    monkeypatch.setattr(
+        wrkslots, "_submodule_git_dirs",
+        lambda v, path: None if Path(path).name == "inner" else real(v, path),
+    )
+    private, refusals = wrkslots._unit_proof_submodules(vcs, tree)
+    assert refusals == ["submodule mod/inner cannot be opened by Git"]

@@ -1076,6 +1076,16 @@ cli._OWNERLESS_VALIDATION_EXCLUSION_ROOTS = (Path('/tmp'),)
 cli._validation_run_host_evidence = lambda: ((), ())
 cli._retained_unit_cgroup_members = lambda units, root=None: dict.fromkeys(units, 0)
 cli._assert_host_process_view = lambda: None
+# Supervised steps (#2392 seat B6) run in-process here, so the stubs above apply.
+import contextvars
+from wrkslots import supervise
+supervise.IN_PROCESS = contextvars.ContextVar('wrkslots_supervise_in_process', default=True)
+if os.environ.get('WRKSLOTS_TEST_PAST_PLACEMENT_PREFLIGHT') == '1':
+    # A row that passed admission and lost its placement before the delete
+    # step (its bind gone): the step's own placement check then decides.
+    cli._assert_unit_proof_placement = (
+        lambda _config, record, _vcs: cli._assert_unit_proof_representation(record)
+    )
 raise SystemExit(cli.main(sys.argv[1:]))
 """
     argv = [
@@ -24929,7 +24939,7 @@ def test_later_participant_finishes_interrupted_validate_removal(
 
     assert recovered.returncode == 0, recovered.stderr
     assert active_slots(project) == []
-    # #2392 (lead-014 C10; changed expectation): the resumed removal deletes no
+    # #2392 (the lead's C10 decision; changed expectation): the resumed removal deletes no
     # branch; it is kept and reported branch-pending (it used to be deleted).
     assert git(
         project / "repo",

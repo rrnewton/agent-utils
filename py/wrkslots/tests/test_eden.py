@@ -4330,6 +4330,7 @@ def test_b2_unit_proof_finish_and_recovery_refuse_an_eden_row_before_the_eden_br
         raise Interrupted()
 
     monkeypatch.setattr(wrkslots_cli, "_assert_unit_proof_representation", lambda record: None)
+    monkeypatch.setattr(wrkslots_cli, "_assert_unit_proof_placement", lambda *_a: None)
     monkeypatch.setattr(wrkslots_cli, "_finish_remove_paths", interrupt)
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", _StubEdenRemoval(slot_path / "checkout"))
     with pytest.raises(Interrupted):

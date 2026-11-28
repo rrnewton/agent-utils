@@ -40,7 +40,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
-from wrkslots import slotimage
+from wrkslots import slotimage, supervise
 
 SCHEMA = "wrkslots-worktrees-image/v1"
 MIN_SIZE_BYTES = 1024**3
@@ -581,22 +581,48 @@ def _run(
 ) -> subprocess.CompletedProcess[str]:
     command = (["sudo", "-n"] if sudo else []) + argv
     bound = timeout if timeout is not None else (_SUDO_TIMEOUT_SECONDS if sudo else None)
-    try:
-        result = subprocess.run(
+    if supervise.active() and bound is not None:
+        # #2392 seat B6: a killable child with a hard deadline; a timeout
+        # raises supervise.Abandoned (the privileged command may still run)
+        # and no further mount call follows in this scope.
+        operation = _supervised_operation(argv)
+        result = supervise.run_command(
             command,
-            capture_output=True,
-            text=True,
-            check=False,
+            op=operation,
             timeout=bound,
+            result="delete-timeout" if operation == "delete" else "unmount-timeout",
         )
-    except subprocess.TimeoutExpired:
-        raise WorktreesImageError(
-            f"{' '.join(command)} timed out after {bound:g}s"
-        ) from None
+    else:
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=bound,
+            )
+        except subprocess.TimeoutExpired:
+            raise WorktreesImageError(
+                f"{' '.join(command)} timed out after {bound:g}s"
+            ) from None
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise WorktreesImageError(f"{' '.join(command)} failed: {detail}")
     return result
+
+
+def _supervised_operation(argv: Sequence[str]) -> str:
+    """The x.removal_policy.abandoned op name of one helper command."""
+
+    if argv[:1] == ["umount"]:
+        return "unmount"
+    if argv[:1] == ["mount"]:
+        return "mount"
+    if argv[:3] == ["btrfs", "subvolume", "delete"]:
+        return "delete"
+    if argv[:2] == ["btrfs", "qgroup"]:
+        return "qgroup"
+    return "helper"
 
 
 def _parse_qgroup_referenced(text: str, qgroupid: str) -> int | None:
@@ -2013,7 +2039,12 @@ def mount_id_at(mount_point: Path, mountinfo: Path = Path("/proc/self/mountinfo"
     """The mount ID of the topmost mount at ``mount_point``, or None."""
 
     try:
-        text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
+        if mountinfo == Path("/proc/self/mountinfo"):
+            text = supervise.read_self_mountinfo(slotimage.MOUNTINFO_BYTES_LIMIT)
+        else:
+            text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
+    except (supervise.Tainted, supervise.SupervisedTimeout):
+        raise
     except OSError:
         return None
     found: int | None = None

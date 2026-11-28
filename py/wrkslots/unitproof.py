@@ -3,9 +3,13 @@
 The owner's directive of 2026-11-27: reclamation of validate slots must be
 prompt and deterministic, with no check that a busy host can hold up. This
 module holds the steps of ``wrkslots remove --validate-complete --unit-proof``
-(and of ``sweep-validate-teardowns``) that do not need the registry. Every
-step finishes within a fixed bound or returns a named result, and nothing
-here loops until the process table settles.
+(and of ``sweep-validate-teardowns``) that do not need the registry. Each
+function here checks its own deadline between bounded operations and returns a
+named result, and nothing loops until the process table settles. That alone
+cannot bound a call the kernel blocks, so the command runs each step in a
+killable child under :mod:`wrkslots.supervise` (#2392 seat B6), which returns
+by the step's deadline and abandons, by pid and start time, a child it
+cannot reap.
 
 1. **Kill** the validation's slice (``validate-<slot>.slice``) through
    ``cgroup.kill``, then wait, driven by ``cgroup.events`` and bounded, for
@@ -19,15 +23,17 @@ here loops until the process table settles.
 3. **Scan mount namespaces once.** One ascending pass over the same-UID
    ``/proc/<pid>/ns/mnt`` links, deduplicated by namespace inode. Each
    namespace's ``mountinfo`` is read once, vanished processes are ignored,
-   and there is a hard time bound. Any other mount of the checkout's
+   and the pass checks its deadline per entry (its supervisor bounds it in
+   wall time). Any other mount of the checkout's
    subvolume is ``checkout-mounted-in-another-namespace``, and an exceeded
    bound is ``namespace-scan-incomplete``. Both delete nothing, and neither
    triggers a rescan. ``listns(2)`` exists on current kernels, but reading
    a foreign namespace's mounts (``listmount`` with ``mnt_ns_id``) needs
    ``CAP_SYS_ADMIN`` over it, and wrkslots runs unprivileged.
 4. **Delete** the subvolume with the existing O(1) privileged
-   ``btrfs subvolume delete`` (bounded by the privileged-command timeout:
-   ``delete-timeout``).
+   ``btrfs subvolume delete`` (a supervised helper with the privileged-command
+   timeout: ``delete-timeout``; a timed-out one is abandoned and may still
+   complete).
 
 The residual is stated in the user guide. Two cases are out of scope. One is
 a same-UID process that holds the subvolume through the image root's own
@@ -71,6 +77,16 @@ TEARDOWN_STUCK = "teardown-stuck"
 #: fenced path it cannot prove to be an empty mount point): everything is
 #: kept for a person; never swept (#2392 seat P1-2).
 OUTSIDE_PROOF = "outside-proof-retained"
+#: A supervised step's helper did not finish within its deadline (#2392 seat
+#: B6; told to consumers with the seat diff): the kill step, and the unmount or
+#: any mount operation. The namespace pass and the delete keep their names
+#: (namespace-scan-incomplete, delete-timeout).
+KILL_TIMEOUT = "kill-timeout"
+UNMOUNT_TIMEOUT = "unmount-timeout"
+#: Bound on the whole unmount step (each privileged call and mount-table read in it).
+UNMOUNT_STEP_SECONDS = 30.0
+#: Margin a supervised step adds to its own bound before its child is killed.
+STEP_MARGIN_SECONDS = 5.0
 
 RESULT_NAMES = (
     RETIRED,
@@ -85,6 +101,8 @@ RESULT_NAMES = (
     TEARDOWN_STUCK,
     REFUSED_BEFORE_PROOF,
     OUTSIDE_PROOF,
+    KILL_TIMEOUT,
+    UNMOUNT_TIMEOUT,
 )
 
 #: Results the sweep re-attempts.  ``slot-not-unit-proof-placed`` is not
@@ -100,6 +118,8 @@ SWEEPABLE_RESULTS = frozenset(
         DELETE_TIMEOUT,
         DELETE_REFUSED,
         REFUSED_BEFORE_PROOF,
+        KILL_TIMEOUT,
+        UNMOUNT_TIMEOUT,
     }
 )
 
@@ -110,7 +130,7 @@ SLICE_ABSENT_NOTE = "slice-absent: kill skipped"
 
 #: Same-UID processes whose namespace link the kernel refuses to show (they
 #: made themselves non-dumpable) are REFUSED by default (#2392 seat F5,
-#: lead-014 2026-11-28 4:02 AM ET: option (a)): nothing positively shows that
+#: the lead 2026-11-28 4:02 AM ET: option (a)): nothing positively shows that
 #: such a namespace lacks the checkout, and a name alone (``comm``, settable
 #: with prctl PR_SET_NAME) proves nothing. An operator may accept, by name on
 #: the command line, only these processes, and each accepted one must ALSO
@@ -283,8 +303,9 @@ def _remaining_tasks(
 
     # #2392 seat F4: every loop below checks the cap and the deadline per
     # entry (directory entries streamed, cgroup.procs read to a byte bound),
-    # never after consuming a whole listing; a blocking read itself is still
-    # not interruptible, which is why no hard wall bound is claimed.
+    # never after consuming a whole listing. A blocking read itself is not
+    # interruptible in-process: the wall bound is the supervisor's (seat B6),
+    # which runs this step in a killable child.
     while pending:
         if spent():
             found.append("(listing stopped at its bound)")

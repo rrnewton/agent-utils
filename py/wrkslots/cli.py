@@ -49,7 +49,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
 
-from wrkslots import __version__, eden, imagecmd, sandbox, slotimage, sockdiag, unitproof, worktreesimage, yamlconfig
+from wrkslots import __version__, eden, imagecmd, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
 
 VERSION = __version__
 
@@ -3259,6 +3259,10 @@ def _write_config(path: Path, payload: Mapping[str, object], fmt: str | None = N
 def _read_bounded_regular_file(path: Path, label: str, limit: int) -> bytes:
     """Read one regular file without following a replacement symlink."""
 
+    if path == _SELF_MOUNTINFO and supervise.active():
+        # #2392 seat B6: inside a unit-proof teardown, a killable child reads it.
+        return supervise.read_self_mountinfo(limit).encode("utf-8", "surrogateescape")
+
     # O_NONBLOCK is load-bearing even though regular files ignore it: if an
     # attacker swaps the path to a FIFO between enumeration and open(), open
     # must return so fstat() can reject the non-regular descriptor.
@@ -4595,9 +4599,7 @@ def _assert_no_mountinfo_crossing(root: Path, path: Path, label: str) -> None:
         raise Refusal(f"{label} escapes its managed root: {path}")
     mountinfo_path = Path("/proc/self/mountinfo")
     try:
-        lines = mountinfo_path.read_text(
-            encoding="utf-8", errors="surrogateescape"
-        ).splitlines()
+        lines = supervise.read_self_mountinfo(slotimage.MOUNTINFO_BYTES_LIMIT).splitlines()
     except OSError as exc:
         raise Refusal(
             f"cannot prove {label} contains no mount points because {mountinfo_path} "
@@ -6067,6 +6069,9 @@ def _refresh_worktrees_bind_mounts(config: Config) -> None:
 
 def _refresh_owned_mounts(config: Config) -> None:
     global _OWNED_REPRESENTATION_MOUNTS, _STALE_REPRESENTATION_MOUNTS, _DISCARDED_STALE_MOUNTS
+    if supervise.abandoned():
+        # #2392 seat B6: no mount-table read follows an abandoned helper.
+        return
     owned, stale = slotimage.owned_mounts(config.control)
     discarding: set[Path] = set()
     for slot_type, slot in _DISCARDING_STALE_IMAGES:
@@ -6251,15 +6256,18 @@ def _rename_slot_path(config: Config, source: Path, destination: Path) -> None:
             return
         once = _UNIT_PROOF_FENCE.get()
         try:
-            worktreesimage.relocate_bind(
-                config.control,
-                worktreesimage.image_mount_dir(config.control),
-                bind_slot,
-                source,
-                destination,
-                once=once,
-                on_underlay=_capture_unit_proof_underlay if once else None,
-            )
+            with supervise.step(unitproof.UNMOUNT_TIMEOUT, unitproof.UNMOUNT_STEP_SECONDS):
+                worktreesimage.relocate_bind(
+                    config.control,
+                    worktreesimage.image_mount_dir(config.control),
+                    bind_slot,
+                    source,
+                    destination,
+                    once=once,
+                    # Only the unit-proof fence records the underlay (seat B3);
+                    # every other call is unchanged.
+                    **({"on_underlay": _capture_unit_proof_underlay} if once else {}),
+                )
         except worktreesimage.WorktreesImageBusy as exc:
             if once:
                 raise _UnitProofFenceBusy(str(exc)) from exc
@@ -55492,7 +55500,7 @@ def _cmd_unhold(args: argparse.Namespace) -> int:
     # Queues without the configuration locks (#2000): the write removes the hold file
     # and appends an event built only from the re-judged record.
     with _mutation_locks(config, args.wait_lock, release_config_after_check=True):
-        # #2392 (lead-014): a unit-proof teardown's own hold, while its
+        # #2392 (the lead): a unit-proof teardown's own hold, while its
         # finish journal exists, refuses by name before anything else; only
         # --release-unit-proof-hold releases it then (printed on the result
         # line), skipping the journal checks that would otherwise refuse.
@@ -68813,7 +68821,7 @@ def _shrink_finish_journal(
 
 
 # ------------------------------------------------------------------
-# Removal policy (#2392 seat P1-1; lead-014 2026-11-28)
+# Removal policy (#2392 seat P1-1; the lead 2026-11-28)
 #
 # A unit-proof teardown must never be finished as an ordinary removal. Its
 # policy lives INSIDE its finish journal, in the forward-compatible extension
@@ -68849,7 +68857,7 @@ def _with_removal_policy(
         merged, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
     if len(encoded) > _JOURNAL_EXTENSION_LIMIT_BYTES:
-        # Never truncate (lead-014): a journal every reader refuses is worse
+        # Never truncate (the lead): a journal every reader refuses is worse
         # than no teardown; refuse before anything is written.
         raise Refusal(
             f"removal-policy: the finish journal's x extension would be {len(encoded)} "
@@ -68860,7 +68868,7 @@ def _with_removal_policy(
     return updated
 
 
-#: Optional x.removal_policy members (lead-014, 2026-11-28 5:28 AM ET):
+#: Optional x.removal_policy members (the lead, 2026-11-28 5:28 AM ET):
 #: "fenced_underlay" (seat B3) and "abandoned" (seat B6).
 _REMOVAL_POLICY_OPTIONAL = frozenset({"fenced_underlay", "abandoned"})
 _ABANDONED_OPERATIONS = frozenset({"kill", "unmount", "scan", "delete", "census", "check"})
@@ -68915,6 +68923,19 @@ def _with_removal_policy_member(
             "limit; nothing was written"
         )
     updated["x"] = merged
+    return updated
+
+
+def _without_removal_policy_member(payload: Mapping[str, object], key: str) -> dict[str, object]:
+    """``payload`` with one optional x.removal_policy member dropped."""
+
+    updated = dict(payload)
+    extension = payload.get("x")
+    merged = dict(extension) if isinstance(extension, Mapping) else {}
+    policy = merged.get("removal_policy")
+    if isinstance(policy, Mapping) and key in policy:
+        merged["removal_policy"] = {name: value for name, value in policy.items() if name != key}
+        updated["x"] = merged
     return updated
 
 
@@ -71594,6 +71615,101 @@ def _assert_unit_proof_representation(record: ActiveRecord) -> None:
         )
 
 
+def _unit_proof_submodules(
+    vcs: _GitVcs, checkout_path: Path
+) -> tuple[list[tuple[str, Path]], list[str]]:
+    """Classify a checkout's initialized submodules for the unit-proof teardown (#2392).
+
+    Returns (private, refusals). PRIVATE: the submodule's Git directory lies
+    inside the superproject worktree's own Git directory (Git's default for a
+    linked worktree: <common>/worktrees/<id>/modules/<name>, nested ones too),
+    so it is part of the superproject's registration that removal keeps and
+    reports pending; the subvolume delete takes only its working tree.
+    Anything else refuses (owner-side review, 2026-11-28): SHARED admin (#1206, a linked
+    worktree of another repository), EMBEDDED (its repository inside the
+    checkout, which the delete would take), or a Git directory elsewhere.
+    """
+
+    submodules = vcs.initialized_submodules(checkout_path)
+    if not submodules:
+        return [], []
+    own = _submodule_git_dirs(vcs, checkout_path)
+    if own is None:
+        return [], [f"checkout {checkout_path} cannot be opened by Git to classify its submodules"]
+    own_git_dir = own[0]
+    private: list[tuple[str, Path]] = []
+    refusals: list[str] = []
+    for relative in submodules:
+        nested = checkout_path / relative
+        dirs = _submodule_git_dirs(vcs, nested)
+        if dirs is None:
+            refusals.append(f"submodule {relative} cannot be opened by Git")
+            continue
+        git_dir, common_dir = dirs
+        if _is_shared_submodule_gitdir(git_dir, common_dir):
+            refusals.append(
+                f"submodule {relative} has shared admin (a linked worktree of {common_dir}), "
+                "whose registration lives outside this checkout's"
+            )
+        elif _path_is_within(git_dir, checkout_path.absolute()) or _path_is_within(
+            git_dir, checkout_path.resolve()
+        ):
+            refusals.append(
+                f"submodule {relative} keeps its repository inside the checkout ({git_dir}), "
+                "which the subvolume delete would take"
+            )
+        elif _path_is_within(git_dir, own_git_dir):
+            private.append((relative, git_dir))
+        else:
+            refusals.append(
+                f"submodule {relative} has its Git directory at {git_dir}, outside the "
+                "superproject registration that removal keeps"
+            )
+    return private, refusals
+
+
+def _assert_unit_proof_placement(config: Config, record: ActiveRecord, vcs: _GitVcs) -> None:
+    """Admission preflight of a unit-proof teardown (#2392, the lead's review of 2026-11-28).
+
+    Before the kill, the seal, the hold and the fence: the row must be a Git
+    validate row on a worktrees-image bind with its bind record, not a per-slot
+    image or the direct layout, and every initialized submodule must be PRIVATE
+    (:func:`_unit_proof_submodules`). Each refusal is slot-not-unit-proof-placed,
+    the same name the delete step uses; that step keeps its own checks.
+    """
+
+    _assert_unit_proof_representation(record)
+
+    def not_placed(reason: str) -> Refusal:
+        return Refusal(
+            f"{unitproof.NOT_PLACED}: validate slot {record.slot} {reason}; nothing was "
+            "killed, sealed or deleted (use the ordinary remove for this slot)"
+        )
+
+    slot_path = _slot_directory(config, record.slot, record.slot_type)
+    if _slot_image_at(config, slot_path) is not None:
+        raise not_placed("is a per-slot disk image, not a worktrees-image bind")
+    bind_slot = _worktrees_bind_slot(config, slot_path)
+    if bind_slot is None:
+        if config.worktrees_image is not None and config.worktrees_image.direct:
+            raise not_placed(
+                "is in the direct layout: no host bind exists whose unlazy unmount "
+                "could prove the checkout unused"
+            )
+        raise not_placed("has no worktrees-image bind")
+    try:
+        records = worktreesimage.load_bind_records(config.control)
+    except worktreesimage.WorktreesImageError as exc:
+        raise not_placed(f"has an unreadable bind record: {exc}") from exc
+    if bind_slot not in records:
+        raise not_placed(f"has no bind record for {bind_slot}")
+    for checkout in record.checkouts:
+        _moved, path = _checkout_at_slot(config, record, checkout, slot_path)
+        _private, refusals = _unit_proof_submodules(vcs, path)
+        if refusals:
+            raise not_placed(f"checkout {checkout.name}: {refusals[0]}")
+
+
 def _is_own_git_repository(probe: _GitVcs, repository: Path) -> bool:
     """Whether ``repository`` is itself a git repository (#1776).
 
@@ -71819,9 +71935,10 @@ def _unit_proof_rebind(
 ) -> None:
     """Re-establish a unit-proof slot's bind after a refusal, idempotently."""
 
-    if worktreesimage.bind_identity(fenced_slot) is None:
-        worktreesimage.bind_slot(config.control, mount_dir, bind_slot, fenced_slot)
-    _refresh_owned_mounts(config)
+    with supervise.step(unitproof.UNMOUNT_TIMEOUT, unitproof.UNMOUNT_STEP_SECONDS):
+        if worktreesimage.bind_identity(fenced_slot) is None:
+            worktreesimage.bind_slot(config.control, mount_dir, bind_slot, fenced_slot)
+        _refresh_owned_mounts(config)
 
 
 def _validate_subvolume_delete_first(
@@ -71843,24 +71960,27 @@ def _validate_subvolume_delete_first(
 
     Returns ``False`` when the ordinary empty-then-delete path applies
     (non-validate slot, per-slot disk image, no worktrees-image backing,
-    or initialized submodules whose shared admin only `git worktree
-    remove` cleans up).  When it returns ``True`` the whole fenced tree
-    is gone: the bind was unmounted after checking nothing sits
-    underneath, the slot subvolume was deleted (which refuses nested
-    subvolumes, so it cannot reach outside the slot), each checkout's
-    registration was pruned, and its branch deleted, with the journal
-    updated exactly as the per-checkout loop would have done.  A
-    refusal after the bind is unmounted re-establishes the bind and
-    deletes nothing.
+    or, outside unit-proof, initialized submodules).  When it returns
+    ``True`` the whole fenced tree is gone: the bind was unmounted after
+    checking nothing sits underneath and the slot subvolume was deleted
+    (which refuses nested subvolumes, so it cannot reach outside the
+    slot). No registration is pruned and no branch deleted (#2392 D3/C10):
+    each is reported pending, with the journal updated as the per-checkout
+    loop would have done.  A refusal BEFORE the delete re-establishes the
+    bind and deletes nothing; one after it cannot say nothing was deleted
+    and never re-binds the deleted subvolume.
 
     With ``unit_proof`` (the unit-proof teardown) there is no fallback:
     a slot that cannot take this path is refused as
-    ``slot-not-unit-proof-placed``; the bind comes down by one unlazy
-    unmount whose ``EBUSY`` refuses (``checkout-in-use-through-host-path``);
-    one bounded pass over the same-UID mount namespaces must find no
-    other mount of the subvolume; and the delete is the existing O(1)
-    privileged ``btrfs subvolume delete``.  Every refusal re-establishes
-    the bind and deletes nothing.
+    ``slot-not-unit-proof-placed`` (private submodule admin is allowed and
+    reported pending, shared or embedded refuses); the bind comes down by
+    one unlazy unmount whose ``EBUSY`` refuses
+    (``checkout-in-use-through-host-path``); one bounded pass over the
+    same-UID mount namespaces must find no other mount of the subvolume;
+    and the delete is the existing O(1) privileged ``btrfs subvolume
+    delete``. Inside the supervise scope each of these runs in a killable
+    child; after an abandoned helper nothing mount-related follows, so no
+    re-bind is attempted (seat B6).
     """
 
     def not_placed(reason: str) -> Refusal:
@@ -71892,13 +72012,16 @@ def _validate_subvolume_delete_first(
             "is in the direct layout: no host bind exists whose unlazy unmount "
             "could prove the checkout unused"
         )
+    private_submodules: dict[str, list[tuple[str, Path]]] = {}
     for checkout in moved_checkouts:
-        if vcs.initialized_submodules(moved_paths[checkout.name]):
-            if unit_proof is not None:
-                raise not_placed(
-                    f"checkout {checkout.name} has initialized submodules, whose "
-                    "shared admin only 'git worktree remove' cleans up"
-                )
+        if unit_proof is not None:
+            # #2392 (owner-side review, 2026-11-28): PRIVATE submodule admin is part of the
+            # superproject registration kept pending; anything else refuses.
+            private, refusals = _unit_proof_submodules(vcs, moved_paths[checkout.name])
+            if refusals:
+                raise not_placed(f"checkout {checkout.name}: {refusals[0]}")
+            private_submodules[checkout.name] = private
+        elif vcs.initialized_submodules(moved_paths[checkout.name]):
             return False
     # #1766: judge every repository registration of every checkout
     # before anything irreversible.  A locked registration makes prune
@@ -71945,7 +72068,10 @@ def _validate_subvolume_delete_first(
                     )
                 started = time.monotonic()
                 try:
-                    worktreesimage.unmount_bind_once(fenced_slot)
+                    with supervise.step(
+                        unitproof.UNMOUNT_TIMEOUT, unitproof.UNMOUNT_STEP_SECONDS
+                    ):
+                        worktreesimage.unmount_bind_once(fenced_slot)
                 except worktreesimage.WorktreesImageBusy as exc:
                     _unit_proof_rebind(config, mount_dir, bind_slot, fenced_slot)
                     raise Refusal(
@@ -71971,11 +72097,11 @@ def _validate_subvolume_delete_first(
             assert identity is not None
             # Without a readable creation time nothing can be accepted (#2392 F5).
             created_at = getattr(record, "created_at", None)
-            scan = unitproof.scan_namespaces_for_mount(
+            scan = _supervised_scan(
                 identity[0],
                 identity[1],
-                accept=frozenset(unit_proof.accept_unreadable),
-                slot_created_epoch=(
+                unit_proof.accept_unreadable,
+                (
                     _parse_timestamp(created_at, "slot created_at").timestamp()
                     if isinstance(created_at, str)
                     else None
@@ -72028,6 +72154,11 @@ def _validate_subvolume_delete_first(
     journal["removing"] = sorted(removing)
     _write_journal(config, journal, journal_path=journal_path)
     subvolume_deleted = False
+    delete_step = supervise.step(
+        unitproof.DELETE_TIMEOUT,
+        worktreesimage._SUDO_TIMEOUT_SECONDS + unitproof.STEP_MARGIN_SECONDS,
+    )
+    delete_step.__enter__()
     try:
         if bind_slot is not None:
             assert mount_dir is not None
@@ -72075,12 +72206,15 @@ def _validate_subvolume_delete_first(
             f"{exc}; nothing was deleted and the slot is preserved"
         ) from exc
     finally:
-        _refresh_owned_mounts(config)
+        try:
+            _refresh_owned_mounts(config)
+        finally:
+            delete_step.__exit__(None, None, None)
     _interrupt_for_test("after-validate-subvolume-delete-before-rmdir")
     if bind_slot is not None:
         fenced_slot.rmdir()
     _interrupt_for_test("after-validate-subvolume-delete")
-    # #2392 (seat F1/F2; lead-014's D3/C10 decisions): the whole-subvolume
+    # #2392 (seat F1/F2; the lead's D3/C10 decisions): the whole-subvolume
     # delete above is this path's ONLY deleter, for the unit-proof teardown
     # and for the census-based removal alike (an interrupted unit-proof
     # teardown is finished by 'wrkslots recover' through the latter). No `git
@@ -72089,6 +72223,7 @@ def _validate_subvolume_delete_first(
     # pending, for Git's own prune policy or a later explicit cleanup.
     registration_pending = 0
     branch_pending = 0
+    submodules_pending = 0
     for checkout in moved_checkouts:
         _relative, repository = _stored_repository_path(config, checkout.repository)
         moved_path = moved_paths[checkout.name]
@@ -72113,11 +72248,21 @@ def _validate_subvolume_delete_first(
                 "validate subvolume delete deletes no branch)",
                 file=sys.stderr,
             )
+        for relative, git_dir in private_submodules.get(checkout.name, []):
+            submodules_pending += 1
+            print(
+                f"wrkslots: submodule-admin-pending: {git_dir} "
+                f"bytes={_bounded_tree_bytes(git_dir)} (submodule {relative}, inside the "
+                f"pending registration of checkout {checkout.name} of validate slot "
+                f"{record.slot}; nothing deleted, no git command)",
+                file=sys.stderr,
+            )
         removed.add(checkout.name)
         removing.discard(checkout.name)
     if unit_proof is not None:
         report["registration_pending"] = registration_pending
         report["branch_pending"] = branch_pending
+        report["submodules_pending"] = submodules_pending
     journal["removed"] = sorted(removed)
     journal["removing"] = sorted(removing)
     _write_journal(config, journal, journal_path=journal_path)
@@ -72174,6 +72319,11 @@ def _finish_remove_paths(
             journal_path=journal_path,
             unit_proof_mode=unit_proof_mode,
         )
+    except _SUPERVISED_FAILURES as exc:
+        # #2392 seat B6: a step's helper timed out or was abandoned; the
+        # journal records the abandoned helper so recovery checks it first.
+        _record_abandoned_helpers(config, journal_path)
+        raise _supervised_failure_refusal(exc, record.slot) from exc
     finally:
         if token is not None:
             _UNIT_PROOF_FENCE.reset(token)
@@ -72640,7 +72790,7 @@ def _finish_remove_paths_in_policy(
             for checkout in missing_after_remove:
                 _relative, repository = _stored_repository_path(config, checkout.repository)
                 if checkout.branch:
-                    # #2392 (lead-014 C10): no branch deletion here; Git may
+                    # #2392 (the lead C10): no branch deletion here; Git may
                     # still keep it checked out by the pending registration.
                     print(
                         f"wrkslots: branch-pending: {repository} {checkout.branch} "
@@ -77154,9 +77304,10 @@ def _seal_validate_batch_targets(
                         )
                     raise Refusal("batch validation cleanup accepts only validate slots")
                 if unit_proof:
-                    # #2392 seat B2: an Eden or non-Git row is never sealed
-                    # (no hold, no journal) for a unit-proof teardown.
-                    _assert_unit_proof_representation(record)
+                    # #2392 seat B2 + the placement preflight: a row the
+                    # teardown cannot take is never killed or sealed (no hold,
+                    # no journal, no fence).
+                    _assert_unit_proof_placement(config, record, _GitVcs())
                 _assert_not_held(config, record)
                 owner_state, owner_detail = _process_state(record.owner)
                 live_validate_owner = bool(
@@ -77666,6 +77817,20 @@ def _batch_finish_outstanding(
 def _remove_validate_batch(
     args: argparse.Namespace, *, single_validate_complete: bool = False
 ) -> dict[str, object]:
+    """Validation batch removal; a unit-proof batch runs in one supervise scope
+    (#2392 seat B6: every step that can block runs in a killable child)."""
+
+    if bool(getattr(args, "unit_proof", False)):
+        with supervise.scope():
+            return _remove_validate_batch_in_scope(
+                args, single_validate_complete=single_validate_complete
+            )
+    return _remove_validate_batch_in_scope(args, single_validate_complete=single_validate_complete)
+
+
+def _remove_validate_batch_in_scope(
+    args: argparse.Namespace, *, single_validate_complete: bool = False
+) -> dict[str, object]:
     requested = tuple(_parse_validate_batch_slot(raw) for raw in args.slots)
     unit_proof = bool(getattr(args, "unit_proof", False))
     accept_unreadable = tuple(
@@ -77942,13 +78107,23 @@ def _remove_validate_batch(
                     validation_removal_proof=removal_proofs.get(slot),
                     emit=False,
                 )
-            except (Refusal, StateError) as exc:
+            except (Refusal, StateError, *_SUPERVISED_FAILURES) as caught:
+                failure: Exception = (
+                    _supervised_failure_refusal(caught, slot)
+                    if isinstance(caught, _SUPERVISED_FAILURES)
+                    else caught
+                )
                 if unit_proof:
+                    # #2392 seat B6: a step's helper was abandoned (here or
+                    # in the finish): the slot's journal records it.
+                    _record_abandoned_helpers(
+                        config, _finish_journal_path(config, slot, config.machine)
+                    )
                     private_cleanup.unit_proof_report["result"] = (
-                        _unit_proof_result_name(str(exc))
+                        _unit_proof_result_name(str(failure))
                     )
                 retained.append(
-                    {"slot": slot, "generation": generation, "reason": str(exc)}
+                    {"slot": slot, "generation": generation, "reason": str(failure)}
                 )
                 try:
                     census_budget.remaining_seconds()
@@ -78122,14 +78297,156 @@ def _unit_proof_kill_step(
     except (OSError, ValueError, IndexError):
         report["load1"] = None
     report["at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    kill = unitproof.kill_and_wait_empty(
-        unitproof.slice_cgroup_dir(slice_name, uid=uid, cgroup_root=cgroup_root),
-        unified=unified,
-    )
+    cgroup_dir = unitproof.slice_cgroup_dir(slice_name, uid=uid, cgroup_root=cgroup_root)
+    if supervise.active():
+        kill = _supervised_kill(cgroup_dir, unified)
+    else:
+        kill = unitproof.kill_and_wait_empty(cgroup_dir, unified=unified)
     report["kill"] = (
         unitproof.SLICE_ABSENT_NOTE if kill.state == "absent" else kill.state
     )
     report["kill_wait_seconds"] = kill.seconds
+
+
+def _supervised_kill(cgroup_dir: Path, unified: bool | None) -> unitproof.KillResult:
+    """Step 1 in a killable child (#2392 seat B6); every outcome is a named result."""
+
+    bound = unitproof.EMPTY_WAIT_SECONDS + unitproof.STEP_MARGIN_SECONDS
+    try:
+        with supervise.step(unitproof.KILL_TIMEOUT, bound):
+            value = supervise.call(
+                "kill", {"cgroup_dir": str(cgroup_dir), "unified": unified},
+                timeout=bound, result=unitproof.KILL_TIMEOUT,
+            )
+    except supervise.ChildError as exc:
+        raise unitproof.UnitProofError(
+            exc.result if exc.kind == "UnitProofError" and exc.result else unitproof.CGROUP_NOT_EMPTY,
+            exc.message.split(": ", 1)[1] if exc.kind == "UnitProofError" and ": " in exc.message
+            else f"the kill step's helper failed: {exc.message}",
+        ) from exc
+    except supervise.Abandoned as exc:
+        raise unitproof.UnitProofError(
+            unitproof.KILL_TIMEOUT, f"{exc.detail}; abandoned={exc.helper.describe()}"
+        ) from exc
+    except supervise.SupervisedTimeout as exc:
+        raise unitproof.UnitProofError(unitproof.KILL_TIMEOUT, exc.detail) from exc
+    except supervise.Tainted as exc:
+        raise unitproof.UnitProofError(unitproof.REFUSED_BEFORE_PROOF, exc.detail) from exc
+    mapping = cast("dict[str, object]", value)
+    return unitproof.KillResult(str(mapping["state"]), float(cast(float, mapping["seconds"])))
+
+
+def _supervised_scan(
+    device: str, root: str, accept: Sequence[str], slot_created_epoch: float | None
+) -> unitproof.NamespaceScan:
+    """Step 3 in a killable child (#2392 seat B6). A helper that was killed and reaped
+    is an incomplete pass; an abandoned one propagates (nothing mount-related follows)."""
+
+    if not supervise.active():
+        return unitproof.scan_namespaces_for_mount(
+            device, root, accept=frozenset(accept), slot_created_epoch=slot_created_epoch
+        )
+    bound = unitproof.NAMESPACE_SCAN_SECONDS + unitproof.STEP_MARGIN_SECONDS
+    try:
+        with supervise.step(unitproof.SCAN_INCOMPLETE, bound):
+            value = supervise.call(
+                "scan",
+                {"device": device, "root": root, "accept": sorted(accept),
+                 "slot_created_epoch": slot_created_epoch},
+                timeout=bound, result=unitproof.SCAN_INCOMPLETE,
+            )
+    except supervise.ChildError as exc:
+        return unitproof.NamespaceScan(
+            False, 0.0, 0, 0, 0, [], [], unknown=[f"the namespace pass helper failed: {exc.message}"]
+        )
+    except supervise.Abandoned:
+        raise
+    except supervise.SupervisedTimeout as exc:
+        return unitproof.NamespaceScan(False, exc.seconds, 0, 0, 0, [], [], unknown=[exc.detail])
+    fields = dict(cast("dict[str, object]", value))
+    fields["unreadable_refused"] = [
+        tuple(item) for item in cast("list[list[str]]", fields["unreadable_refused"])
+    ]
+    return unitproof.NamespaceScan(**fields)  # type: ignore[arg-type]
+
+
+#: Bound on measuring one pending submodule admin directory's size.
+_SUBMODULE_SIZE_SECONDS = 10.0
+
+
+def _bounded_tree_bytes(path: Path) -> str:
+    """Allocated bytes under ``path`` as text, or "unknown" (never blocks the command).
+
+    Inside a supervise scope the walk runs in a killable child with its own
+    deadline; any failure or timeout is "unknown". A failed size never fails
+    the removal: it is a report only.
+    """
+
+    try:
+        if supervise.active():
+            value = supervise.call(
+                "du", {"path": str(path), "seconds": _SUBMODULE_SIZE_SECONDS},
+                timeout=_SUBMODULE_SIZE_SECONDS + unitproof.STEP_MARGIN_SECONDS,
+                result=unitproof.REFUSED_BEFORE_PROOF,
+            )
+        else:
+            value = supervise.tree_bytes(path, _SUBMODULE_SIZE_SECONDS)
+    except (supervise.ChildError, supervise.SupervisedTimeout, supervise.Tainted, OSError):
+        return "unknown"
+    return str(value) if isinstance(value, int) else "unknown"
+
+
+def _supervised_failure_refusal(exc: BaseException, slot: str) -> Refusal:
+    """The named refusal of a supervised step that timed out, was abandoned, or was not
+    attempted after an abandonment (#2392 seat B6)."""
+
+    if isinstance(exc, supervise.Abandoned):
+        helper = exc.helper
+        delete = (
+            "; the subvolume delete it ran may still complete" if helper.op == "delete" else ""
+        )
+        return Refusal(
+            f"{helper.result}: {exc.detail}; abandoned={helper.describe()}; no mount or "
+            f"mount-table call followed it, so the bind state is unknown{delete}; nothing "
+            "else was deleted; 'wrkslots recover' resumes once the helper has exited (it "
+            f"checks that first) (slot {slot})"
+        )
+    if isinstance(exc, supervise.SupervisedTimeout):
+        return Refusal(
+            f"{exc.result}: {exc.detail}; nothing was deleted on incomplete evidence "
+            f"(slot {slot})"
+        )
+    if isinstance(exc, supervise.Tainted):
+        return Refusal(f"{unitproof.REFUSED_BEFORE_PROOF}: {exc.detail}; nothing was done for slot {slot}")
+    raise TypeError(f"not a supervised failure: {exc!r}")
+
+
+_SUPERVISED_FAILURES = (supervise.SupervisedTimeout, supervise.Tainted)
+
+
+def _record_abandoned_helpers(config: Config, journal_path: Path) -> None:
+    """Merge this scope's abandoned helpers into the finish journal's
+    x.removal_policy.abandoned (#2392 seat B6), so recovery checks them first.
+    Best effort on a journal that is still there; nothing else is touched."""
+
+    helpers = supervise.abandoned()
+    if not helpers or not journal_path.is_file():
+        return
+    try:
+        _path, loaded = _load_journal(config, selected_path=journal_path)
+        journal = dict(loaded)
+        policy = _journal_removal_policy(journal_path, journal)
+        if policy is None:
+            return
+        recorded = [dict(item) for item in cast("list[dict[str, object]]", policy.get("abandoned", []))]
+        known = {(item["pid"], item["start"]) for item in recorded}
+        recorded.extend(
+            helper.record() for helper in helpers if (helper.pid, helper.start) not in known
+        )
+        journal = _with_removal_policy_member(journal, "abandoned", recorded[-_ABANDONED_LIMIT:])
+        _write_journal(config, journal, journal_path=journal_path)
+    except (Refusal, StateError, OSError):
+        return
 
 
 def _unit_proof_line(report: Mapping[str, object]) -> str:
@@ -78163,6 +78480,7 @@ def _unit_proof_line(report: Mapping[str, object]) -> str:
         ("referenced_bytes", report.get("referenced_bytes")),
         ("registration_pending", report.get("registration_pending")),
         ("branch_pending", report.get("branch_pending")),
+        ("submodules_pending", report.get("submodules_pending")),
         ("state_home", report.get("state_home")),
         ("remove_s", report.get("remove_seconds")),
         ("attempts", report.get("attempts")),
@@ -79311,9 +79629,7 @@ def _mount_device(path: Path) -> tuple[int, str] | None:
 
     try:
         _device, _inode, mount_id = _open_directory_identity(path, "fenced slot")
-        mountinfo = Path("/proc/self/mountinfo").read_text(
-            encoding="utf-8", errors="surrogateescape"
-        )
+        mountinfo = supervise.read_self_mountinfo(slotimage.MOUNTINFO_BYTES_LIMIT)
     except (Refusal, OSError):
         return None
     for line in mountinfo.split("\n"):
@@ -83924,6 +84240,8 @@ def _recover_finish_resume(
             if resumed is not None:
                 # This recover now owns that transaction (seat B1).
                 resumed.append((record.slot, record.generation))
+            # Seat B6: a helper an earlier attempt abandoned is checked first.
+            _assert_abandoned_helpers_gone(config, record, path, journal)
         if recovery_unit_proof and private_identity is None:
             raise Refusal(
                 f"removal-policy: {path.name} is a unit-proof teardown without its "
@@ -83963,21 +84281,31 @@ def _recover_finish_resume(
                         config, census_path, original_mode, private_identity
                     )
                     identity_verified = True
-                    recovery_census = _capture_process_path_census(
-                        (census_path,), budget=recovery_budget
-                    )
-                    recovery_census.assert_slot_unused(
-                        census_path,
-                        _record_for_slot_use_check(
+                    if recovery_unit_proof and supervise.active():
+                        # Seat B6: in a killable child; its verdict only.
+                        recovery_census = _supervised_recovery_census(
+                            census_path,
                             record,
                             validate_complete=validate_complete,
-                            allow_live_validate_owner=live_validate_owner,
+                            live_validate_owner=live_validate_owner,
                             owner_consented=owner_waived,
-                        ),
-                        ignore_invoking_ancestry=(
-                            live_validate_owner and record.slot_type == "validate"
-                        ),
-                    )
+                        )
+                    else:
+                        recovery_census = _capture_process_path_census(
+                            (census_path,), budget=recovery_budget
+                        )
+                        recovery_census.assert_slot_unused(
+                            census_path,
+                            _record_for_slot_use_check(
+                                record,
+                                validate_complete=validate_complete,
+                                allow_live_validate_owner=live_validate_owner,
+                                owner_consented=owner_waived,
+                            ),
+                            ignore_invoking_ancestry=(
+                                live_validate_owner and record.slot_type == "validate"
+                            ),
+                        )
                 except Refusal as exc:
                     if identity_verified and census_path == fenced and not removed_names:
                         try:
@@ -84064,6 +84392,48 @@ def _recover_finish_resume(
     _print_nested_git_evidence(nested_git_evidence)
 
 
+def _assert_abandoned_helpers_gone(
+    config: Config, record: ActiveRecord, journal_path: Path, journal: dict[str, object]
+) -> None:
+    """Refuse while a helper an earlier attempt abandoned may still run (#2392 seat B6).
+
+    The check runs in a killable child; a check that cannot finish refuses
+    too (fail closed). When every recorded helper is gone, the record is
+    cleared from the journal and recovery re-derives the state: the bind
+    is re-established where the subvolume still exists (B3's pre-delete
+    case) and the post-delete directory is retired where it does not.
+    """
+
+    policy = _journal_removal_policy(journal_path, journal)
+    recorded = cast("list[dict[str, object]]", (policy or {}).get("abandoned", []))
+    if not recorded:
+        return
+    shown = ", ".join(f"{item['op']}:{item['pid']}" for item in recorded)
+    try:
+        with supervise.scope():
+            alive = supervise.helpers_alive(recorded)
+    except (*_SUPERVISED_FAILURES, supervise.ChildError) as exc:
+        raise Refusal(
+            f"helper-still-running: whether the abandoned helper(s) {shown} of slot "
+            f"{record.slot} still run could not be checked ({exc}); nothing was done"
+        ) from exc
+    running = [item for item, live in zip(recorded, alive, strict=True) if live]
+    if running:
+        raise Refusal(
+            "helper-still-running: "
+            + ", ".join(f"{item['op']}:{item['pid']} (start {item['start']})" for item in running)
+            + f" of slot {record.slot}, abandoned by an earlier attempt, still run(s); "
+            "nothing was done; rerun 'wrkslots recover' once they have exited"
+        )
+    journal.update(_without_removal_policy_member(journal, "abandoned"))
+    _write_journal(config, journal, journal_path=journal_path)
+    print(
+        f"wrkslots: unit-proof-recovery: the abandoned helper(s) {shown} of slot "
+        f"{record.slot} have exited; recovery re-derives the bind and subvolume state",
+        file=sys.stderr,
+    )
+
+
 def _post_delete_underlay_recovered(
     config: Config,
     record: ActiveRecord,
@@ -84120,6 +84490,45 @@ def _post_delete_underlay_recovered(
         file=sys.stderr,
     )
     return True
+
+
+def _supervised_recovery_census(
+    census_path: Path,
+    record: ActiveRecord,
+    *,
+    validate_complete: bool,
+    live_validate_owner: bool,
+    owner_consented: bool,
+) -> _ProcessPathCensus:
+    """The unit-proof recovery's process census in a killable child (#2392 seat B6).
+
+    The child runs the census and its slot-use verdict; a refusal comes
+    back as the same Refusal, a timeout as a supervised failure. The census
+    the finish then carries is empty, as for the normal unit-proof path
+    (the delete step's own proof follows).
+    """
+
+    bound = float(_VALIDATE_REMOVE_BATCH_CENSUS_SECONDS)
+    try:
+        with supervise.step(unitproof.REFUSED_BEFORE_PROOF, bound + unitproof.STEP_MARGIN_SECONDS):
+            supervise.call(
+                "census",
+                {
+                    "path": str(census_path),
+                    "record": _record_to_obj(record),
+                    "timeout_seconds": bound,
+                    "validate_complete": validate_complete,
+                    "live_validate_owner": live_validate_owner,
+                    "owner_consented": owner_consented,
+                    "ignore_invoking_ancestry": live_validate_owner
+                    and record.slot_type == "validate",
+                },
+                timeout=bound + unitproof.STEP_MARGIN_SECONDS,
+                result=unitproof.REFUSED_BEFORE_PROOF,
+            )
+    except supervise.ChildError as exc:
+        raise Refusal(exc.message) from exc
+    return _ProcessPathCensus((), ())
 
 
 def _print_unit_proof_recovery_evidence(
@@ -87860,9 +88269,7 @@ def _self_mountinfo_records() -> tuple[tuple[int, str, Path, Path, str, str], ..
     """Parse the fields needed to map one bind-mounted path onto another view."""
 
     try:
-        lines = Path("/proc/self/mountinfo").read_text(
-            encoding="utf-8", errors="surrogateescape"
-        ).splitlines()
+        lines = supervise.read_self_mountinfo(slotimage.MOUNTINFO_BYTES_LIMIT).splitlines()
     except OSError as exc:
         raise Refusal(f"cannot read mount layout for validation exclusion: {exc}") from exc
     records: list[tuple[int, str, Path, Path, str, str]] = []
@@ -101386,7 +101793,7 @@ def _mount_superblock_devices(path: Path) -> set[int]:
     """
 
     try:
-        table = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="surrogateescape")
+        table = supervise.read_self_mountinfo(slotimage.MOUNTINFO_BYTES_LIMIT)
     except OSError:
         return set()
     target = os.path.realpath(path.parent)
@@ -106575,11 +106982,13 @@ def _cmd_recover(
             # recovery's fence work (re-establishing the fence, the refusal
             # rollback, the refusal restore and the paired seal recovery),
             # not only the final removal: every unmount there is one-shot.
-            fence_token = (
-                _UNIT_PROOF_FENCE.set(True)
-                if _removal_policy(config, path, raw) == REMOVAL_POLICY_UNIT_PROOF
-                else None
+            unit_proof_recovery = (
+                _removal_policy(config, path, raw) == REMOVAL_POLICY_UNIT_PROOF
             )
+            fence_token = _UNIT_PROOF_FENCE.set(True) if unit_proof_recovery else None
+            # #2392 seat B6: its blocking steps run in killable children.
+            supervised = supervise.scope() if unit_proof_recovery else contextlib.nullcontext()
+            supervised.__enter__()
             try:
                 try:
                     _recover_finish(
@@ -106615,7 +107024,17 @@ def _cmd_recover(
                                 f"also failed: {seal_exc}"
                             ) from exc
                     raise
+                except _SUPERVISED_FAILURES as exc:
+                    _record_abandoned_helpers(config, path)
+                    record_obj = raw.get("record")
+                    slot_name = (
+                        str(record_obj.get("slot"))
+                        if isinstance(record_obj, Mapping)
+                        else path.name
+                    )
+                    raise _supervised_failure_refusal(exc, slot_name) from exc
             finally:
+                supervised.__exit__(None, None, None)
                 if fence_token is not None:
                     _UNIT_PROOF_FENCE.reset(fence_token)
         elif kind == "legacy-validate-remove":
