@@ -2314,8 +2314,14 @@ def relocate_bind(
     destination: Path,
     *,
     once: bool = False,
+    on_underlay: Callable[[Path], None] | None = None,
 ) -> None:
     """Move a slot's bind from ``source`` to ``destination``; record follows.
+
+    ``on_underlay`` (the unit-proof fence, #2392 seat B3) is called with
+    ``destination`` after the rename and before the bind covers it: the
+    only moment the bare host directory beneath the bind is visible, so its
+    identity can be recorded. A failing callback never fails the fence.
 
     With ``once`` (the unit-proof teardown, #2392 F3) the bind comes down by
     one non-lazy unmount with no holder scan or retry, and ``EBUSY`` raises
@@ -2345,6 +2351,11 @@ def relocate_bind(
     except OSError:
         _bind_private(mount_dir / current.subvolume, source)
         raise
+    if on_underlay is not None:
+        try:
+            on_underlay(destination)
+        except Exception:  # noqa: BLE001 -- unrecorded, never a failed fence
+            pass
     _bind_private(mount_dir / current.subvolume, destination)
     mount_id = mount_id_at(destination)
 

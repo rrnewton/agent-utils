@@ -1111,8 +1111,11 @@ def test_p1_2_unit_proof_end_never_uses_the_generic_storage_remover(
 
     fenced = tmp_path / ".val1.fenced.1.y"
     (fenced / "left").mkdir(parents=True)
+    underlay = wrkslots._directory_underlay_identity(fenced)  # as the fence records it
     with pytest.raises(wrkslots.Refusal, match="outside-proof-retained: .* is not empty: left"):
-        wrkslots._unit_proof_retire_fenced_path(config, record, fenced, outside)
+        wrkslots._unit_proof_retire_fenced_path(
+            config, record, fenced, outside, expected_underlay=underlay
+        )
     assert (fenced / "left").is_dir()
     (fenced / "left").rmdir()
     real = wrkslots._fd_mount_id
@@ -1120,9 +1123,25 @@ def test_p1_2_unit_proof_end_never_uses_the_generic_storage_remover(
         wrkslots, "_fd_mount_id", lambda fd, label: 77 if label == str(fenced) else real(fd, label)
     )
     with pytest.raises(wrkslots.Refusal, match="is still a mount point"):
-        wrkslots._unit_proof_retire_fenced_path(config, record, fenced, outside)
+        wrkslots._unit_proof_retire_fenced_path(
+            config, record, fenced, outside, expected_underlay=underlay
+        )
     monkeypatch.setattr(wrkslots, "_fd_mount_id", real)
-    wrkslots._unit_proof_retire_fenced_path(config, record, fenced, outside)
+    # seat B3: no recorded identity, or a same-name empty stand-in: kept.
+    with pytest.raises(wrkslots.Refusal, match="recorded no identity"):
+        wrkslots._unit_proof_retire_fenced_path(config, record, fenced, outside, expected_underlay=None)
+    fenced.rename(tmp_path / "the-recorded-one")
+    fenced.mkdir()
+    with pytest.raises(wrkslots.Refusal, match="is not the host directory the fence recorded"):
+        wrkslots._unit_proof_retire_fenced_path(
+            config, record, fenced, outside, expected_underlay=underlay
+        )
+    assert fenced.is_dir()
+    fenced.rmdir()
+    (tmp_path / "the-recorded-one").rename(fenced)
+    wrkslots._unit_proof_retire_fenced_path(
+        config, record, fenced, outside, expected_underlay=underlay
+    )
     assert not fenced.exists()
 
 
@@ -1478,3 +1497,148 @@ def test_b1_the_teardown_publishes_hold_and_journal_inside_one_lock_scope(
     assert seen[:2] == [("hold", True), ("journal", True)]
     # No lock scope was entered (or left and re-entered) between the two.
     assert all(count != 1 for count in held_paths)
+
+
+# ------------------------------------------------ #2392 seat B3: post-delete recovery
+
+
+def _post_delete_crash_state(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
+    """An interrupted unit-proof teardown brought, through the journal's own writer, to
+    the state a crash between the subvolume delete (and forget_bind) and the rmdir
+    leaves: ``removing`` recorded, the subvolume's tree gone, and at the fenced path the
+    bare host directory the fence recorded beneath its bind (x.removal_policy.
+    fenced_underlay). Returns (project, repository, journal, fenced path, sentinel)."""
+
+    project, repository, journal_path, sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    (fenced,) = list(t.control_directory(project).parent.glob("**/.val1.fenced.*"))
+    fenced.rename(tmp_path / "deleted-subvolume-tree")  # the delete
+    fenced.mkdir(mode=0o755)  # the host directory that was beneath the bind
+    config = wrkslots._load_config(str(project), "testhost")
+    journal = cast("dict[str, object]", json.loads(journal_path.read_text(encoding="utf-8")))
+    record = cast("dict[str, object]", journal["record"])
+    journal["removing"] = sorted(
+        cast(str, item["name"]) for item in cast("list[dict[str, object]]", record["checkouts"])
+    )
+    journal = wrkslots._with_removal_policy_member(
+        journal, "fenced_underlay", wrkslots._directory_underlay_identity(fenced)
+    )
+    wrkslots._write_journal(config, journal, journal_path=journal_path)
+    return project, repository, journal_path, fenced, sentinel
+
+
+def test_b3_recovery_finishes_a_teardown_killed_between_the_delete_and_the_rmdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real entry (recover) in the interval before the rmdir: the fenced path is exactly
+    the recorded host directory and no bind record is left, so recovery removes it (empty,
+    no mount) and completes the archive, instead of refusing at the mounted-identity gate;
+    no prune ran and the hold goes with the completed transaction."""
+
+    project, repository, journal_path, fenced, sentinel = _post_delete_crash_state(tmp_path)
+    _in_process_recovery_stubs(monkeypatch)
+    code = wrkslots.main(
+        ["--project-root", str(project), "recover", "--coordinator-authorized",
+         "--coordinator-pid", str(os.getpid())]
+    )
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    assert "was the recorded host directory beneath the deleted subvolume" in output.err
+    assert "recovered finish: archived and removed slot=val1" in output.out
+    assert not fenced.exists() and not journal_path.exists()
+    config = wrkslots._load_config(str(project), "testhost")
+    assert [row["slot"] for row in wrkslots._load_archive(config).records] == ["val1"]
+    listed = t.git(repository, "worktree", "list", "--porcelain").stdout
+    assert f"worktree {sentinel}" in listed  # no repository-wide prune ran
+    assert not _held(project)
+
+
+def test_b3_a_same_name_empty_directory_is_never_taken_for_the_recorded_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The same interval, but the directory now at the fenced path is not the recorded
+    one: recovery does not remove it (the mounted-identity gate refuses), and the journal,
+    its policy and the hold stay."""
+
+    project, _repository, journal_path, fenced, _sentinel = _post_delete_crash_state(tmp_path)
+    fenced.rmdir()
+    fenced.mkdir(mode=0o755)  # a stand-in: same name, another inode
+    _in_process_recovery_stubs(monkeypatch)
+    code = wrkslots.main(
+        ["--project-root", str(project), "recover", "--coordinator-authorized",
+         "--coordinator-pid", str(os.getpid())]
+    )
+    output = capsys.readouterr()
+    assert code != 0
+    assert "was the recorded host directory" not in output.err
+    assert fenced.is_dir() and journal_path.exists()
+    assert _held(project)
+
+
+def test_b3_the_fence_records_the_host_directory_beneath_the_bind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """relocate_bind shows the bare destination to on_underlay after the rename and before
+    the bind covers it; a unit-proof fence records exactly that directory's identity in
+    x.removal_policy.fenced_underlay with phase=fenced (real entry, in-process, the bind
+    relocation stubbed at the mount syscalls)."""
+
+    calls: list[object] = []
+    monkeypatch.setattr(
+        worktreesimage, "load_bind_records", lambda *_a: {"s1": worktreesimage.BindRecord("s1")}
+    )
+    monkeypatch.setattr(worktreesimage, "unmount_bind_once", lambda path: calls.append("unmount"))
+    monkeypatch.setattr(worktreesimage, "_bind_private", lambda _src, dst: calls.append("bind"))
+    monkeypatch.setattr(worktreesimage, "mount_id_at", lambda *_a: 5)
+    monkeypatch.setattr(worktreesimage, "_update_bind_records", lambda *_a: None)
+    source, destination = tmp_path / "a", tmp_path / "b"
+    source.mkdir()
+    worktreesimage.relocate_bind(
+        tmp_path, tmp_path, "s1", source, destination, once=True,
+        on_underlay=lambda path: calls.append(("underlay", path, path.is_dir())),
+    )
+    assert calls == ["unmount", ("underlay", destination, True), "bind"]
+
+    # Real entry: the unit-proof fence of val1 relocates its (stubbed) bind.
+    (tmp_path / "p").mkdir()
+    project, _repository, _remote = t.make_project(tmp_path / "p")
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    canonical = wrkslots._slot_directory(
+        wrkslots._load_config(str(project), "testhost"), "val1", "validate"
+    )
+    seen: list[list[int]] = []
+
+    def relocate(*args: object, once: bool = False, on_underlay: object = None) -> None:
+        src, dst = cast(Path, args[3]), cast(Path, args[4])
+        assert once and callable(on_underlay)
+        src.rename(dst)
+        seen.append(wrkslots._directory_underlay_identity(dst))
+        on_underlay(dst)
+
+    class Stop(BaseException):
+        pass
+
+    def interrupt(point: str) -> None:
+        if point == "after-path-fence":
+            raise Stop()
+
+    monkeypatch.setattr(
+        wrkslots, "_worktrees_bind_slot", lambda _c, path: "val1" if Path(path) == canonical else None
+    )
+    monkeypatch.setattr(worktreesimage, "relocate_bind", relocate)
+    monkeypatch.setattr(worktreesimage, "image_mount_dir", lambda *_a: tmp_path)
+    monkeypatch.setattr(wrkslots, "_refresh_owned_mounts", lambda *_a: None)
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
+    _in_process_recovery_stubs(monkeypatch)
+    with pytest.raises(Stop):
+        wrkslots.main(
+            ["--project-root", str(project), "remove", "val1", "--validate-complete",
+             "--unit-proof", "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+             "--expected-generation", "1"]
+        )
+    (journal,) = list(t.control_directory(project).glob("FINISH.*val1.journal"))
+    payload = cast("dict[str, object]", json.loads(journal.read_text(encoding="utf-8")))
+    assert payload["phase"] == "fenced"
+    assert _policy(journal) == {
+        "policy": "unit-proof", "accept_unreadable": [], "fenced_underlay": seen[0],
+    }

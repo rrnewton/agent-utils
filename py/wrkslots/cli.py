@@ -6181,6 +6181,37 @@ def _relocate_unrecorded_image_mount(
     return True
 
 
+#: The bare host directory a unit-proof fence saw beneath its bind (#2392
+#: seat B3), as [st_dev, st_ino, mnt_id, uid, mode]; set by the fence's
+#: capture list while one runs.
+_UNIT_PROOF_UNDERLAY: contextvars.ContextVar[list[list[int]] | None] = contextvars.ContextVar(
+    "wrkslots_unit_proof_underlay", default=None
+)
+
+
+def _directory_underlay_identity(path: Path) -> list[int]:
+    """``[st_dev, st_ino, mnt_id, uid, mode]`` of a real directory, without following links."""
+
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        metadata = os.fstat(fd)
+        return [
+            metadata.st_dev,
+            metadata.st_ino,
+            _fd_mount_id(fd, str(path)),
+            metadata.st_uid,
+            stat.S_IMODE(metadata.st_mode),
+        ]
+    finally:
+        os.close(fd)
+
+
+def _capture_unit_proof_underlay(destination: Path) -> None:
+    captured = _UNIT_PROOF_UNDERLAY.get()
+    if captured is not None:
+        captured.append(_directory_underlay_identity(destination))
+
+
 class _UnitProofFenceBusy(OSError):
     """The unit-proof fence's one non-lazy unmount answered EBUSY (#2392 F3)."""
 
@@ -6227,6 +6258,7 @@ def _rename_slot_path(config: Config, source: Path, destination: Path) -> None:
                 source,
                 destination,
                 once=once,
+                on_underlay=_capture_unit_proof_underlay if once else None,
             )
         except worktreesimage.WorktreesImageBusy as exc:
             if once:
@@ -68828,14 +68860,73 @@ def _with_removal_policy(
     return updated
 
 
+#: Optional x.removal_policy members (lead-014, 2026-11-28 5:28 AM ET):
+#: "fenced_underlay" (seat B3) and "abandoned" (seat B6).
+_REMOVAL_POLICY_OPTIONAL = frozenset({"fenced_underlay", "abandoned"})
+_ABANDONED_OPERATIONS = frozenset({"kill", "unmount", "scan", "delete", "census", "check"})
+_ABANDONED_LIMIT = 8
+
+
+def _valid_policy_member(key: str, value: object) -> bool:
+    def integer(item: object) -> bool:
+        return isinstance(item, int) and not isinstance(item, bool) and item >= 0
+
+    if key == "fenced_underlay":
+        return isinstance(value, list) and len(value) == 5 and all(integer(item) for item in value)
+    if key == "abandoned":
+        return (
+            isinstance(value, list)
+            and len(value) <= _ABANDONED_LIMIT
+            and all(
+                isinstance(item, Mapping)
+                and set(item) == {"op", "pid", "start", "boot_id", "at"}
+                and item["op"] in _ABANDONED_OPERATIONS
+                and integer(item["pid"])
+                and integer(item["start"])
+                and isinstance(item["boot_id"], str)
+                and isinstance(item["at"], str)
+                for item in value
+            )
+        )
+    return False
+
+
+def _with_removal_policy_member(
+    payload: Mapping[str, object], key: str, value: object
+) -> dict[str, object]:
+    """``payload`` with one optional x.removal_policy member set (never truncated)."""
+
+    if key not in _REMOVAL_POLICY_OPTIONAL or not _valid_policy_member(key, value):
+        raise StateError(f"internal: invalid x.removal_policy.{key}: {value!r}")
+    updated = dict(payload)
+    extension = payload.get("x")
+    merged = dict(extension) if isinstance(extension, Mapping) else {}
+    policy = merged.get("removal_policy")
+    if not isinstance(policy, Mapping):
+        raise StateError(f"internal: x.removal_policy.{key} without a removal policy")
+    merged["removal_policy"] = {**policy, key: value}
+    encoded = json.dumps(
+        merged, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    if len(encoded) > _JOURNAL_EXTENSION_LIMIT_BYTES:
+        raise Refusal(
+            f"removal-policy: the finish journal's x extension would be {len(encoded)} "
+            f"bytes with x.removal_policy.{key}, over its {_JOURNAL_EXTENSION_LIMIT_BYTES}-byte "
+            "limit; nothing was written"
+        )
+    updated["x"] = merged
+    return updated
+
+
 def _journal_removal_policy(
     journal_path: Path, journal: Mapping[str, object]
 ) -> dict[str, object] | None:
     """The validated ``x.removal_policy`` of a finish journal, or None (ordinary removal).
 
     A present policy that is not exactly ``{"policy": "unit-proof",
-    "accept_unreadable": [known names]}`` refuses: the finish cannot tell
-    which policy governs it.
+    "accept_unreadable": [known names]}`` plus the optional, validated
+    ``fenced_underlay`` and ``abandoned`` members refuses: the finish cannot
+    tell which policy governs it.
     """
 
     extension = journal.get("x")
@@ -68845,7 +68936,11 @@ def _journal_removal_policy(
     accepted = raw.get("accept_unreadable") if isinstance(raw, Mapping) else None
     if (
         not isinstance(raw, Mapping)
-        or set(raw) != {"policy", "accept_unreadable"}
+        or not {"policy", "accept_unreadable"} <= set(raw)
+        or not set(raw) <= {"policy", "accept_unreadable"} | _REMOVAL_POLICY_OPTIONAL
+        or not all(
+            _valid_policy_member(key, raw[key]) for key in set(raw) & _REMOVAL_POLICY_OPTIONAL
+        )
         or raw.get("policy") != REMOVAL_POLICY_UNIT_PROOF
         or not isinstance(accepted, list)
         or not all(
@@ -68858,6 +68953,14 @@ def _journal_removal_policy(
             f"{raw!r}; nothing was deleted; inspect it before recovery"
         )
     return dict(raw)
+
+
+def _policy_underlay(journal_path: Path, journal: Mapping[str, object]) -> list[int] | None:
+    """x.removal_policy.fenced_underlay, validated, or None (#2392 seat B3)."""
+
+    policy = _journal_removal_policy(journal_path, journal)
+    value = None if policy is None else policy.get("fenced_underlay")
+    return None if value is None else [int(item) for item in cast("list[int]", value)]
 
 
 def _removal_policy(
@@ -71245,9 +71348,18 @@ def _begin_or_resume_path_fence(
         # there; see _AgentRemoveBatchContext.image_targets.
         # A remove-agent-batch item whose budget ran out is not fenced.
         _item_seconds_left("the path fence")
+        underlay: list[list[int]] = []
+        underlay_token = (
+            _UNIT_PROOF_UNDERLAY.set(underlay)
+            if _journal_removal_policy(journal_path, journal) is not None
+            else None
+        )
         try:
             _rename_slot_path(config, original, fenced)
             _fsync_directory(original.parent)
+            if underlay:
+                # Written with phase=fenced below (seat B3).
+                journal = _with_removal_policy_member(journal, "fenced_underlay", underlay[-1])
         except _UnitProofFenceBusy as exc:
             raise Refusal(
                 f"{unitproof.CHECKOUT_IN_USE}: {exc.detail}; the bind stays at "
@@ -71255,6 +71367,9 @@ def _begin_or_resume_path_fence(
             ) from exc
         except OSError as exc:
             raise Refusal(f"cannot establish path fence {original} -> {fenced}: {exc}") from exc
+        finally:
+            if underlay_token is not None:
+                _UNIT_PROOF_UNDERLAY.reset(underlay_token)
         _interrupt_for_test("after-path-fence-before-journal")
         fenced_present = True
         newly_fenced = True
@@ -71961,6 +72076,7 @@ def _validate_subvolume_delete_first(
         ) from exc
     finally:
         _refresh_owned_mounts(config)
+    _interrupt_for_test("after-validate-subvolume-delete-before-rmdir")
     if bind_slot is not None:
         fenced_slot.rmdir()
     _interrupt_for_test("after-validate-subvolume-delete")
@@ -73185,7 +73301,10 @@ def _finish_remove_paths_in_policy(
     if unit_proof_mode:
         # Never the generic storage remover (#2392 seat P1-2): only an empty
         # fenced mount point the subvolume delete left is removed.
-        _unit_proof_retire_fenced_path(config, record, fenced_slot, outside_proof)
+        _unit_proof_retire_fenced_path(
+            config, record, fenced_slot, outside_proof,
+            expected_underlay=_policy_underlay(journal_path, journal),
+        )
     else:
         _remove_fenced_directory(config, fenced_slot)
     _interrupt_for_test("after-remove-fenced-directory")
@@ -73203,6 +73322,8 @@ def _unit_proof_retire_fenced_path(
     record: ActiveRecord,
     fenced_slot: Path,
     outside_proof: Callable[[str], Refusal],
+    *,
+    expected_underlay: Sequence[int] | None,
 ) -> None:
     """End a unit-proof teardown without the generic storage remover (#2392 seat P1-2).
 
@@ -73214,11 +73335,21 @@ def _unit_proof_retire_fenced_path(
     directory removed relative to its held parent. Anything else -- a
     subvolume that still exists, a mount on the path, any entry in it --
     refuses and keeps everything.
+
+    The directory must ALSO be exactly the host directory the fence saw
+    beneath the bind (``expected_underlay``, x.removal_policy.fenced_underlay,
+    #2392 seat B3): a same-name empty directory is never taken for it, and
+    without a recorded identity nothing present is removed.
     """
 
     if not (fenced_slot.exists() or fenced_slot.is_symlink()):
         _fsync_directory(fenced_slot.parent)
         return
+    if expected_underlay is None:
+        raise outside_proof(
+            f"{fenced_slot} is still present and the fence recorded no identity for the "
+            "host directory beneath its bind, so it is not taken for it"
+        )
     bind_slot = _worktrees_bind_slot(config, fenced_slot)
     if bind_slot is not None:
         mount_dir = worktreesimage.image_mount_dir(config.control)
@@ -73246,6 +73377,16 @@ def _unit_proof_retire_fenced_path(
                 raise outside_proof(f"{fenced_slot} is still a mount point")
             if os.fstat(fd).st_uid != os.geteuid():
                 raise outside_proof(f"{fenced_slot} is owned by another uid")
+            metadata = os.fstat(fd)
+            found = [
+                metadata.st_dev, metadata.st_ino, _fd_mount_id(fd, str(fenced_slot)),
+                metadata.st_uid, stat.S_IMODE(metadata.st_mode),
+            ]
+            if found != list(expected_underlay):
+                raise outside_proof(
+                    f"{fenced_slot} is not the host directory the fence recorded beneath "
+                    f"its bind (recorded {list(expected_underlay)}, found {found})"
+                )
             left = sorted(os.listdir(fd))
             if left:
                 raise outside_proof(f"{fenced_slot} is not empty: {', '.join(left[:5])}")
@@ -83802,6 +83943,12 @@ def _recover_finish_resume(
                     f"private finish recovery requires at most one target path for "
                     f"{record.slot}; found {len(present)}"
                 )
+            if (
+                recovery_unit_proof
+                and present == [fenced]
+                and _post_delete_underlay_recovered(config, record, journal, path, fenced)
+            ):
+                present = []
             if present:
                 census_path = present[0]
                 identity_verified = False
@@ -83915,6 +84062,64 @@ def _recover_finish_resume(
     print(f"recovered finish: archived and removed slot={record.slot}")
     _print_unit_proof_recovery_evidence(evidence_context, record.slot, "recovered", sys.stdout)
     _print_nested_git_evidence(nested_git_evidence)
+
+
+def _post_delete_underlay_recovered(
+    config: Config,
+    record: ActiveRecord,
+    journal: Mapping[str, object],
+    journal_path: Path,
+    fenced: Path,
+) -> bool:
+    """Finish a unit-proof teardown killed between its subvolume delete and the rmdir.
+
+    #2392 seat B3. The journal's ``removing`` says the delete was reached
+    and x.removal_policy.fenced_underlay names the bare host directory the
+    fence saw beneath the bind. When the present fenced path is exactly that
+    directory (device, inode, mount, uid, mode) and the subvolume is gone,
+    it is removed by :func:`_unit_proof_retire_fenced_path` (empty, owned,
+    no mount, relative to its held parent) and True is returned: recovery
+    then completes as after the rmdir. A matching directory over a subvolume
+    that still exists (killed before the delete) has its bind re-established
+    and False is returned, so the ordinary identity gate and the full proof
+    run again. Anything else returns False and the identity gate decides.
+    """
+
+    underlay = _policy_underlay(journal_path, journal)
+    if underlay is None or not _as_list(journal.get("removing", []), "journal.removing"):
+        return False
+    try:
+        metadata = os.lstat(fenced)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(metadata.st_mode) or [metadata.st_dev, metadata.st_ino] != underlay[:2]:
+        return False
+
+    def refusal(detail: str) -> Refusal:
+        return Refusal(
+            f"{unitproof.OUTSIDE_PROOF}: {detail}; recovery kept the slot ({record.slot}) "
+            "and deleted nothing; inspect it"
+        )
+
+    bind_slot = _worktrees_bind_slot(config, fenced)
+    if bind_slot is not None:
+        mount_dir = worktreesimage.image_mount_dir(config.control)
+        try:
+            records = worktreesimage.load_bind_records(config.control)
+        except worktreesimage.WorktreesImageError as exc:
+            raise refusal(f"cannot read the worktrees-image bind record: {exc}") from exc
+        bind_record = records.get(bind_slot)
+        if bind_record is not None and (mount_dir / bind_record.subvolume).exists():
+            # Killed after the unmount, before the delete: bind it back.
+            _unit_proof_rebind(config, mount_dir, bind_slot, fenced)
+            return False
+    _unit_proof_retire_fenced_path(config, record, fenced, refusal, expected_underlay=underlay)
+    print(
+        f"wrkslots: unit-proof-recovery: {fenced} was the recorded host directory beneath "
+        f"the deleted subvolume of {record.slot}; removed (empty, no mount)",
+        file=sys.stderr,
+    )
+    return True
 
 
 def _print_unit_proof_recovery_evidence(
