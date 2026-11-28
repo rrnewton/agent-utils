@@ -21,14 +21,15 @@ function rowIsMine(row: Element): boolean {
 /**
  * Whether `row` passes the author filter `author`. Only a message passes Mine or Theirs: a row that is
  * not one (a notice, a seam, a card of the Threads list, which is a thread and not a message anybody
- * wrote) goes, as it does under Links.
+ * wrote) goes, as it does under Links. `mine` is whether the owner wrote it, read from the row's dress
+ * by default; `#2507`: a server search's far card is never dressed (`#2422`), so its caller says.
  */
-function authorPasses(row: Element, author: string): boolean {
+function authorPasses(row: Element, author: string, mine?: boolean): boolean {
   if (author === "everyone") return true;
   if (row.getAttribute("data-search") === null || String(row.className).split(/\s+/).includes("thread-card")) {
     return false;
   }
-  return rowIsMine(row) === (author === "mine");
+  return (mine === undefined ? rowIsMine(row) : mine) === (author === "mine");
 }
 
 /** What the filter asks of the page. */

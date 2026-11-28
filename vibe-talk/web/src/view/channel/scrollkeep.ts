@@ -807,6 +807,29 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     return null;
   }
 
+  /**
+   * The row a redraw put back for the held message `id`, re-found in the list as drawn now: the row
+   * itself, or the line of the read run it joined (`shownRowFor`). `#2507` guard (a): a row the page's own
+   * filter hides has no box, and its top reads as 0 — holding it moved the list by the old row's whole
+   * top — so the next message row drawn below it is held instead: a message's, never a placed seam's,
+   * which the placement that follows takes away, and which no id re-finds. Null when nothing stands.
+   */
+  function refoundAnchor(id: string): Element | null {
+    const kids = [...visibleList().children];
+    const refound = kids.find((one) => one.getAttribute("data-id") === id);
+    if (!refound) return null;
+    const shown = (shownRowFor(refound) || refound) as Element;
+    const box = shown.getBoundingClientRect();
+    if (box.bottom > box.top) return shown;
+    for (let at = kids.indexOf(shown) + 1; at < kids.length; at += 1) {
+      const next = kids[at] as Element;
+      if (next.getAttribute("data-id") === null || next.getAttribute("data-read-run") === "member") continue;
+      const below = next.getBoundingClientRect();
+      if (below.bottom > below.top) return next;
+    }
+    return null;
+  }
+
   /** Hold `anchor` at `targetTop` in `area` across `mutate`, the selection kept as in `preservingScroll`. */
   function preservingScrollAt(area: HTMLElement, anchor: Element, targetTop: number, mutate: () => void): void {
     const selection = deps.selectionIn ? deps.selectionIn(area) : null;
@@ -959,8 +982,8 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
       const held = shown !== mark.anchor ? shown as Element : mark.anchor;
       writeHold(area, held, compensatedDelta(area, mark, held.getBoundingClientRect().top));
     } else if (mark.anchorId) {
-      const refound = [...visibleList().children].find((one) => one.getAttribute("data-id") === mark.anchorId);
-      if (refound) writeHold(area, refound as Element, compensatedDelta(area, mark, (refound as Element).getBoundingClientRect().top));
+      const refound = refoundAnchor(mark.anchorId);
+      if (refound) writeHold(area, refound, compensatedDelta(area, mark, refound.getBoundingClientRect().top));
     }
     if (selection && deps.restoreSelectionIn) deps.restoreSelectionIn(area, selection);
   }
@@ -1270,8 +1293,8 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     // re-found by its message id in the list as drawn now, and held by the new node. Only a
     // mark whose row is gone altogether leaves the position alone, as before.
     if (mark.anchor && !mark.anchor.parentNode && mark.anchorId) {
-      const refound = [...visibleList().children].find((one) => one.getAttribute("data-id") === mark.anchorId);
-      if (refound) mark = { ...mark, anchor: refound as Element };
+      const refound = refoundAnchor(mark.anchorId);
+      if (refound) mark = { ...mark, anchor: refound };
     }
     if (!mark.anchor || !mark.anchor.parentNode) {
       deps.renderJumpNewest();
