@@ -5828,3 +5828,17 @@ test("`#2483`: the Labels drop-down's refresh redraw keeps the keyboard on the o
   assert.equal(focusedId(), "labels-option-pinned",
     "with #kvm gone from the refresh's answer, the keyboard did not go to the option standing in for it");
 });
+
+test("`#2489`: on a desk the Labels button's word stands on the gold pill Pinned draws, not under it", () => {
+  // The pill is the button's absolutely positioned ::before. Anything unpositioned inside the button
+  // paints under a positioned box, whatever the source order: so each child the pill must not cover
+  // is positioned, the icons since `#1853` and the word, which names the filter in force.
+  assert.match(cssBlock('#labels-button[data-active-label="pinned"]::before'), /position: absolute/,
+    "the pill is no longer the absolute layer this test guards against");
+  assert.match(cssBlock("#labels-button .icon"), /position: relative/, "the pin and the chevron sink under the pill");
+  assert.match(cssBlock("#labels-button .labels-filter-word"), /position: relative/,
+    "the word is unpositioned: the pill paints over it, and a desk reads an empty gold pill with Pinned in force");
+  // A phone keeps its pin square: the word and the chevron are not drawn there at all.
+  assert.match(cssBlockIn("(max-width: 480px)", "#labels-button .labels-filter-word"), /display: none/,
+    "a phone's Labels button is no longer the pin square");
+});

@@ -19,6 +19,7 @@ phone:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -296,6 +297,42 @@ def arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
+# `#2489 labels-pill-hides-pinned-word`: of the pixels a screenshot of the Labels button's word
+# draws, how many stand clearly off the gold pill's fill (any channel more than 64 away): the word's
+# ink. Decoded in the page, as the other walks read pixels.
+WORD_INK_JS = """async ({png, fill}) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${png}`;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const context = canvas.getContext('2d');
+    context.drawImage(image, 0, 0);
+    const data = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    let ink = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (Math.max(Math.abs(data[i] - fill[0]), Math.abs(data[i + 1] - fill[1]), Math.abs(data[i + 2] - fill[2])) > 64) ink += 1;
+    }
+    return [ink, data.length / 4];
+}"""
+
+# The Labels button and the bar's targets either side of it, in CSS px, for R9.
+LABELS_BUTTON_JS = """() => {
+    const button = document.getElementById('labels-button');
+    const box = (el) => { const r = el.getBoundingClientRect(); return {left: r.left, right: r.right, top: r.top, width: r.width, height: r.height}; };
+    const shown = (el) => el && !el.hidden && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0;
+    let before = button.previousElementSibling;
+    while (before && !shown(before)) before = before.previousElementSibling;
+    let after = button.nextElementSibling;
+    while (after && !shown(after)) after = after.nextElementSibling;
+    const word = button.querySelector('.labels-filter-word');
+    const fill = getComputedStyle(button, '::before').backgroundColor.match(/[0-9.]+/g).slice(0, 3).map(Number);
+    return {button: box(button), before: before ? box(before) : null, after: after ? box(after) : null,
+            wordShown: shown(word), word: box(word), wordText: word.textContent, fill};
+}"""
+
+
 class Walk:
     """One reader at one size and theme."""
 
@@ -357,6 +394,37 @@ class Walk:
         else:
             self.page.mouse.click(x, y)
         self.settled()
+
+
+def labels_button_says_pinned(walk: Walk) -> None:
+    """`#2489 labels-pill-hides-pinned-word`: with Pinned in force a desk's Labels button SAYS
+    Pinned on its gold pill (the word's ink is painted, not covered by the pill); a phone's stays the
+    pin square, its targets as they were (R9: the size and the gaps either side are reported)."""
+    page = walk.page
+    if not walk.touch:
+        page.mouse.move(4, 4)
+    walk.settled()
+    found = page.evaluate(LABELS_BUTTON_JS)
+    assert isinstance(found, dict)
+    button = found["button"]
+    gaps = [round(button["left"] - found["before"]["right"], 1) if found["before"] else None,
+            round(found["after"]["left"] - button["right"], 1) if found["after"] else None]
+    size = f"{button['width']:.0f}x{button['height']:.0f} CSS px, gaps {gaps[0]} / {gaps[1]} px"
+    walk.shot("4a-pinned-button")
+    if walk.touch:
+        walk.check(not found["wordShown"], "a phone's Labels button draws its word: it is no longer the pin square")
+        walk.check(abs(button["width"] - button["height"]) < 1, f"a phone's Labels button is not square ({size})")
+        print(f"{walk.label}: Labels button with Pinned in force: the pin square, {size}")
+        return
+    word = found["word"]
+    walk.check(found["wordShown"] and found["wordText"] == "Pinned", f"the desk's Labels button word says {found['wordText']!r}")
+    png = page.screenshot(clip={"x": word["left"], "y": word["top"], "width": word["width"], "height": word["height"]})
+    ink_total = page.evaluate(WORD_INK_JS, {"png": base64.b64encode(png).decode("ascii"), "fill": found["fill"]})
+    assert isinstance(ink_total, list)
+    ink, total = int(ink_total[0]), int(ink_total[1])
+    walk.check(ink >= 40, f"the word Pinned is not painted on the Labels button's gold pill: {ink} of {total} pixels "
+                          "under it stand off the pill's fill (the pill covers it)")
+    print(f"{walk.label}: Labels button with Pinned in force says Pinned ({ink} of {total} word pixels inked), {size}")
 
 
 def walk_through(walk: Walk) -> None:
@@ -490,6 +558,7 @@ def walk_through(walk: Walk) -> None:
     walk.press("#labels-option-pinned")
     walk.until("() => document.getElementById('pane-discord').hasAttribute('data-pinned-only')",
                "picking Pinned did not show the pinned list")
+    labels_button_says_pinned(walk)
     walk.press("#labels-button")
     walk.press("#labels-option-all")
     walk.until("() => !document.getElementById('pane-discord').hasAttribute('data-pinned-only')",

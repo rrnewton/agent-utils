@@ -909,7 +909,11 @@ li[data-labels-below] > .meta > .label-chips {
   color: var(--muted);
 }
 
+/* `#2489 labels-pill-hides-pinned-word`: positioned like the bar's icons, so it stands on the
+   gold pill (the absolute ::before below) instead of under it; unpositioned, the pill painted
+   over it and a desk read an empty pill with Pinned in force. */
 #labels-button .labels-filter-word {
+  position: relative;
   font-size: 0.85rem;
   font-weight: 600;
   white-space: nowrap;
