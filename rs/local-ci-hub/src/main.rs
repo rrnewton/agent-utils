@@ -94,6 +94,12 @@ struct Cli {
 enum Command {
     /// Print the five-step quick-start.
     Quickstart,
+    /// Time-green metrics over a window (reported measurements,
+    /// never gate inputs).
+    Metrics {
+        #[command(subcommand)]
+        action: MetricsAction,
+    },
     /// Receipt verdicts for exact commits.
     Receipt {
         #[command(subcommand)]
@@ -103,6 +109,35 @@ enum Command {
     Ledger {
         #[command(subcommand)]
         action: LedgerAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum MetricsAction {
+    /// Main green hours (form A): the main tip's classified state
+    /// integrated over the window, per configured line.
+    GreenHours {
+        /// Window start, ISO 8601.
+        #[arg(long = "from")]
+        from: String,
+        /// Window end, ISO 8601.
+        #[arg(long = "to")]
+        to: String,
+        /// Headline rule: `commit-state` (default) or `tip-at-finish`.
+        #[arg(long)]
+        rule: Option<String>,
+        /// Run-records directory (overrides `[metrics] runs_dir`).
+        #[arg(long)]
+        runs_dir: Option<PathBuf>,
+        /// Run artifacts root (overrides `[metrics] artifacts_dir`).
+        #[arg(long)]
+        artifacts_dir: Option<PathBuf>,
+        /// Push-records file (JSON array or JSONL).
+        #[arg(long)]
+        push_records: Option<PathBuf>,
+        /// Extra classifications JSONL (bisect rows).
+        #[arg(long)]
+        classifications: Option<PathBuf>,
     },
 }
 
@@ -436,6 +471,102 @@ fn run_commit_verdict(eff: &Effective, commits: &[String]) -> ! {
     std::process::exit(worst.exit_code());
 }
 
+/// Run one metrics verb and exit. Configuration comes from the
+/// explicit `--config` TOML file or discovery, exactly as the read
+/// side loads it; only the config root's line order is new: primary
+/// line first (exit 2 when its inputs are unreadable), then any
+/// mirror line (same landing branch measured on the primary repo's
+/// `main`), then each further configured line as its own block (a
+/// line's missing checkout or unreadable inputs print a no_result
+/// line and never fail the run).
+fn run_metrics(cli: &Cli, action: &MetricsAction) -> ! {
+    use local_ci_hub::green_hours as gh;
+    let MetricsAction::GreenHours {
+        from,
+        to,
+        rule,
+        runs_dir,
+        artifacts_dir,
+        push_records,
+        classifications,
+    } = action;
+    let project = match load_configs(cli) {
+        Ok((_deployment, project)) => {
+            project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")))
+        }
+        Err(error) => {
+            eprintln!("local-ci-hub: {error}");
+            std::process::exit(2);
+        }
+    };
+    let mut config = project.metrics.clone();
+    if let Some(value) = runs_dir {
+        config.runs_dir = value.clone();
+    }
+    if let Some(value) = artifacts_dir {
+        config.artifacts_dir = value.clone();
+    }
+    if push_records.is_some() {
+        config.push_records = push_records.clone();
+    }
+    if classifications.is_some() {
+        config.classifications = classifications.clone();
+    }
+    if let Some(rule) = rule {
+        config.rule = match rule.as_str() {
+            "commit-state" => gh::Rule::CommitState,
+            "tip-at-finish" => gh::Rule::TipAtFinish,
+            other => {
+                eprintln!(
+                    "local-ci-hub: unknown --rule {other:?} (want commit-state or tip-at-finish)"
+                );
+                std::process::exit(2);
+            }
+        };
+    }
+    let (Some(start), Some(end)) = (
+        gh::parse_time_micros(Some(from)),
+        gh::parse_time_micros(Some(to)),
+    ) else {
+        eprintln!("state=no_result\nsummary=bad window");
+        std::process::exit(2);
+    };
+    if end <= start {
+        eprintln!("state=no_result\nsummary=bad window");
+        std::process::exit(2);
+    }
+    let mut results: Vec<gh::MeasureResult> = Vec::new();
+    for (index, line) in config.lines.iter().enumerate() {
+        if index > 0 && !line.repo.is_dir() {
+            println!(
+                "main-green-hours kind={}: no_result (checkout {} is absent)",
+                line.kind,
+                line.repo.display()
+            );
+            continue;
+        }
+        match gh::measure(&config, line, &config.remote, start, end) {
+            Ok(result) => {
+                println!("{}", gh::render(&result, &config, start, end));
+                results.push(result);
+            }
+            Err(error) => {
+                if index == 0 {
+                    eprintln!("state=no_result\nsummary={error}");
+                    std::process::exit(2);
+                }
+                println!("main-green-hours kind={}: no_result ({error})", line.kind);
+            }
+        }
+    }
+    // The typed daily aggregate covers the primary line only;
+    // emission failures never fail the measurement.
+    if let (Some(spool), Some(primary)) = (&config.daily_spool, results.first()) {
+        let _ = gh::append_daily_aggregate(spool, &config.team, primary, end);
+    }
+    std::process::exit(0);
+}
+
 fn resolve_commit(eff: &Effective, commit: &str) -> String {
     if commit != "HEAD" && commit != "@" {
         return commit.to_owned();
@@ -516,6 +647,9 @@ fn main() {
     {
         run_commit_verdict(&eff, commits);
     }
+    if let Command::Metrics { action } = command {
+        run_metrics(&cli, action);
+    }
     let loaded = match load(&eff) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -528,6 +662,7 @@ fn main() {
             // Handled before any config or ledger load above.
             println!("{QUICKSTART}");
         }
+        Command::Metrics { action } => run_metrics(&cli, action),
         Command::Receipt {
             action: action @ (ReceiptAction::Show { .. } | ReceiptAction::Verify { .. }),
         } => {

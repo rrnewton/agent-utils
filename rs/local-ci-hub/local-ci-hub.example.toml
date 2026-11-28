@@ -40,3 +40,22 @@ require_full_evidence = true
 
 [land]
 state_dir = "ignored/local-ci-hub"
+
+# Time-green metrics (`metrics green-hours`): run records and
+# artifacts are read-only inputs; lines are measured separately and
+# never merged into one number.
+[metrics]
+# runs_dir = "ignored/validate/runs"
+# artifacts_dir = "ignored/validate/artifacts"
+# remote = "origin"
+# landing_branch = "main"
+# matrix_prefix = "e2e."
+# journal_dir_field = "journal_dir"
+# journal_layout = "{run}/dag-runner"
+# daily_spool = "ignored/typedlog-spool.jsonl"
+
+# [[metrics.lines]]
+# name = "example"
+# kind = "validate"
+# repo = "."
+# branch = "main"

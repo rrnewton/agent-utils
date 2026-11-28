@@ -290,6 +290,97 @@ fn commit_verdict_labels_never_call_a_targeted_pass() {
 }
 
 #[test]
+fn green_hours_measures_a_toy_history() {
+    let repo = std::env::temp_dir().join(format!("local-ci-hub-gh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(repo.join("runs")).unwrap();
+    std::fs::create_dir_all(repo.join("artifacts")).unwrap();
+    let git_at = |args: &[&str], when: &str| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_DATE", when)
+            .env("GIT_COMMITTER_DATE", when)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git_at(
+        &["init", "-q", "-b", "main", "."],
+        "2026-10-29T00:00:00+00:00",
+    );
+    let times = [
+        "2026-10-29T00:00:00+00:00",
+        "2026-10-29T06:00:00+00:00",
+        "2026-10-29T12:00:00+00:00",
+    ];
+    let mut shas: Vec<String> = Vec::new();
+    for (index, when) in times.iter().enumerate() {
+        std::fs::write(repo.join("f.txt"), format!("{index}\n")).unwrap();
+        git_at(&["add", "f.txt"], when);
+        git_at(&["commit", "-q", "-m", &format!("c{index}")], when);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse");
+        shas.push(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    }
+    git_at(
+        &["update-ref", "refs/remotes/origin/main", shas[2].as_str()],
+        times[2],
+    );
+    let run = |name: &str, target: &str, status: &str, finished: &str| {
+        std::fs::write(
+            repo.join(format!("runs/{name}.json")),
+            format!(
+                "{{\"kind\":\"validate\",\"selection_mode\":\"full\",\"target\":\"{target}\",\
+                 \"final_validate_status\":\"{status}\",\"finished_at\":\"{finished}\",\
+                 \"started_at\":\"{finished}\"}}"
+            ),
+        )
+        .unwrap();
+    };
+    run("r-pass", &shas[0], "PASSED", "2026-10-29T02:00:00Z");
+    run("r-fail", &shas[2], "FAILED", "2026-10-29T13:00:00Z");
+    std::fs::write(
+        repo.join("local-ci-hub.toml"),
+        "[project]\nname=\"toy\"\n[metrics]\nruns_dir=\"runs\"\nartifacts_dir=\"artifacts\"\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
+        .current_dir(&repo)
+        .args([
+            "metrics",
+            "green-hours",
+            "--from",
+            "2026-10-29T00:00:00Z",
+            "--to",
+            "2026-10-29T20:00:00Z",
+        ])
+        .output()
+        .expect("binary runs");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("green_hours=6.00"), "{text}");
+    assert!(text.contains("red_hours=8.00"), "{text}");
+    assert!(text.contains("unknown_hours=6.00"), "{text}");
+    assert!(text.contains("current_streak: state=RED"), "{text}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
 fn config_extension_selects_the_format() {
     let out = hub(&[
         "--config=nowhere.yaml".into(),

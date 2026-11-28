@@ -494,7 +494,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 /// `±HH:MM[:SS]`) to epoch microseconds. Naive timestamps (no
 /// offset), malformed text, and out-of-range fields return `None`,
 /// matching the authority's event-time rule.
-fn parse_event_time(text: &str) -> Option<i64> {
+pub(crate) fn parse_event_time(text: &str) -> Option<i64> {
     let (date, rest) = text.split_once('T').or_else(|| text.split_once(' '))?;
     let mut date_parts = date.split('-');
     let year: i64 = date_parts.next()?.parse().ok()?;

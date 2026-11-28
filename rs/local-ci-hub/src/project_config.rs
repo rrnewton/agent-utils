@@ -46,6 +46,9 @@ struct ValidateSection {
     #[serde(default)]
     cells: Vec<String>,
     admission_slots: Option<u32>,
+    journal_root: Option<String>,
+    full_dag_path: Option<String>,
+    full_label: Option<String>,
 }
 
 /// Raw `[ledger.location]` table.
@@ -106,6 +109,32 @@ struct HealthSection {
     probes: Vec<toml::Table>,
 }
 
+/// Raw `[metrics]` section (see [`crate::green_hours`]).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetricsSection {
+    runs_dir: Option<String>,
+    artifacts_dir: Option<String>,
+    remote: Option<String>,
+    landing_branch: Option<String>,
+    matrix_prefix: Option<String>,
+    journal_dir_field: Option<String>,
+    journal_layout: Option<String>,
+    daily_spool: Option<String>,
+    #[serde(default)]
+    lines: Vec<MetricsLine>,
+}
+
+/// Raw `[[metrics.lines]]` entry: one measured line.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetricsLine {
+    name: Option<String>,
+    kind: Option<String>,
+    repo: Option<String>,
+    branch: Option<String>,
+}
+
 /// Raw `[land]` section.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,6 +146,8 @@ struct LandSection {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    #[serde(default)]
+    metrics: MetricsSection,
     #[serde(default)]
     project: ProjectSection,
     #[serde(default)]
@@ -200,6 +231,9 @@ pub struct ProjectConfig {
     pub probes: Vec<toml::Table>,
     /// Resolved `[land] state_dir`.
     pub state_dir: PathBuf,
+    /// The green-hours configuration built from `[metrics]` plus
+    /// the shared keys it falls back to.
+    pub metrics: crate::green_hours::GreenHoursConfig,
 }
 
 fn resolve(root: &Path, value: &str) -> PathBuf {
@@ -320,6 +354,81 @@ impl ProjectConfig {
             None if loaded => home_state_dir(),
             None => root.join("ignored/local-ci-hub"),
         };
+        let metrics = {
+            let m = &raw.metrics;
+            let team = raw
+                .ledger
+                .team
+                .clone()
+                .unwrap_or_else(|| DEFAULT_TEAM.to_owned());
+            let primary_branch = m
+                .landing_branch
+                .clone()
+                .unwrap_or_else(|| "main".to_owned());
+            let mut lines: Vec<crate::green_hours::LineConfig> = m
+                .lines
+                .iter()
+                .map(|line| crate::green_hours::LineConfig {
+                    name: line.name.clone().unwrap_or_else(|| DEFAULT_NAME.to_owned()),
+                    kind: line.kind.clone().unwrap_or_else(|| "validate".to_owned()),
+                    repo: line
+                        .repo
+                        .as_deref()
+                        .map(|value| resolve(&root, value))
+                        .unwrap_or_else(|| root.clone()),
+                    branch: line
+                        .branch
+                        .clone()
+                        .unwrap_or_else(|| primary_branch.clone()),
+                })
+                .collect();
+            if lines.is_empty() {
+                lines.push(crate::green_hours::LineConfig {
+                    name: raw
+                        .project
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_NAME.to_owned()),
+                    kind: "validate".to_owned(),
+                    repo: root.clone(),
+                    branch: primary_branch,
+                });
+            }
+            crate::green_hours::GreenHoursConfig {
+                team,
+                runs_dir: m
+                    .runs_dir
+                    .as_deref()
+                    .map(|value| resolve(&root, value))
+                    .unwrap_or_else(|| root.join("ignored/validate/runs")),
+                artifacts_dir: m
+                    .artifacts_dir
+                    .as_deref()
+                    .map(|value| resolve(&root, value))
+                    .unwrap_or_else(|| root.join("ignored/validate/artifacts")),
+                lines,
+                rule: crate::green_hours::Rule::CommitState,
+                push_records: None,
+                classifications: None,
+                full_dag_path: raw.validate.full_dag_path.clone(),
+                full_label: raw
+                    .validate
+                    .full_label
+                    .clone()
+                    .unwrap_or_else(|| "full".to_owned()),
+                matrix_prefix: m.matrix_prefix.clone().unwrap_or_else(|| "e2e.".to_owned()),
+                journal_dir_field: m
+                    .journal_dir_field
+                    .clone()
+                    .unwrap_or_else(|| "journal_dir".to_owned()),
+                journal_layout: m
+                    .journal_layout
+                    .clone()
+                    .unwrap_or_else(|| "{run}/dag-runner".to_owned()),
+                daily_spool: m.daily_spool.as_deref().map(|value| resolve(&root, value)),
+                remote: m.remote.clone().unwrap_or_else(|| "origin".to_owned()),
+            }
+        };
         Ok(Self {
             path: PathBuf::from("local-ci-hub.toml"),
             loaded,
@@ -367,6 +476,7 @@ impl ProjectConfig {
             known_gaps: raw.receipt.known_gaps,
             era_records: raw.receipt.era_records,
             probes: raw.health.probes,
+            metrics,
             state_dir,
         })
     }
