@@ -142,6 +142,11 @@ def child_environment(
     return environment
 
 
+def _start_with_no_signal_blocked() -> None:
+    """In the child, before ``exec``: unblock every signal, as the native edition does (#2494)."""
+    signal.pthread_sigmask(signal.SIG_SETMASK, ())
+
+
 def bounded_control_command(
     command: Sequence[str],
     *,
@@ -165,6 +170,10 @@ def bounded_control_command(
     library never takes over a signal for its own use, and a signal herdr-run was started with
     ignored is still ignored in the child -- except SIGPIPE and SIGXFSZ, which ``subprocess``
     gives back their default actions, and SIGCHLD, which herdr-run itself resets at start-up.
+
+    The blocked-signal mask is not handed on: every child starts with no signal blocked, as the
+    native edition's children do (both clear the mask in the child just before ``exec``). A child
+    that inherited a blocked SIGTERM could not be stopped (#2494).
     """
     argv = list(command)
     if any("\x00" in argument for argument in argv):
@@ -176,6 +185,7 @@ def bounded_control_command(
         stderr=subprocess.PIPE,
         env=environment,
         start_new_session=True,
+        preexec_fn=_start_with_no_signal_blocked,
     )
     try:
         stdout, stderr = process.communicate(timeout=timeout)

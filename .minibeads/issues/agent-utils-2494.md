@@ -9,7 +9,7 @@ labels:
 - gate
 - hot-host
 created_at: 2026-11-28T14:14:00-05:00
-updated_at: 2026-11-28T15:07:00-05:00
+updated_at: 2026-11-28T16:45:00-05:00
 ---
 
 # Description
@@ -81,6 +81,11 @@ Mitigation (this change): `scripts/private_tmp.py` gains `direct_python_environm
 - Where `python3` already is the interpreter, it changes nothing.
 - The operator's own top-level `python3 scripts/gate.py` launch, above everything, stays outside this run's control.
 - Evidence: four real step commands, run with and without the helper, gave the same results. Two run component tests that import from `py/` with pytest from site packages; one goes through with-private-tmp; one through case_timings. Their sampled process trees showed one or two launcher-parent pairs each without the helper, and none with it. In the observed shape, before: 560 runs with 1 hang (the captured one), and the launcher's allocator thread seen on the wrapper in 185 samples. On the change: 200 runs at load1 285-339, 0 hangs, and no wrapper with a launcher parent.
+
+Found by the first gate on this change (2026-11-28) and fixed with it. Starting the interpreter directly changes three things a launcher had been doing for every child:
+- Process ids shift by one in a PID namespace. The wrkslots seal-ownership scan test used small fake pids, one of which could be its own; it now uses pids no real process can have.
+- The parent of a `python3` child is its real caller, not a fresh launcher per call. The wrkviz stateful fake summarizer keyed its state on the parent pid; it now keys it on its own.
+- The launcher resets the blocked-signal mask of the interpreter it starts. Without it, in the gate the two herdr-run editions handed different blocked masks to their children (the Python edition's child had SIGINT, SIGTERM and SIGCHLD blocked, the native edition's SIGCHLD), so the differential's raw-environment case diverged. Neither edition cleared the mask for a child; each handed on what it held. Both editions now clear the mask in the child just before `exec`: herdr-run's children no longer inherit a blocked mask. A unit test in each edition and a differential case (a parent with SIGINT and SIGTERM blocked; each edition's child must have none blocked) pin it.
 
 Related:
 - #2383: the private temp root that `with-private-tmp` sets up.

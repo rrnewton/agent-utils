@@ -116,12 +116,23 @@ fn bounded_output_keeping(
 ) -> io::Result<BoundedOutput> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let plan = ExecPlan::new(command)?;
-    // SAFETY: `setsid`, `signal`, `rt_sigaction`, and `execve` are async-signal-safe, and neither
-    // `ignore_signals` nor `ExecPlan::exec` makes any other call or allocates: everything they
-    // pass was built before the fork.
+    // #2494: the child starts with no signal blocked, whatever this process was handed blocked;
+    // a child that inherited a blocked SIGTERM could not be stopped. Built before the fork.
+    // SAFETY: an all-zero `sigset_t` is a valid value, and `sigemptyset` makes it the empty set.
+    let no_signals = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        set
+    };
+    // SAFETY: `setsid`, `sigprocmask`, `signal`, `rt_sigaction`, and `execve` are
+    // async-signal-safe, and neither `ignore_signals` nor `ExecPlan::exec` makes any other call or
+    // allocates: everything they pass was built before the fork.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::sigprocmask(libc::SIG_SETMASK, &no_signals, std::ptr::null_mut()) != 0 {
                 return Err(io::Error::last_os_error());
             }
             if libc::signal(libc::SIGXFSZ, libc::SIG_DFL) == libc::SIG_ERR {
@@ -1523,6 +1534,37 @@ mod tests {
         let mask =
             u64::from_str_radix(line.trim().trim_start_matches("SigIgn:").trim(), 16).unwrap();
         assert_eq!(mask & (1 << (libc::SIGXFSZ - 1)), 0, "{line}");
+    }
+
+    /// A child starts with no signal blocked, even when the thread that spawns it blocks SIGINT
+    /// and SIGTERM (#2494).
+    #[test]
+    fn a_child_starts_with_no_signal_blocked() {
+        // SAFETY: an all-zero `sigset_t` is a valid value; the calls fill the sets and change only
+        // this test thread's mask, which is put back before any assertion.
+        let previous = unsafe {
+            let mut blocked: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut blocked);
+            libc::sigaddset(&mut blocked, libc::SIGINT);
+            libc::sigaddset(&mut blocked, libc::SIGTERM);
+            let mut previous: libc::sigset_t = std::mem::zeroed();
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut previous),
+                0
+            );
+            previous
+        };
+        let mut command = Command::new("/bin/grep");
+        command.arg("^SigBlk:").arg("/proc/self/status");
+        let output = bounded_output(&mut command, Duration::from_secs(10));
+        // SAFETY: restores the mask saved above, on the same thread.
+        let restored =
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) };
+        assert_eq!(restored, 0);
+        let line = String::from_utf8(output.unwrap().stdout).unwrap();
+        let mask =
+            u64::from_str_radix(line.trim().trim_start_matches("SigBlk:").trim(), 16).unwrap();
+        assert_eq!(mask, 0, "{line}");
     }
 
     fn child_cases() -> Value {

@@ -519,6 +519,8 @@ def _run(
         return _run_broken_stderr(argv, cwd, environment)
     if mode == "sigchld-ignored":
         return _run_captured(argv, cwd, environment, preexec=_ignore_sigchld)
+    if mode == "signals-blocked":
+        return _run_captured(argv, cwd, environment, preexec=_block_interrupt_and_terminate)
     if mode == "raw-environment":
         return _run_with_raw_environment(argv, cwd, _raw_entries(environment))
     if mode == "signals-ignored":
@@ -665,6 +667,16 @@ def _canonical_signal_dispositions() -> None:
 def _ignore_sigchld() -> None:
     """Start a process with SIGCHLD ignored, which a caller can hand down across ``exec``."""
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+
+
+def _block_interrupt_and_terminate() -> None:
+    """Start a process with canonical dispositions and SIGINT and SIGTERM blocked (#2494).
+
+    A blocked mask, unlike a disposition, survives ``exec`` as it is, so a caller that blocks
+    either signal hands it to an edition; an edition must not hand it on to its own children.
+    """
+    _canonical_signal_dispositions()
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
 
 
 #: How often :func:`_finish_tolerant` re-measures a still-running child's CPU progress.
@@ -3550,6 +3562,46 @@ def _sigchld_handed_over(harness: Harness, report: Report) -> None:
     )
 
 
+def _blocked_signals_not_handed_over(harness: Harness, report: Report) -> None:
+    """A caller's blocked SIGINT and SIGTERM never reach a child either edition starts (#2494).
+
+    The native edition's runtime resets the blocked-signal mask before ``exec``; the Python
+    edition must do the same, or a child started under a caller that blocks SIGTERM cannot be
+    stopped. The stand-in is the Python interpreter, which leaves the mask as it found it, and it
+    records the mask it was handed before anything else runs.
+    """
+    directory = harness.root / "sigblk-bin"
+    directory.mkdir(exist_ok=True)
+    git = directory / "git"
+    git.write_text(
+        f"#!{sys.executable} -IS\n"
+        "import os\n"
+        "status = open('/proc/self/status', encoding='utf-8').read().splitlines()\n"
+        "line = next(item for item in status if item.startswith('SigBlk:'))\n"
+        "open(os.environ['HERDR_PROBE_DUMP'], 'w', encoding='utf-8').write(line + '\\n')\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    path = f"{directory}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"
+    case = harness.case("signals-blocked-handed-over", {".herdr-run.yaml": "allow: [git]\n"})
+    python, rust = harness.invoke(
+        case,
+        ("--agent", "a", "run", "--dry-run", "git status"),
+        extra_env={"PATH": path, "HERDR_PROBE_DUMP": "<ROOT>/probe.txt"},
+        mode="signals-blocked",
+    )
+    report.exact("child/signals-blocked", python, rust, expected_rc=0)
+    for edition, root in (("python", case.python_root), ("rust", case.rust_root)):
+        probe = _read_normalized(root / "probe.txt", root)
+        mask = re.search(r"SigBlk:\s*([0-9a-f]+)", probe.stdout)
+        report.require(
+            f"child/signals-blocked/{edition}/none-handed-over",
+            mask is not None and int(mask.group(1), 16) == 0,
+            f"a child must start with no signal blocked: {probe.stdout!r}",
+        )
+
+
 def _held_pipe(harness: Harness, report: Report) -> None:
     """A child that exits while a descendant holds its output is bounded like one still running.
 
@@ -5144,6 +5196,7 @@ def build_report(
         _deleted_cwd(harness, report)
         _child_processes(harness, report)
         _sigchld_handed_over(harness, report)
+        _blocked_signals_not_handed_over(harness, report)
         _held_pipe(harness, report)
         _signals_and_limits(harness, report)
         _unsafe_paths(harness, report)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import time
 from collections.abc import Sequence
@@ -80,6 +81,20 @@ def test_bounded_control_command_starts_a_session_and_captures_bytes(
 def test_bounded_control_command_refuses_a_nul_byte_before_spawning() -> None:
     with pytest.raises(OSError, match="argument contains a NUL byte"):
         client_module.bounded_control_command(("/bin/echo", "a\0b"))
+
+
+def test_a_child_starts_with_no_signal_blocked() -> None:
+    """A caller that blocks SIGINT and SIGTERM does not hand them on blocked (#2494)."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        assert {signal.SIGINT, signal.SIGTERM} <= signal.pthread_sigmask(signal.SIG_BLOCK, ())
+        completed = client_module.bounded_control_command(
+            ["/bin/grep", "^SigBlk:", "/proc/self/status"]
+        )
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    assert completed.returncode == 0, completed.stderr
+    assert int(completed.stdout.split(":", 1)[1], 16) == 0, completed.stdout
 
 
 def test_a_child_receives_its_environment_explicitly_by_the_shared_rule() -> None:
