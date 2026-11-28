@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - search
 created_at: 2026-11-28T08:11:00-05:00
-updated_at: 2026-11-28T08:11:00-05:00
+updated_at: 2026-11-28T14:30:00-05:00
 ---
 
 # Description
@@ -42,3 +42,7 @@ On a passing trace the walk stands at the list's foot throughout (`scrollHeight 
 - Found in the `#2445` owner gate; the table above is from 2026-11-28 7:5x-8:0x AM ET.
 - The walk's failure digest, shown with a forced failure (its limits set to 0) on main: the ~105 px the first key adds is content above the list (`logTop` 214 -> 320, the scroll following in the same frame), not the list's own head room (`padTop` stays 0); the hold's foot room shows as `padBottom` (103.75 px at the final settle). So the gate's +110 px at `need` fits that content above the list changing without the scroll following, more than a foot element going.
 - The same gate's other load reds (fold-steps, reload-place, view-switch) and this one all passed on its solo rerun (load1 about 127).
+- Recurred in the `#2483` labels-redraw-drops-focus owner gate (head bf279a39 on main e278c885, 2026-11-28 1:46-2:14 PM ET, load1 about 270-310; step log kept: `~/.local/state/agent-utils/gate-logs/1795891035335672869-29d79a7a/vibe-talk.check.search-typing-stays-browser.log`), two desk cases, every other case within limits:
+  - `light-desk-nokeyboard-big-foot-slow`, frame 8 (query `ne`, no key since frame 5): the row being read (message 392) moved +87.00 px (limit 0.5). The digest: the list grew 509 px (height 2984 -> 3493) and `scrollTop` followed by the same 509 px (2234 -> 2743), while the room past the list's foot (`below`) fell 171 px (446.9 -> 275.9) and the reading row handed over to 388; `logTop` (205.1), `padTop` and `padBottom` (0) did not change. So rows arrived in one frame partly below the row being read while the scroll compensated as if all of them stood above it: the place-keeping, not content above the list, on this occurrence.
+  - `light-desk-nokeyboard-big-mid-slow`, frame 9 (query `ne`): the row being read (258) "went with no key typed".
+  - Not `#2483` (it changes only the Labels drop-down's redraw, which this walk never opens): the walk passed 3/3 on bf279a39 and 3/3 on main e278c885, run in pairs at load1 235-291 (66 of 66 cases each, worst 0.41 px; these two cases 0.31 px every run).
