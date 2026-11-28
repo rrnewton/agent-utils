@@ -7828,6 +7828,37 @@ def _mutation_locks(
     shared: bool = False,
     release_config_after_check: bool = False,
 ) -> Iterator[None]:
+    with _mutation_locks_unmarked(
+        config,
+        wait_seconds,
+        deadline=deadline,
+        shared=shared,
+        release_config_after_check=release_config_after_check,
+    ):
+        token = _MUTATION_LOCKS_HELD.set(True) if not shared else None
+        try:
+            yield
+        finally:
+            if token is not None:
+                _MUTATION_LOCKS_HELD.reset(token)
+
+
+#: True while this context holds the exclusive mutation locks (#2392 seat B1:
+#: a unit-proof hold is released only there).
+_MUTATION_LOCKS_HELD: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "wrkslots_mutation_locks_held", default=False
+)
+
+
+@contextlib.contextmanager
+def _mutation_locks_unmarked(
+    config: Config,
+    wait_seconds: float,
+    *,
+    deadline: float | None = None,
+    shared: bool = False,
+    release_config_after_check: bool = False,
+) -> Iterator[None]:
     lock_budget = _ACTIVE_REMOVE_LOCK_BUDGET.get()
     if lock_budget is not None and deadline is None:
         deadline = time.monotonic() + lock_budget.remaining()
@@ -68881,21 +68912,48 @@ def _place_unit_proof_hold(config: Config, record: ActiveRecord) -> None:
     )
 
 
-def _release_unit_proof_hold(config: Config, machine: str, slot: str, generation: int) -> None:
-    """Release the teardown's own hold once its finish journal is gone (never any other hold).
+def _release_unit_proof_hold(
+    config: Config, machine: str, slot: str, generation: int, *, owner: bool = False
+) -> bool:
+    """Release exactly slot ``slot`` generation ``generation``'s unit-proof hold; True if released.
 
-    Called at the END of a command (completion, a unit-proof remove, a
-    recover), never by the journal-clear step: a refused recovery's rollback
-    clears the journal and a refusal recorder can write it back afterwards
-    (#2392 slice exploration), so only a journal still absent at the end
-    lets the hold go.
+    #2392 seat B1. Only UNDER the exclusive mutation locks, which the
+    teardown also holds while it publishes the hold and then its journal,
+    so no release can fall between the two. It releases only when that
+    slot has no finish journal AND the transaction is over:
+    - the archive records exactly that slot generation (it completed), or
+    - ``owner``: the caller is the command running that transaction (the
+      teardown, or the recover that resumed it) and the slot's active row is
+      still that generation, so its refusal kept or rolled back everything.
+    Anything else keeps the hold (the safe side): an unrelated command never
+    releases another transaction's hold, and an in-flight one has a journal.
+    Still at the END of its command: a refusal recorder may write a journal
+    back after a rollback cleared it.
     """
 
+    if not _MUTATION_LOCKS_HELD.get():
+        raise StateError(
+            f"internal: the unit-proof hold of {slot} generation {generation} may be "
+            "released only under the mutation locks; it was kept"
+        )
     if _finish_journal_path(config, slot, machine).exists():
-        return
+        return False
     hold = _load_hold(config, slot, machine)
     if hold is None or hold.get("reason") != _unit_proof_hold_reason(generation):
-        return
+        return False
+    archived = any(
+        item.get("slot") == slot
+        and item.get("generation") == generation
+        and item.get("machine") == machine
+        for item in _load_archive(config, require_repository=False).records
+    )
+    if not archived:
+        if not owner:
+            return False
+        state = _load_active(config, require_repository=False)
+        current = next((item for item in state.slots if item.slot == slot), None)
+        if current is None or current.generation != generation:
+            return False
     _ensure_event_log(config, machine)
     _write_event_file(
         config, machine, "slot-hold-released", {"slot": slot, "generation": generation}
@@ -68903,6 +68961,7 @@ def _release_unit_proof_hold(config: Config, machine: str, slot: str, generation
     path = _hold_path(config, slot, machine)
     if path.exists() or path.is_symlink():
         _remove_control_file(path)
+    return True
 
 
 def _finish_journal_payload(
@@ -73286,7 +73345,8 @@ def _finish_state_update(
         )
     _remove_handoff_sidecar_after_archive(config, record)
     _clear_journal(config, journal, journal_path=journal_path)
-    # #2392 P1-1: the teardown's own hold goes only once its journal is gone.
+    # #2392 P1-1 / seat B1: the teardown's own hold goes once its journal is
+    # gone and its archive row is written, under the locks held here.
     _release_unit_proof_hold(config, record.machine, record.slot, record.generation)
 
 
@@ -77776,7 +77836,12 @@ def _remove_validate_batch(
                     )
                     # A refused teardown whose rollback cleared its journal
                     # gives its hold back; with a journal left it stays.
-                    _release_unit_proof_hold(config, config.machine, slot, generation)
+                    # Under the locks, as this item's owner (seat B1).
+                    with contextlib.suppress(Refusal, StateError, OSError):
+                        with _mutation_locks(config, args.wait_lock):
+                            _release_unit_proof_hold(
+                                config, config.machine, slot, generation, owner=True
+                            )
                 same_uid_census_count += int(
                     private_cleanup.same_uid_census_performed
                 )
@@ -83714,6 +83779,10 @@ def _recover_finish_resume(
         if recovery_unit_proof:
             # #2392 seat B2: before any recovery fence, census or deletion.
             _assert_unit_proof_representation(record)
+            resumed = _RESUMED_UNIT_PROOF_FINISHES.get()
+            if resumed is not None:
+                # This recover now owns that transaction (seat B1).
+                resumed.append((record.slot, record.generation))
         if recovery_unit_proof and private_identity is None:
             raise Refusal(
                 f"removal-policy: {path.name} is a unit-proof teardown without its "
@@ -105572,36 +105641,57 @@ def _cmd_recover_with_policy(
             bool(getattr(args, "discard_rescue_ref_history", False)),
         )
     )
+    resumed_token = _RESUMED_UNIT_PROOF_FINISHES.set([])
     try:
         return _cmd_recover(
             args, ownerless_batch_cleanup=ownerless_batch_cleanup, emit=emit
         )
     finally:
         _PRIVATE_HISTORY_SCAN_POLICY.reset(token)
-        _release_finished_unit_proof_holds(args)
+        resumed = tuple(_RESUMED_UNIT_PROOF_FINISHES.get() or ())
+        _RESUMED_UNIT_PROOF_FINISHES.reset(resumed_token)
+        _release_finished_unit_proof_holds(args, resumed)
 
 
-def _release_finished_unit_proof_holds(args: argparse.Namespace) -> None:
-    """After a recover: give back every unit-proof hold whose finish journal is gone (#2392).
+#: The (slot, generation) unit-proof finishes THIS recover resumed: it is
+#: their transactions' owner for the end-of-command hold release (seat B1).
+_RESUMED_UNIT_PROOF_FINISHES: contextvars.ContextVar[list[tuple[str, int]] | None] = (
+    contextvars.ContextVar("wrkslots_resumed_unit_proof_finishes", default=None)
+)
+
+
+def _release_finished_unit_proof_holds(
+    args: argparse.Namespace, resumed: Sequence[tuple[str, int]] = ()
+) -> None:
+    """After a recover: give back the unit-proof holds whose transactions are over (#2392).
 
     Runs at the very end, after any refusal recorder could have written a
-    journal back; best effort (a failure keeps the hold, the safe side).
+    journal back, UNDER the mutation locks (seat B1), and releases through
+    :func:`_release_unit_proof_hold` only: a hold whose slot generation is
+    archived with no journal left, or one of the finishes this recover
+    resumed itself (``resumed``) whose refusal kept its row. Best effort: a
+    failure, including busy locks, keeps the hold (the safe side).
     """
 
     try:
         config = _load_config(args.project_root, args.machine)
-        events = _load_events(config, config.machine)
-        slots = {
-            str(payload.get("slot"))
-            for event in events
-            if event.get("kind") == "slot-held"
-            and isinstance(payload := event.get("payload"), Mapping)
-            and isinstance(payload.get("slot"), str)
-        }
-        for slot, hold in _holds_from_events(events, config.machine, slots).items():
-            match = _UNIT_PROOF_HOLD_REASON.fullmatch(str(hold.get("reason", "")))
-            if match is not None:
-                _release_unit_proof_hold(config, config.machine, slot, int(match.group(1)))
+        with _mutation_locks(config, getattr(args, "wait_lock", 0.0)):
+            events = _load_events(config, config.machine)
+            slots = {
+                str(payload.get("slot"))
+                for event in events
+                if event.get("kind") == "slot-held"
+                and isinstance(payload := event.get("payload"), Mapping)
+                and isinstance(payload.get("slot"), str)
+            }
+            for slot, hold in _holds_from_events(events, config.machine, slots).items():
+                match = _UNIT_PROOF_HOLD_REASON.fullmatch(str(hold.get("reason", "")))
+                if match is not None:
+                    generation = int(match.group(1))
+                    _release_unit_proof_hold(
+                        config, config.machine, slot, generation,
+                        owner=(slot, generation) in resumed,
+                    )
     except (Refusal, StateError, OSError):
         return
 

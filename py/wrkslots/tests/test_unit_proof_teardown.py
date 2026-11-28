@@ -14,6 +14,7 @@ import ast
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 import types
@@ -1347,3 +1348,133 @@ def test_b4_recovery_echoes_the_processes_it_accepted_on_every_outcome(
         "unreadable=4242:systemd:/usr/lib/systemd/systemd policy_accept=systemd"
     ]
     assert "load1=" not in lines[0] and "kill" not in lines[0]
+
+
+# ------------------------------------------------ #2392 seat B1: hold release
+
+
+def _hold_registry_locks_in_another_process(project: Path) -> subprocess.Popen[str]:
+    code = "\n".join(
+        (
+            "import sys, time",
+            "from pathlib import Path",
+            f"sys.path.insert(0, {str(t.PY_ROOT)!r})",
+            "from wrkslots import cli as wrkslots",
+            f"subject = Path({str(t.control_directory(project) / 'ACTIVE')!r})",
+            "with wrkslots._locked(subject, exclusive=True, wait_seconds=0):",
+            "    print('locked', flush=True)",
+            "    time.sleep(3600)",
+        )
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", code], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    assert holder.stdout is not None
+    assert holder.stdout.readline().strip() == "locked"
+    return holder
+
+
+def test_b1_an_unrelated_recover_never_releases_a_hold_published_before_its_journal(
+    tmp_path: Path,
+) -> None:
+    """The hold-before-journal boundary (teardown A interrupted after its hold, before its
+    journal): an unrelated recover's end-of-command sweep keeps A's hold, because A's
+    slot generation is neither archived nor a transaction that recover resumed. (2951f89e
+    released it here: no journal was all its sweep checked.) Only an operator's unhold,
+    which needs no flag without a journal, gives it back."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    interrupted = t.raw_command_with_census_authority_stub(
+        project, "remove", "val1", "--validate-complete", "--unit-proof",
+        "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", env={"WRKSLOTS_TEST_INTERRUPT": "after-unit-proof-hold"},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    assert not list(t.control_directory(project).glob("FINISH.*val1.journal"))
+    assert _held(project)
+    t.raw_command_with_census_authority_stub(
+        project, "recover", "--coordinator-authorized", "--coordinator-pid", str(os.getpid())
+    )
+    assert _held(project)  # kept by the unrelated recover
+    assert t.raw_command(project, "unhold", "val1").returncode == 0
+    assert not _held(project)
+
+
+def test_b1_the_sweep_releases_only_under_the_locks_and_only_as_its_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The end-of-recover sweep takes the mutation locks: while another process holds
+    them it releases nothing (busy keeps the hold). Under the locks it releases a
+    journal-less hold only for a transaction it resumed itself whose row is still that
+    generation, never another's; the helper itself refuses outside the locks."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    interrupted = t.raw_command_with_census_authority_stub(
+        project, "remove", "val1", "--validate-complete", "--unit-proof",
+        "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", env={"WRKSLOTS_TEST_INTERRUPT": "after-unit-proof-hold"},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    config = wrkslots._load_config(str(project), "testhost")
+    with pytest.raises(wrkslots.StateError, match="only under the mutation locks"):
+        wrkslots._release_unit_proof_hold(config, "testhost", "val1", 1, owner=True)
+    args = argparse.Namespace(project_root=str(project), machine="testhost", wait_lock=0.0)
+    holder = _hold_registry_locks_in_another_process(project)
+    try:
+        wrkslots._release_finished_unit_proof_holds(args, (("val1", 1),))
+    finally:
+        t.terminate_process(holder)
+    assert _held(project)  # the locks were busy: nothing was released
+    wrkslots._release_finished_unit_proof_holds(args, ())  # not its transaction
+    assert _held(project)
+    wrkslots._release_finished_unit_proof_holds(args, (("val1", 2),))  # another generation
+    assert _held(project)
+    wrkslots._release_finished_unit_proof_holds(args, (("val1", 1),))  # its own, row kept
+    assert not _held(project)
+
+
+def test_b1_the_teardown_publishes_hold_and_journal_inside_one_lock_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No locked sweep can fall between the hold and the journal: the teardown places
+    the hold and writes its journal while it holds the mutation locks, in one scope."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    seen: list[tuple[str, bool]] = []
+    place = wrkslots._place_unit_proof_hold
+    write = wrkslots._write_journal
+
+    def placing(config: wrkslots.Config, record: wrkslots.ActiveRecord) -> None:
+        seen.append(("hold", wrkslots._MUTATION_LOCKS_HELD.get()))
+        place(config, record)
+
+    def writing(*args: object, **kwargs: object) -> None:
+        if seen and seen[-1][0] == "hold":
+            seen.append(("journal", wrkslots._MUTATION_LOCKS_HELD.get()))
+        write(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots, "_place_unit_proof_hold", placing)
+    monkeypatch.setattr(wrkslots, "_write_journal", writing)
+    held_paths: list[int] = []
+    real_release = wrkslots._mutation_locks_unmarked
+
+    def counting(*args: object, **kwargs: object) -> object:
+        held_paths.append(len(seen))
+        return real_release(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots, "_mutation_locks_unmarked", counting)
+    _in_process_recovery_stubs(monkeypatch)
+    wrkslots.main(
+        ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
+         "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+         "--expected-generation", "1"]
+    )
+    assert seen[:2] == [("hold", True), ("journal", True)]
+    # No lock scope was entered (or left and re-entered) between the two.
+    assert all(count != 1 for count in held_paths)
