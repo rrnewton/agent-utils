@@ -1,12 +1,12 @@
 ---
 title: 'wrkslots-eden-finish-shared-store: Eden finish accounting counts every draft in a shared backing repo'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-11-21T13:05:00-05:00
-updated_at: 2026-11-21T13:05:00-05:00
+updated_at: 2026-11-28T17:56:22-05:00
 ---
 
 # Description
@@ -34,3 +34,7 @@ Residual and why it is safe: a stack built and abandoned wholly between touchpoi
 [mu-edenacct] Design note after the third cold review (00b3500e, DO NOT LAND). Author scoping is dropped entirely: Sapling takes the commit author from SL_USER, HGUSER, -u or --config before ui.username, so no author reading can scope this slot's drafts. The scope rule becomes attribution, not authorship: candidates at finish are every draft in the store (hidden included) that is in no slot's ledger — not this slot's ledger, not any sibling slot's ledger read from the active registry, and not a visible successor of any of those — minus this slot's disowned. Anything unattributable refuses until judged with capture-drafts (--include, --disown, or the shown-listing blanket); it never passes silently. The slot-creation date no longer filters candidates out; it only marks listed candidates as possibly this slot's (dated at or after creation) versus older, so backdated or imported own drafts still refuse (documented residual from S5 is thereby closed for unattributed drafts). Sibling subtraction shrinks the busy-store blanket: drafts a sibling recorded are never listed. last_error clears only on a full judgement (every listed candidate decided), and the remove recheck honours last_error and judges candidates dated after the handoff. A --rebuild refuses when a recorded node left the stack unjudged mid-capture instead of auto-disowning it. Hidden-draft refusal text offers capture-drafts --disown and warns that sl unhide mutates the shared store. Every sl error refuses; the Eden runner gains a timeout so a hung sl fails closed promptly instead of hanging. No new persisted fields: sibling ledgers are read, never written, in their existing schema-1 format.
 
 [mu-edenacct] Cold-review follow-up. Polluted ledgers (foreign nodes recorded by the old journal expansion) are cleaned by a re-judging `capture-drafts --rebuild`: recorded nodes the operator does not re-include leave the own set as audit-recorded disowns, and an explicitly named recorded hidden node is disownable; attribution only, the store commit is never touched, and the ledger format is unchanged so existing slots use it as-is. The unreadable-ledger rebuild no longer reads the journal at all. Busy-store measure (deterministic fake, 21 checkouts x 5 drafts under one identity): a finish lists 105 foreign same-identity candidates plus the slot's own moved-off draft once; one shown listing with `--none-of-these-are-mine` (plus `--include` for the slot's own) bulk-disowns all 105, each recorded per node, and later finishes list only drafts created since. The shared-bookmark-as-open question is filed separately as #2072.
+
+## Resolution
+
+[watermelon-full-preview] Landed on `github/main` as f810b02d. Eden finish accounting is scoped to the finishing slot by ledger attribution rather than store-wide draft counting or author matching: only drafts recorded for that checkout, their successors, and explicitly judged candidates can block finish; sibling-recorded drafts are marked for per-node judgement and never silently hide this slot's work. The per-checkout draft ledger remains schema 1 with unchanged persisted keys, so older readers remain compatible. Follow-up work is split to #2183 wrkslots-remove-eden-lock-free-preparation and #2186 wrkslots-eden-accounting-review6-followups.
