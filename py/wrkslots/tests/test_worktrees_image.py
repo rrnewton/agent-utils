@@ -1106,7 +1106,7 @@ def _bind_worker(control: str, mount_dir: str, slots_dir: str, slot: str, rounds
     """One concurrent writer: fake mounts, real record file and flock."""
 
     def fake_run(
-        argv: list[str], *, sudo: bool = False
+        argv: list[str], *, sudo: bool = False, timeout: float | None = None
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(argv, 0, "", "")
 
