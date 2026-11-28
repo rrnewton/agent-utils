@@ -811,14 +811,23 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
    * The row a redraw put back for the held message `id`, re-found in the list as drawn now: the row
    * itself, or the line of the read run it joined (`shownRowFor`). `#2507` guard (a): a row the page's own
    * filter hides has no box, and its top reads as 0 — holding it moved the list by the old row's whole
-   * top — so the next row drawn below it is held instead. Null when nothing stands for it.
+   * top — so the next message row drawn below it is held instead: a message's, never a placed seam's,
+   * which the placement that follows takes away, and which no id re-finds. Null when nothing stands.
    */
   function refoundAnchor(id: string): Element | null {
-    const refound = [...visibleList().children].find((one) => one.getAttribute("data-id") === id);
+    const kids = [...visibleList().children];
+    const refound = kids.find((one) => one.getAttribute("data-id") === id);
     if (!refound) return null;
     const shown = (shownRowFor(refound) || refound) as Element;
     const box = shown.getBoundingClientRect();
-    return box.bottom > box.top ? shown : nextDrawnRow(shown);
+    if (box.bottom > box.top) return shown;
+    for (let at = kids.indexOf(shown) + 1; at < kids.length; at += 1) {
+      const next = kids[at] as Element;
+      if (next.getAttribute("data-id") === null || next.getAttribute("data-read-run") === "member") continue;
+      const below = next.getBoundingClientRect();
+      if (below.bottom > below.top) return next;
+    }
+    return null;
   }
 
   /** Hold `anchor` at `targetTop` in `area` across `mutate`, the selection kept as in `preservingScroll`. */

@@ -456,7 +456,7 @@ SEAM_IDS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-hit
 STANDING_CARDS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-server-hit="card"]')]
   .filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0).map((li) => li.getAttribute('data-id'))"""
 
-# A standing far card in the screen's middle band, one of `prefer` where one stands, and the move that puts it
+# A standing far card whose top is on screen below the search bar, one of `prefer` where one stands, and the move that puts it
 # across the list's top edge with its own seam clear of the search bar and its chips floating over the
 # list's head (`#search-float` and the bucket chip row under it, `#search-bucket-row`): its bottom 4 px
 # below them, or 4 px across the edge if that is lower. Answers [id, dy] or null.
@@ -467,7 +467,7 @@ EDGE_PICK_JS = """(prefer) => { const a = document.getElementById('scroll-area')
   const cards = [...document.querySelectorAll('#discord-log > li[data-server-hit="card"]')]
     .filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0)
     .map((li) => { const r = li.getBoundingClientRect(); return { id: li.getAttribute('data-id'), top: r.top, h: r.bottom - r.top }; })
-    .filter((one) => one.top > clear + 8 && one.top + one.h < foot - 40);
+    .filter((one) => one.top > clear + 8 && one.top < foot - 60);
   const chosen = cards.find((one) => prefer.includes(one.id)) || cards[0];
   if (!chosen) return null; const wanted = Math.min(b.top - 4, clear + 4 - chosen.h);
   return [chosen.id, chosen.top - wanted]; }"""
