@@ -1019,6 +1019,8 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         now_below = page.evaluate(ANY_TOP_JS, below[0])
                         moved = abs(float(now_below) - float(below[1])) if now_below is not None else float("inf")
                         what = f"the row below it ({below[0]})"
+                    print(f"{label}: {scene}: the growth of {target} at the list's top edge moved {what} {moved:.2f} px "
+                          f"(its card {'one the filter hides' if target in filtered_out else 'one the filter passes'})", flush=True)
                     check(rule_370(moved), f"{label}: the growth of {target} at the list's top edge moved {what} {moved:.2f} px "
                           f"(its card {'one the filter hides' if target in filtered_out else 'one the filter passes'})")
                     check(chip_before.startswith(f"{len(wanted_ids)} "),
