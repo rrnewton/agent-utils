@@ -8,7 +8,7 @@ labels:
 - local-ci-hub
 - rust-primary
 created_at: 2026-11-28T12:02:00-05:00
-updated_at: 2026-11-28T12:02:00-05:00
+updated_at: 2026-11-28T16:43:00-05:00
 ---
 
 # Description
@@ -38,3 +38,5 @@ The consumer has since defined ONE full-validation predicate as the single seat 
 # Notes
 
 Slice S2 of the #1365 campaign; number pre-assigned by the coordinator (2026-11-28). The predicate portion is sequenced first inside the slice because #2469 (time-green form A) depends on it.
+
+Known difference (2026-11-28): `ledger qualified-rows` cannot yet evaluate the authority's admission floor-evidence clause (the admission clause family is a documented skip in the verdict module). Per the consumer lead's direction the view fails closed meanwhile: a row carrying `admission_floor_evidence` is refused by name (`admission-floor-evidence-unevaluated`) and never listed, so the view never names a row the authority's check would refuse. The difference closes when the admission clause family lands later in this slice's predicate completion.

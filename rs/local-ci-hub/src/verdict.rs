@@ -559,10 +559,18 @@ pub fn event_time_micros(row: &PyValue) -> Option<i64> {
 /// view: a HARD green (derived class, label never trusted), built by
 /// the policy builder, `result == "pass"`, a positive executed test
 /// count, complete gate accounting, and a parseable event time.
-/// This is a measurement population, not a landing verdict; the
-/// admission clause family stays skipped exactly as documented at
-/// the module level.
+/// This is a measurement population, not a landing verdict.
+///
+/// Admission floor evidence is the one clause this view cannot
+/// evaluate yet (the admission family is still a documented skip):
+/// a row carrying it is refused by name
+/// (`admission-floor-evidence-unevaluated`) and never listed,
+/// failing closed until the admission clauses land — a gating view
+/// must never list a row the authority's check would refuse.
 pub fn is_qualified_measurement(row: &PyValue, policy: &Policy) -> bool {
+    if present(row, "admission_floor_evidence").is_some() {
+        return false;
+    }
     derive_green_class(row).as_deref() == Some("hard")
         && builder_ok(row, policy)
         && str_of(row, "result") == Some("pass")
@@ -1226,6 +1234,21 @@ mod tests {
         );
         let outcome = assess(&[timed_out, happy()], SHA, &Policy::default());
         assert_eq!(outcome.verdict, Verdict::NotQualified);
+    }
+
+    #[test]
+    fn admission_floor_evidence_unevaluated_refuses() {
+        // A row the authority's admission clause would judge is
+        // refused by name here until that clause lands: never listed.
+        let row = set(
+            &happy(),
+            "admission_floor_evidence",
+            PyValue::Object(vec![("kind".to_owned(), s("floor"))]),
+        );
+        assert!(!is_qualified_measurement(&row, &Policy::default()));
+        // An explicit null is absence, not a claim: still measured.
+        let row = set(&happy(), "admission_floor_evidence", PyValue::Null);
+        assert!(is_qualified_measurement(&row, &Policy::default()));
     }
 
     #[test]
