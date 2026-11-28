@@ -2560,7 +2560,9 @@ def _wait_gone(pid: int, seconds: float = 30.0) -> bool:
     while time.monotonic() < deadline:
         try:
             state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # ESRCH: the entry was opened while the process was being reaped
+            # (the gate's d0f1cc05 run read it so); it is gone either way.
             return True
         if state in ("Z", "X"):
             return True

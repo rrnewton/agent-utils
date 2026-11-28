@@ -3969,11 +3969,13 @@ def test_relocating_an_unrecorded_mount_records_only_its_own_slot(
             "keep": worktreesimage.BindRecord(subvolume="keep"),
         },
     )
-    relocated: list[tuple[str, Path, Path]] = []
+    relocated: list[tuple[str, Path, Path, bool]] = []
     monkeypatch.setattr(
         worktreesimage,
         "relocate_bind",
-        lambda control_, mount_dir_, slot, src, dst: relocated.append((slot, src, dst)),
+        lambda control_, mount_dir_, slot, src, dst, *, once=False: relocated.append(
+            (slot, src, dst, once)
+        ),
     )
     monkeypatch.setattr(cli, "_refresh_owned_mounts", lambda config_: None)
 
@@ -3996,7 +3998,7 @@ def test_relocating_an_unrecorded_mount_records_only_its_own_slot(
     records = worktreesimage.load_bind_records(control)
     assert set(records) == {"keep", "s10", "v1"}
     assert records["v1"] == worktreesimage.BindRecord(subvolume="v1", target=str(source))
-    assert relocated == [("v1", source, fenced)]
+    assert relocated == [("v1", source, fenced, False)]  # outside unit-proof: not one-shot
 
 
 def test_a_failed_layout_switch_puts_back_only_the_records_it_dropped(
