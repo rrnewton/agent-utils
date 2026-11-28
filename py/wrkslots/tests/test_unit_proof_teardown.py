@@ -368,6 +368,44 @@ def test_unit_proof_retires_with_one_unmount_one_scan_one_delete(
     assert isinstance(report["unmount_seconds"], float)
 
 
+def test_unit_proof_subvolume_delete_is_the_only_deleter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#2392 (seat F1/F2, lead-014 D3/C10): after the whole-subvolume delete the
+    unit-proof path runs no `git worktree prune` (repository-wide) and deletes no
+    branch; the registration and the branch stay and are reported pending."""
+
+    state, calls = _unit_proof_stubs(monkeypatch, tmp_path)
+    fenced = cast(Path, state["fenced"])
+    vcs = state["vcs"]
+    monkeypatch.setattr(
+        type(vcs), "listed_worktrees", lambda _self, _repo: {(fenced / "checkout").absolute()}
+    )
+    report: dict[str, object] = {}
+    assert _run(state, tmp_path, report) is True
+    assert not [c for c in calls if "prune" in c], calls
+    assert not [c for c in calls if c.startswith("delete-branch")], calls
+    assert report["registration_pending"] == 1 and report["branch_pending"] == 1
+    err = capsys.readouterr().err
+    assert f"registration-pending: {tmp_path / 'repo'} {fenced / 'checkout'}" in err
+    assert "branch-pending:" in err and "validate/slot01" in err
+    line = wrkslots._unit_proof_line({"slot": "slot01", "result": "retired", **report})
+    assert "registration_pending=1 branch_pending=1" in line
+
+
+def test_unit_proof_keeps_the_state_home(tmp_path: Path) -> None:
+    """#2392 (seat F1): the post-removal state-home rmtree never runs on the
+    unit-proof path (the source pins it to the non-unit-proof branch)."""
+
+    import inspect
+
+    source = inspect.getsource(wrkslots._finish_removal_tail)
+    keep = source.index("unit_proof_cleanup.unit_proof")
+    reclaim = source.index("_reclaim_slot_state_home(")
+    assert keep < reclaim
+    assert source[keep:reclaim].count("else:") == 1
+
+
 def test_unit_proof_ebusy_refuses_by_name_and_deletes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

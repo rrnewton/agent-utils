@@ -71634,6 +71634,47 @@ def _validate_subvolume_delete_first(
     if bind_slot is not None:
         fenced_slot.rmdir()
     _interrupt_for_test("after-validate-subvolume-delete")
+    if unit_proof is not None:
+        # #2392 (seat F1/F2; lead-014's D3/C10 decisions): the whole-subvolume
+        # delete above is the unit-proof path's ONLY deleter. No `git worktree
+        # prune` (it is repository-wide) and no branch deletion: each
+        # checkout's registrations and its branch stay in Git and are
+        # reported pending, for Git's own prune policy or a later explicit
+        # cleanup.
+        registration_pending = 0
+        branch_pending = 0
+        for checkout in moved_checkouts:
+            _relative, repository = _stored_repository_path(config, checkout.repository)
+            moved_path = moved_paths[checkout.name]
+            canonical = _stored_path(config, checkout.path, "checkout path")
+            for registering in dict.fromkeys(
+                [repository, *registration_repositories[checkout.name]]
+            ):
+                listed = vcs.listed_worktrees(registering)
+                for path in dict.fromkeys((moved_path.absolute(), canonical.absolute())):
+                    if path in listed:
+                        registration_pending += 1
+                        print(
+                            f"wrkslots: registration-pending: {registering} {path} "
+                            f"(checkout {checkout.name} of validate slot {record.slot}; "
+                            "the unit-proof teardown runs no git worktree prune)",
+                            file=sys.stderr,
+                        )
+            if checkout.branch:
+                branch_pending += 1
+                print(
+                    f"wrkslots: branch-pending: {repository} {checkout.branch} (the "
+                    "unit-proof teardown deletes no branch)",
+                    file=sys.stderr,
+                )
+            removed.add(checkout.name)
+            removing.discard(checkout.name)
+        report["registration_pending"] = registration_pending
+        report["branch_pending"] = branch_pending
+        journal["removed"] = sorted(removed)
+        journal["removing"] = sorted(removing)
+        _write_journal(config, journal, journal_path=journal_path)
+        return True
     for checkout in moved_checkouts:
         _relative, repository = _stored_repository_path(config, checkout.repository)
         repositories = registration_repositories[checkout.name]
@@ -72808,6 +72849,12 @@ def _assert_physical_slot_removed(
         )
         listed = vcs.listed_worktrees(repository)
         if path.absolute() in listed or fenced_path.absolute() in listed:
+            if record.slot_type == "validate":
+                # #2392: the physical checkout is gone (checked above). The
+                # unit-proof teardown keeps the registration on purpose (no
+                # repository-wide prune) and reported it registration-pending;
+                # the other validate paths remove it before this point.
+                continue
             raise Refusal(
                 f"cannot archive slot {record.slot}: Git still registers checkout {checkout.name}"
             )
@@ -76334,9 +76381,23 @@ def _finish_removal_tail(
         agent_batch.nested_git_evidence[:] = [
             dict(item) for item in finish_context.nested_git_evidence
         ]
-    state_home_reclaimed = _reclaim_slot_state_home(
-        config, record.slot_type, record.slot
-    )
+    unit_proof_cleanup = None if finish_context is None else finish_context.private_cleanup
+    if unit_proof_cleanup is not None and unit_proof_cleanup.unit_proof:
+        # #2392 (seat F1): the unit-proof teardown deletes nothing outside the
+        # slot subvolume; a slot-state home is kept and reported.
+        state_home_reclaimed = False
+        home = _slot_state_home(config, record.slot_type, record.slot)
+        if home.exists() or home.is_symlink():
+            unit_proof_cleanup.unit_proof_report["state_home"] = "kept"
+            print(
+                f"wrkslots: state-home-kept: {home} (the unit-proof teardown deletes "
+                "nothing outside the slot subvolume)",
+                file=sys.stderr,
+            )
+    else:
+        state_home_reclaimed = _reclaim_slot_state_home(
+            config, record.slot_type, record.slot
+        )
     if emit:
         print(f"removed and archived slot={record.slot} generation={record.generation}")
         if state_home_reclaimed:
@@ -77477,6 +77538,9 @@ def _unit_proof_line(report: Mapping[str, object]) -> str:
         ),
         ("delete_s", report.get("delete_seconds")),
         ("referenced_bytes", report.get("referenced_bytes")),
+        ("registration_pending", report.get("registration_pending")),
+        ("branch_pending", report.get("branch_pending")),
+        ("state_home", report.get("state_home")),
         ("remove_s", report.get("remove_seconds")),
         ("attempts", report.get("attempts")),
     ]
