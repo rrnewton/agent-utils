@@ -92,7 +92,7 @@ EXEC_OPERATIONS = frozenset({"unmount", "mount", "delete", "qgroup", "helper"})
 #: ... and supervised functions (call ops; "sleep", "stall" and "bytes" exist
 #: for the supervisor's own tests).
 CALL_OPERATIONS = frozenset(
-    {"kill", "scan", "mountinfo", "alive", "du", "inventory", "sleep", "stall", "bytes"}
+    {"kill", "mountinfo", "alive", "du", "inventory", "sleep", "stall", "bytes"}
 )
 OPERATIONS = EXEC_OPERATIONS | CALL_OPERATIONS
 #: Helpers that can change state, the cgroup kill included (#2392 seat R2).
@@ -104,7 +104,7 @@ MUTATING_OPERATIONS = frozenset({"unmount", "mount", "delete", "helper", "kill"}
 #: nothing, so it only taints the scope. With MUTATING_OPERATIONS this is
 #: an exact partition of OPERATIONS (a test checks it).
 READ_ONLY_OPERATIONS = frozenset(
-    {"qgroup", "scan", "mountinfo", "alive", "du", "inventory", "sleep", "stall", "bytes"}
+    {"qgroup", "mountinfo", "alive", "du", "inventory", "sleep", "stall", "bytes"}
 )
 #: How a bootstrap's argv carries its launch token (one element).
 LAUNCH_PREFIX = "--launch="
@@ -815,19 +815,6 @@ def _op_kill(payload: dict[str, object]) -> object:
     return {"state": kill.state, "seconds": kill.seconds}
 
 
-def _op_scan(payload: dict[str, object]) -> object:
-    from wrkslots import unitproof
-
-    epoch = payload.get("slot_created_epoch")
-    scan = unitproof.scan_namespaces_for_mount(
-        str(payload["device"]),
-        str(payload["root"]),
-        accept=frozenset(str(item) for item in payload.get("accept", []) or []),  # type: ignore[attr-defined]
-        slot_created_epoch=float(epoch) if isinstance(epoch, (int, float)) else None,
-    )
-    return dataclasses.asdict(scan)
-
-
 #: Test seam: the procfs root the "alive" check reads. Production: /proc.
 _PROC_ROOT = "/proc"
 #: /proc/PID/stat flags bits that make an empty command line harmless: a kernel
@@ -1191,7 +1178,6 @@ def _op_sleep(payload: dict[str, object]) -> object:
 
 _OPS: dict[str, Callable[[dict[str, object]], object]] = {
     "kill": _op_kill,
-    "scan": _op_scan,
     "alive": _op_alive,
     "du": _op_du,
     "inventory": _op_inventory,

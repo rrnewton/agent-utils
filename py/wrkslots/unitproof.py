@@ -20,26 +20,16 @@ cannot reap.
    own answer that some process in the host namespace still has a file,
    directory or root under the checkout; the caller turns it into
    ``checkout-in-use-through-host-path``.
-3. **Scan mount namespaces once.** One ascending pass over the same-UID
-   ``/proc/<pid>/ns/mnt`` links, deduplicated by namespace inode. Each
-   namespace's ``mountinfo`` is read once, vanished processes are ignored,
-   and the pass checks its deadline per entry (its supervisor bounds it in
-   wall time). Any other mount of the checkout's
-   subvolume is ``checkout-mounted-in-another-namespace``, and an exceeded
-   bound is ``namespace-scan-incomplete``. Both delete nothing, and neither
-   triggers a rescan. ``listns(2)`` exists on current kernels, but reading
-   a foreign namespace's mounts (``listmount`` with ``mnt_ns_id``) needs
-   ``CAP_SYS_ADMIN`` over it, and wrkslots runs unprivileged.
-4. **Delete** the subvolume with the existing O(1) privileged
+3. **Delete** the subvolume with the existing O(1) privileged
    ``btrfs subvolume delete`` (a supervised helper with the privileged-command
    timeout: ``delete-timeout``; a timed-out one is abandoned and may still
    complete).
 
-The residual is stated in the user guide. Two cases are out of scope. One is
-a same-UID process that holds the subvolume through the image root's own
-path, which only wrkslots uses. The other is a same-UID process whose
-namespace link cannot be read (non-dumpable daemons such as the user's
-service manager). They are listed in the result, never silently passed.
+There is no namespace pass and no /proc process scan (#2392, the lead 2026-11-28
+5:13 PM ET, under the owner's no-/proc-scans direction). The residual is stated in
+the user guide: a live process OUTSIDE the validation's slice, in ANOTHER mount
+namespace, that uses a private copy of the slot loses its checkout (the kernel
+refuses neither the host's plain unmount nor the subvolume delete for it).
 """
 
 from __future__ import annotations
@@ -62,6 +52,9 @@ from pathlib import Path
 RETIRED = "retired"
 CGROUP_NOT_EMPTY = "cgroup-not-empty"
 CHECKOUT_IN_USE = "checkout-in-use-through-host-path"
+#: The namespace pass's three results: no longer produced since the pass was
+#: dropped (#2392, the lead 2026-11-28 5:13 PM ET); kept because result names
+#: are a stable interface (never renamed or reused).
 MOUNTED_ELSEWHERE = "checkout-mounted-in-another-namespace"
 SCAN_INCOMPLETE = "namespace-scan-incomplete"
 NAMESPACE_UNREADABLE = "namespace-unreadable"
@@ -79,8 +72,7 @@ TEARDOWN_STUCK = "teardown-stuck"
 OUTSIDE_PROOF = "outside-proof-retained"
 #: A supervised step's helper did not finish within its deadline (#2392 seat
 #: B6; told to consumers with the seat diff): the kill step, and the unmount or
-#: any mount operation. The namespace pass and the delete keep their names
-#: (namespace-scan-incomplete, delete-timeout).
+#: any mount operation. The delete keeps its name (delete-timeout).
 KILL_TIMEOUT = "kill-timeout"
 UNMOUNT_TIMEOUT = "unmount-timeout"
 #: Bound on the whole unmount step (each privileged call and mount-table read in it).
@@ -128,95 +120,6 @@ SWEEPABLE_RESULTS = frozenset(
 #: dependency): the reports then show how often the kill was skipped.
 SLICE_ABSENT_NOTE = "slice-absent: kill skipped"
 
-#: Same-UID processes whose namespace link the kernel refuses to show (they
-#: made themselves non-dumpable) are REFUSED by default (#2392 seat F5,
-#: the lead 2026-11-28 4:02 AM ET: option (a)): nothing positively shows that
-#: such a namespace lacks the checkout, and a name alone (``comm``, settable
-#: with prctl PR_SET_NAME) proves nothing. An operator may accept, by name on
-#: the command line, only these processes, and each accepted one must ALSO
-#: sit in its expected cgroup role and have started before the slot was
-#: created; every accepted one is echoed on the result line. Any other
-#: unreadable process is ``namespace-unreadable:<comm>`` and deletes nothing.
-#: An accepted process is an operator-accepted exception within these bounds,
-#: never proved absence (#2392 seat S5).
-ACCEPTABLE_UNREADABLE_ROLES: dict[str, re.Pattern[str]] = {
-    # The user's service manager and its PAM helper: the manager's init.scope.
-    "systemd": re.compile(r"/user@\d+\.service/init\.scope$"),
-    "(sd-pam)": re.compile(r"/user@\d+\.service/init\.scope$"),
-    # A login's privilege-separated sshd: its session scope.
-    "sshd": re.compile(r"/session-[^/]+\.scope$"),
-    "sshd-session": re.compile(r"/session-[^/]+\.scope$"),
-    # gnome-keyring-daemon (its 15-character comm; the lead, 2026-11-28 9:48 AM
-    # ET): a login's session scope (started by PAM), or its own service under
-    # the user manager's app.slice -- the gnome-keyring-daemon unit, or the
-    # D-Bus activation of org.freedesktop.secrets. Like every entry here, this
-    # is an OPERATOR-ACCEPTED exception (#2392 seat S5): the bounds (named on
-    # the command line, this cgroup role, started before the slot was
-    # created, echoed on the result line) narrow it, but they do not prove
-    # that the process's namespace lacks the checkout -- a process older than
-    # the slot can still copy a namespace after the bind exists and make that
-    # copy private. Accepting it is the operator's assumption, not a proof.
-    "gnome-keyring-d": re.compile(
-        r"(?:/session-[^/]+\.scope"
-        r"|/user@\d+\.service/app\.slice/(?:[^/]+\.slice/)*"
-        r"(?:gnome-keyring-daemon\.service|dbus-[^/]*org\.freedesktop\.secrets@\d+\.service))$"
-    ),
-}
-
-
-def _unified_cgroup(pid_dir: Path) -> str | None:
-    """The process's cgroup v2 path (``0::/...``), or None when unreadable."""
-
-    try:
-        text = (pid_dir / "cgroup").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    for line in text.splitlines():
-        if line.startswith("0::"):
-            return line[3:]
-    return None
-
-
-def _start_epoch(pid_dir: Path, proc_root: Path) -> float | None:
-    """The process's start time in epoch seconds (``stat`` field 22 + ``btime``)."""
-
-    try:
-        stat_text = (pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
-        fields = stat_text[stat_text.rindex(")") + 2 :].split()
-        ticks = int(fields[19])
-        btime = next(
-            int(line.split()[1])
-            for line in (proc_root / "stat").read_text(encoding="ascii").splitlines()
-            if line.startswith("btime ")
-        )
-    except (OSError, ValueError, IndexError, StopIteration):
-        return None
-    return btime + ticks / os.sysconf("SC_CLK_TCK")
-
-
-def unreadable_acceptance(
-    pid_dir: Path,
-    comm: str,
-    accept: AbstractSet[str],
-    slot_created_epoch: float | None,
-    proc_root: Path,
-) -> tuple[bool, str]:
-    """``(accepted, cgroup-or-reason)`` for one unreadable process (#2392 F5)."""
-
-    if comm not in accept:
-        return False, "not accepted on the command line"
-    pattern = ACCEPTABLE_UNREADABLE_ROLES.get(comm)
-    if pattern is None:
-        return False, "no cgroup role is known for it"
-    cgroup = _unified_cgroup(pid_dir)
-    if cgroup is None or not pattern.search(cgroup):
-        return False, f"cgroup {cgroup!r} is not its expected role"
-    started = _start_epoch(pid_dir, proc_root)
-    if started is None or slot_created_epoch is None or started >= slot_created_epoch:
-        return False, "it did not provably start before the slot was created"
-    return True, cgroup
-
-
 #: Bound on the wait for an empty slice after ``cgroup.kill``.  SIGKILL is
 #: delivered at once; only a task in uninterruptible sleep (``D``) outlives
 #: it, and that is what ``cgroup-not-empty`` names.
@@ -225,9 +128,6 @@ EMPTY_WAIT_SECONDS = 60.0
 #: not always wake a poller when the service manager removes the cgroup
 #: right after it empties (measured on the 2026-11-27 probes).
 EMPTY_WAIT_BACKSTOP_SECONDS = 0.5
-#: Hard bound on the one namespace pass.  Measured 0.64 s for 5,941
-#: processes, 1,605 same-UID, 141 namespaces at load1 182 (2026-11-27).
-NAMESPACE_SCAN_SECONDS = 10.0
 #: A slot whose sweep fails this many times in a row is ``teardown-stuck``
 #: and left for a person.
 SWEEP_ATTEMPT_LIMIT = 3
@@ -441,256 +341,6 @@ def kill_and_wait_empty(
 
 
 # --------------------------------------------------------------- namespaces
-
-
-def _escape_mountinfo(path: str) -> str:
-    """Escape ``path`` the way the kernel renders mountinfo fields."""
-
-    return (
-        path.replace("\\", "\\134")
-        .replace(" ", "\\040")
-        .replace("\t", "\\011")
-        .replace("\n", "\\012")
-    )
-
-
-@dataclasses.dataclass
-class NamespaceScan:
-    """Outcome of the one namespace pass (step 3)."""
-
-    complete: bool
-    seconds: float
-    processes_seen: int
-    same_uid: int
-    namespaces: int
-    holders: list[str]
-    #: Every same-UID process whose namespace link was refused, as
-    #: ``pid:comm:argv0``; always reported.
-    unreadable: list[str]
-    #: The unreadable processes NOT accepted: ``(pid, comm, why)`` (#2392 F5).
-    unreadable_refused: list[tuple[str, str, str]] = dataclasses.field(default_factory=list)
-    #: Evidence that could not be read for a reason other than exit (#2392
-    #: F5); any entry makes the pass incomplete.
-    unknown: list[str] = dataclasses.field(default_factory=list)
-    #: The unreadable processes the operator accepted, as ``pid:comm:cgroup``.
-    accepted: list[str] = dataclasses.field(default_factory=list)
-
-    def describe(self) -> str:
-        """One line for a refusal: namespaces, processes, time, unreadable PIDs."""
-
-        unknown = f"; unknown evidence: {'; '.join(self.unknown[:8])}" if self.unknown else ""
-        return (
-            f"{self.namespaces} namespaces of {self.same_uid} same-UID processes "
-            f"({self.processes_seen} seen) in {self.seconds:.3f}s; "
-            f"unreadable: {', '.join(self.unreadable) or 'none'}{unknown}"
-        )
-
-
-def _comm_and_argv0(pid_dir: Path) -> tuple[str, str]:
-    try:
-        comm = (pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        comm = "?"
-    try:
-        raw = (pid_dir / "cmdline").read_bytes()
-    except OSError:
-        raw = b""
-    argv0 = raw.split(b"\0", 1)[0].decode("utf-8", errors="replace")
-    return comm, argv0
-
-
-def _matching_mounts(data: bytes, device: bytes, root: bytes) -> list[str]:
-    """Mount points in one ``mountinfo`` text that show ``root`` of ``device``.
-
-    A mount of the subvolume itself or of any directory inside it counts.
-    The byte filter keeps the common case (no match) to one substring
-    search per namespace.
-    """
-
-    if root not in data:
-        return []
-    found: list[str] = []
-    for line in data.split(b"\n"):
-        fields = line.split(b" ", 5)
-        if len(fields) < 5 or fields[2] != device:
-            continue
-        shown = fields[3]
-        if shown == root or shown.startswith(root + b"/"):
-            found.append(fields[4].decode("utf-8", errors="replace"))
-    return found
-
-
-#: Bound on one namespace's mount table (#2392 F4); larger is incomplete.
-MOUNTINFO_BYTES_LIMIT = 64 * 1024 * 1024
-
-
-def _process_gone_or_zombie(pid_dir: Path) -> bool:
-    """True when the process left no namespaces: gone, or a zombie (state Z or X)."""
-
-    try:
-        text = (pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    try:
-        return text[text.rindex(")") + 2 :].split(" ", 1)[0] in {"Z", "X"}
-    except ValueError:
-        return False
-
-
-def scan_namespaces_for_mount(
-    device: str,
-    root: str,
-    *,
-    uid: int | None = None,
-    proc_root: Path = Path("/proc"),
-    bound_seconds: float = NAMESPACE_SCAN_SECONDS,
-    clock: Callable[[], float] = time.monotonic,
-    accept: AbstractSet[str] = frozenset(),
-    slot_created_epoch: float | None = None,
-) -> NamespaceScan:
-    """Step 3: one bounded pass over the same-UID mount namespaces.
-
-    ``device`` is the ``MAJOR:MINOR`` and ``root`` the subvolume path that
-    the checkout's host bind showed (fields 3 and 4 of its mountinfo line).
-    The pass streams /proc, visits each process once, reads each
-    distinct namespace's mount table once (bounded in size), and stops at
-    the bound with ``complete=False``.  It never repeats.
-
-    Unknown evidence is never read as absence (#2392 F5): a process that
-    cannot be inspected for a reason other than having exited, or a
-    namespace whose table could not be read while its process still exists,
-    makes the pass incomplete and is listed in ``unknown``. The deadline is
-    checked once more before a complete result is returned.
-    """
-
-    owner = os.getuid() if uid is None else uid
-    start = clock()
-    device_b = device.encode()
-    root_b = _escape_mountinfo(root).encode("utf-8", errors="surrogateescape")
-    seen_namespaces: set[str] = set()
-    unread_namespaces: dict[str, str] = {}
-    holders: list[str] = []
-    unreadable: list[str] = []
-    refused: list[tuple[str, str, str]] = []
-    accepted: list[str] = []
-    unknown: list[str] = []
-    same_uid = 0
-    visited = 0
-
-    def result(complete: bool) -> NamespaceScan:
-        evidence_unknown = unknown + [
-            f"namespace {namespace} (pid {pid}): mount table unreadable"
-            for namespace, pid in unread_namespaces.items()
-        ]
-        done = complete and not evidence_unknown and clock() - start <= bound_seconds
-        return NamespaceScan(
-            done, round(clock() - start, 3), visited, same_uid,
-            len(seen_namespaces), holders, unreadable, refused, evidence_unknown,
-            accepted,
-        )
-
-    def scan_pid(pid: int) -> None:
-        nonlocal same_uid
-        pid_dir = proc_root / str(pid)
-        try:
-            if os.stat(pid_dir).st_uid != owner:
-                return
-        except FileNotFoundError:
-            return  # exited
-        except OSError as exc:
-            unknown.append(f"pid {pid}: stat {exc.strerror}")
-            return
-        same_uid += 1
-        try:
-            namespace = os.readlink(pid_dir / "ns" / "mnt")
-        except FileNotFoundError:
-            if not _process_gone_or_zombie(pid_dir):
-                unknown.append(f"pid {pid}: no namespace link but not exited")
-            return
-        except PermissionError:
-            comm, argv0 = _comm_and_argv0(pid_dir)
-            unreadable.append(f"{pid}:{comm}:{argv0}")
-            ok, detail = unreadable_acceptance(
-                pid_dir, comm, accept, slot_created_epoch, proc_root
-            )
-            if ok:
-                accepted.append(f"{pid}:{comm}:{detail}")
-            else:
-                refused.append((str(pid), comm, detail))
-            return
-        except OSError as exc:
-            unknown.append(f"pid {pid}: readlink {exc.strerror}")
-            return
-        if namespace in seen_namespaces:
-            return
-        try:
-            with open(pid_dir / "mountinfo", "rb") as handle:
-                data = handle.read(MOUNTINFO_BYTES_LIMIT + 1)
-        except OSError:
-            if _process_gone_or_zombie(pid_dir):
-                return  # exited after its link was read
-            unread_namespaces.setdefault(namespace, str(pid))
-            return
-        if len(data) > MOUNTINFO_BYTES_LIMIT:
-            unknown.append(f"namespace {namespace} (pid {pid}): mount table over its size bound")
-            return
-        seen_namespaces.add(namespace)
-        unread_namespaces.pop(namespace, None)
-        for mount_point in _matching_mounts(data, device_b, root_b):
-            holders.append(f"{namespace} (pid {pid}) at {mount_point}")
-
-    # #2392 seat F4: /proc is streamed and the deadline checked per entry,
-    # never after listing (and sorting) every PID first. A blocking read of
-    # one process's files is not interruptible: the deadline is checked
-    # between bounded operations, and incomplete evidence refuses.
-    try:
-        listing = os.scandir(proc_root)
-    except OSError as exc:
-        unknown.append(f"{proc_root}: {exc.strerror}")
-        return result(False)
-    with listing:
-        for entry in listing:
-            if clock() - start > bound_seconds:
-                return result(False)
-            if not entry.name.isdigit():
-                continue
-            visited += 1
-            scan_pid(int(entry.name))
-    return result(True)
-
-
-def namespace_scan_problem(scan: NamespaceScan) -> tuple[str, str] | None:
-    """The delete step's decision on the one namespace pass: None (no other namespace
-    holds the subvolume and every namespace was read or accepted), or the named result
-    and its detail. Incomplete evidence, any holder, or any unreadable process that was
-    not accepted refuses; nothing here reads unknown evidence as absence."""
-
-    if not scan.complete:
-        return (
-            SCAN_INCOMPLETE,
-            (
-                "the one namespace pass could not read all of its evidence: "
-                if scan.unknown
-                else f"the one namespace pass passed its {NAMESPACE_SCAN_SECONDS:g}s bound after "
-            )
-            + scan.describe(),
-        )
-    if scan.holders:
-        return (
-            MOUNTED_ELSEWHERE,
-            "the subvolume is still mounted in " + "; ".join(scan.holders[:8])
-            + f" ({scan.describe()})",
-        )
-    if scan.unreadable_refused:
-        pid, comm, why = scan.unreadable_refused[0]
-        return (
-            f"{NAMESPACE_UNREADABLE}:{comm}",
-            f"same-UID process {pid} ({comm}) hides its mount namespace and is "
-            f"not accepted ({why}); unreadable: " + ", ".join(scan.unreadable),
-        )
-    return None
 
 
 # ------------------------------------------------------------- sweep state

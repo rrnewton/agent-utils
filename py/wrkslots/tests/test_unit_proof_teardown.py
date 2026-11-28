@@ -157,209 +157,32 @@ def test_kill_step_records_slice_absent_and_lets_the_proof_continue(tmp_path: Pa
     assert report["kill"] == unitproof.SLICE_ABSENT_NOTE
 
 
-# ------------------------------------------------------ step 3: namespaces
+# ------------------------------------------------ no namespace pass (#2392)
 
 
-def _fake_proc(tmp_path: Path, processes: dict[int, tuple[str, str | None]]) -> Path:
-    """pid -> (namespace link text, mountinfo text or None for vanished)."""
+def test_there_is_no_namespace_pass_and_no_unreadable_namespace_flag() -> None:
+    """#2392 (the lead, 2026-11-28 5:13 PM ET, under the owner's no-/proc-scans
+    direction): the one namespace pass and its operator acceptance flag are gone. The
+    persisted policy keeps an always-empty accept_unreadable, and a non-empty one
+    refuses."""
 
-    proc = tmp_path / "proc"
-    proc.mkdir()
-    for pid, (namespace, mountinfo) in processes.items():
-        pid_dir = proc / str(pid)
-        (pid_dir / "ns").mkdir(parents=True)
-        os.symlink(namespace, pid_dir / "ns" / "mnt")
-        (pid_dir / "comm").write_text("sh\n", encoding="utf-8")
-        (pid_dir / "cmdline").write_bytes(b"sh\0")
-        if mountinfo is not None:
-            (pid_dir / "mountinfo").write_text(mountinfo, encoding="utf-8")
-    return proc
-
-
-_HOST = "22 1 0:83 / /img rw - btrfs /dev/loop0 rw\n"
-_COPY = "51 22 0:83 /slots/slot01 /box/checkout rw - btrfs /dev/loop0 rw\n"
-_SUBDIR = "52 22 0:83 /slots/slot01/sub /box/sub rw - btrfs /dev/loop0 rw\n"
-_SIBLING = "53 22 0:83 /slots/slot011 /box/other rw - btrfs /dev/loop0 rw\n"
-
-
-def test_scan_finds_a_copy_in_another_namespace(tmp_path: Path) -> None:
-    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST), 11: ("mnt:[2]", _HOST + _COPY)})
-    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
-    assert scan.complete and scan.namespaces == 2
-    assert scan.holders == ["mnt:[2] (pid 11) at /box/checkout"]
-
-
-def test_scan_counts_a_mount_of_a_directory_inside_the_subvolume(tmp_path: Path) -> None:
-    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST + _SUBDIR + _SIBLING)})
-    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
-    assert scan.holders == ["mnt:[1] (pid 10) at /box/sub"]  # a sibling prefix is not a match
-
-
-def test_scan_reads_each_namespace_once_and_ignores_vanished(tmp_path: Path) -> None:
-    proc = _fake_proc(
-        tmp_path,
-        {
-            10: ("mnt:[1]", None),  # vanished before its table was read
-            11: ("mnt:[1]", _HOST),  # same namespace: read through this pid
-            12: ("mnt:[1]", _HOST + _COPY),  # same namespace again: never read
-        },
-    )
-    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
-    assert scan.complete and scan.namespaces == 1 and scan.holders == []
-
-
-def test_scan_stops_at_its_bound_with_no_rescan(tmp_path: Path) -> None:
-    proc = _fake_proc(tmp_path, {pid: (f"mnt:[{pid}]", _HOST) for pid in range(10, 20)})
-    ticks = iter(float(n) for n in range(1000))
-    scan = unitproof.scan_namespaces_for_mount(
-        "0:83", "/slots/slot01", proc_root=proc, bound_seconds=4, clock=lambda: next(ticks)
-    )
-    assert not scan.complete
-    assert scan.processes_seen < 10
-
-
-_MANAGER = "/user.slice/user-1000.slice/user@1000.service/init.scope"
-
-
-def _hidden(proc: Path, pid: int, comm: str, cgroup: str, start_ticks: int) -> None:
-    """Make fake process ``pid`` non-dumpable-looking with its comm, cgroup and start time."""
-
-    (proc / str(pid) / "comm").write_text(f"{comm}\n", encoding="utf-8")
-    (proc / str(pid) / "cmdline").write_bytes(comm.encode() + b"\0")
-    (proc / str(pid) / "cgroup").write_text(f"0::{cgroup}\n", encoding="utf-8")
-    fields = ["S"] + ["0"] * 18 + [str(start_ticks)] + ["0"] * 10
-    (proc / str(pid) / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n")
-
-
-_KEYRING_SERVICE = (
-    "/user.slice/user-1000.slice/user@1000.service/app.slice/"
-    "app-dbus\\x2d:1.2\\x2dorg.freedesktop.secrets.slice/dbus-:1.2-org.freedesktop.secrets@0.service"
-)
-
-
-def test_f5_gnome_keyring_daemon_is_accepted_only_named_in_its_role_and_older_than_the_slot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#2392 seat F5, gnome-keyring-daemon (the lead, 9:48 AM ET; seen unreadable on a real
-    host): its comm "gnome-keyring-d" is acceptable only when named in the flag, in its
-    role (the org.freedesktop.secrets D-Bus service, the gnome-keyring-daemon unit, or a
-    session scope) and started BEFORE the slot was created; the same comm started after
-    the slot, in another role, or not named is refused by name."""
-
-    pids: dict[int, tuple[str, str | None]] = {
-        pid: ("mnt:[1]", _HOST) for pid in (10, 21, 22, 23, 24, 25)
-    }
-    proc = _fake_proc(tmp_path, pids)
-    (proc / "stat").write_text("cpu 0 0 0 0\nbtime 1000000\n", encoding="ascii")
-    hz = os.sysconf("SC_CLK_TCK")
-    unit = "/user.slice/user-1000.slice/user@1000.service/app.slice/gnome-keyring-daemon.service"
-    _hidden(proc, 21, "gnome-keyring-d", _KEYRING_SERVICE, 5 * hz)  # D-Bus activated
-    _hidden(proc, 22, "gnome-keyring-d", unit, 5 * hz)  # its own user unit
-    _hidden(proc, 23, "gnome-keyring-d", "/user.slice/user-1000.slice/session-4.scope", 5 * hz)
-    _hidden(proc, 24, "gnome-keyring-d", _KEYRING_SERVICE, 500 * hz)  # started AFTER the slot
-    _hidden(proc, 25, "gnome-keyring-d",
-            "/user.slice/user-1000.slice/user@1000.service/app.slice/other.service", 5 * hz)
-    real_readlink = os.readlink
-    hidden = (21, 22, 23, 24, 25)
-
-    def readlink(path: str | os.PathLike[str]) -> str:
-        if any(str(path).startswith(str(proc / str(pid)) + "/") for pid in hidden):
-            raise PermissionError(13, "Permission denied")
-        return real_readlink(path)
-
-    monkeypatch.setattr(os, "readlink", readlink)
-    created = 1000000 + 100.0
-    not_named = unitproof.scan_namespaces_for_mount(
-        "0:83", "/slots/slot01", proc_root=proc, accept={"systemd"}, slot_created_epoch=created
-    )
-    assert not_named.accepted == []
-    assert {pid for pid, comm, why in not_named.unreadable_refused
-            if comm == "gnome-keyring-d" and why == "not accepted on the command line"} == {
-        "21", "22", "23", "24", "25"}
-    named = unitproof.scan_namespaces_for_mount(
-        "0:83", "/slots/slot01", proc_root=proc, accept={"gnome-keyring-d"},
-        slot_created_epoch=created,
-    )
-    assert sorted(named.accepted) == sorted([
-        f"21:gnome-keyring-d:{_KEYRING_SERVICE}", f"22:gnome-keyring-d:{unit}",
-        "23:gnome-keyring-d:/user.slice/user-1000.slice/session-4.scope",
-    ])
-    why = {pid: reason for pid, _comm, reason in named.unreadable_refused}
-    assert set(why) == {"24", "25"}
-    assert "did not provably start before the slot was created" in why["24"]  # REQUIRED test
-    assert "is not its expected role" in why["25"]
-    line = wrkslots._unit_proof_line(
-        {"slot": "s1", "result": "retired", "namespace_scan": {"accepted": named.accepted}}
-    )
-    assert f"21:gnome-keyring-d:{_KEYRING_SERVICE}" in line  # echoed on the result line
-
-
-def test_f5_unreadable_namespaces_refuse_by_default_and_accept_only_bound_processes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#2392 seat F5 (the lead option (a)): every unreadable namespace refuses unless the
-    operator accepted its comm AND it sits in its cgroup role AND it predates the slot."""
-
-    pids: dict[int, tuple[str, str | None]] = {
-        pid: ("mnt:[1]", _HOST) for pid in (10, 11, 12, 13, 14)
-    }
-    proc = _fake_proc(tmp_path, pids)
-    (proc / "stat").write_text("cpu 0 0 0 0\nbtime 1000000\n", encoding="ascii")
-    hz = os.sysconf("SC_CLK_TCK")
-    _hidden(proc, 11, "systemd", _MANAGER, 5 * hz)  # started at btime+5
-    _hidden(proc, 12, "spy", "/user.slice/x.scope", 5 * hz)
-    _hidden(proc, 13, "systemd", "/user.slice/app.slice/fake.scope", 5 * hz)  # wrong role
-    _hidden(proc, 14, "systemd", _MANAGER, 500 * hz)  # started after the slot
-    real_readlink = os.readlink
-
-    def readlink(path: str | os.PathLike[str]) -> str:
-        if any(str(path).startswith(str(proc / str(pid))) for pid in (11, 12, 13, 14)):
-            raise PermissionError(13, "Permission denied")
-        return real_readlink(path)
-
-    monkeypatch.setattr(os, "readlink", readlink)
-    created = 1000000 + 100.0
-    default = unitproof.scan_namespaces_for_mount(
-        "0:83", "/slots/slot01", proc_root=proc, slot_created_epoch=created
-    )
-    assert default.accepted == []
-    assert sorted(pid for pid, _comm, _why in default.unreadable_refused) == ["11", "12", "13", "14"]
-    accepted = unitproof.scan_namespaces_for_mount(
-        "0:83", "/slots/slot01", proc_root=proc, accept={"systemd"}, slot_created_epoch=created
-    )
-    assert accepted.accepted == [f"11:systemd:{_MANAGER}"]
-    why = {pid: reason for pid, _comm, reason in accepted.unreadable_refused}
-    assert why["12"] == "not accepted on the command line"
-    assert "is not its expected role" in why["13"]  # comm alone (PR_SET_NAME) proves nothing
-    assert "did not provably start before the slot was created" in why["14"]
-    unknown_creation = unitproof.scan_namespaces_for_mount(
-        "0:83", "/slots/slot01", proc_root=proc, accept={"systemd"}, slot_created_epoch=None
-    )
-    assert unknown_creation.accepted == []  # no creation time: nothing is accepted
-    line = wrkslots._unit_proof_line(
-        {"slot": "s1", "result": "retired", "namespace_scan": {"accepted": accepted.accepted}}
-    )
-    assert f"accepted=11:systemd:{_MANAGER}" in line
-
-
-def test_f5_buck2_and_unknown_roles_are_never_accepted(tmp_path: Path) -> None:
-    """The former allow-list members without a provable cgroup role are refused by name.
-    (gnome-keyring-d, also a former member, re-entered on 2026-11-28 by the lead's 9:48 AM
-    ET decision only WITH a cgroup role and the start-time bound: see
-    test_f5_gnome_keyring_daemon_is_accepted_only_named_in_its_role_and_older_than_the_slot.)"""
-
-    assert "buck2" not in unitproof.ACCEPTABLE_UNREADABLE_ROLES
-    # Seat S5: the accepted set exactly; any further widening fails here.
-    assert set(unitproof.ACCEPTABLE_UNREADABLE_ROLES) == {
-        "systemd", "(sd-pam)", "sshd", "sshd-session", "gnome-keyring-d"
-    }
-    ok, why = unitproof.unreadable_acceptance(tmp_path, "buck2", {"buck2"}, 1e12, tmp_path)
-    assert not ok and why == "no cgroup role is known for it"
+    for name in ("scan_namespaces_for_mount", "namespace_scan_problem", "NamespaceScan",
+                 "ACCEPTABLE_UNREADABLE_ROLES", "unreadable_acceptance"):
+        assert not hasattr(unitproof, name), name
+    assert not hasattr(wrkslots, "_supervised_scan")
+    assert "scan" not in supervise.OPERATIONS
     with pytest.raises(SystemExit):
         wrkslots._build_parser().parse_args(
             ["remove", "s1", "--validate-complete", "--unit-proof",
-             "--accept-unreadable-namespace", "buck2", "--coordinator-pid", "1",
+             "--accept-unreadable-namespace", "systemd", "--coordinator-pid", "1",
              "--expected-generation", "1"]
+        )
+    policy = cast("dict[str, object]", wrkslots._with_removal_policy({})["x"])["removal_policy"]
+    assert policy == {"policy": "unit-proof", "accept_unreadable": []}
+    with pytest.raises(wrkslots.Refusal, match="invalid x.removal_policy"):
+        wrkslots._journal_removal_policy(
+            Path("FINISH.x.journal"),
+            {"x": {"removal_policy": {"policy": "unit-proof", "accept_unreadable": ["systemd"]}}},
         )
 
 
@@ -369,7 +192,7 @@ def test_f5_buck2_and_unknown_roles_are_never_accepted(tmp_path: Path) -> None:
 def _context(report: dict[str, object]) -> wrkslots._PrivateCleanupContext:
     return cast(
         wrkslots._PrivateCleanupContext,
-        types.SimpleNamespace(unit_proof=True, unit_proof_report=report, accept_unreadable=()),
+        types.SimpleNamespace(unit_proof=True, unit_proof_report=report),
     )
 
 
@@ -377,7 +200,6 @@ def _unit_proof_stubs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
-    scan: unitproof.NamespaceScan | None = None,
     busy: bool = False,
     delete_error: str | None = None,
 ) -> tuple[dict[str, object], list[str]]:
@@ -411,13 +233,6 @@ def _unit_proof_stubs(
         worktreesimage, "umount_point", lambda *_a: calls.append("ordinary-umount")
     )
     monkeypatch.setattr(worktreesimage, "qgroup_referenced_bytes", lambda *_a, **_k: 4096)
-    scanned = scan or unitproof.NamespaceScan(True, 0.01, 50, 20, 3, [], [], [])
-
-    def fake_scan(device: str, root: str, **_bound: object) -> unitproof.NamespaceScan:
-        calls.append(f"scan {device} {root}")
-        return scanned
-
-    monkeypatch.setattr(unitproof, "scan_namespaces_for_mount", fake_scan)
     if delete_error is not None:
         def failing_delete(_path: Path) -> None:
             calls.append("delete-subvolume")
@@ -444,15 +259,18 @@ def _run(state: dict[str, object], tmp_path: Path, report: dict[str, object]) ->
     )
 
 
-def test_unit_proof_retires_with_one_unmount_one_scan_one_delete(
+def test_unit_proof_retires_with_one_unmount_and_one_delete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """#2392 (the lead, 2026-11-28 5:13 PM ET): one plain unmount, then the delete;
+    no namespace pass in between."""
+
     state, calls = _unit_proof_stubs(monkeypatch, tmp_path)
     report: dict[str, object] = {}
     assert _run(state, tmp_path, report) is True
-    order = [c for c in calls if c.split()[0] in {"unmount-once", "scan", "delete-subvolume"}]
-    assert [c.split()[0] for c in order] == ["unmount-once", "scan", "delete-subvolume"]
-    assert "scan 0:83 /slot01" in calls
+    order = [c for c in calls if c.split()[0] in {"unmount-once", "delete-subvolume"}]
+    assert [c.split()[0] for c in order] == ["unmount-once", "delete-subvolume"]
+    assert "namespace_scan" not in report
     assert "ordinary-umount" not in calls  # never the retrying unmount
     assert "cache-walk" not in calls and "remove-worktree" not in calls
     assert report["referenced_bytes"] == 4096
@@ -507,73 +325,7 @@ def test_unit_proof_ebusy_refuses_by_name_and_deletes_nothing(
         _run(state, tmp_path, {})
     assert str(excinfo.value).startswith("checkout-in-use-through-host-path: ")
     assert not any(c.startswith("delete-subvolume") for c in calls)
-    assert not any(c.startswith("scan") for c in calls)
     assert "rebind" not in calls  # still mounted: nothing to re-establish
-
-
-def test_unit_proof_mount_in_another_namespace_refuses_and_rebinds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    scan = unitproof.NamespaceScan(
-        True, 0.01, 50, 20, 3, ["mnt:[9] (pid 99) at /box/checkout"], [], []
-    )
-    state, calls = _unit_proof_stubs(monkeypatch, tmp_path, scan=scan)
-    report: dict[str, object] = {}
-    with pytest.raises(wrkslots.Refusal) as excinfo:
-        _run(state, tmp_path, report)
-    assert str(excinfo.value).startswith("checkout-mounted-in-another-namespace: ")
-    assert "pid 99" in str(excinfo.value)
-    assert "rebind" in calls
-    assert not any(c.startswith("delete-subvolume") for c in calls)
-    assert report["namespace_scan"] == {
-        "complete": True, "seconds": 0.01, "namespaces": 3, "same_uid_processes": 20,
-        "holders": ["mnt:[9] (pid 99) at /box/checkout"], "unreadable": [], "unknown": [],
-        "accepted": [],
-    }
-
-
-def test_unit_proof_incomplete_scan_refuses_and_rebinds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    scan = unitproof.NamespaceScan(False, 10.2, 900, 400, 40, [], [], [])
-    state, calls = _unit_proof_stubs(monkeypatch, tmp_path, scan=scan)
-    with pytest.raises(wrkslots.Refusal) as excinfo:
-        _run(state, tmp_path, {})
-    assert str(excinfo.value).startswith("namespace-scan-incomplete: ")
-    assert "rebind" in calls
-    assert not any(c.startswith("delete-subvolume") for c in calls)
-
-
-def test_unit_proof_unknown_unreadable_namespace_refuses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    scan = unitproof.NamespaceScan(
-        True, 0.01, 50, 20, 3, [], ["12:spy:/home/u/spy", "11:systemd:/usr/lib/systemd/systemd"],
-        [("12", "spy", "not accepted on the command line")],
-    )
-    state, calls = _unit_proof_stubs(monkeypatch, tmp_path, scan=scan)
-    with pytest.raises(wrkslots.Refusal) as excinfo:
-        _run(state, tmp_path, {})
-    assert str(excinfo.value).startswith("namespace-unreadable:spy: ")
-    assert "11:systemd" in str(excinfo.value)  # every unreadable pid is listed
-    assert not any(c.startswith("delete-subvolume") for c in calls)
-
-
-def test_unit_proof_accepted_unreadable_passes_and_is_reported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # #2392 F5: only an operator-accepted, role- and start-bound process passes;
-    # it is reported by PID, comm and cgroup.
-    scan = unitproof.NamespaceScan(
-        True, 0.01, 50, 20, 3, [], ["11:systemd:/usr/lib/systemd/systemd"], [], [],
-        [f"11:systemd:{_MANAGER}"],
-    )
-    state, _calls = _unit_proof_stubs(monkeypatch, tmp_path, scan=scan)
-    report: dict[str, object] = {}
-    assert _run(state, tmp_path, report) is True
-    scan_report = cast("dict[str, object]", report["namespace_scan"])
-    assert scan_report["unreadable"] == ["11:systemd:/usr/lib/systemd/systemd"]
-    assert scan_report["accepted"] == [f"11:systemd:{_MANAGER}"]
 
 
 @pytest.mark.parametrize(
@@ -621,7 +373,7 @@ def test_unit_proof_never_falls_back_to_a_file_by_file_delete(
     with pytest.raises(wrkslots.Refusal) as excinfo:
         _run(state, tmp_path, {})
     assert str(excinfo.value).startswith("slot-not-unit-proof-placed: ")
-    assert calls == []  # nothing unmounted, scanned, walked or deleted
+    assert calls == []  # nothing unmounted, walked or deleted
 
 
 # ----------------------------------------------------- call-site contract
@@ -649,13 +401,11 @@ def _callers(source: str, attribute: str) -> set[str]:
 
 def test_call_sites_of_the_unit_proof_primitives_are_pinned() -> None:
     source = Path(wrkslots.__file__).read_text(encoding="utf-8")
-    # The unit-proof unmount and the namespace pass run only inside the
-    # delete step, after the slice proof; nothing else may call them.
+    # The unit-proof unmount runs only inside the delete step; nothing else may
+    # call it. (#2392: there is no namespace pass any more.)
     assert _callers(source, "unmount_bind_once") == {"_validate_subvolume_delete_first"}
-    # #2392 seat B6: each goes through its supervised form (a killable child
-    # inside a unit-proof scope), whose only caller is the step itself.
-    assert _callers(source, "scan_namespaces_for_mount") == {"_supervised_scan"}
-    assert _callers(source, "_supervised_scan") == {"_validate_subvolume_delete_first"}
+    # #2392 seat B6: the kill goes through its supervised form (a killable child
+    # inside a unit-proof scope), whose only caller is the kill step.
     assert _callers(source, "kill_and_wait_empty") == {"_unit_proof_kill_step"}
     assert _callers(source, "_supervised_kill") == {"_unit_proof_kill_step"}
     # The O(1) subvolume delete: a new caller must be added here on purpose.
@@ -766,13 +516,12 @@ def test_result_line_names_the_result_and_each_step() -> None:
         {
             "slot": "s1", "result": "retired", "kill": unitproof.SLICE_ABSENT_NOTE,
             "kill_wait_seconds": 0.0, "unmount_seconds": 0.02,
-            "namespace_scan": {"seconds": 0.6, "namespaces": 141, "unreadable": ["4:sshd:sshd: u"]},
             "delete_seconds": 0.1, "referenced_bytes": 10, "remove_seconds": 2.5,
         }
     )
     assert line.startswith("unit-proof slot=s1 result=retired ")
     assert 'kill="slice-absent: kill skipped"' in line
-    assert "namespaces=141" in line and "delete_s=0.1" in line
+    assert "delete_s=0.1" in line and "namespaces=" not in line and "scan_s=" not in line
     assert wrkslots._unit_proof_result_name("cgroup-not-empty: x") == "cgroup-not-empty"
     assert wrkslots._unit_proof_result_name("namespace-unreadable:spy: x") == "namespace-unreadable"
     assert wrkslots._unit_proof_result_name("lock busy") == "refused-before-proof"
@@ -864,54 +613,6 @@ def test_f4_qgroup_telemetry_commands_are_bounded(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(subprocess, "run", fake_run)
     worktreesimage.qgroup_referenced_bytes(Path("/m"), Path("/m/s"), timeout_seconds=10.0)
     assert seen == [10.0, 10.0]  # the rootid read included, which had no bound
-
-
-def test_f4_scan_checks_its_deadline_before_answering_complete(tmp_path: Path) -> None:
-    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST)})
-    # The start and the one per-process check read 0; the slow final read
-    # and parse are over the bound by the time the answer is formed.
-    readings = iter([0.0, 0.0] + [99.0] * 10)
-    scan = unitproof.scan_namespaces_for_mount(
-        "0:83", "/slots/slot01", proc_root=proc, bound_seconds=10, clock=lambda: next(readings)
-    )
-    assert not scan.complete
-
-
-def test_f4_oversized_mount_table_is_incomplete(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST * 50)})
-    monkeypatch.setattr(unitproof, "MOUNTINFO_BYTES_LIMIT", 100)
-    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
-    assert not scan.complete and "size bound" in scan.unknown[0]
-
-
-def test_f5_unreadable_table_of_a_live_process_is_unknown_not_absent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST)})
-    (proc / "10" / "stat").write_text("10 (sh) S 1 1 1", encoding="utf-8")
-    real_open = open
-
-    def guarded_open(file: object, *args: object, **kwargs: object) -> object:
-        if str(file).endswith("/10/mountinfo"):
-            raise PermissionError(13, "Permission denied")
-        return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
-
-    monkeypatch.setattr("builtins.open", guarded_open)
-    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
-    assert not scan.complete
-    assert scan.unknown == ["namespace mnt:[1] (pid 10): mount table unreadable"]
-
-
-def test_f5_missing_namespace_link_counts_only_for_exited_processes(tmp_path: Path) -> None:
-    proc = tmp_path / "proc"
-    for pid, state in ((10, "Z"), (11, "S")):
-        (proc / str(pid)).mkdir(parents=True)
-        (proc / str(pid) / "stat").write_text(f"{pid} (sh) {state} 1", encoding="utf-8")
-    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
-    assert not scan.complete
-    assert scan.unknown == ["pid 11: no namespace link but not exited"]  # the zombie is fine
 
 
 def test_f6_sweep_counts_failures_that_never_reach_the_teardown(
@@ -1126,15 +827,14 @@ def test_p1_2_registration_loss_under_the_policy_is_outside_the_proof(tmp_path: 
 def test_p1_1_x_extension_over_its_limit_refuses_by_name_never_truncates() -> None:
     """the lead condition 3."""
 
-    small = wrkslots._with_removal_policy({"x": {"a": 1}}, ("systemd", "systemd"))
+    small = wrkslots._with_removal_policy({"x": {"a": 1}})
     extension = cast("dict[str, object]", small["x"])
     assert extension["a"] == 1
-    assert extension["removal_policy"] == {"policy": "unit-proof", "accept_unreadable": ["systemd"]}
+    # #2392 (no namespace pass): the acceptance list stays in the shape, always empty.
+    assert extension["removal_policy"] == {"policy": "unit-proof", "accept_unreadable": []}
     big = {"x": {"recovery_notes": "n" * (wrkslots._JOURNAL_EXTENSION_LIMIT_BYTES - 40)}}
     with pytest.raises(wrkslots.Refusal, match="over its 16384-byte limit; the unit-proof teardown did not start"):
-        wrkslots._with_removal_policy(big, ())
-    with pytest.raises(wrkslots.Refusal, match="unknown accepted processes"):
-        wrkslots._with_removal_policy({}, ("buck2",))
+        wrkslots._with_removal_policy(big)
     with pytest.raises(wrkslots.Refusal, match="invalid x.removal_policy"):
         wrkslots._journal_removal_policy(
             Path("FINISH.x.journal"), {"x": {"removal_policy": {"policy": "ordinary"}}}
@@ -1401,73 +1101,6 @@ def _in_process_recovery_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
     # #2392 seat R4: unit-proof recovery's step 1 kills the validation's slice;
     # in-process tests record it instead of touching the host's cgroups.
     monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", lambda *_a, **_k: None)
-
-
-@pytest.mark.parametrize("outcome", ["refused", "recovered"])
-def test_b4_recovery_echoes_the_processes_it_accepted_on_every_outcome(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    outcome: str,
-) -> None:
-    """Real entry (recover) of a unit-proof teardown started with
-    --accept-unreadable-namespace systemd: recovery rebuilds the exception from the
-    journal, the REAL delete step (stubbed host) runs the namespace pass in the
-    recovery's own context, and recovery prints what THIS attempt accepted (pid, comm,
-    cgroup) and the unreadable processes, on success and on refusal. No kill time,
-    load or counter is printed: recovery measured none."""
-
-    (tmp_path / "p").mkdir()
-    (tmp_path / "host").mkdir()
-    project, _repository, _journal, _sentinel = _interrupted_unit_proof_teardown(
-        tmp_path / "p", extra=("--accept-unreadable-namespace", "systemd")
-    )
-    _in_process_recovery_stubs(monkeypatch)
-    cgroup = "/user.slice/user-1000.slice/user@1000.service/init.scope"
-    scan = unitproof.NamespaceScan(
-        True, 0.02, 40, 12, 3, [], ["4242:systemd:/usr/lib/systemd/systemd"],
-        accepted=[f"4242:systemd:{cgroup}"],
-    )
-    state, calls = _unit_proof_stubs(
-        monkeypatch, tmp_path / "host", scan=scan,
-        delete_error="ERROR: cannot delete" if outcome == "refused" else None,
-    )
-
-    def finish(
-        _config: object, _record: object, journal: dict[str, object], _vcs: object,
-        context: wrkslots._FinishContext, *, journal_path: Path,
-    ) -> dict[str, object]:
-        cleanup = context.private_cleanup
-        assert cleanup is not None and cleanup.unit_proof
-        assert cleanup.accept_unreadable == ("systemd",)
-        assert wrkslots._validate_subvolume_delete_first(
-            cast(wrkslots.Config, state["config"]),
-            cast(wrkslots.ActiveRecord, state["record"]),
-            cast("dict[str, object]", state["journal"]),
-            cast(wrkslots._GitVcs, state["vcs"]),
-            fenced_slot=cast(Path, state["fenced"]),
-            moved_checkouts=[cast(wrkslots.Checkout, state["checkout"])],
-            moved_paths={"main": cast(Path, state["fenced"]) / "checkout"},
-            removed=set(), removing=set(), journal_path=tmp_path / "host-journal.json",
-            registration_probe=False, unit_proof=cleanup,
-        )
-        return journal
-
-    monkeypatch.setattr(wrkslots, "_finish_remove_paths", finish)
-    monkeypatch.setattr(wrkslots, "_finish_state_update", lambda *_a, **_k: None)
-    code = wrkslots.main(
-        ["--project-root", str(project), "recover", "--coordinator-authorized",
-         "--coordinator-pid", str(os.getpid())]
-    )
-    output = capsys.readouterr()
-    assert (code == 0) == (outcome == "recovered"), output.err
-    assert any(call.startswith("scan ") for call in calls)  # the pass really ran
-    stream = output.out if outcome == "recovered" else output.err
-    lines = [line for line in stream.splitlines() if line.startswith("unit-proof-recovery ")]
-    assert lines == [
-        f"unit-proof-recovery slot=val1 outcome={outcome} complete=yes namespaces=3 "
-        f"scan_s=0.02 accepted=4242:systemd:{cgroup} "
-        "unreadable=4242:systemd:/usr/lib/systemd/systemd policy_accept=systemd"
-    ]
-    assert "load1=" not in lines[0] and "kill" not in lines[0]
 
 
 # ------------------------------------------------ #2392 seat B1: hold release
@@ -1761,7 +1394,7 @@ def test_b3_the_fence_records_the_host_directory_beneath_the_bind(
 # ------------------------------------------- a twice-bound validate row
 
 
-def test_twin_host_binds_are_both_unmounted_once_and_the_pass_then_finds_none(
+def test_twin_host_binds_are_both_unmounted_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A validate subvolume bound twice on the host (its recorded path and an alias path
@@ -1806,13 +1439,6 @@ def test_twin_host_binds_are_both_unmounted_once_and_the_pass_then_finds_none(
     ]
     assert unmounted == [alias, recorded, recorded]
     assert [item.mount_point for item in table] == [other]  # only the other subvolume stays
-    host = "".join(
-        f"{40 + index} 22 0:83 {item.root} {item.mount_point} rw - btrfs /dev/loop0 rw\n"
-        for index, item in enumerate(table)
-    )
-    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST + host), 11: ("mnt:[1]", _HOST + host)})
-    scan = unitproof.scan_namespaces_for_mount("0:83", "/v11", proc_root=proc)
-    assert scan.complete and scan.holders == []  # the host's own views are gone
 
 
 # ------------------------------------------------ #2392 seat B6: the supervisor (real children)
@@ -1871,12 +1497,12 @@ def test_b6_an_unkillable_child_is_abandoned_by_pid_and_start_and_taints_the_sco
     with supervise.scope():
         started = time.monotonic()
         with pytest.raises(supervise.Abandoned) as caught:
-            supervise.call("sleep", {"seconds": 600}, timeout=0.3, result="namespace-scan-incomplete")
+            supervise.call("sleep", {"seconds": 600}, timeout=0.3, result="unmount-timeout")
         elapsed = time.monotonic() - started
         helper = caught.value.helper
         try:
             assert elapsed < 0.3 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 2.0
-            assert helper.op == "sleep" and helper.result == "namespace-scan-incomplete"
+            assert helper.op == "sleep" and helper.result == "unmount-timeout"
             assert helper.start == _start_ticks(helper.pid)  # the child's own report
             assert helper.boot_id == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             assert "was not reaped after SIGKILL" in str(caught.value)
@@ -3120,7 +2746,7 @@ def test_r2_the_operation_vocabulary_is_one_partition() -> None:
 
     assert valid()
     assert valid(state="bound", pid=1, start=2) and valid(state="abandoned", pid=1, start=2)
-    assert not valid(op="scan")                    # read-only: never recorded
+    assert not valid(op="scan")                    # not an operation (the pass is gone)
     assert not valid(op="mount")                   # an exec helper needs its argv
     assert valid(op="mount", argv=["mount", "x"])
     assert not valid(state="bound")                # bound needs pid and start
@@ -3502,8 +3128,7 @@ def test_r4_unit_proof_recovery_runs_the_forward_proof_in_order_and_never_the_ce
         or call.startswith(("kill ", "scan ", "delete-subvolume"))
     ]
     assert [call.split(" ")[0] for call in proof] == [
-        "recorded-worker-match", "lock-admission", "kill", "unmount-once", "scan",
-        "delete-subvolume",
+        "recorded-worker-match", "lock-admission", "kill", "unmount-once", "delete-subvolume",
     ], calls
 
 
@@ -3826,14 +3451,17 @@ def test_s4_a_recovered_teardown_refuses_a_lock_taken_while_interrupted_before_a
     assert _held(project)
 
 
-# ----------------------------- the real kernel: slave copies vs a private copy (seat verdict 5fb1ba6a §4)
+# ------------- the real kernel: slave copies go with the host unmount; a private copy is residual A
+#
+# Since the namespace pass was dropped (#2392, the lead 2026-11-28 5:13 PM ET) this twin no
+# longer runs any production scanner: it records, from the fixture's own processes, what the
+# kernel does to each kind of copy when the host makes its ONE plain unmount. The private copy
+# that remains is the accepted residual the user guide states.
 
 _NS_TWIN = r'''
 import hashlib, json, os, subprocess, sys, time
 from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from wrkslots import unitproof
-root = Path(sys.argv[2])
+root = Path(sys.argv[1])
 root.mkdir(parents=True, exist_ok=False)
 img, top, private_mounts = root / "img", root / "top", root / "private-mounts"
 for directory in (img, top, private_mounts):
@@ -3887,42 +3515,14 @@ before = {name: {"ns": namespace(name), "copies": copies(name)} for name in hold
 sentinel_before = hashlib.sha256(sentinel.read_bytes()).hexdigest()
 run("umount", str(target))                            # ONE host unmount, never lazy
 after = {name: copies(name) for name in holders}
-
-def scan_record(scan):
-    problem = unitproof.namespace_scan_problem(scan)
-    return {"complete": scan.complete, "holders": scan.holders, "unknown": scan.unknown,
-            "unreadable_refused": [list(item) for item in scan.unreadable_refused],
-            "problem": problem[0] if problem else None}
-
-with_private = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
-# Injected evidence: an over-limit mount table, and an unreadable namespace link.
-real_limit = unitproof.MOUNTINFO_BYTES_LIMIT
-unitproof.MOUNTINFO_BYTES_LIMIT = 64
-over_limit = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
-unitproof.MOUNTINFO_BYTES_LIMIT = real_limit
-real_readlink = os.readlink
-hidden = holders["slave-cloned"].pid
-
-def readlink(path, *args, **kwargs):
-    if str(path).startswith(f"/proc/{hidden}/"):
-        raise PermissionError(13, "Permission denied")
-    return real_readlink(path, *args, **kwargs)
-
-os.readlink = readlink
-unreadable = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
-os.readlink = real_readlink
-holders["private"].kill(); holders["private"].wait(timeout=60)
-os.readlink = readlink  # the unreadable injection again, now with no holder left
-unreadable_alone = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
-os.readlink = real_readlink
-without_private = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
+private_sentinel = Path(f"/proc/{holders['private'].pid}/root") / str(private_mounts).lstrip("/") / "sub" / "sentinel"
+private_reads = private_sentinel.read_text()           # residual A: the private copy still works
 for proc in holders.values():
     if proc.poll() is None:
         proc.kill(); proc.wait(timeout=60)
 print(json.dumps({
     "device": device, "subroot": subroot, "before": before, "after": after,
-    "with_private": with_private, "over_limit": over_limit, "unreadable": unreadable,
-    "unreadable_alone": unreadable_alone, "without_private": without_private,
+    "private_reads": private_reads,
     "sentinel_unchanged": hashlib.sha256(sentinel.read_bytes()).hexdigest() == sentinel_before,
 }))
 '''
@@ -3935,18 +3535,17 @@ print(json.dumps({
 _TWIN_UNSHARE = ["unshare", "-Urmpf", "--mount-proc", "--kill-child=KILL"]
 
 
-def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_refuses(
+def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_is_residual_a(
     tmp_path: Path,
 ) -> None:
     """The real kernel (unprivileged user + mount + PID namespaces, a fresh /proc):
     four namespaces hold copies of a slot-like bind -- slave created before it (the copy
     arrives by propagation), slave cloned after it, a nested user namespace (locked
     copies, as rootless podman's pause) and a PRIVATE one that also binds a subdirectory.
-    After ONE non-lazy host unmount the three slave copies are gone; the private copy and
-    its subdirectory bind remain, the production scanner names exactly that namespace,
-    and the production decision refuses checkout-mounted-in-another-namespace with the
-    sentinel unchanged. Injected over-limit and unreadable evidence refuse by name. Once
-    the private holder exits, nothing holds and the decision accepts."""
+    After ONE non-lazy host unmount the three slave copies are gone with it. The private
+    copy and its subdirectory bind remain and still read the checkout: that is residual A,
+    which unit-proof removal accepts and the user guide states (there is no namespace
+    pass to refuse it). The sentinel is unchanged."""
 
     import shutil
 
@@ -3961,9 +3560,8 @@ def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_re
             pytest.skip(f"capability missing: unprivileged user+mount+PID namespaces "
                         f"({' '.join(_TWIN_UNSHARE)} true: {reason})")
         pytest.fail(f"unshare probe failed unexpectedly (rc {probe.returncode}): {reason}")
-    package = str(Path(wrkslots.__file__).resolve().parent.parent)
     run = subprocess.run(
-        _TWIN_UNSHARE + [sys.executable, "-I", "-c", _NS_TWIN, package, str(tmp_path / "ns")],
+        _TWIN_UNSHARE + [sys.executable, "-I", "-c", _NS_TWIN, str(tmp_path / "ns")],
         capture_output=True, text=True, timeout=300, check=False,
     )
     assert run.returncode == 0, run.stderr[-4000:]
@@ -3974,32 +3572,9 @@ def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_re
     assert all(before[name]["copies"] for name in before)  # every one held a copy
     for name in ("slave-propagated", "slave-cloned", "nested-userns"):
         assert after[name] == [], (name, after[name])  # gone with the host unmount
-    assert len(after["private"]) == 2  # the private copy and its subdirectory bind
-    with_private = cast("dict[str, object]", data["with_private"])
-    private_ns = before["private"]["ns"]
-    holders = cast("list[str]", with_private["holders"])
-    assert len(holders) == 2 and all(str(private_ns) in holder for holder in holders), holders
-    assert with_private["complete"] is True
-    assert with_private["unknown"] == [] and with_private["unreadable_refused"] == []
-    assert with_private["problem"] == unitproof.MOUNTED_ELSEWHERE
+    assert len(after["private"]) == 2  # residual A: the private copy and its subdirectory bind
+    assert data["private_reads"] == "keep me\n"  # ... and it still reads the checkout
     assert data["sentinel_unchanged"] is True
-    over_limit = cast("dict[str, object]", data["over_limit"])
-    assert over_limit["complete"] is False and over_limit["unknown"]
-    assert over_limit["problem"] == unitproof.SCAN_INCOMPLETE  # never an empty success
-    unreadable = cast("dict[str, object]", data["unreadable"])
-    assert unreadable["unreadable_refused"]
-    assert str(unreadable["problem"]) in (
-        unitproof.MOUNTED_ELSEWHERE,  # the private holder still decides first
-        f"{unitproof.NAMESPACE_UNREADABLE}:sleep",
-    )
-    # With no holder left, the unreadable namespace ALONE must refuse, by name (seat U2).
-    unreadable_alone = cast("dict[str, object]", data["unreadable_alone"])
-    assert unreadable_alone["holders"] == [] and unreadable_alone["unreadable_refused"]
-    assert unreadable_alone["problem"] == f"{unitproof.NAMESPACE_UNREADABLE}:sleep"
-    without_private = cast("dict[str, object]", data["without_private"])
-    assert without_private == {
-        "complete": True, "holders": [], "unknown": [], "unreadable_refused": [], "problem": None,
-    }
 
 
 def test_real_kernel_twin_timeout_takes_down_the_whole_namespace_tree(tmp_path: Path) -> None:

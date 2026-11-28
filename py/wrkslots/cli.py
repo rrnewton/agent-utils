@@ -69019,20 +69019,20 @@ def _shrink_finish_journal(
 REMOVAL_POLICY_UNIT_PROOF = "unit-proof"
 
 
-def _with_removal_policy(
-    payload: Mapping[str, object], accept_unreadable: Sequence[str]
-) -> dict[str, object]:
-    """``payload`` with ``x.removal_policy`` set for a unit-proof teardown."""
+def _with_removal_policy(payload: Mapping[str, object]) -> dict[str, object]:
+    """``payload`` with ``x.removal_policy`` set for a unit-proof teardown.
+
+    ``accept_unreadable`` stays in the persisted shape, always empty: the
+    namespace pass it qualified is gone (#2392, the lead 2026-11-28 5:13 PM ET),
+    and keeping the key keeps every reader's view of the shape unchanged.
+    """
 
     updated = dict(payload)
     extension = payload.get("x")
     merged = dict(extension) if isinstance(extension, Mapping) else {}
-    accepted = sorted(set(accept_unreadable))
-    if not set(accepted) <= set(unitproof.ACCEPTABLE_UNREADABLE_ROLES):
-        raise Refusal(f"removal-policy: unknown accepted processes {accepted!r}")
     merged["removal_policy"] = {
         "policy": REMOVAL_POLICY_UNIT_PROOF,
-        "accept_unreadable": accepted,
+        "accept_unreadable": [],
     }
     encoded = json.dumps(
         merged, sort_keys=True, separators=(",", ":"), ensure_ascii=True
@@ -69150,9 +69150,10 @@ def _journal_removal_policy(
     """The validated ``x.removal_policy`` of a finish journal, or None (ordinary removal).
 
     A present policy that is not exactly ``{"policy": "unit-proof",
-    "accept_unreadable": [known names]}`` plus the optional, validated
-    ``fenced_underlay`` and ``abandoned`` members refuses: the finish cannot
-    tell which policy governs it.
+    "accept_unreadable": []}`` plus the optional, validated ``fenced_underlay``
+    and ``abandoned`` members refuses: the finish cannot tell which policy
+    governs it. (``accept_unreadable`` qualified the namespace pass, which is
+    gone; a non-empty one is refused.)
     """
 
     extension = journal.get("x")
@@ -69168,11 +69169,7 @@ def _journal_removal_policy(
             _valid_policy_member(key, raw[key]) for key in set(raw) & _REMOVAL_POLICY_OPTIONAL
         )
         or raw.get("policy") != REMOVAL_POLICY_UNIT_PROOF
-        or not isinstance(accepted, list)
-        or not all(
-            isinstance(item, str) and item in unitproof.ACCEPTABLE_UNREADABLE_ROLES
-            for item in accepted
-        )
+        or accepted != []
     ):
         raise Refusal(
             f"removal-policy: {journal_path.name} has an invalid x.removal_policy "
@@ -69197,17 +69194,6 @@ def _removal_policy(
     del config
     policy = _journal_removal_policy(journal_path, journal)
     return None if policy is None else REMOVAL_POLICY_UNIT_PROOF
-
-
-def _removal_policy_acceptance(
-    journal_path: Path, journal: Mapping[str, object]
-) -> tuple[str, ...]:
-    """The operator's unreadable-namespace acceptance the teardown recorded (#2392 F5)."""
-
-    policy = _journal_removal_policy(journal_path, journal)
-    if policy is None:
-        return ()
-    return tuple(str(item) for item in cast("list[object]", policy["accept_unreadable"]))
 
 
 def _place_unit_proof_hold(config: Config, record: ActiveRecord) -> None:
@@ -72440,7 +72426,8 @@ def _still_registered_in(
 def _unit_proof_subvolume_identity(
     mount_dir: Path, subvolume: str, fenced_slot: Path
 ) -> tuple[str, str] | None:
-    """``(MAJOR:MINOR, root)`` the namespace pass looks for.
+    """``(MAJOR:MINOR, root)`` of the slot's subvolume: the bind's identity, and the key
+    by which the one-shot unmount finds every host view of it.
 
     The live bind's own mountinfo identity is preferred; without a bind
     mounted (an earlier attempt's rebind failed), the image mount's
@@ -72662,37 +72649,11 @@ def _validate_subvolume_delete_first(
                 "re-established and nothing was deleted - reclaim the "
                 "original or switch layout before removing the slot"
             )
-        if unit_proof is not None:
-            assert identity is not None
-            # Without a readable creation time nothing can be accepted (#2392 F5).
-            created_at = getattr(record, "created_at", None)
-            scan = _supervised_scan(
-                identity[0],
-                identity[1],
-                unit_proof.accept_unreadable,
-                (
-                    _parse_timestamp(created_at, "slot created_at").timestamp()
-                    if isinstance(created_at, str)
-                    else None
-                ),
-            )
-            report["namespace_scan"] = {
-                "complete": scan.complete,
-                "seconds": scan.seconds,
-                "namespaces": scan.namespaces,
-                "same_uid_processes": scan.same_uid,
-                "holders": scan.holders,
-                "unreadable": scan.unreadable,
-                "unknown": scan.unknown,
-                "accepted": scan.accepted,
-            }
-            problem = unitproof.namespace_scan_problem(scan)
-            if problem is not None:
-                _unit_proof_rebind(config, mount_dir, bind_slot, fenced_slot)
-                raise Refusal(
-                    f"{problem[0]}: {problem[1]}; the bind was re-established "
-                    f"and nothing was deleted (slot {record.slot})"
-                )
+        # #2392 (the lead, 2026-11-28 5:13 PM ET): no namespace pass. The
+        # proof is the kill of the validation's slice, this one-shot plain
+        # unmount (EBUSY for any holder in this namespace) and the delete; a
+        # live process OUTSIDE the slice that uses a private copy of the slot
+        # in ANOTHER mount namespace is the accepted residual (user guide).
     for checkout in moved_checkouts:
         removing.add(checkout.name)
     journal["removing"] = sorted(removing)
@@ -73048,8 +73009,8 @@ def _finish_remove_paths_in_policy(
     if finish.private_cleanup is not None and finish.private_cleanup.unit_proof:
         # Unit-proof teardown: the slice was killed and proven empty
         # before this finish began, and _validate_subvolume_delete_first
-        # proves the checkout unreachable (unlazy unmount, one bounded
-        # namespace pass) before it deletes.  No census runs here, and a
+        # unmounts the binds once, never lazily, before it deletes (#2392:
+        # no namespace pass).  No census runs here, and a
         # slot that cannot take that path is refused by name there.
         if record.slot_type != "validate":
             raise Refusal(
@@ -74305,7 +74266,7 @@ def _begin_finish(
         # #2392 seat P1-1: the hold is placed before the journal exists (older
         # wrkslots honour it: their recover refuses a held slot by name), and
         # the policy is written with the journal itself (x.removal_policy).
-        journal = _with_removal_policy(journal, finish.private_cleanup.accept_unreadable)
+        journal = _with_removal_policy(journal)
         _place_unit_proof_hold(config, final_record)
         _interrupt_for_test("after-unit-proof-hold")
     _write_journal(config, journal, journal_path=journal_path, event_writer=event_writer)
@@ -77506,8 +77467,8 @@ def _cmd_remove_in_scope(
             if private_cleanup.unit_proof:
                 # Unit-proof teardown: no census.  The slice was killed and
                 # proven empty before the seal's context was made, and the
-                # delete step proves the checkout unreachable (unlazy
-                # unmount, one bounded namespace pass) before it deletes.
+                # delete step unmounts the binds once, never lazily, before it
+                # deletes (#2392: no namespace pass).
                 private_cleanup.fresh_census = _ProcessPathCensus((), ())
             elif (
                 record.slot_type == "validate"
@@ -78422,19 +78383,6 @@ def _remove_validate_batch_in_scope(
 ) -> dict[str, object]:
     requested = tuple(_parse_validate_batch_slot(raw) for raw in args.slots)
     unit_proof = bool(getattr(args, "unit_proof", False))
-    accept_unreadable = tuple(
-        sorted(set(getattr(args, "accept_unreadable_namespace", None) or ()))
-    )
-    if accept_unreadable and not unit_proof:
-        raise Refusal("--accept-unreadable-namespace applies only with --unit-proof")
-    unknown_roles = [
-        name for name in accept_unreadable if name not in unitproof.ACCEPTABLE_UNREADABLE_ROLES
-    ]
-    if unknown_roles:
-        raise Refusal(
-            f"--accept-unreadable-namespace {unknown_roles[0]!r}: no cgroup role is known for "
-            f"it; acceptable: {', '.join(sorted(unitproof.ACCEPTABLE_UNREADABLE_ROLES))}"
-        )
     unit_proof_reports: dict[str, dict[str, object]] = {}
     if unit_proof:
         _assert_teardown_state_dir_outside(
@@ -78664,7 +78612,6 @@ def _remove_validate_batch_in_scope(
                 live_use_recheck=live_use_recheck,
                 unit_proof=unit_proof,
                 unit_proof_report=unit_proof_reports.setdefault(slot, {"slot": slot}),
-                accept_unreadable=accept_unreadable,
             )
             item_started = time.monotonic()
             fence_token = _UNIT_PROOF_FENCE.set(unit_proof)
@@ -78912,42 +78859,6 @@ def _supervised_kill(cgroup_dir: Path, unified: bool | None) -> unitproof.KillRe
     return unitproof.KillResult(str(mapping["state"]), float(cast(float, mapping["seconds"])))
 
 
-def _supervised_scan(
-    device: str, root: str, accept: Sequence[str], slot_created_epoch: float | None
-) -> unitproof.NamespaceScan:
-    """Step 3 in a killable child (#2392 seat B6). A helper that was killed and reaped
-    is an incomplete pass; an abandoned one propagates (nothing mount-related follows)."""
-
-    if not supervise.active():
-        return unitproof.scan_namespaces_for_mount(
-            device, root, accept=frozenset(accept), slot_created_epoch=slot_created_epoch
-        )
-    bound = unitproof.NAMESPACE_SCAN_SECONDS + unitproof.STEP_MARGIN_SECONDS
-    try:
-        with supervise.step(unitproof.SCAN_INCOMPLETE, bound):
-            value = supervise.call(
-                "scan",
-                {"device": device, "root": root, "accept": sorted(accept),
-                 "slot_created_epoch": slot_created_epoch},
-                timeout=bound, result=unitproof.SCAN_INCOMPLETE,
-            )
-    except supervise.ChildError as exc:
-        return unitproof.NamespaceScan(
-            False, 0.0, 0, 0, 0, [], [], unknown=[f"the namespace pass helper failed: {exc.message}"]
-        )
-    except supervise.Abandoned:
-        raise
-    except supervise.SupervisedTimeout as exc:
-        return unitproof.NamespaceScan(False, exc.seconds, 0, 0, 0, [], [], unknown=[exc.detail])
-    except supervise.SupervisedIncomplete as exc:
-        return unitproof.NamespaceScan(False, 0.0, 0, 0, 0, [], [], unknown=[exc.detail])
-    fields = dict(cast("dict[str, object]", value))
-    fields["unreadable_refused"] = [
-        tuple(item) for item in cast("list[list[str]]", fields["unreadable_refused"])
-    ]
-    return unitproof.NamespaceScan(**fields)  # type: ignore[arg-type]
-
-
 #: Bound on measuring one pending submodule admin directory's size.
 _SUBMODULE_SIZE_SECONDS = 10.0
 
@@ -79007,10 +78918,6 @@ _SUPERVISED_FAILURES = (supervise.SupervisedFailure,)
 def _unit_proof_line(report: Mapping[str, object]) -> str:
     """One ``unit-proof ...`` result line: the result name, then each step."""
 
-    scan = report.get("namespace_scan")
-    scan_map = scan if isinstance(scan, Mapping) else {}
-    unreadable = scan_map.get("unreadable")
-    accepted = scan_map.get("accepted") or None
     fields = [
         ("slot", report.get("slot")),
         ("result", report.get("result")),
@@ -79019,18 +78926,6 @@ def _unit_proof_line(report: Mapping[str, object]) -> str:
         ("kill", report.get("kill")),
         ("kill_wait_s", report.get("kill_wait_seconds")),
         ("unmount_s", report.get("unmount_seconds")),
-        ("scan_s", scan_map.get("seconds")),
-        ("namespaces", scan_map.get("namespaces")),
-        (
-            "unreadable",
-            ",".join(str(item) for item in unreadable)
-            if isinstance(unreadable, list)
-            else None,
-        ),
-        (
-            "accepted",
-            ",".join(str(item) for item in accepted) if isinstance(accepted, list) else None,
-        ),
         ("delete_s", report.get("delete_seconds")),
         ("referenced_bytes", report.get("referenced_bytes")),
         ("registration_pending", report.get("registration_pending")),
@@ -84785,7 +84680,7 @@ def _recover_finish_resume(
     if phase in ("prepared", "fenced"):
         private_cleanup: _PrivateCleanupContext | None = None
         # #2392 seat P1-1: a unit-proof teardown is resumed in unit-proof
-        # mode (one-shot unmounts, the namespace pass, no fallback, nothing
+        # mode (one-shot unmounts, no fallback, nothing
         # deleted outside the subvolume), never as an ordinary removal.
         recovery_unit_proof = _removal_policy(config, path, journal) == REMOVAL_POLICY_UNIT_PROOF
         if recovery_unit_proof:
@@ -84842,7 +84737,7 @@ def _recover_finish_resume(
                         # policy. The delete step this recovery re-enters runs
                         # the forward proof in the forward order: the strict
                         # lock admission, the recorded kill, the one-shot
-                        # unmount, ONE namespace pass, the delete -- exactly as
+                        # unmount, the delete -- exactly as
                         # the forward teardown, whose census is likewise empty.
                         recovery_census = _ProcessPathCensus((), ())
                     else:
@@ -84893,7 +84788,6 @@ def _recover_finish_resume(
                     live_use_recheck=selected_live_use_recheck,
                     unit_proof=recovery_unit_proof,
                     unit_proof_report=recovery_report if recovery_unit_proof else {},
-                    accept_unreadable=_removal_policy_acceptance(path, journal),
                 )
         recovery_finish = _FinishContext(
             mode=mode,
@@ -84920,11 +84814,8 @@ def _recover_finish_resume(
                 journal_path=path,
             )
         except Refusal:
-            _print_unit_proof_recovery_evidence(private_cleanup, record.slot, "refused", sys.stderr)
             raise
-        evidence_context = private_cleanup
     else:
-        evidence_context = None
         if set(removed_names) != {checkout.name for checkout in record.checkouts}:
             raise StateError("removed finish phase does not name every checkout")
         _assert_physical_slot_removed(config, record, _GitVcs(), journal)
@@ -84940,10 +84831,8 @@ def _recover_finish_resume(
             journal_path=path,
         )
     except (Refusal, StateError):
-        _print_unit_proof_recovery_evidence(evidence_context, record.slot, "refused", sys.stderr)
         raise
     print(f"recovered finish: archived and removed slot={record.slot}")
-    _print_unit_proof_recovery_evidence(evidence_context, record.slot, "recovered", sys.stdout)
     _print_nested_git_evidence(nested_git_evidence)
 
 
@@ -85068,34 +84957,6 @@ def _post_delete_underlay_recovered(
         file=sys.stderr,
     )
     return True
-
-
-def _print_unit_proof_recovery_evidence(
-    private_cleanup: _PrivateCleanupContext | None, slot: str, outcome: str, stream: TextIO
-) -> None:
-    """Echo what THIS recovery attempt measured of the namespace pass, success or
-    refusal (#2392 seat B4): every accepted unreadable process as pid:comm:cgroup,
-    the unreadable ones, and the pass's own counts. Nothing recovery did not measure
-    (kill time, load, counters) is printed; without a pass, nothing is."""
-
-    if private_cleanup is None or not private_cleanup.unit_proof:
-        return
-    scan = private_cleanup.unit_proof_report.get("namespace_scan")
-    if not isinstance(scan, Mapping):
-        return
-    accepted = scan.get("accepted")
-    unreadable = scan.get("unreadable")
-    fields = [
-        f"slot={slot}",
-        f"outcome={outcome}",
-        f"complete={'yes' if scan.get('complete') else 'no'}",
-        f"namespaces={scan.get('namespaces')}",
-        f"scan_s={scan.get('seconds')}",
-        "accepted=" + (",".join(str(item) for item in accepted) if accepted else "none"),
-        "unreadable=" + (",".join(str(item) for item in unreadable) if unreadable else "none"),
-        "policy_accept=" + (",".join(private_cleanup.accept_unreadable) or "none"),
-    ]
-    print("unit-proof-recovery " + " ".join(fields), file=stream)
 
 
 def _record_finish_recovery_refusal(
@@ -102894,13 +102755,10 @@ class _PrivateCleanupContext:
     )
     # Unit-proof teardown (owner directive 2026-11-27): the slice was
     # killed and proven empty before this context was made; no census
-    # runs, and the delete step proves the checkout unreachable by an
-    # unlazy unmount plus one bounded namespace pass. ``unit_proof_report``
+    # runs, and the delete step unmounts the binds once, never lazily,
+    # before it deletes (#2392: no namespace pass). ``unit_proof_report``
     # collects the step timings and counts for the result line.
     unit_proof: bool = False
-    #: Unreadable-namespace processes the operator accepted by name (#2392 F5);
-    #: each must also match its cgroup role and predate the slot.
-    accept_unreadable: tuple[str, ...] = ()
     unit_proof_report: dict[str, object] = dataclasses.field(default_factory=dict)
 
 
@@ -110661,32 +110519,14 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "validate-SLOT.slice and wait, event-driven, at most 60 s for it to empty "
             "(cgroup-not-empty); an absent slice prints 'slice-absent: kill skipped' and the "
             "later steps still run. 2) unmount the host binds once, never lazily; EBUSY refuses "
-            "(checkout-in-use-through-host-path). 3) one pass over the same-UID mount "
-            "namespaces, at most 10 s (namespace-scan-incomplete), refusing any other mount of "
-            "the subvolume (checkout-mounted-in-another-namespace) or an unreadable namespace "
-            "outside a fixed allow-list (namespace-unreadable:COMM). 4) the existing O(1) "
-            "privileged btrfs subvolume delete (delete-timeout, delete-refused). A slot that "
+            "(checkout-in-use-through-host-path). 3) the existing O(1) privileged btrfs "
+            "subvolume delete (delete-timeout, delete-refused). Normal removal reads no /proc "
+            "process table; a live process outside the slice that uses a private copy of the "
+            "slot in another mount namespace loses its checkout (the accepted residual; see "
+            "the user guide). A slot that "
             "cannot take this path is refused as slot-not-unit-proof-placed; there is no "
             "file-by-file fallback. Each refusal re-establishes the bind and deletes nothing; "
             "the result is kept for 'sweep-validate-teardowns'"
-        ),
-    )
-    remove.add_argument(
-        "--accept-unreadable-namespace",
-        action="append",
-        metavar="COMM",
-        choices=sorted(unitproof.ACCEPTABLE_UNREADABLE_ROLES),
-        help=(
-            "with --unit-proof only; repeatable. By default ANY same-UID process whose mount "
-            "namespace cannot be read refuses (namespace-unreadable:COMM). This accepts such a "
-            "process named COMM only when it ALSO sits in its expected cgroup (systemd and "
-            "(sd-pam): the user manager's init.scope; sshd and sshd-session: a session scope; "
-            "gnome-keyring-d, the comm of gnome-keyring-daemon: a session scope, or its "
-            "gnome-keyring-daemon.service or org.freedesktop.secrets D-Bus service under the user "
-            "manager's app.slice) "
-            "and started before the slot was created. Each accepted process is printed on the "
-            "unit-proof result line (accepted=PID:COMM:CGROUP). Choices: "
-            + ", ".join(sorted(unitproof.ACCEPTABLE_UNREADABLE_ROLES))
         ),
     )
     remove.add_argument(
@@ -110964,8 +110804,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
         description=(
             "Re-run 'remove --validate-complete --unit-proof' for exactly the slots whose last "
             "unit-proof teardown ended in a transient named result (cgroup-not-empty, "
-            "checkout-in-use-through-host-path, checkout-mounted-in-another-namespace, "
-            "namespace-scan-incomplete, namespace-unreadable, delete-timeout, delete-refused), "
+            "checkout-in-use-through-host-path, delete-timeout, delete-refused; and, recorded "
+            "before the namespace pass was dropped, checkout-mounted-in-another-namespace, "
+            "namespace-scan-incomplete, namespace-unreadable), "
             "as recorded host-locally in $XDG_STATE_HOME/wrkslots/validate-teardowns/<project "
             "key>/ (default ~/.local/state; one file per slot, outside the registry and the "
             "control directory). Idempotent and bounded: each slot is attempted once "

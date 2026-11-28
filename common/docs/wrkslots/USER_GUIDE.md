@@ -1183,11 +1183,19 @@ keep the previous path unchanged.
 
 `wrkslots remove SLOT --validate-complete --unit-proof --coordinator-pid P --expected-generation G`
 removes a validate slot on a worktrees-image bind with no process census, and the command returns
-within a fixed bound whatever the kernel does. Every step that can block in the kernel (the kill
-and its wait, each privileged `umount`/`mount`/`btrfs` helper, the namespace pass, every read of
-this process's mount table, and in recovery the helper check and the private-admin inventory
-described below) runs in a child process. Creating the child is the one synchronous step; every wait after it,
-feeding the child its input included, goes through `poll()` against the step's deadline. At the
+within a fixed bound whatever the kernel does.
+
+In plain words: normal removal reads no /proc; crash recovery keeps one process walk until #2519.
+A normal removal never lists `/proc` and never scans other processes. It still reads a few named
+entries: its own (`/proc/self/mountinfo`, `/proc/self/stat`), the boot id, the load average for
+the result line, and the `stat` of each task listed in the validation's own cgroup when the kill
+reports what remains. The one process walk is the helper check of crash recovery, described below.
+
+Every step that can block in the kernel (the kill and its wait, each privileged
+`umount`/`mount`/`btrfs` helper, every read of this process's mount table, and in recovery the
+helper check and the private-admin inventory described below) runs in a child process. Creating
+the child is the one synchronous step; every wait after it, feeding the child its input
+included, goes through `poll()` against the step's deadline. At the
 deadline it sends SIGTERM, then SIGKILL, waits a fixed 2-second grace, and then ABANDONS a child
 it could not reap (one in uninterruptible sleep), reporting it by pid and start time. A
 privileged helper that times out is always treated as abandoned, since its root command can
@@ -1232,10 +1240,9 @@ ones too). Anything else refuses `slot-not-unit-proof-placed` by name: a linked 
 another repository (shared admin), a repository inside the checkout, and anything that cannot
 be classified (a `.git` that is unreadable, malformed or points nowhere, or files with no
 `.git`). The delete step checks the same again. What needs the bind down (content beneath it,
-the unmount's `EBUSY`, another namespace's mount) can only refuse there, after the fence, which is
-then rolled back.
+the unmount's `EBUSY`) can only refuse there, after the fence, which is then rolled back.
 
-The four steps below are the delete step's, in this order, after the hold, the finish journal and
+The three steps below are the delete step's, in this order, after the hold, the finish journal and
 the path fence. Before step 1 the delete step checks the Git locks again, in every repository that
 may register the checkout, at its fenced and its recorded path; this is the same strict check as
 admission, and an unreadable lock state or an uncertain repository refuses. A recovered teardown
@@ -1253,32 +1260,26 @@ takes the same steps in the same order.
    bind is found by the mount table's device and subvolume root, not by the recorded path, so an
    alias bind of the same subvolume is unmounted too. The step, with its mount-table reads, has 30
    seconds (`unmount-timeout`).
-3. **One pass over the same-UID mount namespaces,** 10 seconds plus a 5-second margin for its
-   helper (`namespace-scan-incomplete`): `/proc` is streamed, each process's `/proc/PID/ns/mnt` read
-   once, each namespace's mount table once. Any other mount of the subvolume, or of a directory in it, is
-   `checkout-mounted-in-another-namespace`. Evidence that cannot be read for a reason other than
-   the process having exited (an unreadable mount table, a missing namespace link on a live
-   process, a mount table over its size bound) is never read as absence: the pass is
-   `namespace-scan-incomplete`. A same-UID process whose namespace the kernel hides (it made
-   itself non-dumpable) REFUSES by default: `namespace-unreadable:COMM`, since nothing shows its
-   namespace lacks the checkout. `--accept-unreadable-namespace COMM` (repeatable; `systemd`,
-   `(sd-pam)`, `sshd`, `sshd-session`, `gnome-keyring-d`) accepts such a process only when its
-   `comm` is the named one AND it sits in its expected cgroup AND it started before the slot was
-   created. The expected cgroups are:
-   - `systemd` and `(sd-pam)`: the user manager's `init.scope`;
-   - sshd: a `session-*.scope`;
-   - `gnome-keyring-d` (the kernel's 15-character name for `gnome-keyring-daemon`): a
-     `session-*.scope`, or its own `gnome-keyring-daemon.service`, or the
-     `org.freedesktop.secrets` D-Bus service, under the user manager's `app.slice`.
-
-   Every accepted process is printed on the result line as `accepted=PID:COMM:CGROUP`. Accepting
-   a process is an exception the operator takes on, within these bounds; it is not proof that the
-   process's namespace lacks the checkout. The bounds narrow the case, but a process older than the
-   slot could still copy a namespace after the bind exists and make that copy private, and the
-   host unmount would not remove it.
-4. **Delete** the subvolume with the existing `sudo -n btrfs subvolume delete`, which is O(1);
+3. **Delete** the subvolume with the existing `sudo -n btrfs subvolume delete`, which is O(1);
    the step has 125 seconds (`delete-timeout`, `delete-refused`). An abandoned delete may still
    complete after the command returned; the result says so.
+
+**There is no pass over other mount namespaces, and this is the accepted residual.** A process
+outside the validation's slice may hold its own copy of the slot's mount in another mount
+namespace: a sandbox, container or session namespace created while the slot was mounted. When
+that copy is a slave copy (the usual default), the host's unmount in step 2 removes it too. When
+the process made its copy private, the copy stays, and nothing in this teardown sees it. The
+kernel refuses neither the unmount nor the delete because of it, so the teardown goes ahead and
+that process loses its checkout: its copy then shows an empty directory, and writing there fails.
+No other slot is affected. A validation's own processes are in its slice and are killed in step 1
+before any of this. An earlier version of this teardown ran a pass that looked for such copies.
+It was dropped because finding them means scanning every process's mount namespace through
+`/proc`, and normal removal reads no `/proc` process table.
+
+**Open question: the space of a deleted subvolume while a stale copy remains.** Whether btrfs
+gives back the space of a deleted subvolume while such a private copy still exists is not
+measured yet; it is being measured on a real pass of 24 subvolumes. Until that is settled, treat
+the space as possibly still in use until the last process holding the copy has exited.
 
 That delete is the teardown's only deleter, including when `wrkslots recover` finishes an
 interrupted teardown. It runs no `git worktree prune` (which is repository-wide) and deletes no
@@ -1297,13 +1298,13 @@ slot, a leftover fenced path that is not exactly the empty mount point the delet
 **An interrupted teardown stays a unit-proof teardown.** Before its finish journal is written the
 teardown holds the slot (`wrkslots status` shows `held=yes`, reason "unit-proof teardown of
 generation G in progress (#2392) ..."), and the journal itself records the policy in its
-forward-compatible extension slot (`x.removal_policy`, with the accepted unreadable processes).
-`wrkslots recover` resumes such a journal in unit-proof mode only (one-shot unmounts, the
-namespace pass, no fallback); any other finish of it refuses by name, and so does an older
-wrkslots, whose `recover` refuses the held slot. The journal also records the bare host directory
-the fence saw beneath the bind (`x.removal_policy.fenced_underlay`). After a crash between the
-subvolume delete and the removal of that empty directory, recovery removes it only when it is
-exactly that directory, then completes, reporting each private submodule Git directory again
+forward-compatible extension slot (`x.removal_policy`; its `accept_unreadable` member is kept
+for compatibility and is always empty). `wrkslots recover` resumes such a journal in unit-proof
+mode only (one-shot unmounts, no fallback); any other finish of it refuses by name, and so does
+an older wrkslots, whose `recover` refuses the held slot. The journal also records the bare host
+directory the fence saw beneath the bind (`x.removal_policy.fenced_underlay`). After a crash
+between the subvolume delete and the removal of that empty directory, recovery removes it only
+when it is exactly that directory, then completes, reporting each private submodule Git directory again
 from the retained registration. That inventory runs in a child, bounded (4096 entries, 16 levels
 and a 60-second wall backstop) and never following a symlink. When it cannot be completed it is
 reported as unknown with its reasons (`submodule-admin-inventory=unknown: ...`,
@@ -1311,7 +1312,11 @@ reported as unknown with its reasons (`submodule-admin-inventory=unknown: ...`,
 either way.
 
 Recovery first checks, in a child, whether each recorded helper (launched, bound or abandoned)
-still runs. A helper counts as running when, on the same boot:
+still runs. This check is the one process walk on the unit-proof route: it lists `/proc` once
+and reads each process's command line. It runs only in crash recovery, and only when the finish
+journal records a helper; a normal removal never runs it. It stays until #2519 replaces it with
+a lifetime lock that a helper holds while it runs. A helper counts as running when, on the same
+boot:
 - a process is alive with its bound pid and start time;
 - a process carries its launch token (a bootstrap, before or without exec); or
 - a process is running its recorded command line (the root command can outlive `sudo`).
@@ -1324,8 +1329,8 @@ recovery refuses `helper-still-running` and does nothing else (no restoration, n
 Once they have exited, recovery clears the record and re-derives the state: the bind is
 re-established where the subvolume still exists. Recovery of a present checkout then re-enters
 the delete step, which runs the same proof as the teardown in the same order: the lock check,
-the kill (recorded in the finish journal), the one-shot unmount, the one namespace pass and the
-delete. It runs no process census.
+the kill (recorded in the finish journal), the one-shot unmount and the delete. It runs no
+process census.
 
 The batch's seal journal records the policy too (`x.removal_policy`, written with the seal), so
 every later seal recovery follows it, whatever process runs it. Under this policy no ordinary seal
@@ -1340,9 +1345,7 @@ with the held finish journal, and its `recover`, `remove` and `create` refuse. O
 release, its `unhold` also refuses while the seal exists, and so does `recover
 --override-unjudgeable-seal`. No releasing sequence was observed. An older reader is not bound by
 this policy, though, so an operator's explicit override on another older release remains a policy
-concern, not a guarantee. A
-recovery that used `--accept-unreadable-namespace` prints what it accepted
-(`unit-proof-recovery ... accepted=...`) on success and on refusal. The hold is released only under the
+concern, not a guarantee. The hold is released only under the
 registry locks, at the end of the command that completed the teardown, or of the one that ran
 or resumed it and was refused with the slot unchanged, when no finish journal is left for the
 slot; `wrkslots unhold` refuses it by name while
@@ -1357,7 +1360,7 @@ deleted and never re-binds it. Each teardown prints one
 line, for example:
 
 ```text
-unit-proof slot=validate-fresh-... result=retired at=2026-11-28T15:00:00+00:00 load1=241.3 kill=killed kill_wait_s=0.01 unmount_s=0.05 scan_s=0.71 namespaces=140 unreadable="..." accepted=1234:systemd:/user.slice/user-1000.slice/user@1000.service/init.scope delete_s=0.2 referenced_bytes=31457280 registration_pending=1 branch_pending=1 submodules_pending=3 remove_s=3.1
+unit-proof slot=validate-fresh-... result=retired at=2026-11-28T15:00:00+00:00 load1=241.3 kill=killed kill_wait_s=0.01 unmount_s=0.05 delete_s=0.2 referenced_bytes=31457280 registration_pending=1 branch_pending=1 submodules_pending=3 remove_s=3.1
 ```
 
 **The result names are a stable interface: new ones may be added, none is ever renamed.** They
@@ -1366,7 +1369,9 @@ are `retired`, `cgroup-not-empty`, `checkout-in-use-through-host-path`,
 `delete-timeout`, `delete-refused`, `slot-not-unit-proof-placed`, `teardown-stuck`,
 `refused-before-proof` (a lock, journal or preflight refusal before the teardown's own steps, or
 a step not attempted after an abandoned helper), `outside-proof-retained`, and, since #2392's
-supervised steps, `kill-timeout` and `unmount-timeout`.
+supervised steps, `kill-timeout` and `unmount-timeout`. Since the namespace pass was dropped,
+`checkout-mounted-in-another-namespace`, `namespace-scan-incomplete` and `namespace-unreadable`
+are no longer produced; they stay on this list because no name is ever removed or reused.
 
 `wrkslots sweep-validate-teardowns --coordinator-pid P` re-attempts exactly the slots whose last
 unit-proof result was transient, once each per sweep, with the same bounds. A slot that fails
@@ -1382,8 +1387,8 @@ not detected:
 - a same-UID process that reaches into a running validation through `/proc/PID/root`, `cwd` or
   `fd`, or ptrace, and keeps a reference;
 - a hold through the worktrees image's own root path, which only wrkslots uses;
-- a private mount-namespace copy held by an allow-listed non-dumpable process;
-- a mount namespace with no live process.
+- a private copy of the slot's mount in another mount namespace (the accepted residual above),
+  including one in a mount namespace with no live process.
 
 ## Slot-state homes
 
