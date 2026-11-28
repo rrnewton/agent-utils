@@ -1199,10 +1199,11 @@ incomplete evidence, never read as a shorter result.
 A helper that can change state (the kill, and a privileged `mount`, `umount` or `btrfs subvolume
 delete`) is written into a journal BEFORE it starts, with state `launched`, its command line, boot
 id, time, and a random launch token that its bootstrap also carries in its own argv
-(`--launch=TOKEN`). If that record cannot be written, the helper is not started. The kill runs
-before the finish journal exists, so it is written into the batch's seal journal
-(`x.unit_proof_helpers`); every other helper goes into the finish journal
-(`x.removal_policy.abandoned`). The bootstrap reports its pid and start time and then waits. It
+(`--launch=TOKEN`). If that record cannot be written, the helper is not started. Every helper,
+the kill included, is written into the slot's finish journal (`x.removal_policy.abandoned`),
+which exists, with the slot held, before the first of them runs. A finish journal that still
+records a helper is never cleared, so the hold stays with it. The bootstrap reports its pid and
+start time and then waits. It
 runs the privileged command (or the kill) only after that identity is journaled (state `bound`;
 exec keeps both) and it has been sent its go. If the command dies before that, the bootstrap reads
 end-of-file and exits without running anything; if the identity cannot be journaled, the
@@ -1231,8 +1232,14 @@ ones too). Anything else refuses `slot-not-unit-proof-placed` by name: a linked 
 another repository (shared admin), a repository inside the checkout, and anything that cannot
 be classified (a `.git` that is unreadable, malformed or points nowhere, or files with no
 `.git`). The delete step checks the same again. What needs the bind down (content beneath it,
-the unmount's `EBUSY`, another namespace's mount) can only refuse there, after the kill and the
-fence, which is then rolled back.
+the unmount's `EBUSY`, another namespace's mount) can only refuse there, after the fence, which is
+then rolled back.
+
+The four steps below are the delete step's, in this order, after the hold, the finish journal and
+the path fence. Before step 1 the delete step checks the Git locks again, in every repository that
+may register the checkout, at its fenced and its recorded path; this is the same strict check as
+admission, and an unreadable lock state or an uncertain repository refuses. A recovered teardown
+takes the same steps in the same order.
 
 1. **Kill.** `cgroup.kill` on the validation's slice `validate-SLOT.slice`, then a wait driven by
    `cgroup.events`, at most 60 seconds, for it to empty. Removal of the cgroup counts as empty.
@@ -1264,10 +1271,11 @@ fence, which is then rolled back.
      `session-*.scope`, or its own `gnome-keyring-daemon.service`, or the
      `org.freedesktop.secrets` D-Bus service, under the user manager's `app.slice`.
 
-   Every accepted process is printed on the result line as `accepted=PID:COMM:CGROUP`. A process
-   that started before the slot existed cannot hold a private copy of the slot's later bind:
-   either it shares a namespace that the host unmount covers, or its private namespace never
-   received the mount.
+   Every accepted process is printed on the result line as `accepted=PID:COMM:CGROUP`. Accepting
+   a process is an exception the operator takes on, within these bounds; it is not proof that the
+   process's namespace lacks the checkout. The bounds narrow the case, but a process older than the
+   slot could still copy a namespace after the bind exists and make that copy private, and the
+   host unmount would not remove it.
 4. **Delete** the subvolume with the existing `sudo -n btrfs subvolume delete`, which is O(1);
    the step has 125 seconds (`delete-timeout`, `delete-refused`). An abandoned delete may still
    complete after the command returned; the result says so.
@@ -1312,16 +1320,21 @@ An unknown boot id counts as still running. So does any process whose command li
 unreadable, or empty (after bounded re-reads, since an exec in progress reads empty for a moment)
 without proof that it exited, is exiting or is a kernel thread. While a helper may still run,
 recovery refuses `helper-still-running` and does nothing else (no restoration, no mount call).
-Seal recovery does the same for the seal's recorded kill, so the seal (which blocks
-`validate-run`) stays until the kill has ended.
 
 Once they have exited, recovery clears the record and re-derives the state: the bind is
-re-established where the subvolume still exists. Recovery of a present checkout then runs the
-same proof as the teardown: the kill (step 1, recorded in the finish journal), then the delete
-step's one-shot unmount, the one namespace pass and the delete. It runs no process census, and
-under this policy no seal recovery runs an operator process scan. A sealed target that is absent
-while its row remains, with its coordinator not proven dead, stays until that coordinator has
-exited. A
+re-established where the subvolume still exists. Recovery of a present checkout then re-enters
+the delete step, which runs the same proof as the teardown in the same order: the lock check,
+the kill (recorded in the finish journal), the one-shot unmount, the one namespace pass and the
+delete. It runs no process census.
+
+The batch's seal journal records the policy too (`x.removal_policy`, written with the seal), so
+every later seal recovery follows it, whatever process runs it. Under this policy no seal
+recovery or seal liveness check runs an operator process scan, and no step lists `/proc` to size
+an unused census budget. A sealed target that is absent while its row remains, with its
+coordinator not proven dead, stays until that coordinator has exited. An older wrkslots that
+meets an interrupted teardown keeps the seal: its seal recovery is paired with the held finish
+journal, and its `recover` and `remove` refuse the held slot. The only way it releases the slot
+is an explicit old `wrkslots unhold` followed by an old `recover`. A
 recovery that used `--accept-unreadable-namespace` prints what it accepted
 (`unit-proof-recovery ... accepted=...`) on success and on refusal. The hold is released only under the
 registry locks, at the end of the command that completed the teardown, or of the one that ran

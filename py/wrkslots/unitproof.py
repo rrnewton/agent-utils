@@ -137,6 +137,8 @@ SLICE_ABSENT_NOTE = "slice-absent: kill skipped"
 #: sit in its expected cgroup role and have started before the slot was
 #: created; every accepted one is echoed on the result line. Any other
 #: unreadable process is ``namespace-unreadable:<comm>`` and deletes nothing.
+#: An accepted process is an operator-accepted exception within these bounds,
+#: never proved absence (#2392 seat S5).
 ACCEPTABLE_UNREADABLE_ROLES: dict[str, re.Pattern[str]] = {
     # The user's service manager and its PAM helper: the manager's init.scope.
     "systemd": re.compile(r"/user@\d+\.service/init\.scope$"),
@@ -147,10 +149,13 @@ ACCEPTABLE_UNREADABLE_ROLES: dict[str, re.Pattern[str]] = {
     # gnome-keyring-daemon (its 15-character comm; the lead, 2026-11-28 9:48 AM
     # ET): a login's session scope (started by PAM), or its own service under
     # the user manager's app.slice -- the gnome-keyring-daemon unit, or the
-    # D-Bus activation of org.freedesktop.secrets. A process that started
-    # before the slot existed cannot hold a private copy of the slot's later
-    # bind: it shares a namespace the host unmount covers, or its own private
-    # namespace never received the mount.
+    # D-Bus activation of org.freedesktop.secrets. Like every entry here, this
+    # is an OPERATOR-ACCEPTED exception (#2392 seat S5): the bounds (named on
+    # the command line, this cgroup role, started before the slot was
+    # created, echoed on the result line) narrow it, but they do not prove
+    # that the process's namespace lacks the checkout -- a process older than
+    # the slot can still copy a namespace after the bind exists and make that
+    # copy private. Accepting it is the operator's assumption, not a proof.
     "gnome-keyring-d": re.compile(
         r"(?:/session-[^/]+\.scope"
         r"|/user@\d+\.service/app\.slice/(?:[^/]+\.slice/)*"

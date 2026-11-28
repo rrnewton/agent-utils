@@ -13763,45 +13763,23 @@ class _HelperJournal(_HelperRecorder):
         _write_journal(self.config, updated, journal_path=self.journal_path, helpers_authoritative=True)
 
 
-#: The validation-batch seal journal's x member that records the batch's
-#: unit-proof kill helpers (#2392 seat R2): the kill runs before any finish
-#: journal exists, and the seal (which blocks validate-run) is not lifted
-#: while one of them may still run.
-_SEAL_HELPERS_KEY = "unit_proof_helpers"
+def _journal_file_records_helpers(path: Path) -> bool:
+    """Whether the finish journal FILE records any helper; unreadable counts as yes."""
 
-
-class _SealHelperJournal(_HelperRecorder):
-    """The validation-batch seal journal's x.unit_proof_helpers as the recorder,
-    while the batch's unit-proof kill step runs; only the seal this invocation
-    published (``owned``) is written."""
-
-    def __init__(self, config: Config, owned: list[_RegularFileIdentity]) -> None:
-        self.config = config
-        self.owned = owned
-
-    def _rewrite(self, change: Callable[[list[dict[str, object]]], list[dict[str, object]]]) -> None:
-        if not _validate_batch_seal_is_owned(self.config, self.owned):
-            raise StateError("this batch no longer owns the validation-batch seal journal")
-        loaded = _load_validate_batch_seal_journal(self.config)
-        if loaded is None:
-            raise StateError("the validation-batch seal journal is missing")
-        _path, raw, _targets = loaded
-        journal = dict(raw)
-        extension = dict(cast("Mapping[str, object]", journal.get("x") or {}))
-        items = change(
-            [dict(item) for item in cast("list[Mapping[str, object]]", extension.get(_SEAL_HELPERS_KEY, []))]
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        existing = _strict_json_object(
+            _read_bounded_regular_file(path, "finish journal", 1 << 20), "finish journal"
         )
-        if items:
-            if not _valid_policy_member("abandoned", items):
-                raise StateError(f"internal: invalid x.{_SEAL_HELPERS_KEY}: {items!r}")
-            extension[_SEAL_HELPERS_KEY] = items
-        else:
-            extension.pop(_SEAL_HELPERS_KEY, None)
-        if extension:
-            journal["x"] = extension
-        else:
-            journal.pop("x", None)
-        _write_owned_validate_batch_seal_journal(self.config, journal, self.owned)
+        policy = _journal_removal_policy(path, existing)
+    except (Refusal, StateError, OSError, ValueError):
+        return True
+    return bool((policy or {}).get("abandoned"))
 
 
 def _clear_journal(
@@ -13816,6 +13794,18 @@ def _clear_journal(
         _ensure_event_log(config)
     writer = event_writer or _event_writer(config, config.machine)
     selected_path = journal_path or _journal_path(config)
+    if payload.get("kind") == "finish" and _journal_file_records_helpers(selected_path):
+        # #2392 seat S1: a finish journal that still records a mutating helper
+        # (launched, bound or abandoned, not proven gone) is the barrier that
+        # helper's lifetime depends on, for this and older readers alike: it is
+        # never cleared here (nor, with it, the unit-proof hold). Recovery clears
+        # the record once every helper is proven gone.
+        print(
+            f"wrkslots: helper-still-recorded: {selected_path.name} keeps its recorded "
+            "helper(s); the finish journal and the slot's hold stay for 'wrkslots recover'",
+            file=sys.stderr,
+        )
+        return
     writer.append(
         "operation-completed",
         {
@@ -46023,7 +46013,19 @@ def _validate_batch_seal_owner_liveness(
             # seal stamped with this namespace needs no host view:
             # this process table is authoritative for it.
             return "unknown", identity.pid, since, str(exc)
+    try:
+        unit_proof_seal = _seal_is_unit_proof(raw)
+    except StateError as exc:
+        return "unknown", identity.pid, since, f"the seal cannot be judged: {exc}"
     if operator is not None and operator.pid == os.getpid():
+        if unit_proof_seal:
+            # #2392 seat S2: under the unit-proof policy no operator process
+            # scan runs; this process IS the seal's recorded batch operator,
+            # so it does not block itself (the scan below would have
+            # excluded this pid too).
+            return "dead", operator.pid, since, (
+                "this process is the seal's batch operator (unit-proof: no operator scan)"
+            )
         # This process is the batch itself (or its in-process
         # continuation): it never blocks itself, exactly as the
         # process scan below excludes the caller's own pid.
@@ -46072,6 +46074,16 @@ def _validate_batch_seal_owner_liveness(
             identity.pid,
             since,
             f"the seal's actor is {state}: {reason}",
+        )
+    if unit_proof_seal:
+        # #2392 seat S2: a unit-proof seal always records its batch operator,
+        # judged above; without it nothing is proven, and no scan runs.
+        return (
+            "unknown",
+            identity.pid,
+            since,
+            "the unit-proof seal records no batch operator, and no operator process "
+            "scan runs under that policy",
         )
     unreadable: list[int] = []
     operators = _other_live_wrkslots_processes(
@@ -70463,6 +70475,27 @@ def _seal_operator(raw: Mapping[str, object]) -> ProcessIdentity | None:
     return _identity_from_obj(value, "validation-batch seal journal.x.operator")
 
 
+#: The validation-batch seal journal's x member that marks a unit-proof batch's seal
+#: (#2392 seat S2, the lead 2026-11-28 11:14 AM ET): written with the seal's FIRST
+#: write, validated exactly; absent means the legacy policy, never unit-proof by
+#: inference.
+_SEAL_UNIT_PROOF_POLICY: Mapping[str, object] = {"policy": REMOVAL_POLICY_UNIT_PROOF}
+
+
+def _seal_is_unit_proof(raw: Mapping[str, object]) -> bool:
+    """Whether a seal journal carries the unit-proof policy; anything malformed refuses."""
+
+    extension = raw.get("x")
+    if not isinstance(extension, Mapping) or "removal_policy" not in extension:
+        return False
+    if extension["removal_policy"] != _SEAL_UNIT_PROOF_POLICY:
+        raise StateError(
+            "validation-batch seal journal.x.removal_policy is not exactly "
+            f"{dict(_SEAL_UNIT_PROOF_POLICY)!r}; the seal cannot tell which policy governs it"
+        )
+    return True
+
+
 def _validate_batch_seal_journal(
     config: Config, path: Path, value: object
 ) -> tuple[Mapping[str, object], tuple[tuple[str, int, _PrivateCleanupTarget], ...]]:
@@ -70494,13 +70527,7 @@ def _validate_batch_seal_journal(
         raise StateError("validation-batch seal journal has no actor")
     if _seal_operator(raw) is None and _seal_operator_value(raw) is not None:
         raise StateError("validation-batch seal journal has no operator")
-    extension = raw.get("x")
-    if (
-        isinstance(extension, Mapping)
-        and _SEAL_HELPERS_KEY in extension
-        and not _valid_policy_member("abandoned", extension[_SEAL_HELPERS_KEY])
-    ):
-        raise StateError(f"validation-batch seal journal.x.{_SEAL_HELPERS_KEY} is malformed")
+    _seal_is_unit_proof(raw)  # validates x.removal_policy exactly (#2392 seat S2)
     targets = tuple(
         _private_cleanup_target_from_obj(
             config, item, f"validation-batch seal journal.targets[{index}]"
@@ -71106,25 +71133,23 @@ def _recover_validate_batch_seal_journal(
     recovery_kind: _ValidateBatchSealRecoveryKind,
     emit: bool = True,
     retain_evidence: bool = False,
-    unit_proof: bool = False,
 ) -> bool:
     loaded = _load_validate_batch_seal_journal(config)
     if loaded is None:
         return False
     path, raw, targets = loaded
-    extension = raw.get("x")
-    # #2392 seat R4: under the unit-proof policy (a unit-proof batch or recovery,
-    # or a seal that recorded unit-proof kill helpers) no operator process scan
-    # runs; an absent target whose actor is not proven dead stays unresolved.
-    unit_proof = bool(
-        unit_proof
-        or _UNIT_PROOF_FENCE.get()
-        or (isinstance(extension, Mapping) and _SEAL_HELPERS_KEY in extension)
-    )
-    # #2392 seat R2: nothing is done while a recorded kill helper may still run.
-    raw = _assert_seal_helpers_gone(config, path, raw)
     states, archives = _validate_global_state(config, require_repository=False)
     paired_finishes = _assert_validate_batch_seal_recovery_kind(config, recovery_kind)
+    # #2392 seats R4/S2: the policy comes from DURABLE state only -- the seal's
+    # own x.removal_policy (written with the seal by a unit-proof batch) or a
+    # paired finish journal's unit-proof policy. Under it no operator process
+    # scan runs, and an absent target whose actor is not proven dead stays
+    # unresolved. Absent both, the legacy decision applies unchanged.
+    unit_proof = _seal_is_unit_proof(raw) or any(
+        _removal_policy(config, finish_path, _load_journal(config, selected_path=finish_path)[1])
+        == REMOVAL_POLICY_UNIT_PROOF
+        for _record, finish_path in _validate_batch_seal_paired_finishes(config, targets)
+    )
     paired_slots = {item.slot for item in paired_finishes}
     records = {record.slot: record for state in states for record in state.slots}
     raw, targets = _upgrade_legacy_validate_batch_seal_targets(
@@ -72073,27 +72098,25 @@ def _assert_unit_proof_placement(config: Config, record: ActiveRecord, vcs: _Git
             "has no consistent mount identity: the bind record must name one subvolume "
             "directly under the image root, and a live bind must show exactly that subvolume"
         )
+    # (b) / #2392 seats R6/S3: an operator's Git lock on a checkout refuses
+    # here too, in EVERY repository that may register it (strict: a
+    # repository whose membership is unknown refuses), at its current and
+    # its recorded path; a lock state that cannot be read refuses as well.
+    _assert_unit_proof_locks(
+        config,
+        record.checkouts,
+        vcs,
+        {
+            checkout.name: (
+                _checkout_at_slot(config, record, checkout, slot_path)[1],
+                _stored_path(config, checkout.path, "checkout path"),
+            )
+            for checkout in record.checkouts
+        },
+        not_placed,
+    )
     for checkout in record.checkouts:
         _moved, path = _checkout_at_slot(config, record, checkout, slot_path)
-        # (b) / #2392 seat R6: an operator's Git lock on the checkout refuses
-        # here too, in EVERY repository that may register it (the set the
-        # delete step's own lock guard uses), at its current and its recorded
-        # path; a lock state that cannot be read refuses as well.
-        canonical = _stored_path(config, checkout.path, "checkout path")
-        for registering in _registration_repositories(config, checkout, vcs):
-            for candidate in dict.fromkeys((path.absolute(), canonical.absolute())):
-                try:
-                    lock = vcs.worktree_lock_state(registering, candidate)
-                except (Refusal, StateError, OSError) as exc:
-                    raise not_placed(
-                        f"the Git lock state of checkout {checkout.name} in repository "
-                        f"{registering} could not be read ({exc})"
-                    ) from exc
-                if lock is not None and lock[0] and lock != (True, WORKTREES_IMAGE_LOCK_REASON):
-                    raise not_placed(
-                        f"checkout {checkout.name} is locked in repository {registering} "
-                        f"({lock[1] or 'no reason given'})"
-                    )
         _private, refusals = _unit_proof_submodules(vcs, path)
         if refusals:
             raise not_placed(f"checkout {checkout.name}: {refusals[0]}")
@@ -72187,6 +72210,131 @@ def _registration_repositories(
                 except Exception:  # noqa: BLE001 -- one unreadable row names no repository
                     continue
     return repositories
+
+
+def _repository_membership(vcs: _GitVcs, repository: Path) -> str:
+    """Whether a registry-named ``repository`` is a Git repository, for admission
+    (#2392 seat S3): "repository", "absent" (nothing at the path), "not-a-repository"
+    (Git answered so), or why that could not be established (any other result)."""
+
+    try:
+        metadata = os.stat(repository)
+    except FileNotFoundError:
+        return "absent"
+    except OSError as exc:
+        return f"it cannot be examined ({exc})"
+    if not stat.S_ISDIR(metadata.st_mode):
+        return "not-a-repository"
+    try:
+        bare = vcs._run(repository, ["rev-parse", "--is-bare-repository"], check=False)
+        if bare.returncode != 0:
+            if "not a git repository" in (bare.stderr or ""):
+                return "not-a-repository"
+            return f"git rev-parse exited {bare.returncode}: {(bare.stderr or '').strip()[:200]}"
+        if bare.stdout.strip() == "true":
+            probe = vcs._run(repository, ["rev-parse", "--absolute-git-dir"], check=False)
+        else:
+            probe = vcs._run(repository, ["rev-parse", "--show-toplevel"], check=False)
+    except (Refusal, StateError, OSError) as exc:
+        return f"the Git probe failed ({exc})"
+    if probe.returncode != 0:
+        return f"git rev-parse exited {probe.returncode}: {(probe.stderr or '').strip()[:200]}"
+    same = Path(probe.stdout.strip()).resolve() == repository.resolve()
+    return "repository" if same else "not-a-repository"
+
+
+def _strict_registration_repositories(
+    config: Config, checkout: Checkout, vcs: _GitVcs, *, probe_git: bool = True
+) -> list[Path]:
+    """Every Git repository that may register ``checkout``, or a refusal (#2392 seat S3).
+
+    The same candidates as :func:`_registration_repositories` (the checkout's
+    recorded repository, then every repository a registry row names), but for
+    the unit-proof admission: a registry that cannot be read, a row whose
+    repository cannot be resolved, or a candidate whose membership cannot be
+    established REFUSES instead of being left out. Only a path with nothing at
+    it, or one Git answers is not a repository, is skipped. ``probe_git=False``
+    (test doubles only, as for the permissive helper) keeps every candidate.
+    """
+
+    candidates: list[Path] = []
+
+    def add(repository: Path) -> None:
+        if repository.absolute() not in candidates:
+            candidates.append(repository.absolute())
+
+    add(_stored_repository_path(config, checkout.repository)[1])
+    try:
+        states, _archives = _validate_global_state(config, require_repository=False)
+    except (Refusal, StateError, OSError) as exc:
+        raise Refusal(
+            f"the registry could not be read to find every repository that may register "
+            f"checkout {checkout.name} ({exc})"
+        ) from exc
+    for state in states:
+        for other in state.slots:
+            for other_checkout in other.checkouts:
+                if getattr(other_checkout, "vcs", "git") == "eden":
+                    continue
+                try:
+                    add(_stored_repository_path(config, other_checkout.repository)[1])
+                except (Refusal, StateError, OSError) as exc:
+                    raise Refusal(
+                        f"the repository of {other.slot_type}/{other.slot} checkout "
+                        f"{other_checkout.name} could not be resolved ({exc})"
+                    ) from exc
+    if not probe_git:
+        return candidates
+    found: list[Path] = []
+    for repository in candidates:
+        verdict = _repository_membership(vcs, repository)
+        if verdict == "repository":
+            found.append(repository)
+        elif verdict not in ("absent", "not-a-repository"):
+            raise Refusal(
+                f"whether {repository} is a Git repository that may register checkout "
+                f"{checkout.name} could not be established: {verdict}"
+            )
+    return found
+
+
+def _assert_unit_proof_locks(
+    config: Config,
+    checkouts: Sequence[Checkout],
+    vcs: _GitVcs,
+    paths: Mapping[str, Sequence[Path]],
+    not_placed: Callable[[str], Refusal],
+    *,
+    probe_git: bool = True,
+) -> None:
+    """No operator lock on any checkout, at any of its ``paths``, in any repository that
+    may register it -- and nothing unknown (#2392 seats R6/S3/S4). Read-only; run by the
+    admission before anything is sealed and by the delete step before the kill."""
+
+    for checkout in checkouts:
+        try:
+            repositories = _strict_registration_repositories(
+                config, checkout, vcs, probe_git=probe_git
+            )
+        except Refusal as exc:
+            raise not_placed(f"checkout {checkout.name}: {exc}") from exc
+        lock_state = getattr(vcs, "worktree_lock_state", None)
+        if lock_state is None:
+            raise not_placed(f"checkout {checkout.name}: its Git lock state cannot be read")
+        for registering in repositories:
+            for candidate in dict.fromkeys(path.absolute() for path in paths[checkout.name]):
+                try:
+                    lock = lock_state(registering, candidate)
+                except (Refusal, StateError, OSError) as exc:
+                    raise not_placed(
+                        f"the Git lock state of checkout {checkout.name} in repository "
+                        f"{registering} could not be read ({exc})"
+                    ) from exc
+                if lock is not None and lock[0] and lock != (True, WORKTREES_IMAGE_LOCK_REASON):
+                    raise not_placed(
+                        f"checkout {checkout.name} is locked in repository {registering} "
+                        f"({lock[1] or 'no reason given'})"
+                    )
 
 
 def _unlock_own_registration_locks(
@@ -72412,6 +72560,25 @@ def _validate_subvolume_delete_first(
             private_submodules[checkout.name] = private
         elif vcs.initialized_submodules(moved_paths[checkout.name]):
             return False
+    if unit_proof is not None:
+        # #2392 seats S3/S4: the lock admission again, strict, before the kill
+        # -- for a recovered teardown too (a lock taken while it was
+        # interrupted, or a lock state that cannot be read, refuses here with
+        # nothing killed and nothing deleted).
+        _assert_unit_proof_locks(
+            config,
+            moved_checkouts,
+            vcs,
+            {
+                checkout.name: (
+                    moved_paths[checkout.name],
+                    _stored_path(config, checkout.path, "checkout path"),
+                )
+                for checkout in moved_checkouts
+            },
+            not_placed,
+            probe_git=registration_probe,
+        )
     # #1766: judge every repository registration of every checkout
     # before anything irreversible.  A locked registration makes prune
     # skip the entry, which the old order discovered only after the
@@ -72455,6 +72622,18 @@ def _validate_subvolume_delete_first(
                         "name one subvolume directly under the image root, and a "
                         "live bind must show exactly that subvolume"
                     )
+                # Step 1 (#2392 seats S1/S4): the kill of the validation's
+                # slice, here -- after the hold and the finish journal exist
+                # (the kill is recorded in that journal, which an older
+                # reader keeps with its seal) and after the lock admission
+                # above; the same place for a recovered teardown.
+                try:
+                    _unit_proof_kill_step(record.slot, report)
+                except unitproof.UnitProofError as kill_error:
+                    raise Refusal(
+                        f"{kill_error}; nothing was unmounted or deleted (slot {record.slot})"
+                    ) from kill_error
+                _interrupt_for_test("after-unit-proof-kill")
                 started = time.monotonic()
                 try:
                     with supervise.step(
@@ -77709,7 +77888,9 @@ def _seal_validate_batch_targets(
                         _read_process_identity(os.getpid()),
                         pidns_inode=f"pid:[{_namespace_inode('pid')}]",
                     )
-                )
+                ),
+                # #2392 seat S2: the policy, durable from the seal's first write.
+                **({"removal_policy": dict(_SEAL_UNIT_PROOF_POLICY)} if unit_proof else {}),
             },
             "targets": [],
         }
@@ -78377,7 +78558,6 @@ def _remove_validate_batch_in_scope(
     live_use_recheck = _LiveUseRecheckBudget()
     owned_seal: list[_RegularFileIdentity] = []
     _seal_token = _ACTIVE_REMOVE_LOCK_BUDGET.set(remove_budget)
-    seal_kept: str | None = None
     try:
         _seal_validate_batch_targets(
             config,
@@ -78407,8 +78587,12 @@ def _remove_validate_batch_in_scope(
         census_budget = _ReadOnlyCommandBudget.start(
             timeout_seconds=resolved_census_seconds,
             stdout_limit=_PROCESS_CENSUS_OUTPUT_BYTES_LIMIT,
-            stderr_limit=_validate_remove_batch_census_stderr_bytes(
-                len(private_targets)
+            # #2392 seat S2: the unit-proof teardown runs no census, so its
+            # (unused) budget is not sized by enumerating /proc.
+            stderr_limit=(
+                _VALIDATE_REMOVE_BATCH_CENSUS_STDERR_BYTES * max(1, len(private_targets))
+                if unit_proof
+                else _validate_remove_batch_census_stderr_bytes(len(private_targets))
             ),
             input_limit=_MOUNTINFO_CENSUS_BYTES_LIMIT,
             rerun_census_seconds=_census_rerun_seconds(resolved_census_seconds),
@@ -78420,40 +78604,6 @@ def _remove_validate_batch_in_scope(
             if private_targets
             else "",
         )
-        if unit_proof:
-            # Unit-proof step 1, per sealed slot: kill the validation's
-            # slice and wait, bounded and event-driven, until it is empty.
-            # A slot whose slice stays populated is retained by name; no
-            # census follows for any slot. #2392 seat R2: each kill helper
-            # is recorded in this batch's seal journal before it is spawned
-            # (no finish journal exists yet), and the seal is not lifted
-            # while one may still run.
-            seal_recorder = supervise.LAUNCH_RECORDER.set(
-                _SealHelperJournal(config, owned_seal)
-            )
-            try:
-                for slot, generation in requested:
-                    if slot not in private_targets:
-                        continue
-                    report = unit_proof_reports.setdefault(slot, {"slot": slot})
-                    try:
-                        _unit_proof_kill_step(slot, report)
-                    except unitproof.UnitProofError as exc:
-                        report["result"] = exc.result
-                        retained.append(
-                            {
-                                "slot": slot,
-                                "generation": generation,
-                                "reason": (
-                                    f"{exc}; nothing was unmounted or deleted "
-                                    f"(slot {slot})"
-                                ),
-                            }
-                        )
-                        del private_targets[slot]
-                        continue
-            finally:
-                supervise.LAUNCH_RECORDER.reset(seal_recorder)
         private_paths = [
             private_target.path for private_target in private_targets.values()
         ]
@@ -78644,12 +78794,7 @@ def _remove_validate_batch_in_scope(
                         config,
                         recovery_kind=_ValidateBatchSealRecoveryKind.SEAL_ONLY,
                         emit=False,
-                        unit_proof=unit_proof,
                     )
-        except _HelperStillRunning as exc:
-            # #2392 seat R2: a recorded kill helper may still run, so the
-            # seal stays (validate-run keeps refusing) for 'wrkslots recover'.
-            seal_kept = str(exc)
         except Refusal as retire_exc:
             if isinstance(retire_exc, _LockBusy) and _batch_finish_outstanding(
                 config, requested, include_shared=not single_validate_complete
@@ -78692,7 +78837,6 @@ def _remove_validate_batch_in_scope(
                     config,
                     recovery_kind=_ValidateBatchSealRecoveryKind.SEAL_ONLY,
                     emit=False,
-                    unit_proof=unit_proof,
                 )
                 raise
     if unit_proof:
@@ -78719,8 +78863,6 @@ def _remove_validate_batch_in_scope(
             for slot, _generation in requested
             if slot in unit_proof_reports
         ]
-    if seal_kept is not None:
-        payload["seal_kept"] = seal_kept
     return payload
 
 
@@ -84720,19 +84862,12 @@ def _recover_finish_resume(
                     )
                     identity_verified = True
                     if recovery_unit_proof:
-                        # #2392 seat R4: no ordinary census under the policy.
-                        # Recovery runs the forward proof: step 1 here (the
-                        # recorded kill of the validation's slice), then the
-                        # delete step's one-shot unmount and ONE namespace
-                        # pass, exactly as the forward teardown, whose
-                        # census is likewise empty.
-                        try:
-                            _unit_proof_kill_step(record.slot, recovery_report)
-                        except unitproof.UnitProofError as kill_error:
-                            raise Refusal(
-                                f"{kill_error}; nothing was unmounted or deleted "
-                                f"(slot {record.slot})"
-                            ) from kill_error
+                        # #2392 seats R4/S1/S4: no ordinary census under the
+                        # policy. The delete step this recovery re-enters runs
+                        # the forward proof in the forward order: the strict
+                        # lock admission, the recorded kill, the one-shot
+                        # unmount, ONE namespace pass, the delete -- exactly as
+                        # the forward teardown, whose census is likewise empty.
                         recovery_census = _ProcessPathCensus((), ())
                     else:
                         recovery_census = _capture_process_path_census(
@@ -84892,38 +85027,13 @@ def _assert_abandoned_helpers_gone(
     _assert_recorded_helpers_gone(recorded, f"slot {record.slot}")
     journal.update(_without_removal_policy_member(journal, "abandoned"))
     _write_journal(config, journal, journal_path=journal_path, helpers_authoritative=True)
+    _interrupt_for_test("after-unit-proof-helpers-cleared")
     shown = ", ".join(f"{item['op']}:{item.get('pid', '-')}:{item['state']}" for item in recorded)
     print(
         f"wrkslots: unit-proof-recovery: the recorded helper(s) {shown} of slot "
         f"{record.slot} have exited; recovery re-derives the bind and subvolume state",
         file=sys.stderr,
     )
-
-
-def _assert_seal_helpers_gone(
-    config: Config, path: Path, raw: Mapping[str, object]
-) -> Mapping[str, object]:
-    """The seal journal's recorded kill helpers (#2392 seat R2): refuse, with nothing
-    done, while one may still run; clear them once every one is gone. Returns the
-    seal journal as it now stands."""
-
-    extension = raw.get("x")
-    recorded = (
-        cast("list[dict[str, object]]", extension.get(_SEAL_HELPERS_KEY, []))
-        if isinstance(extension, Mapping)
-        else []
-    )
-    if not recorded:
-        return raw
-    _assert_recorded_helpers_gone(recorded, "the validation-batch seal journal")
-    updated = dict(raw)
-    remaining = {key: value for key, value in cast("Mapping[str, object]", extension).items() if key != _SEAL_HELPERS_KEY}
-    if remaining:
-        updated["x"] = remaining
-    else:
-        updated.pop("x", None)
-    _write_validate_batch_seal_journal(config, updated)
-    return updated
 
 
 def _post_delete_underlay_recovered(

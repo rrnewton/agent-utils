@@ -349,7 +349,10 @@ def test_f5_buck2_and_unknown_roles_are_never_accepted(tmp_path: Path) -> None:
     test_f5_gnome_keyring_daemon_is_accepted_only_named_in_its_role_and_older_than_the_slot.)"""
 
     assert "buck2" not in unitproof.ACCEPTABLE_UNREADABLE_ROLES
-    assert unitproof.ACCEPTABLE_UNREADABLE_ROLES["gnome-keyring-d"].pattern.endswith(")$")
+    # Seat S5: the accepted set exactly; any further widening fails here.
+    assert set(unitproof.ACCEPTABLE_UNREADABLE_ROLES) == {
+        "systemd", "(sd-pam)", "sshd", "sshd-session", "gnome-keyring-d"
+    }
     ok, why = unitproof.unreadable_acceptance(tmp_path, "buck2", {"buck2"}, 1e12, tmp_path)
     assert not ok and why == "no cgroup role is known for it"
     with pytest.raises(SystemExit):
@@ -1336,11 +1339,16 @@ def test_b5_recovery_census_refusal_rolls_back_a_bound_fence_with_the_one_shot_u
         )
 
     monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", kill_refuses)
-    # The fenced slot is a bind: the rollback relocates it.
+    # The fenced slot is a bind (with its record and a consistent identity, so the
+    # delete step reaches its kill, seat S1): the rollback relocates it.
     monkeypatch.setattr(
         wrkslots, "_worktrees_bind_slot", lambda _c, path: "val1" if Path(path) == fenced else None
     )
     monkeypatch.setattr(worktreesimage, "image_mount_dir", lambda *_a: tmp_path)
+    monkeypatch.setattr(
+        worktreesimage, "load_bind_records", lambda *_a: {"val1": worktreesimage.BindRecord("val1")}
+    )
+    monkeypatch.setattr(wrkslots, "_unit_proof_subvolume_identity", lambda *_a: ("0:83", "/val1"))
     monkeypatch.setattr(wrkslots, "_refresh_owned_mounts", lambda *_a: None)
     relocations: list[bool] = []
 
@@ -2069,18 +2077,20 @@ def test_b6_the_command_returns_within_its_bound_when_the_kill_step_hangs_unkill
 ) -> None:
     """Real entry (remove --validate-complete --unit-proof): the kill step's child never
     finishes and cannot be killed. The command still returns within the step bound plus
-    the fixed grace, names kill-timeout with the abandoned helper's pid, and nothing was
-    sealed into a journal for the slot. Since seat R2 the kill is a recorded mutation:
-    its entry stays in the batch's seal journal as abandoned, so the seal (which blocks
-    validate-run) is kept for 'wrkslots recover' instead of being lifted."""
+    the fixed grace and names kill-timeout with the abandoned helper's pid.
+
+    GOALPOST CHANGE for the seat's own judgment (seat S1, the lead 11:14 AM ET): until
+    5fb1ba6a the kill ran in the batch before any finish journal, and this test asserted
+    "no finish journal for the slot" (5fb1ba6a: "and the seal keeps the abandoned kill").
+    The kill is now step 1 of the delete step, so a hung kill leaves the slot HELD with
+    its finish journal holding the abandoned kill entry -- the state an older reader
+    keeps (its seal recovery is paired; its recover refuses the hold)."""
 
     project, _repository, _remote = t.make_project(tmp_path)
     assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
     t.set_original_coordinator_dead(project)
-    monkeypatch.setattr(
-        wrkslots, "_assert_unit_proof_placement",
-        lambda _c, record, _v: wrkslots._assert_unit_proof_representation(record),
-    )
+    config = wrkslots._load_config(str(project), "testhost")
+    _placed_on_a_bind(monkeypatch, tmp_path, wrkslots._slot_directory(config, "val1", "validate"))
     monkeypatch.setattr(unitproof, "EMPTY_WAIT_SECONDS", 0.3)
     monkeypatch.setattr(unitproof, "STEP_MARGIN_SECONDS", 0.2)
     monkeypatch.setattr(os, "killpg", lambda *_a: None)  # uninterruptible, as far as we can tell
@@ -2110,13 +2120,12 @@ def test_b6_the_command_returns_within_its_bound_when_the_kill_step_hangs_unkill
         assert "result=kill-timeout" in output.out
         assert abandoned is not None
         assert elapsed < 0.5 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 20.0
-        assert not list(t.control_directory(project).glob("FINISH.*val1.journal"))
-        config = wrkslots._load_config(str(project), "testhost")
-        seal = cast("dict[str, object]", json.loads(
-            wrkslots._validate_batch_seal_journal_path(config).read_text()
-        ))
-        (kept,) = cast("list[dict[str, object]]", cast("dict[str, object]", seal["x"])["unit_proof_helpers"])
+        journals = list(t.control_directory(project).glob("FINISH.*val1.journal"))
+        assert len(journals) == 1, (output.out + output.err, sorted(p.name for p in t.control_directory(project).iterdir()))
+        (journal,) = journals
+        (kept,) = cast("list[dict[str, object]]", cast("dict[str, object]", _policy(journal))["abandoned"])
         assert kept["state"] == "abandoned" and str(kept["pid"]) == abandoned.group(1)
+        assert _held(project)
     finally:
         if abandoned is not None:
             _reap_literal(int(abandoned.group(1)))
@@ -2526,12 +2535,20 @@ def test_n6_post_delete_recovery_reports_the_private_admin_from_the_retained_reg
         )
 
     admin_before = tree(own)
+    seal_path = wrkslots._validate_batch_seal_journal_path(config)
+    assert seal_path.exists()
+    extra = _trap_extra_scans(monkeypatch)
     code = wrkslots.main(
         ["--project-root", str(project), "recover", "--coordinator-authorized",
          "--coordinator-pid", str(os.getpid())]
     )
     output = capsys.readouterr()
     assert code == 0, output.err
+    # Seat S2, route 3: the finish COMPLETED (real state update) and the tail's
+    # seal-only recovery then retired the seal under the seal's own policy: no
+    # operator scan and no /proc host-process count anywhere in this recovery.
+    assert not seal_path.exists() and not journal_path.exists()
+    assert extra == [], extra
     assert tree(own) == admin_before  # the registration and its modules: untouched
     assert (admin_module / "HEAD").is_file()  # kept
     if deadline == "backstop-hit":
@@ -2765,7 +2782,7 @@ def test_b_admission_refuses_an_inconsistent_bind_or_a_locked_checkout_before_an
     fenced, a bind whose identity is inconsistent and a checkout an operator locked in
     Git (both were refused only in the delete step before)."""
 
-    project, repository, _remote = t.make_project(tmp_path)
+    project, repository, remote = t.make_project(tmp_path)
     assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
     t.set_original_coordinator_dead(project)
     config = wrkslots._load_config(str(project), "testhost")
@@ -2814,10 +2831,39 @@ def test_b_admission_refuses_an_inconsistent_bind_or_a_locked_checkout_before_an
     untouched()
     monkeypatch.setattr(wrkslots._GitVcs, "worktree_lock_state", real_lock_state)
     # ... and a lock held only in a SECOND repository that registers the checkout
-    # refuses too (the admission asks every repository of the delete step's set).
-    second = tmp_path / "second"
-    second.mkdir()
-    t.git(second, "init", "-q", "-b", "main")
+    # refuses too. Seat S3: that repository is named by REAL registry state (a slot
+    # row of its own), and the strict inventory asks it.
+    second = _second_registering_repository(project, remote, checkout)
+    assert wrkslots.main(argv) != 0
+    err = capsys.readouterr().err
+    assert f"is locked in repository {second} (operator in the second repository)" in err
+    untouched()
+    # Seat S3: when that repository's membership cannot be established (an injected
+    # recognition failure), it is NOT left out: the admission refuses by name.
+    real_run = wrkslots._GitVcs._run
+
+    def failing_probe(repository: Path, args: object, **kwargs: object) -> object:
+        if Path(repository) == second and list(cast("list[str]", args))[:1] == ["rev-parse"]:
+            return subprocess.CompletedProcess(["git"], 1, "", "fatal: injected probe failure")
+        return real_run(repository, args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots._GitVcs, "_run", staticmethod(failing_probe))
+    assert wrkslots.main(argv) != 0
+    err = capsys.readouterr().err
+    assert f"whether {second} is a Git repository that may register checkout" in err
+    assert "injected probe failure" in err
+    untouched()
+
+
+def _second_registering_repository(project: Path, remote: Path, checkout: Path) -> Path:
+    """A second repository named by real registry state (its own agent slot row) that also
+    holds a LOCKED registration of ``checkout`` (#2392 seat S3)."""
+
+    second = project / "repo-other"
+    subprocess.run(["git", "clone", "-q", str(remote), str(second)], check=True,
+                   capture_output=True, text=True)
+    assert t.create(project, slot="other", agent="other", branch="other/task",
+                    repository_name="repo-other").returncode == 0
     entry = second / ".git" / "worktrees" / "val1-elsewhere"
     entry.mkdir(parents=True)
     (entry / "gitdir").write_text(f"{checkout}/.git\n")
@@ -2827,15 +2873,7 @@ def test_b_admission_refuses_an_inconsistent_bind_or_a_locked_checkout_before_an
     assert wrkslots._GitVcs().worktree_lock_state(second, checkout) == (
         True, "operator in the second repository"
     )
-    real_set = wrkslots._registration_repositories
-    monkeypatch.setattr(
-        wrkslots, "_registration_repositories",
-        lambda *a, **k: [*real_set(*a, **k), second],
-    )
-    assert wrkslots.main(argv) != 0
-    err = capsys.readouterr().err
-    assert f"is locked in repository {second} (operator in the second repository)" in err
-    untouched()
+    return second
 
 
 # ----------------------------------------- #2392 seats R1/R2: one identity, recorded kill
@@ -3188,75 +3226,79 @@ def test_r2_a_stale_journal_write_refuses_when_the_recorded_helpers_cannot_be_re
         assert cast("dict[str, object]", _policy(journal_path))["abandoned"] == [entry]
 
 
-def _seal_journal(project: Path) -> tuple[wrkslots.Config, list[wrkslots._RegularFileIdentity], Path]:
-    config = wrkslots._load_config(str(project), "testhost")
-    path = wrkslots._validate_batch_seal_journal_path(config)
-    payload = {
-        "schema": wrkslots._VALIDATE_BATCH_SEAL_SCHEMA, "kind": "validate-batch-seal",
-        "machine": "testhost", "created_at": "2026-11-28T12:00:00Z",
-        "actor": wrkslots._identity_to_obj(wrkslots._read_process_identity(os.getpid())),
-        "targets": [],
-    }
-    owned: list[wrkslots._RegularFileIdentity] = []
-    wrkslots._write_owned_validate_batch_seal_journal(config, payload, owned)
-    return config, owned, path
+def _placed_on_a_bind(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, canonical: Path) -> None:
+    """Make val1 look placed on a worktrees-image bind (canonical or fenced path), with a
+    consistent mount identity, so a unit-proof remove reaches the delete step's kill."""
 
+    def bind_slot(_config: object, path: object) -> str | None:
+        name = Path(str(path)).name
+        return "val1" if Path(str(path)) == canonical or name.startswith(".val1.fenced.") else None
 
-def test_r2_the_batch_kill_is_recorded_in_the_seal_journal(tmp_path: Path) -> None:
-    """seat R2 (the lead, 9:02 AM ET): the batch's kill runs before any finish journal,
-    so its record lives in the validation-batch seal journal's x.unit_proof_helpers, with
-    the same entry shape: launched, then bound, then dropped (the member with it); the
-    seal stays this batch's own file throughout."""
-
-    project, _repository, _remote = t.make_project(tmp_path)
-    config, owned, path = _seal_journal(project)
-    recorder = wrkslots._SealHelperJournal(config, owned)
-    entry: dict[str, object] = {"op": "kill", "argv": [], "boot_id": _boot(), "at": "t",
-                                "state": "launched", "token": _TOKEN}
-
-    def member() -> object:
-        extension = cast("dict[str, object]", json.loads(path.read_text())).get("x") or {}
-        return cast("dict[str, object]", extension).get("unit_proof_helpers")
-
-    recorder.launched(entry)
-    assert member() == [entry]
-    recorder.bound(entry, 1234, 5678)
-    assert member() == [{**entry, "state": "bound", "pid": 1234, "start": 5678}]
-    assert wrkslots._validate_batch_seal_is_owned(config, owned)
-    recorder.finished(entry)
-    assert member() is None
-    assert wrkslots._validate_batch_seal_is_owned(config, owned)
-
-
-def test_r2_seal_recovery_refuses_while_a_recorded_kill_runs_and_clears_it_after(
-    tmp_path: Path,
-) -> None:
-    """seat R2: seal recovery checks the seal's recorded kill helpers first; while one
-    may run it refuses with the seal byte for byte unchanged, and once every one is gone
-    it clears the member and recovers (here: retires the empty seal)."""
-
-    project, _repository, _remote = t.make_project(tmp_path)
-    config, owned, path = _seal_journal(project)
-    sleeper = subprocess.Popen(["sleep", "3600.1414"])
-    try:
-        recorder = wrkslots._SealHelperJournal(config, owned)
-        entry: dict[str, object] = {"op": "kill", "argv": [], "boot_id": _boot(), "at": "t",
-                                    "state": "launched", "token": _TOKEN}
-        recorder.launched(entry)
-        recorder.bound(entry, sleeper.pid, _start_ticks(sleeper.pid))
-        before = path.read_bytes()
-        with pytest.raises(wrkslots._HelperStillRunning, match=r"kill \(supervised function\) .*bound\): alive"):
-            wrkslots._recover_validate_batch_seal_journal(
-                config, recovery_kind=wrkslots._ValidateBatchSealRecoveryKind.SEAL_ONLY, emit=False
-            )
-        assert path.read_bytes() == before
-    finally:
-        sleeper.kill()
-        sleeper.wait()
-    assert wrkslots._recover_validate_batch_seal_journal(
-        config, recovery_kind=wrkslots._ValidateBatchSealRecoveryKind.SEAL_ONLY, emit=False
+    monkeypatch.setattr(wrkslots, "_worktrees_bind_slot", bind_slot)
+    monkeypatch.setattr(
+        worktreesimage, "load_bind_records", lambda *_a: {"val1": worktreesimage.BindRecord("val1")}
     )
-    assert not path.exists()
+    monkeypatch.setattr(worktreesimage, "image_mount_dir", lambda *_a: tmp_path)
+    monkeypatch.setattr(wrkslots, "_unit_proof_subvolume_identity", lambda *_a: ("0:83", "/val1"))
+    monkeypatch.setattr(wrkslots, "_refresh_owned_mounts", lambda *_a: None)
+
+    def relocate(*args: object, once: bool = False, on_underlay: object = None) -> None:
+        source, destination = cast(Path, args[3]), cast(Path, args[4])
+        source.rename(destination)  # the (stubbed) bind moves with its directory
+        if callable(on_underlay):
+            on_underlay(destination)
+
+    monkeypatch.setattr(worktreesimage, "relocate_bind", relocate)
+
+
+def test_s1_the_forward_kill_runs_after_the_hold_and_the_finish_journal_and_records_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """seat S1 (the lead, 11:14 AM ET): the kill is step 1 of the DELETE step. When it is
+    launched the slot is already held and its finish journal (with x.removal_policy)
+    exists, and the kill's recorder is that finish journal -- so an older reader never
+    sees a recorded kill without a held finish journal beside it. The seal carries the
+    unit-proof policy and no helper member."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    config = wrkslots._load_config(str(project), "testhost")
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    _placed_on_a_bind(monkeypatch, tmp_path, canonical)
+    _in_process_recovery_stubs(monkeypatch)
+    seen: list[dict[str, object]] = []
+
+    def kill_spy(slot: str, report: dict[str, object], **_k: object) -> None:
+        (journal,) = list(t.control_directory(project).glob("FINISH.*val1.journal"))
+        recorder = supervise.LAUNCH_RECORDER.get()
+        seal = cast("dict[str, object]", json.loads(
+            wrkslots._validate_batch_seal_journal_path(config).read_text()
+        ))
+        seen.append({
+            "slot": slot,
+            "policy": cast("dict[str, object]", _policy(journal))["policy"],
+            "held": _held(project),
+            "recorder": type(recorder).__name__,
+            "recorder_journal": getattr(recorder, "journal_path", None) == journal,
+            "seal_x": sorted(cast("dict[str, object]", seal["x"])),
+            "seal_policy": cast("dict[str, object]", seal["x"]).get("removal_policy"),
+        })
+        raise unitproof.UnitProofError(unitproof.CGROUP_NOT_EMPTY, "stop here (test)")
+
+    monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", kill_spy)
+    code = wrkslots.main(
+        ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
+         "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+         "--expected-generation", "1"]
+    )
+    output = capsys.readouterr()
+    assert code != 0
+    assert seen == [{
+        "slot": "val1", "policy": "unit-proof", "held": True, "recorder": "_HelperJournal",
+        "recorder_journal": True, "seal_x": ["operator", "removal_policy"],
+        "seal_policy": {"policy": "unit-proof"},
+    }], output.out + output.err
 
 
 # ------------------------------------------------ #2392 seat R3: bounded admin inventory
@@ -3368,11 +3410,12 @@ def test_r3_the_inventory_runs_in_a_killable_child_and_names_a_failed_lookup(tmp
 def test_r4_unit_proof_recovery_runs_the_forward_proof_in_order_and_never_the_census(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """seat R4 (t7; the lead, 9:02 AM ET): real entry (recover) of an interrupted
-    unit-proof teardown with a present checkout runs the recorded-worker match first,
-    then the forward proof in its order -- the kill of the validation's slice, the
-    one-shot unmount, ONE namespace pass, the subvolume delete -- and never the ordinary
-    process census or the operator process scan."""
+    """seats R4/S1/S4 (t7; the lead, 9:02 and 11:14 AM ET): real entry (recover) of an
+    interrupted unit-proof teardown with a present checkout runs the recorded-worker
+    match first, then the delete step's proof in the forward order -- the strict lock
+    admission, the kill of the validation's slice, the one-shot unmount, ONE namespace
+    pass, the subvolume delete -- and never the ordinary process census or the operator
+    process scan."""
 
     (tmp_path / "p").mkdir()
     (tmp_path / "host").mkdir()
@@ -3400,6 +3443,13 @@ def test_r4_unit_proof_recovery_runs_the_forward_proof_in_order_and_never_the_ce
     monkeypatch.setattr(
         wrkslots, "_unit_proof_kill_step", lambda slot, *_a, **_k: calls.append(f"kill {slot}")
     )
+    real_locks = wrkslots._assert_unit_proof_locks
+
+    def locks(*args: object, **kwargs: object) -> None:
+        calls.append("lock-admission")
+        real_locks(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots, "_assert_unit_proof_locks", locks)
     monkeypatch.setattr(wrkslots, "_capture_process_path_census", forbidden("census"))
     monkeypatch.setattr(wrkslots, "_other_live_wrkslots_processes", forbidden("operator-scan"))
 
@@ -3424,6 +3474,7 @@ def test_r4_unit_proof_recovery_runs_the_forward_proof_in_order_and_never_the_ce
 
     monkeypatch.setattr(wrkslots, "_finish_remove_paths", finish)
     monkeypatch.setattr(wrkslots, "_finish_state_update", lambda *_a, **_k: None)
+    extra = _trap_extra_scans(monkeypatch)
     code = wrkslots.main(
         ["--project-root", str(project), "recover", "--coordinator-authorized",
          "--coordinator-pid", str(os.getpid())]
@@ -3431,13 +3482,15 @@ def test_r4_unit_proof_recovery_runs_the_forward_proof_in_order_and_never_the_ce
     output = capsys.readouterr()
     assert code == 0, output.err
     assert "census" not in calls and "operator-scan" not in calls
+    assert extra == [], extra  # seat S2: no operator scan, no /proc host-process count
     proof = [
         call for call in calls
-        if call in ("recorded-worker-match", "kill val1", "unmount-once", "ordinary-umount")
-        or call.startswith(("scan ", "delete-subvolume"))
+        if call in ("recorded-worker-match", "lock-admission", "unmount-once", "ordinary-umount")
+        or call.startswith(("kill ", "scan ", "delete-subvolume"))
     ]
     assert [call.split(" ")[0] for call in proof] == [
-        "recorded-worker-match", "kill", "unmount-once", "scan", "delete-subvolume",
+        "recorded-worker-match", "lock-admission", "kill", "unmount-once", "scan",
+        "delete-subvolume",
     ], calls
 
 
@@ -3516,15 +3569,245 @@ def test_r4_seal_recovery_runs_no_operator_scan_under_the_unit_proof_policy(
 
     monkeypatch.setattr(wrkslots, "_other_live_wrkslots_processes", operator_scan)
     if policy == "legacy":
+        seal = json.loads(wrkslots._validate_batch_seal_journal_path(config).read_text())
+        assert "removal_policy" not in cast("dict[str, object]", seal["x"])  # absent: legacy
         wrkslots._recover_validate_batch_seal_journal(
             config, recovery_kind=wrkslots._ValidateBatchSealRecoveryKind.SEAL_ONLY, emit=False
         )
         assert scans == ["operator-scan"]
         return
+    seal_path = wrkslots._validate_batch_seal_journal_path(config)
+    # Seat S2: the policy is durable on the seal itself; nothing is passed in.
+    assert cast("dict[str, object]", json.loads(seal_path.read_text())["x"])["removal_policy"] == {
+        "policy": "unit-proof"}
     with pytest.raises((wrkslots.Refusal, wrkslots.StateError), match="no operator process scan runs"):
         wrkslots._recover_validate_batch_seal_journal(
             config, recovery_kind=wrkslots._ValidateBatchSealRecoveryKind.SEAL_ONLY, emit=False,
-            unit_proof=True,
         )
     assert scans == []
-    assert wrkslots._validate_batch_seal_journal_path(config).exists()
+    assert seal_path.exists()
+
+
+# ------------------------------------- #2392 seat S2: the seal's policy is durable
+
+
+def _trap_extra_scans(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every operator process scan and every /proc host-process count (both are
+    outside the unit-proof route's permitted proof, seat S2)."""
+
+    calls: list[str] = []
+    real_scan = wrkslots._other_live_wrkslots_processes
+    real_count = wrkslots._host_process_count
+
+    def scan(*args: object, **kwargs: object) -> list[int]:
+        calls.append("operator-scan")
+        return real_scan(*args, **kwargs)  # type: ignore[arg-type]
+
+    def count() -> int:
+        calls.append("host-process-count")
+        return real_count()
+
+    monkeypatch.setattr(wrkslots, "_other_live_wrkslots_processes", scan)
+    monkeypatch.setattr(wrkslots, "_host_process_count", count)
+    return calls
+
+
+class _Stop(BaseException):
+    """A crash at a named seam, in-process (the seam would os._exit in a subprocess)."""
+
+
+def _stop_at(monkeypatch: pytest.MonkeyPatch, seam: str) -> None:
+    def interrupt(point: str) -> None:
+        if point == seam:
+            raise _Stop(point)
+
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
+
+
+def _recover_argv(project: Path) -> list[str]:
+    return ["--project-root", str(project), "recover", "--coordinator-authorized",
+            "--coordinator-pid", str(os.getpid())]
+
+
+@pytest.mark.parametrize("policy", ["unit-proof", "legacy"])
+def test_s2_public_seal_only_recovery_before_any_kill_follows_the_seals_own_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], policy: str
+) -> None:
+    """seat S2, route 1: interrupted after the seal and before any kill (no finish
+    journal). A fresh public 'recover' is told nothing: under the seal's own
+    x.removal_policy it runs NO operator scan and NO /proc host-process count; a seal
+    without the member (legacy) still asks the operator scan exactly as before."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    interrupted = t.raw_command_with_census_authority_stub(
+        project, "remove", "val1", "--validate-complete",
+        *(["--unit-proof"] if policy == "unit-proof" else []),
+        "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1",
+        env={"WRKSLOTS_TEST_INTERRUPT": "after-validate-batch-seal-target-planned",
+             "WRKSLOTS_TEST_PAST_PLACEMENT_PREFLIGHT": "1"},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    assert not list(t.control_directory(project).glob("FINISH.*"))
+    config = wrkslots._load_config(str(project), "testhost")
+    seal_path = wrkslots._validate_batch_seal_journal_path(config)
+    member = cast("dict[str, object]", json.loads(seal_path.read_text())["x"]).get("removal_policy")
+    assert member == ({"policy": "unit-proof"} if policy == "unit-proof" else None)
+    calls = _trap_extra_scans(monkeypatch)
+    code = wrkslots.main(_recover_argv(project))
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    assert not seal_path.exists()  # the seal-only recovery ran and retired it
+    if policy == "unit-proof":
+        assert calls == [], calls
+    else:
+        assert "operator-scan" in calls  # the legacy decision, unchanged
+
+
+def test_s2_recovery_after_a_crash_after_the_kill_runs_no_extra_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """seat S2, route 2: a teardown that crashed right after its (successful) kill. A
+    fresh 'recover' whose own kill then refuses rolls back and runs its PAIRED seal
+    recovery; it runs no operator scan and no /proc host-process count (the policy
+    comes from the seal and the finish journal, not from the process)."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    config = wrkslots._load_config(str(project), "testhost")
+    _placed_on_a_bind(monkeypatch, tmp_path, wrkslots._slot_directory(config, "val1", "validate"))
+    _in_process_recovery_stubs(monkeypatch)
+    _stop_at(monkeypatch, "after-unit-proof-kill")
+    with pytest.raises(_Stop):
+        wrkslots.main(
+            ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
+             "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+             "--expected-generation", "1"]
+        )
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", lambda _point: None)
+    (journal,) = list(t.control_directory(project).glob("FINISH.*val1.journal"))
+    assert _held(project)
+
+    def kill_refuses(*_a: object, **_k: object) -> None:
+        # The recovery's kill refuses, so it rolls back and runs its PAIRED seal
+        # recovery: the route whose policy must come from durable state.
+        raise unitproof.UnitProofError(unitproof.CGROUP_NOT_EMPTY, "a task stayed (test)")
+
+    monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", kill_refuses)
+    paired: list[str] = []
+    real_seal = wrkslots._recover_validate_batch_seal_journal
+
+    def seal_recovery(*args: object, **kwargs: object) -> bool:
+        paired.append(str(kwargs.get("recovery_kind")))
+        return real_seal(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots, "_recover_validate_batch_seal_journal", seal_recovery)
+    calls = _trap_extra_scans(monkeypatch)
+    assert wrkslots.main(_recover_argv(project)) != 0  # route 2
+    assert "cgroup-not-empty" in capsys.readouterr().err
+    assert paired, "the paired seal recovery did not run"
+    capsys.readouterr()
+    assert calls == [], calls
+    assert calls == [], calls
+
+
+def test_s2_a_rerun_after_a_crash_that_cleared_the_helper_record_runs_no_extra_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """seat S2, route 4: a recovery proves a recorded helper gone (another boot), clears
+    the record, and crashes right then. The rerun -- told nothing -- still takes the
+    unit-proof route: no operator scan, no /proc host-process count, its paired seal
+    recovery included."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    config = wrkslots._load_config(str(project), "testhost")
+    _placed_on_a_bind(monkeypatch, tmp_path, wrkslots._slot_directory(config, "val1", "validate"))
+    _in_process_recovery_stubs(monkeypatch)
+    _stop_at(monkeypatch, "after-path-fence")
+    with pytest.raises(_Stop):
+        wrkslots.main(
+            ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
+             "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+             "--expected-generation", "1"]
+        )
+    (journal,) = list(t.control_directory(project).glob("FINISH.*val1.journal"))
+    _record_helper(project, journal, {
+        "op": "kill", "argv": [], "boot_id": "another-boot", "at": "t", "state": "abandoned",
+        "pid": 1, "start": 1, "token": _TOKEN,
+    })
+    calls = _trap_extra_scans(monkeypatch)
+    _stop_at(monkeypatch, "after-unit-proof-helpers-cleared")
+    with pytest.raises(_Stop):
+        wrkslots.main(_recover_argv(project))
+    assert not cast("dict[str, object]", _policy(journal)).get("abandoned")
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", lambda _point: None)
+
+    def kill_refuses(*_a: object, **_k: object) -> None:
+        raise unitproof.UnitProofError(unitproof.CGROUP_NOT_EMPTY, "a task stayed (test)")
+
+    monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", kill_refuses)
+    assert wrkslots.main(_recover_argv(project)) != 0
+    assert "cgroup-not-empty" in capsys.readouterr().err
+    assert calls == [], calls
+
+
+# ------------------------------------- #2392 seat S4: recovery revalidates the locks
+
+
+@pytest.mark.parametrize("change", ["primary-lock", "second-repository-lock", "unreadable-query"])
+def test_s4_a_recovered_teardown_refuses_a_lock_taken_while_interrupted_before_any_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], change: str
+) -> None:
+    """seat S4: a teardown interrupted after its fence; while it was interrupted an
+    operator locked the checkout (in its repository, or only in a second repository the
+    registry names), or the lock state became unreadable. The recovery's delete step
+    refuses by name at its strict lock admission: zero kill, zero deletion; the journal,
+    policy and hold stay."""
+
+    project, _repository, remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    config = wrkslots._load_config(str(project), "testhost")
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    checkout_name = next(path for path in canonical.iterdir() if (path / ".git").is_file()).name
+    _placed_on_a_bind(monkeypatch, tmp_path, canonical)
+    _in_process_recovery_stubs(monkeypatch)
+    _stop_at(monkeypatch, "after-path-fence")
+    with pytest.raises(_Stop):
+        wrkslots.main(
+            ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
+             "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+             "--expected-generation", "1"]
+        )
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", lambda _point: None)
+    (journal,) = list(t.control_directory(project).glob("FINISH.*val1.journal"))
+    (fenced,) = list(t.control_directory(project).parent.glob("**/.val1.fenced.*"))
+    fenced_checkout = fenced / checkout_name
+    if change == "primary-lock":
+        t.git(_repository, "worktree", "lock", "--reason", "operator, meanwhile", str(fenced_checkout))
+        expected = "is locked in repository"
+    elif change == "second-repository-lock":
+        second = _second_registering_repository(project, remote, fenced_checkout)
+        expected = f"is locked in repository {second} (operator in the second repository)"
+    else:
+        def refusing(self: object, repo: Path, path: Path) -> object:
+            raise wrkslots.Refusal("git worktree list failed: injected")
+
+        monkeypatch.setattr(wrkslots._GitVcs, "worktree_lock_state", refusing)
+        expected = "could not be read (git worktree list failed: injected)"
+    killed: list[str] = []
+    deleted: list[str] = []
+    monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", lambda slot, *_a, **_k: killed.append(slot))
+    monkeypatch.setattr(worktreesimage, "delete_slot_subvolume", lambda path: deleted.append(str(path)))
+    code = wrkslots.main(_recover_argv(project))
+    output = capsys.readouterr()
+    assert code != 0
+    assert expected in output.err, output.err
+    assert killed == [] and deleted == []
+    assert journal.exists() and cast("dict[str, object]", _policy(journal))["policy"] == "unit-proof"
+    assert _held(project)

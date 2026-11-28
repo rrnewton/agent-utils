@@ -21458,6 +21458,9 @@ def _stub_subvolume_finish(
         def listed_worktrees(self, _repo: Path) -> set[Path]:
             return set()
 
+        def worktree_lock_state(self, _repo: Path, _path: Path) -> tuple[bool, str | None] | None:
+            return None  # unregistered: no operator lock (#2392 seat S4 admission)
+
         def delete_branch_at(self, _repo: Path, branch: str, _head: str) -> None:
             calls.append(f"delete-branch {branch}")
 
