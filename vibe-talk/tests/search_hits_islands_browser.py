@@ -489,13 +489,14 @@ EDGE_STATE_JS = """(id) => { const a = document.getElementById('scroll-area'); c
   return { across: r.top < b.top - 2 && r.bottom > b.top + 2, tappable, dy: r.top - wanted, over, at,
     card: [Math.round(r.top), Math.round(r.bottom)], edge: Math.round(b.top), clear: Math.round(clear) }; }"""
 
-# `#2507`: what stands where a grown far card stood: its hit's row where shown, else the next row drawn below
-# it (the rows closing up into a place the filter emptied): {id, top, hit} or null.
+# `#2507`: what stands where a grown far card stood: its hit's row where shown, else the next message row drawn
+# below it (the rows closing up into a place the filter emptied; a seam placed after the growth, above the
+# next card, is not one): {id, top, hit} or null.
 IN_PLACE_JS = """(id) => { const shown = (li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0;
   const row = document.querySelector(`#discord-log > li[data-id="${id}"]`); if (!row) return null;
   if (shown(row)) return { id, top: row.getBoundingClientRect().top, hit: true };
   for (let one = row.nextElementSibling; one; one = one.nextElementSibling) {
-    if (shown(one)) return { id: one.getAttribute('data-id') || one.getAttribute('data-hit-seam') || '?', top: one.getBoundingClientRect().top, hit: false }; }
+    if (one.hasAttribute('data-id') && shown(one)) return { id: one.getAttribute('data-id'), top: one.getBoundingClientRect().top, hit: false }; }
   return null; }"""
 
 
