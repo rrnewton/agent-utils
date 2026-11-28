@@ -2294,3 +2294,69 @@ def test_n5_admission_refuses_an_unclassifiable_submodule_before_any_kill(
     assert not list(t.control_directory(project).glob("FINISH.*"))
     assert not _held(project)
     assert canonical.is_dir() and (checkout / "mod" / "sentinel.txt").read_text(encoding="utf-8") == "keep"
+
+
+# ------------------------------------------------ #2392 seat N6: the inventory after a crash
+
+
+def test_n6_post_delete_recovery_reports_the_private_admin_from_the_retained_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Interruption counterpart of the pending-size report: a unit-proof teardown of a row
+    whose checkout has a PRIVATE submodule is killed after the subvolume delete; recovery
+    (real entry) has no worktree left, re-reads the module repository from the retained
+    registration (read-only) and prints the same path and size and the count; the admin
+    stays."""
+
+    project, repository, _remote = t.make_project(tmp_path)
+    module = tmp_path / "module"
+    module.mkdir()
+    _git_quiet(module, "init", "-q", "-b", "main")
+    (module / "m.txt").write_text("m\n", encoding="utf-8")
+    _git_quiet(module, "add", "m.txt")
+    _git_quiet(module, "commit", "-q", "-m", "m")
+    _git_quiet(repository, "submodule", "add", "-q", str(module), "mod")
+    _git_quiet(repository, "commit", "-q", "-m", "with a submodule")
+    _git_quiet(repository, "push", "-q", "origin", "HEAD:main")
+    _git_quiet(repository, "fetch", "-q", "origin")
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    config = wrkslots._load_config(str(project), "testhost")
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    checkout = next(path for path in [canonical, *canonical.iterdir()] if (path / ".git").is_file())
+    _git_quiet(checkout, "submodule", "update", "-q", "--init")
+    own = Path(_git_quiet(checkout, "rev-parse", "--absolute-git-dir").strip())
+    admin_module = own / "modules" / "mod"
+    assert (admin_module / "HEAD").is_file()
+    t.set_original_coordinator_dead(project)
+    interrupted = t.raw_command_with_census_authority_stub(
+        project, "remove", "val1", "--validate-complete", "--unit-proof",
+        "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1",
+        env={"WRKSLOTS_TEST_INTERRUPT": "after-path-fence", "WRKSLOTS_TEST_PAST_PLACEMENT_PREFLIGHT": "1"},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    (journal_path,) = list(t.control_directory(project).glob("FINISH.*val1.journal"))
+    (fenced,) = list(t.control_directory(project).parent.glob("**/.val1.fenced.*"))
+    fenced.rename(tmp_path / "deleted-subvolume-tree")  # the subvolume delete
+    fenced.mkdir(mode=0o755)
+    journal = cast("dict[str, object]", json.loads(journal_path.read_text(encoding="utf-8")))
+    record = cast("dict[str, object]", journal["record"])
+    journal["removing"] = sorted(
+        cast(str, item["name"]) for item in cast("list[dict[str, object]]", record["checkouts"])
+    )
+    journal = wrkslots._with_removal_policy_member(
+        journal, "fenced_underlay", wrkslots._directory_underlay_identity(fenced)
+    )
+    wrkslots._write_journal(config, journal, journal_path=journal_path)
+    _in_process_recovery_stubs(monkeypatch)
+    code = wrkslots.main(
+        ["--project-root", str(project), "recover", "--coordinator-authorized",
+         "--coordinator-pid", str(os.getpid())]
+    )
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    assert f"submodule-admin-pending: {admin_module} bytes=" in output.err
+    size = output.err.split(f"submodule-admin-pending: {admin_module} bytes=", 1)[1].split()[0]
+    assert size.isdigit() and int(size) > 0
+    assert "(submodule mod, inside the pending registration of checkout" in output.err
+    assert (admin_module / "HEAD").is_file()  # kept

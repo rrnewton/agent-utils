@@ -71615,6 +71615,55 @@ def _assert_unit_proof_representation(record: ActiveRecord) -> None:
         )
 
 
+def _retained_private_admin(
+    vcs: _GitVcs, repository: Path, paths: Sequence[Path]
+) -> list[tuple[str, Path]]:
+    """The private submodule repositories kept inside a removed checkout's pending
+    registration, read-only (#2392 seat N6): the admin entry whose gitdir names one of
+    ``paths``, then every module repository (a directory holding HEAD and objects) under
+    its modules/, nested ones included, as (submodule path, Git directory)."""
+
+    try:
+        common = vcs.common_directory(repository)
+    except (Refusal, StateError, OSError):
+        return []
+    wanted = {str(path.absolute() / ".git") for path in paths} | {str(path / ".git") for path in paths}
+    admin: Path | None = None
+    try:
+        entries = sorted((common / "worktrees").iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        try:
+            text = _read_bounded_regular_file(entry / "gitdir", "worktree gitdir", 64 * 1024)
+        except (Refusal, OSError):
+            continue
+        if text.decode("utf-8", "surrogateescape").strip() in wanted:
+            admin = entry
+            break
+    if admin is None:
+        return []
+    found: list[tuple[str, Path]] = []
+
+    def visit(modules: Path, prefix: str) -> None:
+        try:
+            children = sorted(modules.iterdir())
+        except OSError:
+            return
+        for child in children:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if (child / "HEAD").is_file() and (child / "objects").is_dir():
+                name = f"{prefix}{child.name}"
+                found.append((name, child))
+                visit(child / "modules", f"{name}/")
+            else:
+                visit(child, f"{prefix}{child.name}/")  # a path segment of a submodule name
+
+    visit(admin / "modules", "")
+    return found
+
+
 def _gitlink_presence(nested: Path) -> tuple[str, Path | None]:
     """What sits at a gitlink path, read-only: ("absent"|"empty"|"embedded"|"gitfile",
     its Git directory) or ("unclassifiable: <why>", None) (#2392 seat N5)."""
@@ -72862,6 +72911,7 @@ def _finish_remove_paths_in_policy(
         missing_after_remove.append(checkout)
     if missing_after_remove:
         if record.slot_type == "validate":
+            submodules_pending = 0
             for checkout in missing_after_remove:
                 _relative, repository = _stored_repository_path(config, checkout.repository)
                 if checkout.branch:
@@ -72872,6 +72922,25 @@ def _finish_remove_paths_in_policy(
                         f"(validate slot {record.slot}; the removal deletes no branch)",
                         file=sys.stderr,
                     )
+                if unit_proof_mode:
+                    # #2392 seat N6: after the delete the worktree is gone, so the
+                    # private submodule admin is re-read from the retained
+                    # registration itself (read-only) and reported the same way.
+                    _moved, moved_path = _checkout_at_slot(config, record, checkout, fenced_slot)
+                    canonical = _stored_path(config, checkout.path, "checkout path")
+                    for relative, git_dir in _retained_private_admin(
+                        vcs, repository, (moved_path, canonical)
+                    ):
+                        submodules_pending += 1
+                        print(
+                            f"wrkslots: submodule-admin-pending: {git_dir} "
+                            f"bytes={_bounded_tree_bytes(git_dir)} (submodule {relative}, "
+                            f"inside the pending registration of checkout {checkout.name} of "
+                            f"validate slot {record.slot}; nothing deleted, no git command)",
+                            file=sys.stderr,
+                        )
+            if unit_proof_mode and finish.private_cleanup is not None and finish.private_cleanup.unit_proof:
+                finish.private_cleanup.unit_proof_report["submodules_pending"] = submodules_pending
         removed.update(item.name for item in missing_after_remove)
         journal["removed"] = sorted(removed)
         _write_journal(config, journal, journal_path=journal_path)
