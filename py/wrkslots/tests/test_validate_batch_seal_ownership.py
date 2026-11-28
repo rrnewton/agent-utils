@@ -1472,9 +1472,12 @@ def test_only_wrkslots_processes_of_this_project_can_hold_a_seal_open(tmp_path: 
     for directory in (project, other):
         directory.mkdir()
     proc = tmp_path / "proc"
+    # Fake pids above the kernel's largest pid (4194304), so none can be this test's own pid,
+    # which the scan skips: inside a gate shard's PID namespace a small pid like 18 can be ours.
+    base = 4_194_400
 
     def process(pid: int, argv: Sequence[str], cwd: Path) -> None:
-        entry = proc / str(pid)
+        entry = proc / str(base + pid)
         entry.mkdir(parents=True)
         (entry / "cmdline").write_bytes(b"\0".join(part.encode() for part in argv) + b"\0")
         (entry / "cwd").symlink_to(cwd)
@@ -1490,11 +1493,11 @@ def test_only_wrkslots_processes_of_this_project_can_hold_a_seal_open(tmp_path: 
     process(13, ["python3", "-m", "wrkslots", "--project-root", str(project), "remove"], tmp_path)
     process(14, ["bash", "/x/ci-hub/bin/wrkslots", "remove-validate-batch"], project / ".")
     process(15, ["python3", "/a/py/wrkslots/__main__.py", f"--project-root={project}", "retire-pending"], tmp_path)
-    assert sorted(wrkslots._other_live_wrkslots_processes(project, proc)) == [13, 14, 15]
+    assert sorted(wrkslots._other_live_wrkslots_processes(project, proc)) == [base + 13, base + 14, base + 15]
     # With sealed targets named, only a process acting on one of them
     # counts; unrelated removals and creates do not hold the seal open.
     process(18, ["python3", "-m", "wrkslots", "--project-root", str(project), "remove", "sealed-slot"], tmp_path)
-    assert wrkslots._other_live_wrkslots_processes(project, proc, targets=("sealed-slot",)) == [18]
+    assert wrkslots._other_live_wrkslots_processes(project, proc, targets=("sealed-slot",)) == [base + 18]
     assert wrkslots._other_live_wrkslots_processes(project, proc, targets=("never-mentioned",)) == []
 
 
