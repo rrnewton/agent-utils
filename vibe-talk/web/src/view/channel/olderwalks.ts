@@ -142,6 +142,8 @@ export interface OlderWalksDependencies {
    * Optional for doubles.
    */
   cardFilter?(): ((row: Element) => boolean) | null;
+  /** `#2507` (review F2): what decides "me" changed this many times (identities `revision`). Optional for doubles. */
+  identityRevision?(): number;
   /**
    * `#2426` R4: a far hit's island grows by one around read (readcore `growAround`), the hit held where
    * its card stood while `stillOn()` (the reader still where they tapped).
@@ -1483,7 +1485,10 @@ function placedQuote(hit: Message, bucket: string): HTMLElement {
 /** `#2507`: the page's own filters a far card is judged by, as they stand now (part of every key that
  * decides which cards stand: the hits by bucket, the placement, the scope a filter toggle redraws). */
 function cardFilterKey(): string {
-  return JSON.stringify([searchField.open() && searchField.links(), [...linkKinds.hidden()], authorChoosing()]);
+  const author = authorChoosing();
+  // Who "me" is decides Mine and Theirs (review F2): a choice in Settings, or our own account learned, judges again.
+  const who = author !== "everyone" && deps.identityRevision ? deps.identityRevision() : 0;
+  return JSON.stringify([searchField.open() && searchField.links(), [...linkKinds.hidden()], author, who]);
 }
 
 /** `#2426` R4: the hit each placed card stands for, so the reader's acts can fold it (no read). */
@@ -1604,9 +1609,13 @@ async function growHit(id: string): Promise<void> {
   // scroll owner holds and the hit (a new gap run's first card) would otherwise move the hit.
   placedFor = "";
   const area = el("scroll-area");
-  const hit = anchored && stillOn()
+  const grown = stillOn()
     ? [...el("discord-log").children].find((row) => row.getAttribute(SERVER_HIT_MARK) === null && idsOf(row).includes(id))
     : undefined;
+  // `#2507` (review F1): a grown row the page's own filter hides has no place to keep (no card the
+  // filter would hide is drawn, so this is defence in depth): the row the landing held in its stead —
+  // the message row drawn below it (scrollkeep guard (a)) — keeps its place through the placement.
+  const hit = !grown ? undefined : anchored ? grown : grown.getClientRects().length === 0 ? drawnMessageBelow(grown) : undefined;
   const box = area.getBoundingClientRect();
   const at = hit ? hit.getBoundingClientRect() : null;
   const shown = at !== null && at.height > 0 && at.bottom > box.top && at.top < box.top + (area.clientHeight || 0);
@@ -1615,6 +1624,15 @@ async function growHit(id: string): Promise<void> {
     const delta = hit.getBoundingClientRect().top - at.top;
     if (Math.abs(delta) > 0.5) deps.toPosition(area, area.scrollTop + delta);
   }
+}
+
+/** `#2507`: the message row drawn below `row` (a card or a loaded row, never a seam), or undefined. */
+function drawnMessageBelow(row: Element): Element | undefined {
+  for (let next = row.nextElementSibling; next; next = next.nextElementSibling) {
+    if (next.getAttribute("data-id") === null || next.getAttribute("data-read-run") === "member") continue;
+    if (next.getClientRects().length > 0) return next;
+  }
+  return undefined;
 }
 
 /**

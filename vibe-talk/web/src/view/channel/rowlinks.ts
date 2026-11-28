@@ -177,7 +177,13 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
    */
   function shownLinkCount(row: Element): number {
     const hidden = linkKinds.hidden();
-    return rowLinks(row as LinkRow).filter((link) => !hidden.has(link.kind)).length;
+    // Counted once per row and set of hidden kinds (review F11): a far card is judged on every recount
+    // of the server's hits, and reading its links renders its body.
+    const linkRow = row as LinkRow & { linkCount?: { hidden: unknown; count: number } };
+    if (linkRow.linkCount && linkRow.linkCount.hidden === hidden) return linkRow.linkCount.count;
+    const count = rowLinks(linkRow).filter((link) => !hidden.has(link.kind)).length;
+    linkRow.linkCount = { hidden, count };
+    return count;
   }
 
   function takeDownRowLinks(row: Element): number {

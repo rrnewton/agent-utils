@@ -999,7 +999,9 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     // buckets stand in the timeline. When the server brought hits beyond
     // the loaded set, the line says so in the owner's words — "5 found
     // (4 loaded, 1 older)" — never "5 of 4 loaded".
-    const fold = !links && deps.foldCounts ? deps.foldCounts() : null;
+    // `#2507` (review F6): under Links too — the fold's fresh half is the hits Links passes now, so the
+    // line says what the chips say (it said "0 of 50 loaded" while 25 cards and "25 in main" stood).
+    const fold = deps.foldCounts ? deps.foldCounts() : null;
     // The long form ("N found (L loaded, M older)") gets its own line
     // under the field on a phone (liaison, #2200); the short form keeps
     // its corner. The stylesheet keys on this attribute.

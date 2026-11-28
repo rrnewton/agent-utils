@@ -783,14 +783,15 @@ test("`#1880 vibe-talk-no-programmatic-scroll-after-user-scroll` x `#1880b`: a r
     "a redraw hold moved the anchor off the reader's chosen place");
 });
 
-test("`#2507` guard (a): a held row that a redraw puts back hidden by the page's own filter is not measured; the next drawn message row is held, never a seam", () => {
-  const { createScrollKeeping } = CHANNEL_VIEW;
+// `#2507` guard (a): a channel list laid out in order, 40 px a row, its head at the area's top (100) less
+// the scroll, plus 10 px; a row the page's filter hides takes no room and has no box (a zero rect, as the
+// page's boxes have). m12 is a far search card standing across the top edge (70..110), its seam ("Messages
+// not loaded", no message id) below it (110..150), then m13 (150..190).
+function guardList({ last = 15 } = {}) {
   const area = { scrollTop: 500, getBoundingClientRect: () => ({ top: 100 }), addEventListener: () => {} };
   const log = { id: "discord-log", children: [] };
-  // Rows laid out in list order, 40 px each, from the list's head at the area's top less the scroll; a
-  // row the filter hides takes no room and has no box (a zero rect, as the page's boxes have).
   const top = (row) => {
-    let y = 100 - area.scrollTop;
+    let y = 90 - area.scrollTop;
     for (const one of log.children) {
       if (one === row) return y;
       if (!one.hiddenByFilter) y += 40;
@@ -800,6 +801,7 @@ test("`#2507` guard (a): a held row that a redraw puts back hidden by the page's
   const row = (id, hiddenByFilter = false, seamOf = null) => {
     const one = {
       id, hiddenByFilter, parentNode: log,
+      get nextElementSibling() { return log.children[log.children.indexOf(one) + 1] || null; },
       getAttribute: (name) => (name === "data-id" ? (seamOf ? null : id) : name === "data-hit-seam" ? seamOf
         : name === "class" ? (one.hiddenByFilter ? "search-hidden" : "") : null),
       getBoundingClientRect: () => (one.hiddenByFilter ? { top: 0, bottom: 0 } : { top: top(one), bottom: top(one) + 40 }),
@@ -807,35 +809,58 @@ test("`#2507` guard (a): a held row that a redraw puts back hidden by the page's
     };
     return one;
   };
-  for (let i = 0; i < 16; i += 1) {
+  for (let i = 0; i <= last; i += 1) {
     log.children.push(row(`m${i}`));
-    // m12 is a far card of the server's search, its seam ("Messages not loaded") drawn below it.
     if (i === 12) log.children.push(row("seam-m12", false, "m12"));
   }
   const els = { "discord-log": log, "pinned-log": { id: "pinned-log", children: [] }, "scroll-area": area,
     "load-older": { hidden: true, getBoundingClientRect: () => ({ top: 0 }) }, transcript: { children: [] } };
-  const keep = createScrollKeeping({
+  const keep = CHANNEL_VIEW.createScrollKeeping({
     el: (id) => els[id], onMain: () => true, currentView: () => "discord", channelView: () => "main", pinnedOnly: () => false,
     heldFilterRow: () => null, searchWalk: () => null, atBottom: () => false,
     scrollToNewest: () => { throw new Error("the newest line was followed over a reader up the list"); },
     renderJumpNewest: () => {}, setJumpNewest: () => {},
   });
-  // m12 stands across the list's top edge (80..120 under an edge at 100): the reader's top row, and the
-  // keeper's anchor. A landing replaces it with its message's real row, which the page's filter hides
-  // (a far search card grown under Links, review 7bb8): its seam and the rows below close up into its place.
-  // The placement that follows takes the seam away, and no id re-finds a seam: the message below is held.
-  const below = log.children[14];
-  assert.equal(below.id, "m13");
-  keep.preservingScroll(() => {
+  // A landing replaces m12 with its message's real row, which the page's filter hides (a far card grown
+  // under Links, review 7bb8): its seam and the rows below close up into its place.
+  const replaceHidden = () => {
     const old = log.children[12];
     old.parentNode = null;
     log.children[12] = row("m12", true);
-  });
-  assert.notEqual(area.scrollTop, 420,
-    "the keeper measured the hidden row's zero box and moved the list by the old row's top (review 7bb8, #2507)");
-  assert.equal(below.getBoundingClientRect().top, 80,
-    "the message row below the hidden one was not held where the anchor stood (the seam above it was held instead)");
-  assert.equal(area.scrollTop, 540, "the list did not move by the seam's height alone, the seam going up past the edge");
+  };
+  return { area, log, keep, replaceHidden, below: log.children[14] };
+}
+
+test("`#2507` guard (a): a held row that a redraw puts back hidden by the page's own filter is never measured; the row drawn below it is held at ITS own top", () => {
+  const { area, keep, replaceHidden, below } = guardList();
+  assert.equal(below.id, "m13");
+  assert.equal(below.getBoundingClientRect().top, 150);
+  keep.preservingScroll(replaceHidden);
+  assert.notEqual(area.scrollTop, 430, "the keeper measured the hidden row's zero box and moved the list by the old row's top (review 7bb8)");
+  assert.notEqual(area.scrollTop, 500, "the keeper held the hidden row's seam, which the placement after a growth takes away");
+  assert.notEqual(area.scrollTop, 540, "the keeper moved the row below up to the hidden row's top (review F1): a row on screen moved");
+  assert.equal(below.getBoundingClientRect().top, 150, "the row below the hidden one did not keep its own place (rule 370)");
+  assert.equal(area.scrollTop, 460, "the list did not move by the hidden row's height alone, the seam and rows below standing still");
+});
+
+test("`#2507` guard (a), a redraw hold (holdingRows): the same row below is held at its own top", () => {
+  const { area, keep, replaceHidden, below } = guardList();
+  keep.holdingRows(replaceHidden);
+  assert.equal(below.getBoundingClientRect().top, 150, "a redraw hold did not keep the row below the hidden one in place");
+  assert.equal(area.scrollTop, 460);
+});
+
+test("`#2507` guard (a), review F3: an anchor that stays in the list and loses its box is not measured either", () => {
+  const { area, log, keep, below } = guardList();
+  keep.preservingScroll(() => { log.children[12].hiddenByFilter = true; });
+  assert.equal(below.getBoundingClientRect().top, 150, "the row below a live anchor the filter now hides moved");
+  assert.equal(area.scrollTop, 460);
+});
+
+test("`#2507` guard (a): with nothing drawn below a boxless anchor, the list is left where it stands", () => {
+  const { area, keep, replaceHidden } = guardList({ last: 12 });
+  keep.preservingScroll(replaceHidden);
+  assert.equal(area.scrollTop, 500, "a boxless anchor with nothing below it still moved the list");
 });
 
 test("`#2422 search-hits-vanish-after-redraw`: a redraw keeps the placed search results in time order, and drops one whose own row it now draws", () => {
