@@ -1706,6 +1706,34 @@ def unmount_bind_once(target: Path) -> list[Path]:
     return unmounted
 
 
+def unmount_point_once(path: Path) -> None:
+    """Unmount the one mount at ``path`` ONCE, never lazily (#2392 seat F3).
+
+    The unit-proof form of :func:`umount_point` for a single point (the
+    canonical bind a config load re-established beside a fence): the point
+    is made private first, so the unmount reaches no peer view, then one
+    ``umount``; the kernel's ``EBUSY`` raises :class:`WorktreesImageBusy` at
+    once, with no holder scan and no retry. Nothing mounted there: no-op.
+    """
+
+    try:
+        mounted = {entry.mount_point for entry in slotimage.mount_table()}
+    except slotimage.ImageError as exc:
+        raise WorktreesImageError(f"cannot read the mount table: {exc}") from exc
+    if path not in mounted:
+        return
+    _run(["mount", "--make-private", str(path)], sudo=True)
+    try:
+        _run(["umount", str(path)], sudo=True)
+    except WorktreesImageError as exc:
+        if "busy" in str(exc).lower():
+            raise WorktreesImageBusy(
+                f"umount {path}: target is busy (a process in this mount namespace "
+                "still has a file, directory or root beneath it)"
+            ) from exc
+        raise
+
+
 def bind_identity(target: Path) -> tuple[str, str] | None:
     """``(MAJOR:MINOR, root)`` of the mount at ``target`` in this namespace."""
 

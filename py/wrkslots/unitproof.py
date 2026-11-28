@@ -47,6 +47,7 @@ import re
 import select
 import time
 from collections.abc import Callable, Sequence
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 # Named results.  These names are an interface: callers (a consumer's
@@ -65,6 +66,11 @@ NOT_PLACED = "slot-not-unit-proof-placed"
 #: preflight); transient, so the sweep re-attempts and counts it (#2392 F6).
 REFUSED_BEFORE_PROOF = "refused-before-proof"
 TEARDOWN_STUCK = "teardown-stuck"
+#: A state outside the unit-proof teardown's proof (a checkout whose Git
+#: registration is gone, unexpected entries in the fenced slot, a leftover
+#: fenced path it cannot prove to be an empty mount point): everything is
+#: kept for a person; never swept (#2392 seat P1-2).
+OUTSIDE_PROOF = "outside-proof-retained"
 
 RESULT_NAMES = (
     RETIRED,
@@ -78,6 +84,7 @@ RESULT_NAMES = (
     NOT_PLACED,
     TEARDOWN_STUCK,
     REFUSED_BEFORE_PROOF,
+    OUTSIDE_PROOF,
 )
 
 #: Results the sweep re-attempts.  ``slot-not-unit-proof-placed`` is not
@@ -101,31 +108,77 @@ SWEEPABLE_RESULTS = frozenset(
 #: dependency): the reports then show how often the kill was skipped.
 SLICE_ABSENT_NOTE = "slice-absent: kill skipped"
 
-#: Same-UID processes whose namespace link the kernel refuses to show
-#: (they made themselves non-dumpable) and that the pass may step past.
-#: Their ``exe`` link is refused the same way, so each is matched by
-#: ``comm`` AND ``argv[0]`` from the world-readable ``cmdline``: exactly,
-#: by prefix, or by basename. Any other unreadable process is
-#: ``namespace-unreadable:<comm>`` and deletes nothing; every unreadable
-#: process is listed in the result either way, and the allowed ones are
-#: counted by name (``unreadable-allowed``), so a new non-dumpable process
-#: cannot silently widen the residual.
-#:
-#: buck2 (approved 2026-11-27, #2392): the buck2 client makes itself
-#: non-dumpable and consumer lanes run it for minutes at a time, so a strict
-#: list refused every teardown while one ran. Allowing it is safe for the
-#: case that matters: a buck2 client holding the checkout in the HOST mount
-#: namespace (cwd, an open file) is still caught by step 2, the non-lazy
-#: unmount's EBUSY. Only a private mount namespace escapes that check, and
-#: buck2 clients do not create one.
-UNREADABLE_ALLOW_LIST: tuple[tuple[str, str, str], ...] = (
-    ("systemd", "exact", "/usr/lib/systemd/systemd"),
-    ("(sd-pam)", "exact", "(sd-pam)"),
-    ("sshd", "prefix", "sshd: "),
-    ("sshd-session", "prefix", "sshd-session: "),
-    ("gnome-keyring-d", "exact", "/usr/bin/gnome-keyring-daemon"),
-    ("buck2", "basename", "buck2"),
-)
+#: Same-UID processes whose namespace link the kernel refuses to show (they
+#: made themselves non-dumpable) are REFUSED by default (#2392 seat F5,
+#: lead-014 2026-11-28 4:02 AM ET: option (a)): nothing positively shows that
+#: such a namespace lacks the checkout, and a name alone (``comm``, settable
+#: with prctl PR_SET_NAME) proves nothing. An operator may accept, by name on
+#: the command line, only these processes, and each accepted one must ALSO
+#: sit in its expected cgroup role and have started before the slot was
+#: created; every accepted one is echoed on the result line. Any other
+#: unreadable process is ``namespace-unreadable:<comm>`` and deletes nothing.
+ACCEPTABLE_UNREADABLE_ROLES: dict[str, re.Pattern[str]] = {
+    # The user's service manager and its PAM helper: the manager's init.scope.
+    "systemd": re.compile(r"/user@\d+\.service/init\.scope$"),
+    "(sd-pam)": re.compile(r"/user@\d+\.service/init\.scope$"),
+    # A login's privilege-separated sshd: its session scope.
+    "sshd": re.compile(r"/session-[^/]+\.scope$"),
+    "sshd-session": re.compile(r"/session-[^/]+\.scope$"),
+}
+
+
+def _unified_cgroup(pid_dir: Path) -> str | None:
+    """The process's cgroup v2 path (``0::/...``), or None when unreadable."""
+
+    try:
+        text = (pid_dir / "cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            return line[3:]
+    return None
+
+
+def _start_epoch(pid_dir: Path, proc_root: Path) -> float | None:
+    """The process's start time in epoch seconds (``stat`` field 22 + ``btime``)."""
+
+    try:
+        stat_text = (pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        fields = stat_text[stat_text.rindex(")") + 2 :].split()
+        ticks = int(fields[19])
+        btime = next(
+            int(line.split()[1])
+            for line in (proc_root / "stat").read_text(encoding="ascii").splitlines()
+            if line.startswith("btime ")
+        )
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    return btime + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def unreadable_acceptance(
+    pid_dir: Path,
+    comm: str,
+    accept: AbstractSet[str],
+    slot_created_epoch: float | None,
+    proc_root: Path,
+) -> tuple[bool, str]:
+    """``(accepted, cgroup-or-reason)`` for one unreadable process (#2392 F5)."""
+
+    if comm not in accept:
+        return False, "not accepted on the command line"
+    pattern = ACCEPTABLE_UNREADABLE_ROLES.get(comm)
+    if pattern is None:
+        return False, "no cgroup role is known for it"
+    cgroup = _unified_cgroup(pid_dir)
+    if cgroup is None or not pattern.search(cgroup):
+        return False, f"cgroup {cgroup!r} is not its expected role"
+    started = _start_epoch(pid_dir, proc_root)
+    if started is None or slot_created_epoch is None or started >= slot_created_epoch:
+        return False, "it did not provably start before the slot was created"
+    return True, cgroup
+
 
 #: Bound on the wait for an empty slice after ``cgroup.kill``.  SIGKILL is
 #: delivered at once; only a task in uninterruptible sleep (``D``) outlives
@@ -209,6 +262,10 @@ def _populated(events_text: str) -> str | None:
 REMAINING_TASKS_CGROUPS = 256
 REMAINING_TASKS_LIMIT = 32
 REMAINING_TASKS_SECONDS = 2.0
+#: Bytes of one cgroup.procs read for the listing (#2392 seat F4).
+REMAINING_TASKS_PROCS_BYTES = 64 * 1024
+#: Entries read from one cgroup directory listing (#2392 seat F4).
+REMAINING_TASKS_ENTRIES = 4096
 
 
 def _remaining_tasks(
@@ -220,24 +277,40 @@ def _remaining_tasks(
     started = clock()
     pending = [cgroup_dir]
     visited = 0
+
+    def spent() -> bool:
+        return visited >= REMAINING_TASKS_CGROUPS or clock() - started > REMAINING_TASKS_SECONDS
+
+    # #2392 seat F4: every loop below checks the cap and the deadline per
+    # entry (directory entries streamed, cgroup.procs read to a byte bound),
+    # never after consuming a whole listing; a blocking read itself is still
+    # not interruptible, which is why no hard wall bound is claimed.
     while pending:
-        if visited >= REMAINING_TASKS_CGROUPS or clock() - started > REMAINING_TASKS_SECONDS:
+        if spent():
             found.append("(listing stopped at its bound)")
             return found
         directory = pending.pop()
         visited += 1
         try:
             with os.scandir(directory) as entries:
-                pending.extend(
-                    Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)
-                )
+                for scanned, entry in enumerate(entries):
+                    # A count bound per listing (no clock read per entry):
+                    # the work is bounded even in a huge cgroup directory.
+                    if len(pending) >= REMAINING_TASKS_CGROUPS or scanned >= REMAINING_TASKS_ENTRIES:
+                        break
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
         except OSError:
             pass
         try:
-            pids = (directory / "cgroup.procs").read_text(encoding="ascii").split()
+            with open(directory / "cgroup.procs", "rb") as handle:
+                pids = handle.read(REMAINING_TASKS_PROCS_BYTES).decode("ascii", "replace").split()
         except OSError:
             continue
         for pid in pids:
+            if spent():
+                found.append("(listing stopped at its bound)")
+                return found
             if len(found) >= REMAINING_TASKS_LIMIT:
                 found.append("(more tasks not listed)")
                 return found
@@ -356,11 +429,13 @@ class NamespaceScan:
     #: Every same-UID process whose namespace link was refused, as
     #: ``pid:comm:argv0``; always reported.
     unreadable: list[str]
-    #: The subset of ``unreadable`` not on ``UNREADABLE_ALLOW_LIST``.
-    unreadable_refused: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+    #: The unreadable processes NOT accepted: ``(pid, comm, why)`` (#2392 F5).
+    unreadable_refused: list[tuple[str, str, str]] = dataclasses.field(default_factory=list)
     #: Evidence that could not be read for a reason other than exit (#2392
     #: F5); any entry makes the pass incomplete.
     unknown: list[str] = dataclasses.field(default_factory=list)
+    #: The unreadable processes the operator accepted, as ``pid:comm:cgroup``.
+    accepted: list[str] = dataclasses.field(default_factory=list)
 
     def describe(self) -> str:
         """One line for a refusal: namespaces, processes, time, unreadable PIDs."""
@@ -371,32 +446,6 @@ class NamespaceScan:
             f"({self.processes_seen} seen) in {self.seconds:.3f}s; "
             f"unreadable: {', '.join(self.unreadable) or 'none'}{unknown}"
         )
-
-
-def unreadable_allowed(comm: str, argv0: str) -> bool:
-    """Whether an unreadable process matches ``UNREADABLE_ALLOW_LIST``."""
-
-    for allowed_comm, kind, value in UNREADABLE_ALLOW_LIST:
-        if comm != allowed_comm:
-            continue
-        if kind == "exact" and argv0 == value:
-            return True
-        if kind == "prefix" and argv0.startswith(value):
-            return True
-        if kind == "basename" and argv0 and os.path.basename(argv0) == value:
-            return True
-    return False
-
-
-def unreadable_allowed_counts(unreadable: Sequence[str]) -> str:
-    """``"buck2 x1, systemd x1"``: allow-listed unreadable processes by name."""
-
-    counts: dict[str, int] = {}
-    for item in unreadable:
-        _pid, comm, argv0 = (item.split(":", 2) + ["", ""])[:3]
-        if unreadable_allowed(comm, argv0):
-            counts[comm] = counts.get(comm, 0) + 1
-    return ", ".join(f"{name} x{count}" for name, count in sorted(counts.items()))
 
 
 def _comm_and_argv0(pid_dir: Path) -> tuple[str, str]:
@@ -460,12 +509,14 @@ def scan_namespaces_for_mount(
     proc_root: Path = Path("/proc"),
     bound_seconds: float = NAMESPACE_SCAN_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    accept: AbstractSet[str] = frozenset(),
+    slot_created_epoch: float | None = None,
 ) -> NamespaceScan:
     """Step 3: one bounded pass over the same-UID mount namespaces.
 
     ``device`` is the ``MAJOR:MINOR`` and ``root`` the subvolume path that
     the checkout's host bind showed (fields 3 and 4 of its mountinfo line).
-    The pass visits each process once, in ascending PID order, reads each
+    The pass streams /proc, visits each process once, reads each
     distinct namespace's mount table once (bounded in size), and stops at
     the bound with ``complete=False``.  It never repeats.
 
@@ -484,7 +535,8 @@ def scan_namespaces_for_mount(
     unread_namespaces: dict[str, str] = {}
     holders: list[str] = []
     unreadable: list[str] = []
-    refused: list[tuple[str, str]] = []
+    refused: list[tuple[str, str, str]] = []
+    accepted: list[str] = []
     unknown: list[str] = []
     same_uid = 0
     visited = 0
@@ -498,59 +550,76 @@ def scan_namespaces_for_mount(
         return NamespaceScan(
             done, round(clock() - start, 3), visited, same_uid,
             len(seen_namespaces), holders, unreadable, refused, evidence_unknown,
+            accepted,
         )
 
-    try:
-        pids = sorted(int(name) for name in os.listdir(proc_root) if name.isdigit())
-    except OSError as exc:
-        unknown.append(f"{proc_root}: {exc.strerror}")
-        return result(False)
-    for pid in pids:
-        if clock() - start > bound_seconds:
-            return result(False)
-        visited += 1
+    def scan_pid(pid: int) -> None:
+        nonlocal same_uid
         pid_dir = proc_root / str(pid)
         try:
             if os.stat(pid_dir).st_uid != owner:
-                continue
+                return
         except FileNotFoundError:
-            continue  # exited
+            return  # exited
         except OSError as exc:
             unknown.append(f"pid {pid}: stat {exc.strerror}")
-            continue
+            return
         same_uid += 1
         try:
             namespace = os.readlink(pid_dir / "ns" / "mnt")
         except FileNotFoundError:
             if not _process_gone_or_zombie(pid_dir):
                 unknown.append(f"pid {pid}: no namespace link but not exited")
-            continue
+            return
         except PermissionError:
             comm, argv0 = _comm_and_argv0(pid_dir)
             unreadable.append(f"{pid}:{comm}:{argv0}")
-            if not unreadable_allowed(comm, argv0):
-                refused.append((str(pid), comm))
-            continue
+            ok, detail = unreadable_acceptance(
+                pid_dir, comm, accept, slot_created_epoch, proc_root
+            )
+            if ok:
+                accepted.append(f"{pid}:{comm}:{detail}")
+            else:
+                refused.append((str(pid), comm, detail))
+            return
         except OSError as exc:
             unknown.append(f"pid {pid}: readlink {exc.strerror}")
-            continue
+            return
         if namespace in seen_namespaces:
-            continue
+            return
         try:
             with open(pid_dir / "mountinfo", "rb") as handle:
                 data = handle.read(MOUNTINFO_BYTES_LIMIT + 1)
         except OSError:
             if _process_gone_or_zombie(pid_dir):
-                continue  # exited after its link was read
+                return  # exited after its link was read
             unread_namespaces.setdefault(namespace, str(pid))
-            continue
+            return
         if len(data) > MOUNTINFO_BYTES_LIMIT:
             unknown.append(f"namespace {namespace} (pid {pid}): mount table over its size bound")
-            continue
+            return
         seen_namespaces.add(namespace)
         unread_namespaces.pop(namespace, None)
         for mount_point in _matching_mounts(data, device_b, root_b):
             holders.append(f"{namespace} (pid {pid}) at {mount_point}")
+
+    # #2392 seat F4: /proc is streamed and the deadline checked per entry,
+    # never after listing (and sorting) every PID first. A blocking read of
+    # one process's files is not interruptible: the deadline is checked
+    # between bounded operations, and incomplete evidence refuses.
+    try:
+        listing = os.scandir(proc_root)
+    except OSError as exc:
+        unknown.append(f"{proc_root}: {exc.strerror}")
+        return result(False)
+    with listing:
+        for entry in listing:
+            if clock() - start > bound_seconds:
+                return result(False)
+            if not entry.name.isdigit():
+                continue
+            visited += 1
+            scan_pid(int(entry.name))
     return result(True)
 
 

@@ -21537,8 +21537,10 @@ def test_validate_subvolume_delete_first_skips_per_file_walks(
     assert calls[0] == "umount"
     assert any(c.startswith("delete-subvolume") for c in calls)
     assert "forget-bind" in calls
-    assert "worktree prune --expire now" in calls
-    assert "delete-branch validate/slot01" in calls
+    # #2392 (e79c378e; changed expectation): the subvolume delete is this
+    # path's only deleter: no repository-wide prune, no branch deletion.
+    assert "worktree prune --expire now" not in calls
+    assert "delete-branch validate/slot01" not in calls
     assert "cache-walk" not in calls
     assert "root-owned-walk" not in calls
     assert "remove-worktree" not in calls
@@ -21685,12 +21687,13 @@ def test_subvolume_delete_first_unlocks_own_lock_in_second_repo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # #1766 (a): a second repo registers the checkout with wrkslots' own
-    # image lock; remove unlocks only that lock and leaves no registration.
+    # image lock; remove unlocks only that lock. #2392 (e79c378e; changed
+    # expectation): the registration itself stays, reported pending.
     state, vcs, _own, foreign = _stub_two_repo_subvolume(monkeypatch, tmp_path)
     moved = cast(Path, state["fenced"]) / "checkout"
     vcs.locks[(foreign, moved.absolute())] = wrkslots.WORKTREES_IMAGE_LOCK_REASON
     assert _run_subvolume_delete_first(state, tmp_path) is True
-    assert vcs.listed_worktrees(foreign) == set()
+    assert vcs.listed_worktrees(foreign) == {moved.absolute()}
     assert "unlock other-repo" in vcs.calls
 
 
@@ -21714,9 +21717,9 @@ def test_subvolume_delete_first_refuses_foreign_lock_before_delete(
 def test_subvolume_delete_first_recovers_own_lock_appearing_after_delete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # #1766 (c): an own lock that appears only after the subvolume delete
-    # (injected failure at the old refusal point) is dropped and pruned by
-    # the removal itself; no hand git command is needed.
+    # #1766 (c), changed by #2392 (e79c378e): an own lock that appears only
+    # after the subvolume delete no longer matters to the removal, which
+    # touches no registration after the delete: it stays, reported pending.
     from wrkslots import worktreesimage
 
     state, vcs, _own, foreign = _stub_two_repo_subvolume(monkeypatch, tmp_path)
@@ -21731,15 +21734,16 @@ def test_subvolume_delete_first_recovers_own_lock_appearing_after_delete(
 
     monkeypatch.setattr(worktreesimage, "delete_slot_subvolume", delete_then_lock)
     assert _run_subvolume_delete_first(state, tmp_path) is True
-    assert vcs.listed_worktrees(foreign) == set()
+    assert vcs.listed_worktrees(foreign) == {moved.absolute()}
 
 
 def test_subvolume_delete_first_reports_irreversible_foreign_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # #1766: a foreign lock that appears after the delete cannot be
-    # rolled back; the refusal says so and leaves the checkout journaled
-    # as removing so recover can finish once it is unlocked there.
+    # #1766, changed by #2392 (e79c378e): a foreign lock that appears after
+    # the delete used to refuse the post-delete prune ("already deleted");
+    # nothing is pruned any more, so the removal completes, the locked
+    # registration is kept untouched and reported pending.
     from wrkslots import worktreesimage
 
     state, vcs, _own, foreign = _stub_two_repo_subvolume(monkeypatch, tmp_path)
@@ -21751,9 +21755,9 @@ def test_subvolume_delete_first_reports_irreversible_foreign_lock(
         vcs.locks[(foreign, moved.absolute())] = "operator hold"
 
     monkeypatch.setattr(worktreesimage, "delete_slot_subvolume", delete_then_lock)
-    with pytest.raises(wrkslots.Refusal, match="already deleted"):
-        _run_subvolume_delete_first(state, tmp_path)
-    assert cast("dict[str, object]", state["journal"])["removing"] == ["main"]
+    assert _run_subvolume_delete_first(state, tmp_path) is True
+    assert vcs.listed_worktrees(foreign) == {moved.absolute()}
+    assert vcs.locks[(foreign, moved.absolute())] == "operator hold"
 
 
 def _fenced_validate_with_foreign_registration(

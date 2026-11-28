@@ -6851,8 +6851,35 @@ def _load_hold(
     return _holds_from_events(selected_events, selected, {slot}).get(slot)
 
 
-def _assert_not_held(config: Config, record: ActiveRecord) -> None:
+_UNIT_PROOF_HOLD_REASON = re.compile(
+    r"unit-proof teardown of generation ([1-9][0-9]*) in progress \(#2392\): only that "
+    r"teardown or its recovery may finish it; do not unhold while its finish journal exists"
+)
+
+
+def _unit_proof_hold_reason(generation: int) -> str:
+    """The reason of the hold a unit-proof teardown keeps for its whole duration (#2392 P1-1)."""
+
+    return (
+        f"unit-proof teardown of generation {generation} in progress (#2392): only that "
+        "teardown or its recovery may finish it; do not unhold while its finish journal exists"
+    )
+
+
+def _assert_not_held(
+    config: Config, record: ActiveRecord, *, unit_proof_owner: bool = False
+) -> None:
     hold = _load_hold(config, record.slot, record.machine)
+    if (
+        hold is not None
+        and (unit_proof_owner or _UNIT_PROOF_FENCE.get())
+        and hold.get("reason") == _unit_proof_hold_reason(record.generation)
+    ):
+        # #2392 P1-1: a unit-proof teardown's own hold, which every older
+        # wrkslots honours (its recover refuses the slot by name), so no
+        # older binary can finish the teardown the ordinary way. Only the
+        # teardown itself and its recovery under the removal policy pass it.
+        return
     if hold is not None:
         raise Refusal(
             f"slot {record.slot} is held: {_as_str(hold['reason'], 'slot hold.reason')}; "
@@ -55402,8 +55429,35 @@ def _cmd_unhold(args: argparse.Namespace) -> int:
     # Queues without the configuration locks (#2000): the write removes the hold file
     # and appends an event built only from the re-judged record.
     with _mutation_locks(config, args.wait_lock, release_config_after_check=True):
-        _refuse_partial_state(config)
-        _assert_no_journal(config, target_slot=args.slot)
+        # #2392 (lead-014): a unit-proof teardown's own hold, while its
+        # finish journal exists, refuses by name before anything else; only
+        # --release-unit-proof-hold releases it then (printed on the result
+        # line), skipping the journal checks that would otherwise refuse.
+        forced_unit_proof = False
+        early = next(
+            (row for row in _load_active(config).slots if row.slot == args.slot), None
+        )
+        early_hold = (
+            None if early is None else _load_hold(config, early.slot, early.machine)
+        )
+        if (
+            early is not None
+            and early_hold is not None
+            and early_hold.get("reason") == _unit_proof_hold_reason(early.generation)
+            and _finish_journal_path(config, early.slot, early.machine).exists()
+        ):
+            if not bool(getattr(args, "release_unit_proof_hold", False)):
+                raise Refusal(
+                    f"slot {early.slot} is held by its unit-proof teardown and its finish "
+                    f"journal {_finish_journal_path(config, early.slot, early.machine).name} "
+                    "still exists; releasing the hold would let an older wrkslots finish the "
+                    "teardown the ordinary way ('wrkslots recover' finishes it in unit-proof "
+                    "mode). Pass --release-unit-proof-hold only after inspecting the slot"
+                )
+            forced_unit_proof = True
+        if not forced_unit_proof:
+            _refuse_partial_state(config)
+            _assert_no_journal(config, target_slot=args.slot)
         states, _archives = _validate_global_state(config)
         try:
             _assert_command_registry_storage(config, states, args)
@@ -55429,7 +55483,8 @@ def _cmd_unhold(args: argparse.Namespace) -> int:
         record = _find_record(_load_active(config), args.slot)
         _report_dead_for_record(config, states, record)
         path = _hold_path(config, record.slot, record.machine)
-        if _load_hold(config, record.slot, record.machine) is None:
+        hold = _load_hold(config, record.slot, record.machine)
+        if hold is None:
             raise Refusal(f"slot {record.slot} is not held")
         _ensure_event_log(config, record.machine)
         _write_event_file(
@@ -55439,7 +55494,10 @@ def _cmd_unhold(args: argparse.Namespace) -> int:
             {"slot": record.slot, "generation": record.generation},
         )
         _remove_control_file(path)
-    print(f"released hold slot={record.slot}")
+    print(
+        f"released hold slot={record.slot}"
+        + (" release_unit_proof_hold=forced" if forced_unit_proof else "")
+    )
     return 0
 
 
@@ -68691,6 +68749,162 @@ def _shrink_finish_journal(
     return shrunk
 
 
+# ------------------------------------------------------------------
+# Removal policy (#2392 seat P1-1; lead-014 2026-11-28)
+#
+# A unit-proof teardown must never be finished as an ordinary removal. Its
+# policy lives INSIDE its finish journal, in the forward-compatible extension
+# slot ``x`` (#1124), as ``x.removal_policy``: written atomically with the
+# journal through _write_journal (which also records the hash-chained
+# progress copy), kept by every rewrite, gone exactly when the journal is
+# gone. A top-level key would make a pinned older reader refuse every
+# journal host-wide (probed against 5dc97ff3: its heartbeat of an unrelated
+# slot and its audit abort); ``x`` content it accepts and preserves
+# (probed: every command rc 0). ``x.min_wrkslots_version`` is NOT used: that
+# would make older readers refuse host-wide. Older binaries are kept from
+# finishing the teardown by the slot hold (below), which they honour.
+
+REMOVAL_POLICY_UNIT_PROOF = "unit-proof"
+
+
+def _with_removal_policy(
+    payload: Mapping[str, object], accept_unreadable: Sequence[str]
+) -> dict[str, object]:
+    """``payload`` with ``x.removal_policy`` set for a unit-proof teardown."""
+
+    updated = dict(payload)
+    extension = payload.get("x")
+    merged = dict(extension) if isinstance(extension, Mapping) else {}
+    accepted = sorted(set(accept_unreadable))
+    if not set(accepted) <= set(unitproof.ACCEPTABLE_UNREADABLE_ROLES):
+        raise Refusal(f"removal-policy: unknown accepted processes {accepted!r}")
+    merged["removal_policy"] = {
+        "policy": REMOVAL_POLICY_UNIT_PROOF,
+        "accept_unreadable": accepted,
+    }
+    encoded = json.dumps(
+        merged, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    if len(encoded) > _JOURNAL_EXTENSION_LIMIT_BYTES:
+        # Never truncate (lead-014): a journal every reader refuses is worse
+        # than no teardown; refuse before anything is written.
+        raise Refusal(
+            f"removal-policy: the finish journal's x extension would be {len(encoded)} "
+            f"bytes with x.removal_policy, over its {_JOURNAL_EXTENSION_LIMIT_BYTES}-byte "
+            "limit; the unit-proof teardown did not start"
+        )
+    updated["x"] = merged
+    return updated
+
+
+def _journal_removal_policy(
+    journal_path: Path, journal: Mapping[str, object]
+) -> dict[str, object] | None:
+    """The validated ``x.removal_policy`` of a finish journal, or None (ordinary removal).
+
+    A present policy that is not exactly ``{"policy": "unit-proof",
+    "accept_unreadable": [known names]}`` refuses: the finish cannot tell
+    which policy governs it.
+    """
+
+    extension = journal.get("x")
+    if not isinstance(extension, Mapping) or "removal_policy" not in extension:
+        return None
+    raw = extension["removal_policy"]
+    accepted = raw.get("accept_unreadable") if isinstance(raw, Mapping) else None
+    if (
+        not isinstance(raw, Mapping)
+        or set(raw) != {"policy", "accept_unreadable"}
+        or raw.get("policy") != REMOVAL_POLICY_UNIT_PROOF
+        or not isinstance(accepted, list)
+        or not all(
+            isinstance(item, str) and item in unitproof.ACCEPTABLE_UNREADABLE_ROLES
+            for item in accepted
+        )
+    ):
+        raise Refusal(
+            f"removal-policy: {journal_path.name} has an invalid x.removal_policy "
+            f"{raw!r}; nothing was deleted; inspect it before recovery"
+        )
+    return dict(raw)
+
+
+def _removal_policy(
+    config: Config, journal_path: Path, journal: Mapping[str, object]
+) -> str | None:
+    """``"unit-proof"`` when the finish journal says so, else None."""
+
+    del config
+    policy = _journal_removal_policy(journal_path, journal)
+    return None if policy is None else REMOVAL_POLICY_UNIT_PROOF
+
+
+def _removal_policy_acceptance(
+    journal_path: Path, journal: Mapping[str, object]
+) -> tuple[str, ...]:
+    """The operator's unreadable-namespace acceptance the teardown recorded (#2392 F5)."""
+
+    policy = _journal_removal_policy(journal_path, journal)
+    if policy is None:
+        return ()
+    return tuple(str(item) for item in cast("list[object]", policy["accept_unreadable"]))
+
+
+def _place_unit_proof_hold(config: Config, record: ActiveRecord) -> None:
+    """Hold the slot for its unit-proof teardown, exactly as `wrkslots hold` writes a hold."""
+
+    reason = _unit_proof_hold_reason(record.generation)
+    existing = _load_hold(config, record.slot, record.machine)
+    if existing is not None:
+        if existing.get("reason") == reason:
+            return
+        raise Refusal(
+            f"slot {record.slot} is held: {existing.get('reason')}; the unit-proof "
+            "teardown did not start"
+        )
+    _ensure_event_log(config, record.machine)
+    _write_event_file(
+        config,
+        record.machine,
+        "slot-held",
+        {"slot": record.slot, "generation": record.generation, "reason": reason},
+    )
+    _atomic_write_json(
+        _hold_path(config, record.slot, record.machine),
+        {
+            "schema": HOLD_SCHEMA,
+            "machine": record.machine,
+            "slot": record.slot,
+            "held_at": _utc_now(),
+            "reason": reason,
+        },
+    )
+
+
+def _release_unit_proof_hold(config: Config, machine: str, slot: str, generation: int) -> None:
+    """Release the teardown's own hold once its finish journal is gone (never any other hold).
+
+    Called at the END of a command (completion, a unit-proof remove, a
+    recover), never by the journal-clear step: a refused recovery's rollback
+    clears the journal and a refusal recorder can write it back afterwards
+    (#2392 slice exploration), so only a journal still absent at the end
+    lets the hold go.
+    """
+
+    if _finish_journal_path(config, slot, machine).exists():
+        return
+    hold = _load_hold(config, slot, machine)
+    if hold is None or hold.get("reason") != _unit_proof_hold_reason(generation):
+        return
+    _ensure_event_log(config, machine)
+    _write_event_file(
+        config, machine, "slot-hold-released", {"slot": slot, "generation": generation}
+    )
+    path = _hold_path(config, slot, machine)
+    if path.exists() or path.is_symlink():
+        _remove_control_file(path)
+
+
 def _finish_journal_payload(
     config: Config,
     record: ActiveRecord,
@@ -70890,10 +71104,23 @@ def _drop_rebound_canonical_bind(
         or canonical_entry.device != fenced_entry.device
     ):
         return False
+    once = _UNIT_PROOF_FENCE.get()
     try:
-        worktreesimage.umount_point(original)
+        if once:
+            # #2392 seat F3: the unit-proof fence never takes the retrying,
+            # holder-scanning unmount, not even for a rebound canonical bind.
+            worktreesimage.unmount_point_once(original)
+        else:
+            worktreesimage.umount_point(original)
         if original.is_dir() and not original.is_symlink():
             original.rmdir()
+    except worktreesimage.WorktreesImageBusy as exc:
+        if once:
+            raise Refusal(
+                f"{unitproof.CHECKOUT_IN_USE}: {exc}; the canonical bind at {original} "
+                f"was kept and nothing was deleted (slot {slot})"
+            ) from exc
+        return False
     except (worktreesimage.WorktreesImageError, OSError):
         return False
     _refresh_owned_mounts(config)
@@ -71535,7 +71762,18 @@ def _validate_subvolume_delete_first(
             )
         if unit_proof is not None:
             assert identity is not None
-            scan = unitproof.scan_namespaces_for_mount(identity[0], identity[1])
+            # Without a readable creation time nothing can be accepted (#2392 F5).
+            created_at = getattr(record, "created_at", None)
+            scan = unitproof.scan_namespaces_for_mount(
+                identity[0],
+                identity[1],
+                accept=frozenset(unit_proof.accept_unreadable),
+                slot_created_epoch=(
+                    _parse_timestamp(created_at, "slot created_at").timestamp()
+                    if isinstance(created_at, str)
+                    else None
+                ),
+            )
             report["namespace_scan"] = {
                 "complete": scan.complete,
                 "seconds": scan.seconds,
@@ -71544,6 +71782,7 @@ def _validate_subvolume_delete_first(
                 "holders": scan.holders,
                 "unreadable": scan.unreadable,
                 "unknown": scan.unknown,
+                "accepted": scan.accepted,
             }
             problem: tuple[str, str] | None = None
             if not scan.complete:
@@ -71565,12 +71804,11 @@ def _validate_subvolume_delete_first(
                     + f" ({scan.describe()})",
                 )
             elif scan.unreadable_refused:
-                pid, comm = scan.unreadable_refused[0]
+                pid, comm, why = scan.unreadable_refused[0]
                 problem = (
                     f"{unitproof.NAMESPACE_UNREADABLE}:{comm}",
-                    f"same-UID process {pid} ({comm}) hides its mount namespace "
-                    "and is not on the allow-list; unreadable: "
-                    + ", ".join(scan.unreadable),
+                    f"same-UID process {pid} ({comm}) hides its mount namespace and is "
+                    f"not accepted ({why}); unreadable: " + ", ".join(scan.unreadable),
                 )
             if problem is not None:
                 _unit_proof_rebind(config, mount_dir, bind_slot, fenced_slot)
@@ -71687,11 +71925,79 @@ def _finish_remove_paths(
     *,
     journal_path: Path,
 ) -> dict[str, object]:
+    """Every finish's physical removal, under its journal's removal policy (#2392 seat P1-1).
+
+    A journal whose x.removal_policy says unit-proof is finished only
+    in unit-proof mode: any other finish refuses before anything is touched,
+    so no route (a rerun of an ordinary remove, a recovery) downgrades it.
+    In unit-proof mode every fence step takes the one-shot unmount.
+    """
+
+    policy = _removal_policy(config, journal_path, journal)
+    context_unit_proof = (
+        finish.private_cleanup is not None and finish.private_cleanup.unit_proof
+    )
+    unit_proof_mode = context_unit_proof
+    if policy == REMOVAL_POLICY_UNIT_PROOF and not context_unit_proof:
+        canonical = _slot_directory(config, record.slot, record.slot_type)
+        fenced = _finish_fenced_slot(config, record, journal)
+        storage_left = any(
+            path.exists() or path.is_symlink() for path in (canonical, fenced)
+        )
+        if finish.private_cleanup is not None or storage_left:
+            raise Refusal(
+                f"removal-policy: {journal_path.name} belongs to a unit-proof teardown "
+                f"of slot {record.slot}, which only a unit-proof finish may complete "
+                "('wrkslots recover' resumes it in unit-proof mode; or rerun remove "
+                "--validate-complete --unit-proof); nothing was deleted"
+            )
+        # Neither path is left: the subvolume delete already happened, so the
+        # finish only records it -- still under the unit-proof rules (no
+        # residue archive, no branch delete, no generic storage remover).
+        unit_proof_mode = True
+    token = _UNIT_PROOF_FENCE.set(True) if unit_proof_mode else None
+    try:
+        return _finish_remove_paths_in_policy(
+            config,
+            record,
+            journal,
+            vcs,
+            finish,
+            journal_path=journal_path,
+            unit_proof_mode=unit_proof_mode,
+        )
+    finally:
+        if token is not None:
+            _UNIT_PROOF_FENCE.reset(token)
+
+
+def _finish_remove_paths_in_policy(
+    config: Config,
+    record: ActiveRecord,
+    journal: dict[str, object],
+    vcs: _GitVcs,
+    finish: _FinishContext,
+    *,
+    journal_path: Path,
+    unit_proof_mode: bool,
+) -> dict[str, object]:
     if (
         finish.validation_removal_proof is not None
         and finish.private_cleanup is None
     ):
         raise StateError("validation removal proof requires a private cleanup fence")
+    # #2392 (seat P1-2): in unit-proof mode the whole-subvolume delete is the
+    # only deleter of the whole command; every state outside its proof
+    # refuses and keeps everything (no residue archive, no branch delete, no
+    # generic storage remover).
+
+    def outside_proof(detail: str) -> Refusal:
+        return Refusal(
+            f"{unitproof.OUTSIDE_PROOF}: {detail}; the unit-proof teardown kept the "
+            f"slot ({record.slot}) and deleted nothing more; inspect it, then use the "
+            "ordinary removal or 'wrkslots recover'"
+        )
+
     removed_values = _as_list(journal["removed"], "journal.removed")
     removed = {_as_str(item, "journal.removed item") for item in removed_values}
     removing_values = _as_list(journal.get("removing", []), "journal.removing")
@@ -72032,6 +72338,10 @@ def _finish_remove_paths(
                 config, checkout.repository
             )
             if _checkout_registration_gone(vcs, checkout_repository, path):
+                if unit_proof_mode:
+                    raise outside_proof(
+                        f"Git no longer registers checkout {checkout.name} at {path}"
+                    )
                 # Registration deleted by the interrupted removal, files
                 # left as residue: archive the residue (never delete it
                 # unseen) and judge the checkout removed.  The journal's
@@ -72180,6 +72490,11 @@ def _finish_remove_paths(
                     _stored_repository_path(config, checkout.repository)[1],
                     moved_path,
                 ):
+                    if unit_proof_mode:
+                        raise outside_proof(
+                            f"Git no longer registers checkout {checkout.name} at "
+                            f"{moved_path}"
+                        )
                     # #995: registration already deleted by the interrupted
                     # removal; the residue is archived below and the branch
                     # deleted with the other removed checkouts.  There is no
@@ -72513,6 +72828,11 @@ def _finish_remove_paths(
             # image still refuses anything else it holds.
             allowed |= slotimage.REPRESENTATION_RESIDUE
         unexpected = sorted(remaining_entries - allowed)
+        if unexpected and unit_proof_mode:
+            raise outside_proof(
+                f"the fenced slot {fenced_slot} holds unexpected entries "
+                f"{', '.join(unexpected[:5])}"
+            )
         if unexpected:
             # A checkout the journal already records as removed, whose
             # registration Git no longer holds, can leave only its residue
@@ -72767,11 +73087,82 @@ def _finish_remove_paths(
                 f"legacy HANDOFF.md disappeared without its exact retired quarantine: "
                 f"{handoff}; preserve the fenced slot and run 'wrkslots recover'"
             )
-    _remove_fenced_directory(config, fenced_slot)
+    if unit_proof_mode:
+        # Never the generic storage remover (#2392 seat P1-2): only an empty
+        # fenced mount point the subvolume delete left is removed.
+        _unit_proof_retire_fenced_path(config, record, fenced_slot, outside_proof)
+    else:
+        _remove_fenced_directory(config, fenced_slot)
     _interrupt_for_test("after-remove-fenced-directory")
     journal["phase"] = "removed"
     _write_journal(config, journal, journal_path=journal_path)
     return journal
+
+
+#: A real directory, never through a final symlink (#2392 seat P1-2).
+_UNIT_PROOF_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _unit_proof_retire_fenced_path(
+    config: Config,
+    record: ActiveRecord,
+    fenced_slot: Path,
+    outside_proof: Callable[[str], Refusal],
+) -> None:
+    """End a unit-proof teardown without the generic storage remover (#2392 seat P1-2).
+
+    The whole-subvolume delete already removed the fenced mount point; a
+    resumed teardown can find it still present only as the EMPTY mount
+    point the delete left (killed before its rmdir), possibly with the bind
+    record still naming the deleted subvolume. Exactly that state is
+    finished: the stale record is dropped (metadata) and the empty
+    directory removed relative to its held parent. Anything else -- a
+    subvolume that still exists, a mount on the path, any entry in it --
+    refuses and keeps everything.
+    """
+
+    if not (fenced_slot.exists() or fenced_slot.is_symlink()):
+        _fsync_directory(fenced_slot.parent)
+        return
+    bind_slot = _worktrees_bind_slot(config, fenced_slot)
+    if bind_slot is not None:
+        mount_dir = worktreesimage.image_mount_dir(config.control)
+        try:
+            records = worktreesimage.load_bind_records(config.control)
+        except worktreesimage.WorktreesImageError as exc:
+            raise outside_proof(f"cannot read the worktrees-image bind record: {exc}") from exc
+        bind_record = records.get(bind_slot)
+        if bind_record is not None and (mount_dir / bind_record.subvolume).exists():
+            raise outside_proof(
+                f"the subvolume {bind_record.subvolume} of {fenced_slot} still exists"
+            )
+    try:
+        parent_fd = os.open(fenced_slot.parent, _UNIT_PROOF_DIR_FLAGS)
+    except OSError as exc:
+        raise outside_proof(f"cannot open {fenced_slot.parent}: {exc}") from exc
+    try:
+        parent_mount = _fd_mount_id(parent_fd, str(fenced_slot.parent))
+        try:
+            fd = os.open(fenced_slot.name, _UNIT_PROOF_DIR_FLAGS, dir_fd=parent_fd)
+        except OSError as exc:
+            raise outside_proof(f"{fenced_slot} is not a real directory: {exc}") from exc
+        try:
+            if _fd_mount_id(fd, str(fenced_slot)) != parent_mount:
+                raise outside_proof(f"{fenced_slot} is still a mount point")
+            if os.fstat(fd).st_uid != os.geteuid():
+                raise outside_proof(f"{fenced_slot} is owned by another uid")
+            left = sorted(os.listdir(fd))
+            if left:
+                raise outside_proof(f"{fenced_slot} is not empty: {', '.join(left[:5])}")
+        finally:
+            os.close(fd)
+        if bind_slot is not None:
+            worktreesimage.forget_bind(config.control, bind_slot)
+        os.rmdir(fenced_slot.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+    _refresh_owned_mounts(config)
 
 
 def _assert_physical_slot_removed(
@@ -72859,6 +73250,8 @@ def _finish_state_update(
         )
     _remove_handoff_sidecar_after_archive(config, record)
     _clear_journal(config, journal, journal_path=journal_path)
+    # #2392 P1-1: the teardown's own hold goes only once its journal is gone.
+    _release_unit_proof_hold(config, record.machine, record.slot, record.generation)
 
 
 def _begin_finish(
@@ -72935,6 +73328,13 @@ def _begin_finish(
         phase="prepared",
         finish=finish,
     )
+    if finish.private_cleanup is not None and finish.private_cleanup.unit_proof:
+        # #2392 seat P1-1: the hold is placed before the journal exists (older
+        # wrkslots honour it: their recover refuses a held slot by name), and
+        # the policy is written with the journal itself (x.removal_policy).
+        journal = _with_removal_policy(journal, finish.private_cleanup.accept_unreadable)
+        _place_unit_proof_hold(config, final_record)
+        _interrupt_for_test("after-unit-proof-hold")
     _write_journal(config, journal, journal_path=journal_path, event_writer=event_writer)
     _interrupt_for_test("after-finish-journal")
     if (defer_private_census or defer_deletion) and not _record_is_eden(final_record):
@@ -75716,9 +76116,13 @@ def _cmd_remove_in_scope(
                 and unlocked_refusal is None
             ):
                 _assert_unlocked_record_current(config, agent_batch, record)
-            _prepare_state_home_reclaim(
-                config, record.slot_type, record.slot, _GitVcs()
-            )
+            if not (private_cleanup is not None and private_cleanup.unit_proof):
+                # The unit-proof teardown keeps the state home (#2392 seat F1),
+                # so its reclamation preparation (a live-use scan and a
+                # repository inventory, seat F4) does not run either.
+                _prepare_state_home_reclaim(
+                    config, record.slot_type, record.slot, _GitVcs()
+                )
             if attest_agent is not None and (
                 record.slot_type != "agent" or record.agent != attest_agent
             ):
@@ -77022,6 +77426,19 @@ def _remove_validate_batch(
 ) -> dict[str, object]:
     requested = tuple(_parse_validate_batch_slot(raw) for raw in args.slots)
     unit_proof = bool(getattr(args, "unit_proof", False))
+    accept_unreadable = tuple(
+        sorted(set(getattr(args, "accept_unreadable_namespace", None) or ()))
+    )
+    if accept_unreadable and not unit_proof:
+        raise Refusal("--accept-unreadable-namespace applies only with --unit-proof")
+    unknown_roles = [
+        name for name in accept_unreadable if name not in unitproof.ACCEPTABLE_UNREADABLE_ROLES
+    ]
+    if unknown_roles:
+        raise Refusal(
+            f"--accept-unreadable-namespace {unknown_roles[0]!r}: no cgroup role is known for "
+            f"it; acceptable: {', '.join(sorted(unitproof.ACCEPTABLE_UNREADABLE_ROLES))}"
+        )
     unit_proof_reports: dict[str, dict[str, object]] = {}
     if unit_proof:
         _assert_teardown_state_dir_outside(
@@ -77271,6 +77688,7 @@ def _remove_validate_batch(
                 live_use_recheck=live_use_recheck,
                 unit_proof=unit_proof,
                 unit_proof_report=unit_proof_reports.setdefault(slot, {"slot": slot}),
+                accept_unreadable=accept_unreadable,
             )
             item_started = time.monotonic()
             fence_token = _UNIT_PROOF_FENCE.set(unit_proof)
@@ -77314,6 +77732,9 @@ def _remove_validate_batch(
                     private_cleanup.unit_proof_report["remove_seconds"] = round(
                         time.monotonic() - item_started, 3
                     )
+                    # A refused teardown whose rollback cleared its journal
+                    # gives its hold back; with a journal left it stays.
+                    _release_unit_proof_hold(config, config.machine, slot, generation)
                 same_uid_census_count += int(
                     private_cleanup.same_uid_census_performed
                 )
@@ -77469,6 +77890,7 @@ def _unit_proof_line(report: Mapping[str, object]) -> str:
     scan = report.get("namespace_scan")
     scan_map = scan if isinstance(scan, Mapping) else {}
     unreadable = scan_map.get("unreadable")
+    accepted = scan_map.get("accepted") or None
     fields = [
         ("slot", report.get("slot")),
         ("result", report.get("result")),
@@ -77486,10 +77908,8 @@ def _unit_proof_line(report: Mapping[str, object]) -> str:
             else None,
         ),
         (
-            "unreadable-allowed",
-            unitproof.unreadable_allowed_counts([str(item) for item in unreadable])
-            if isinstance(unreadable, list)
-            else None,
+            "accepted",
+            ",".join(str(item) for item in accepted) if isinstance(accepted, list) else None,
         ),
         ("delete_s", report.get("delete_seconds")),
         ("referenced_bytes", report.get("referenced_bytes")),
@@ -83046,7 +83466,12 @@ def _recover_finish_resume(
         return
     current = next(item for item in state.slots if item.slot == record.slot)
     _assert_recovery_processes(coordinator, processes)
-    _assert_not_held(config, current)
+    # #2392 P1-1: the teardown's own hold passes only under its removal policy.
+    _assert_not_held(
+        config,
+        current,
+        unit_proof_owner=_removal_policy(config, path, raw) == REMOVAL_POLICY_UNIT_PROOF,
+    )
     age, expired = _heartbeat_diagnosis(current)
     owner_state, detail = _process_state(current.owner)
     live_validate_owner = bool(
@@ -83240,6 +83665,15 @@ def _recover_finish_resume(
         _write_journal(config, journal, journal_path=path)
     if phase in ("prepared", "fenced"):
         private_cleanup: _PrivateCleanupContext | None = None
+        # #2392 seat P1-1: a unit-proof teardown is resumed in unit-proof
+        # mode (one-shot unmounts, the namespace pass, no fallback, nothing
+        # deleted outside the subvolume), never as an ordinary removal.
+        recovery_unit_proof = _removal_policy(config, path, journal) == REMOVAL_POLICY_UNIT_PROOF
+        if recovery_unit_proof and private_identity is None:
+            raise Refusal(
+                f"removal-policy: {path.name} is a unit-proof teardown without its "
+                "private cleanup identity; nothing was deleted; inspect it"
+            )
         if private_identity is not None:
             assert original_mode is not None
             original = _slot_directory(config, record.slot, record.slot_type)
@@ -83313,6 +83747,9 @@ def _recover_finish_resume(
                     recovery_census,
                     recovery_budget,
                     live_use_recheck=selected_live_use_recheck,
+                    unit_proof=recovery_unit_proof,
+                    unit_proof_report={"slot": record.slot} if recovery_unit_proof else {},
+                    accept_unreadable=_removal_policy_acceptance(path, journal),
                 )
         recovery_finish = _FinishContext(
             mode=mode,
@@ -101157,6 +101594,9 @@ class _PrivateCleanupContext:
     # unlazy unmount plus one bounded namespace pass. ``unit_proof_report``
     # collects the step timings and counts for the result line.
     unit_proof: bool = False
+    #: Unreadable-namespace processes the operator accepted by name (#2392 F5);
+    #: each must also match its cgroup role and predate the slot.
+    accept_unreadable: tuple[str, ...] = ()
     unit_proof_report: dict[str, object] = dataclasses.field(default_factory=dict)
 
 
@@ -105054,6 +105494,32 @@ def _cmd_recover_with_policy(
         )
     finally:
         _PRIVATE_HISTORY_SCAN_POLICY.reset(token)
+        _release_finished_unit_proof_holds(args)
+
+
+def _release_finished_unit_proof_holds(args: argparse.Namespace) -> None:
+    """After a recover: give back every unit-proof hold whose finish journal is gone (#2392).
+
+    Runs at the very end, after any refusal recorder could have written a
+    journal back; best effort (a failure keeps the hold, the safe side).
+    """
+
+    try:
+        config = _load_config(args.project_root, args.machine)
+        events = _load_events(config, config.machine)
+        slots = {
+            str(payload.get("slot"))
+            for event in events
+            if event.get("kind") == "slot-held"
+            and isinstance(payload := event.get("payload"), Mapping)
+            and isinstance(payload.get("slot"), str)
+        }
+        for slot, hold in _holds_from_events(events, config.machine, slots).items():
+            match = _UNIT_PROOF_HOLD_REASON.fullmatch(str(hold.get("reason", "")))
+            if match is not None:
+                _release_unit_proof_hold(config, config.machine, slot, int(match.group(1)))
+    except (Refusal, StateError, OSError):
+        return
 
 
 def _cmd_recover_abort_own(args: argparse.Namespace, config: Config) -> int:
@@ -108166,6 +108632,16 @@ usage or audit gate unknown, 3 fail-closed refusal.
         help="release a slot hold",
     )
     unhold.add_argument("slot")
+    unhold.add_argument(
+        "--release-unit-proof-hold",
+        action="store_true",
+        help=(
+            "release a unit-proof teardown's own hold although its finish journal still "
+            "exists (then an older wrkslots could finish that teardown the ordinary way); "
+            "without it such a hold refuses by name (#2392). Printed on the result line when "
+            "used."
+        ),
+    )
     unhold.set_defaults(handler=_cmd_unhold)
 
     write_handoff = subparsers.add_parser(
@@ -108836,6 +109312,21 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "cannot take this path is refused as slot-not-unit-proof-placed; there is no "
             "file-by-file fallback. Each refusal re-establishes the bind and deletes nothing; "
             "the result is kept for 'sweep-validate-teardowns'"
+        ),
+    )
+    remove.add_argument(
+        "--accept-unreadable-namespace",
+        action="append",
+        metavar="COMM",
+        choices=sorted(unitproof.ACCEPTABLE_UNREADABLE_ROLES),
+        help=(
+            "with --unit-proof only; repeatable. By default ANY same-UID process whose mount "
+            "namespace cannot be read refuses (namespace-unreadable:COMM). This accepts such a "
+            "process named COMM only when it ALSO sits in its expected cgroup (systemd and "
+            "(sd-pam): the user manager's init.scope; sshd and sshd-session: a session scope) "
+            "and started before the slot was created. Each accepted process is printed on the "
+            "unit-proof result line (accepted=PID:COMM:CGROUP). Choices: "
+            + ", ".join(sorted(unitproof.ACCEPTABLE_UNREADABLE_ROLES))
         ),
     )
     remove.add_argument(

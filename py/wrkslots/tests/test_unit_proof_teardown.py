@@ -44,6 +44,7 @@ def test_result_names_are_a_stable_interface() -> None:
         "slot-not-unit-proof-placed",
         "teardown-stuck",
         "refused-before-proof",
+        "outside-proof-retained",
     )
     assert unitproof.SLICE_ABSENT_NOTE == "slice-absent: kill skipped"
     assert unitproof.NOT_PLACED not in unitproof.SWEEPABLE_RESULTS
@@ -211,63 +212,80 @@ def test_scan_stops_at_its_bound_with_no_rescan(tmp_path: Path) -> None:
     assert scan.processes_seen < 10
 
 
-def test_unreadable_namespace_allow_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST), 11: ("mnt:[1]", _HOST), 12: ("mnt:[1]", _HOST)})
-    (proc / "11" / "comm").write_text("systemd\n", encoding="utf-8")
-    (proc / "11" / "cmdline").write_bytes(b"/usr/lib/systemd/systemd\0--user\0")
-    (proc / "12" / "comm").write_text("spy\n", encoding="utf-8")
-    (proc / "12" / "cmdline").write_bytes(b"/home/u/spy\0")
-    real_readlink = os.readlink
-
-    def readlink(path: str | os.PathLike[str]) -> str:
-        if str(path).startswith(str(proc / "11")) or str(path).startswith(str(proc / "12")):
-            raise PermissionError(13, "Permission denied")
-        return real_readlink(path)
-
-    monkeypatch.setattr(os, "readlink", readlink)
-    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
-    # Both unreadable pids are always listed; only the unknown one refuses.
-    assert scan.unreadable == ["11:systemd:/usr/lib/systemd/systemd", "12:spy:/home/u/spy"]
-    assert scan.unreadable_refused == [("12", "spy")]
-    assert unitproof.unreadable_allowed("sshd", "sshd: user@notty")
-    assert unitproof.unreadable_allowed("gnome-keyring-d", "/usr/bin/gnome-keyring-daemon")
-    assert not unitproof.unreadable_allowed("systemd", "/tmp/systemd")
-    assert not unitproof.unreadable_allowed("sshd", "/tmp/sshd")
+_MANAGER = "/user.slice/user-1000.slice/user@1000.service/init.scope"
 
 
-def test_buck2_client_is_allow_listed_by_comm_and_argv0_basename(
+def _hidden(proc: Path, pid: int, comm: str, cgroup: str, start_ticks: int) -> None:
+    """Make fake process ``pid`` non-dumpable-looking with its comm, cgroup and start time."""
+
+    (proc / str(pid) / "comm").write_text(f"{comm}\n", encoding="utf-8")
+    (proc / str(pid) / "cmdline").write_bytes(comm.encode() + b"\0")
+    (proc / str(pid) / "cgroup").write_text(f"0::{cgroup}\n", encoding="utf-8")
+    fields = ["S"] + ["0"] * 18 + [str(start_ticks)] + ["0"] * 10
+    (proc / str(pid) / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n")
+
+
+def test_f5_unreadable_namespaces_refuse_by_default_and_accept_only_bound_processes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Liaison 1053: a non-dumpable buck2 client no longer refuses the
-    # teardown (a host-namespace hold is still caught by the unlazy
-    # unmount's EBUSY); it is listed and counted by name.
-    assert unitproof.unreadable_allowed("buck2", "buck2")
-    assert unitproof.unreadable_allowed("buck2", "/usr/local/bin/buck2")
-    assert not unitproof.unreadable_allowed("buck2", "/usr/local/bin/buck2-wrapper")
-    assert not unitproof.unreadable_allowed("buck2", "")
-    assert not unitproof.unreadable_allowed("notbuck2", "buck2")
-    proc = _fake_proc(tmp_path, {10: ("mnt:[1]", _HOST), 11: ("mnt:[1]", _HOST), 12: ("mnt:[1]", _HOST)})
-    (proc / "11" / "comm").write_text("buck2\n", encoding="utf-8")
-    (proc / "11" / "cmdline").write_bytes(b"buck2\0test\0--agent-context\0")
-    (proc / "12" / "comm").write_text("buck2\n", encoding="utf-8")
-    (proc / "12" / "cmdline").write_bytes(b"/home/u/evil\0")
+    """#2392 seat F5 (lead-014 option (a)): every unreadable namespace refuses unless the
+    operator accepted its comm AND it sits in its cgroup role AND it predates the slot."""
+
+    pids: dict[int, tuple[str, str | None]] = {
+        pid: ("mnt:[1]", _HOST) for pid in (10, 11, 12, 13, 14)
+    }
+    proc = _fake_proc(tmp_path, pids)
+    (proc / "stat").write_text("cpu 0 0 0 0\nbtime 1000000\n", encoding="ascii")
+    hz = os.sysconf("SC_CLK_TCK")
+    _hidden(proc, 11, "systemd", _MANAGER, 5 * hz)  # started at btime+5
+    _hidden(proc, 12, "spy", "/user.slice/x.scope", 5 * hz)
+    _hidden(proc, 13, "systemd", "/user.slice/app.slice/fake.scope", 5 * hz)  # wrong role
+    _hidden(proc, 14, "systemd", _MANAGER, 500 * hz)  # started after the slot
     real_readlink = os.readlink
 
     def readlink(path: str | os.PathLike[str]) -> str:
-        if str(path).startswith((str(proc / "11"), str(proc / "12"))):
+        if any(str(path).startswith(str(proc / str(pid))) for pid in (11, 12, 13, 14)):
             raise PermissionError(13, "Permission denied")
         return real_readlink(path)
 
     monkeypatch.setattr(os, "readlink", readlink)
-    scan = unitproof.scan_namespaces_for_mount("0:83", "/slots/slot01", proc_root=proc)
-    assert scan.unreadable == ["11:buck2:buck2", "12:buck2:/home/u/evil"]
-    assert scan.unreadable_refused == [("12", "buck2")]  # comm alone is not enough
-    assert unitproof.unreadable_allowed_counts(scan.unreadable) == "buck2 x1"
-    line = wrkslots._unit_proof_line(
-        {"slot": "s1", "result": "retired",
-         "namespace_scan": {"unreadable": ["11:buck2:buck2", "4:systemd:/usr/lib/systemd/systemd"]}}
+    created = 1000000 + 100.0
+    default = unitproof.scan_namespaces_for_mount(
+        "0:83", "/slots/slot01", proc_root=proc, slot_created_epoch=created
     )
-    assert 'unreadable-allowed="buck2 x1, systemd x1"' in line
+    assert default.accepted == []
+    assert sorted(pid for pid, _comm, _why in default.unreadable_refused) == ["11", "12", "13", "14"]
+    accepted = unitproof.scan_namespaces_for_mount(
+        "0:83", "/slots/slot01", proc_root=proc, accept={"systemd"}, slot_created_epoch=created
+    )
+    assert accepted.accepted == [f"11:systemd:{_MANAGER}"]
+    why = {pid: reason for pid, _comm, reason in accepted.unreadable_refused}
+    assert why["12"] == "not accepted on the command line"
+    assert "is not its expected role" in why["13"]  # comm alone (PR_SET_NAME) proves nothing
+    assert "did not provably start before the slot was created" in why["14"]
+    unknown_creation = unitproof.scan_namespaces_for_mount(
+        "0:83", "/slots/slot01", proc_root=proc, accept={"systemd"}, slot_created_epoch=None
+    )
+    assert unknown_creation.accepted == []  # no creation time: nothing is accepted
+    line = wrkslots._unit_proof_line(
+        {"slot": "s1", "result": "retired", "namespace_scan": {"accepted": accepted.accepted}}
+    )
+    assert f"accepted=11:systemd:{_MANAGER}" in line
+
+
+def test_f5_buck2_and_unknown_roles_are_never_accepted(tmp_path: Path) -> None:
+    """The former allow-list members without a provable cgroup role are refused by name."""
+
+    assert "buck2" not in unitproof.ACCEPTABLE_UNREADABLE_ROLES
+    assert "gnome-keyring-d" not in unitproof.ACCEPTABLE_UNREADABLE_ROLES
+    ok, why = unitproof.unreadable_acceptance(tmp_path, "buck2", {"buck2"}, 1e12, tmp_path)
+    assert not ok and why == "no cgroup role is known for it"
+    with pytest.raises(SystemExit):
+        wrkslots._build_parser().parse_args(
+            ["remove", "s1", "--validate-complete", "--unit-proof",
+             "--accept-unreadable-namespace", "buck2", "--coordinator-pid", "1",
+             "--expected-generation", "1"]
+        )
 
 
 # ------------------------------------------- integration: the delete step
@@ -276,7 +294,7 @@ def test_buck2_client_is_allow_listed_by_comm_and_argv0_basename(
 def _context(report: dict[str, object]) -> wrkslots._PrivateCleanupContext:
     return cast(
         wrkslots._PrivateCleanupContext,
-        types.SimpleNamespace(unit_proof=True, unit_proof_report=report),
+        types.SimpleNamespace(unit_proof=True, unit_proof_report=report, accept_unreadable=()),
     )
 
 
@@ -320,7 +338,7 @@ def _unit_proof_stubs(
     monkeypatch.setattr(worktreesimage, "qgroup_referenced_bytes", lambda *_a, **_k: 4096)
     scanned = scan or unitproof.NamespaceScan(True, 0.01, 50, 20, 3, [], [], [])
 
-    def fake_scan(device: str, root: str) -> unitproof.NamespaceScan:
+    def fake_scan(device: str, root: str, **_bound: object) -> unitproof.NamespaceScan:
         calls.append(f"scan {device} {root}")
         return scanned
 
@@ -435,6 +453,7 @@ def test_unit_proof_mount_in_another_namespace_refuses_and_rebinds(
     assert report["namespace_scan"] == {
         "complete": True, "seconds": 0.01, "namespaces": 3, "same_uid_processes": 20,
         "holders": ["mnt:[9] (pid 99) at /box/checkout"], "unreadable": [], "unknown": [],
+        "accepted": [],
     }
 
 
@@ -455,7 +474,7 @@ def test_unit_proof_unknown_unreadable_namespace_refuses(
 ) -> None:
     scan = unitproof.NamespaceScan(
         True, 0.01, 50, 20, 3, [], ["12:spy:/home/u/spy", "11:systemd:/usr/lib/systemd/systemd"],
-        [("12", "spy")],
+        [("12", "spy", "not accepted on the command line")],
     )
     state, calls = _unit_proof_stubs(monkeypatch, tmp_path, scan=scan)
     with pytest.raises(wrkslots.Refusal) as excinfo:
@@ -465,17 +484,21 @@ def test_unit_proof_unknown_unreadable_namespace_refuses(
     assert not any(c.startswith("delete-subvolume") for c in calls)
 
 
-def test_unit_proof_allow_listed_unreadable_passes_and_is_reported(
+def test_unit_proof_accepted_unreadable_passes_and_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # #2392 F5: only an operator-accepted, role- and start-bound process passes;
+    # it is reported by PID, comm and cgroup.
     scan = unitproof.NamespaceScan(
-        True, 0.01, 50, 20, 3, [], ["11:systemd:/usr/lib/systemd/systemd"], []
+        True, 0.01, 50, 20, 3, [], ["11:systemd:/usr/lib/systemd/systemd"], [], [],
+        [f"11:systemd:{_MANAGER}"],
     )
     state, _calls = _unit_proof_stubs(monkeypatch, tmp_path, scan=scan)
     report: dict[str, object] = {}
     assert _run(state, tmp_path, report) is True
     scan_report = cast("dict[str, object]", report["namespace_scan"])
     assert scan_report["unreadable"] == ["11:systemd:/usr/lib/systemd/systemd"]
+    assert scan_report["accepted"] == [f"11:systemd:{_MANAGER}"]
 
 
 @pytest.mark.parametrize(
@@ -902,3 +925,283 @@ def test_a_deleted_subvolume_is_never_rebound(
     with pytest.raises(wrkslots.Refusal, match="is deleted, but its bind record"):
         _run(state, tmp_path, {})
     assert "rebind" not in calls
+
+
+# ------------------------------- #2392 seat P1-1 / P1-2 / F3 / hold, real entry
+
+
+def _interrupted_unit_proof_teardown(
+    tmp_path: Path, *, point: str = "after-path-fence"
+) -> tuple[Path, Path, Path, Path]:
+    """A validate slot on an UNSUPPORTED placement (a plain worktree, no bind) whose
+    unit-proof teardown is interrupted at ``point``, beside an unrelated MISSING
+    registration (the F2 sentinel a repository-wide prune would delete).
+
+    Returns (project, repository, finish journal, sentinel path)."""
+
+    project, repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    sentinel = tmp_path / "sentinel-worktree"
+    t.git(repository, "worktree", "add", "-q", "-b", "sentinel", str(sentinel), "HEAD")
+    import shutil
+
+    shutil.rmtree(sentinel)
+    t.set_original_coordinator_dead(project)
+    interrupted = t.raw_command_with_census_authority_stub(
+        project, "remove", "val1", "--validate-complete", "--unit-proof",
+        "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", env={"WRKSLOTS_TEST_INTERRUPT": point},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    (journal,) = list(t.control_directory(project).glob("FINISH.*val1.journal"))
+    return project, repository, journal, sentinel
+
+
+def _policy(journal: Path) -> object:
+    extension = cast("dict[str, object]", json.loads(journal.read_text())).get("x")
+    return cast("dict[str, object]", extension).get("removal_policy") if extension else None
+
+
+def _held(project: Path) -> bool:
+    return "held=yes" in t.raw_command(project, "status").stdout
+
+
+def test_p1_1_the_exact_bug_scenario_keeps_policy_hold_and_every_registration(
+    tmp_path: Path,
+) -> None:
+    """lead-014 condition 1: interrupted unit-proof teardown on an unsupported placement,
+    then a NEW recover. Recovery runs in unit-proof mode (it refuses by the placement
+    name instead of falling back to git worktree remove / branch delete / prune); the
+    refusal's fence rollback clears the journal and the paired-seal recorder writes it
+    back; END STATE: that journal still carries x.removal_policy, the hold is still in
+    place, and the unrelated missing registration was never pruned."""
+
+    project, repository, journal, sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    assert _policy(journal) == {"policy": "unit-proof", "accept_unreadable": []}
+    assert _held(project)
+    branch_before = t.git(repository, "rev-parse", "refs/heads/wrkslots/validate/testhost/val1/product").stdout
+    recovered = t.raw_command_with_census_authority_stub(
+        project, "recover", "--coordinator-authorized", "--coordinator-pid", str(os.getpid())
+    )
+    assert recovered.returncode != 0
+    assert "slot-not-unit-proof-placed" in recovered.stderr  # unit-proof mode, no fallback
+    assert journal.exists() and _policy(journal) == {"policy": "unit-proof", "accept_unreadable": []}
+    assert _held(project)
+    listed = t.git(repository, "worktree", "list", "--porcelain").stdout
+    assert f"worktree {sentinel}" in listed  # no repository-wide prune ran
+    assert t.git(repository, "rev-parse", "refs/heads/wrkslots/validate/testhost/val1/product").stdout == branch_before
+
+
+def test_p1_1_no_ordinary_finish_and_no_unhold_while_the_journal_exists(tmp_path: Path) -> None:
+    """lead-014 condition 4 (both sides): unhold refuses by name; the echoed flag releases."""
+
+    project, _repository, journal, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    refused = t.raw_command(project, "unhold", "val1")
+    assert refused.returncode != 0
+    assert "held by its unit-proof teardown" in refused.stderr
+    assert _held(project)
+    forced = t.raw_command(project, "unhold", "val1", "--release-unit-proof-hold")
+    assert forced.returncode == 0, forced.stderr
+    assert "release_unit_proof_hold=forced" in forced.stdout
+    assert not _held(project)
+    assert journal.exists() and _policy(journal) is not None  # the policy itself stays
+
+
+def test_p1_2_registration_loss_under_the_policy_is_outside_the_proof(tmp_path: Path) -> None:
+    """seat P1-2: a unit-proof journal whose checkout lost its Git registration is never
+    archived-and-rmtree'd nor its branch deleted: recovery refuses outside-proof-retained."""
+
+    project, repository, journal, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    payload = cast("dict[str, object]", json.loads(journal.read_text()))
+    fenced = project / str(payload["fenced"])
+    checkout = next(path for path in fenced.iterdir() if (path / ".git").exists())
+    admin = Path((checkout / ".git").read_text().split("gitdir:", 1)[1].strip())
+    import shutil
+
+    shutil.rmtree(admin)  # registration loss (the test's own scratch repository)
+    marker = checkout / "keep-me.txt"
+    marker.write_text("kept\n", encoding="utf-8")
+    branch = "refs/heads/wrkslots/validate/testhost/val1/product"
+    assert t.git(repository, "rev-parse", "--verify", branch).returncode == 0
+    recovered = t.raw_command_with_census_authority_stub(
+        project, "recover", "--coordinator-authorized", "--coordinator-pid", str(os.getpid())
+    )
+    assert recovered.returncode != 0
+    assert "outside-proof-retained" in recovered.stderr
+    assert marker.read_text(encoding="utf-8") == "kept\n"
+    assert t.git(repository, "rev-parse", "--verify", branch).returncode == 0
+    assert not list((t.control_directory(project) / "wrkslots-salvage").glob("*")) if (
+        t.control_directory(project) / "wrkslots-salvage"
+    ).exists() else True
+    assert journal.exists() and _policy(journal) is not None and _held(project)
+
+
+def test_p1_1_x_extension_over_its_limit_refuses_by_name_never_truncates() -> None:
+    """lead-014 condition 3."""
+
+    small = wrkslots._with_removal_policy({"x": {"a": 1}}, ("systemd", "systemd"))
+    extension = cast("dict[str, object]", small["x"])
+    assert extension["a"] == 1
+    assert extension["removal_policy"] == {"policy": "unit-proof", "accept_unreadable": ["systemd"]}
+    big = {"x": {"recovery_notes": "n" * (wrkslots._JOURNAL_EXTENSION_LIMIT_BYTES - 40)}}
+    with pytest.raises(wrkslots.Refusal, match="over its 16384-byte limit; the unit-proof teardown did not start"):
+        wrkslots._with_removal_policy(big, ())
+    with pytest.raises(wrkslots.Refusal, match="unknown accepted processes"):
+        wrkslots._with_removal_policy({}, ("buck2",))
+    with pytest.raises(wrkslots.Refusal, match="invalid x.removal_policy"):
+        wrkslots._journal_removal_policy(
+            Path("FINISH.x.journal"), {"x": {"removal_policy": {"policy": "ordinary"}}}
+        )
+
+
+def test_p1_1_a_unit_proof_journal_is_never_finished_as_an_ordinary_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The finish gate: a non-unit-proof finish of a unit-proof journal refuses before
+    anything is touched while any storage is left; with nothing left it only records,
+    still under the unit-proof rules."""
+
+    canonical = tmp_path / "slots" / "val1"
+    fenced = tmp_path / "slots" / ".val1.fenced.1.x"
+    canonical.mkdir(parents=True)
+    monkeypatch.setattr(wrkslots, "_slot_directory", lambda *_a: canonical)
+    monkeypatch.setattr(wrkslots, "_finish_fenced_slot", lambda *_a: fenced)
+    reached: list[bool] = []
+
+    def inner(*_a: object, unit_proof_mode: bool, **_k: object) -> dict[str, object]:
+        reached.append(unit_proof_mode)
+        return {}
+
+    monkeypatch.setattr(wrkslots, "_finish_remove_paths_in_policy", inner)
+    journal = {"x": {"removal_policy": {"policy": "unit-proof", "accept_unreadable": []}}}
+    record = cast(wrkslots.ActiveRecord, types.SimpleNamespace(slot="val1", slot_type="validate"))
+    finish = cast(wrkslots._FinishContext, types.SimpleNamespace(private_cleanup=None))
+    config = cast(wrkslots.Config, types.SimpleNamespace(control=tmp_path))
+    with pytest.raises(wrkslots.Refusal, match="removal-policy: .* only a unit-proof finish"):
+        wrkslots._finish_remove_paths(
+            config, record, dict(journal), cast(wrkslots._GitVcs, None), finish,
+            journal_path=tmp_path / "FINISH.j.journal",
+        )
+    assert reached == []
+    canonical.rmdir()
+    wrkslots._finish_remove_paths(
+        config, record, dict(journal), cast(wrkslots._GitVcs, None), finish,
+        journal_path=tmp_path / "FINISH.j.journal",
+    )
+    assert reached == [True]
+
+
+def test_p1_2_unit_proof_end_never_uses_the_generic_storage_remover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the EMPTY fenced mount point the subvolume delete left is removed."""
+
+    monkeypatch.setattr(wrkslots, "_worktrees_bind_slot", lambda *_a: None)
+    monkeypatch.setattr(wrkslots, "_refresh_owned_mounts", lambda *_a: None)
+    monkeypatch.setattr(
+        wrkslots, "_remove_fenced_directory",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("generic remover reached")),
+    )
+    config = cast(wrkslots.Config, types.SimpleNamespace(control=tmp_path / "control"))
+    record = cast(wrkslots.ActiveRecord, types.SimpleNamespace(slot="val1"))
+
+    def outside(detail: str) -> wrkslots.Refusal:
+        return wrkslots.Refusal(f"outside-proof-retained: {detail}")
+
+    fenced = tmp_path / ".val1.fenced.1.y"
+    (fenced / "left").mkdir(parents=True)
+    with pytest.raises(wrkslots.Refusal, match="outside-proof-retained: .* is not empty: left"):
+        wrkslots._unit_proof_retire_fenced_path(config, record, fenced, outside)
+    assert (fenced / "left").is_dir()
+    (fenced / "left").rmdir()
+    real = wrkslots._fd_mount_id
+    monkeypatch.setattr(
+        wrkslots, "_fd_mount_id", lambda fd, label: 77 if label == str(fenced) else real(fd, label)
+    )
+    with pytest.raises(wrkslots.Refusal, match="is still a mount point"):
+        wrkslots._unit_proof_retire_fenced_path(config, record, fenced, outside)
+    monkeypatch.setattr(wrkslots, "_fd_mount_id", real)
+    wrkslots._unit_proof_retire_fenced_path(config, record, fenced, outside)
+    assert not fenced.exists()
+
+
+def test_f3_a_rebound_canonical_bind_takes_the_one_shot_unmount_and_names_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """seat F3: under the unit-proof fence the rebound canonical bind is dropped by ONE
+    non-lazy unmount; EBUSY is checkout-in-use-through-host-path; the retrying
+    holder-scanning unmount is never called."""
+
+    from wrkslots import slotimage
+
+    original = tmp_path / "val1"
+    fenced = tmp_path / ".val1.fenced.1.z"
+    original.mkdir()
+    fenced.mkdir()
+    entry = types.SimpleNamespace
+    table = [
+        entry(mount_point=original, root="/val1", device="0:83"),
+        entry(mount_point=fenced, root="/val1", device="0:83"),
+    ]
+    monkeypatch.setattr(wrkslots, "_worktrees_bind_slot", lambda *_a: "val1")
+    monkeypatch.setattr(
+        worktreesimage, "load_bind_records", lambda *_a: {"val1": worktreesimage.BindRecord("val1")}
+    )
+    monkeypatch.setattr(slotimage, "mount_table", lambda *_a, **_k: table)
+    monkeypatch.setattr(
+        worktreesimage, "umount_point",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("retrying unmount reached")),
+    )
+    commands: list[list[str]] = []
+
+    def run(argv: list[str], *, sudo: bool = False, **_k: object) -> None:
+        commands.append(argv)
+        if argv[0] == "umount":
+            raise worktreesimage.WorktreesImageError("umount: target is busy")
+
+    monkeypatch.setattr(worktreesimage, "_run", run)
+    config = cast(wrkslots.Config, types.SimpleNamespace(control=tmp_path))
+    token = wrkslots._UNIT_PROOF_FENCE.set(True)
+    try:
+        with pytest.raises(wrkslots.Refusal, match="^checkout-in-use-through-host-path: "):
+            wrkslots._drop_rebound_canonical_bind(config, "val1", original, fenced)
+    finally:
+        wrkslots._UNIT_PROOF_FENCE.reset(token)
+    assert commands == [["mount", "--make-private", str(original)], ["umount", str(original)]]
+    assert original.is_dir()
+
+
+def test_hold_passes_only_for_its_own_unit_proof_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = cast(
+        wrkslots.ActiveRecord, types.SimpleNamespace(slot="val1", machine="m", generation=3)
+    )
+    config = cast(wrkslots.Config, types.SimpleNamespace(control=tmp_path))
+    holds = {"reason": wrkslots._unit_proof_hold_reason(3)}
+    monkeypatch.setattr(wrkslots, "_load_hold", lambda *_a, **_k: holds)
+    with pytest.raises(wrkslots.Refusal, match="is held"):
+        wrkslots._assert_not_held(config, record)  # outside a unit-proof teardown
+    wrkslots._assert_not_held(config, record, unit_proof_owner=True)
+    token = wrkslots._UNIT_PROOF_FENCE.set(True)
+    try:
+        wrkslots._assert_not_held(config, record)
+        holds["reason"] = wrkslots._unit_proof_hold_reason(2)  # another generation's
+        with pytest.raises(wrkslots.Refusal, match="is held"):
+            wrkslots._assert_not_held(config, record)
+        holds["reason"] = "operator hold"
+        with pytest.raises(wrkslots.Refusal, match="is held"):
+            wrkslots._assert_not_held(config, record)
+    finally:
+        wrkslots._UNIT_PROOF_FENCE.reset(token)
+
+
+def test_f4_the_task_listing_reads_cgroup_procs_to_a_byte_bound(tmp_path: Path) -> None:
+    cgroup = tmp_path / "cg"
+    cgroup.mkdir()
+    (cgroup / "cgroup.procs").write_text(
+        "\n".join(str(n) for n in range(100000, 140000)) + "\n", encoding="ascii"
+    )
+    found = unitproof._remaining_tasks(cgroup)
+    assert len(found) <= unitproof.REMAINING_TASKS_LIMIT + 1
+    assert found[-1] in {"(more tasks not listed)", "(listing stopped at its bound)"}

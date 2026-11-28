@@ -1182,8 +1182,12 @@ keep the previous path unchanged.
 ### Prompt, deterministic teardown: `--unit-proof` (#2392)
 
 `wrkslots remove SLOT --validate-complete --unit-proof --coordinator-pid P --expected-generation G`
-removes a validate slot on a worktrees-image bind with no process census. Each step finishes
-within a fixed bound or returns a named result; nothing loops until the process table settles.
+removes a validate slot on a worktrees-image bind with no process census. Each step checks its
+time bound between bounded operations (directory entries are streamed, reads are size-capped) and
+returns a named result; nothing loops until the process table settles. These are not hard wall
+bounds: a single blocking read, or a helper the kernel cannot kill (`D` state), can outlast its
+step's bound, and evidence a step could not finish is never read as absence -- the teardown then
+refuses and deletes nothing.
 
 1. **Kill.** `cgroup.kill` on the validation's slice `validate-SLOT.slice`, then a wait driven by
    `cgroup.events`, at most 60 seconds, for it to empty. Removal of the cgroup counts as empty.
@@ -1195,40 +1199,60 @@ within a fixed bound or returns a named result; nothing loops until the process 
    has its directory, root or an open file beneath the checkout:
    `checkout-in-use-through-host-path`. No holder scan and no retry run.
 3. **One pass over the same-UID mount namespaces,** at most 10 seconds
-   (`namespace-scan-incomplete`): each process's `/proc/PID/ns/mnt` once, in PID order, each
-   namespace's mount table once. Any other mount of the subvolume, or of a directory in it, is
+   (`namespace-scan-incomplete`): `/proc` is streamed, each process's `/proc/PID/ns/mnt` read
+   once, each namespace's mount table once. Any other mount of the subvolume, or of a directory in it, is
    `checkout-mounted-in-another-namespace`. Evidence that cannot be read for a reason other than
    the process having exited (an unreadable mount table, a missing namespace link on a live
    process, a mount table over its size bound) is never read as absence: the pass is
-   `namespace-scan-incomplete`. A same-UID process whose namespace the kernel hides
-   (it made itself non-dumpable) passes only when its `comm` and `argv[0]` match a fixed list:
-   the user's systemd manager, `(sd-pam)`, `sshd`, `gnome-keyring-daemon` and the `buck2`
-   client. Any other is `namespace-unreadable:COMM`. A buck2 client that holds the checkout in
-   the host namespace is still caught by step 2; buck2 clients create no private mount namespace.
+   `namespace-scan-incomplete`. A same-UID process whose namespace the kernel hides (it made
+   itself non-dumpable) REFUSES by default: `namespace-unreadable:COMM`, since nothing shows its
+   namespace lacks the checkout. `--accept-unreadable-namespace COMM` (repeatable; `systemd`,
+   `(sd-pam)`, `sshd`, `sshd-session`) accepts such a process only when its `comm` is the named
+   one AND it sits in its expected cgroup (the user manager's `init.scope` for `systemd` and
+   `(sd-pam)`; a `session-*.scope` for sshd) AND it started before the slot was created; every
+   accepted process is printed on the result line as `accepted=PID:COMM:CGROUP`.
 4. **Delete** the subvolume with the existing `sudo -n btrfs subvolume delete`, which is O(1),
    bounded at 120 seconds (`delete-timeout`, `delete-refused`).
 
-That delete is the teardown's only deleter. It runs no `git worktree prune` (which is
-repository-wide) and deletes no branch: each checkout's Git registrations and its branch stay
-and are reported on stderr as `registration-pending:` and `branch-pending:` lines and counted on
-the result line (`registration_pending=N branch_pending=N`), for Git's own prune policy or a
-later explicit cleanup. A `slot-state` home of the slot is kept, reported as `state-home-kept:`
-(`state_home=kept`). These are retained on purpose; they are not reclaimed.
+That delete is the teardown's only deleter, including when `wrkslots recover` finishes an
+interrupted teardown. It runs no `git worktree prune` (which is repository-wide) and deletes no
+branch: each checkout's Git registrations and its branch stay and are reported on stderr as
+`registration-pending:` and `branch-pending:` lines and counted on the result line
+(`registration_pending=N branch_pending=N`), for Git's own prune policy or a later explicit
+cleanup. A `slot-state` home of the slot is kept, reported as `state-home-kept:`
+(`state_home=kept`). These are retained on purpose; they are not reclaimed. A state outside the
+teardown's proof -- a checkout whose Git registration is gone, unexpected entries in the fenced
+slot, a leftover fenced path that is not exactly the empty mount point the delete left -- is
+`outside-proof-retained`: everything is kept for a person (never swept).
+
+**An interrupted teardown stays a unit-proof teardown.** Before its finish journal is written the
+teardown holds the slot (`wrkslots status` shows `held=yes`, reason "unit-proof teardown of
+generation G in progress (#2392) ..."), and the journal itself records the policy in its
+forward-compatible extension slot (`x.removal_policy`, with the accepted unreadable processes).
+`wrkslots recover` resumes such a journal in unit-proof mode only (one-shot unmounts, the
+namespace pass, no fallback); any other finish of it refuses by name, and so does an older
+wrkslots, whose `recover` refuses the held slot. The hold is released only at the end of a
+command that leaves no finish journal for the slot; `wrkslots unhold` refuses it by name while
+the journal exists, unless given `--release-unit-proof-hold` (printed on its result line), which
+lets an older wrkslots finish the teardown the ordinary way.
 
 A slot that cannot take this path (a per-slot disk image, the direct layout, no bind,
 initialized submodules) is refused as `slot-not-unit-proof-placed`. There is no file-by-file
-fallback. Every refusal re-establishes the bind and deletes nothing. Each teardown prints one
+fallback. Every refusal before the delete re-establishes the bind and deletes nothing; a refusal
+after it (a bind record or journal that could not be written) says the subvolume is already
+deleted and never re-binds it. Each teardown prints one
 line, for example:
 
 ```text
-unit-proof slot=validate-fresh-... result=retired at=2026-11-28T15:00:00+00:00 load1=241.3 kill=killed kill_wait_s=0.01 unmount_s=0.05 scan_s=0.71 namespaces=140 unreadable="..." unreadable-allowed="sshd x1, systemd x1" delete_s=0.2 referenced_bytes=31457280 registration_pending=1 branch_pending=1 remove_s=3.1
+unit-proof slot=validate-fresh-... result=retired at=2026-11-28T15:00:00+00:00 load1=241.3 kill=killed kill_wait_s=0.01 unmount_s=0.05 scan_s=0.71 namespaces=140 unreadable="..." accepted=1234:systemd:/user.slice/user-1000.slice/user@1000.service/init.scope delete_s=0.2 referenced_bytes=31457280 registration_pending=1 branch_pending=1 remove_s=3.1
 ```
 
 **The result names are a stable interface: new ones may be added, none is ever renamed.** They
 are `retired`, `cgroup-not-empty`, `checkout-in-use-through-host-path`,
 `checkout-mounted-in-another-namespace`, `namespace-scan-incomplete`, `namespace-unreadable`,
-`delete-timeout`, `delete-refused`, `slot-not-unit-proof-placed`, `teardown-stuck` and
-`refused-before-proof` (a lock, journal or preflight refusal before the teardown's own steps).
+`delete-timeout`, `delete-refused`, `slot-not-unit-proof-placed`, `teardown-stuck`,
+`refused-before-proof` (a lock, journal or preflight refusal before the teardown's own steps)
+and `outside-proof-retained`.
 
 `wrkslots sweep-validate-teardowns --coordinator-pid P` re-attempts exactly the slots whose last
 unit-proof result was transient, once each per sweep, with the same bounds. A slot that fails
