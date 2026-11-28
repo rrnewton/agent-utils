@@ -35,6 +35,12 @@ of ordinary (agent) removals waits the same fenced bound after its
 fence, although no seal is involved there -- after a deletion, a
 short wait would strand the same way. The lock-wait budget counts
 only time actually blocked on the locks, not elapsed wall time.
+One existing lock-scope test
+(`test_grouped_member_paused_in_group_scan_refuses_child_recover`)
+never reaches its group scan on this host: the pre-group census
+scans measured 77-101 s each, past its timeouts. It fails
+identically on clean main, so it is the wall-bound census family
+(#2499), not this change.
 The Rust edition's ordinary completion still waits `--wait-lock`
 and it has no shared remove budget; that divergence is recorded
 here for the edition cutover.
