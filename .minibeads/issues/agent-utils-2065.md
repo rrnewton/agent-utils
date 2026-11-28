@@ -8,7 +8,7 @@ labels:
 - agentctl
 - testing
 created_at: 2026-11-21T12:45:00-05:00
-updated_at: 2026-11-28T14:08:00-05:00
+updated_at: 2026-11-28T18:38:00-05:00
 ---
 
 # Description
@@ -148,6 +148,9 @@ The holder scan's 600 s timeouts in the two image unmount tests are the #2372 su
   - F, unexplained: `python.wrkslots.shard-6` ended at its CPU budget ("CPU-TIMEOUT >2400s cpu" after 2,184 s) with no failing test (head 3e4b7acd, cl-svcreload's console log). Whether that tree's file set was heavier, or a case ran away, is not known.
   - One occurrence since the stand-in, no number yet: `test_validate_nested_git_policy::test_audit_and_validation_removal_agree_on_one_tree[core-worktree]` returned DELETABLE where the test expects the census to leave the expired row UNKNOWN (#1107), with the stand-in on (7,979 calls, none fell back). Gate 1795890126740230136-2a0515e3, step log `python.wrkslots.shard-1.log`. The [linked-worktree] parameter failed once before the stand-in (cl-flaketriage's console log for an earlier #2065 gate). Cause not established.
   - Fixed or filed elsewhere: the helper-race reds before the stand-in (above); the third shared-submodules case under #2459; the long-path edition mismatch (#2485); the lock-wait test race (#2481).
+- **Page one-offs (2026-11-28), from cl-flaketriage's runs for #2525 and #2526 on main 981f2ec9's page. Each seen once there and in no kept gate log; no number.** Read from that lane's scratch logs.
+  - `vibe-talk.shots.screenshots-phones`, state '48e-bookmark-popover-keyboard-open': the walk into it timed out (`Page.wait_for_function: Timeout 15000ms exceeded`) in 1 of 4 full phones runs, load1 181 to 251 (run r1, phones-2). Cause not established.
+  - `vibe-talk.check.read-pause-reply-browser`, "react-agent-412: jump, playing: the chip dropped 1 time(s) through a step's wait": 1 of 12 runs four at a time, load1 306 (run r4, rp-b3-1). Cause not established.
 - **Related.**
   - Two `test_worktrees_image` busy-holder tests hit the 600 s per-test timeout inside `scan_mount_holders` on another gate. #2372's test fix (906b54fc) gives them a fixture proc root, and its production change (#2372 50a174b4, pending) parses each distinct mount table once.
   - Outside #2065, noted for #2382's audit annex: `cross.herdr-run.differential`, `rust.merge-queue.test` and `vibe-talk.check.documents-browser` were red in the discovery gate.
