@@ -134,7 +134,7 @@ export interface SearchRowsDependencies {
   rawTextOf(message: Message): string;
   selectionView(): string;
   authorChoosing(): string;
-  authorPasses(row: Element, author: string): boolean;
+  authorPasses(row: Element, author: string, mine?: boolean): boolean;
   authorEmptySentence(author: string, typed: boolean, pinned: boolean): string;
   gatheredParent(): unknown;
   putRepliesBack(): void;
@@ -144,6 +144,11 @@ export interface SearchRowsDependencies {
    * subject cannot carry it). Optional for test doubles. */
   isPinnedId?(id: unknown): boolean;
   showRowLinks(row: Element): number;
+  /** `#2507`: the count `showRowLinks` would answer, drawing nothing. Optional for doubles. */
+  shownLinkCount?(row: Element): number;
+  /** `#2507`: whether the owner wrote a far card's message, as the dress would read it (cards are never
+   * dressed, `#2422`). Optional for doubles. */
+  cardIsMine?(row: Element): boolean;
   takeDownRowLinks(row: Element): number;
   heldLinks(row: Element): Array<{ kind: string }>;
   hiddenKindNames(tally: Map<string, number>): string;
@@ -252,6 +257,12 @@ export interface SearchRows {
   rowHasLink(row: Element): boolean;
   /** `#2251`: say on the field what it searches — the view it is opened over. */
   renderSearchScope(): void;
+  /**
+   * `#2507`: the page's own filters beyond the words (Links, the author filter) as a far card of the
+   * server's search must pass them — the rule a loaded row passes in `applySearch` — or null while none
+   * is in force.
+   */
+  placedCardFilter(): ((row: Element) => boolean) | null;
 }
 
 /** No search open, no seams drawn. */
@@ -659,6 +670,55 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
   /** The last settled pass's input fingerprint, live only for its task. */
   let settledStamp: { key: string; live: boolean } | null = null;
 
+  /** The page's own filters beyond the words, as one pass reads them (`passesPageFilters`). */
+  interface PageFilters {
+    links: boolean;
+    author: string;
+    linkThreadHits: Set<string> | null;
+    linkThreads: Set<string> | null;
+  }
+
+  /**
+   * Whether `row` of list `id`, showing `shown` links, passes the page's own filters beyond the words:
+   * under Links a link it shows, or its thread holding the link; and the author filter (`mine` as
+   * `authorPasses` reads it). `#2507`: ONE rule for the loaded rows (`applySearch`) and the server's far
+   * cards (`placedCardFilter`), so a far card stands exactly where its row would once loaded, and its
+   * growth never gives way to a row the filter hides (liaison 1206).
+   */
+  function passesPageFilters(row: Element, id: string, shown: number, filters: PageFilters, mine?: boolean): boolean {
+    const { links, author, linkThreadHits, linkThreads } = filters;
+    // `#1895`: a card, and a root heading a thread, hold no link list of
+    // their own; under Links they stand when their thread holds the link.
+    const threadLinkHit = id === "thread-list"
+      ? (linkThreadHits !== null && linkThreadHits.has(String(row.getAttribute("data-context-id")))) ||
+        (linkThreads !== null && linkThreads.has(String(row.getAttribute("data-context-id"))))
+      : id === "discord-log" && linkThreadHits !== null && rowHeadsHitThread(row, linkThreadHits);
+    return (!links || shown > 0 || threadLinkHit) && deps.authorPasses(row, author, mine);
+  }
+
+  /**
+   * `#2507`: the filters as a far card must pass them, or null while none is in force (Links off and
+   * everyone chosen) or the page cannot judge a card. A card is judged as the row it would be once
+   * loaded in the channel list: its links counted without drawing them, its author as the dress reads
+   * it, and the same thread sets the pass builds.
+   */
+  function placedCardFilter(): ((row: Element) => boolean) | null {
+    if (!searchField.open()) return null;
+    const links = searchField.links();
+    const author = deps.authorChoosing();
+    if (!links && author === "everyone") return null;
+    if ((links && !deps.shownLinkCount) || (author !== "everyone" && !deps.cardIsMine)) return null;
+    const parsed = searchParsed(searchField.query());
+    const typed = parsed.node !== null;
+    const filters: PageFilters = {
+      links, author,
+      linkThreadHits: links && typed ? threadsWithLinkHits(parsed.terms) : null,
+      linkThreads: links && !typed ? threadsWithLinks() : null,
+    };
+    return (row: Element) => passesPageFilters(row, "discord-log", links ? deps.shownLinkCount!(row) : 0, filters,
+      author !== "everyone" ? deps.cardIsMine!(row) : undefined);
+  }
+
   function applySearch(): void {
     // `#2200`: a settled pass whose every input is unchanged since a pass
     // earlier in the SAME task is not run again. Place-keeping after a
@@ -696,6 +756,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     const linkThreadHits = links && typed ? threadsWithLinkHits(termsForLinks) : null;
     const linkThreads = links && !typed ? threadsWithLinks() : null;
     const author = deps.authorChoosing();
+    const filters: PageFilters = { links, author, linkThreadHits, linkThreads };
     if (deps.gatheredParent() !== null && (typed || links || deps.pinsOnly() || author !== "everyone")) deps.putRepliesBack();
     const scope = searchScope();
     let matched = 0;
@@ -743,19 +804,13 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
           (wholeThreads !== null && wholeThreads.size > 0 &&
             (id === "thread-list" ? wholeThreads.has(String(row.getAttribute("data-context-id")))
               : rowInHitThread(row, wholeThreads)))));
-        // `#1895`: a card, and a root heading a thread, hold no link list of
-        // their own; under Links they stand when their thread holds the link.
-        const threadLinkHit = id === "thread-list"
-          ? (linkThreadHits !== null && linkThreadHits.has(String(row.getAttribute("data-context-id")))) ||
-            (linkThreads !== null && linkThreads.has(String(row.getAttribute("data-context-id"))))
-          : id === "discord-log" && linkThreadHits !== null && rowHeadsHitThread(row, linkThreadHits);
         // `#2200`: the bucket fold gates loaded rows too — a row stands only
         // when its bucket's chip stands. A row that stands only because a
         // reply of its thread matched is a Threads hit, not a Main one.
         const viaThread = !direct && replyHits !== null &&
           (id === "thread-list" ? replyHits.has(String(row.getAttribute("data-context-id")))
             : id === "discord-log" && rowHeadsHitThread(row, replyHits));
-        const matchedRow = said && (!links || shown > 0 || threadLinkHit) && deps.authorPasses(row, author);
+        const matchedRow = said && passesPageFilters(row, id, shown, filters);
         const hit = matchedRow && bucketPasses(row, viaThread);
         const revealed = !hit && text !== null && (id === "thread-list"
           ? openedCards !== null && openedCards.threads.has(String(row.getAttribute("data-context-id")))
@@ -944,7 +999,9 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     // buckets stand in the timeline. When the server brought hits beyond
     // the loaded set, the line says so in the owner's words — "5 found
     // (4 loaded, 1 older)" — never "5 of 4 loaded".
-    const fold = !links && deps.foldCounts ? deps.foldCounts() : null;
+    // `#2507` (review F6): under Links too — the fold's fresh half is the hits Links passes now, so the
+    // line says what the chips say (it said "0 of 50 loaded" while 25 cards and "25 in main" stood).
+    const fold = deps.foldCounts ? deps.foldCounts() : null;
     // The long form ("N found (L loaded, M older)") gets its own line
     // under the field on a phone (liaison, #2200); the short form keeps
     // its corner. The stylesheet keys on this attribute.
@@ -1360,7 +1417,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     linkTerms, threadsWithLinkHits, threadsWithLinks, rowLinkMatch, rowHasLink,
     setEntireThreads: (on: boolean) => { entireThreadsOn = on; },
     entireThreads: () => entireThreadsOn,
-    sayCardCount, openedGaps, renderSearchScope,
+    sayCardCount, openedGaps, renderSearchScope, placedCardFilter,
     placeSeam: (row: Element, seam: unknown, below: boolean) => placeSeam(row as never, seam as never, below),
     seamDrawn: (row: Element, seam: unknown, below: boolean) => seamDrawn(row as never, seam as never, below),
   };

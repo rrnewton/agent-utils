@@ -535,6 +535,31 @@ test("`#624 voice-page-modularity`: Done in the store at once, and taken back ex
   settleDoneIn(none, false);
 });
 
+test("`#2507` (review F2): the identities revision moves with every change to who \"me\" is, and with nothing else", () => {
+  const { createIdentities } = CHANNELS;
+  const kept = new Map();
+  const storage = { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value),
+    removeItem: (key) => kept.delete(key) };
+  const who = createIdentities({ storage: () => storage, identityKey: "choices", providerOf: () => null });
+  const revisions = [who.revision()];
+  const moved = (what) => {
+    revisions.push(who.revision());
+    assert.ok(revisions.at(-1) > revisions.at(-2), `${what} did not move the revision`);
+  };
+  who.load(); moved("load");
+  who.choose("7", "me"); moved("a choice in Settings");
+  who.replaceChoices({ 7: "human" }); moved("another device's choices");
+  who.noteSelfAuthor("11"); moved("our own account learned");
+  who.setOwnerAuthorId("12"); moved("the owner's account configured");
+  who.learnOwnerIds(["13"]); moved("the owner's accounts learned");
+  who.learnProviderAccounts([{ self_author_id: "14" }]); moved("a provider's accounts learned");
+  const still = who.revision();
+  who.noteSelfAuthor("11");
+  who.noteAuthor("c1", "5", "agent", true);
+  who.bucketFor("5", true, "c1");
+  assert.equal(who.revision(), still, "the same self account again, a census note or a read moved the revision");
+});
+
 test("`#624 voice-page-modularity`: who is who has one owner: choices beat guesses, us is `me`, the sole other bot is the coder", () => {
   const { createIdentities, AUTHORS_KEY, LEGACY_AUTHORS_KEY, SELF_ID_KEY, BUCKETS } = CHANNELS;
   const kept = new Map([
