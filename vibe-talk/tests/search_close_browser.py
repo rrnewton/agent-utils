@@ -13,7 +13,11 @@ This drives the real page (fixture API only, served on a kernel-picked loopback 
   stays where it stood (`#2423`; it used to put back the parked row), and where hits stood
   on the parked screen (no landing), the reader is on the parked row at the parked offset.
   The X itself: named "Close search", at least 44px square, the rightmost control in
-  `#search-float`, overlapping neither the field nor any chip on the bar.
+  `#search-float`, overlapping neither the field nor any chip on the bar. And what a tap there
+  reaches (`#2515`): `elementFromPoint` at the X's centre and four points inset from its corners
+  returns the X, with the `#2490` date caption shown (the opened bar's focused, empty field; it
+  steps aside under the phone keyboard) and hidden (a query typed). The negative control: the page
+  with the caption raised over the bar's controls and taking taps loses points of the X to it.
 
 Pass --screenshots DIR to keep a PNG of the open bar and the restored view per profile.
 """
@@ -90,6 +94,37 @@ STATE_JS = """() => {
 }"""
 
 
+# `#2515 search-close-x-hit-test`: what a tap at the X actually reaches. A box comparison cannot see a
+# layer stacked over the bar or a pseudo-element's hit area (the `#2490` caption's line takes taps
+# through `::after`), so the X is hit-tested at its centre and four points inset from its corners
+# (inside its rounded hit area). Each must land on the X or inside it; a miss names what took it.
+X_HITS_JS = """() => {
+    const close = document.getElementById('search-close');
+    const r = close.getBoundingClientRect();
+    const misses = [];
+    for (const [fx, fy] of [[0.5, 0.5], [0.3, 0.3], [0.7, 0.3], [0.3, 0.7], [0.7, 0.7]]) {
+        const hit = document.elementFromPoint(r.left + fx * r.width, r.top + fy * r.height);
+        if (!(hit === close || (hit && close.contains(hit)))) {
+            misses.push({at: [fx, fy], hit: hit ? (hit.id || String(hit.className) || hit.tagName) : null});
+        }
+    }
+    const hint = document.getElementById('search-date-hint');
+    const caption = Boolean(hint) && hint.getClientRects().length > 0 && getComputedStyle(hint).visibility !== 'hidden';
+    return {misses: misses, caption: caption};
+}"""
+
+# The negative control's page: the date caption raised over the bar's controls, its box taking taps.
+CAPTION_UNDER = "  z-index: -1;\n  /* The containing block is the bar's padding box"
+CAPTION_OVER = "  z-index: 5;\n  /* The containing block is the bar's padding box"
+CAPTION_NO_TAPS = "  white-space: nowrap;\n  pointer-events: none;\n}\n\n/* The caption line's taps"
+CAPTION_TAPS = "  white-space: nowrap;\n  pointer-events: auto;\n}\n\n/* The caption line's taps"
+
+
+def x_hits(page: Page) -> Json:
+    found = page.evaluate(X_HITS_JS)
+    return found if isinstance(found, dict) else {}
+
+
 def message_id(index: int) -> str:
     return f"88000000000000000{index:02d}"
 
@@ -135,15 +170,8 @@ def box_of(state: Json, key: str) -> dict[str, float]:
     return {str(k): float(v) if isinstance(v, (int, float)) else 0.0 for k, v in value.items()}
 
 
-def walk(page: Page, label: str, shots: Path | None, keyboard: bool) -> None:
-    def state() -> Json:
-        found = page.evaluate(STATE_JS)
-        return found if isinstance(found, dict) else {}
-
-    def shot(name: str) -> None:
-        if shots is not None:
-            page.screenshot(path=str(shots / f"{label}-{name}.png"))
-
+def sign_in(page: Page, keyboard: bool) -> None:
+    """Sign in (the keyboard up first where it is played) and wait for the channel's 40 rows."""
     if keyboard:
         page.evaluate(f"() => window.__iosKeyboard(window.innerHeight - {KEYBOARD_PX})")
     page.fill("#api-token", TOKEN)
@@ -157,6 +185,18 @@ def walk(page: Page, label: str, shots: Path | None, keyboard: bool) -> None:
     page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
     page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length === 40",
                            timeout=10_000)
+
+
+def walk(page: Page, label: str, shots: Path | None, keyboard: bool) -> None:
+    def state() -> Json:
+        found = page.evaluate(STATE_JS)
+        return found if isinstance(found, dict) else {}
+
+    def shot(name: str) -> None:
+        if shots is not None:
+            page.screenshot(path=str(shots / f"{label}-{name}.png"))
+
+    sign_in(page, keyboard)
     check(state().get("closeHidden") is True, f"{label}: the X stands with the search closed")
 
     # Park mid-list, then search from there: the place the X must put back.
@@ -187,11 +227,21 @@ def walk(page: Page, label: str, shots: Path | None, keyboard: bool) -> None:
     check(abs(box.get("right", 0.0) - bar.get("right", 0.0)) <= 6,
           f"{label}: the X is not at the right of the bar ({box.get('right')} vs bar {bar.get('right')})")
     check(open_state.get("overlap") is not True, f"{label}: the X overlaps another control on the bar")
+    # `#2515`: a tap at the X reaches the X, with the date caption shown (it steps aside under the
+    # phone keyboard, so there it is hidden here too) ...
+    hits = x_hits(page)
+    check(hits.get("caption") is (not keyboard),
+          f"{label}: the date caption {'stands' if keyboard else 'does not stand'} on the opened bar's empty field: {hits}")
+    check(hits.get("misses") == [], f"{label}: a tap at the X reaches something else, caption shown={hits.get('caption')}: {hits}")
     shot("search-open")
 
     page.fill("#search-field", "needle")
     page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]:not(.search-hidden)').length === 15",
                            timeout=10_000)
+    # ... and hidden, with a query typed.
+    hits = x_hits(page)
+    check(hits.get("caption") is False, f"{label}: the date caption stands over a typed query: {hits}")
+    check(hits.get("misses") == [], f"{label}: a tap at the X reaches something else, caption hidden: {hits}")
     # `#2423`: where the entry landed the reader on the newest hits (none stood where they parked),
     # the hit their eye is on is what they found, and the X keeps it where it stands.
     seen = clear_walk.hits(page)
@@ -268,12 +318,44 @@ def main() -> int:
                             walk(page, name, args.screenshots, keyboard)
                             check(not errors, f"{name}: the page threw: {errors}")
                             context.close()
-                            report.append(f"{name} {width}x{height}: the X closed search and kept the found hit (or the parked row) where it stood")
+                            report.append(f"{name} {width}x{height}: the X closed search and kept the found hit (or the parked row) where it stood; "
+                                          f"all 5 hit points reached the X with the date caption {'hidden (keyboard up) and hidden' if keyboard else 'shown and hidden'}")
                     finally:
                         api.stopping.set()
                         server.shutdown()
                         server.server_close()
                         thread.join()
+        # THE NEGATIVE CONTROL (`#2515`): the page with the date caption raised over the bar's controls,
+        # its box taking taps, built from patched sources exactly as the page is. The X's box is the same,
+        # so only the hit test can see it: it must lose points of the X to the caption.
+        with tempfile.TemporaryDirectory(prefix="vibe-talk-search-close-control-") as copy:
+            control_root = page_sources.variant(web_root, Path(copy), [
+                ("voice.css", CAPTION_UNDER, CAPTION_OVER), ("voice.css", CAPTION_NO_TAPS, CAPTION_TAPS)])
+            api = CloseApi()
+            server, thread, url = serve(api, control_root)
+            try:
+                with tempfile.TemporaryDirectory(prefix="vibe-talk-search-close-") as profile:
+                    context = launch(playwright, args, profile, 1280, 800, False, "light")
+                    context.clock.set_fixed_time(NOW)
+                    page = context.pages[0]
+                    page.goto(url, wait_until="load")
+                    sign_in(page, False)
+                    page.click("#search-toggle")
+                    page.wait_for_selector("#search-close", state="visible", timeout=10_000)
+                    control = x_hits(page)
+                    context.close()
+            finally:
+                api.stopping.set()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+            found = control.get("misses")
+            misses: list[object] = list(found) if isinstance(found, list) else []
+            check(control.get("caption") is True and len(misses) > 0
+                  and all(isinstance(m, dict) and m.get("hit") == "search-date-hint" for m in misses),
+                  f"control: with the caption raised over the bar and taking taps, the X lost no point to it: {control}")
+            report.append(f"control light-desk 1280x800: the caption raised over the bar took {len(misses)} of the X's 5 points "
+                          "(the box check alone cannot see it)")
     for line in report:
         print(line)
     return 0
