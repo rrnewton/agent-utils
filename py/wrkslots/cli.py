@@ -71106,11 +71106,21 @@ def _recover_validate_batch_seal_journal(
     recovery_kind: _ValidateBatchSealRecoveryKind,
     emit: bool = True,
     retain_evidence: bool = False,
+    unit_proof: bool = False,
 ) -> bool:
     loaded = _load_validate_batch_seal_journal(config)
     if loaded is None:
         return False
     path, raw, targets = loaded
+    extension = raw.get("x")
+    # #2392 seat R4: under the unit-proof policy (a unit-proof batch or recovery,
+    # or a seal that recorded unit-proof kill helpers) no operator process scan
+    # runs; an absent target whose actor is not proven dead stays unresolved.
+    unit_proof = bool(
+        unit_proof
+        or _UNIT_PROOF_FENCE.get()
+        or (isinstance(extension, Mapping) and _SEAL_HELPERS_KEY in extension)
+    )
     # #2392 seat R2: nothing is done while a recorded kill helper may still run.
     raw = _assert_seal_helpers_gone(config, path, raw)
     states, archives = _validate_global_state(config, require_repository=False)
@@ -71143,14 +71153,19 @@ def _recover_validate_batch_seal_journal(
     # 2026-10-18 a Codex lane's interrupted removal of its validate slot left
     # a seal for an absent target while the lane lived on, and every
     # validate-run on the host refused for nine hours.
-    no_wrkslots_operator = actor_state != "dead" and not _other_live_wrkslots_processes(
-        config.root,
-        targets=tuple(
-            dict.fromkeys(
-                [slot for slot, _generation, _target in targets]
-                + [str(target.path) for _slot, _generation, target in targets]
-            )
-        ),
+    # #2392 seat R4: never under unit-proof (the legacy path is unchanged).
+    no_wrkslots_operator = (
+        not unit_proof
+        and actor_state != "dead"
+        and not _other_live_wrkslots_processes(
+            config.root,
+            targets=tuple(
+                dict.fromkeys(
+                    [slot for slot, _generation, _target in targets]
+                    + [str(target.path) for _slot, _generation, target in targets]
+                )
+            ),
+        )
     )
     for slot, generation, target in targets:
         current = records.get(slot)
@@ -71210,8 +71225,14 @@ def _recover_validate_batch_seal_journal(
                 continue
             errors.append(
                 f"sealed target {slot} is absent while its ACTIVE row remains "
-                f"(the seal's coordinator is {actor_state}: {actor_reason}); "
-                f"remedy: rerun 'wrkslots recover --slot {slot} "
+                f"(the seal's coordinator is {actor_state}: {actor_reason}"
+                + (
+                    "; under the unit-proof policy no operator process scan runs, "
+                    "so it stays until that coordinator has exited"
+                    if unit_proof and slot not in paired_slots
+                    else ""
+                )
+                + f"); remedy: rerun 'wrkslots recover --slot {slot} "
                 "--coordinator-pid <coordinator-pid>' so that slot's paired "
                 "finish is recovered before the seal"
             )
@@ -78615,6 +78636,7 @@ def _remove_validate_batch_in_scope(
                         config,
                         recovery_kind=_ValidateBatchSealRecoveryKind.SEAL_ONLY,
                         emit=False,
+                        unit_proof=unit_proof,
                     )
         except _HelperStillRunning as exc:
             # #2392 seat R2: a recorded kill helper may still run, so the
@@ -78662,6 +78684,7 @@ def _remove_validate_batch_in_scope(
                     config,
                     recovery_kind=_ValidateBatchSealRecoveryKind.SEAL_ONLY,
                     emit=False,
+                    unit_proof=unit_proof,
                 )
                 raise
     if unit_proof:

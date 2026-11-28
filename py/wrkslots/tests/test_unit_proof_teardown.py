@@ -3250,3 +3250,171 @@ def test_r3_the_inventory_runs_in_a_killable_child_and_names_a_failed_lookup(tmp
     assert spawned == ["inventory"]
     assert inventory.complete is False and inventory.modules == ()
     assert any("common directory of" in reason for reason in inventory.reasons)
+
+
+# ------------------------------------------------ #2392 seat R4: the permitted proof only
+
+
+def test_r4_unit_proof_recovery_runs_the_forward_proof_in_order_and_never_the_census(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """seat R4 (t7; the lead, 9:02 AM ET): real entry (recover) of an interrupted
+    unit-proof teardown with a present checkout runs the recorded-worker match first,
+    then the forward proof in its order -- the kill of the validation's slice, the
+    one-shot unmount, ONE namespace pass, the subvolume delete -- and never the ordinary
+    process census or the operator process scan."""
+
+    (tmp_path / "p").mkdir()
+    (tmp_path / "host").mkdir()
+    project, _repository, journal, _sentinel = _interrupted_unit_proof_teardown(tmp_path / "p")
+    _record_helper(project, journal, {
+        "op": "delete", "argv": ["sleep", "3600.7171"], "boot_id": "another-boot", "at": "t",
+        "state": "abandoned", "pid": 1, "start": 1, "token": _TOKEN,
+    })
+    _in_process_recovery_stubs(monkeypatch)
+    state, calls = _unit_proof_stubs(monkeypatch, tmp_path / "host")
+    real_alive = supervise.helpers_alive
+
+    def alive(items: object) -> list[str]:
+        calls.append("recorded-worker-match")
+        return real_alive(items)  # type: ignore[arg-type]
+
+    def forbidden(name: str) -> object:
+        def call(*_a: object, **_k: object) -> object:
+            calls.append(name)
+            raise AssertionError(f"{name} ran under the unit-proof policy")
+
+        return call
+
+    monkeypatch.setattr(supervise, "helpers_alive", alive)
+    monkeypatch.setattr(
+        wrkslots, "_unit_proof_kill_step", lambda slot, *_a, **_k: calls.append(f"kill {slot}")
+    )
+    monkeypatch.setattr(wrkslots, "_capture_process_path_census", forbidden("census"))
+    monkeypatch.setattr(wrkslots, "_other_live_wrkslots_processes", forbidden("operator-scan"))
+
+    def finish(
+        _config: object, _record: object, journal: dict[str, object], _vcs: object,
+        context: wrkslots._FinishContext, *, journal_path: Path,
+    ) -> dict[str, object]:
+        cleanup = context.private_cleanup
+        assert cleanup is not None and cleanup.unit_proof
+        assert wrkslots._validate_subvolume_delete_first(
+            cast(wrkslots.Config, state["config"]),
+            cast(wrkslots.ActiveRecord, state["record"]),
+            cast("dict[str, object]", state["journal"]),
+            cast(wrkslots._GitVcs, state["vcs"]),
+            fenced_slot=cast(Path, state["fenced"]),
+            moved_checkouts=[cast(wrkslots.Checkout, state["checkout"])],
+            moved_paths={"main": cast(Path, state["fenced"]) / "checkout"},
+            removed=set(), removing=set(), journal_path=tmp_path / "host-journal.json",
+            registration_probe=False, unit_proof=cleanup,
+        )
+        return journal
+
+    monkeypatch.setattr(wrkslots, "_finish_remove_paths", finish)
+    monkeypatch.setattr(wrkslots, "_finish_state_update", lambda *_a, **_k: None)
+    code = wrkslots.main(
+        ["--project-root", str(project), "recover", "--coordinator-authorized",
+         "--coordinator-pid", str(os.getpid())]
+    )
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    assert "census" not in calls and "operator-scan" not in calls
+    proof = [
+        call for call in calls
+        if call in ("recorded-worker-match", "kill val1", "unmount-once", "ordinary-umount")
+        or call.startswith(("scan ", "delete-subvolume"))
+    ]
+    assert [call.split(" ")[0] for call in proof] == [
+        "recorded-worker-match", "kill", "unmount-once", "scan", "delete-subvolume",
+    ], calls
+
+
+def test_r4_the_legacy_recovery_path_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """seat R4 (the lead's test, 8:49 AM ET): an interrupted ORDINARY (not unit-proof)
+    validate removal still recovers through the ordinary process census of the fenced
+    checkout and its slot-use verdict, and never runs the unit-proof kill step."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    interrupted = t.raw_command_with_census_authority_stub(
+        project, "remove", "val1", "--validate-complete",
+        "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", env={"WRKSLOTS_TEST_INTERRUPT": "after-path-fence"},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    (journal,) = list(t.control_directory(project).glob("FINISH.*val1.journal"))
+    assert _policy(journal) is None  # ordinary removal
+    (fenced,) = list(t.control_directory(project).parent.glob("**/.val1.fenced.*"))
+    _in_process_recovery_stubs(monkeypatch)
+    census: list[tuple[str, object]] = []
+
+    class Census:
+        def assert_slot_unused(self, path: Path, *_a: object, **_k: object) -> None:
+            census.append(("verdict", Path(path)))
+
+    def capture(paths: object, **_k: object) -> Census:
+        census.append(("capture", tuple(cast("tuple[Path, ...]", paths))))
+        return Census()
+
+    def no_kill(*_a: object, **_k: object) -> None:
+        raise AssertionError("the unit-proof kill step ran on the legacy path")
+
+    monkeypatch.setattr(wrkslots, "_capture_process_path_census", capture)
+    monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", no_kill)
+    wrkslots.main(["--project-root", str(project), "recover", "--coordinator-authorized",
+                   "--coordinator-pid", str(os.getpid())])
+    capsys.readouterr()
+    assert census[:2] == [("capture", (fenced,)), ("verdict", fenced)], census
+
+
+@pytest.mark.parametrize("policy", ["legacy", "unit-proof"])
+def test_r4_seal_recovery_runs_no_operator_scan_under_the_unit_proof_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str
+) -> None:
+    """seat R4 (t8): a seal whose target is absent while its row remains, its actor
+    alive. On the legacy path the operator process scan still decides (none found: the
+    absent row is resolved). Under the unit-proof policy the scan never runs: the target
+    stays unresolved, with the reason named, until the actor has exited."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    interrupted = t.raw_command_with_census_authority_stub(
+        project, "remove", "val1", "--validate-complete",
+        *(["--unit-proof"] if policy == "unit-proof" else []),
+        "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1",
+        env={"WRKSLOTS_TEST_INTERRUPT": "after-validate-batch-seal-target-planned",
+             "WRKSLOTS_TEST_PAST_PLACEMENT_PREFLIGHT": "1"},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    assert not list(t.control_directory(project).glob("FINISH.*"))
+    config = wrkslots._load_config(str(project), "testhost")
+    slot = wrkslots._slot_directory(config, "val1", "validate")
+    slot.chmod(0o755)
+    slot.rename(tmp_path / "gone-val1")  # the sealed target is absent; its row remains
+    scans: list[str] = []
+
+    def operator_scan(*_a: object, **_k: object) -> bool:
+        scans.append("operator-scan")
+        return False
+
+    monkeypatch.setattr(wrkslots, "_other_live_wrkslots_processes", operator_scan)
+    if policy == "legacy":
+        wrkslots._recover_validate_batch_seal_journal(
+            config, recovery_kind=wrkslots._ValidateBatchSealRecoveryKind.SEAL_ONLY, emit=False
+        )
+        assert scans == ["operator-scan"]
+        return
+    with pytest.raises((wrkslots.Refusal, wrkslots.StateError), match="no operator process scan runs"):
+        wrkslots._recover_validate_batch_seal_journal(
+            config, recovery_kind=wrkslots._ValidateBatchSealRecoveryKind.SEAL_ONLY, emit=False,
+            unit_proof=True,
+        )
+    assert scans == []
+    assert wrkslots._validate_batch_seal_journal_path(config).exists()
