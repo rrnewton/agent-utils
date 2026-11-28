@@ -54,8 +54,13 @@ from pathlib import Path
 GRACE_SECONDS = 2.0
 #: Wait after SIGTERM before SIGKILL (sudo relays SIGTERM to its command).
 TERM_SECONDS = 0.5
-#: Output kept per stream; the rest is drained and dropped (never blocks the child).
+#: Payload bound per result (the framing header is accounted separately). A
+#: result over it, or a short frame, is SupervisedIncomplete: never truncated.
 OUTPUT_LIMIT = 64 * 1024 * 1024
+#: Room for the identity line and the "len N" frame header.
+_FRAME_ALLOWANCE = 1024
+#: stderr kept for messages only (never evidence).
+_STDERR_LIMIT = 64 * 1024
 #: Bound on one supervised mount-table read.
 MOUNTINFO_SECONDS = 10.0
 #: Bound on one check of whether abandoned helpers still run.
@@ -100,13 +105,17 @@ class AbandonedHelper:
         return f"{self.op}:{self.pid}"
 
 
-class SupervisedTimeout(Exception):
-    """A supervised step did not finish within its deadline.
+class SupervisedFailure(Exception):
+    """Base of every supervisor outcome that is not the step's own result.
 
     Deliberately not an OSError: no caller's ``except OSError`` may read a
-    timed-out step as "unreadable" and carry on; it propagates to the
-    teardown's own handler, which names it.
+    timed-out or incomplete step as "unreadable" and carry on; it propagates
+    to the teardown's own handler, which names it.
     """
+
+
+class SupervisedTimeout(SupervisedFailure):
+    """A supervised step did not finish within its deadline."""
 
     def __init__(self, op: str, seconds: float, result: str, detail: str) -> None:
         super().__init__(detail)
@@ -127,7 +136,21 @@ class Abandoned(SupervisedTimeout):
         self.helper = helper
 
 
-class Tainted(Exception):
+class SupervisedIncomplete(SupervisedFailure):
+    """A helper's result arrived incomplete (over its bound, or a short frame): its
+    evidence is refused, never read as a shorter result (#2392 seat N4)."""
+
+    def __init__(self, op: str, result: str, detail: str) -> None:
+        super().__init__(detail)
+        self.op = op
+        self.result = result
+        self.detail = detail
+
+    def __str__(self) -> str:
+        return self.detail
+
+
+class Tainted(SupervisedFailure):
     """A supervised call after an abandonment in the same scope: refused, nothing spawned."""
 
     def __init__(self, op: str, first: AbandonedHelper) -> None:
@@ -267,6 +290,9 @@ def _spawn(
     if current is not None:
         deadline = min(deadline, current.deadline)
         result = current.result
+    # Process creation (fork/exec of the interpreter) is the one synchronous
+    # step; every wait after it goes through poll() against the deadline
+    # (#2392 seat N3), including feeding the child its payload.
     process = subprocess.Popen(
         [sys.executable, "-I", "-c", _BOOT, _PACKAGE_PARENT, mode, op, *extra],
         stdin=subprocess.PIPE,
@@ -276,48 +302,90 @@ def _spawn(
         close_fds=True,
     )
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
-    try:
-        # Payloads are small (well under a pipe buffer): this write never blocks.
-        process.stdin.write(stdin)
-    except BrokenPipeError:
-        pass
-    finally:
-        with contextlib.suppress(OSError):
-            process.stdin.close()
-    buffers = {process.stdout.fileno(): bytearray(), process.stderr.fileno(): bytearray()}
+    stdin_fd = process.stdin.fileno()
+    os.set_blocking(stdin_fd, False)
+    pending = memoryview(stdin)
+    out_fd, err_fd = process.stdout.fileno(), process.stderr.fileno()
+    buffers = {out_fd: bytearray(), err_fd: bytearray()}
+    limits = {out_fd: OUTPUT_LIMIT + _FRAME_ALLOWANCE, err_fd: _STDERR_LIMIT}
+    overflow = {out_fd: False, err_fd: False}
     open_fds = set(buffers)
     poller = select.poll()
     for fd in open_fds:
         poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-    while open_fds:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        for fd, _event in poller.poll(max(1, int(remaining * 1000))):
-            try:
-                chunk = os.read(fd, 1 << 16)
-            except OSError:
-                chunk = b""
-            if not chunk:
-                poller.unregister(fd)
-                open_fds.discard(fd)
-                continue
-            buffer = buffers[fd]
-            if len(buffer) < OUTPUT_LIMIT:
-                buffer.extend(chunk[: OUTPUT_LIMIT - len(buffer)])
-    returncode: int | None = None
-    while returncode is None and time.monotonic() < deadline:
-        returncode = process.poll()
-        if returncode is None:
-            time.sleep(0.01)
-    stdout = bytes(buffers[process.stdout.fileno()])
-    stderr = bytes(buffers[process.stderr.fileno()])
+    stdin_open = True
+
+    def close_stdin() -> None:
+        nonlocal stdin_open, pending
+        if stdin_open:
+            with contextlib.suppress(KeyError, ValueError):
+                poller.unregister(stdin_fd)
+            with contextlib.suppress(OSError):
+                process.stdin.close()  # type: ignore[union-attr]
+            stdin_open = False
+            pending = memoryview(b"")
+
+    if pending:
+        poller.register(stdin_fd, select.POLLOUT | select.POLLHUP | select.POLLERR)
+    else:
+        close_stdin()
+    try:
+        while open_fds:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            for fd, event in poller.poll(max(1, int(remaining * 1000))):
+                if fd == stdin_fd:
+                    if event & (select.POLLERR | select.POLLHUP):
+                        close_stdin()
+                        continue
+                    try:
+                        written = os.write(stdin_fd, pending[: 1 << 16])
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        close_stdin()
+                        continue
+                    pending = pending[written:]
+                    if not pending:
+                        close_stdin()
+                    continue
+                try:
+                    chunk = os.read(fd, 1 << 16)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    poller.unregister(fd)
+                    open_fds.discard(fd)
+                    continue
+                buffer = buffers[fd]
+                room = limits[fd] - len(buffer)
+                if len(chunk) > room:
+                    overflow[fd] = True  # drained, never stored past the bound
+                buffer.extend(chunk[: max(0, room)])
+        returncode: int | None = None
+        while returncode is None and time.monotonic() < deadline:
+            returncode = process.poll()
+            if returncode is None:
+                time.sleep(0.01)
+    finally:
+        close_stdin()
+    stdout = bytes(buffers[out_fd])
+    stderr = bytes(buffers[err_fd])
     identity, _rest = _read_identity(stdout)
     if returncode is not None and not open_fds:
         with contextlib.suppress(OSError):
             process.stdout.close()
             process.stderr.close()
         identity, stdout = _read_identity(stdout)
+        if overflow[out_fd]:
+            raise SupervisedIncomplete(
+                op, result,
+                f"{op}: its helper's output exceeded the {OUTPUT_LIMIT}-byte bound; the "
+                "evidence is incomplete and was not used",
+            )
+        if mode == "call":
+            stdout = _unframe(op, result, stdout)
         return returncode, stdout, stderr, identity
     # The deadline passed: terminate, kill, and wait only a fixed grace.
     for sig, wait in ((signal.SIGTERM, TERM_SECONDS), (signal.SIGKILL, GRACE_SECONDS)):
@@ -359,6 +427,32 @@ def _spawn(
     )
 
 
+def _unframe(op: str, result: str, raw: bytes) -> bytes:
+    """The exact payload of a framed call result ("len N\\n" + N bytes), or
+    SupervisedIncomplete (#2392 seat N4): a short, long or missing frame is
+    never read as a complete result."""
+
+    header, newline, payload = raw.partition(b"\n")
+    if not newline or not header.startswith(b"len "):
+        raise SupervisedIncomplete(op, result, f"{op}: its helper's result has no frame")
+    try:
+        length = int(header[4:])
+    except ValueError:
+        raise SupervisedIncomplete(op, result, f"{op}: its helper's frame is malformed") from None
+    if length > OUTPUT_LIMIT:
+        raise SupervisedIncomplete(
+            op, result,
+            f"{op}: its helper's result of {length} bytes exceeds the {OUTPUT_LIMIT}-byte bound",
+        )
+    if len(payload) != length:
+        raise SupervisedIncomplete(
+            op, result,
+            f"{op}: its helper's result is {len(payload)} of {length} bytes; the evidence is "
+            "incomplete and was not used",
+        )
+    return payload
+
+
 def run_command(
     argv: Sequence[str], *, op: str, timeout: float, result: str
 ) -> subprocess.CompletedProcess[str]:
@@ -391,7 +485,7 @@ def call(op: str, payload: Mapping[str, object], *, timeout: float, result: str)
 
 
 def _decode_result(op: str, raw: bytes) -> object:
-    if op == "mountinfo":
+    if op in ("mountinfo", "bytes"):
         return raw.decode("utf-8", "surrogateescape")
     value = json.loads(raw)
     if "error" in value:
@@ -410,11 +504,15 @@ def read_self_mountinfo(limit: int) -> str:
             raise OSError(errno.EFBIG, f"/proc/self/mountinfo exceeds {limit} bytes")
         return data.decode("utf-8", "surrogateescape")
     current = _STEP.get()
-    text = call(
-        "mountinfo", {"limit": limit}, timeout=MOUNTINFO_SECONDS,
-        result=current.result if current is not None else "unmount-timeout",
-    )
+    result = current.result if current is not None else "unmount-timeout"
+    text = call("mountinfo", {"limit": limit}, timeout=MOUNTINFO_SECONDS, result=result)
     assert isinstance(text, str)
+    if len(text.encode("utf-8", "surrogateescape")) > limit:
+        raise SupervisedIncomplete(
+            "mountinfo", result,
+            f"/proc/self/mountinfo exceeds its {limit}-byte bound; the mount table is "
+            "incomplete evidence and was not used",
+        )
     return text
 
 
@@ -555,13 +653,17 @@ _OPS: dict[str, Callable[[dict[str, object]], object]] = {
 
 
 def _run_op(op: str, payload: dict[str, object]) -> bytes:
+    if op == "bytes":
+        # Test-only op: a raw result of exactly ``count`` bytes, ending in a newline
+        # (framing and completeness tests).
+        count = int(payload.get("count", 0))  # type: ignore[call-overload]
+        return b"x" * max(0, count - 1) + b"\n" if count > 0 else b""
     if op == "mountinfo":
+        # Up to limit + 1 bytes: the parent refuses anything over the limit as
+        # incomplete evidence (never a shorter table).
         limit = int(payload["limit"])  # type: ignore[call-overload]
         with open("/proc/self/mountinfo", "rb") as handle:
-            data = handle.read(limit + 1)
-        if len(data) > limit:
-            raise OSError(errno.EFBIG, f"/proc/self/mountinfo exceeds {limit} bytes")
-        return data
+            return handle.read(limit + 1)
     try:
         value = _OPS[op](payload)
     except Exception as exc:  # noqa: BLE001 -- the parent re-raises it by kind
@@ -580,7 +682,10 @@ def _child_main(argv: Sequence[str]) -> None:
     if mode == "exec":
         command = rest[1:] if rest[:1] == ["--"] else rest
         os.execvp(command[0], command)
+    if op == "stall":
+        time.sleep(3600)  # test-only: never reads its payload (seat N3)
     payload = json.loads(sys.stdin.buffer.read() or b"{}")
-    out.write(_run_op(op, payload))
+    data = _run_op(op, payload)
+    out.write(b"len %d\n" % len(data) + data)
     out.flush()
     raise SystemExit(0)

@@ -21447,6 +21447,9 @@ def _stub_subvolume_finish(
         def initialized_submodules(self, _path: Path) -> list[str]:
             return []
 
+        def _indexed_gitlink_paths(self, _repository: Path) -> tuple[str, ...]:
+            return ()
+
         def _run(self, _repo: Path, args: list[str], *, check: bool = True) -> types.SimpleNamespace:
             del check
             calls.append(" ".join(args))

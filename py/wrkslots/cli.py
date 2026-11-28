@@ -71615,56 +71615,131 @@ def _assert_unit_proof_representation(record: ActiveRecord) -> None:
         )
 
 
+def _gitlink_presence(nested: Path) -> tuple[str, Path | None]:
+    """What sits at a gitlink path, read-only: ("absent"|"empty"|"embedded"|"gitfile",
+    its Git directory) or ("unclassifiable: <why>", None) (#2392 seat N5)."""
+
+    try:
+        metadata = os.lstat(nested)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError as exc:
+        return f"unclassifiable: it cannot be inspected ({exc.strerror})", None
+    if stat.S_ISLNK(metadata.st_mode):
+        return "unclassifiable: it is a symlink", None
+    if not stat.S_ISDIR(metadata.st_mode):
+        return "unclassifiable: it is not a directory", None
+    try:
+        entries = os.listdir(nested)
+    except OSError as exc:
+        return f"unclassifiable: it cannot be listed ({exc.strerror})", None
+    if not entries:
+        return "empty", None
+    git_entry = nested / ".git"
+    try:
+        git_metadata = os.lstat(git_entry)
+    except FileNotFoundError:
+        return "unclassifiable: it holds files but no .git", None
+    except OSError as exc:
+        return f"unclassifiable: its .git cannot be inspected ({exc.strerror})", None
+    if stat.S_ISDIR(git_metadata.st_mode) and not stat.S_ISLNK(git_metadata.st_mode):
+        return "embedded", git_entry
+    if not stat.S_ISREG(git_metadata.st_mode):
+        return "unclassifiable: its .git is neither a file nor a directory", None
+    try:
+        text = _read_bounded_regular_file(git_entry, "submodule .git", 64 * 1024).decode(
+            "utf-8", "strict"
+        ).strip()
+    except (Refusal, OSError, UnicodeError) as exc:
+        return f"unclassifiable: its .git cannot be read ({exc})", None
+    if not text.startswith("gitdir:") or not text[len("gitdir:"):].strip():
+        return "unclassifiable: its .git is malformed (no gitdir: line)", None
+    gitdir = Path(text[len("gitdir:"):].strip())
+    if not gitdir.is_absolute():
+        gitdir = nested / gitdir
+    if not gitdir.is_dir():
+        return f"unclassifiable: its .git points at a missing Git directory ({gitdir})", None
+    return "gitfile", gitdir
+
+
 def _unit_proof_submodules(
     vcs: _GitVcs, checkout_path: Path
 ) -> tuple[list[tuple[str, Path]], list[str]]:
-    """Classify a checkout's initialized submodules for the unit-proof teardown (#2392).
+    """Classify EVERY gitlink of a checkout for the unit-proof teardown (#2392 seat N5).
 
-    Returns (private, refusals). PRIVATE: the submodule's Git directory lies
-    inside the superproject worktree's own Git directory (Git's default for a
-    linked worktree: <common>/worktrees/<id>/modules/<name>, nested ones too),
-    so it is part of the superproject's registration that removal keeps and
-    reports pending; the subvolume delete takes only its working tree.
-    Anything else refuses (owner-side review, 2026-11-28): SHARED admin (#1206, a linked
-    worktree of another repository), EMBEDDED (its repository inside the
-    checkout, which the delete would take), or a Git directory elsewhere.
+    Returns (private, refusals). The classification is total over the
+    index's gitlinks (recursively through PRIVATE parents), whatever their
+    state: ABSENT or EMPTY (an uninitialized submodule: nothing to keep);
+    PRIVATE (a .git file naming a Git directory inside the superproject
+    worktree's own Git directory, Git's default for a linked worktree, nested
+    ones too: kept with the superproject's pending registration); SHARED
+    (#1206, a linked worktree of another repository) and EMBEDDED (its
+    repository inside the checkout, which the subvolume delete would take)
+    refuse; so does anything UNCLASSIFIABLE (a .git that is unreadable,
+    malformed or dangling, a nonempty directory with no .git, a symlink, a
+    Git directory elsewhere) -- by name, never as "unpopulated".
     """
 
-    submodules = vcs.initialized_submodules(checkout_path)
-    if not submodules:
-        return [], []
-    own = _submodule_git_dirs(vcs, checkout_path)
-    if own is None:
-        return [], [f"checkout {checkout_path} cannot be opened by Git to classify its submodules"]
-    own_git_dir = own[0]
     private: list[tuple[str, Path]] = []
     refusals: list[str] = []
-    for relative in submodules:
-        nested = checkout_path / relative
-        dirs = _submodule_git_dirs(vcs, nested)
-        if dirs is None:
-            refusals.append(f"submodule {relative} cannot be opened by Git")
-            continue
-        git_dir, common_dir = dirs
-        if _is_shared_submodule_gitdir(git_dir, common_dir):
-            refusals.append(
-                f"submodule {relative} has shared admin (a linked worktree of {common_dir}), "
-                "whose registration lives outside this checkout's"
-            )
-        elif _path_is_within(git_dir, checkout_path.absolute()) or _path_is_within(
-            git_dir, checkout_path.resolve()
-        ):
-            refusals.append(
-                f"submodule {relative} keeps its repository inside the checkout ({git_dir}), "
-                "which the subvolume delete would take"
-            )
-        elif _path_is_within(git_dir, own_git_dir):
-            private.append((relative, git_dir))
-        else:
-            refusals.append(
-                f"submodule {relative} has its Git directory at {git_dir}, outside the "
-                "superproject registration that removal keeps"
-            )
+    own: tuple[Path, Path] | None = None
+
+    def visit(repository: Path, prefix: str) -> None:
+        nonlocal own
+        try:
+            gitlinks = vcs._indexed_gitlink_paths(repository)
+        except (Refusal, StateError, OSError) as exc:
+            refusals.append(f"the gitlinks of {repository} cannot be listed ({exc})")
+            return
+        for relative in gitlinks:
+            shown = f"{prefix}{relative}"
+            kind, git_dir = _gitlink_presence(repository / relative)
+            if kind in ("absent", "empty"):
+                continue
+            if kind == "embedded":
+                refusals.append(
+                    f"submodule {shown} keeps its repository inside the checkout ({git_dir}), "
+                    "which the subvolume delete would take"
+                )
+                continue
+            if kind != "gitfile":
+                refusals.append(f"submodule {shown} is {kind}")
+                continue
+            if own is None:
+                own = _submodule_git_dirs(vcs, checkout_path)
+                if own is None:
+                    refusals.append(
+                        f"checkout {checkout_path} cannot be opened by Git to classify its "
+                        "submodules"
+                    )
+                    return
+            dirs = _submodule_git_dirs(vcs, repository / relative)
+            if dirs is None:
+                refusals.append(f"submodule {shown} cannot be opened by Git")
+                continue
+            resolved, common_dir = dirs
+            if _is_shared_submodule_gitdir(resolved, common_dir):
+                refusals.append(
+                    f"submodule {shown} has shared admin (a linked worktree of {common_dir}), "
+                    "whose registration lives outside this checkout's"
+                )
+            elif _path_is_within(resolved, checkout_path.absolute()) or _path_is_within(
+                resolved, checkout_path.resolve()
+            ):
+                refusals.append(
+                    f"submodule {shown} keeps its repository inside the checkout ({resolved}), "
+                    "which the subvolume delete would take"
+                )
+            elif _path_is_within(resolved, own[0]):
+                private.append((shown, resolved))
+                visit(repository / relative, f"{shown}/")
+            else:
+                refusals.append(
+                    f"submodule {shown} has its Git directory at {resolved}, outside the "
+                    "superproject registration that removal keeps"
+                )
+
+    visit(checkout_path, "")
     return private, refusals
 
 
@@ -78330,6 +78405,10 @@ def _supervised_kill(cgroup_dir: Path, unified: bool | None) -> unitproof.KillRe
         ) from exc
     except supervise.SupervisedTimeout as exc:
         raise unitproof.UnitProofError(unitproof.KILL_TIMEOUT, exc.detail) from exc
+    except supervise.SupervisedIncomplete as exc:
+        raise unitproof.UnitProofError(
+            unitproof.CGROUP_NOT_EMPTY, f"the kill step's result was incomplete: {exc.detail}"
+        ) from exc
     except supervise.Tainted as exc:
         raise unitproof.UnitProofError(unitproof.REFUSED_BEFORE_PROOF, exc.detail) from exc
     mapping = cast("dict[str, object]", value)
@@ -78363,6 +78442,8 @@ def _supervised_scan(
         raise
     except supervise.SupervisedTimeout as exc:
         return unitproof.NamespaceScan(False, exc.seconds, 0, 0, 0, [], [], unknown=[exc.detail])
+    except supervise.SupervisedIncomplete as exc:
+        return unitproof.NamespaceScan(False, 0.0, 0, 0, 0, [], [], unknown=[exc.detail])
     fields = dict(cast("dict[str, object]", value))
     fields["unreadable_refused"] = [
         tuple(item) for item in cast("list[list[str]]", fields["unreadable_refused"])
@@ -78391,7 +78472,7 @@ def _bounded_tree_bytes(path: Path) -> str:
             )
         else:
             value = supervise.tree_bytes(path, _SUBMODULE_SIZE_SECONDS)
-    except (supervise.ChildError, supervise.SupervisedTimeout, supervise.Tainted, OSError):
+    except (supervise.ChildError, supervise.SupervisedFailure, OSError):
         return "unknown"
     return str(value) if isinstance(value, int) else "unknown"
 
@@ -78411,7 +78492,7 @@ def _supervised_failure_refusal(exc: BaseException, slot: str) -> Refusal:
             "else was deleted; 'wrkslots recover' resumes once the helper has exited (it "
             f"checks that first) (slot {slot})"
         )
-    if isinstance(exc, supervise.SupervisedTimeout):
+    if isinstance(exc, (supervise.SupervisedTimeout, supervise.SupervisedIncomplete)):
         return Refusal(
             f"{exc.result}: {exc.detail}; nothing was deleted on incomplete evidence "
             f"(slot {slot})"
@@ -78421,7 +78502,7 @@ def _supervised_failure_refusal(exc: BaseException, slot: str) -> Refusal:
     raise TypeError(f"not a supervised failure: {exc!r}")
 
 
-_SUPERVISED_FAILURES = (supervise.SupervisedTimeout, supervise.Tainted)
+_SUPERVISED_FAILURES = (supervise.SupervisedFailure,)
 
 
 def _record_abandoned_helpers(config: Config, journal_path: Path) -> None:

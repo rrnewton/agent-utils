@@ -2127,3 +2127,170 @@ def test_a_nested_private_submodule_is_private_too_and_classification_is_total(
     )
     private, refusals = wrkslots._unit_proof_submodules(vcs, tree)
     assert refusals == ["submodule mod/inner cannot be opened by Git"]
+
+
+# ------------------------------------------------ #2392 seat N3 / N4: the supervisor's IPC
+
+
+def test_n3_a_child_that_never_reads_a_large_payload_never_holds_the_parent() -> None:
+    """The payload is fed through the same poll() loop under the deadline: a child that
+    stalls before reading a payload several times the pipe capacity is timed out and
+    killed within its bound, the parent never blocks in a write."""
+
+    with supervise.scope():
+        started = time.monotonic()
+        with pytest.raises(supervise.SupervisedTimeout):
+            supervise.call(
+                "stall", {"blob": "x" * (4 << 20)}, timeout=0.5, result="kill-timeout"
+            )
+        elapsed = time.monotonic() - started
+    assert elapsed < 0.5 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 5.0
+
+
+def test_n4_a_result_at_its_bound_is_whole_and_one_byte_over_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Framing is accounted apart from the payload bound: exactly the bound arrives
+    whole (its final line present); one byte over is SupervisedIncomplete, never a
+    shorter result."""
+
+    monkeypatch.setattr(supervise, "OUTPUT_LIMIT", 4096)
+    with supervise.scope():
+        whole = supervise.call("bytes", {"count": 4096}, timeout=30, result="kill-timeout")
+        assert isinstance(whole, str) and len(whole) == 4096 and whole.endswith("x\n")
+        with pytest.raises(supervise.SupervisedIncomplete, match="exceeded|exceeds"):
+            supervise.call("bytes", {"count": 4097}, timeout=30, result="kill-timeout")
+    assert not issubclass(supervise.SupervisedIncomplete, OSError)
+
+
+def test_n4_a_mount_table_over_its_bound_is_refused_never_read_short(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The supervised mount-table read either returns the whole table, last entry
+    included, or refuses as incomplete evidence; slotimage.mount_table propagates the
+    refusal instead of parsing a truncated table."""
+
+    real = Path("/proc/self/mountinfo").read_bytes()
+    with supervise.scope():
+        text = supervise.read_self_mountinfo(len(real) + 4096)
+        assert text.splitlines()[-1].split()[4] == real.decode("utf-8", "surrogateescape").splitlines()[-1].split()[4]
+        with pytest.raises(supervise.SupervisedIncomplete, match="incomplete evidence"):
+            supervise.read_self_mountinfo(64)
+        monkeypatch.setattr(slotimage, "MOUNTINFO_BYTES_LIMIT", 64)
+        with pytest.raises(supervise.SupervisedIncomplete):
+            slotimage.mount_table()
+
+
+# ------------------------------------------------ #2392 seat N5: total classification
+
+
+def _superproject_with_gitlink(tmp_path: Path) -> tuple[Path, Path]:
+    """A superproject whose index has a gitlink "mod", and a linked worktree of it with
+    the submodule NOT initialized (an empty mod directory)."""
+
+    module = tmp_path / "module"
+    module.mkdir()
+    _git_quiet(module, "init", "-q", "-b", "main")
+    (module / "m.txt").write_text("m\n", encoding="utf-8")
+    _git_quiet(module, "add", "m.txt")
+    _git_quiet(module, "commit", "-q", "-m", "m")
+    superproject = tmp_path / "super"
+    superproject.mkdir()
+    _git_quiet(superproject, "init", "-q", "-b", "main")
+    _git_quiet(superproject, "submodule", "add", "-q", str(module), "mod")
+    _git_quiet(superproject, "commit", "-q", "-m", "with mod")
+    tree = tmp_path / "tree"
+    _git_quiet(superproject, "worktree", "add", "-q", "--detach", str(tree))
+    return superproject, tree
+
+
+@pytest.mark.parametrize(
+    "state", ["malformed", "unreadable", "dangling", "files-without-git", "uninitialized"]
+)
+def test_n5_every_gitlink_is_classified_and_the_unclassifiable_refuse_by_name(
+    tmp_path: Path, state: str
+) -> None:
+    """Real Git: a gitlink whose directory holds a malformed, unreadable or dangling
+    .git, or files but no .git, is UNCLASSIFIABLE and refused by name (it is never
+    skipped as "unpopulated"); only an absent or empty (uninitialized) one passes. The
+    sentinel files are never touched."""
+
+    _superproject, tree = _superproject_with_gitlink(tmp_path)
+    mod = tree / "mod"
+    if state != "uninitialized":
+        (mod / "sentinel.txt").write_text("keep", encoding="utf-8")
+    if state == "malformed":
+        (mod / ".git").write_text("not a gitdir line\n", encoding="utf-8")
+    elif state == "unreadable":
+        (mod / ".git").write_text("gitdir: ../somewhere\n", encoding="utf-8")
+        (mod / ".git").chmod(0)
+    elif state == "dangling":
+        (mod / ".git").write_text(f"gitdir: {tmp_path / 'gone'}\n", encoding="utf-8")
+    try:
+        private, refusals = wrkslots._unit_proof_submodules(wrkslots._GitVcs(), tree)
+    finally:
+        if state == "unreadable":
+            (mod / ".git").chmod(0o644)
+    assert private == []
+    if state == "uninitialized":
+        assert refusals == []
+        return
+    expected = {
+        "malformed": "its .git is malformed",
+        "unreadable": "its .git cannot be read",
+        "dangling": "its .git points at a missing Git directory",
+        "files-without-git": "it holds files but no .git",
+    }[state]
+    assert refusals and refusals[0].startswith("submodule mod is unclassifiable: ")
+    assert expected in refusals[0]
+    assert (mod / "sentinel.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_n5_admission_refuses_an_unclassifiable_submodule_before_any_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real entry: a validate row on a (stubbed) worktrees-image bind whose checkout has a
+    gitlink directory with a malformed .git refuses slot-not-unit-proof-placed at
+    admission, naming it; the kill step never runs, no target is held or fenced, and the
+    sentinel is intact."""
+
+    project, repository, _remote = t.make_project(tmp_path)
+    module = tmp_path / "module"
+    module.mkdir()
+    _git_quiet(module, "init", "-q", "-b", "main")
+    (module / "m.txt").write_text("m\n", encoding="utf-8")
+    _git_quiet(module, "add", "m.txt")
+    _git_quiet(module, "commit", "-q", "-m", "m")
+    _git_quiet(repository, "submodule", "add", "-q", str(module), "mod")
+    _git_quiet(repository, "commit", "-q", "-m", "with a submodule")
+    _git_quiet(repository, "push", "-q", "origin", "HEAD:main")
+    _git_quiet(repository, "fetch", "-q", "origin")
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    config = wrkslots._load_config(str(project), "testhost")
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    checkout = next(path for path in [canonical, *canonical.iterdir()] if (path / ".git").is_file())
+    (checkout / "mod" / "sentinel.txt").write_text("keep", encoding="utf-8")
+    (checkout / "mod" / ".git").write_text("not a gitdir line\n", encoding="utf-8")
+    killed: list[str] = []
+    monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", lambda slot, *_a, **_k: killed.append(slot))
+    monkeypatch.setattr(
+        wrkslots, "_worktrees_bind_slot", lambda _c, path: "val1" if Path(path) == canonical else None
+    )
+    monkeypatch.setattr(
+        worktreesimage, "load_bind_records", lambda *_a: {"val1": worktreesimage.BindRecord("val1")}
+    )
+    _in_process_recovery_stubs(monkeypatch)
+    code = wrkslots.main(
+        ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
+         "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+         "--expected-generation", "1"]
+    )
+    output = capsys.readouterr()
+    assert code != 0
+    assert "slot-not-unit-proof-placed: validate slot val1 checkout" in output.out + output.err
+    assert "submodule mod is unclassifiable: its .git is malformed" in output.out + output.err
+    assert killed == []
+    assert not list(t.control_directory(project).glob("FINISH.*"))
+    assert not _held(project)
+    assert canonical.is_dir() and (checkout / "mod" / "sentinel.txt").read_text(encoding="utf-8") == "keep"

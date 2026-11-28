@@ -2043,7 +2043,7 @@ def mount_id_at(mount_point: Path, mountinfo: Path = Path("/proc/self/mountinfo"
             text = supervise.read_self_mountinfo(slotimage.MOUNTINFO_BYTES_LIMIT)
         else:
             text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
-    except (supervise.Tainted, supervise.SupervisedTimeout):
+    except supervise.SupervisedFailure:
         raise
     except OSError:
         return None

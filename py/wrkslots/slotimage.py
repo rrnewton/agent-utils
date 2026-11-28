@@ -764,7 +764,7 @@ def mount_table(mountinfo: Path = Path("/proc/self/mountinfo")) -> list[MountEnt
             text = supervise.read_self_mountinfo(MOUNTINFO_BYTES_LIMIT)
         else:
             text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
-    except (supervise.Tainted, supervise.SupervisedTimeout):
+    except supervise.SupervisedFailure:
         raise
     except OSError as exc:
         raise ImageError(f"cannot read {mountinfo}: {exc}") from exc
