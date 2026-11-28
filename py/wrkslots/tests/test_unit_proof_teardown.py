@@ -2391,14 +2391,22 @@ def test_n5_admission_refuses_an_unclassifiable_submodule_before_any_kill(
 # ------------------------------------------------ #2392 seat N6: the inventory after a crash
 
 
+@pytest.mark.parametrize("deadline", ["normal", "backstop-hit"])
 def test_n6_post_delete_recovery_reports_the_private_admin_from_the_retained_registration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    deadline: str,
 ) -> None:
     """Interruption counterpart of the pending-size report: a unit-proof teardown of a row
     whose checkout has a PRIVATE submodule is killed after the subvolume delete; recovery
     (real entry) has no worktree left, re-reads the module repository from the retained
-    registration (read-only) and prints the same path and size and the count; the admin
-    stays."""
+    registration (read-only, bounded, seat R3) and prints the same path and size and the
+    count; the admin stays.
+
+    "backstop-hit" (the lead's R3 test, 8:49 AM ET): the inventory's wall backstop is
+    reached (as a hung filesystem on a hot host would). The inventory is then UNKNOWN,
+    by name, the count is "unknown" (never a number), and the registration and every
+    module repository in it stay exactly as they were: nothing is deleted on a partial
+    count."""
 
     project, repository, _remote = t.make_project(tmp_path)
     module = tmp_path / "module"
@@ -2441,17 +2449,37 @@ def test_n6_post_delete_recovery_reports_the_private_admin_from_the_retained_reg
     )
     wrkslots._write_journal(config, journal, journal_path=journal_path)
     _in_process_recovery_stubs(monkeypatch)
+    if deadline == "backstop-hit":
+        monkeypatch.setattr(wrkslots, "_ADMIN_INVENTORY_SECONDS", 0.0)
+
+    def tree(root: Path) -> list[tuple[str, int, bytes]]:
+        return sorted(
+            (str(item.relative_to(root)), item.lstat().st_mode,
+             item.read_bytes() if item.is_file() and not item.is_symlink() else b"")
+            for item in root.rglob("*")
+        )
+
+    admin_before = tree(own)
     code = wrkslots.main(
         ["--project-root", str(project), "recover", "--coordinator-authorized",
          "--coordinator-pid", str(os.getpid())]
     )
     output = capsys.readouterr()
     assert code == 0, output.err
+    assert tree(own) == admin_before  # the registration and its modules: untouched
+    assert (admin_module / "HEAD").is_file()  # kept
+    if deadline == "backstop-hit":
+        assert "submodule-admin-inventory=unknown: checkout" in output.err
+        assert "deadline of 0s reached" in output.err
+        assert "submodules-pending=unknown (validate slot val1)" in output.err
+        assert "submodule-admin-pending:" not in output.err  # no partial count
+        return
     assert f"submodule-admin-pending: {admin_module} bytes=" in output.err
     size = output.err.split(f"submodule-admin-pending: {admin_module} bytes=", 1)[1].split()[0]
     assert size.isdigit() and int(size) > 0
     assert "(submodule mod, inside the pending registration of checkout" in output.err
-    assert (admin_module / "HEAD").is_file()  # kept
+    assert "submodules-pending=1 (validate slot val1)" in output.err  # the count, asserted
+    assert "submodule-admin-inventory=unknown" not in output.err
 
 
 # ------------------------------------------------ #2392 seat N1 / N2: recorded helpers
@@ -3119,3 +3147,106 @@ def test_r2_seal_recovery_refuses_while_a_recorded_kill_runs_and_clears_it_after
         config, recovery_kind=wrkslots._ValidateBatchSealRecoveryKind.SEAL_ONLY, emit=False
     )
     assert not path.exists()
+
+
+# ------------------------------------------------ #2392 seat R3: bounded admin inventory
+
+
+def _admin_tree(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """common/worktrees/wt1 naming ``checkout``, with module repositories mod,
+    path/seg (a submodule name with a path segment) and mod/inner (nested)."""
+
+    common = tmp_path / "common"
+    checkout = tmp_path / "checkout"
+    admin = common / "worktrees" / "wt1"
+    admin.mkdir(parents=True)
+    (admin / "gitdir").write_text(f"{checkout}/.git\n")
+    (common / "worktrees" / "other").mkdir()
+    (common / "worktrees" / "other" / "gitdir").write_text("/elsewhere/.git\n")
+    for module in ("modules/mod", "modules/path/seg", "modules/mod/modules/inner"):
+        (admin / module / "objects").mkdir(parents=True)
+        (admin / module / "HEAD").write_text("ref: refs/heads/main\n")
+    return common, checkout, admin
+
+
+def test_r3_the_inventory_lists_every_module_repository_when_complete(tmp_path: Path) -> None:
+    common, checkout, admin = _admin_tree(tmp_path)
+    result = supervise.admin_inventory(
+        common, [f"{checkout}/.git"], max_entries=4096, max_depth=16, seconds=60
+    )
+    assert result == {
+        "complete": True,
+        "modules": [["mod", str(admin / "modules/mod")],
+                    ["mod/inner", str(admin / "modules/mod/modules/inner")],
+                    ["path/seg", str(admin / "modules/path/seg")]],
+        "reasons": [],
+    }
+    assert supervise.admin_inventory(
+        common, ["/no/such/.git"], max_entries=4096, max_depth=16, seconds=60
+    ) == {"complete": True, "modules": [], "reasons": []}
+
+
+@pytest.mark.parametrize("case", ["unreadable", "entries", "depth", "symlink-loop", "symlink-modules", "deadline"])
+def test_r3_an_incomplete_inventory_is_unknown_by_name_never_a_shorter_list(
+    tmp_path: Path, case: str
+) -> None:
+    """seat R3: an unreadable directory, the entry or depth bound, a symlink (a loop
+    under modules/, or modules/ itself) and the deadline each make the inventory
+    incomplete with the cause named; a symlink is never traversed."""
+
+    common, checkout, admin = _admin_tree(tmp_path)
+    limits = {"max_entries": 4096, "max_depth": 16, "seconds": 60.0}
+    expected = ""
+    if case == "unreadable":
+        (admin / "modules/path").chmod(0)
+        expected = f"{admin / 'modules/path'}: Permission denied"
+    elif case == "entries":
+        limits["max_entries"] = 3
+        expected = "over 3 entries"
+    elif case == "depth":
+        limits["max_depth"] = 0
+        expected = "deeper than 0 levels"
+    elif case == "symlink-loop":
+        (admin / "modules/loop").symlink_to("..")
+        expected = f"symlink at {admin / 'modules/loop'}: not traversed"
+    elif case == "symlink-modules":
+        (admin / "modules").rename(tmp_path / "real-modules")
+        (admin / "modules").symlink_to(tmp_path / "real-modules")
+        expected = f"symlink at {admin / 'modules'}: not traversed"
+    else:
+        limits["seconds"] = 0.0
+        expected = "deadline of 0s reached"
+    try:
+        result = supervise.admin_inventory(
+            common, [f"{checkout}/.git"], max_entries=int(limits["max_entries"]),
+            max_depth=int(limits["max_depth"]), seconds=limits["seconds"],
+        )
+    finally:
+        if case == "unreadable":
+            (admin / "modules/path").chmod(0o755)
+    assert result["complete"] is False
+    assert any(expected in reason for reason in cast("list[str]", result["reasons"])), result
+    if case == "symlink-loop":
+        names = [name for name, _path in cast("list[list[str]]", result["modules"])]
+        assert names == sorted(set(names)) and all("loop" not in name for name in names)
+
+
+def test_r3_the_inventory_runs_in_a_killable_child_and_names_a_failed_lookup(tmp_path: Path) -> None:
+    """seat R3: inside a supervise scope the whole discovery (the Git common-directory
+    lookup included) runs in a child; a lookup that fails is an unknown inventory with
+    its reason, not an empty one."""
+
+    spawned: list[str] = []
+    real = supervise._spawn
+
+    def counting(mode: str, op: str, *args: object, **kwargs: object) -> object:
+        spawned.append(op)
+        return real(mode, op, *args, **kwargs)  # type: ignore[arg-type]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(supervise, "_spawn", counting)
+        with supervise.scope():
+            inventory = wrkslots._retained_private_admin(tmp_path / "not-a-repository", (tmp_path / "c",))
+    assert spawned == ["inventory"]
+    assert inventory.complete is False and inventory.modules == ()
+    assert any("common directory of" in reason for reason in inventory.reasons)

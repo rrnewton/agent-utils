@@ -61,6 +61,7 @@ import os
 import secrets
 import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -1017,6 +1018,166 @@ def tree_bytes(path: Path, seconds: float) -> int | None:
     return total
 
 
+def _read_small_regular(path: Path, limit: int) -> bytes:
+    """A regular file's bytes without following a symlink; OSError otherwise."""
+
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(errno.EINVAL, f"{path} is not a regular file")
+        data = os.read(descriptor, limit + 1)
+    finally:
+        os.close(descriptor)
+    if len(data) > limit:
+        raise OSError(errno.EFBIG, f"{path} exceeds {limit} bytes")
+    return data
+
+
+def admin_inventory(
+    common: Path, wanted: Sequence[str], *, max_entries: int, max_depth: int, seconds: float
+) -> dict[str, object]:
+    """The private submodule repositories kept in a removed checkout's pending
+    registration (#2392 seats N6/R3), read-only and BOUNDED: the admin entry under
+    ``common``/worktrees whose gitdir names one of ``wanted``, then every module
+    repository (a directory holding HEAD and objects) under its modules/, nested ones
+    included. Never follows a symlink. Returns ``{"complete", "modules": [[name, git
+    dir]...], "reasons"}``; any error, symlink, bound or the deadline makes it
+    incomplete, with the reason named -- never a shorter list read as complete."""
+
+    deadline = time.monotonic() + seconds
+    reasons: list[str] = []
+    modules: list[list[str]] = []
+    visited = 0
+
+    def listing(directory: Path) -> list[os.DirEntry[str]] | None:
+        nonlocal visited
+        try:
+            with os.scandir(directory) as entries:
+                found = []
+                for entry in entries:
+                    visited += 1
+                    if visited > max_entries:
+                        reasons.append(f"over {max_entries} entries (at {directory})")
+                        return None
+                    found.append(entry)
+        except OSError as exc:
+            reasons.append(f"{directory}: {exc.strerror or exc}")
+            return None
+        return sorted(found, key=lambda item: item.name)
+
+    def is_directory(entry: os.DirEntry[str]) -> bool:
+        if entry.is_symlink():
+            reasons.append(f"symlink at {entry.path}: not traversed")
+            return False
+        try:
+            return entry.is_dir(follow_symlinks=False)
+        except OSError as exc:
+            reasons.append(f"{entry.path}: {exc.strerror or exc}")
+            return False
+
+    worktrees = common / "worktrees"
+    try:
+        top = os.lstat(worktrees)
+    except FileNotFoundError:
+        return {"complete": True, "modules": [], "reasons": []}  # no registrations at all
+    except OSError as exc:
+        return {"complete": False, "modules": [], "reasons": [f"{worktrees}: {exc.strerror or exc}"]}
+    if stat.S_ISLNK(top.st_mode) or not stat.S_ISDIR(top.st_mode):
+        return {"complete": False, "modules": [], "reasons": [f"{worktrees} is not a plain directory"]}
+    admin: Path | None = None
+    for entry in listing(worktrees) or []:
+        if time.monotonic() > deadline:
+            reasons.append(f"deadline of {seconds:g}s reached")
+            break
+        if not is_directory(entry):
+            continue
+        try:
+            text = _read_small_regular(Path(entry.path) / "gitdir", 64 * 1024)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            reasons.append(f"{entry.path}/gitdir: {exc.strerror or exc}")
+            continue
+        if text.decode("utf-8", "surrogateescape").strip() in wanted:
+            admin = Path(entry.path)
+            break
+    if admin is None:
+        return {"complete": not reasons, "modules": [], "reasons": reasons}
+    stack: list[tuple[Path, str, int]] = [(admin / "modules", "", 0)]
+    try:
+        root = os.lstat(admin / "modules")
+    except FileNotFoundError:
+        stack = []
+    except OSError as exc:
+        reasons.append(f"{admin / 'modules'}: {exc.strerror or exc}")
+        stack = []
+    else:
+        if stat.S_ISLNK(root.st_mode):
+            reasons.append(f"symlink at {admin / 'modules'}: not traversed")
+            stack = []
+        elif not stat.S_ISDIR(root.st_mode):
+            stack = []
+    while stack:
+        if time.monotonic() > deadline:
+            reasons.append(f"deadline of {seconds:g}s reached")
+            break
+        directory, prefix, depth = stack.pop()
+        if depth > max_depth:
+            reasons.append(f"deeper than {max_depth} levels (at {directory})")
+            continue
+        children = listing(directory)
+        if children is None:
+            continue
+        for child in reversed(children):
+            if not is_directory(child):
+                continue
+            path = Path(child.path)
+            try:
+                head = os.lstat(path / "HEAD")
+                objects = os.lstat(path / "objects")
+                repository = stat.S_ISREG(head.st_mode) and stat.S_ISDIR(objects.st_mode)
+            except FileNotFoundError:
+                repository = False
+            except OSError as exc:
+                reasons.append(f"{path}: {exc.strerror or exc}")
+                continue
+            if repository:
+                name = f"{prefix}{child.name}"
+                modules.append([name, str(path)])
+                try:
+                    nested = os.lstat(path / "modules")
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    reasons.append(f"{path / 'modules'}: {exc.strerror or exc}")
+                    continue
+                if stat.S_ISLNK(nested.st_mode):
+                    reasons.append(f"symlink at {path / 'modules'}: not traversed")
+                elif stat.S_ISDIR(nested.st_mode):
+                    stack.append((path / "modules", f"{name}/", depth + 1))
+            else:
+                stack.append((path, f"{prefix}{child.name}/", depth + 1))  # a path segment
+    modules.sort()
+    return {"complete": not reasons, "modules": modules, "reasons": reasons}
+
+
+def _op_inventory(payload: dict[str, object]) -> object:
+    from wrkslots import cli
+
+    seconds = float(payload["seconds"])  # type: ignore[arg-type]
+    try:
+        common = cli._GitVcs().common_directory(Path(str(payload["repository"])))
+    except Exception as exc:  # noqa: BLE001 -- named, never an empty inventory
+        return {"complete": False, "modules": [],
+                "reasons": [f"common directory of {payload['repository']}: {exc}"]}
+    return admin_inventory(
+        common, [str(item) for item in payload.get("wanted", []) or []],  # type: ignore[attr-defined]
+        max_entries=int(payload["max_entries"]),  # type: ignore[call-overload]
+        max_depth=int(payload["max_depth"]),  # type: ignore[call-overload]
+        seconds=seconds,
+    )
+
+
 def _op_du(payload: dict[str, object]) -> object:
     return tree_bytes(Path(str(payload["path"])), float(payload.get("seconds", 10.0)))  # type: ignore[arg-type]
 
@@ -1033,6 +1194,7 @@ _OPS: dict[str, Callable[[dict[str, object]], object]] = {
     "scan": _op_scan,
     "alive": _op_alive,
     "du": _op_du,
+    "inventory": _op_inventory,
     "sleep": _op_sleep,
 }
 

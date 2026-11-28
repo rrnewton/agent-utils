@@ -71817,53 +71817,59 @@ def _assert_unit_proof_representation(record: ActiveRecord) -> None:
         )
 
 
-def _retained_private_admin(
-    vcs: _GitVcs, repository: Path, paths: Sequence[Path]
-) -> list[tuple[str, Path]]:
+#: Bounds of the post-delete private-admin inventory (#2392 seat R3). The deadline
+#: is a wall BACKSTOP for a hung or slow filesystem on a hot host, not a budget a
+#: normal run comes near; reaching any bound makes the inventory unknown, by name.
+_ADMIN_INVENTORY_SECONDS = 60.0
+_ADMIN_INVENTORY_ENTRIES = 4096
+_ADMIN_INVENTORY_DEPTH = 16
+
+
+@dataclasses.dataclass(frozen=True)
+class _AdminInventory:
+    """The private submodule repositories of a pending registration, or why that
+    list is unknown (``complete`` False; ``reasons`` name every cause)."""
+
+    complete: bool
+    modules: tuple[tuple[str, Path], ...]
+    reasons: tuple[str, ...]
+
+
+def _retained_private_admin(repository: Path, paths: Sequence[Path]) -> _AdminInventory:
     """The private submodule repositories kept inside a removed checkout's pending
-    registration, read-only (#2392 seat N6): the admin entry whose gitdir names one of
-    ``paths``, then every module repository (a directory holding HEAD and objects) under
-    its modules/, nested ones included, as (submodule path, Git directory)."""
+    registration (#2392 seats N6/R3), read-only, in a killable child with entry,
+    depth and deadline bounds that never follows a symlink
+    (:func:`supervise.admin_inventory`). A child that fails, times out or returns
+    an incomplete walk yields an UNKNOWN inventory with its reasons, never a shorter
+    list."""
 
+    wanted = sorted({str(path.absolute() / ".git") for path in paths} | {str(path / ".git") for path in paths})
+    payload = {
+        "repository": str(repository),
+        "wanted": wanted,
+        "max_entries": _ADMIN_INVENTORY_ENTRIES,
+        "max_depth": _ADMIN_INVENTORY_DEPTH,
+        "seconds": _ADMIN_INVENTORY_SECONDS,
+    }
     try:
-        common = vcs.common_directory(repository)
-    except (Refusal, StateError, OSError):
-        return []
-    wanted = {str(path.absolute() / ".git") for path in paths} | {str(path / ".git") for path in paths}
-    admin: Path | None = None
-    try:
-        entries = sorted((common / "worktrees").iterdir())
-    except OSError:
-        return []
-    for entry in entries:
-        try:
-            text = _read_bounded_regular_file(entry / "gitdir", "worktree gitdir", 64 * 1024)
-        except (Refusal, OSError):
-            continue
-        if text.decode("utf-8", "surrogateescape").strip() in wanted:
-            admin = entry
-            break
-    if admin is None:
-        return []
-    found: list[tuple[str, Path]] = []
-
-    def visit(modules: Path, prefix: str) -> None:
-        try:
-            children = sorted(modules.iterdir())
-        except OSError:
-            return
-        for child in children:
-            if child.is_symlink() or not child.is_dir():
-                continue
-            if (child / "HEAD").is_file() and (child / "objects").is_dir():
-                name = f"{prefix}{child.name}"
-                found.append((name, child))
-                visit(child / "modules", f"{name}/")
-            else:
-                visit(child, f"{prefix}{child.name}/")  # a path segment of a submodule name
-
-    visit(admin / "modules", "")
-    return found
+        if supervise.active():
+            value = supervise.call(
+                "inventory", payload,
+                timeout=_ADMIN_INVENTORY_SECONDS + unitproof.STEP_MARGIN_SECONDS,
+                result=unitproof.REFUSED_BEFORE_PROOF,
+            )
+        else:
+            value = supervise._op_inventory(payload)
+    except (supervise.ChildError, supervise.SupervisedFailure, OSError, ValueError) as exc:
+        return _AdminInventory(False, (), (f"the inventory helper failed: {exc}",))
+    mapping = cast("Mapping[str, object]", value)
+    modules = tuple(
+        (str(name), Path(str(git_dir)))
+        for name, git_dir in cast("list[list[str]]", mapping.get("modules", []))
+    )
+    reasons = tuple(str(item) for item in cast("list[object]", mapping.get("reasons", [])))
+    complete = bool(mapping.get("complete")) and not reasons
+    return _AdminInventory(complete, modules, reasons or (() if complete else ("incomplete",)))
 
 
 def _gitlink_presence(nested: Path) -> tuple[str, Path | None]:
@@ -73142,6 +73148,7 @@ def _finish_remove_paths_in_policy(
     if missing_after_remove:
         if record.slot_type == "validate":
             submodules_pending = 0
+            inventory_unknown: list[str] = []
             for checkout in missing_after_remove:
                 _relative, repository = _stored_repository_path(config, checkout.repository)
                 if checkout.branch:
@@ -73153,14 +73160,14 @@ def _finish_remove_paths_in_policy(
                         file=sys.stderr,
                     )
                 if unit_proof_mode:
-                    # #2392 seat N6: after the delete the worktree is gone, so the
+                    # #2392 seats N6/R3: after the delete the worktree is gone, so the
                     # private submodule admin is re-read from the retained
-                    # registration itself (read-only) and reported the same way.
+                    # registration itself (read-only, bounded, in a child) and
+                    # reported the same way; an unknown inventory is named.
                     _moved, moved_path = _checkout_at_slot(config, record, checkout, fenced_slot)
                     canonical = _stored_path(config, checkout.path, "checkout path")
-                    for relative, git_dir in _retained_private_admin(
-                        vcs, repository, (moved_path, canonical)
-                    ):
+                    inventory = _retained_private_admin(repository, (moved_path, canonical))
+                    for relative, git_dir in inventory.modules:
                         submodules_pending += 1
                         print(
                             f"wrkslots: submodule-admin-pending: {git_dir} "
@@ -73169,8 +73176,29 @@ def _finish_remove_paths_in_policy(
                             f"validate slot {record.slot}; nothing deleted, no git command)",
                             file=sys.stderr,
                         )
-            if unit_proof_mode and finish.private_cleanup is not None and finish.private_cleanup.unit_proof:
-                finish.private_cleanup.unit_proof_report["submodules_pending"] = submodules_pending
+                    if not inventory.complete:
+                        inventory_unknown.extend(inventory.reasons)
+                        print(
+                            f"wrkslots: submodule-admin-inventory=unknown: checkout "
+                            f"{checkout.name} of validate slot {record.slot}: "
+                            + "; ".join(inventory.reasons)
+                            + " (the pending registration and everything in it are kept; "
+                            "nothing deleted, no git command)",
+                            file=sys.stderr,
+                        )
+            if unit_proof_mode:
+                pending_text = "unknown" if inventory_unknown else str(submodules_pending)
+                print(
+                    f"wrkslots: submodules-pending={pending_text} (validate slot {record.slot})",
+                    file=sys.stderr,
+                )
+                if finish.private_cleanup is not None and finish.private_cleanup.unit_proof:
+                    report = finish.private_cleanup.unit_proof_report
+                    report["submodules_pending"] = (
+                        "unknown" if inventory_unknown else submodules_pending
+                    )
+                    if inventory_unknown:
+                        report["submodules_inventory_unknown"] = list(inventory_unknown)
         removed.update(item.name for item in missing_after_remove)
         journal["removed"] = sorted(removed)
         _write_journal(config, journal, journal_path=journal_path)
