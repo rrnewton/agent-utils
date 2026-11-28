@@ -6,8 +6,9 @@ procfs, a mount-table read, ``umount`` or ``btrfs subvolume delete`` can
 block in the kernel (a task in uninterruptible sleep, a mount operation
 holding the namespace lock), and a blocked call cannot be interrupted from
 the same process. So while a :func:`scope` is active, each such step runs in
-a CHILD process and the parent only waits on that child's pipes with
-``poll()`` against a monotonic deadline:
+a CHILD process. Creating the child (fork/exec) is the one synchronous step;
+every wait after it -- feeding the child its input, reading its output,
+waiting for its exit -- goes through ``poll()`` against a monotonic deadline:
 
 - the child's first output line is its own pid, start time (clock ticks
   since boot) and boot id, so the parent never reads ``/proc`` about it;
@@ -24,7 +25,14 @@ a CHILD process and the parent only waits on that child's pipes with
 - after an abandonment the scope is TAINTED: every later supervised call
   in it refuses at once (:class:`Tainted`) without spawning, so no further
   mount or mount-table call follows a helper that may hold the mount
-  namespace's lock.
+  namespace's lock;
+- results are framed ("len N") and bounded apart from the framing; a result
+  over its bound or cut short is :class:`SupervisedIncomplete`, never a
+  shorter result;
+- a MUTATING helper is recorded by the transaction's :data:`LAUNCH_RECORDER`
+  before it is spawned (or not spawned: :class:`NotRecorded`), so after any
+  crash it is either recorded or never ran; recovery then checks its wrapper
+  AND its worker (:func:`helpers_alive`).
 
 The bound is a bound on when the COMMAND returns, not on how long an
 abandoned child lives. What the parent still does itself is named in the

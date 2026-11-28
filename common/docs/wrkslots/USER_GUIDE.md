@@ -1186,26 +1186,39 @@ removes a validate slot on a worktrees-image bind with no process census, and th
 within a fixed bound whatever the kernel does. Every step that can block in the kernel (the kill
 and its wait, each privileged `umount`/`mount`/`btrfs` helper, the namespace pass, every read of
 this process's mount table, and in recovery the process census and the check described below)
-runs in a child process. The command waits for it only with `poll()` against the step's deadline;
-at the deadline it sends SIGTERM, then SIGKILL, waits a fixed 2-second grace, and then ABANDONS a
-child it could not reap (one in uninterruptible sleep), reporting it by pid and start time. A
+runs in a child process. Creating the child is the one synchronous step; every wait after it,
+feeding the child its input included, goes through `poll()` against the step's deadline. At the
+deadline it sends SIGTERM, then SIGKILL, waits a fixed 2-second grace, and then ABANDONS a child
+it could not reap (one in uninterruptible sleep), reporting it by pid and start time. A
 privileged helper that times out is always treated as abandoned, since its root command can
 outlive `sudo`. After an abandonment the command makes no further mount or mount-table call, so
 the bind state is left unknown, and it refuses by name with nothing deleted on incomplete
-evidence. The bound is on the command's return, not on how long an abandoned helper lives. The
+evidence. A result is framed and bounded; one over its bound or cut short is refused as
+incomplete evidence, never read as a shorter result. A helper that can change state (a privileged
+`mount`, `umount` or `btrfs subvolume delete`) is written into the finish journal BEFORE it starts
+(`x.removal_policy.abandoned`, state `launched`: its command line, boot id and time), dropped
+when it ends, and marked `abandoned` with its wrapper's pid and start time when it times out; if
+that record cannot be written, the helper is not started. The bound is on the command's return, not on how long an abandoned helper lives. The
 step bounds are listed below; the command's total is their sum plus 2.5 seconds per helper.
 
 What the command still does itself, and can therefore be held by: the registry and control-file
 I/O (journal, events, hold) and the preflight every removal runs (owner liveness reads, bounded
 Git subprocesses). A hung control filesystem blocks every wrkslots command the same way.
 
-**Admission.** Before anything is killed or sealed, the row must be a Git validate row on a
-worktrees-image bind with its bind record: not Eden, not a per-slot disk image, not the direct
-layout. Every initialized submodule must keep its Git directory inside the superproject worktree's
-own Git directory (Git's default for a linked worktree, `.git/worktrees/ID/modules/NAME`). Any
-other row refuses `slot-not-unit-proof-placed` with nothing killed, sealed or fenced. That
-includes a submodule that is a linked worktree of another repository (shared admin) and one whose
-repository sits inside the checkout. The delete step checks the same again.
+**Admission.** Before any target is sealed, killed, held or fenced (the batch writes its own
+empty seal journal first), the row must be a Git validate row on a worktrees-image bind with its
+bind record: not Eden, not a per-slot disk image, not the direct layout. The bind's identity
+must be consistent (the record names one subvolume directly under the image root, and a live
+bind shows exactly that subvolume), and no checkout may carry an operator's Git lock. Every
+gitlink in the checkout's index is classified: an absent or empty directory (an uninitialized
+submodule) passes, and so does one whose Git directory lies inside the superproject worktree's
+own Git directory (Git's default for a linked worktree, `.git/worktrees/ID/modules/NAME`, nested
+ones too). Anything else refuses `slot-not-unit-proof-placed` by name: a linked worktree of
+another repository (shared admin), a repository inside the checkout, and anything that cannot
+be classified (a `.git` that is unreadable, malformed or points nowhere, or files with no
+`.git`). The delete step checks the same again. What needs the bind down (content beneath it,
+the unmount's `EBUSY`, another namespace's mount) can only refuse there, after the kill and the
+fence, which is then rolled back.
 
 1. **Kill.** `cgroup.kill` on the validation's slice `validate-SLOT.slice`, then a wait driven by
    `cgroup.events`, at most 60 seconds, for it to empty. Removal of the cgroup counts as empty.
@@ -1259,10 +1272,13 @@ namespace pass, no fallback); any other finish of it refuses by name, and so doe
 wrkslots, whose `recover` refuses the held slot. The journal also records the bare host directory
 the fence saw beneath the bind (`x.removal_policy.fenced_underlay`). After a crash between the
 subvolume delete and the removal of that empty directory, recovery removes it only when it is
-exactly that directory, then completes. It records any helper an attempt abandoned
-(`x.removal_policy.abandoned`, pid, start time and boot id). Recovery first checks, in a child,
-whether each one still runs, and refuses `helper-still-running` while one does. Once they have
-exited it re-derives the state: the bind is re-established where the subvolume still exists. A
+exactly that directory, then completes, reporting each private submodule Git directory again
+from the retained registration. Recovery first checks, in a child, whether each recorded helper
+(launched or abandoned) still runs: its wrapper by pid and start time, and any process running
+its recorded command line (the root command can outlive `sudo`). An unknown boot id or unreadable
+evidence counts as still running. While one does, recovery refuses `helper-still-running` and
+does nothing else (no restoration, no mount call). Once they have exited it clears the record
+and re-derives the state: the bind is re-established where the subvolume still exists. A
 recovery that used `--accept-unreadable-namespace` prints what it accepted
 (`unit-proof-recovery ... accepted=...`) on success and on refusal. The hold is released only under the
 registry locks, at the end of the command that completed the teardown, or of the one that ran
