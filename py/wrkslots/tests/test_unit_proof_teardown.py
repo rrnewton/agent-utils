@@ -1660,6 +1660,7 @@ def test_b3_the_fence_records_the_host_directory_beneath_the_bind(
         worktreesimage, "load_bind_records",
         lambda *_a: {"val1": worktreesimage.BindRecord("val1")},
     )
+    monkeypatch.setattr(wrkslots, "_unit_proof_subvolume_identity", lambda *_a: ("0:83", "/val1"))
     monkeypatch.setattr(worktreesimage, "image_mount_dir", lambda *_a: tmp_path)
     monkeypatch.setattr(wrkslots, "_refresh_owned_mounts", lambda *_a: None)
     monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
@@ -1815,42 +1816,102 @@ def test_b6_an_unkillable_child_is_abandoned_by_pid_and_start_and_taints_the_sco
             _reap_literal(helper.pid)
 
 
-def test_b6_a_privileged_command_that_times_out_is_always_abandoned() -> None:
-    """An exec child (the sudo -n helper form) that times out is tracked as abandoned
-    even when it was reaped: the root command it ran can outlive sudo."""
+class _Recorder:
+    """An in-memory LaunchRecorder: the transitions a journal would record."""
 
+    def __init__(self, fail: bool = False) -> None:
+        self.events: list[tuple[str, dict[str, object]]] = []
+        self.fail = fail
+
+    def launched(self, entry: dict[str, object]) -> None:
+        if self.fail:
+            raise OSError("journal write failed")
+        self.events.append(("launched", dict(entry)))
+
+    def finished(self, entry: dict[str, object]) -> None:
+        self.events.append(("finished", dict(entry)))
+
+    def abandoned(self, entry: dict[str, object], pid: int, start: int) -> None:
+        self.events.append(("abandoned", {**entry, "pid": pid, "start": start}))
+
+
+def test_b6_a_privileged_command_that_times_out_is_always_abandoned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exec child (the sudo -n helper form) that times out is tracked as abandoned
+    even when it was reaped (its root command can outlive sudo); a MUTATING one is
+    recorded BEFORE it is spawned and marked abandoned with the wrapper's identity
+    (seat N2); without a recorder, or when the record cannot be written, it is never
+    spawned (NotRecorded)."""
+
+    spawned: list[object] = []
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(
+        subprocess, "Popen",
+        lambda *a, **k: spawned.append(a) or real_popen(*a, **k),  # type: ignore[func-returns-value]
+    )
     with supervise.scope():
-        with pytest.raises(supervise.Abandoned) as caught:
-            supervise.run_command(["sleep", "600"], op="delete", timeout=0.3, result="delete-timeout")
+        with pytest.raises(supervise.NotRecorded, match="no journal is open"):
+            supervise.run_command(["sleep", "600"], op="delete", timeout=5, result="delete-timeout")
+        token = supervise.LAUNCH_RECORDER.set(_Recorder(fail=True))
+        try:
+            with pytest.raises(supervise.NotRecorded, match="could not be recorded"):
+                supervise.run_command(["sleep", "600"], op="delete", timeout=5, result="delete-timeout")
+        finally:
+            supervise.LAUNCH_RECORDER.reset(token)
+        assert spawned == []  # recorded, or never ran
+        recorder = _Recorder()
+        token = supervise.LAUNCH_RECORDER.set(recorder)
+        try:
+            with pytest.raises(supervise.Abandoned) as caught:
+                supervise.run_command(
+                    ["sleep", "600"],
+                    op="delete", timeout=0.3, result="delete-timeout",
+                )
+        finally:
+            supervise.LAUNCH_RECORDER.reset(token)
         helper = caught.value.helper
         try:
             assert helper.op == "delete" and helper.result == "delete-timeout"
-            assert "may still be running, so it is tracked as abandoned" in str(caught.value) or (
-                "not reaped" in str(caught.value)
-            )
+            assert [kind for kind, _ in recorder.events] == ["launched", "abandoned"]
+            launched, abandoned = recorder.events[0][1], recorder.events[1][1]
+            assert launched["state"] == "launched" and launched["argv"] == ["sleep", "600"]
+            assert abandoned["pid"] == helper.pid and abandoned["start"] == helper.start
             with pytest.raises(supervise.Tainted):
-                supervise.run_command(["true"], op="mount", timeout=5, result="unmount-timeout")
+                supervise.run_command(["true"], op="qgroup", timeout=5, result="unmount-timeout")
         finally:
             _reap_literal(helper.pid)
-    with supervise.scope():  # a new command starts untainted
-        done = supervise.run_command(["echo", "ok"], op="mount", timeout=30, result="unmount-timeout")
+    with supervise.scope():  # a new command starts untainted; a read-only helper needs no record
+        done = supervise.run_command(["echo", "ok"], op="qgroup", timeout=30, result="unmount-timeout")
         assert done.returncode == 0 and done.stdout.strip() == "ok"
 
 
-def test_b6_the_alive_check_is_same_boot_same_pid_same_start() -> None:
-    sleeper = subprocess.Popen(["sleep", "600"])
+def test_b6_the_alive_check_is_same_boot_and_wrapper_or_worker(tmp_path: Path) -> None:
+    """seat N1: alive when the wrapper (pid + start) lives OR any process runs the recorded
+    privileged argv (the worker outliving its sudo wrapper); gone only on positive
+    evidence; an unknown boot id is indeterminate, never "another boot"."""
+
+    argv = ["sleep", "3600.4747"]
+    sleeper = subprocess.Popen(argv)
     try:
         start = _start_ticks(sleeper.pid)
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+        def item(**fields: object) -> dict[str, object]:
+            return {"op": "delete", "argv": argv, "boot_id": boot, "at": "t", "state": "abandoned",
+                    "pid": sleeper.pid, "start": start, **fields}
+
         with supervise.scope():
-            alive = supervise.helpers_alive(
+            states = supervise.helpers_alive(
                 [
-                    {"op": "delete", "pid": sleeper.pid, "start": start, "boot_id": boot, "at": "t"},
-                    {"op": "delete", "pid": sleeper.pid, "start": start + 1, "boot_id": boot, "at": "t"},
-                    {"op": "delete", "pid": sleeper.pid, "start": start, "boot_id": "other", "at": "t"},
+                    item(),                                            # the wrapper itself
+                    item(pid=2_147_483_000, start=1),                  # wrapper gone, worker lives
+                    item(pid=2_147_483_000, start=1, argv=["sleep", "3600.9191"]),  # neither
+                    item(boot_id="another-boot"),                      # known other boot
+                    item(boot_id=""),                                  # unknown boot
                 ]
             )
-        assert alive == [True, False, False]
+        assert states == ["alive", "alive", "gone", "gone", "indeterminate"]
     finally:
         sleeper.kill()
         sleeper.wait()
@@ -1885,11 +1946,12 @@ def test_b6_recovery_refuses_while_an_abandoned_helper_runs_and_rederives_after(
     record is cleared and recovery goes on (here to the placement refusal)."""
 
     project, _repository, journal_path, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
-    sleeper = subprocess.Popen(["sleep", "600"])
+    sleeper = subprocess.Popen(["sleep", "3600.5151"])  # a unique worker command line
     try:
         config = wrkslots._load_config(str(project), "testhost")
         helper = {
-            "op": "delete", "pid": sleeper.pid, "start": _start_ticks(sleeper.pid),
+            "op": "delete", "argv": ["sleep", "3600.5151"], "state": "abandoned",
+            "pid": sleeper.pid, "start": _start_ticks(sleeper.pid),
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             "at": "2026-11-28T11:00:00Z",
         }
@@ -1903,7 +1965,8 @@ def test_b6_recovery_refuses_while_an_abandoned_helper_runs_and_rederives_after(
                 "--coordinator-pid", str(os.getpid())]
         assert wrkslots.main(argv) != 0
         output = capsys.readouterr()
-        assert f"helper-still-running: delete:{sleeper.pid}" in output.err
+        assert "helper-still-running: delete sleep 3600.5151" in output.err
+        assert f"(wrapper pid {sleeper.pid}, abandoned): alive" in output.err
         assert cast("dict[str, object]", _policy(journal_path))["abandoned"] == [helper]
         assert _held(project)
     finally:
@@ -1995,6 +2058,7 @@ def test_preflight_refuses_an_unplaced_row_before_the_kill_the_seal_and_the_hold
     monkeypatch.setattr(
         worktreesimage, "load_bind_records", lambda *_a: {"val1": worktreesimage.BindRecord("val1")}
     )
+    monkeypatch.setattr(wrkslots, "_unit_proof_subvolume_identity", lambda *_a: ("0:83", "/val1"))
     monkeypatch.setattr(
         wrkslots, "_unit_proof_submodules",
         lambda _v, _p: ([], ["submodule mod keeps its repository inside the checkout (x)"]),
@@ -2280,6 +2344,7 @@ def test_n5_admission_refuses_an_unclassifiable_submodule_before_any_kill(
     monkeypatch.setattr(
         worktreesimage, "load_bind_records", lambda *_a: {"val1": worktreesimage.BindRecord("val1")}
     )
+    monkeypatch.setattr(wrkslots, "_unit_proof_subvolume_identity", lambda *_a: ("0:83", "/val1"))
     _in_process_recovery_stubs(monkeypatch)
     code = wrkslots.main(
         ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
@@ -2360,3 +2425,248 @@ def test_n6_post_delete_recovery_reports_the_private_admin_from_the_retained_reg
     assert size.isdigit() and int(size) > 0
     assert "(submodule mod, inside the pending registration of checkout" in output.err
     assert (admin_module / "HEAD").is_file()  # kept
+
+
+# ------------------------------------------------ #2392 seat N1 / N2: recorded helpers
+
+
+def _boot() -> str:
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def _record_helper(project: Path, journal_path: Path, entry: dict[str, object]) -> None:
+    config = wrkslots._load_config(str(project), "testhost")
+    journal = cast("dict[str, object]", json.loads(journal_path.read_text(encoding="utf-8")))
+    wrkslots._write_journal(
+        config, wrkslots._with_removal_policy_member(journal, "abandoned", [entry]),
+        journal_path=journal_path, helpers_authoritative=True,
+    )
+
+
+def _trap_after_the_helper_check(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every restoration, seal recovery, mount call or mount-table read made AFTER
+    recovery's helper check ran."""
+
+    after: list[str] = []
+    checked = {"yes": False}
+    real_check = supervise.helpers_alive
+
+    def check(helpers: object) -> list[str]:
+        result = real_check(helpers)  # type: ignore[arg-type]
+        checked["yes"] = True
+        return result
+
+    def trap(name: str, real: object) -> object:
+        def wrapped(*args: object, **kwargs: object) -> object:
+            if checked["yes"]:
+                after.append(name)
+            return real(*args, **kwargs)  # type: ignore[operator]
+
+        return wrapped
+
+    monkeypatch.setattr(supervise, "helpers_alive", check)
+    for module, name in (
+        (wrkslots, "_restore_interrupted_private_finish_after_refusal"),
+        (wrkslots, "_recover_validate_batch_seal_journal"),
+        (wrkslots, "_refresh_owned_mounts"),
+        (worktreesimage, "_run"),
+        (slotimage, "mount_table"),
+        (supervise, "read_self_mountinfo"),
+    ):
+        monkeypatch.setattr(module, name, trap(name, getattr(module, name)))
+    return after
+
+
+def test_n1_a_live_worker_whose_wrapper_exited_blocks_recovery_with_nothing_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real entry (recover): the journal records an abandoned privileged helper whose sudo
+    wrapper is gone but whose worker (a process running the recorded argv) lives. Recovery
+    refuses helper-still-running, and after its check makes NO restoration, seal recovery,
+    mount call or mount-table read; journal and hold stay. Once the worker exits, recovery
+    clears the record and goes on."""
+
+    project, _repository, journal_path, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    worker = subprocess.Popen(["sleep", "3600.6161"])
+    try:
+        _record_helper(project, journal_path, {
+            "op": "mount", "argv": ["sleep", "3600.6161"], "boot_id": _boot(),
+            "at": "2026-11-28T12:00:00Z", "state": "abandoned", "pid": 2_147_483_000, "start": 1,
+        })
+        _in_process_recovery_stubs(monkeypatch)
+        after = _trap_after_the_helper_check(monkeypatch)
+        argv = ["--project-root", str(project), "recover", "--coordinator-authorized",
+                "--coordinator-pid", str(os.getpid())]
+        assert wrkslots.main(argv) != 0
+        output = capsys.readouterr()
+        assert "helper-still-running: mount sleep 3600.6161 (wrapper pid 2147483000, abandoned): alive" in output.err
+        assert after == []  # nothing at all after the check
+        assert cast("dict[str, object]", _policy(journal_path))["abandoned"]
+        assert _held(project)
+    finally:
+        worker.kill()
+        worker.wait()
+    monkeypatch.undo()
+    _in_process_recovery_stubs(monkeypatch)
+    assert wrkslots.main(argv) != 0
+    output = capsys.readouterr()
+    assert "have exited; recovery re-derives the bind and subvolume state" in output.err
+    assert "slot-not-unit-proof-placed" in output.err  # it went on
+
+
+def test_n1_an_unknown_boot_id_never_proves_a_helper_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project, _repository, journal_path, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    _record_helper(project, journal_path, {
+        "op": "delete", "argv": ["btrfs", "subvolume", "delete", "/nowhere"], "boot_id": "",
+        "at": "2026-11-28T12:00:00Z", "state": "launched",
+    })
+    _in_process_recovery_stubs(monkeypatch)
+    assert wrkslots.main(["--project-root", str(project), "recover", "--coordinator-authorized",
+                          "--coordinator-pid", str(os.getpid())]) != 0
+    assert "launched): indeterminate" in capsys.readouterr().err
+
+
+def test_n2_a_mount_helper_that_hangs_is_journaled_before_it_runs_and_blocks_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real entry (recover) through the REAL supervisor and the REAL journal recorder: the
+    recovery's fence rollback relocates the bind, whose privileged mount helper hangs and
+    cannot be killed. The helper was recorded in the journal BEFORE it was spawned
+    (launched), and is marked abandoned with its wrapper pid and start; the refusal names
+    unmount-timeout. The next recover refuses while the helper runs, and goes on after it
+    exits. A read-only helper's abandonment, by contrast, persists nothing."""
+
+    project, _repository, journal_path, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    fenced = next(t.control_directory(project).parent.glob("**/.val1.fenced.*"))
+    _in_process_recovery_stubs(monkeypatch)
+
+    class Census:
+        def assert_slot_unused(self, *_a: object, **_k: object) -> None:
+            raise wrkslots.Refusal("live process 4242 uses the slot")
+
+    monkeypatch.setattr(wrkslots, "_capture_process_path_census", lambda *_a, **_k: Census())
+    monkeypatch.setattr(
+        wrkslots, "_worktrees_bind_slot", lambda _c, path: "val1" if Path(path) == fenced else None
+    )
+    monkeypatch.setattr(worktreesimage, "image_mount_dir", lambda *_a: tmp_path)
+    monkeypatch.setattr(os, "killpg", lambda *_a: None)  # the helper cannot be killed
+
+    def run(argv: list[str], *, sudo: bool = False, timeout: float | None = None) -> object:
+        # The privileged mount, as worktreesimage._run would supervise it, but hanging.
+        return supervise.run_command(
+            ["sleep", "3600.7171"], op="mount", timeout=0.3, result="unmount-timeout"
+        )
+
+    def relocate(*_a: object, once: bool = False, **_k: object) -> None:
+        worktreesimage._run(["mount", "--bind", "src", "dst"], sudo=True)
+
+    monkeypatch.setattr(worktreesimage, "_run", run)
+    monkeypatch.setattr(worktreesimage, "relocate_bind", relocate)
+    argv = ["--project-root", str(project), "recover", "--coordinator-authorized",
+            "--coordinator-pid", str(os.getpid())]
+    assert wrkslots.main(argv) != 0
+    output = capsys.readouterr()
+    assert "unmount-timeout: " in output.err and "abandoned=mount:" in output.err
+    (entry,) = cast("list[dict[str, object]]", cast("dict[str, object]", _policy(journal_path))["abandoned"])
+    pid = cast(int, entry["pid"])
+    try:
+        assert entry["op"] == "mount" and entry["state"] == "abandoned"
+        assert entry["argv"] == ["sleep", "3600.7171"] and entry["boot_id"] == _boot()
+        assert entry["start"] == _start_ticks(pid)
+        monkeypatch.undo()
+        _in_process_recovery_stubs(monkeypatch)
+        assert wrkslots.main(argv) != 0
+        assert "helper-still-running: mount sleep 3600.7171" in capsys.readouterr().err
+    finally:
+        _reap_literal(pid)
+    assert wrkslots.main(argv) != 0
+    assert "have exited; recovery re-derives" in capsys.readouterr().err
+
+    # A read-only helper (the mount-table read) that hangs: tainted and named, nothing recorded.
+    recorder = _Recorder()
+    monkeypatch.setattr(
+        supervise, "IN_PROCESS", contextvars.ContextVar("wrkslots_supervise_in_process", default=False)
+    )
+    monkeypatch.setattr(os, "killpg", lambda *_a: None)
+    real_call = supervise.call
+
+    def hanging(op: str, payload: object, **kwargs: object) -> object:
+        if op == "mountinfo":
+            return real_call("sleep", {"seconds": 600}, **kwargs)  # type: ignore[arg-type]
+        return real_call(op, payload, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(supervise, "call", hanging)
+    monkeypatch.setattr(supervise, "MOUNTINFO_SECONDS", 0.3)
+    with supervise.scope():
+        token = supervise.LAUNCH_RECORDER.set(recorder)
+        try:
+            with pytest.raises(supervise.Abandoned) as caught:
+                supervise.read_self_mountinfo(1 << 20)
+        finally:
+            supervise.LAUNCH_RECORDER.reset(token)
+            _reap_literal(caught.value.helper.pid)
+    assert recorder.events == []
+
+
+def test_n2_a_launched_helper_left_by_a_crashed_parent_blocks_recovery_until_it_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A parent killed right after spawning a mutating helper leaves only its "launched"
+    entry (no wrapper identity yet): recovery finds the worker by its recorded argv and
+    refuses until it exits."""
+
+    project, _repository, journal_path, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    worker = subprocess.Popen(["sleep", "3600.8181"])
+    try:
+        _record_helper(project, journal_path, {
+            "op": "delete", "argv": ["sleep", "3600.8181"], "boot_id": _boot(),
+            "at": "2026-11-28T12:00:00Z", "state": "launched",
+        })
+        _in_process_recovery_stubs(monkeypatch)
+        argv = ["--project-root", str(project), "recover", "--coordinator-authorized",
+                "--coordinator-pid", str(os.getpid())]
+        assert wrkslots.main(argv) != 0
+        assert "(wrapper pid -, launched): alive" in capsys.readouterr().err
+    finally:
+        worker.kill()
+        worker.wait()
+    assert wrkslots.main(argv) != 0
+    assert "have exited" in capsys.readouterr().err
+
+
+def test_b_admission_refuses_an_inconsistent_bind_or_a_locked_checkout_before_any_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cover point (b): admission also refuses, before any target is killed, held or
+    fenced, a bind whose identity is inconsistent and a checkout an operator locked in
+    Git (both were refused only in the delete step before)."""
+
+    project, repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    config = wrkslots._load_config(str(project), "testhost")
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    checkout = next(path for path in [canonical, *canonical.iterdir()] if (path / ".git").is_file())
+    killed: list[str] = []
+    monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", lambda slot, *_a, **_k: killed.append(slot))
+    monkeypatch.setattr(
+        wrkslots, "_worktrees_bind_slot", lambda _c, path: "val1" if Path(path) == canonical else None
+    )
+    monkeypatch.setattr(
+        worktreesimage, "load_bind_records", lambda *_a: {"val1": worktreesimage.BindRecord("val1")}
+    )
+    _in_process_recovery_stubs(monkeypatch)
+    argv = ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
+            "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+            "--expected-generation", "1"]
+    monkeypatch.setattr(wrkslots, "_unit_proof_subvolume_identity", lambda *_a: None)
+    assert wrkslots.main(argv) != 0
+    assert "has no consistent mount identity" in capsys.readouterr().err
+    monkeypatch.setattr(wrkslots, "_unit_proof_subvolume_identity", lambda *_a: ("0:83", "/val1"))
+    t.git(repository, "worktree", "lock", "--reason", "operator keeps it", str(checkout))
+    assert wrkslots.main(argv) != 0
+    assert "is locked in repository" in capsys.readouterr().err
+    assert killed == []
+    assert not list(t.control_directory(project).glob("FINISH.*")) and not _held(project)

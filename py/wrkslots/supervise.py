@@ -49,6 +49,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Protocol
 
 #: Wait after SIGKILL for the child to be reaped before it is abandoned.
 GRACE_SECONDS = 2.0
@@ -65,6 +66,21 @@ _STDERR_LIMIT = 64 * 1024
 MOUNTINFO_SECONDS = 10.0
 #: Bound on one check of whether abandoned helpers still run.
 CHECK_SECONDS = 10.0
+
+#: Every operation name a supervised helper can carry: the ONE vocabulary the
+#: finish journal's x.removal_policy.abandoned validator also uses (#2392 N2).
+#: Privileged exec helpers (worktreesimage._supervised_operation) ...
+EXEC_OPERATIONS = frozenset({"unmount", "mount", "delete", "qgroup", "helper"})
+#: ... and supervised functions (call ops; "sleep", "stall" and "bytes" exist
+#: for the supervisor's own tests).
+CALL_OPERATIONS = frozenset(
+    {"kill", "scan", "mountinfo", "census", "alive", "du", "sleep", "stall", "bytes"}
+)
+OPERATIONS = EXEC_OPERATIONS | CALL_OPERATIONS
+#: Helpers that can change state. Each is recorded durably BEFORE it is spawned
+#: (state "launched"), so a helper is either recorded or never ran (#2392 N2);
+#: the read-only ones (and the idempotent kill) only taint the scope.
+MUTATING_OPERATIONS = frozenset({"unmount", "mount", "delete", "helper"})
 
 _PACKAGE_PARENT = str(Path(__file__).resolve().parent.parent)
 _BOOT = (
@@ -200,6 +216,39 @@ _STEP: contextvars.ContextVar[_Step | None] = contextvars.ContextVar(
 IN_PROCESS: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "wrkslots_supervise_in_process", default=False
 )
+class LaunchRecorder(Protocol):
+    """Where a mutating helper is recorded before it runs (the finish journal)."""
+
+    def launched(self, entry: dict[str, object]) -> None:
+        """Record ``entry`` (state "launched") durably; raising refuses the spawn."""
+
+    def finished(self, entry: dict[str, object]) -> None:
+        """The helper ended normally: drop its entry (a failure keeps it: stricter)."""
+
+    def abandoned(self, entry: dict[str, object], pid: int, start: int) -> None:
+        """The helper timed out: mark its entry abandoned with the wrapper's identity."""
+
+
+#: The recorder of the current unit-proof transaction (set while its journal exists).
+LAUNCH_RECORDER: contextvars.ContextVar[LaunchRecorder | None] = contextvars.ContextVar(
+    "wrkslots_supervise_launch_recorder", default=None
+)
+
+
+class NotRecorded(SupervisedFailure):
+    """A mutating helper could not be recorded before it was spawned, so it was not
+    spawned (#2392 seat N2: recorded, or never ran)."""
+
+    def __init__(self, op: str, result: str, detail: str) -> None:
+        super().__init__(detail)
+        self.op = op
+        self.result = result
+        self.detail = detail
+
+    def __str__(self) -> str:
+        return self.detail
+
+
 #: Children this process abandoned; kept referenced so nothing tries to reap them.
 _ABANDONED_PROCESSES: list[subprocess.Popen[bytes]] = []
 
@@ -456,11 +505,44 @@ def _unframe(op: str, result: str, raw: bytes) -> bytes:
 def run_command(
     argv: Sequence[str], *, op: str, timeout: float, result: str
 ) -> subprocess.CompletedProcess[str]:
-    """Run ``argv`` (typically ``sudo -n ...``) as a supervised exec child."""
+    """Run ``argv`` (typically ``sudo -n ...``) as a supervised exec child.
 
-    returncode, stdout, stderr, _identity = _spawn(
-        "exec", op, ["--", *argv], b"", timeout=timeout, result=result, always_abandon=True
-    )
+    A MUTATING helper is first recorded by the current LAUNCH_RECORDER (state
+    "launched": op, the privileged argv without sudo, boot id, time); if that
+    record cannot be written, or there is no recorder, it is NOT spawned
+    (NotRecorded). It is dropped when the helper ends normally and marked
+    abandoned, with the wrapper's pid and start, when it times out.
+    """
+
+    scope_state = _SCOPE.get()
+    if scope_state is not None and scope_state.abandoned:
+        raise Tainted(op, scope_state.abandoned[0])
+    entry: dict[str, object] | None = None
+    recorder = LAUNCH_RECORDER.get()
+    if scope_state is not None and op in MUTATING_OPERATIONS:
+        privileged = list(argv[2:]) if list(argv[:2]) == ["sudo", "-n"] else list(argv)
+        entry = {"op": op, "argv": privileged, "boot_id": scope_state.boot_id,
+                 "at": _utc_now(), "state": "launched"}
+        if recorder is None:
+            raise NotRecorded(op, result, f"{op} was not started: no journal is open to record it in")
+        try:
+            recorder.launched(entry)
+        except Exception as exc:  # noqa: BLE001 -- any failure: never spawned
+            raise NotRecorded(
+                op, result, f"{op} was not started: its launch could not be recorded ({exc})"
+            ) from exc
+    try:
+        returncode, stdout, stderr, _identity = _spawn(
+            "exec", op, ["--", *argv], b"", timeout=timeout, result=result, always_abandon=True
+        )
+    except Abandoned as exc:
+        if entry is not None and recorder is not None:
+            with contextlib.suppress(Exception):  # failing, the "launched" entry stays
+                recorder.abandoned(entry, exc.helper.pid, exc.helper.start)
+        raise
+    if entry is not None and recorder is not None:
+        with contextlib.suppress(Exception):  # failing, the entry stays: stricter
+            recorder.finished(entry)
     return subprocess.CompletedProcess(
         list(argv), returncode,
         stdout.decode("utf-8", "surrogateescape"), stderr.decode("utf-8", "surrogateescape"),
@@ -516,12 +598,18 @@ def read_self_mountinfo(limit: int) -> str:
     return text
 
 
-def helpers_alive(helpers: Sequence[Mapping[str, object]]) -> list[bool]:
-    """Whether each recorded abandoned helper still runs (same boot, same pid and start)."""
+def helpers_alive(helpers: Sequence[Mapping[str, object]]) -> list[str]:
+    """For each recorded helper: "alive", "gone" or "indeterminate" (#2392 seat N1).
 
-    value = call("alive", {"items": list(helpers)}, timeout=CHECK_SECONDS, result="check")
+    Gone only on positive evidence: a known different boot, or (same boot) no live
+    wrapper with the recorded pid and start AND no process whose command line is the
+    recorded privileged argv (with or without its sudo wrapper), in one complete
+    pass. An unknown boot id or any unreadable evidence is indeterminate.
+    """
+
+    value = call("alive", {"items": list(helpers)}, timeout=CHECK_SECONDS, result="alive")
     assert isinstance(value, list)
-    return [bool(item) for item in value]
+    return [str(item) for item in value]
 
 
 # ------------------------------------------------------------------ child side
@@ -557,31 +645,74 @@ def _op_scan(payload: dict[str, object]) -> object:
     return dataclasses.asdict(scan)
 
 
-def _op_alive(payload: dict[str, object]) -> object:
-    current = _boot_id()
-    alive: list[bool] = []
-    for item in payload.get("items", []) or []:  # type: ignore[attr-defined]
-        assert isinstance(item, Mapping)
-        if str(item.get("boot_id", "")) != current:
-            alive.append(False)  # another boot: certainly gone
+def _proc_command_lines() -> tuple[set[tuple[str, ...]], int]:
+    """Every live process's argv in one pass over /proc, and how many could not be read."""
+
+    seen: set[tuple[str, ...]] = set()
+    unreadable = 0
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
             continue
         try:
-            text = Path(f"/proc/{int(item['pid'])}/stat").read_text(
-                encoding="ascii", errors="replace"
-            )
-        except FileNotFoundError:
-            alive.append(False)
+            with open(f"/proc/{entry.name}/cmdline", "rb") as handle:
+                raw = handle.read(1 << 16)
+        except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError:
-            alive.append(True)  # unreadable: fail closed
+            unreadable += 1
             continue
-        fields = text.rsplit(")", 1)[1].split()
-        start = int(item.get("start", 0))
-        if fields[0] == "Z":
-            alive.append(False)  # exited, waiting to be reaped: can do nothing
+        if raw:
+            seen.add(tuple(part.decode("utf-8", "surrogateescape") for part in raw.rstrip(b"\0").split(b"\0")))
+    return seen, unreadable
+
+
+def _wrapper_state(pid: int, start: int) -> str:
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone"
+    except OSError:
+        return "indeterminate"
+    fields = text.rsplit(")", 1)[1].split()
+    if fields[0] in ("Z", "X"):
+        return "gone"  # exited, waiting to be reaped: can do nothing
+    return "alive" if start == 0 or int(fields[19]) == start else "gone"
+
+
+def _op_alive(payload: dict[str, object]) -> object:
+    current = _boot_id()
+    states: list[str] = []
+    command_lines: tuple[set[tuple[str, ...]], int] | None = None
+    for item in payload.get("items", []) or []:  # type: ignore[attr-defined]
+        assert isinstance(item, Mapping)
+        boot = str(item.get("boot_id", ""))
+        if not boot or not current:
+            states.append("indeterminate")  # an unknown boot never proves death
+            continue
+        if boot != current:
+            states.append("gone")  # another boot: certainly gone
+            continue
+        wrapper = "gone"
+        if "pid" in item:
+            wrapper = _wrapper_state(int(item["pid"]), int(item.get("start", 0)))
+        if wrapper != "gone":
+            states.append(wrapper)
+            continue
+        argv = [str(part) for part in item.get("argv", []) or []]
+        if not argv:
+            states.append("indeterminate")
+            continue
+        if command_lines is None:
+            command_lines = _proc_command_lines()
+        seen, unreadable = command_lines
+        forms = {tuple(argv), ("sudo", "-n", *argv)}
+        if seen & forms:
+            states.append("alive")
+        elif unreadable:
+            states.append("indeterminate")
         else:
-            alive.append(start == 0 or int(fields[19]) == start)
-    return alive
+            states.append("gone")
+    return states
 
 
 def _op_census(payload: dict[str, object]) -> object:

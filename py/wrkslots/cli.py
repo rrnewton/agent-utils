@@ -13611,12 +13611,17 @@ def _write_journal(
     *,
     event_writer: _EventWriter | None = None,
     journal_path: Path | None = None,
+    helpers_authoritative: bool = False,
 ) -> None:
     if event_writer is None or not event_writer.sequence:
         # A writer positioned after an existing event shows the log exists (#1276).
         _ensure_event_log(config)
     writer = event_writer or _event_writer(config, config.machine)
     selected_path = journal_path or _journal_path(config)
+    if payload.get("kind") == "finish" and not helpers_authoritative:
+        # #2392 seat N2: a helper recorded in the file (launched/abandoned)
+        # is never dropped by a write of an older in-memory copy.
+        payload = _carry_recorded_helpers(selected_path, payload)
     if payload.get("kind") == "finish":
         # Shrink every finish-journal write (#1757): side files are
         # written and fsynced by the transform, before the event and the
@@ -13633,6 +13638,86 @@ def _write_journal(
         },
     )
     _atomic_write_json(selected_path, dict(payload))
+
+
+def _helper_key(item: Mapping[str, object]) -> tuple[object, ...]:
+    return (item.get("op"), tuple(item.get("argv") or ()), item.get("boot_id"), item.get("at"))  # type: ignore[arg-type]
+
+
+def _carry_recorded_helpers(selected_path: Path, payload: Mapping[str, object]) -> Mapping[str, object]:
+    """``payload`` with every helper the journal FILE records and it lacks carried over."""
+
+    extension = payload.get("x")
+    policy = extension.get("removal_policy") if isinstance(extension, Mapping) else None
+    if not isinstance(policy, Mapping):
+        return payload
+    try:
+        existing = _strict_json_object(
+            _read_bounded_regular_file(selected_path, "finish journal", 1 << 20), "finish journal"
+        )
+    except (Refusal, StateError, OSError, ValueError):
+        return payload
+    old_extension = existing.get("x")
+    old_policy = old_extension.get("removal_policy") if isinstance(old_extension, Mapping) else None
+    old = old_policy.get("abandoned") if isinstance(old_policy, Mapping) else None
+    if not isinstance(old, list) or not old:
+        return payload
+    new = [dict(item) for item in cast("list[Mapping[str, object]]", policy.get("abandoned", []))]
+    keys = {_helper_key(item) for item in new}
+    carried = [dict(item) for item in old if isinstance(item, Mapping) and _helper_key(item) not in keys]
+    if not carried:
+        return payload
+    return _with_removal_policy_member(payload, "abandoned", new + carried)
+
+
+class _HelperJournal:
+    """The finish journal as supervise's LAUNCH_RECORDER (#2392 seat N2): a mutating
+    helper is recorded before it is spawned and its entry kept until it is known to
+    have ended (or recovery proves it gone)."""
+
+    def __init__(self, config: Config, journal_path: Path) -> None:
+        self.config = config
+        self.journal_path = journal_path
+
+    def _rewrite(self, change: Callable[[list[dict[str, object]]], list[dict[str, object]]]) -> None:
+        _path, loaded = _load_journal(self.config, selected_path=self.journal_path)
+        journal = dict(loaded)
+        policy = _journal_removal_policy(self.journal_path, journal)
+        if policy is None:
+            raise StateError(f"{self.journal_path.name} has no unit-proof removal policy")
+        items = change([dict(item) for item in cast("list[Mapping[str, object]]", policy.get("abandoned", []))])
+        updated = (
+            _with_removal_policy_member(journal, "abandoned", items)
+            if items
+            else _without_removal_policy_member(journal, "abandoned")
+        )
+        _write_journal(self.config, updated, journal_path=self.journal_path, helpers_authoritative=True)
+
+    def launched(self, entry: dict[str, object]) -> None:
+        def add(items: list[dict[str, object]]) -> list[dict[str, object]]:
+            if len(items) >= _ABANDONED_LIMIT:
+                raise StateError(
+                    f"{len(items)} helpers are already recorded for this teardown; resolve them "
+                    "with 'wrkslots recover' first"
+                )
+            return [*items, dict(entry)]
+
+        self._rewrite(add)
+
+    def finished(self, entry: dict[str, object]) -> None:
+        key = _helper_key(entry)
+        self._rewrite(lambda items: [item for item in items if _helper_key(item) != key])
+
+    def abandoned(self, entry: dict[str, object], pid: int, start: int) -> None:
+        key = _helper_key(entry)
+        self._rewrite(
+            lambda items: [
+                {**item, "state": "abandoned", "pid": pid, "start": start}
+                if _helper_key(item) == key
+                else item
+                for item in items
+            ]
+        )
 
 
 def _clear_journal(
@@ -68871,7 +68956,6 @@ def _with_removal_policy(
 #: Optional x.removal_policy members (the lead, 2026-11-28 5:28 AM ET):
 #: "fenced_underlay" (seat B3) and "abandoned" (seat B6).
 _REMOVAL_POLICY_OPTIONAL = frozenset({"fenced_underlay", "abandoned"})
-_ABANDONED_OPERATIONS = frozenset({"kill", "unmount", "scan", "delete", "census", "check"})
 _ABANDONED_LIMIT = 8
 
 
@@ -68882,19 +68966,36 @@ def _valid_policy_member(key: str, value: object) -> bool:
     if key == "fenced_underlay":
         return isinstance(value, list) and len(value) == 5 and all(integer(item) for item in value)
     if key == "abandoned":
+        # #2392 seat N2 (the lead, 7:30 AM ET): each entry is one mutating
+        # helper, recorded BEFORE it is spawned ({op, argv, boot_id, at,
+        # state: "launched"}), marked "abandoned" with the wrapper's pid and
+        # start when it timed out; op is one of supervise.OPERATIONS.
+        def entry(item: object) -> bool:
+            if not isinstance(item, Mapping):
+                return False
+            base = {"op", "argv", "boot_id", "at", "state"}
+            if item.get("state") == "launched":
+                keys_ok = set(item) == base
+            elif item.get("state") == "abandoned":
+                keys_ok = set(item) == base | {"pid", "start"}
+                keys_ok = keys_ok and integer(item.get("pid")) and integer(item.get("start"))
+            else:
+                return False
+            argv = item.get("argv")
+            return bool(
+                keys_ok
+                and item["op"] in supervise.OPERATIONS
+                and isinstance(argv, list)
+                and 0 < len(argv) <= 64
+                and all(isinstance(part, str) and len(part) <= 4096 for part in argv)
+                and isinstance(item["boot_id"], str)
+                and isinstance(item["at"], str)
+            )
+
         return (
             isinstance(value, list)
             and len(value) <= _ABANDONED_LIMIT
-            and all(
-                isinstance(item, Mapping)
-                and set(item) == {"op", "pid", "start", "boot_id", "at"}
-                and item["op"] in _ABANDONED_OPERATIONS
-                and integer(item["pid"])
-                and integer(item["start"])
-                and isinstance(item["boot_id"], str)
-                and isinstance(item["at"], str)
-                for item in value
-            )
+            and all(entry(item) for item in value)
         )
     return False
 
@@ -71795,11 +71896,17 @@ def _unit_proof_submodules(
 def _assert_unit_proof_placement(config: Config, record: ActiveRecord, vcs: _GitVcs) -> None:
     """Admission preflight of a unit-proof teardown (#2392, the lead's review of 2026-11-28).
 
-    Before the kill, the seal, the hold and the fence: the row must be a Git
+    Before any TARGET is sealed, killed, held or fenced (the empty batch-seal
+    control journal is written before this check): the row must be a Git
     validate row on a worktrees-image bind with its bind record, not a per-slot
-    image or the direct layout, and every initialized submodule must be PRIVATE
-    (:func:`_unit_proof_submodules`). Each refusal is slot-not-unit-proof-placed,
-    the same name the delete step uses; that step keeps its own checks.
+    image or the direct layout; the bind's identity must be consistent (the
+    record names one subvolume directly under the image root and a live bind
+    shows exactly it); no checkout may carry an operator's Git lock; and every
+    gitlink must be absent/empty or PRIVATE (:func:`_unit_proof_submodules`).
+    Each refusal is slot-not-unit-proof-placed, the same name the delete step
+    uses; that step keeps its own checks. What needs the bind DOWN (content
+    beneath it, the unmount's EBUSY, another namespace's mount) can only refuse
+    there, after the kill and the fence, which is then rolled back (#2392 (b)).
     """
 
     _assert_unit_proof_representation(record)
@@ -71827,8 +71934,30 @@ def _assert_unit_proof_placement(config: Config, record: ActiveRecord, vcs: _Git
         raise not_placed(f"has an unreadable bind record: {exc}") from exc
     if bind_slot not in records:
         raise not_placed(f"has no bind record for {bind_slot}")
+    # #2392 seat N5 (b): the bind identity, as the delete step checks it.
+    if (
+        _unit_proof_subvolume_identity(
+            worktreesimage.image_mount_dir(config.control), records[bind_slot].subvolume, slot_path
+        )
+        is None
+    ):
+        raise not_placed(
+            "has no consistent mount identity: the bind record must name one subvolume "
+            "directly under the image root, and a live bind must show exactly that subvolume"
+        )
     for checkout in record.checkouts:
         _moved, path = _checkout_at_slot(config, record, checkout, slot_path)
+        # (b): an operator's Git lock on the checkout refuses here too.
+        _relative, repository = _stored_repository_path(config, checkout.repository)
+        try:
+            lock = vcs.worktree_lock_state(repository, path)
+        except Refusal:
+            lock = None
+        if lock is not None and lock[0] and lock != (True, WORKTREES_IMAGE_LOCK_REASON):
+            raise not_placed(
+                f"checkout {checkout.name} is locked in repository {repository} "
+                f"({lock[1] or 'no reason given'})"
+            )
         _private, refusals = _unit_proof_submodules(vcs, path)
         if refusals:
             raise not_placed(f"checkout {checkout.name}: {refusals[0]}")
@@ -72444,9 +72573,9 @@ def _finish_remove_paths(
             unit_proof_mode=unit_proof_mode,
         )
     except _SUPERVISED_FAILURES as exc:
-        # #2392 seat B6: a step's helper timed out or was abandoned; the
-        # journal records the abandoned helper so recovery checks it first.
-        _record_abandoned_helpers(config, journal_path)
+        # #2392 seat B6/N2: a step's helper timed out, was abandoned or was not
+        # started; every mutating one is already in the journal (recorded
+        # before it was spawned), so recovery checks it first.
         raise _supervised_failure_refusal(exc, record.slot) from exc
     finally:
         if token is not None:
@@ -77449,8 +77578,9 @@ def _seal_validate_batch_targets(
                     raise Refusal("batch validation cleanup accepts only validate slots")
                 if unit_proof:
                     # #2392 seat B2 + the placement preflight: a row the
-                    # teardown cannot take is never killed or sealed (no hold,
-                    # no journal, no fence).
+                    # teardown cannot take is never sealed, killed, held or
+                    # fenced (the batch's own seal control journal already
+                    # exists, empty of targets).
                     _assert_unit_proof_placement(config, record, _GitVcs())
                 _assert_not_held(config, record)
                 owner_state, owner_detail = _process_state(record.owner)
@@ -78244,6 +78374,13 @@ def _remove_validate_batch_in_scope(
             )
             item_started = time.monotonic()
             fence_token = _UNIT_PROOF_FENCE.set(unit_proof)
+            # #2392 seat N2: a mutating helper of this item is recorded in its
+            # finish journal before it is spawned (none runs without it).
+            recorder_token = supervise.LAUNCH_RECORDER.set(
+                _HelperJournal(config, _finish_journal_path(config, slot, config.machine))
+                if unit_proof
+                else None
+            )
             try:
                 _cmd_remove(
                     item_args,
@@ -78258,11 +78395,6 @@ def _remove_validate_batch_in_scope(
                     else caught
                 )
                 if unit_proof:
-                    # #2392 seat B6: a step's helper was abandoned (here or
-                    # in the finish): the slot's journal records it.
-                    _record_abandoned_helpers(
-                        config, _finish_journal_path(config, slot, config.machine)
-                    )
                     private_cleanup.unit_proof_report["result"] = (
                         _unit_proof_result_name(str(failure))
                     )
@@ -78289,6 +78421,7 @@ def _remove_validate_batch_in_scope(
                 if unit_proof:
                     private_cleanup.unit_proof_report["result"] = unitproof.RETIRED
             finally:
+                supervise.LAUNCH_RECORDER.reset(recorder_token)
                 _UNIT_PROOF_FENCE.reset(fence_token)
                 if unit_proof:
                     private_cleanup.unit_proof_report["remove_seconds"] = round(
@@ -78561,6 +78694,8 @@ def _supervised_failure_refusal(exc: BaseException, slot: str) -> Refusal:
             "else was deleted; 'wrkslots recover' resumes once the helper has exited (it "
             f"checks that first) (slot {slot})"
         )
+    if isinstance(exc, supervise.NotRecorded):
+        return Refusal(f"{exc.result}: {exc.detail}; nothing was deleted (slot {slot})")
     if isinstance(exc, (supervise.SupervisedTimeout, supervise.SupervisedIncomplete)):
         return Refusal(
             f"{exc.result}: {exc.detail}; nothing was deleted on incomplete evidence "
@@ -78572,31 +78707,6 @@ def _supervised_failure_refusal(exc: BaseException, slot: str) -> Refusal:
 
 
 _SUPERVISED_FAILURES = (supervise.SupervisedFailure,)
-
-
-def _record_abandoned_helpers(config: Config, journal_path: Path) -> None:
-    """Merge this scope's abandoned helpers into the finish journal's
-    x.removal_policy.abandoned (#2392 seat B6), so recovery checks them first.
-    Best effort on a journal that is still there; nothing else is touched."""
-
-    helpers = supervise.abandoned()
-    if not helpers or not journal_path.is_file():
-        return
-    try:
-        _path, loaded = _load_journal(config, selected_path=journal_path)
-        journal = dict(loaded)
-        policy = _journal_removal_policy(journal_path, journal)
-        if policy is None:
-            return
-        recorded = [dict(item) for item in cast("list[dict[str, object]]", policy.get("abandoned", []))]
-        known = {(item["pid"], item["start"]) for item in recorded}
-        recorded.extend(
-            helper.record() for helper in helpers if (helper.pid, helper.start) not in known
-        )
-        journal = _with_removal_policy_member(journal, "abandoned", recorded[-_ABANDONED_LIMIT:])
-        _write_journal(config, journal, journal_path=journal_path)
-    except (Refusal, StateError, OSError):
-        return
 
 
 def _unit_proof_line(report: Mapping[str, object]) -> str:
@@ -84542,43 +84652,55 @@ def _recover_finish_resume(
     _print_nested_git_evidence(nested_git_evidence)
 
 
+class _HelperStillRunning(Refusal):
+    """A helper an earlier attempt recorded may still run (#2392 seat N1): recovery
+    stops at once, with no restoration and no mount call."""
+
+
 def _assert_abandoned_helpers_gone(
     config: Config, record: ActiveRecord, journal_path: Path, journal: dict[str, object]
 ) -> None:
-    """Refuse while a helper an earlier attempt abandoned may still run (#2392 seat B6).
+    """Refuse while a recorded helper (launched or abandoned) may still run (#2392 B6/N1).
 
-    The check runs in a killable child; a check that cannot finish refuses
-    too (fail closed). When every recorded helper is gone, the record is
-    cleared from the journal and recovery re-derives the state: the bind
-    is re-established where the subvolume still exists (B3's pre-delete
-    case) and the post-delete directory is retired where it does not.
+    One check in a killable child: the recorded wrapper (pid + start) AND any
+    process whose command line is the recorded privileged argv (the worker,
+    which can outlive its sudo wrapper), same boot. Only positive evidence
+    clears an entry: a known different boot, or a complete pass that finds
+    neither; an unknown boot id or unreadable evidence is indeterminate and
+    refuses, as does a check that cannot finish. When every entry is gone
+    the record is cleared and recovery re-derives the state (re-bind where
+    the subvolume still exists; the B3 completion where it does not).
     """
 
     policy = _journal_removal_policy(journal_path, journal)
     recorded = cast("list[dict[str, object]]", (policy or {}).get("abandoned", []))
     if not recorded:
         return
-    shown = ", ".join(f"{item['op']}:{item['pid']}" for item in recorded)
+    shown = ", ".join(f"{item['op']}:{item.get('pid', '-')}:{item['state']}" for item in recorded)
     try:
         with supervise.scope():
-            alive = supervise.helpers_alive(recorded)
+            states = supervise.helpers_alive(recorded)
     except (*_SUPERVISED_FAILURES, supervise.ChildError) as exc:
-        raise Refusal(
-            f"helper-still-running: whether the abandoned helper(s) {shown} of slot "
+        raise _HelperStillRunning(
+            f"helper-still-running: whether the recorded helper(s) {shown} of slot "
             f"{record.slot} still run could not be checked ({exc}); nothing was done"
         ) from exc
-    running = [item for item, live in zip(recorded, alive, strict=True) if live]
+    running = [(item, state) for item, state in zip(recorded, states, strict=True) if state != "gone"]
     if running:
-        raise Refusal(
+        raise _HelperStillRunning(
             "helper-still-running: "
-            + ", ".join(f"{item['op']}:{item['pid']} (start {item['start']})" for item in running)
-            + f" of slot {record.slot}, abandoned by an earlier attempt, still run(s); "
-            "nothing was done; rerun 'wrkslots recover' once they have exited"
+            + ", ".join(
+                f"{item['op']} {' '.join(cast('list[str]', item['argv']))} "
+                f"(wrapper pid {item.get('pid', '-')}, {item['state']}): {state}"
+                for item, state in running
+            )
+            + f" -- recorded for slot {record.slot}; nothing was done; rerun 'wrkslots "
+            "recover' once it has exited"
         )
     journal.update(_without_removal_policy_member(journal, "abandoned"))
-    _write_journal(config, journal, journal_path=journal_path)
+    _write_journal(config, journal, journal_path=journal_path, helpers_authoritative=True)
     print(
-        f"wrkslots: unit-proof-recovery: the abandoned helper(s) {shown} of slot "
+        f"wrkslots: unit-proof-recovery: the recorded helper(s) {shown} of slot "
         f"{record.slot} have exited; recovery re-derives the bind and subvolume state",
         file=sys.stderr,
     )
@@ -107139,6 +107261,9 @@ def _cmd_recover(
             # #2392 seat B6: its blocking steps run in killable children.
             supervised = supervise.scope() if unit_proof_recovery else contextlib.nullcontext()
             supervised.__enter__()
+            recorder_token = supervise.LAUNCH_RECORDER.set(
+                _HelperJournal(config, path) if unit_proof_recovery else None
+            )
             try:
                 try:
                     _recover_finish(
@@ -107151,6 +107276,10 @@ def _cmd_recover(
                         live_use_recheck=live_use_recheck,
                         discard_stale_image_copy=discard_stale,
                     )
+                except _HelperStillRunning:
+                    # #2392 seat N1: nothing at all is done while a recorded
+                    # helper may still run -- no restoration, no seal recovery.
+                    raise
                 except Refusal as exc:
                     _restore_interrupted_private_finish_after_refusal(
                         config, raw, exc
@@ -107175,7 +107304,6 @@ def _cmd_recover(
                             ) from exc
                     raise
                 except _SUPERVISED_FAILURES as exc:
-                    _record_abandoned_helpers(config, path)
                     record_obj = raw.get("record")
                     slot_name = (
                         str(record_obj.get("slot"))
@@ -107184,6 +107312,7 @@ def _cmd_recover(
                     )
                     raise _supervised_failure_refusal(exc, slot_name) from exc
             finally:
+                supervise.LAUNCH_RECORDER.reset(recorder_token)
                 supervised.__exit__(None, None, None)
                 if fence_token is not None:
                     _UNIT_PROOF_FENCE.reset(fence_token)
