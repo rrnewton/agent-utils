@@ -2004,7 +2004,9 @@ def test_b6_the_command_returns_within_its_bound_when_the_kill_step_hangs_unkill
     """Real entry (remove --validate-complete --unit-proof): the kill step's child never
     finishes and cannot be killed. The command still returns within the step bound plus
     the fixed grace, names kill-timeout with the abandoned helper's pid, and nothing was
-    sealed into a journal for the slot."""
+    sealed into a journal for the slot. Since seat R2 the kill is a recorded mutation:
+    its entry stays in the batch's seal journal as abandoned, so the seal (which blocks
+    validate-run) is kept for 'wrkslots recover' instead of being lifted."""
 
     project, _repository, _remote = t.make_project(tmp_path)
     assert t.create(project, slot="val1", slot_type="validate", branch=None).returncode == 0
@@ -2024,6 +2026,8 @@ def test_b6_the_command_returns_within_its_bound_when_the_kill_step_hangs_unkill
         return real_call(op, payload, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(supervise, "call", hanging)
+    # The stand-in for the kill is recorded exactly as the kill is.
+    monkeypatch.setattr(supervise, "MUTATING_OPERATIONS", supervise.MUTATING_OPERATIONS | {"sleep"})
     started = time.monotonic()
     code = wrkslots.main(
         ["--project-root", str(project), "remove", "val1", "--validate-complete", "--unit-proof",
@@ -2041,6 +2045,12 @@ def test_b6_the_command_returns_within_its_bound_when_the_kill_step_hangs_unkill
         assert abandoned is not None
         assert elapsed < 0.5 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 20.0
         assert not list(t.control_directory(project).glob("FINISH.*val1.journal"))
+        config = wrkslots._load_config(str(project), "testhost")
+        seal = cast("dict[str, object]", json.loads(
+            wrkslots._validate_batch_seal_journal_path(config).read_text()
+        ))
+        (kept,) = cast("list[dict[str, object]]", cast("dict[str, object]", seal["x"])["unit_proof_helpers"])
+        assert kept["state"] == "abandoned" and str(kept["pid"]) == abandoned.group(1)
     finally:
         if abandoned is not None:
             _reap_literal(int(abandoned.group(1)))
@@ -2688,3 +2698,424 @@ def test_b_admission_refuses_an_inconsistent_bind_or_a_locked_checkout_before_an
     assert "is locked in repository" in capsys.readouterr().err
     assert killed == []
     assert not list(t.control_directory(project).glob("FINISH.*")) and not _held(project)
+
+
+# ----------------------------------------- #2392 seats R1/R2: one identity, recorded kill
+
+_PARENT_SCRIPT = """
+import os, signal, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from wrkslots import cli, supervise
+project, journal, point, marker, stop_file = sys.argv[2:7]
+
+def seam(where, identity):
+    if where == point:
+        # Keep the bootstrap alive (stopped) past its parent's death, say who it
+        # is, then die at exactly this point.
+        os.kill(identity.pid, signal.SIGSTOP)
+        Path(stop_file).write_text(str(identity.pid))
+        os.kill(os.getpid(), signal.SIGKILL)
+
+supervise._CRASH_SEAM = seam
+config = cli._load_config(project, "testhost")
+with supervise.scope():
+    supervise.LAUNCH_RECORDER.set(cli._HelperJournal(config, Path(journal)))
+    supervise.run_command(["sleep", marker], op="mount", timeout=60, result="mount-timeout")
+"""
+
+
+def _processes_running(argv: list[str]) -> list[int]:
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if raw.rstrip(b"\0").split(b"\0") == [part.encode() for part in argv]:
+            found.append(int(entry.name))
+    return found
+
+
+def _wait_gone(pid: int, seconds: float = 30.0) -> bool:
+    """Wait (event-polled, generous bound) until ``pid`` has exited (gone or zombie)."""
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return True
+        if state in ("Z", "X"):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.parametrize("point", ["identity", "bound"])
+def test_r1_a_parent_killed_before_the_go_leaves_a_bootstrap_that_never_execs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], point: str
+) -> None:
+    """seat R1, with a REAL parent process killed (SIGKILL) at the two points that
+    matter: before its bootstrap's identity is journaled ("identity": the entry stays
+    "launched", no pid) and BETWEEN that journal write and the go byte ("bound": the
+    entry holds the bootstrap's pid and start). The bootstrap is stopped by the parent
+    just before it dies, so it outlives it. While it lives, recovery reads the entry as
+    a helper that may still run (by its token, or by its bound pid and start) and
+    refuses with nothing done after the check: no restoration, no seal recovery, no
+    mount call, no mount-table read. Continued, the bootstrap reads EOF on its go pipe
+    and exits WITHOUT exec: the privileged command line never appears. Recovery then
+    clears the entry and goes on."""
+
+    project, _repository, journal_path, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    marker = f"3600.{os.getpid() % 10000}{len(point)}2"
+    stop_file = tmp_path / "bootstrap.pid"
+    package = str(Path(wrkslots.__file__).resolve().parent.parent)
+    parent = subprocess.run(
+        [sys.executable, "-c", _PARENT_SCRIPT, package, str(project), str(journal_path), point,
+         marker, str(stop_file)],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert parent.returncode == -signal.SIGKILL, parent.stderr
+    bootstrap = int(stop_file.read_text())
+    try:
+        argv_seen = (Path(f"/proc/{bootstrap}/cmdline").read_bytes().rstrip(b"\0").split(b"\0"))
+        (entry,) = cast("list[dict[str, object]]", cast("dict[str, object]", _policy(journal_path))["abandoned"])
+        assert f"{supervise.LAUNCH_PREFIX}{entry['token']}".encode() in argv_seen
+        if point == "identity":
+            assert entry["state"] == "launched" and "pid" not in entry
+            shown = "(wrapper pid -, launched): alive"
+        else:
+            assert entry["state"] == "bound" and entry["pid"] == bootstrap
+            assert entry["start"] == _start_ticks(bootstrap)
+            shown = f"(wrapper pid {bootstrap}, bound): alive"
+        assert _processes_running(["sleep", marker]) == []
+        _in_process_recovery_stubs(monkeypatch)
+        after = _trap_after_the_helper_check(monkeypatch)
+        argv = ["--project-root", str(project), "recover", "--coordinator-authorized",
+                "--coordinator-pid", str(os.getpid())]
+        assert wrkslots.main(argv) != 0
+        output = capsys.readouterr()
+        assert f"helper-still-running: mount sleep {marker} {shown}" in output.err
+        assert after == []  # nothing at all after the check
+        assert _held(project)
+    finally:
+        os.kill(bootstrap, signal.SIGCONT)
+    assert _wait_gone(bootstrap)
+    assert _processes_running(["sleep", marker]) == []  # it never exec'd
+    monkeypatch.undo()
+    _in_process_recovery_stubs(monkeypatch)
+    assert wrkslots.main(argv) != 0
+    output = capsys.readouterr()
+    assert "have exited; recovery re-derives the bind and subvolume state" in output.err
+    assert "slot-not-unit-proof-placed" in output.err  # it went on
+
+
+def test_r1_a_bootstrap_whose_identity_cannot_be_journaled_is_killed_before_it_acts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """seat R1: when the bound write fails, the bootstrap was spawned but is killed
+    before its go; the privileged command never runs, the result is NotRecorded, and
+    the (reaped) launch is dropped."""
+
+    marker = f"3600.{os.getpid() % 10000}93"
+    recorder = _Recorder(fail_bound=True)
+    with supervise.scope():
+        token = supervise.LAUNCH_RECORDER.set(recorder)
+        try:
+            with pytest.raises(supervise.NotRecorded, match="identity could not be recorded"):
+                supervise.run_command(["sleep", marker], op="delete", timeout=30, result="delete-timeout")
+        finally:
+            supervise.LAUNCH_RECORDER.reset(token)
+        assert supervise.abandoned() == []
+    assert [kind for kind, _ in recorder.events] == ["launched", "finished"]
+    assert _processes_running(["sleep", marker]) == []
+
+
+def _fake_proc(root: Path, processes: dict[str, tuple[bytes | None, str | None]]) -> Path:
+    """A procfs-shaped tree: pid -> (cmdline bytes, stat text); None leaves the file out,
+    a stat of "DIR" makes it unreadable (a directory)."""
+
+    for pid, (cmdline, stat) in processes.items():
+        directory = root / pid
+        directory.mkdir(parents=True)
+        if cmdline is not None:
+            (directory / "cmdline").write_bytes(cmdline)
+        if stat == "DIR":
+            (directory / "stat").mkdir()
+        elif stat is not None:
+            (directory / "stat").write_text(stat)
+    return root
+
+
+def _stat(pid: str, state: str, flags: int) -> str:
+    # pid (comm) state ppid pgrp session tty tpgid flags ... (starttime is field 22)
+    rest = ["1", pid, pid, "0", "-1", str(flags)] + ["0"] * 12 + ["555"]
+    return f"{pid} (x) {state} " + " ".join(rest)
+
+
+def test_r1_an_empty_or_unreadable_command_line_never_proves_a_helper_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """seat R1: a process whose command line reads EMPTY is unknown unless its stat
+    positively shows it exited (Z) or is a kernel thread; one whose stat cannot be read
+    is unknown too. Any unknown process makes the check indeterminate, and a real-entry
+    recovery then refuses with nothing done after the check."""
+
+    boot = _boot()
+    entry = {"op": "delete", "argv": ["sleep", "3600.3131"], "boot_id": boot, "at": "t",
+             "state": "launched", "token": _TOKEN}
+    monkeypatch.setattr(supervise, "_EMPTY_REREAD_SECONDS", 0.2)
+    harmless = {
+        "2": (b"", _stat("2", "S", 0x00200040)),       # kernel thread
+        "300": (b"", _stat("300", "Z", 0)),            # exited, not reaped
+        "302": (b"", _stat("302", "R", 0x00000004)),   # in exit, mm already released
+        "301": (b"bash\0-l\0", _stat("301", "S", 0)),  # an ordinary process
+    }
+
+    def check(extra: dict[str, tuple[bytes | None, str | None]], name: str) -> str:
+        monkeypatch.setattr(supervise, "_PROC_ROOT", str(_fake_proc(tmp_path / name, {**harmless, **extra})))
+        (state,) = cast("list[str]", supervise._op_alive({"items": [entry]}))
+        return state
+
+    assert check({}, "a") == "gone"
+    assert check({"100": (b"", _stat("100", "S", 0))}, "b") == "indeterminate"  # empty, live
+    assert check({"101": (b"", "DIR")}, "c") == "indeterminate"  # empty, stat unreadable
+    assert check({"102": (b"", None)}, "d") == "gone"  # exited between the two reads
+    assert check({"103": (None, _stat("103", "S", 0))}, "e") == "gone"  # gone before the read
+    launch = f"python3\0-c\0boot\0{supervise.LAUNCH_PREFIX}{_TOKEN}\0".encode()
+    assert check({"104": (launch, _stat("104", "S", 0))}, "f") == "alive"  # its bootstrap
+    # An exec in progress reads empty for a moment: it is read again (bounded) and
+    # judged by what it then shows -- here the recorded privileged argv.
+    real_read = supervise._read_cmdline
+    reads = {"105": 0}
+
+    def exec_in_progress(pid: str) -> bytes | None:
+        if pid == "105":
+            reads["105"] += 1
+            return b"" if reads["105"] == 1 else b"sleep\x003600.3131\x00"
+        return real_read(pid)
+
+    monkeypatch.setattr(supervise, "_read_cmdline", exec_in_progress)
+    assert check({"105": (b"", _stat("105", "R", 0))}, "h") == "alive"
+    assert reads["105"] == 2
+    monkeypatch.setattr(supervise, "_read_cmdline", real_read)
+
+    (tmp_path / "p").mkdir()
+    project, _repository, journal_path, _sentinel = _interrupted_unit_proof_teardown(tmp_path / "p")
+    _record_helper(project, journal_path, entry)
+    monkeypatch.setattr(
+        supervise, "_PROC_ROOT",
+        str(_fake_proc(tmp_path / "g", {**harmless, "100": (b"", _stat("100", "S", 0))})),
+    )
+    _in_process_recovery_stubs(monkeypatch)
+    after = _trap_after_the_helper_check(monkeypatch)
+    assert wrkslots.main(["--project-root", str(project), "recover", "--coordinator-authorized",
+                          "--coordinator-pid", str(os.getpid())]) != 0
+    assert "(wrapper pid -, launched): indeterminate" in capsys.readouterr().err
+    assert after == []
+    assert cast("dict[str, object]", _policy(journal_path))["abandoned"]
+
+
+def test_r2_the_operation_vocabulary_is_one_partition() -> None:
+    """seat R2: every operation is exactly one of mutating (recorded before it is
+    spawned) or read-only, the kill is mutating, and the journal validator takes its
+    vocabulary from the supervisor."""
+
+    assert supervise.MUTATING_OPERATIONS.isdisjoint(supervise.READ_ONLY_OPERATIONS)
+    assert supervise.MUTATING_OPERATIONS | supervise.READ_ONLY_OPERATIONS == supervise.OPERATIONS
+    assert "kill" in supervise.MUTATING_OPERATIONS and "census" not in supervise.OPERATIONS
+
+    def valid(**fields: object) -> bool:
+        item = {"op": "kill", "argv": [], "boot_id": "b", "at": "t", "state": "launched",
+                "token": _TOKEN, **fields}
+        return wrkslots._valid_policy_member("abandoned", [item])
+
+    assert valid()
+    assert valid(state="bound", pid=1, start=2) and valid(state="abandoned", pid=1, start=2)
+    assert not valid(op="scan")                    # read-only: never recorded
+    assert not valid(op="mount")                   # an exec helper needs its argv
+    assert valid(op="mount", argv=["mount", "x"])
+    assert not valid(state="bound")                # bound needs pid and start
+    assert not valid(pid=1, start=2)               # launched carries neither
+    assert not valid(token="short")
+
+
+def test_r2_the_kill_is_recorded_before_it_runs_and_bound_before_it_acts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """seat R2: the supervised kill goes through the recorder exactly as a privileged
+    command: no recorder, or a failing one, means it is never spawned; recorded, its
+    events are launched -> bound -> finished."""
+
+    spawned: list[object] = []
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(
+        subprocess, "Popen",
+        lambda *a, **k: spawned.append(a) or real_popen(*a, **k),  # type: ignore[func-returns-value]
+    )
+    payload = {"cgroup_dir": str(tmp_path / "missing.slice"), "unified": True}
+    with supervise.scope():
+        with pytest.raises(supervise.NotRecorded, match="no journal is open"):
+            supervise.call("kill", payload, timeout=30, result="kill-timeout")
+        token = supervise.LAUNCH_RECORDER.set(_Recorder(fail=True))
+        try:
+            with pytest.raises(supervise.NotRecorded, match="could not be recorded"):
+                supervise.call("kill", payload, timeout=30, result="kill-timeout")
+        finally:
+            supervise.LAUNCH_RECORDER.reset(token)
+        assert spawned == []
+        recorder = _Recorder()
+        token = supervise.LAUNCH_RECORDER.set(recorder)
+        try:
+            value = cast("dict[str, object]", supervise.call("kill", payload, timeout=30, result="kill-timeout"))
+        finally:
+            supervise.LAUNCH_RECORDER.reset(token)
+    assert value["state"] == "absent"
+    assert [kind for kind, _ in recorder.events] == ["launched", "bound", "finished"]
+    launched = recorder.events[0][1]
+    assert launched["op"] == "kill" and launched["argv"] == [] and len(spawned) == 1
+
+
+def test_r2_after_an_abandonment_no_mutating_helper_is_recorded_or_spawned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """seat R2 (the seat's goalpost note): once a helper is abandoned the scope is
+    tainted; a mutating privileged command AND the mutating kill then refuse with no
+    recorder event and no spawn."""
+
+    recorder = _Recorder()
+    with supervise.scope():
+        token = supervise.LAUNCH_RECORDER.set(recorder)
+        try:
+            with pytest.raises(supervise.Abandoned) as caught:
+                supervise.run_command(["sleep", "600"], op="delete", timeout=0.3, result="delete-timeout")
+            helper = caught.value.helper
+            try:
+                events = len(recorder.events)
+                spawned: list[object] = []
+                real_popen = subprocess.Popen
+                monkeypatch.setattr(
+                    subprocess, "Popen",
+                    lambda *a, **k: spawned.append(a) or real_popen(*a, **k),  # type: ignore[func-returns-value]
+                )
+                with pytest.raises(supervise.Tainted):
+                    supervise.run_command(["mount", "x"], op="mount", timeout=5, result="mount-timeout")
+                with pytest.raises(supervise.Tainted):
+                    supervise.call("kill", {"cgroup_dir": "/nowhere"}, timeout=5, result="kill-timeout")
+                assert len(recorder.events) == events and spawned == []
+            finally:
+                _reap_literal(helper.pid)
+        finally:
+            supervise.LAUNCH_RECORDER.reset(token)
+
+
+@pytest.mark.parametrize("failure", ["oserror", "stateerror", "malformed"])
+def test_r2_a_stale_journal_write_refuses_when_the_recorded_helpers_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """seat R2: an in-memory journal copy older than the helper record is written over
+    the file only after the file's helpers are carried into it. When the file cannot be
+    read (injected OSError or StateError) or parsed, the write refuses and the file -- the
+    helper barrier included -- stays byte for byte; with a readable file the helper is
+    carried (the file's copy wins)."""
+
+    project, _repository, journal_path, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    stale = cast("dict[str, object]", json.loads(journal_path.read_text(encoding="utf-8")))
+    entry = {"op": "delete", "argv": ["sleep", "3600.2121"], "boot_id": _boot(), "at": "t",
+             "state": "bound", "pid": 2_147_483_000, "start": 1, "token": _TOKEN}
+    _record_helper(project, journal_path, entry)
+    if failure == "malformed":
+        journal_path.write_text('{"kind": "finish", ')
+    before = journal_path.read_bytes()
+    real_read = wrkslots._read_bounded_regular_file
+
+    def failing(path: Path, *args: object, **kwargs: object) -> bytes:
+        if Path(path) == journal_path and failure == "oserror":
+            raise OSError("injected read failure")
+        if Path(path) == journal_path and failure == "stateerror":
+            raise wrkslots.StateError("injected state failure")
+        return real_read(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots, "_read_bounded_regular_file", failing)
+    with pytest.raises(wrkslots.Refusal, match="could not be read to carry its recorded helpers"):
+        wrkslots._write_journal(config, stale, journal_path=journal_path)
+    assert journal_path.read_bytes() == before
+    if failure == "oserror":
+        monkeypatch.undo()
+        wrkslots._write_journal(config, stale, journal_path=journal_path)
+        assert cast("dict[str, object]", _policy(journal_path))["abandoned"] == [entry]
+
+
+def _seal_journal(project: Path) -> tuple[object, list[object], Path]:
+    config = wrkslots._load_config(str(project), "testhost")
+    path = wrkslots._validate_batch_seal_journal_path(config)
+    payload = {
+        "schema": wrkslots._VALIDATE_BATCH_SEAL_SCHEMA, "kind": "validate-batch-seal",
+        "machine": "testhost", "created_at": "2026-11-28T12:00:00Z",
+        "actor": wrkslots._identity_to_obj(wrkslots._read_process_identity(os.getpid())),
+        "targets": [],
+    }
+    owned: list[object] = []
+    wrkslots._write_owned_validate_batch_seal_journal(config, payload, owned)  # type: ignore[arg-type]
+    return config, owned, path
+
+
+def test_r2_the_batch_kill_is_recorded_in_the_seal_journal(tmp_path: Path) -> None:
+    """seat R2 (the lead, 9:02 AM ET): the batch's kill runs before any finish journal,
+    so its record lives in the validation-batch seal journal's x.unit_proof_helpers, with
+    the same entry shape: launched, then bound, then dropped (the member with it); the
+    seal stays this batch's own file throughout."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    config, owned, path = _seal_journal(project)
+    recorder = wrkslots._SealHelperJournal(config, owned)  # type: ignore[arg-type]
+    entry: dict[str, object] = {"op": "kill", "argv": [], "boot_id": _boot(), "at": "t",
+                                "state": "launched", "token": _TOKEN}
+
+    def member() -> object:
+        extension = cast("dict[str, object]", json.loads(path.read_text())).get("x") or {}
+        return cast("dict[str, object]", extension).get("unit_proof_helpers")
+
+    recorder.launched(entry)
+    assert member() == [entry]
+    recorder.bound(entry, 1234, 5678)
+    assert member() == [{**entry, "state": "bound", "pid": 1234, "start": 5678}]
+    assert wrkslots._validate_batch_seal_is_owned(config, owned)  # type: ignore[arg-type]
+    recorder.finished(entry)
+    assert member() is None
+    assert wrkslots._validate_batch_seal_is_owned(config, owned)  # type: ignore[arg-type]
+
+
+def test_r2_seal_recovery_refuses_while_a_recorded_kill_runs_and_clears_it_after(
+    tmp_path: Path,
+) -> None:
+    """seat R2: seal recovery checks the seal's recorded kill helpers first; while one
+    may run it refuses with the seal byte for byte unchanged, and once every one is gone
+    it clears the member and recovers (here: retires the empty seal)."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    config, owned, path = _seal_journal(project)
+    sleeper = subprocess.Popen(["sleep", "3600.1414"])
+    try:
+        recorder = wrkslots._SealHelperJournal(config, owned)  # type: ignore[arg-type]
+        entry: dict[str, object] = {"op": "kill", "argv": [], "boot_id": _boot(), "at": "t",
+                                    "state": "launched", "token": _TOKEN}
+        recorder.launched(entry)
+        recorder.bound(entry, sleeper.pid, _start_ticks(sleeper.pid))
+        before = path.read_bytes()
+        with pytest.raises(wrkslots._HelperStillRunning, match=r"kill \(supervised function\) .*bound\): alive"):
+            wrkslots._recover_validate_batch_seal_journal(
+                config, recovery_kind=wrkslots._ValidateBatchSealRecoveryKind.SEAL_ONLY, emit=False
+            )
+        assert path.read_bytes() == before
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    assert wrkslots._recover_validate_batch_seal_journal(
+        config, recovery_kind=wrkslots._ValidateBatchSealRecoveryKind.SEAL_ONLY, emit=False
+    )
+    assert not path.exists()

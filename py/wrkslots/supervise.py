@@ -268,15 +268,15 @@ LAUNCH_RECORDER: contextvars.ContextVar[LaunchRecorder | None] = contextvars.Con
 
 
 #: Test seam: called with "identity" (the bootstrap's identity is read, nothing
-#: journaled yet) and "bound" (its identity is journaled, the go not yet sent),
-#: so a test can kill the parent at exactly those points. Never set by
-#: production code.
-_CRASH_SEAM: Callable[[str], None] | None = None
+#: journaled yet) or "bound" (its identity is journaled, the go not yet sent)
+#: and that identity, so a test can kill the parent at exactly those points.
+#: Never set by production code.
+_CRASH_SEAM: Callable[[str, Identity], None] | None = None
 
 
-def _seam(point: str) -> None:
+def _seam(point: str, identity: Identity) -> None:
     if _CRASH_SEAM is not None:
-        _CRASH_SEAM(point)
+        _CRASH_SEAM(point, identity)
 
 
 class _NotBound(Exception):
@@ -493,13 +493,13 @@ def _spawn(
                     if seen is None:
                         unbound = "its first output line is not an identity"
                         break
-                    _seam("identity")
+                    _seam("identity", seen)
                     try:
                         bind(seen)
                     except Exception as exc:  # noqa: BLE001 -- any failure: it never acts
                         unbound = f"its identity could not be recorded ({exc})"
                         break
-                    _seam("bound")
+                    _seam("bound", seen)
                     open_gate()
         if unbound is None:
             returncode: int | None = None
@@ -829,16 +829,24 @@ def _op_scan(payload: dict[str, object]) -> object:
 
 #: Test seam: the procfs root the "alive" check reads. Production: /proc.
 _PROC_ROOT = "/proc"
-#: /proc/PID/stat flags bit of a kernel thread (whose cmdline is always empty).
+#: /proc/PID/stat flags bits that make an empty command line harmless: a kernel
+#: thread (its cmdline is always empty) and a task already in exit (it can run
+#: nothing more; its mm, and with it the cmdline, is released before it is a zombie).
 _PF_KTHREAD = 0x00200000
+_PF_EXITING = 0x00000004
 #: Bound on one process's command line; a longer one is unknown evidence.
 _CMDLINE_LIMIT = 1 << 20
+#: How long, and how often, a process whose command line read empty is read again
+#: (an exec swaps in its new mm before it sets the new arguments, so an exec in
+#: progress reads empty for a moment). Still empty at the end, it is unknown.
+_EMPTY_REREAD_SECONDS = 2.0
+_EMPTY_REREAD_INTERVAL = 0.05
 
 
 def _empty_cmdline_harmless(pid: str) -> bool | None:
     """For a process whose command line read EMPTY: True when its stat positively
-    shows it exited (Z/X) or is a kernel thread, None when it is gone, False when
-    neither is established (#2392 seat R1: empty is not proof of exit)."""
+    shows it exited (Z/X), is exiting or is a kernel thread, None when it is gone,
+    False when none is established (#2392 seat R1: empty is not proof of exit)."""
 
     try:
         text = Path(f"{_PROC_ROOT}/{pid}/stat").read_text(encoding="ascii", errors="replace")
@@ -851,39 +859,77 @@ def _empty_cmdline_harmless(pid: str) -> bool | None:
         state, flags = fields[0], int(fields[6])
     except (IndexError, ValueError):
         return False
-    return state in ("Z", "X") or bool(flags & _PF_KTHREAD)
+    return state in ("Z", "X") or bool(flags & (_PF_KTHREAD | _PF_EXITING))
+
+
+def _read_cmdline(pid: str) -> bytes | None:
+    """``pid``'s raw command line; None when the process is gone. OSError when it
+    cannot be read, ValueError when it is over the bound."""
+
+    try:
+        with open(f"{_PROC_ROOT}/{pid}/cmdline", "rb") as handle:
+            raw = handle.read(_CMDLINE_LIMIT + 1)
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    if len(raw) > _CMDLINE_LIMIT:
+        raise ValueError(f"command line over {_CMDLINE_LIMIT} bytes")
+    return raw
 
 
 def _proc_command_lines() -> tuple[set[tuple[str, ...]], set[str], list[str]]:
     """One pass over procfs: every live process's argv, the launch tokens those argv
     carry, and the processes whose argv is UNKNOWN (unreadable, over the bound, or
-    empty without proof of exit or of being a kernel thread)."""
+    empty -- still empty after the bounded re-reads -- without proof that it exited,
+    is exiting or is a kernel thread)."""
 
     seen: set[tuple[str, ...]] = set()
     launches: set[str] = set()
     unknown: list[str] = []
+    empty: list[str] = []
+
+    def take(raw: bytes) -> None:
+        argv = tuple(part.decode("utf-8", "surrogateescape") for part in raw.rstrip(b"\0").split(b"\0"))
+        seen.add(argv)
+        launches.update(part[len(LAUNCH_PREFIX):] for part in argv if part.startswith(LAUNCH_PREFIX))
+
     for entry in os.scandir(_PROC_ROOT):
         if not entry.name.isdigit():
             continue
         try:
-            with open(f"{_PROC_ROOT}/{entry.name}/cmdline", "rb") as handle:
-                raw = handle.read(_CMDLINE_LIMIT + 1)
-        except (FileNotFoundError, ProcessLookupError):
-            continue
+            raw = _read_cmdline(entry.name)
         except OSError as exc:
             unknown.append(f"{entry.name}: command line unreadable ({exc.strerror or exc})")
             continue
-        if len(raw) > _CMDLINE_LIMIT:
-            unknown.append(f"{entry.name}: command line over {_CMDLINE_LIMIT} bytes")
+        except ValueError as exc:
+            unknown.append(f"{entry.name}: {exc}")
             continue
-        if not raw:
-            harmless = _empty_cmdline_harmless(entry.name)
-            if harmless is False:
-                unknown.append(f"{entry.name}: empty command line, not exited, not a kernel thread")
+        if raw is None:
             continue
-        argv = tuple(part.decode("utf-8", "surrogateescape") for part in raw.rstrip(b"\0").split(b"\0"))
-        seen.add(argv)
-        launches.update(part[len(LAUNCH_PREFIX):] for part in argv if part.startswith(LAUNCH_PREFIX))
+        if raw:
+            take(raw)
+        elif _empty_cmdline_harmless(entry.name) is False:
+            empty.append(entry.name)
+    deadline = time.monotonic() + _EMPTY_REREAD_SECONDS
+    while empty:
+        pending: list[str] = []
+        for pid in empty:
+            try:
+                raw = _read_cmdline(pid)
+            except (OSError, ValueError):
+                raw = b""
+            if raw is None:
+                continue
+            if raw:
+                take(raw)
+            elif _empty_cmdline_harmless(pid) is False:
+                pending.append(pid)
+        empty = pending
+        if not empty or time.monotonic() >= deadline:
+            break
+        time.sleep(_EMPTY_REREAD_INTERVAL)
+    unknown.extend(
+        f"{pid}: empty command line, not exited, not exiting, not a kernel thread" for pid in empty
+    )
     return seen, launches, unknown
 
 
