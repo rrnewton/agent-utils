@@ -1278,8 +1278,15 @@ It was dropped because finding them means scanning every process's mount namespa
 
 **Open question: the space of a deleted subvolume while a stale copy remains.** Whether btrfs
 gives back the space of a deleted subvolume while such a private copy still exists is not
-measured yet; it is being measured on a real pass of 24 subvolumes. Until that is settled, treat
-the space as possibly still in use until the last process holding the copy has exited.
+proven. One observed data point, from a real pass on 2026-11-28: a reclaim, run as root, of 24
+old validate subvolumes deleted 15 (36,891,334,055 bytes listed), refused 7 (their owning lane
+was live), kept 2 (no provable owner) and found 0 busy. About two minutes later the image's used
+space had gone from 533.84e9 to 498.08e9 bytes (-35.76e9, about 97% of the listed bytes), and the
+trim of the slots image then took the filesystem holding the image from 506.83e9 to 556.63e9
+bytes. So for those entries nothing pinned the freed space: not pinned in practice here. That is
+NOT a proof for a stale private copy, since none was shown to exist in that pass. Until the
+question is settled, treat the space of a subvolume deleted under a stale private copy as
+possibly still in use until the last process holding the copy has exited.
 
 That delete is the teardown's only deleter, including when `wrkslots recover` finishes an
 interrupted teardown. It runs no `git worktree prune` (which is repository-wide) and deletes no
