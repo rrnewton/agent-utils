@@ -1185,8 +1185,8 @@ keep the previous path unchanged.
 removes a validate slot on a worktrees-image bind with no process census, and the command returns
 within a fixed bound whatever the kernel does. Every step that can block in the kernel (the kill
 and its wait, each privileged `umount`/`mount`/`btrfs` helper, the namespace pass, every read of
-this process's mount table, and in recovery the process census and the check described below)
-runs in a child process. Creating the child is the one synchronous step; every wait after it,
+this process's mount table, and in recovery the helper check and the private-admin inventory
+described below) runs in a child process. Creating the child is the one synchronous step; every wait after it,
 feeding the child its input included, goes through `poll()` against the step's deadline. At the
 deadline it sends SIGTERM, then SIGKILL, waits a fixed 2-second grace, and then ABANDONS a child
 it could not reap (one in uninterruptible sleep), reporting it by pid and start time. A
@@ -1194,22 +1194,36 @@ privileged helper that times out is always treated as abandoned, since its root 
 outlive `sudo`. After an abandonment the command makes no further mount or mount-table call, so
 the bind state is left unknown, and it refuses by name with nothing deleted on incomplete
 evidence. A result is framed and bounded; one over its bound or cut short is refused as
-incomplete evidence, never read as a shorter result. A helper that can change state (a privileged
-`mount`, `umount` or `btrfs subvolume delete`) is written into the finish journal BEFORE it starts
-(`x.removal_policy.abandoned`, state `launched`: its command line, boot id and time), dropped
-when it ends, and marked `abandoned` with its wrapper's pid and start time when it times out; if
-that record cannot be written, the helper is not started. The bound is on the command's return, not on how long an abandoned helper lives. The
-step bounds are listed below; the command's total is their sum plus 2.5 seconds per helper.
+incomplete evidence, never read as a shorter result.
+
+A helper that can change state (the kill, and a privileged `mount`, `umount` or `btrfs subvolume
+delete`) is written into a journal BEFORE it starts, with state `launched`, its command line, boot
+id, time, and a random launch token that its bootstrap also carries in its own argv
+(`--launch=TOKEN`). If that record cannot be written, the helper is not started. The kill runs
+before the finish journal exists, so it is written into the batch's seal journal
+(`x.unit_proof_helpers`); every other helper goes into the finish journal
+(`x.removal_policy.abandoned`). The bootstrap reports its pid and start time and then waits. It
+runs the privileged command (or the kill) only after that identity is journaled (state `bound`;
+exec keeps both) and it has been sent its go. If the command dies before that, the bootstrap reads
+end-of-file and exits without running anything; if the identity cannot be journaled, the
+bootstrap is killed before it acts. The entry is dropped when the helper ends, and marked
+`abandoned` when it times out.
+
+The bound is on the command's return, not on how long an abandoned helper lives. The step bounds
+are listed below; the command's total is their sum plus 2.5 seconds per helper.
 
 What the command still does itself, and can therefore be held by: the registry and control-file
 I/O (journal, events, hold) and the preflight every removal runs (owner liveness reads, bounded
-Git subprocesses). A hung control filesystem blocks every wrkslots command the same way.
+Git subprocesses, the admission checks below). A hung control filesystem blocks every wrkslots
+command the same way.
 
 **Admission.** Before any target is sealed, killed, held or fenced (the batch writes its own
 empty seal journal first), the row must be a Git validate row on a worktrees-image bind with its
 bind record: not Eden, not a per-slot disk image, not the direct layout. The bind's identity
 must be consistent (the record names one subvolume directly under the image root, and a live
-bind shows exactly that subvolume), and no checkout may carry an operator's Git lock. Every
+bind shows exactly that subvolume), and no checkout may carry an operator's Git lock in any
+repository that may register it (the set the delete step's own lock check uses); a lock state
+that cannot be read refuses too. Every
 gitlink in the checkout's index is classified: an absent or empty directory (an uninitialized
 submodule) passes, and so does one whose Git directory lies inside the superproject worktree's
 own Git directory (Git's default for a linked worktree, `.git/worktrees/ID/modules/NAME`, nested
@@ -1273,12 +1287,32 @@ wrkslots, whose `recover` refuses the held slot. The journal also records the ba
 the fence saw beneath the bind (`x.removal_policy.fenced_underlay`). After a crash between the
 subvolume delete and the removal of that empty directory, recovery removes it only when it is
 exactly that directory, then completes, reporting each private submodule Git directory again
-from the retained registration. Recovery first checks, in a child, whether each recorded helper
-(launched or abandoned) still runs: its wrapper by pid and start time, and any process running
-its recorded command line (the root command can outlive `sudo`). An unknown boot id or unreadable
-evidence counts as still running. While one does, recovery refuses `helper-still-running` and
-does nothing else (no restoration, no mount call). Once they have exited it clears the record
-and re-derives the state: the bind is re-established where the subvolume still exists. A
+from the retained registration. That inventory runs in a child, bounded (4096 entries, 16 levels
+and a 60-second wall backstop) and never following a symlink. When it cannot be completed it is
+reported as unknown with its reasons (`submodule-admin-inventory=unknown: ...`,
+`submodules-pending=unknown`), never as a shorter count; nothing in the registration is deleted
+either way.
+
+Recovery first checks, in a child, whether each recorded helper (launched, bound or abandoned)
+still runs. A helper counts as running when, on the same boot:
+- a process is alive with its bound pid and start time;
+- a process carries its launch token (a bootstrap, before or without exec); or
+- a process is running its recorded command line (the root command can outlive `sudo`).
+
+An unknown boot id counts as still running. So does any process whose command line is
+unreadable, or empty (after bounded re-reads, since an exec in progress reads empty for a moment)
+without proof that it exited, is exiting or is a kernel thread. While a helper may still run,
+recovery refuses `helper-still-running` and does nothing else (no restoration, no mount call).
+Seal recovery does the same for the seal's recorded kill, so the seal (which blocks
+`validate-run`) stays until the kill has ended.
+
+Once they have exited, recovery clears the record and re-derives the state: the bind is
+re-established where the subvolume still exists. Recovery of a present checkout then runs the
+same proof as the teardown: the kill (step 1, recorded in the finish journal), then the delete
+step's one-shot unmount, the one namespace pass and the delete. It runs no process census, and
+under this policy no seal recovery runs an operator process scan. A sealed target that is absent
+while its row remains, with its coordinator not proven dead, stays until that coordinator has
+exited. A
 recovery that used `--accept-unreadable-namespace` prints what it accepted
 (`unit-proof-recovery ... accepted=...`) on success and on refusal. The hold is released only under the
 registry locks, at the end of the command that completed the teardown, or of the one that ran
