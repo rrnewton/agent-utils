@@ -478,9 +478,12 @@ import json, os, sys
 args = sys.argv[1:]
 out_path = args[args.index("--output-last-message") + 1]
 prompt = sys.stdin.read()
+# One invocation, one state: a split's single job is never answered, so the split stays
+# retryable until it is fatal. (Keyed on the parent pid, this depended on how the host starts
+# python3: a launcher parent made every invocation fresh, a direct start shared the state.)
 state_path = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
-    f"state-{os.getppid()}.json")
+    f"state-{os.getpid()}.json")
 try:
     state = json.load(open(state_path))
 except Exception:
