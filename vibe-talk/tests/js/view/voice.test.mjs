@@ -73,6 +73,47 @@ test("`#1587 autoplay-follow-scroll`: the band is the middle third; only a highl
   assert.equal(pause.paused("m2", false), false, "following stayed paused into the next read");
 });
 
+test("`#2527 read-start-follow-after-reader-scroll`: between Read and the read's start, a scroll with the reader's hand on the list cancels the start-follow; a page-made scroll does not; pause() pauses outright", () => {
+  const { createStartScrollWatch, createFollowPause, SCROLL_KEYS } = VIEW_VOICE;
+  const watch = createStartScrollWatch();
+  // A page-made move (no hand first): the start-follow stands.
+  watch.open("m1");
+  watch.scrolled();
+  assert.equal(watch.close("m1"), false, "a scroll with no reader's hand before it cancelled the start-follow");
+  // The reader's hand, then the scroll it makes: cancelled.
+  watch.open("m1");
+  watch.readerHand();
+  watch.scrolled();
+  assert.equal(watch.close("m1"), true, "the reader's scroll in the start window did not cancel the start-follow");
+  // A hand with no scroll (a wheel at the list's end) moved nothing.
+  watch.open("m1");
+  watch.readerHand();
+  assert.equal(watch.close("m1"), false, "a hand that scrolled nothing cancelled the start-follow");
+  // The window is per read: a newer read opens its own, and an older read's close is not it.
+  watch.open("m1");
+  watch.readerHand();
+  watch.scrolled();
+  watch.open("m2");
+  assert.equal(watch.close("m2"), false, "a scroll in an earlier read's window cancelled the next read's start-follow");
+  watch.open("m3");
+  watch.readerHand();
+  watch.scrolled();
+  assert.equal(watch.close("m1"), false, "another read's close took this read's window");
+  // Closed: nothing outside a window counts.
+  watch.readerHand();
+  watch.scrolled();
+  assert.equal(watch.close("m3"), false, "a scroll after the window closed counted");
+  for (const key of ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]) assert.ok(SCROLL_KEYS.has(key), `${key} does not scroll`);
+  assert.ok(!SCROLL_KEYS.has("a"));
+  const pause = createFollowPause();
+  assert.equal(pause.isPausedFor("m1"), false);
+  pause.pause("m1");
+  assert.equal(pause.isPausedFor("m1"), true, "isPausedFor did not see the pause");
+  assert.equal(pause.isPausedFor("m2"), false, "isPausedFor saw another read's pause");
+  assert.equal(pause.paused("m1", false), true, "pause() did not pause following");
+  assert.equal(pause.paused("m1", true), false, "following stayed paused with the light back in the band");
+});
+
 test("`#2003 vibe-talk-read-starts-on-screen`: the first meaningful visible item starts the read; a sliver does not", () => {
   const { firstMeaningfulVisible, MEANINGFUL_VISIBLE_PX } = VIEW_VOICE;
   assert.equal(MEANINGFUL_VISIBLE_PX, 40);

@@ -56,6 +56,10 @@ export function createFollowPause(now: () => number = () => Date.now()) {
       if (now() - ownScrollAt < 1000) { ownScrollAt = Number.NEGATIVE_INFINITY; return; }
       pausedFor = readId;
     },
+    /** Pause following for `readId` outright (`#2527`: the reader scrolled before the read began). */
+    pause(readId: string): void { pausedFor = readId; },
+    /** Whether following stands paused for `readId` now, without the band check `paused` makes (`#2527`). */
+    isPausedFor(readId: string): boolean { return pausedFor === readId; },
     paused(readId: string, targetInBand: boolean): boolean {
       if (pausedFor === null) return false;
       if (pausedFor !== readId || targetInBand) { pausedFor = null; return false; }
@@ -66,3 +70,37 @@ export function createFollowPause(now: () => number = () => Date.now()) {
 }
 
 export type FollowPause = ReturnType<typeof createFollowPause>;
+
+/** Keys that scroll the list the keyboard stands in (`#2527`). */
+export const SCROLL_KEYS: ReadonlySet<string> = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+
+/**
+ * `#2527 read-start-follow-after-reader-scroll`. The window between pressing Read and the read's
+ * start (its first part ready, the player started), where `#1588`'s start-follow brings the row
+ * into the band. A scroll of the READER's own in that window (their hand on the list: a wheel, a
+ * touch drag, the scrollbar, a scroll key, then the scroll it makes) cancels the start-follow for
+ * that read: the reader's latest act wins (rule 370). A page-made move (a redraw's scroll keeping,
+ * a jump, the follow's own scroll) brings no hand with it, so it never counts. No timer: the hand
+ * and the scroll decide, however long the start takes.
+ */
+export function createStartScrollWatch() {
+  let openFor: string | null = null;
+  let hand = false;
+  let moved = false;
+  return {
+    /** A fresh read was asked for: its window opens. */
+    open(readId: string): void { openFor = readId; hand = false; moved = false; },
+    /** The reader's hand on the list (a wheel, a touch drag, the scrollbar, a scroll key). */
+    readerHand(): void { if (openFor !== null) hand = true; },
+    /** The list scrolled: the reader's own when their hand came first in this window. */
+    scrolled(): void { if (openFor !== null && hand) moved = true; },
+    /** The read began: whether the reader scrolled in its window. The window closes. */
+    close(readId: string): boolean {
+      const scrolled = openFor === readId && moved;
+      openFor = null; hand = false; moved = false;
+      return scrolled;
+    },
+  };
+}
+
+export type StartScrollWatch = ReturnType<typeof createStartScrollWatch>;

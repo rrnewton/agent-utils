@@ -6,7 +6,7 @@ import { cardRootOf, idsOf, rowMessages, rowSeen } from "../../view/channel/inde
 import { browserSpeechFailure } from "../../present/notices/index.ts";
 import { isNoise } from "../../present/rows/index.ts";
 import { childByClass } from "../../view/dom/index.ts";
-import { createFollowPause, followBand, followBehavior, followDelta, inFollowBand } from "./followscroll.ts";
+import { createFollowPause, createStartScrollWatch, followBand, followBehavior, followDelta, inFollowBand, SCROLL_KEYS } from "./followscroll.ts";
 import type { Message } from "../../contract/index.ts";
 import type { ApiRequestOptions } from "../../core/api/index.ts";
 import type { DeviceSettings, ReadAudioSource } from "../../core/settings/index.ts";
@@ -2298,6 +2298,37 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   let followPort: HTMLElement | null = null;
   /** Where the follow's last scroll was headed, so its own scroll events are told from the reader's. */
   let followTargetTop: number | null = null;
+  /** `#2527 read-start-follow-after-reader-scroll`: the reader's own scroll between Read and the read's start, and the port watched for it. */
+  const startScroll = createStartScrollWatch();
+  let startScrollPort: HTMLElement | null = null;
+
+  /**
+   * `#2527`: open the start window for a fresh read of `id`. The reader's hand on the list (a
+   * wheel, a touch drag, a press on the scrollbar, a scroll key outside a text field) followed by
+   * a scroll is the reader scrolling; a scroll with no hand before it is the page's own. Watched
+   * on `#scroll-area`, once a port, as the follow's own scroll listener is.
+   */
+  function watchStartScroll(id: string): void {
+    let area: HTMLElement | null = null;
+    try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
+    if (area && startScrollPort !== area && typeof area.addEventListener === "function") {
+      startScrollPort = area;
+      const port = area;
+      const hand = () => startScroll.readerHand();
+      port.addEventListener("wheel", hand, { passive: true, capture: true });
+      port.addEventListener("touchmove", hand, { passive: true, capture: true });
+      // The scrollbar is the port itself under the pointer; a row, a button or a chip is not.
+      port.addEventListener("pointerdown", (event: Event) => { if (event.target === port) hand(); }, { passive: true, capture: true });
+      port.addEventListener("keydown", (event: Event) => {
+        const key = (event as KeyboardEvent).key;
+        const target = event.target as HTMLElement | null;
+        const typing = !!target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ""));
+        if (!typing && SCROLL_KEYS.has(key)) hand();
+      }, { capture: true });
+      port.addEventListener("scroll", () => startScroll.scrolled(), { passive: true });
+    }
+    startScroll.open(id);
+  }
 
   /**
    * `#1587 autoplay-follow-scroll`. Keep what is being read in the middle third of the
@@ -3575,7 +3606,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * it (`createScrollKeeping.readFollowing`, `createThreadEntry.readFollowing`).
    */
   function readFollowing() {
-    return nowPlaying !== null && nowPlaying.kind !== "document" && nowPlaying.paused !== true;
+    // `#2527`: a follow the reader's own scroll has paused (`#1587`, or before the read began) will
+    // not put them back, so the holders keep the reader's place instead of standing down for it.
+    return nowPlaying !== null && nowPlaying.kind !== "document" && nowPlaying.paused !== true &&
+      !followPause.isPausedFor(nowPlaying.id);
   }
 
   /** Hold the read (`true`) or carry on from where it was held (`false`). The one path. */
@@ -4260,6 +4294,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // `#2058`: the real read has taken over from the jump's optimistic paint.
     jumpPaint = null;
     setReadState("ready");
+    // `#2527 read-start-follow-after-reader-scroll`: decided BEFORE the redraw below. A reader who
+    // scrolled between pressing Read and this start keeps where they scrolled: following is paused
+    // for this read, so the redraw (the row being read opening up, out of their view) is held on
+    // the reader's place (`readFollowing` is false) instead of left for a follow that will not come.
+    const freshStart = !isDocument && first === 0 && recovery === 0 && !hold;
+    const readerScrolledAtStart = startScroll.close(id);
+    if (freshStart && readerScrolledAtStart) followPause.pause(id);
     // A document read lights no channel row: there is none of it to redraw.
     if (!isDocument) deps.eachColumn(deps.renderChannelRows);
     renderReadSteer();
@@ -4277,7 +4318,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // undo it. A step, jump or recovery restart (first/recovery/hold) is the reader's
     // own move: following there would pull a scrolled-away reader back and drop the
     // jump-to-reading chip (`#837`).
-    if (!isDocument && first === 0 && recovery === 0 && !hold) { const row = readingRowsOf(id)[0]; if (row) followReading(row); }
+    // `#2527`: a reader who scrolled between pressing Read and this start keeps where they
+    // scrolled (paused above): their act is the latest, so the start-follow stands down, as a
+    // scroll while playing pauses it (`#1587`), back when the light is in the band again, at the
+    // next read, or with the jump-to-reading chip.
+    if (freshStart && !readerScrolledAtStart) { const row = readingRowsOf(id)[0]; if (row) followReading(row); }
     const begun = startPlayer(first);
     // A jump made while held cues this block up held (`#434 read-aloud-pause`): the hold lands in
     // the same tick the player starts, before a streamed part's cushion or an element's first
@@ -4328,6 +4373,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (!channel) {
       return;
     }
+    // `#2527`: from the press on, a scroll of the reader's own cancels this read's start-follow.
+    if (from === null) watchStartScroll(id);
     const ticket = readingTicket;
     // BEFORE the await, and this is the point: everything below is remote, and the reader is owed an
     // answer now rather than when ElevenLabs is finished.

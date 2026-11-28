@@ -1,0 +1,21 @@
+steps:
+  # `#2527 read-start-follow-after-reader-scroll` (the liaison's rule: the reader's latest act wins):
+  # a reader who scrolls by hand (wheel, touch drag, PageDown) between pressing Read and the read's
+  # start keeps where they scrolled: the start-follow does not pull them back, and the read plays; a
+  # page-made move in the same window still gets the start-follow. The start is held by the fixture
+  # (every speech prepare waits for the walk), so nothing depends on timing.
+  - group: check
+    job: read-start-follow-browser
+    desc: a reader's own scroll between Read and the read's start is not pulled back by the start-follow (0.5 px on every frame) and the read plays, while a page-made move still gets the follow, in current Chromium at 1280x800 and 390x844 by touch (#2527)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/read_start_follow_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 600
+    cpu_timeout: 180
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 40
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824
