@@ -46,3 +46,5 @@ Resolution audit (converted = CPU work budget at the same nominal limit plus a w
 - Follow-ups (still wall-bounded work, deliberately left for a separate change): the reclaimable-output walk (20 seconds), the retained-handle census (30 seconds), unit-resolution judgments (20 seconds), and operator `--scan-timeout` / `--census-seconds` bounds.
 
 Deterministic proof: `py/wrkslots/tests/test_cpu_time_budgets.py` injects CPU and wall clocks (under-budget completion with wall past the old budget, CPU refusal, backstop refusal, census completion), plus `census_budget_tests` in the Rust edition. The three named hot-host tests pass focused; full gating evidence is recorded with the landing.
+
+Related closures: this change closes the budget cause of #2459 (the remove-agent-batch per-item wall-clock budget, including ordinary remove as a batch of one); un-quarantining its two shared-submodule cases still needs their namespaced gate run. It does not by itself close a host-census wall bound kept on wall time above (see the validate-remove census entry); #2499 should be checked against that kept bound before closing.

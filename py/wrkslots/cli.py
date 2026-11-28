@@ -77826,7 +77826,7 @@ def _run_item_scan(
             return _item_budget_refusal(what)
         return Refusal(
             f"process use is indeterminate because {what} exceeded its "
-            f"{seconds:g}-second CPU bound"
+            f"{seconds:g}-second CPU work budget"
         )
 
     return _run_bounded_scan(
