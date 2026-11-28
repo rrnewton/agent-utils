@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-services-refresh-no-reload: move unit-file services onto a new snapshot without a user-manager daemon-reload'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
@@ -8,7 +8,8 @@ labels:
 - services
 - hot-machine
 created_at: 2026-11-24T15:11:00-05:00
-updated_at: 2026-11-24T15:11:00-05:00
+updated_at: 2026-11-28T16:30:07-05:00
+closed_at: 2026-11-28T16:30:07-05:00
 ---
 
 # Description
@@ -36,3 +37,7 @@ Result: a refresh of any unit-file service (headless wrappers, watchers, bridges
 # Notes
 
 Requested by a consumer team's lead on 2026-11-24: their headless wrapper can't be refreshed while their validations run, because the refresh plan includes a daemon-reload.
+
+## Resolution
+
+[watermelon-full-preview] Closed 2026-11-28: superseded by #2441 (99aab264, 37d3cee5): the link form covers every #2221 acceptance criterion; the state-file launcher is archived privately (~/agent_scratch/archive/2026-11-28/mu-svcreload-2221.bundle, tip 913a1bd8, never pushed to GitHub).
