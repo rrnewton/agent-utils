@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections.abc import Sequence
+from typing import cast
 from pathlib import Path
 
 import pytest
@@ -4235,3 +4236,142 @@ def test_real_sl_shared_store_scopes_drafts(tmp_path: Path) -> None:
             config, checkout, **scoped_kwargs  # type: ignore[arg-type]
         )
     assert unjudged_hidden in str(refused.value)
+
+
+# ------------------------------------------------ #2392 seat B2: Eden under unit-proof
+
+
+class _Sink(Exception):
+    """A trapped Eden or recursive deletion sink was reached."""
+
+
+def _trap_every_eden_and_recursive_sink(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    reached: list[str] = []
+
+    def trap(name: str) -> object:
+        def sink(*args: object, **kwargs: object) -> object:
+            reached.append(name)
+            raise _Sink(name)
+
+        return sink
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", trap("_eden_runner"))
+    monkeypatch.setattr(eden, "remove_sequence", trap("eden.remove_sequence"))
+    monkeypatch.setattr(shutil, "rmtree", trap("shutil.rmtree"))
+    monkeypatch.setattr(wrkslots_cli, "_remove_slot_directory", trap("_remove_slot_directory"))
+    monkeypatch.setattr(wrkslots_cli, "_remove_fenced_directory", trap("_remove_fenced_directory"))
+    return reached
+
+
+def _eden_unit_proof_slot(tmp_path: Path) -> tuple[Path, wrkslots_cli.Config, Path, Path]:
+    """An Eden validate row with a dead owner, its state dir holding a 'bound' tree (the
+    stand-in for a bind under .eden-state that rmtree would traverse), and a sentinel
+    outside the slot. Returns (root, config, slot path, victim file)."""
+
+    root, _upstream = _absent_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record = _eden_validate_record(config, str(tmp_path / "eden-backing-repos" / "backing"))
+    dead_owner = dataclasses.replace(
+        wrkslots_cli._read_process_identity(os.getpid()), pid=2_147_483_647
+    )
+    _write_row(config, dataclasses.replace(record, owner=dead_owner))
+    slot_path = wrkslots_cli._slot_directory(config, "edenstuck", "validate")
+    (slot_path / "checkout").mkdir(parents=True)
+    victim = slot_path / ".eden-state" / "bound" / "victim.txt"
+    victim.parent.mkdir(parents=True)
+    victim.write_text("keep", encoding="utf-8")
+    return root, config, slot_path, victim
+
+
+def test_b2_unit_proof_remove_refuses_an_eden_row_before_seal_hold_or_any_sink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real entry (remove --validate-complete --unit-proof): an Eden validate row is
+    refused by name at admission; no seal, hold or finish journal is written and no Eden,
+    rmtree or generic storage sink is reached; the slot and every byte under it stay."""
+
+    root, config, slot_path, victim = _eden_unit_proof_slot(tmp_path)
+    reached = _trap_every_eden_and_recursive_sink(monkeypatch)
+    code = wrkslots_cli.main(
+        [
+            "--project-root", str(root),
+            "remove", "edenstuck", "--validate-complete", "--unit-proof",
+            "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+            "--expected-generation", "1",
+        ]
+    )
+    output = capsys.readouterr()
+    assert code != 0
+    assert "slot-not-unit-proof-placed" in output.out + output.err
+    assert "Eden" in output.out + output.err
+    assert reached == []
+    assert victim.read_text(encoding="utf-8") == "keep"
+    assert (slot_path / "checkout").is_dir()
+    assert [row.slot for row in wrkslots_cli._load_active(config).slots] == ["edenstuck"]
+    assert not list(config.control.glob("FINISH.*"))
+    assert wrkslots_cli._load_hold(config, "edenstuck") is None
+
+
+def test_b2_unit_proof_finish_and_recovery_refuse_an_eden_row_before_the_eden_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A unit-proof finish journal on an Eden row (as 2951f89e could write it, its
+    admission check disabled here) is refused by name on recovery, before any recovery
+    fence work and before the Eden dispatch: no sink is reached, the journal and the
+    hold stay, and nothing under the slot is touched."""
+
+    root, config, slot_path, victim = _eden_unit_proof_slot(tmp_path)
+    real_check = wrkslots_cli._assert_unit_proof_representation
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(*args: object, **kwargs: object) -> object:
+        raise Interrupted()
+
+    monkeypatch.setattr(wrkslots_cli, "_assert_unit_proof_representation", lambda record: None)
+    monkeypatch.setattr(wrkslots_cli, "_finish_remove_paths", interrupt)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", _StubEdenRemoval(slot_path / "checkout"))
+    with pytest.raises(Interrupted):
+        wrkslots_cli.main(
+            [
+                "--project-root", str(root),
+                "remove", "edenstuck", "--validate-complete", "--unit-proof",
+                "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+                "--expected-generation", "1",
+            ]
+        )
+    monkeypatch.undo()
+    journals = list(config.control.glob("FINISH.*edenstuck*.journal"))
+    assert len(journals) == 1
+    journal = json.loads(journals[0].read_text(encoding="utf-8"))
+    assert journal["x"]["removal_policy"]["policy"] == "unit-proof"
+    assert wrkslots_cli._load_hold(config, "edenstuck") is not None
+    capsys.readouterr()
+
+    # The in-policy finish itself refuses first, whatever its caller.
+    reached = _trap_every_eden_and_recursive_sink(monkeypatch)
+    record = wrkslots_cli._load_active(config).slots[0]
+    with pytest.raises(wrkslots_cli.Refusal, match="slot-not-unit-proof-placed.*Eden"):
+        wrkslots_cli._finish_remove_paths_in_policy(
+            config, record, {"removed": [], "removing": []}, wrkslots_cli._GitVcs(),
+            cast(
+                wrkslots_cli._FinishContext,
+                argparse.Namespace(validation_removal_proof=None, private_cleanup=None),
+            ),
+            journal_path=journals[0], unit_proof_mode=True,
+        )
+    assert real_check is wrkslots_cli._assert_unit_proof_representation
+    code = wrkslots_cli.main(
+        [
+            "--project-root", str(root),
+            "recover", "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
+        ]
+    )
+    output = capsys.readouterr()
+    assert code != 0
+    assert "slot-not-unit-proof-placed" in output.out + output.err
+    assert reached == []
+    assert victim.read_text(encoding="utf-8") == "keep"
+    assert journals[0].exists()
+    assert wrkslots_cli._load_hold(config, "edenstuck") is not None

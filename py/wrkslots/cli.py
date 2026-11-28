@@ -70921,6 +70921,14 @@ def _rollback_path_fence(
                 original, original_mode, private_identity, allow_missing=False
             )
         _fsync_directory(original.parent)
+    except _UnitProofFenceBusy as exc:
+        # #2392 seat B5: under a unit-proof journal the rollback's unmount is
+        # the one non-lazy try too; its EBUSY is named like the fence's.
+        raise Refusal(
+            f"{unitproof.CHECKOUT_IN_USE}: cannot restore path fence {fenced} to "
+            f"{original}: {exc.detail}; the fenced slot and its bind were kept, nothing "
+            "was deleted"
+        ) from exc
     except OSError as exc:
         raise Refusal(f"cannot restore path fence {fenced} to {original}: {exc}") from exc
     journal["phase"] = "prepared"
@@ -71385,6 +71393,31 @@ def _record_is_eden(record: ActiveRecord) -> bool:
 
     checkouts = getattr(record, "checkouts", None) or ()
     return bool(checkouts) and all(item.vcs == "eden" for item in checkouts)
+
+
+def _assert_unit_proof_representation(record: ActiveRecord) -> None:
+    """Refuse, before any representation dispatch, a row the unit-proof teardown
+    cannot take (#2392 seat B2): only a Git validate slot can be a worktrees-image
+    bind whose subvolume delete is the teardown's one deleter. An Eden row (any Eden
+    checkout) never reaches the Eden removal sequence, its recursive deletes or the
+    generic storage remover under the unit-proof policy, on remove or on recovery.
+    The finer placement checks (per-slot image, direct layout, no bind, submodules)
+    stay where the bind is known (:func:`_validate_subvolume_delete_first`)."""
+
+    if record.slot_type != "validate":
+        raise Refusal(
+            f"{unitproof.NOT_PLACED}: --unit-proof applies only to validate slots; "
+            f"{record.slot} is {record.slot_type}; nothing was deleted"
+        )
+    eden = [item.name for item in record.checkouts if item.vcs == "eden"]
+    if eden or any(item.vcs != "git" for item in record.checkouts):
+        kinds = sorted({item.vcs for item in record.checkouts})
+        raise Refusal(
+            f"{unitproof.NOT_PLACED}: validate slot {record.slot} has "
+            f"{'Eden' if eden else 'non-Git'} checkouts ({', '.join(kinds)}), not a "
+            "worktrees-image bind whose subvolume delete is the unit-proof teardown's "
+            "only deleter; nothing was deleted (use the ordinary remove for this slot)"
+        )
 
 
 def _is_own_git_repository(probe: _GitVcs, repository: Path) -> bool:
@@ -72007,6 +72040,9 @@ def _finish_remove_paths_in_policy(
     all_names = {item.name for item in record.checkouts}
     if not removed <= all_names:
         raise StateError("finish journal names a checkout that is not in the active record")
+    if unit_proof_mode:
+        # #2392 seat B2: before any representation dispatch.
+        _assert_unit_proof_representation(record)
     if _record_is_eden(record):
         # Eden removal sequence (#1204): salvage, eden remove, verified
         # orphan checks, then slot storage teardown. The git path fence
@@ -76825,6 +76861,7 @@ def _seal_validate_batch_targets(
     owned_seal: list[_RegularFileIdentity],
     *,
     single_validate_complete: bool = False,
+    unit_proof: bool = False,
 ) -> None:
     """Preflight and seal each eligible target while the mutation locks are held.
 
@@ -76915,6 +76952,10 @@ def _seal_validate_batch_targets(
                             "ordinary agent-slot reclaim conditions"
                         )
                     raise Refusal("batch validation cleanup accepts only validate slots")
+                if unit_proof:
+                    # #2392 seat B2: an Eden or non-Git row is never sealed
+                    # (no hold, no journal) for a unit-proof teardown.
+                    _assert_unit_proof_representation(record)
                 _assert_not_held(config, record)
                 owner_state, owner_detail = _process_state(record.owner)
                 live_validate_owner = bool(
@@ -77554,6 +77595,7 @@ def _remove_validate_batch(
             removal_proofs,
             owned_seal,
             single_validate_complete=single_validate_complete,
+            unit_proof=unit_proof,
         )
         # Lock acquisition and the exact seal/preflight establish which paths
         # the census must cover, but are not census work.  Starting this budget
@@ -83669,6 +83711,9 @@ def _recover_finish_resume(
         # mode (one-shot unmounts, the namespace pass, no fallback, nothing
         # deleted outside the subvolume), never as an ordinary removal.
         recovery_unit_proof = _removal_policy(config, path, journal) == REMOVAL_POLICY_UNIT_PROOF
+        if recovery_unit_proof:
+            # #2392 seat B2: before any recovery fence, census or deletion.
+            _assert_unit_proof_representation(record)
         if recovery_unit_proof and private_identity is None:
             raise Refusal(
                 f"removal-policy: {path.name} is a unit-proof teardown without its "
@@ -83766,30 +83811,69 @@ def _recover_finish_resume(
                 config, record.slot, record.slot_type
             ).exists(),
         )
-        journal = _finish_remove_paths(
-            config,
-            record,
-            journal,
-            _GitVcs(),
-            recovery_finish,
-            journal_path=path,
-        )
+        try:
+            journal = _finish_remove_paths(
+                config,
+                record,
+                journal,
+                _GitVcs(),
+                recovery_finish,
+                journal_path=path,
+            )
+        except Refusal:
+            _print_unit_proof_recovery_evidence(private_cleanup, record.slot, "refused", sys.stderr)
+            raise
+        evidence_context = private_cleanup
     else:
+        evidence_context = None
         if set(removed_names) != {checkout.name for checkout in record.checkouts}:
             raise StateError("removed finish phase does not name every checkout")
         _assert_physical_slot_removed(config, record, _GitVcs(), journal)
     nested_git_evidence = _nested_git_evidence_from_obj(
         journal.get("nested_git_evidence", []), "finish journal.nested_git_evidence"
     )
-    _finish_state_update(
-        config,
-        state,
-        record,
-        journal,
-        journal_path=path,
-    )
+    try:
+        _finish_state_update(
+            config,
+            state,
+            record,
+            journal,
+            journal_path=path,
+        )
+    except (Refusal, StateError):
+        _print_unit_proof_recovery_evidence(evidence_context, record.slot, "refused", sys.stderr)
+        raise
     print(f"recovered finish: archived and removed slot={record.slot}")
+    _print_unit_proof_recovery_evidence(evidence_context, record.slot, "recovered", sys.stdout)
     _print_nested_git_evidence(nested_git_evidence)
+
+
+def _print_unit_proof_recovery_evidence(
+    private_cleanup: _PrivateCleanupContext | None, slot: str, outcome: str, stream: TextIO
+) -> None:
+    """Echo what THIS recovery attempt measured of the namespace pass, success or
+    refusal (#2392 seat B4): every accepted unreadable process as pid:comm:cgroup,
+    the unreadable ones, and the pass's own counts. Nothing recovery did not measure
+    (kill time, load, counters) is printed; without a pass, nothing is."""
+
+    if private_cleanup is None or not private_cleanup.unit_proof:
+        return
+    scan = private_cleanup.unit_proof_report.get("namespace_scan")
+    if not isinstance(scan, Mapping):
+        return
+    accepted = scan.get("accepted")
+    unreadable = scan.get("unreadable")
+    fields = [
+        f"slot={slot}",
+        f"outcome={outcome}",
+        f"complete={'yes' if scan.get('complete') else 'no'}",
+        f"namespaces={scan.get('namespaces')}",
+        f"scan_s={scan.get('seconds')}",
+        "accepted=" + (",".join(str(item) for item in accepted) if accepted else "none"),
+        "unreadable=" + (",".join(str(item) for item in unreadable) if unreadable else "none"),
+        "policy_accept=" + (",".join(private_cleanup.accept_unreadable) or "none"),
+    ]
+    print("unit-proof-recovery " + " ".join(fields), file=stream)
 
 
 def _record_finish_recovery_refusal(
@@ -106192,40 +106276,53 @@ def _cmd_recover(
                 raise Refusal(
                     "--retry-running-hook and --abort-create apply only to create journals"
                 )
+            # #2392 seat B5: a unit-proof journal's policy covers ALL of its
+            # recovery's fence work (re-establishing the fence, the refusal
+            # rollback, the refusal restore and the paired seal recovery),
+            # not only the final removal: every unmount there is one-shot.
+            fence_token = (
+                _UNIT_PROOF_FENCE.set(True)
+                if _removal_policy(config, path, raw) == REMOVAL_POLICY_UNIT_PROOF
+                else None
+            )
             try:
-                _recover_finish(
-                    config,
-                    path,
-                    raw,
-                    state,
-                    coordinator,
-                    processes=processes,
-                    live_use_recheck=live_use_recheck,
-                    discard_stale_image_copy=discard_stale,
-                )
-            except Refusal as exc:
-                _restore_interrupted_private_finish_after_refusal(
-                    config, raw, exc
-                )
-                if seal_journals:
-                    try:
-                        _recover_validate_batch_seal_journal(
-                            config,
-                            recovery_kind=_ValidateBatchSealRecoveryKind.PAIRED_FINISH,
-                            retain_evidence=True,
-                        )
-                    except (Refusal, StateError) as seal_exc:
-                        # #1766: the seal error never replaces the
-                        # finish refusal that caused this recovery;
-                        # report both and record both in the journal.
-                        _record_finish_recovery_refusal(
-                            config, path, raw, exc, seal_exc
-                        )
-                        raise Refusal(
-                            f"{exc}; validation-batch seal recovery "
-                            f"also failed: {seal_exc}"
-                        ) from exc
-                raise
+                try:
+                    _recover_finish(
+                        config,
+                        path,
+                        raw,
+                        state,
+                        coordinator,
+                        processes=processes,
+                        live_use_recheck=live_use_recheck,
+                        discard_stale_image_copy=discard_stale,
+                    )
+                except Refusal as exc:
+                    _restore_interrupted_private_finish_after_refusal(
+                        config, raw, exc
+                    )
+                    if seal_journals:
+                        try:
+                            _recover_validate_batch_seal_journal(
+                                config,
+                                recovery_kind=_ValidateBatchSealRecoveryKind.PAIRED_FINISH,
+                                retain_evidence=True,
+                            )
+                        except (Refusal, StateError) as seal_exc:
+                            # #1766: the seal error never replaces the
+                            # finish refusal that caused this recovery;
+                            # report both and record both in the journal.
+                            _record_finish_recovery_refusal(
+                                config, path, raw, exc, seal_exc
+                            )
+                            raise Refusal(
+                                f"{exc}; validation-batch seal recovery "
+                                f"also failed: {seal_exc}"
+                            ) from exc
+                    raise
+            finally:
+                if fence_token is not None:
+                    _UNIT_PROOF_FENCE.reset(fence_token)
         elif kind == "legacy-validate-remove":
             if args.retry_running_hook or args.abort_create:
                 raise Refusal(

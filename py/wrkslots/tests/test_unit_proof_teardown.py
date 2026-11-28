@@ -931,7 +931,7 @@ def test_a_deleted_subvolume_is_never_rebound(
 
 
 def _interrupted_unit_proof_teardown(
-    tmp_path: Path, *, point: str = "after-path-fence"
+    tmp_path: Path, *, point: str = "after-path-fence", extra: tuple[str, ...] = ()
 ) -> tuple[Path, Path, Path, Path]:
     """A validate slot on an UNSUPPORTED placement (a plain worktree, no bind) whose
     unit-proof teardown is interrupted at ``point``, beside an unrelated MISSING
@@ -950,7 +950,7 @@ def _interrupted_unit_proof_teardown(
     interrupted = t.raw_command_with_census_authority_stub(
         project, "remove", "val1", "--validate-complete", "--unit-proof",
         "--coordinator-authorized", "--coordinator-pid", str(os.getpid()),
-        "--expected-generation", "1", env={"WRKSLOTS_TEST_INTERRUPT": point},
+        "--expected-generation", "1", *extra, env={"WRKSLOTS_TEST_INTERRUPT": point},
     )
     assert interrupted.returncode == 86, interrupted.stderr
     (journal,) = list(t.control_directory(project).glob("FINISH.*val1.journal"))
@@ -1205,3 +1205,145 @@ def test_f4_the_task_listing_reads_cgroup_procs_to_a_byte_bound(tmp_path: Path) 
     found = unitproof._remaining_tasks(cgroup)
     assert len(found) <= unitproof.REMAINING_TASKS_LIMIT + 1
     assert found[-1] in {"(more tasks not listed)", "(listing stopped at its bound)"}
+
+
+# ------------------------------------------------ #2392 seat B5: recovery rollback
+
+
+def test_b5_recovery_census_refusal_rolls_back_a_bound_fence_with_the_one_shot_unmount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real entry (recover) of an interrupted unit-proof teardown whose fenced slot is a
+    worktrees-image bind: the recovery census refuses, so recovery rolls the path fence
+    back BEFORE the finish wrapper. That rollback takes the journal's policy: the bind is
+    relocated with the one-shot unmount (once=True), the ordinary retrying unmount is
+    unreachable, and its EBUSY is named checkout-in-use-through-host-path; the journal,
+    its policy and the hold stay."""
+
+    project, _repository, journal, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
+    fenced = next(t.control_directory(project).parent.glob("**/.val1.fenced.*"))
+    # The stubs the subprocess launcher installs, in-process.
+    monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
+    monkeypatch.setattr(wrkslots, "_scoped_validation_run_cgroup_state", lambda _r: ("empty", None, "stub"))
+    monkeypatch.setattr(wrkslots, "_validation_run_host_evidence", lambda: ((), ()))
+    monkeypatch.setattr(wrkslots, "_assert_host_process_view", lambda: None)
+
+    class Census:
+        def assert_slot_unused(self, *_a: object, **_k: object) -> None:
+            raise wrkslots.Refusal(f"live process 4242 uses slot {fenced}: cwd={fenced}")
+
+    monkeypatch.setattr(wrkslots, "_capture_process_path_census", lambda *_a, **_k: Census())
+    # The fenced slot is a bind: the rollback relocates it.
+    monkeypatch.setattr(
+        wrkslots, "_worktrees_bind_slot", lambda _c, path: "val1" if Path(path) == fenced else None
+    )
+    monkeypatch.setattr(worktreesimage, "image_mount_dir", lambda *_a: tmp_path)
+    monkeypatch.setattr(wrkslots, "_refresh_owned_mounts", lambda *_a: None)
+    relocations: list[bool] = []
+
+    def relocate(*_a: object, once: bool = False) -> None:
+        relocations.append(once)
+        raise worktreesimage.WorktreesImageBusy("umount x: target is busy")
+
+    def ordinary(*_a: object, **_k: object) -> None:
+        raise AssertionError("the ordinary retrying unmount was reached")
+
+    monkeypatch.setattr(worktreesimage, "relocate_bind", relocate)
+    monkeypatch.setattr(worktreesimage, "unmount_bind", ordinary)
+    monkeypatch.setattr(worktreesimage, "umount_point", ordinary)
+    code = wrkslots.main(
+        ["--project-root", str(project), "recover", "--coordinator-authorized",
+         "--coordinator-pid", str(os.getpid())]
+    )
+    output = capsys.readouterr()
+    assert code != 0
+    assert relocations == [True]  # the one-shot unmount, once
+    assert "checkout-in-use-through-host-path: cannot restore path fence" in output.err
+    assert "live process 4242 uses slot" in output.err  # the census refusal itself
+    assert fenced.is_dir()
+    assert journal.exists() and _policy(journal) == {"policy": "unit-proof", "accept_unreadable": []}
+    assert _held(project)
+
+
+# ------------------------------------------------ #2392 seat B4: recovery echoes F5
+
+
+def _in_process_recovery_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stubs the subprocess census launcher installs, for an in-process recover."""
+
+    monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        wrkslots, "_capture_process_path_census", lambda *_a, **_k: wrkslots._ProcessPathCensus((), ())
+    )
+    monkeypatch.setattr(
+        wrkslots, "_scoped_validation_run_cgroup_state", lambda _r: ("empty", None, "stub")
+    )
+    monkeypatch.setattr(wrkslots, "_validation_run_host_evidence", lambda: ((), ()))
+    monkeypatch.setattr(wrkslots, "_assert_host_process_view", lambda: None)
+
+
+@pytest.mark.parametrize("outcome", ["refused", "recovered"])
+def test_b4_recovery_echoes_the_processes_it_accepted_on_every_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    outcome: str,
+) -> None:
+    """Real entry (recover) of a unit-proof teardown started with
+    --accept-unreadable-namespace systemd: recovery rebuilds the exception from the
+    journal, the REAL delete step (stubbed host) runs the namespace pass in the
+    recovery's own context, and recovery prints what THIS attempt accepted (pid, comm,
+    cgroup) and the unreadable processes, on success and on refusal. No kill time,
+    load or counter is printed: recovery measured none."""
+
+    (tmp_path / "p").mkdir()
+    (tmp_path / "host").mkdir()
+    project, _repository, _journal, _sentinel = _interrupted_unit_proof_teardown(
+        tmp_path / "p", extra=("--accept-unreadable-namespace", "systemd")
+    )
+    _in_process_recovery_stubs(monkeypatch)
+    cgroup = "/user.slice/user-1000.slice/user@1000.service/init.scope"
+    scan = unitproof.NamespaceScan(
+        True, 0.02, 40, 12, 3, [], ["4242:systemd:/usr/lib/systemd/systemd"],
+        accepted=[f"4242:systemd:{cgroup}"],
+    )
+    state, calls = _unit_proof_stubs(
+        monkeypatch, tmp_path / "host", scan=scan,
+        delete_error="ERROR: cannot delete" if outcome == "refused" else None,
+    )
+
+    def finish(
+        _config: object, _record: object, journal: dict[str, object], _vcs: object,
+        context: wrkslots._FinishContext, *, journal_path: Path,
+    ) -> dict[str, object]:
+        cleanup = context.private_cleanup
+        assert cleanup is not None and cleanup.unit_proof
+        assert cleanup.accept_unreadable == ("systemd",)
+        assert wrkslots._validate_subvolume_delete_first(
+            cast(wrkslots.Config, state["config"]),
+            cast(wrkslots.ActiveRecord, state["record"]),
+            cast("dict[str, object]", state["journal"]),
+            cast(wrkslots._GitVcs, state["vcs"]),
+            fenced_slot=cast(Path, state["fenced"]),
+            moved_checkouts=[cast(wrkslots.Checkout, state["checkout"])],
+            moved_paths={"main": cast(Path, state["fenced"]) / "checkout"},
+            removed=set(), removing=set(), journal_path=tmp_path / "host-journal.json",
+            registration_probe=False, unit_proof=cleanup,
+        )
+        return journal
+
+    monkeypatch.setattr(wrkslots, "_finish_remove_paths", finish)
+    monkeypatch.setattr(wrkslots, "_finish_state_update", lambda *_a, **_k: None)
+    code = wrkslots.main(
+        ["--project-root", str(project), "recover", "--coordinator-authorized",
+         "--coordinator-pid", str(os.getpid())]
+    )
+    output = capsys.readouterr()
+    assert (code == 0) == (outcome == "recovered"), output.err
+    assert any(call.startswith("scan ") for call in calls)  # the pass really ran
+    stream = output.out if outcome == "recovered" else output.err
+    lines = [line for line in stream.splitlines() if line.startswith("unit-proof-recovery ")]
+    assert lines == [
+        f"unit-proof-recovery slot=val1 outcome={outcome} complete=yes namespaces=3 "
+        f"scan_s=0.02 accepted=4242:systemd:{cgroup} "
+        "unreadable=4242:systemd:/usr/lib/systemd/systemd policy_accept=systemd"
+    ]
+    assert "load1=" not in lines[0] and "kill" not in lines[0]
