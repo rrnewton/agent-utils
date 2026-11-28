@@ -39,6 +39,12 @@ export interface IslandViewDependencies {
   pinned(): ReadonlySet<string>;
   /** Whether a search is open (nothing is let go of while one is: its results are read from what is held). */
   searchOpen(): boolean;
+  /**
+   * `#2426` R4: whether the search bar stands over the list. Its filter hides the rows a fill would
+   * bring and shortens the list so every seam is "near": seams do not fill by reaching while it
+   * stands (a tap still fills).
+   */
+  filtering?(): boolean;
   /** How much one view keeps, or null for no islands (the Threads list, a thread). */
   budget(): IslandBudget | null;
   /** Hold the row being read across `change` with the one scroll owner (`preservingScroll`). */
@@ -332,7 +338,7 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
    * asks its one), and nothing is measured while no seam stands, which is nearly always.
    */
   function onScroll(): void {
-    if (!deps.budget()) return;
+    if (!deps.budget() || (deps.filtering && deps.filtering())) return;
     const list = deps.list();
     const area = deps.area();
     if (!list || !area) return;

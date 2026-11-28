@@ -12,7 +12,7 @@ import { DISCORD_PAGE_LIMIT, exactReplyCount, threadOf } from "../../core/channe
 import type { ChannelStore, ReplyTally } from "../../core/channels/index.ts";
 import { failureWords, searchMomentWords, searchWalkProgress, searchWalkWords } from "../../present/notices/index.ts";
 import { setClassWord, setTextIfChanged } from "../dom/index.ts";
-import { SERVER_HIT_AT, SERVER_HIT_MARK, insertPlacedHits, isMessageRow, rowSentMs, rowShown } from "./rows.ts";
+import { HIT_SEAM_MARK, SERVER_HIT_AT, SERVER_HIT_MARK, insertPlacedHits, isMessageRow, rowSentMs, rowShown } from "./rows.ts";
 import type { TimelineColumn, TimelineColumnSteps, TimelineOlderPages, TimelineSelection } from "./readcore.ts";
 import type { CancelSignal } from "../../ports/index.ts";
 
@@ -136,6 +136,21 @@ export interface OlderWalksDependencies {
   messageMatchesQuery?(message: Message): boolean;
   /** `#1786 vibe-talk-search-scope-server-hits`. Draw one in-scope server hit as a normal message card. */
   serverCardNode?(hit: Message): HTMLElement;
+  /**
+   * `#2426` R4: a far hit's island grows by one around read (readcore `growAround`), the hit held where
+   * its card stood while `stillOn()` (the reader still where they tapped).
+   */
+  growAround?(target: string, stillOn?: () => boolean, wanted?: () => boolean, anchored?: (yes: boolean) => void): Promise<boolean>;
+  /** `#2426` R4: a hit sent whole, folded as an island of one with no read (readcore `foldHitAsIsland`). */
+  foldHitAsIsland?(hit: Message): boolean;
+  /** `#2426` R4: whether a hit can stand as an island in the view (readcore `canFoldAsIsland`). */
+  canFoldAsIsland?(hit: Message): boolean;
+  /** `#2426` R4: the seams of the view's held history (readcore `viewGaps`), oldest first. */
+  viewGaps?(): readonly { olderMs: number; newerMs: number }[];
+  /** `#2426` R4: the oldest message the view holds, from its own rows (readcore `viewOldestMs`). */
+  viewOldestMs?(): number | null;
+  /** `#2426` R4: the row a clear holds as the found message (filterplace `foundRow`, `#2423`), or null. */
+  foundRow?(): HTMLElement | null;
   markSearchHits(row: Element, terms: unknown): void;
   searchParsed(query: string): { terms: string[] };
   gathering: { stop(): void; start(channel: string): Promise<void>; state(): { channel: string; failed: string; state: { reached_ms?: number; oldest_ms?: number; eta_s?: number; complete?: boolean; held_reason?: string } | null } };
@@ -194,6 +209,11 @@ export interface OlderWalks {
   serverAskBelowMs(): number | null;
   /** `#2269`: whether the server's search answered the words on screen over this channel's whole history. */
   serverAnsweredWholeHistory(): boolean;
+  /**
+   * `#2426` R4: whether a search closing with `row` as the found message keeps it: a far card folded
+   * whole into the list as an island of one (`foldReaderHits`).
+   */
+  foldsOnClear(row: HTMLElement): boolean;
   channelViewWords(): string;
   oldestLoadedMs(): number | null;
   toggleServerHits(): void;
@@ -819,7 +839,14 @@ function threadScoped(): boolean {
  * and every newer match there missed.
  */
 function serverAskBelowMs(): number | null {
-  return threadScoped() ? null : oldestLoadedMs();
+  if (threadScoped()) return null;
+  // `#2426` R4 (review 2c99 item 6): with islands below the newest stretch (a link's, a kept search
+  // hit's), the server is asked below that stretch's oldest row, so the history in the gaps is searched
+  // too; the held islands' own rows are not drawn twice (`serverFreshHits`).
+  const gaps = deps.viewGaps ? deps.viewGaps() : [];
+  const newest = gaps.reduce<number | null>((best, gap) => (best === null || gap.newerMs > best ? gap.newerMs : best), null);
+  const oldest = oldestLoadedMs();
+  return newest !== null && (oldest === null || newest > oldest) ? newest : oldest;
 }
 
 /**
@@ -1364,7 +1391,7 @@ function onScreenMessageIds(): Set<string> {
 /** Take every row the server search placed out of the timeline again. */
 function clearServerHits(): void {
   const list = el("discord-log");
-  for (const node of [...list.children]) if (node.hasAttribute(SERVER_HIT_MARK)) list.removeChild(node);
+  for (const node of [...list.children]) if (node.hasAttribute(SERVER_HIT_MARK) || node.hasAttribute(HIT_SEAM)) list.removeChild(node);
   if (el("server-hits").children.length > 0) el("server-hits").replaceChildren();
 }
 
@@ -1416,6 +1443,166 @@ let placedNow: Element[] = [];
 /** Placed rows by hit, bucket and shape, reused across answers. Entries for
  * hits a later answer no longer holds are simply never placed again. */
 const placedNodes = new Map<string, HTMLElement>();
+
+/** `#2426` R4: the hit each placed card stands for, so the reader's acts can fold it (no read). */
+const placedHit = new WeakMap<Element, Message>();
+
+/** `#2426` R4: a far hit's seams, by hit and side, reused across placements. */
+const seamNodes = new Map<string, HTMLElement>();
+
+/**
+ * The time of the oldest message the view holds, from the view's own rows (readcore `viewOldestMs`):
+ * never the channel store's oldest, which holds thread reads, pins and the other views too (review 2c99
+ * item 1: a thread opened on the right older than Main's window took every far card's seam away).
+ */
+function heldOldestMs(): number | null {
+  return deps.viewOldestMs ? deps.viewOldestMs() : null;
+}
+
+/** `#2426` R4: whether `hit` can stand as an island here: the fold's, the seams' and the place-keeper's one test. */
+function islandable(hit: Message): boolean {
+  return Boolean(deps.canFoldAsIsland && deps.canFoldAsIsland(hit));
+}
+
+/**
+ * `#2426` R4 (liaison 1165): a card older than everything the view holds is an island of one. It never
+ * stands on the held rows as if the stretch between were loaded: a seam below each such card says
+ * "Messages not loaded", and tapping it grows that hit by an around read (readcore `growAround`), the
+ * card giving way to the real rows on the hit. Each seam
+ * is placed like a card (its time a half millisecond off its hit's), filtered with its card's bucket.
+ */
+function hitSeams(placed: readonly { at: number; node: HTMLElement }[]): { at: number; node: HTMLElement }[] {
+  const oldest = heldOldestMs();
+  // Islands are Main's and All's (readcore `growAround`): a thread view's hits stay as they were.
+  if (oldest === null || !deps.growAround || threadScoped()) return [];
+  const gaps = deps.viewGaps ? deps.viewGaps() : [];
+  // Where a card stands outside what the view holds: under its oldest row, or inside one of its seams.
+  const where = (at: number): string | null => {
+    if (at < oldest) return "under";
+    const gap = gaps.find((one) => at > one.olderMs && at < one.newerMs);
+    return gap ? `gap:${gap.olderMs}` : null;
+  };
+  // Only cards that can stand as islands here (a far reply in Main cannot: nothing would grow).
+  const cards = placed.filter(({ node }) => node.getAttribute(SERVER_HIT_MARK) === "card" && placedHit.has(node) &&
+    islandable(placedHit.get(node) as Message));
+  const seams: { at: number; node: HTMLElement }[] = [];
+  // One seam below each far card, which grows that card: between two far cards, and between the
+  // newest of them and the rows held. The oldest stands under the list's head, whose "Older messages"
+  // control already says that older history is not loaded, so no seam of its own above it. A run inside
+  // one of the view's seams starts on held rows (the island under that seam), so its first card has a
+  // seam above it too. Its newest card takes one below as well (review 2c99 item 3): the store's own
+  // seam stands at the gap's older edge, above the run, and the search hides it.
+  cards.forEach(({ at, node }, index) => {
+    const run = where(at);
+    if (run === null) return;
+    const hit = placedHit.get(node) as Message;
+    const bucket = node.getAttribute("data-bucket") || "";
+    // A run inside a seam starts on held rows (the island below the seam): a seam above its first card.
+    const previous = cards[index - 1];
+    if (run !== "under" && (!previous || where(previous.at) !== run)) seams.push({ at: at - 0.5, node: hitSeam(String(hit.id), "above", bucket) });
+    seams.push({ at: at + 0.5, node: hitSeam(String(hit.id), "below", bucket) });
+  });
+  return seams;
+}
+
+function hitSeam(id: string, side: string, bucket: string): HTMLElement {
+  const key = `${id}|${side}`;
+  let seam = seamNodes.get(key);
+  if (!seam) {
+    seam = document.createElement("li");
+    seam.className = "island-gap";
+    seam.setAttribute(HIT_SEAM, id);
+    const line = document.createElement("button");
+    line.type = "button";
+    line.className = "read-run island-gap-line";
+    line.textContent = "Messages not loaded";
+    line.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void growHit(id);
+    });
+    seam.append(line);
+    seamNodes.set(key, seam);
+  }
+  seam.setAttribute("data-bucket", bucket);
+  setClassWord(seam as never, "search-hidden", false);
+  return seam;
+}
+
+/** The attribute a far hit's seam carries: the hit it grows (rows.ts keeps such seams with the placed results). */
+const HIT_SEAM = HIT_SEAM_MARK;
+/** Hits whose growth is on the wire (a second tap meanwhile asks nothing more). */
+const growing = new Set<string>();
+
+/**
+ * A tap on a far hit's seam grows the hit. Only a tap: while the search stands, its filter hides the
+ * neighbours a growth brings and shortens the list until every seam is "near", so growing by reaching
+ * would read the history behind every hit for rows nobody sees.
+ */
+async function growHit(id: string): Promise<void> {
+  if (!deps.growAround || growing.has(id)) return;
+  growing.add(id);
+  // The reader at the tap (review 2c99 item 2): their input stamp and the search they tapped in. A reader
+  // who scrolls, swipes or types while the read is out, or closes the search, is not moved back to the
+  // card's place when it lands.
+  const input = deps.inputStamp ? deps.inputStamp() : null;
+  const key = searchKey();
+  // The growth is wanted while the search it was tapped in stands; a closed search lands nothing.
+  const wanted = () => searchField.open() && searchKey() === key;
+  const stillOn = () => wanted() && (input === null || !deps.inputStamp || deps.inputStamp() === input);
+  // Whether the landing held the hit where its card stood (else the row being read held).
+  let anchored = false;
+  try {
+    await deps.growAround(id, stillOn, wanted, (yes) => { anchored = yes; });
+  } finally {
+    growing.delete(id);
+  }
+  // The hit is held now (its card goes: rows.ts `keepPlacedHits`), and the seams of the far cards left
+  // are placed again against the new oldest held row. For a reader still at the hit (review f1ec N2), the
+  // hit keeps the place the landing gave it through that placement: a seam it brings between the row the
+  // scroll owner holds and the hit (a new gap run's first card) would otherwise move the hit.
+  placedFor = "";
+  const area = el("scroll-area");
+  const hit = anchored && stillOn()
+    ? [...el("discord-log").children].find((row) => row.getAttribute(SERVER_HIT_MARK) === null && idsOf(row).includes(id))
+    : undefined;
+  const box = area.getBoundingClientRect();
+  const at = hit ? hit.getBoundingClientRect() : null;
+  const shown = at !== null && at.height > 0 && at.bottom > box.top && at.top < box.top + (area.clientHeight || 0);
+  renderServerSearch();
+  if (hit && at && shown && hit.isConnected) {
+    const delta = hit.getBoundingClientRect().top - at.top;
+    if (Math.abs(delta) > 0.5) deps.toPosition(area, area.scrollTop + delta);
+  }
+}
+
+/**
+ * `#2426` R4: a search closing with the reader on a far card keeps it: the card the clear holds as
+ * the message the reader found (`#2423`'s choice: the selected row, else the one nearest the middle of
+ * the screen) is folded into the store as an island of one (it was sent whole: no read), so that hold
+ * keeps the reader on its row once the cards go. The other cards go with the search, as before.
+ */
+function foldReaderHits(): void {
+  if (!deps.foundRow) return;
+  const found = deps.foundRow();
+  const hit = found ? foldableHit(found) : null;
+  if (hit && deps.foldHitAsIsland) deps.foldHitAsIsland(hit);
+}
+
+/** `#2426` R4: the hit behind `row` when it is a far card a clear folds whole (`foldReaderHits`), or null. */
+function foldableHit(row: HTMLElement): Message | null {
+  if (!deps.foldHitAsIsland || threadScoped()) return null;
+  const hit = placedHit.get(row);
+  if (!hit || row.getAttribute(SERVER_HIT_MARK) !== "card" || !islandable(hit)) return null;
+  const oldest = heldOldestMs();
+  if (oldest === null) return null;
+  const gaps = deps.viewGaps ? deps.viewGaps() : [];
+  const at = Date.parse(String(hit.timestamp || ""));
+  return at < oldest || gaps.some((gap) => at > gap.olderMs && at < gap.newerMs) ? hit : null;
+}
+
+function foldsOnClear(row: HTMLElement): boolean {
+  return foldableHit(row) !== null;
+}
 
 function placeServerHits(grouped: Map<string, Message[]>): void {
   // Rebuilding every placed card on every render is real work per answer
@@ -1469,9 +1656,12 @@ function placeServerHits(grouped: Map<string, Message[]>): void {
       // build in `serverHitNode`); later filter passes re-mark it as a row.
       // A reused row is re-marked for the current query here.
       markSearchHits(node, searchParsed(searchField.query()).terms);
+      placedHit.set(node, hit);
       placed.push({ at: Date.parse(hit.timestamp) || 0, node });
     }
   }
+  placed.sort((a, b) => a.at - b.at);
+  placed.push(...hitSeams(placed));
   placed.sort((a, b) => a.at - b.at);
   // `#2422`: each placed row carries its time, so a redraw that keeps it (rows.ts `keepPlacedHits`)
   // puts it back by the same rule as here.
@@ -1563,6 +1753,7 @@ function renderServerSearch() {
   if (!wanted) {
     serverExpanded = false;
     bucketsFor = "";
+    foldReaderHits();
     clearServerHits();
     const rowOff = el("search-bucket-row");
     if (!rowOff.hidden) rowOff.hidden = true;
@@ -2035,7 +2226,7 @@ function renderOlderControl() {
   return {
     renderOlderControl, olderControlPressed, searchOlder, searchOlderFromField,
     searchReplies, searchOffered, searchKey, endSearchWalks, endSearchWalk, stopSearchWalk,
-    renderSearchOlderNote, historyReach, renderServerSearch, searchFurtherPressed, chooseSearchAllChannels, renderRepliesSearch, scheduleServerSearch, retireStaleBuckets, channelViewWords, oldestLoadedMs, toggleServerHits, toggleBucket, serviceWords, repliesFloor, repliesSearchOffered, allCover, allLoaded, repliesKey, endRepliesWalk, bucketOnFor, foldCounts, serverAskBelowMs, serverAnsweredWholeHistory,
+    renderSearchOlderNote, historyReach, renderServerSearch, searchFurtherPressed, chooseSearchAllChannels, renderRepliesSearch, scheduleServerSearch, retireStaleBuckets, channelViewWords, oldestLoadedMs, toggleServerHits, toggleBucket, serviceWords, repliesFloor, repliesSearchOffered, allCover, allLoaded, repliesKey, endRepliesWalk, bucketOnFor, foldCounts, serverAskBelowMs, serverAnsweredWholeHistory, foldsOnClear,
     dispose() { disposed = true; },
   };
 }

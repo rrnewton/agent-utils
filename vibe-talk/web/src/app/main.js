@@ -2299,6 +2299,9 @@ const filterPlaceOwner = createFilterPlace({
   rowMessages: (row) => rowMessages(/** @type {any} */ (row)),
   clearEntryLanding: () => { entryState().landing = null; entryState().threadOwed = null; entryState().threadAwaitsRead = false; },
   sideShowing: () => sideShowing(),
+  // `#2426` R4: a far search card a clear folds as an island is the found message even in a list the
+  // search emptied (olderWalks is mounted below; this is only asked once a filter changes).
+  keepsFoundCard: (row) => olderWalks.foldsOnClear(row),
 });
 const { filterChanges, filterKey, filterState, endFilterWalk, anchorAt, anchorHolder, anchorRow, nearestShownRow, currentFilterHold, heldFilterRow, readerActed, followsNewest, keepFilterHold, filterAnchor, keepingFilterPlace, placeFilterAnchor, settlePendingFilterPlace, holdFilterRow, holdFastPassRow } = filterPlaceOwner;
 
@@ -3649,12 +3652,14 @@ function filterToLabel(label, row = null) {
 
 /** `#1853`: take a label filter away, the bar staying open (All messages). */
 function clearLabelQuery() {
+  // `#2426` R4 (review f1ec N1): this takes the search's words away, as Escape does, so the message the
+  // reader found is measured before it (`clearing`) and kept: a far card is folded, never walked back to.
   keepingFilterPlace(() => {
     searchField.setQuery("");
     searchField.setMarked("");
     el("search-field").value = "";
     applySearch();
-  });
+  }, null, true);
   labelsFilterRef?.syncButton();
 }
 
@@ -8022,6 +8027,13 @@ const olderWalks = mountOlderWalks({
     return node !== null && messageMatches(node, message);
   },
   serverCardNode: (hit) => discordNode(/** @type {any} */ ([hit])),
+  // `#2426` R4: a far hit's island grows by around, or is folded whole on the reader's act.
+  growAround: (target, stillOn, wanted, anchored) => timelineView.growAround(target, stillOn, wanted, anchored),
+  foldHitAsIsland: (hit) => timelineView.foldHitAsIsland(/** @type {any} */ (hit)),
+  canFoldAsIsland: (hit) => timelineView.canFoldAsIsland(/** @type {any} */ (hit)),
+  viewGaps: () => timelineView.viewGaps(),
+  viewOldestMs: () => timelineView.viewOldestMs(),
+  foundRow: () => filterPlaceOwner.foundRow(),
   keepingCardPlace, walkCursorOwed: timelineView.walkCursorOwed, loadOlder: timelineView.loadOlder,
   guardQuietly: (fn) => guardQuietly(fn), renderJumpNewest, applySearch, refreshSearchCount: () => refreshSearchCount(), preservingScroll, inputStamp: () => scrollKeeping.inputStamp(), beginUserChange: () => scrollKeeping.beginUserChange(), toPosition: (area, top) => scrollKeeping.toPosition(area, top), intoView: (element, block) => scrollKeeping.intoView(element, block), setStatus,
   columnWork, columns, sideShowing, inColumn, columnSteps: () => /** @type {any} */ (columnSteps()), filterChanges,

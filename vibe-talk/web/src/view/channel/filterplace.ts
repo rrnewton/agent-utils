@@ -144,6 +144,11 @@ export interface FilterPlaceDependencies {
   rowMessages(row: HTMLElement): readonly { timestamp?: unknown }[];
   clearEntryLanding(): void;
   sideShowing(): boolean;
+  /**
+   * `#2426` R4: whether a search closing with `row` (a server search card) as the found message keeps
+   * it, folded into the list as an island. Optional for doubles: absent, no card is kept.
+   */
+  keepsFoundCard?(row: HTMLElement): boolean;
 }
 
 /** The filter-kept place, as the page calls it. */
@@ -153,6 +158,12 @@ export interface FilterPlace {
   filterState(): FilterState;
   endFilterWalk(): void;
   anchorAt(row: HTMLElement, selection?: FilterMark | null): FilterAnchor;
+  /**
+   * `#2426` R4: the row the change under way holds as the message the reader found (`#2423`), as it was
+   * measured before the change; null outside such a change or where none was measured (never measured
+   * again in the middle of a change: review 2c99 item 5).
+   */
+  foundRow(): HTMLElement | null;
   anchorHolder(anchor: FilterAnchor): HTMLElement | null;
   anchorRow(anchor: FilterAnchor): HTMLElement | null;
   nearestShownRow(anchor: FilterAnchor): HTMLElement | null;
@@ -509,7 +520,15 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     const chosen = pane ? deps.markedRow(pane, mark) : null;
     if (pane && mark && chosen && deps.rowInView(pane, chosen)) return { ...anchorAt(chosen, mark), found: true };
     const held = currentFilterHold();
-    if (held !== null && !held.hold.origin.landed) return null;
+    // `#2426` R4: an emptied list's hold (every loaded row hidden, `#212`) is where that list opens,
+    // and it stands while the list stays emptied however the reader scrolls. Once they have scrolled
+    // from it among the server's cards below, the card they read is the message they found, where the
+    // clear keeps that card (folded as an island); any other found row keeps today's close. Scrolled by
+    // the reader's own hand (review 2c99 item 10): the scroll owner's input since the hold was taken.
+    const origin = held !== null ? held.hold.origin : null;
+    const readerScrolled = !origin || origin.placeMark === undefined || !deps.userMovedSince || deps.userMovedSince(origin.placeMark);
+    const leftEmptied = held !== null && held.hold.ids === null && Math.abs(area.scrollTop - held.hold.at) > 1 && readerScrolled;
+    if (held !== null && !held.hold.origin.landed && !leftEmptied) return null;
     const head = pane ? pane.head() : deps.floatingClearance(area);
     let foot = pane ? pane.foot() : area.getBoundingClientRect().top + (area.clientHeight || 0);
     // The screen the reader sees: above an open keyboard, and above the dock bar where it stands
@@ -536,11 +555,15 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
         bestGap = gap;
       }
     }
+    if (leftEmptied && !(best && deps.keepsFoundCard && deps.keepsFoundCard(best))) return null;
     return best ? { ...anchorAt(best), found: true } : null;
   }
 
   /** `#2423`: whether the list's rows were last chosen with search words in the field (`keepingFilterPlace`). */
   let searchWordsShown = false;
+
+  /** `#2426` R4: the found message measured by the change under way (`keepingFilterPlace`), or null. */
+  let measuredFound: FilterAnchor | null = null;
 
   /**
    * Run `change`, a change of what the list shows, keeping the reader's message where it is on the
@@ -576,7 +599,16 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     });
     // A walk back for an earlier change is over: this one decides where the reader goes.
     endFilterWalk();
-    const result = filterChanges.whileChanging(change);
+    // `#2426` R4: the found message as measured before the change, for a change that asks which row it
+    // is (`foundRow`: a far search card folded into the list so this very hold keeps it).
+    const foundBefore = kept.map((one) => one[4]).find((one) => one !== null && one.row !== null) || null;
+    measuredFound = foundBefore;
+    let result: T;
+    try {
+      result = filterChanges.whileChanging(change);
+    } finally {
+      measuredFound = null;
+    }
     // `#2423` (owner 2026-11-27, rule 370): the search's words cleared — Escape, the X, the
     // magnifier, the field emptied. The message the reader found keeps its top exactly, as a tapped
     // row does (with the room the list lacks where it cannot scroll that far), not the place the
@@ -844,5 +876,6 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     filterState, endFilterWalk, anchorAt, anchorHolder, anchorRow, nearestShownRow,
     currentFilterHold, heldFilterRow, readerActed, followsNewest, keepFilterHold, filterAnchor,
     keepingFilterPlace, placeFilterAnchor, settlePendingFilterPlace, holdFilterRow, holdFastPassRow,
+    foundRow: () => (measuredFound && measuredFound.row ? measuredFound.row : null),
   };
 }

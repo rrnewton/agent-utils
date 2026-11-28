@@ -49,8 +49,11 @@ const SERVER_HIT_MARK = "data-server-hit";
 /** Where a placed result stands in time, in milliseconds, as placement noted it. */
 const SERVER_HIT_AT = "data-hit-at";
 
-/** Whether `row` is a placed search result. */
-const isPlacedHit = (row: Element): boolean => row.getAttribute(SERVER_HIT_MARK) !== null;
+/** `#2426` R4: the mark of a far search hit's seam, placed and kept with the results (olderwalks `hitSeams`). */
+const HIT_SEAM_MARK = "data-hit-seam";
+
+/** Whether `row` is a placed search result, or a far result's seam placed with them. */
+const isPlacedHit = (row: Element): boolean => row.getAttribute(SERVER_HIT_MARK) !== null || row.getAttribute(HIT_SEAM_MARK) !== null;
 
 /** The placed search results among `list`'s children, in list order. */
 const placedHitsOf = (list: Element): Element[] => [...list.children].filter(isPlacedHit);
@@ -85,7 +88,10 @@ const keepPlacedHits = (list: Element, hits: readonly Element[]): void => {
   const drawn = new Set([...list.children].filter((row) => !isPlacedHit(row)).flatMap(idsOf));
   const staying: { at: number; node: Element }[] = [];
   for (const node of hits) {
-    if (idsOf(node).some((id) => drawn.has(id))) {
+    // `#2426` R4 (review 2c99 item 7): a far hit's seam goes with its hit once the hit is drawn as a real
+    // row, however it came to be held (a walk back, a live arrival), as the card does.
+    const seamOf = node.getAttribute(HIT_SEAM_MARK);
+    if ((seamOf !== null && drawn.has(seamOf)) || idsOf(node).some((id) => drawn.has(id))) {
       if (node.parentNode === list) list.removeChild(node);
       continue;
     }
@@ -257,6 +263,7 @@ const listDraws = new WeakMap<Element, number>();
 const listDrawCount = (list: Element): number => listDraws.get(list) ?? 0;
 
 export {
+  HIT_SEAM_MARK,
   SERVER_HIT_AT,
   SERVER_HIT_MARK,
   anchorOfRow,

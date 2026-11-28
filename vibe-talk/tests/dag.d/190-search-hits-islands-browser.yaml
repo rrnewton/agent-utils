@@ -1,0 +1,20 @@
+steps:
+  # `#2426 vibe-talk-sparse-loading-program` R4 (liaisons 1164, 1165): search hits far back stand as
+  # islands of one: a seam below each far card, a tap on it grows that hit by one around read with the
+  # hit held in place, and a clear with the reader on a far card folds it whole (no read) and keeps the
+  # reader on it; no read-state writes. Counts and geometry, no wall-clock budget. Measured 2026-11-28 at
+  # load1 ~280: 134 CPU-s for the whole walk (Chromium included, 34 scenes), 173 s wall.
+  - group: check
+    job: search-hits-islands-browser
+    desc: search hits older than what is held stand as cards with a seam below each and none on a shown held row (after a growth too), a seam tap grows its hit by one around read with the hit moving at most 0.5 px; a reader who scrolls, a page that moves the list, a search closed while the read is out (which then lands nothing), or a grown row the Links filter hides leaves the reader in place; a clear (Escape, or Labels -> All messages) with the reader on a far card keeps it with no read and the next search asks below the newest page; R5's sentence gone after such a clear; a clear with no reader scroll keeps today's close; a long thread open on the right stands; no read-state writes; in current Chromium at 412x915 by touch, 1280x800 and 1920x1080 with two columns (#2426)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/search_hits_islands_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 600
+    cpu_timeout: 300
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 200
+      classification: latency-bound
+      preferred_inner_jobs: 4

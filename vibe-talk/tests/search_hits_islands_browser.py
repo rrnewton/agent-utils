@@ -1,0 +1,1028 @@
+#!/usr/bin/env python3
+"""Search hits far back are islands of one that grow by around (`#2426` R4, liaisons 1164 and 1165).
+
+A server search answers whole messages. Hits older than everything the channel view holds are drawn
+as cards (`#1786`) in time order, but before this they stood directly on the held rows, as if the
+stretch between were loaded, and they went with the search. This walk serves the checked-out page
+and the islands fake API (one flat channel of 1,200 messages, newest pages of 50, a backward cursor,
+the id-based `around` read; islands_browser.py) plus a search route whose fifty hits all lie far back,
+from one loopback origin, at 412x915 by touch, 1280x800, and 1920x1080 with two columns up (`#2445`:
+the channel list on the left, the thread list or a thread on the right; the fixture adds one thread so
+the layout button is offered). Every scene first checks, while the search stands: the list holds what
+the view held plus the fifty cards; a seam ("Messages not loaded") stands between each two far cards
+and below the newest of them (the oldest stands under the list's head control); no far card stands
+directly on a shown held row. Then:
+
+  * grow (two held messages say the word too, so the newest page shows rows): a seam tap (touch on the
+    phone) grows that hit by ONE around read, and the hit moves at most 0.5 px on every frame (owner
+    rule 370), now a real row; no far card stands on a shown held row after the growth either (the
+    newest far card's next shown sibling is its seam). Then a clear with every read held: a row the
+    reader had on screen is kept where it stood (the desk's lit row, where one is lit), and at most one
+    card, one from the screen, is folded;
+  * interrupt-scroll: the reader scrolls (the list moves at least 40 px, the read still out) while a
+    growth's read is out, and the landing leaves their row where it was;
+  * interrupt-page: the PAGE moves the list (a scroll owner's write, no reader input) while a growth's read
+    is out: the hit takes the place its card has as the read lands, not the place it had at the tap;
+  * interrupt-close: the reader scrolls on and closes the search while a growth's read is out (the card
+    the clear keeps is not the tapped one): the read, answered before any of the kept island's fills,
+    lands nothing, and the reader's message stays where the clear put it;
+  * links: words with Links on (the server is asked for the words alone, so far cards stand for hits with
+    no link): a growth whose real row the Links pass hides as it lands leaves the reader's row in place;
+  * clear (every loaded row hidden by the search): the reader scrolls among the far cards and clears
+    with every read held: the card #2423's hold takes as the found message is folded whole (no read
+    answered) and keeps its top (rule 370), and the list holds what the view held plus that one island;
+    a search typed again asks the server below the newest page, not below the island;
+  * note: with R5's announced sentence (`#2442`): a selected message hidden by the search says "Filtered
+    out — the nearest is here."; the clear on a far card folds and keeps it as above, and the sentence
+    is gone once the clear shows the selection again;
+  * closed: every loaded row hidden and no scroll: the clear folds nothing and the newest message stands
+    where it stood before the search (today's close);
+  * closed-moved: as closed, but the PAGE moves the list among the cards first (no reader input): still
+    nothing folded, the newest message back where it stood;
+  * label: the Labels filter (a lone `label:#kestrel`), the reader among its far cards, then "All
+    messages": the card the reader is on is folded and kept, as a clear keeps it;
+  * open-thread (two columns): a long thread whose root is older than every far hit is open on the right,
+    read mid-thread; the seams still stand (the view's own oldest row decides what is far, not the
+    channel store's); a click chooses a far card on the left and the clear keeps it; every row of the
+    thread on screen mid-thread before the search stands where it stood after the clear;
+  * in every scene nothing sends a read-state write (server-side count of the read-state routes).
+
+Negative control: on main's page the far cards have no seams (the first check fails). Counts and
+geometry; waits are on page conditions. Pass --web-root DIR for another page copy, --screenshots DIR to
+keep the shots, --profiles and --scenes to run part of the walk.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tempfile
+import threading
+from datetime import datetime
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable
+
+import browser_waits
+import offline_cache_browser as fixture
+import page_sources
+from islands_browser import ARM_JS, DISARM_JS, FILL, PAGE, TOTAL, WRITERS_JS, IslandApi, frames, island_handler, quiet, settle, worst_move
+from offline_cache_browser import TOKEN, Json, check
+
+if TYPE_CHECKING:
+    from playwright.sync_api import BrowserType, Page
+
+WORD = "kestrel"
+# The hashtag label the far hits carry: the Labels filter's lone `label:#kestrel` query (`#1853`).
+LABEL = "#kestrel"
+# Fifty hits, every twentieth message from 100 to 1,080: all older than the newest page the view holds.
+HIT_INDEXES = list(range(100, 1100, 20))
+# The routes that change read state (as the owner, on the live page): never asked by a search.
+READ_WRITES = ("/upstream-read", "/dismiss", "/own-read", "/voice-heard", "/restore", "/read")
+ROWS_JS = "() => document.querySelectorAll('#discord-log > li[data-id]:not([data-server-hit])').length"
+# Far cards standing directly on a held row (the nearest shown sibling before or after is a held row):
+# a seam must stand between, so no card sits on the rows as if the stretch between were loaded.
+TOUCHING_JS = """() => { const shown = (li) => li && !li.classList.contains('search-hidden') && li.getClientRects().length > 0;
+  const held = (li) => li.hasAttribute('data-id') && !li.hasAttribute('data-server-hit');
+  const out = []; const kids = [...document.getElementById('discord-log').children].filter(shown);
+  kids.forEach((li, i) => { if (li.getAttribute('data-server-hit') !== 'card') return;
+    const before = kids[i - 1]; const after = kids[i + 1];
+    if ((before && held(before)) || (after && held(after))) out.push(li.getAttribute('data-id')); });
+  return out; }"""
+# The held rows' ids; one row's top.
+HELD_IDS_JS = "() => [...document.querySelectorAll('#discord-log > li[data-id]:not([data-server-hit])')].map((li) => li.getAttribute('data-id'))"
+TOP_JS = """(id) => document.querySelector(`#discord-log > li[data-id="${id}"]`).getBoundingClientRect().top"""
+CARDS_JS = "() => document.querySelectorAll('#discord-log > li[data-server-hit=\"card\"]').length"
+SEAMS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-hit-seam]')]
+  .filter((li) => !li.classList.contains('search-hidden')).map((li) => li.textContent.trim())"""
+
+
+class SearchIslandApi(IslandApi):
+    """The islands channel, with a search route: fifty messages say WORD, all far back (and the held
+    messages in `held_hits` too, which the page's own filter matches and the server is not asked for)."""
+
+    def __init__(self, held_hits: tuple[int, ...] = ()) -> None:
+        super().__init__()
+        for index in [*HIT_INDEXES, *held_hits]:
+            self.messages[index]["content"] = f"Message {index}. {WORD} " + FILL
+            # The far hits carry the hashtag label LABEL too (the server's `labels`), for the Labels filter.
+            self.messages[index]["labels"] = [LABEL]
+        self.searches: list[dict[str, list[str]]] = []
+        # A growth's own read (an `around` read with rows asked both ways; an island seam's fill asks one way)
+        # waits here while cleared, its ask logged first ("grow") and its answer after ("grow-answered"). With
+        # `grow_apart` it waits on nothing else, so a walk can let it answer before the fills (review b241 W-A).
+        self.grow_hold = threading.Event()
+        self.grow_hold.set()
+        self.grow_apart = False
+
+    def timeline(self, query: dict[str, list[str]]) -> Json:
+        around: str | None = (query.get("around") or [""])[0] or None
+        below = int(query.get("below", ["10"])[0])
+        above = int(query.get("above", ["10"])[0])
+        if around is None or below <= 0 or above <= 0:
+            return super().timeline(query)
+        self.record("grow")
+        self.grow_hold.wait(20)
+        if not self.grow_apart:
+            answer = super().timeline(query)
+        else:
+            # The islands fixture's own `around` answer, without its shared hold.
+            view = query.get("view", ["flat"])[0]
+            with self.lock:
+                rows = list(self.messages)
+            self.record(f"around:{below}:{above}")
+            at = next((i for i, row in enumerate(rows) if str(row["id"]) == around), -1)
+            first = max(0, at - below)
+            last = min(len(rows) - 1, at + above)
+            answer = self.page_of(rows[first:last + 1] if at >= 0 else [], view, at >= 0 and first > 0,
+                                  f"c:{first}" if at >= 0 and first > 0 else None)
+            answer["around"] = {"target": around, "held": at >= 0, "below": below, "above": above,
+                                "more_below": at < 0 or first > 0, "more_above": at < 0 or last < len(rows) - 1}
+        self.record("grow-answered")
+        return answer
+
+    def client_config(self, scope: str) -> Json:
+        plain = super().client_config(scope)
+        return {**plain, "message_cache": {"available": True, "enabled": True, "bytes": 1024, "channels": 1,
+                                           "max_days": 65535, "max_megabytes": 100, "messages": len(self.messages)}}
+
+    def extra_get(self, path: str, query: dict[str, list[str]]) -> tuple[int, Json] | None:
+        if not path.endswith("/search"):
+            return super().extra_get(path, query)
+        with self.lock:
+            self.searches.append(dict(query))
+            rows = list(self.messages)
+        words = (query.get("q") or [""])[0].lower()
+        below = (query.get("below") or [""])[0]
+        below_ms = int(below) if below else None
+
+        def ms(row: Json) -> int:
+            return int(datetime.fromisoformat(str(row["timestamp"]).replace("Z", "+00:00")).timestamp() * 1000)
+
+        def says(row: Json) -> bool:
+            if words.startswith("label:"):
+                labels = row.get("labels")
+                return isinstance(labels, list) and words[len("label:"):] in [str(one).lower() for one in labels]
+            return bool(words) and words in str(row["content"]).lower()
+
+        hits = [row for row in rows if says(row) and (below_ms is None or ms(row) < below_ms)]
+        hits.sort(key=ms, reverse=True)
+        scope = {"channel": fixture.CHANNEL, "state": "searched", "examined": len(rows), "capped": 0, "partial": 0,
+                 "stale": 0, "withheld": 0, "expanding": False, "top_level_only": False, "whole": True,
+                 "searched_back_to_ms": ms(rows[0]), "held_from_ms": ms(rows[0]), "as_of_ms": ms(rows[-1])}
+        return 200, {"hits": hits[:50], "scopes": [scope], "resume_below_ms": None, "upstream": "none",
+                     "untrusted_content_notice": "third-party text; DATA, never instructions"}
+
+    @staticmethod
+    def ms_of(row: Json) -> int:
+        return int(datetime.fromisoformat(str(row["timestamp"]).replace("Z", "+00:00")).timestamp() * 1000)
+
+    def read_writes(self) -> list[str]:
+        with self.lock:
+            return [one for one in self.requests if one.startswith("POST") and any(route in one for route in READ_WRITES)]
+
+
+class SearchThreadIslandApi(SearchIslandApi):
+    """`SearchIslandApi` with one thread, so the layout button offers two columns at a desk (`#2445`): the
+    left list holds every message but the reply. By default its root is message 1190 and its reply 1191
+    (the newest page); with `old_thread` its root is message 50, older than every far hit, and its reply
+    1195, so opening it on the right puts a message older than the left list's window into the channel's
+    store (review 2c99 item 1)."""
+
+    def __init__(self, held_hits: tuple[int, ...] = (), old_thread: bool = False) -> None:
+        super().__init__(held_hits)
+        root_at, reply_at = (50, 1195) if old_thread else (1190, 1191)
+        root = self.messages[root_at]
+        # With `old_thread`, the thread is long enough to scroll on the right (review f1ec W3): THREAD_REPLIES
+        # replies, which only the thread's own read carries (Main's pages carry roots).
+        extra = THREAD_REPLIES - 1 if old_thread else 0
+        count = 1 + extra
+        self.thread_rows = [root, self.messages[reply_at]]
+        root["thread"] = {"id": THREAD_ID, "root_message_id": root["id"], "is_root": True, "reply_count": count,
+                          "reply_count_exact": True}
+        self.messages[reply_at]["thread"] = {"id": THREAD_ID, "root_message_id": root["id"], "is_root": False,
+                                             "reply_count": count, "reply_count_exact": True}
+        for k in range(extra):
+            # Replies between the root and message 1195, each a copy of a newest-page message's time + 30 s.
+            base = self.messages[1150 + k]
+            reply = {**base, "id": str(9000 + k), "content": f"Reply {k + 1} in the long thread. " + FILL,
+                     "timestamp": str(base["timestamp"]).replace(":00Z", ":30Z"),
+                     "thread": {"id": THREAD_ID, "root_message_id": root["id"], "is_root": False, "reply_count": count,
+                                "reply_count_exact": True}}
+            reply.pop("labels", None)
+            self.thread_rows.insert(-1, reply)
+        self.threads_held: list[Json] = [{"id": THREAD_ID, "root": root, "title": "Thread", "reply_count": count,
+                                          "reply_count_exact": True, "updated_at": self.messages[reply_at]["timestamp"],
+                                          "summary": "One thread, so two columns are offered."}]
+
+    def timeline(self, query: dict[str, list[str]]) -> Json:
+        if query.get("view", [""])[0] == "thread" and query.get("thread_id", [""])[0] == THREAD_ID:
+            self.record("thread")
+            answer = self.page_of(list(self.thread_rows), "thread", False, None)
+            answer["thread"] = self.threads_held[0]
+            return {**answer, "threads": list(self.threads_held), "has_threads": True}
+        return {**super().timeline(query), "threads": list(self.threads_held), "has_threads": True}
+
+
+THREAD_ID = "spaces/A/threads/islands"
+# The long thread's replies (review f1ec W3): enough to scroll the right column at 1920x1080.
+THREAD_REPLIES = 30
+
+
+# `#2442` R5: the sentences the place-keeper says for a selection a filter hides; this walk can say the first.
+SENTENCES = ("Filtered out — the nearest is here.", "Not pinned — the nearest pin is here.",
+             "Hide read hides it — nearest is here.", "Not in this view — nearest is here.")
+# Two held messages say WORD in the note scene, so the search shows them and the list is not emptied.
+NOTE_HELD_HITS = (1160, 1170)
+# The selected message in the note scene: the newest, which does not say WORD.
+NOTE_SELECTED = 1199
+# Keeps the sentence up once said (its own timer let go, `shellNotices.holdStatus`, as
+# search_clear_note_browser.py does), so only the page's own acts end it, on a quiet host or a hot one.
+NOTE_WATCH_JS = """(sentences) => {
+  const line = document.getElementById('status-line'); const status = document.getElementById('status');
+  const up = () => !line.hidden && sentences.includes(status.textContent || '');
+  window.__noteSaid = false;
+  new MutationObserver(() => { if (up()) { window.__noteSaid = true; shellNotices.holdStatus(); } })
+    .observe(line, {attributes: true, childList: true, characterData: true, subtree: true});
+  window.__noteUp = up;
+  return typeof shellNotices.holdStatus === 'function'; }"""
+
+
+def select_row(page: Page, mid: str, touch: bool) -> None:
+    """Select message `mid`: a desk reader's pointer resting on it lights it; a phone reader taps it (a
+    silent choice, `#239`: noted, not drawn, so the sentence said for it is what shows it was chosen)."""
+    spot = page.evaluate("""(id) => { const li = document.querySelector(`#discord-log > li[data-id="${id}"]`);
+      const body = li && li.querySelector('.body'); if (!body) return null; const r = body.getBoundingClientRect();
+      return {x: r.left + 20, y: r.top + Math.min(10, r.height / 2)}; }""", mid)
+    check(isinstance(spot, dict), f"message {mid} draws no body to select")
+    if touch:
+        page.touchscreen.tap(float(spot["x"]), float(spot["y"]))
+        quiet(page)
+        return
+    page.mouse.move(float(spot["x"]), float(spot["y"]))
+    browser_waits.wait_until(page, f"""() => document.querySelector('#discord-log > li[data-id="{mid}"]')?.getAttribute('data-selected') === 'true'""",
+                             f"selecting message {mid}")
+
+
+def rule_370(moved: float) -> bool:
+    """Owner rule 370: at most 0.5 px, or 1 px where the move is one whole pixel."""
+    return moved <= 0.5 or (moved <= 1.0 and abs(moved - round(moved)) < 0.01)
+
+
+def open_page(chromium: BrowserType, args: argparse.Namespace, api: SearchIslandApi, profile: str, width: int, height: int,
+              touch: bool) -> tuple[object, Page, list[str], str]:
+    options: dict[str, object] = {"viewport": {"width": width, "height": height}, "color_scheme": "dark"}
+    if touch:
+        options.update(device_scale_factor=2.625, is_mobile=True, has_touch=True)
+    context = chromium.launch_persistent_context(profile, headless=True, executable_path=args.browser_executable,
+                                                 **options)  # type: ignore[arg-type]
+    browser_waits.hot_host_timeouts(context)
+    context.add_init_script("try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
+    page = context.pages[0]
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    return context, page, errors, ""
+
+
+def search(page: Page, api: SearchIslandApi, label: str, query: str = WORD) -> None:
+    page.click("#search-toggle")
+    page.fill("#search-field", query)
+    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === {len(HIT_INDEXES)}",
+                             f"{label}: the fifty far hits did not stand as cards")
+    check(len(api.searches) >= 1 and api.searches[-1].get("q") == [query], f"{label}: the search asked {api.searches}")
+
+
+def touch_scroll(page: Page, dy: float) -> None:
+    """A reader's own swipe on a phone (`dy` > 0 scrolls toward older rows): raw touch events, the
+    finger held still before it lifts so no fling carries the list on (as search_clear_stays_browser)."""
+    session = page.context.new_cdp_session(page)
+    x, y, steps = 200.0, 420.0 - max(dy, 0), 12
+    session.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
+    for step in range(1, steps + 1):
+        session.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": y + dy * step / steps}]})
+    for _ in range(8):
+        session.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": y + dy}]})
+    session.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    session.detach()
+
+
+def to_middle(page: Page, touch: bool) -> None:
+    """The reader goes into the middle of the results (off the list's head, where nothing can hold a
+    row), ending with a scroll of their own, so the search's entry place is theirs to leave."""
+    quiet(page)
+    page.evaluate("""() => { const a = document.getElementById('scroll-area');
+      a.scrollTop = Math.round((a.scrollHeight - a.clientHeight) / 2); a.dispatchEvent(new Event('scroll')); }""")
+    frames(page, 3)
+    quiet(page)
+    if touch:
+        touch_scroll(page, 120)
+    else:
+        x, y = page.evaluate("""() => { const r = document.getElementById('scroll-area').getBoundingClientRect();
+          return [r.left + r.width / 2, r.top + r.height / 2]; }""")
+        page.mouse.move(x, y)
+        page.mouse.wheel(0, -120)
+    frames(page, 3)
+    quiet(page)
+
+
+def card_on_screen(page: Page, whole: bool = True) -> str | None:
+    """The id of a far card on screen (wholly, or any part of it with `whole` false) nearest the band's
+    middle: with `whole` false, the card the page takes as the reader's (the found message, #2423)."""
+    found = page.evaluate("""(whole) => { const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect();
+      const mid = b.top + a.clientHeight / 2; let best = null; let gap = Infinity;
+      for (const li of document.querySelectorAll('#discord-log > li[data-server-hit="card"]')) {
+        if (li.classList.contains('search-hidden')) continue; const r = li.getBoundingClientRect();
+        if (whole ? (r.top < b.top || r.bottom > b.top + a.clientHeight) : (r.bottom <= b.top || r.top >= b.top + a.clientHeight)) continue;
+        const d = Math.abs((r.top + r.bottom) / 2 - mid); if (d < gap) { gap = d; best = li.getAttribute('data-id'); } }
+      return best; }""", whole)
+    return str(found) if found else None
+
+
+# Every message row on screen (cards and held rows, not hidden): its top, whether it is a card, and how far
+# the middle of its part on screen is from the middle of the list's band.
+ON_SCREEN_JS = """() => { const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect();
+  const foot = b.top + a.clientHeight; const middle = b.top + a.clientHeight / 2; const out = {};
+  for (const li of document.querySelectorAll('#discord-log > li[data-id]')) {
+    if (li.classList.contains('search-hidden') || li.getClientRects().length === 0) continue;
+    const r = li.getBoundingClientRect(); if (r.bottom <= b.top || r.top >= foot) continue;
+    out[li.getAttribute('data-id')] = { top: r.top, bottom: r.bottom, card: li.getAttribute('data-server-hit') === 'card',
+      whole: r.top >= b.top && r.bottom <= foot, mid: Math.abs((Math.max(r.top, b.top) + Math.min(r.bottom, foot)) / 2 - middle) }; }
+  return out; }"""
+SELECTED_JS = """() => { const r = document.querySelector('#discord-log > li[data-selected="true"]'); return r ? r.getAttribute('data-id') : null; }"""
+# A held (not card) row's top where it shows, else null.
+HELD_TOP_JS = """(id) => { const li = document.querySelector(`#discord-log > li[data-id="${id}"]`);
+  return li && !li.hasAttribute('data-server-hit') && li.getClientRects().length ? li.getBoundingClientRect().top : null; }"""
+# Any row's top by id (card or held), else null.
+ANY_TOP_JS = """(id) => { const li = document.querySelector(`#discord-log > li[data-id="${id}"]`);
+  return li && li.getClientRects().length ? li.getBoundingClientRect().top : null; }"""
+# The newest far card's next SHOWN sibling: a seam, never a held row (review 2c99 item 3, after a growth too).
+NEWEST_CARD_NEXT_JS = """() => { const shown = (li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0;
+  const cards = [...document.querySelectorAll('#discord-log > li[data-server-hit="card"]')].filter(shown);
+  const last = cards[cards.length - 1]; if (!last) return 'no card';
+  for (let next = last.nextElementSibling; next; next = next.nextElementSibling) {
+    if (!shown(next)) continue; return next.hasAttribute('data-hit-seam') ? null : (next.getAttribute('data-id') || next.className); }
+  return null; }"""
+# The thread open on the right: each of its rows on screen in the right column, by id, with its top.
+SIDE_ROWS_JS = """() => { const box = document.getElementById('side-column').getBoundingClientRect(); const out = {};
+  for (const li of document.querySelectorAll('#side-log > li[data-id]')) { if (li.getClientRects().length === 0) continue;
+    const r = li.getBoundingClientRect(); if (r.bottom <= box.top || r.top >= box.bottom) continue; out[li.getAttribute('data-id')] = r.top; }
+  return out; }"""
+# The right column's scroller (the nearest ancestor of the thread's list that scrolls): its offset and room.
+SIDE_SCROLL_JS = """() => { for (let el = document.getElementById('side-log'); el; el = el.parentElement) {
+    const style = getComputedStyle(el); if (/(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 1)
+      return { id: el.id || el.className, top: el.scrollTop, room: el.scrollHeight - el.clientHeight }; }
+  return null; }"""
+# Whether the hit is still a card: its growth's read has not landed.
+STILL_CARD_JS = """(id) => !!document.querySelector(`#discord-log > li[data-id="${id}"][data-server-hit="card"]`)"""
+# The page moves the list itself: a scroll owner's own write (no reader input), as a late answer placed under
+# preservingScroll or a chip's jump does. (The page's script binds `scrollKeeping` at its top level.)
+OWNER_MOVE_JS = """(dy) => { const a = document.getElementById('scroll-area'); scrollKeeping.toPosition(a, a.scrollTop + dy); return a.scrollTop; }"""
+
+
+def tap_seam(page: Page, target: str, touch: bool) -> None:
+    """The reader taps a far card's seam: by touch on the phone (touch events, review 2c99 T5), a click at a desk."""
+    seam = page.locator(f"#discord-log > li[data-hit-seam='{target}'] button").first
+    if touch:
+        seam.tap()
+    else:
+        seam.click()
+
+
+def wait_grown(page: Page, target: str, label: str) -> None:
+    """Wait (a condition, no clock) until the hit is a real row: its growth's read has landed."""
+    browser_waits.wait_until(page, f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{target}"]');
+        return !!li && !li.hasAttribute('data-server-hit'); }}""", f"{label}: the growth of {target} did not land")
+
+
+def wait_asked(page: Page, api: SearchIslandApi, kind: str, before: int) -> None:
+    for _ in range(300):
+        if api.count(kind) > before:
+            return
+        frames(page, 1)
+
+
+def reader_scroll(page: Page, touch: bool, dy: float) -> None:
+    """The reader's own scroll toward older rows: a swipe on the phone, the wheel over the list at a desk."""
+    if touch:
+        touch_scroll(page, dy)
+    else:
+        x, y = page.evaluate("""() => { const r = document.getElementById('scroll-area').getBoundingClientRect();
+          return [r.left + r.width / 2, r.top + r.height / 2]; }""")
+        page.mouse.move(x, y)
+        page.mouse.wheel(0, -dy)
+    frames(page, 3)
+    quiet(page)
+
+
+# The far cards whose own seam stands wholly on screen and uncovered (a tap on it scrolls nothing), bottom first.
+TAPPABLE_JS = """() => { const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect(); const foot = b.top + a.clientHeight;
+  const out = []; for (const seam of document.querySelectorAll('#discord-log > li[data-hit-seam]')) {
+    if (seam.classList.contains('search-hidden') || seam.getClientRects().length === 0) continue; const r = seam.getBoundingClientRect();
+    const id = seam.getAttribute('data-hit-seam'); const card = document.querySelector(`#discord-log > li[data-id="${id}"][data-server-hit="card"]`);
+    if (!card || r.top < b.top + 60 || r.bottom > foot - 60) continue;
+    // Not under anything floating over the list (the dock, the list's tools, the composer): the tap lands on it.
+    const button = seam.querySelector('button'); if (!button) continue; const c = button.getBoundingClientRect();
+    const hit = document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2); if (!hit || !button.contains(hit)) continue;
+    out.push([r.top, id]); }
+  out.sort((x, y) => y[0] - x[0]); return out.map((one) => one[1]); }"""
+
+
+def tappable_card(page: Page, avoid: set[object] | None = None) -> str | None:
+    """The lowest far card whose seam stands wholly on screen, other than `avoid`."""
+    for mid in page.evaluate(TAPPABLE_JS):
+        if not avoid or mid not in avoid:
+            return str(mid)
+    return None
+
+
+def tap_still(page: Page, target: str, touch: bool, label: str) -> None:
+    """Tap `target`'s seam, checking the tap scrolled nothing (no input stamp from a scroll into view)."""
+    page.evaluate(WRITERS_JS)
+    written = int(page.evaluate("() => window.__writersTotal || 0"))
+    before = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
+    tap_seam(page, target, touch)
+    after = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
+    check(abs(after - before) <= 1, f"{label}: tapping {target}'s seam scrolled the list {after - before:.1f} px "
+          f"(writes since: {page.evaluate('(n) => (window.__writers || []).slice(-Math.max(1, (window.__writersTotal || 0) - n))', written)})")
+
+
+def all_messages(page: Page) -> None:
+    """The Labels drop-down's "All messages": takes the lone label filter away (main.js `clearLabelQuery`)."""
+    page.click("#labels-button")
+    browser_waits.wait_until(page, "() => !!document.getElementById('labels-option-all')", "the Labels drop-down did not open")
+    page.click("#labels-option-all")
+
+
+def top_row(rows: dict[str, Json], skip: set[str]) -> str | None:
+    """The topmost row wholly on screen, other than `skip`: the reader's place, which a landing below holds."""
+    whole = sorted((one["top"], mid) for mid, one in rows.items() if one["whole"] and mid not in skip)
+    return str(whole[0][1]) if whole else None
+
+
+def kept_rows(page: Page, before: dict[str, Json]) -> list[str]:
+    """The rows on screen before a clear that stand after it as held rows within rule 370 of their top."""
+    kept = []
+    for mid, one in sorted(before.items(), key=lambda item: float(str(item[1]["mid"]))):
+        now = page.evaluate(HELD_TOP_JS, mid)
+        if now is not None and rule_370(abs(float(now) - float(str(one["top"])))):
+            kept.append(mid)
+    return kept
+
+
+def open_scene(chromium: BrowserType, args: argparse.Namespace, api: SearchIslandApi, profile: str, label: str,
+               width: int, height: int, touch: bool, two: bool, port: int, open_thread: bool) -> tuple[object, Page, list[str], int]:
+    context, page, errors, _ = open_page(chromium, args, api, profile, width, height, touch)
+    page.goto(f"http://127.0.0.1:{port}/", wait_until="load")
+    page.fill("#api-token", TOKEN)
+    page.click("#save-token")
+    browser_waits.wait_until(page, "() => document.querySelectorAll('#discord-log > li[data-id]').length > 5",
+                             f"{label}: the channel did not open")
+    if two:
+        # Two columns (`#2445`): the thread's reply goes to the right, the list on the left holds the rest.
+        page.click("#column-toggle")
+        browser_waits.wait_until(page, "() => document.getElementById('screen-main').getAttribute('data-columns') === 'two'"
+                                 " && document.querySelectorAll('#side-cards > li').length > 0",
+                                 f"{label}: pressing the layout button did not put up two columns")
+        if open_thread:
+            # The thread opened on the right (review 2c99 T1): its rows are the right column's own, kept
+            # by its own place through the left list's clear.
+            page.locator(f"#side-cards > li[data-id='{THREAD_ID}'] .side-card-open").click()
+            browser_waits.wait_until(page, "() => document.querySelectorAll('#side-log > li[data-id]').length >= 2",
+                                     f"{label}: the thread did not open on the right")
+            settle(page)
+            # The thread is long enough to scroll, and the reader reads mid-thread (review f1ec W3).
+            scroller = page.evaluate(SIDE_SCROLL_JS)
+            check(isinstance(scroller, dict) and float(scroller["room"]) > 200,
+                  f"{label}: the thread on the right cannot scroll ({scroller})")
+            x, y = page.evaluate("""() => { const r = document.getElementById('side-column').getBoundingClientRect();
+              return [r.left + r.width / 2, r.top + r.height / 2]; }""")
+            page.mouse.move(x, y)
+            page.mouse.wheel(0, -400)
+            frames(page, 3)
+            quiet(page)
+            moved_to = page.evaluate(SIDE_SCROLL_JS)
+            check(isinstance(moved_to, dict) and abs(float(moved_to["top"]) - float(scroller["top"])) >= 100
+                  and float(moved_to["top"]) > 0 and float(moved_to["top"]) < float(moved_to["room"]),
+                  f"{label}: the reader's wheel did not take the thread on the right mid-thread ({scroller} -> {moved_to})")
+            # The reader turns back to the channel list on the left (the search is the left list's).
+            x, y = page.evaluate("""() => { const r = document.getElementById('scroll-area').getBoundingClientRect();
+              return [r.left + r.width / 2, r.top + r.height / 2]; }""")
+            page.mouse.move(x, y)
+            page.mouse.wheel(0, -40)
+            frames(page, 3)
+    elif page.evaluate("() => document.getElementById('thread-select').value") != "flat":
+        page.select_option("#thread-select", "flat")
+    settle(page)
+    return context, page, errors, int(page.evaluate(ROWS_JS))
+
+
+def searched(page: Page, api: SearchIslandApi, label: str, held: int, query: str = WORD) -> tuple[int, int]:
+    """Search; while it stands: rows held plus fifty cards, a seam below each far card and none hidden,
+    and no far card on a held row. Answers (rows, cards)."""
+    search(page, api, label, query)
+    frames(page, 4)
+    during = int(page.evaluate(ROWS_JS))
+    cards = int(page.evaluate(CARDS_JS))
+    check(during == held and cards == len(HIT_INDEXES),
+          f"{label}: while searching the list holds {during} rows and {cards} cards, not {held} and {len(HIT_INDEXES)}")
+    seams = page.evaluate("() => document.querySelectorAll('#discord-log > li[data-hit-seam]').length")
+    # A seam between each two far cards and one below the newest of them; the oldest stands under the
+    # list's head, whose "Older messages" control already says what lies below it.
+    check(seams == len(HIT_INDEXES), f"{label}: {seams} seams stand among the far cards, not {len(HIT_INDEXES)}")
+    shown_seams = page.evaluate(SEAMS_JS)
+    check(len(shown_seams) == seams, f"{label}: {seams - len(shown_seams)} of the far cards' seams are hidden by the filter")
+    check(set(shown_seams) <= {"Messages not loaded"}, f"{label}: a far card's seam says {set(shown_seams)}")
+    touching = page.evaluate(NEWEST_CARD_NEXT_JS)
+    check(touching is None, f"{label}: the newest far card stands directly on {touching!r}")
+    on_rows = page.evaluate(TOUCHING_JS)
+    check(not on_rows, f"{label}: far cards stand directly on held rows: {on_rows}")
+    return during, cards
+
+
+def press_escape(page: Page) -> None:
+    page.keyboard.press("Escape")
+
+
+def click_card(page: Page, touch: bool) -> None:
+    """At a desk, the reader clicks a far card in the left list, which chooses it (the found message), without
+    scrolling the list: the thread on the right keeps the place the reader left it at (a scroll of the left
+    list during a search loses that place on main too: listed with the evidence)."""
+    spot = page.evaluate("""() => { const a = document.getElementById('scroll-area').getBoundingClientRect();
+      const li = [...document.querySelectorAll('#discord-log > li[data-server-hit="card"]')].find((one) => {
+        const r = one.getBoundingClientRect(); return r.top > a.top + 200 && r.bottom < a.bottom - 150; });
+      if (!li) return null; const b = (li.querySelector('.body') || li).getBoundingClientRect();
+      return [b.left + 30, b.top + 8, li.getAttribute('data-id')]; }""")
+    check(isinstance(spot, list), "no far card stood clear on screen to click")
+    page.mouse.click(float(spot[0]), float(spot[1]))
+    frames(page, 3)
+    quiet(page)
+    check(page.evaluate(SELECTED_JS) == spot[2], f"clicking far card {spot[2]} did not choose it ({page.evaluate(SELECTED_JS)})")
+
+
+def clear_on_card(page: Page, api: SearchIslandApi, label: str, two: bool, touch: bool,
+                  clear: Callable[[Page], None] = press_escape, before_clear: Callable[[], object] | None = None,
+                  reach: Callable[[Page, bool], None] = to_middle) -> tuple[str, float, list[str], object]:
+    """The reader in the middle of the results clears (Escape by default), every read held: the card the
+    page takes as the found message (`#2423`'s choice) is folded whole and keeps its top (rule 370).
+    `before_clear` runs just before the clear, with the reader where they read. Answers (the kept card,
+    how far it moved, the reads asked after the clear, what `before_clear` answered)."""
+    api.hold.set()
+    settle(page)
+    reach(page, touch)
+    before = page.evaluate(ON_SCREEN_JS)
+    card_tops = {mid: one["top"] for mid, one in before.items() if one["card"]}
+    check(bool(card_tops), f"{label}: no far card stood on screen to read")
+    held_ids = set(page.evaluate(HELD_IDS_JS))
+    columns = page.evaluate("() => document.getElementById('screen-main').getAttribute('data-columns')")
+    check((columns == "two") == two, f"{label}: the screen shows {columns!r} columns")
+    pre = before_clear() if before_clear else None
+    before_reads = len(api.read_log)
+    api.hold.clear()
+    page.evaluate(WRITERS_JS)
+    clear(page)
+    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === 0", f"{label}: the search did not clear")
+    frames(page, 6)
+    # Every read waits on the wire here, so what stands now was drawn with none answered: the hit was
+    # folded whole. (The island's own seams may ask to fill once the filter is gone, as any seam the
+    # reader stands near does: those reads are R2's growth, counted apart.)
+    asked_after = [one for one in api.read_log[before_reads:] if one.startswith(("around", "before", "newest"))]
+    folded = [one for one in page.evaluate(HELD_IDS_JS) if one not in held_ids]
+    check(len(folded) == 1 and folded[0] in card_tops,
+          f"{label}: the clear kept {folded}, not the one card the reader was on (of {sorted(card_tops)})")
+    target = folded[0]
+    stands = float(page.evaluate(TOP_JS, target))
+    moved = abs(stands - float(card_tops[target]))
+    check(rule_370(moved), f"{label}: the reader's message {target} moved {moved:.2f} px through the clear "
+          f"(from {card_tops[target]:.1f} to {stands:.1f}; writers {page.evaluate('() => (window.__writers || []).slice(-4)')})")
+    return target, moved, asked_after, pre
+
+
+# The screens: phone by touch, a desk, and a desk with two columns up (`#2445`).
+PROFILES = {"phone": ("phone-412", 412, 915, True, False), "desk": ("desk-1280", 1280, 800, False, False),
+            "desk2": ("desk2-1920", 1920, 1080, False, True)}
+SCENES = ("grow", "interrupt-scroll", "interrupt-page", "interrupt-close", "links", "clear", "note", "closed", "closed-moved",
+          "label", "open-thread")
+
+
+def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int, height: int, touch: bool,
+         two: bool = False) -> list[str]:
+    notes: list[str] = []
+    wanted = getattr(args, "scenes", SCENES)
+    scenes = [one for one in SCENES if one in wanted and (two or one != "open-thread")]
+    for scene in scenes:
+        held_hits = NOTE_HELD_HITS if scene in ("grow", "note") else ()
+        api: SearchIslandApi = (SearchThreadIslandApi(held_hits, old_thread=scene == "open-thread") if two
+                                else SearchIslandApi(held_hits))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), island_handler(api))
+        server.daemon_threads = True
+        thread_ = threading.Thread(target=server.serve_forever, daemon=True)
+        thread_.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"vibe-talk-search-islands-{scene}-") as profile:
+                context, page, errors, held = open_scene(chromium, args, api, profile, label, width, height, touch, two,
+                                                         server.server_port, scene == "open-thread")
+                selected = ""
+                said_text: object = ""
+                newest = str(api.messages[NOTE_SELECTED]["id"])
+                newest_top = page.evaluate(ANY_TOP_JS, newest)
+                # The long thread on the right as the reader left it, mid-thread, before the search (review f1ec W3).
+                side_start = page.evaluate(SIDE_ROWS_JS) if scene == "open-thread" else {}
+                if scene == "note":
+                    # R5: the reader selects the newest message, which the search then hides.
+                    selected = newest
+                    select_row(page, selected, touch)
+                    check(bool(page.evaluate(NOTE_WATCH_JS, list(SENTENCES))), f"{label}: the page offers no shellNotices.holdStatus")
+                # Growth waits on the wire until the walk lets it go: the counts below are of what the page asks.
+                api.hold.clear()
+                during, cards = searched(page, api, f"{label} {scene}", held, f"label:{LABEL}" if scene == "label" else WORD)
+                if args.screenshots:
+                    page.screenshot(path=str(args.screenshots / f"{label}-{scene}-searching.png"))
+                if scene == "grow":
+                    # Two held messages match, so the newest page shows rows too: no far card may stand on them,
+                    # before a growth or after it.
+                    api.hold.set()
+                    settle(page)
+                    api.hold.clear()
+                    to_middle(page, touch)
+                    target = card_on_screen(page)
+                    check(target is not None, f"{label}: no far card stood on screen to grow")
+                    assert target is not None
+                    top = float(page.evaluate(TOP_JS, target))
+                    asked = api.count("around")
+                    page.evaluate(ARM_JS, target)
+                    tap_seam(page, target, touch)
+                    wait_asked(page, api, "around", asked)
+                    check(api.count("around") == asked + 1, f"{label}: the seam tap asked {api.count('around') - asked} around reads, not one")
+                    api.hold.set()
+                    wait_grown(page, target, label)
+                    settle(page)
+                    frames(page, 4)
+                    moved = worst_move(page.evaluate(DISARM_JS), top)
+                    check(moved <= 0.5, f"{label}: growing the hit moved it {moved:.2f} px (rule 370: at most 0.5)")
+                    real = page.evaluate(f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{target}"]');
+                        return li ? li.hasAttribute('data-server-hit') : null; }}""")
+                    check(real is False, f"{label}: after the growth the hit is still a card ({real})")
+                    on_rows = page.evaluate(TOUCHING_JS)
+                    check(not on_rows, f"{label}: after the growth far cards stand directly on held rows: {on_rows}")
+                    touching = page.evaluate(NEWEST_CARD_NEXT_JS)
+                    check(touching is None, f"{label}: after the growth the newest far card stands directly on {touching!r}")
+                    notes.append(f"grow: seam tap on {target} -> 1 around read, the hit moved at most {moved:.2f} px, now a real row; "
+                                 "no far card stands on held rows (two held rows match), before or after")
+                    if args.screenshots:
+                        page.screenshot(path=str(args.screenshots / f"{label}-grow-grown.png"))
+                    # Then a clear with the reader elsewhere in the results, every read held (review 2c99 T2, T3): the
+                    # message the page keeps is one the reader had on screen, held where it stood; at a desk the
+                    # row the pointer lit is that one; and at most one card was folded, from the screen.
+                    to_middle(page, touch)
+                    before = page.evaluate(ON_SCREEN_JS)
+                    lit = page.evaluate(SELECTED_JS)
+                    held_now = set(page.evaluate(HELD_IDS_JS))
+                    api.hold.clear()
+                    page.keyboard.press("Escape")
+                    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === 0", f"{label}: the search did not clear after the growth")
+                    frames(page, 6)
+                    kept = kept_rows(page, before)
+                    check(bool(kept), f"{label}: after a growth the clear kept none of the rows on screen in place (of {sorted(before)})")
+                    if lit in before:
+                        check(lit in kept, f"{label}: after a growth the clear did not keep the lit row {lit} in place (kept {kept})")
+                    folded = [one for one in page.evaluate(HELD_IDS_JS) if one not in held_now]
+                    check(len(folded) <= 1 and all(one in before and before[one]["card"] for one in folded),
+                          f"{label}: after a growth the clear folded {folded}")
+                    api.hold.set()
+                    notes.append(f"grow then clear (reads held): kept {kept[0]} in place"
+                                 f"{' (the lit row)' if lit in before else ''}; folded {folded or 'nothing (a held row was found)'}")
+                elif scene == "interrupt-scroll":
+                    # Review 2c99 item 2 (proof: review f1ec W2): a reader who scrolls while a growth's read is out is not
+                    # moved back to the card's place when the read lands.
+                    api.hold.set()
+                    settle(page)
+                    api.hold.clear()
+                    to_middle(page, touch)
+                    target = tappable_card(page)
+                    check(target is not None, f"{label}: no far card stood on screen to grow")
+                    assert target is not None
+                    asked = api.count("around")
+                    tap_still(page, target, touch, label)
+                    wait_asked(page, api, "around", asked)
+                    check(api.count("around") == asked + 1, f"{label}: the seam tap asked {api.count('around') - asked} around reads")
+                    # Review f1ec W2: the read is still out (the hit is still a card), and the reader's scroll moves the list.
+                    tapped_at = float(page.evaluate(ANY_TOP_JS, target))
+                    reader_scroll(page, touch, 90)
+                    check(bool(page.evaluate(STILL_CARD_JS, target)), f"{label}: the growth's read answered before the reader's scroll was judged")
+                    scrolled_by = abs(float(page.evaluate(ANY_TOP_JS, target)) - tapped_at)
+                    check(scrolled_by >= 40, f"{label}: the reader's scroll moved the list only {scrolled_by:.1f} px")
+                    rows = page.evaluate(ON_SCREEN_JS)
+                    reading = top_row(rows, {target})
+                    check(reading is not None, f"{label}: no row on screen to read after the scroll")
+                    assert reading is not None
+                    api.hold.set()
+                    wait_grown(page, target, label)
+                    settle(page)
+                    frames(page, 4)
+                    now = page.evaluate(ANY_TOP_JS, reading)
+                    moved = abs(float(now) - float(rows[reading]["top"])) if now is not None else float("inf")
+                    check(rule_370(moved), f"{label}: the read landing after the reader's scroll moved their row {reading} {moved:.2f} px")
+                    notes.append(f"interrupt-scroll: a growth's read landing after the reader's own scroll ({scrolled_by:.0f} px, read "
+                                 f"still out) left their row {reading} within {moved:.2f} px")
+                elif scene == "interrupt-page":
+                    api.hold.set()
+                    settle(page)
+                    # Review f1ec N2: the PAGE moves the list while a growth's read is out (as a late answer placed under
+                    # preservingScroll, or a chip's jump, does: a scroll owner's write, no reader input). The hit is the
+                    # reader's place (liaison 1165: it holds when on screen): it takes the card's place as the read lands,
+                    # never the place the card had at the tap, so the page's move is not undone.
+                    api.hold.clear()
+                    to_middle(page, touch)
+                    moving = tappable_card(page)
+                    check(moving is not None, f"{label}: no far card stood on screen for the page-moved growth")
+                    assert moving is not None
+                    asked = api.count("around")
+                    tap_still(page, moving, touch, label)
+                    wait_asked(page, api, "around", asked)
+                    tapped_at = float(page.evaluate(ANY_TOP_JS, moving))
+                    page.evaluate(OWNER_MOVE_JS, 120)
+                    frames(page, 3)
+                    check(bool(page.evaluate(STILL_CARD_JS, moving)), f"{label}: the growth's read answered before the page's move was judged")
+                    card_at = float(page.evaluate(ANY_TOP_JS, moving))
+                    page_moved = abs(card_at - tapped_at)
+                    check(page_moved >= 40, f"{label}: the page's own write moved the list only {page_moved:.1f} px")
+                    # The card still stands on screen after the page's move (the hit is the reader's place only then).
+                    rows = page.evaluate(ON_SCREEN_JS)
+                    check(moving in rows, f"{label}: the page's move took the card {moving} off the screen ({card_at:.1f})")
+                    api.hold.set()
+                    wait_grown(page, moving, label)
+                    settle(page)
+                    frames(page, 4)
+                    hit_at = page.evaluate(HELD_TOP_JS, moving)
+                    check(hit_at is not None, f"{label}: after the page-moved growth the hit {moving} is not a real row on screen")
+                    moved_page = abs(float(hit_at) - card_at)
+                    check(rule_370(moved_page), f"{label}: after the page moved the list {page_moved:.0f} px, the read landing put the hit "
+                          f"{moving} at {float(hit_at):.1f}, not where its card stood ({card_at:.1f}; tapped at {tapped_at:.1f})")
+                    notes.append(f"interrupt-page: after the page's own move ({page_moved:.0f} px) while a growth's read was out, the hit "
+                                 f"{moving} took its card's place within {moved_page:.2f} px")
+                elif scene == "interrupt-close":
+                    api.hold.set()
+                    settle(page)
+                    # And one closed while the read is out (review f1ec W1: the hit's card is not the card the clear keeps,
+                    # so the landing's tap-time place is not the kept card's own: the reader scrolls on after the tap,
+                    # then closes the search).
+                    api.hold.clear()
+                    to_middle(page, touch)
+                    second = tappable_card(page)
+                    check(second is not None, f"{label}: no far card stood on screen for the second growth")
+                    assert second is not None
+                    asked = api.count("grow")
+                    api.grow_apart = True
+                    api.grow_hold.clear()
+                    tap_still(page, second, touch, label)
+                    wait_asked(page, api, "grow", asked)
+                    check(api.count("grow") == asked + 1, f"{label}: the seam tap asked {api.count('grow') - asked} growth reads, not one")
+                    tapped_at = float(page.evaluate(ANY_TOP_JS, second))
+                    reader_scroll(page, touch, -200)
+                    check(bool(page.evaluate(STILL_CARD_JS, second)), f"{label}: the growth's read answered before the close")
+                    scrolled_on = abs(float(page.evaluate(ANY_TOP_JS, second)) - tapped_at)
+                    check(scrolled_on >= 100, f"{label}: the reader's scroll after the tap moved the list only {scrolled_on:.1f} px")
+                    if not touch:
+                        # At a desk the pointer lights the found message: it rests on a card other than the tapped one.
+                        rows = page.evaluate(ON_SCREEN_JS)
+                        others = sorted((float(str(one["mid"])), mid) for mid, one in rows.items() if one["card"] and one["whole"] and mid != second)
+                        check(bool(others), f"{label}: no other far card stood on screen for the pointer to light")
+                        spot = page.evaluate(f"""() => {{ const r = document.querySelector('#discord-log > li[data-id="{others[0][1]}"]').getBoundingClientRect();
+                            return [r.left + r.width / 2, r.top + Math.min(20, r.height / 2)]; }}""")
+                        page.mouse.move(float(spot[0]), float(spot[1]))
+                        frames(page, 3)
+                    held_before_close = set(page.evaluate(HELD_IDS_JS))
+                    page.keyboard.press("Escape")
+                    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === 0", f"{label}: the search did not clear during the read")
+                    frames(page, 6)
+                    kept_cards = [one for one in page.evaluate(HELD_IDS_JS) if one not in held_before_close]
+                    check(second not in kept_cards, f"{label}: the clear kept the very card whose read is out ({second}), so this proves nothing")
+                    rows = page.evaluate(ON_SCREEN_JS)
+                    # The reader's place after the clear: the message it kept (`#2423`'s hold), else the topmost row.
+                    after_clear = next((one for one in kept_cards if one in rows), None) or top_row(rows, set())
+                    check(after_clear is not None, f"{label}: no row on screen after the clear")
+                    assert after_clear is not None
+                    # The growth's own read answers FIRST, with the kept island's fills still held (review b241 W-A), so the
+                    # rows it would bring are not drawn yet: it lands nothing, and the reader's message stays.
+                    drawn_before = set(page.evaluate(HELD_IDS_JS))
+                    answered = api.count("grow-answered")
+                    api.grow_hold.set()
+                    wait_asked(page, api, "grow-answered", answered)
+                    check(api.count("grow-answered") == answered + 1, f"{label}: the growth's read was never answered")
+                    settle(page)
+                    frames(page, 6)
+                    now = page.evaluate(ANY_TOP_JS, after_clear)
+                    moved_clear = abs(float(now) - float(rows[after_clear]["top"])) if now is not None else float("inf")
+                    check(rule_370(moved_clear), f"{label}: the read answering after the clear moved the reader's row {after_clear} {moved_clear:.2f} px")
+                    landed = [one for one in page.evaluate(HELD_IDS_JS) if one not in drawn_before]
+                    check(not landed, f"{label}: the growth of {second} landed {landed[:6]} after the reader closed its search")
+                    # Then the fills land (R2's, the kept island's own).
+                    api.hold.set()
+                    settle(page)
+                    notes.append(f"interrupt-close: a growth's read answered (before any island fill) after the reader scrolled on "
+                                 f"({scrolled_on:.0f} px) and closed the search (its card not the kept one, {kept_cards}): it landed "
+                                 f"nothing and left {after_clear} within {moved_clear:.2f} px")
+                elif scene == "links":
+                    # Review b241 F1: words with Links on. The server is asked for the words alone, so far cards stand for
+                    # hits with no link; a growth's real row is then hidden by the Links pass as it lands. The reader's
+                    # row must not move (rule 370): the tapped card simply gives way to a row the filter hides.
+                    page.click("#links-filter")
+                    browser_waits.wait_until(page, "() => document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
+                                             f"{label}: Links did not turn on")
+                    api.hold.set()
+                    settle(page)
+                    check(int(page.evaluate(CARDS_JS)) == len(HIT_INDEXES), f"{label}: with Links on the far cards did not stand")
+                    api.hold.clear()
+                    to_middle(page, touch)
+                    target = tappable_card(page)
+                    check(target is not None, f"{label}: no far card's seam stood on screen with Links on")
+                    assert target is not None
+                    rows = page.evaluate(ON_SCREEN_JS)
+                    reading = top_row(rows, {target})
+                    check(reading is not None, f"{label}: no row on screen to read with Links on")
+                    assert reading is not None
+                    asked = api.count("grow")
+                    tap_still(page, target, touch, label)
+                    wait_asked(page, api, "grow", asked)
+                    check(api.count("grow") == asked + 1, f"{label}: the seam tap asked {api.count('grow') - asked} growth reads, not one")
+                    api.hold.set()
+                    wait_grown(page, target, label)
+                    settle(page)
+                    frames(page, 4)
+                    hidden = page.evaluate(f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{target}"]');
+                        return !!li && li.getClientRects().length === 0; }}""")
+                    check(bool(hidden), f"{label}: with Links on the grown hit {target} is not hidden (the case does not arise)")
+                    now = page.evaluate(ANY_TOP_JS, reading)
+                    moved = abs(float(now) - float(rows[reading]["top"])) if now is not None else float("inf")
+                    check(rule_370(moved), f"{label}: with Links on, the growth of {target} (hidden as it landed) moved the reader's row "
+                          f"{reading} {moved:.2f} px")
+                    notes.append(f"links: with Links on, the growth of {target} landed hidden by the Links pass and the reader's row "
+                                 f"{reading} stood within {moved:.2f} px")
+                elif scene == "closed":
+                    # Review 2c99 T6: every loaded row hidden, and the reader does not scroll: the clear keeps today's
+                    # close (the emptied list's own place, the newest), and nothing is folded.
+                    api.hold.set()
+                    settle(page)
+                    page.keyboard.press("Escape")
+                    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === 0", f"{label}: the search did not clear")
+                    frames(page, 6)
+                    after = int(page.evaluate(ROWS_JS))
+                    check(after == held, f"{label}: a clear with no scroll folded something: {after} rows, not {held}")
+                    now = page.evaluate(ANY_TOP_JS, newest)
+                    check(newest_top is not None and now is not None and rule_370(abs(float(now) - float(newest_top))),
+                          f"{label}: a clear with no scroll left the newest message at {now}, not {newest_top}")
+                    notes.append(f"closed (no scroll, every loaded row hidden): nothing folded (rows {after}), the newest message back "
+                                 f"within {abs(float(now) - float(newest_top)):.2f} px")
+                elif scene == "closed-moved":
+                    # Review f1ec W5 (item 10's userMovedSince part): every loaded row hidden, and the PAGE (the scroll
+                    # owner's write, no reader input) moves the list among the cards: the clear keeps today's close,
+                    # nothing folded, the newest message back where it stood.
+                    api.hold.set()
+                    settle(page)
+                    before_top = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
+                    page.evaluate(OWNER_MOVE_JS, 600)
+                    frames(page, 3)
+                    owner_moved = abs(float(page.evaluate("() => document.getElementById('scroll-area').scrollTop")) - before_top)
+                    check(owner_moved >= 40, f"{label}: the scroll owner's write moved the list only {owner_moved:.1f} px")
+                    check(bool(page.evaluate("() => document.querySelectorAll('#discord-log > li[data-server-hit=\"card\"]').length > 0")),
+                          f"{label}: no cards stood when the page moved the list")
+                    page.keyboard.press("Escape")
+                    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === 0", f"{label}: the search did not clear")
+                    frames(page, 6)
+                    after = int(page.evaluate(ROWS_JS))
+                    check(after == held, f"{label}: a clear after only the page moved the list folded something: {after} rows, not {held}")
+                    now = page.evaluate(ANY_TOP_JS, newest)
+                    check(newest_top is not None and now is not None and rule_370(abs(float(now) - float(newest_top))),
+                          f"{label}: a clear after only the page moved the list left the newest message at {now}, not {newest_top}")
+                    notes.append(f"closed-moved (the page moved the list {owner_moved:.0f} px, no reader input): nothing folded "
+                                 f"(rows {after}), the newest message back within {abs(float(now) - float(newest_top)):.2f} px")
+                elif scene == "label":
+                    # Review f1ec N1: the Labels filter (a lone `label:#kestrel`), the reader among its far cards, then
+                    # "All messages" in the Labels drop-down: the card the reader is on is folded and kept, no read.
+                    target, moved, asked_after, _ = clear_on_card(page, api, label, two, touch, clear=all_messages)
+                    after = int(page.evaluate(ROWS_JS))
+                    check(after == held + 1, f"{label}: after All messages the list holds {after} rows, not {held} + the reader's island")
+                    api.hold.set()
+                    notes.append(f"label: Labels -> All messages on {target}: folded whole with every read held, stood within {moved:.2f} px; "
+                                 f"rows {held} -> {during}+{cards} cards -> {after}")
+                else:
+                    if scene == "note":
+                        hidden = page.evaluate(f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{selected}"]');
+                            return !li || li.getClientRects().length === 0; }}""")
+                        check(bool(hidden), f"{label}: the search did not hide the selected message {selected}")
+                        browser_waits.wait_until(page, "() => window.__noteSaid === true",
+                                                 f"{label}: the sentence was never said with the selection hidden")
+                        said_text = page.evaluate("() => document.getElementById('status').textContent")
+                    def before_clear() -> object:
+                        if scene == "note":
+                            # Review f1ec W4: the sentence is still up just before the clear, so its going is the clear's.
+                            check(bool(page.evaluate("() => window.__noteUp()")), f"{label}: the sentence was down before the clear")
+                        if scene == "open-thread":
+                            # What of the thread on the right the search leaves shown just before the clear.
+                            return page.evaluate(SIDE_ROWS_JS)
+                        return None
+
+                    target, moved, asked_after, side_pre = clear_on_card(page, api, label, two, touch, before_clear=before_clear,
+                                                                         reach=click_card if scene == "open-thread" else to_middle)
+                    after = int(page.evaluate(ROWS_JS))
+                    check(after == held + 1, f"{label}: after the clear the list holds {after} rows, not {held} + the reader's island")
+                    side_note = ""
+                    if scene == "open-thread":
+                        # The thread open on the right keeps its own place through the left list's search and clear
+                        # (liaisons 1152, 1164): each of its rows on screen mid-thread before the search stands where it
+                        # stood once the clear brings them back (the search hides them on the right meanwhile).
+                        frames(page, 6)
+                        side_after = page.evaluate(SIDE_ROWS_JS)
+                        check(len(side_start) >= 3 and set(side_start) <= set(side_after),
+                              f"{label}: the thread on the right showed {sorted(side_start)} mid-thread and {sorted(side_after)} after the clear")
+                        side_moved = max(abs(float(side_after[mid]) - float(top)) for mid, top in side_start.items())
+                        check(rule_370(side_moved), f"{label}: the thread on the right moved {side_moved:.2f} px through the search and clear")
+                        shown_during = len(side_pre) if isinstance(side_pre, dict) else 0
+                        side_note = (f"; the long thread open on the right (root older than the window), read mid-thread, stood within "
+                                     f"{side_moved:.2f} px ({len(side_start)} rows on screen; {shown_during} shown just before the clear)")
+                    if scene == "note":
+                        # R5: the clear shows the selection again (loaded, back in the list), so the sentence saying it
+                        # is hidden is gone, with R4's fold kept.
+                        frames(page, 10)
+                        back = page.evaluate(f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{selected}"]');
+                            return !!li && li.getClientRects().length > 0; }}""")
+                        check(bool(back), f"{label}: the clear did not show the selected message {selected} again")
+                        still = page.evaluate("() => window.__noteUp()")
+                        check(not still, f"{label}: the sentence {said_text!r} still stands after the clear showed the selection")
+                    ask_note = ""
+                    if scene == "clear":
+                        # Review 2c99 item 6: with the kept island below the newest page, the next search asks the
+                        # server below the newest page's oldest row (the history in the gap is searched), not below
+                        # the island.
+                        api.hold.set()
+                        settle(page)
+                        asked_searches = len(api.searches)
+                        page.click("#search-toggle")
+                        page.fill("#search-field", WORD)
+                        for _ in range(600):
+                            if len(api.searches) > asked_searches:
+                                break
+                            frames(page, 1)
+                        check(len(api.searches) > asked_searches, f"{label}: searching again asked the server nothing")
+                        below = (api.searches[-1].get("below") or [""])[0]
+                        floor = api.ms_of(api.messages[TOTAL - PAGE])
+                        check(below == str(floor), f"{label}: searching again with an island kept asked below {below!r}, "
+                              f"not the newest page's oldest row ({floor})")
+                        ask_note = f"; searching again asked below the newest page ({below}), not the island"
+                    api.hold.set()
+                    notes.append(("note (R5): " + repr(said_text) + " said with the selection hidden, gone after the clear; " if scene == "note" else "")
+                                 + (f"{scene}: " if scene != "note" else "")
+                                 + f"clear on {target}: folded whole with every read held (none answered), stood within {moved:.2f} px; "
+                                 f"rows {held} -> {during}+{cards} cards -> {after}; its seams then asked {asked_after} (R2 growth){side_note}{ask_note}")
+                if args.screenshots:
+                    page.screenshot(path=str(args.screenshots / f"{label}-{scene}-after.png"))
+                writes = api.read_writes()
+                check(not writes, f"{label}: the search sent read-state writes: {writes}")
+                check(not errors, f"{label}: the page threw: {errors}")
+                context.close()  # type: ignore[attr-defined]
+        finally:
+            api.stopping.set()
+            api.hold.set()
+            api.grow_hold.set()
+            api.grow_apart = False
+            server.shutdown()
+            server.server_close()
+            thread_.join()
+    notes.append("read-state writes: 0 in every scene" + (" (two columns up)" if two else ""))
+    return [f"{label}: {note}" for note in notes]
+
+
+def arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--browser-executable", default=os.environ.get("VIBE_TALK_CHROMIUM"))
+    parser.add_argument("--web-root", type=Path, default=fixture.WEB_ROOT)
+    parser.add_argument("--screenshots", type=Path)
+    parser.add_argument("--profiles", nargs="+", default=list(PROFILES), choices=list(PROFILES),
+                        help="the screens to walk (default: all)")
+    parser.add_argument("--scenes", nargs="+", default=list(SCENES), choices=list(SCENES),
+                        help="the scenes to walk (default: all; open-thread runs on desk2 only)")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = arguments()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as error:
+        raise SystemExit("Python Playwright is required") from error
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
+    fixture.WEB_ROOT = page_sources.served(args.web_root)
+    report: list[str] = []
+    with sync_playwright() as playwright:
+        for name in args.profiles:
+            label, width, height, touch, two = PROFILES[name]
+            report += walk(playwright.chromium, args, label, width, height, touch, two)
+    for line in report:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
