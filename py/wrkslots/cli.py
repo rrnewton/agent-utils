@@ -110594,7 +110594,10 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "with --unit-proof only; repeatable. By default ANY same-UID process whose mount "
             "namespace cannot be read refuses (namespace-unreadable:COMM). This accepts such a "
             "process named COMM only when it ALSO sits in its expected cgroup (systemd and "
-            "(sd-pam): the user manager's init.scope; sshd and sshd-session: a session scope) "
+            "(sd-pam): the user manager's init.scope; sshd and sshd-session: a session scope; "
+            "gnome-keyring-d, the comm of gnome-keyring-daemon: a session scope, or its "
+            "gnome-keyring-daemon.service or org.freedesktop.secrets D-Bus service under the user "
+            "manager's app.slice) "
             "and started before the slot was created. Each accepted process is printed on the "
             "unit-proof result line (accepted=PID:COMM:CGROUP). Choices: "
             + ", ".join(sorted(unitproof.ACCEPTABLE_UNREADABLE_ROLES))

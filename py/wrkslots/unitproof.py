@@ -144,6 +144,18 @@ ACCEPTABLE_UNREADABLE_ROLES: dict[str, re.Pattern[str]] = {
     # A login's privilege-separated sshd: its session scope.
     "sshd": re.compile(r"/session-[^/]+\.scope$"),
     "sshd-session": re.compile(r"/session-[^/]+\.scope$"),
+    # gnome-keyring-daemon (its 15-character comm; the lead, 2026-11-28 9:48 AM
+    # ET): a login's session scope (started by PAM), or its own service under
+    # the user manager's app.slice -- the gnome-keyring-daemon unit, or the
+    # D-Bus activation of org.freedesktop.secrets. A process that started
+    # before the slot existed cannot hold a private copy of the slot's later
+    # bind: it shares a namespace the host unmount covers, or its own private
+    # namespace never received the mount.
+    "gnome-keyring-d": re.compile(
+        r"(?:/session-[^/]+\.scope"
+        r"|/user@\d+\.service/app\.slice/(?:[^/]+\.slice/)*"
+        r"(?:gnome-keyring-daemon\.service|dbus-[^/]*org\.freedesktop\.secrets@\d+\.service))$"
+    ),
 }
 
 

@@ -231,6 +231,69 @@ def _hidden(proc: Path, pid: int, comm: str, cgroup: str, start_ticks: int) -> N
     (proc / str(pid) / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n")
 
 
+_KEYRING_SERVICE = (
+    "/user.slice/user-1000.slice/user@1000.service/app.slice/"
+    "app-dbus\\x2d:1.2\\x2dorg.freedesktop.secrets.slice/dbus-:1.2-org.freedesktop.secrets@0.service"
+)
+
+
+def test_f5_gnome_keyring_daemon_is_accepted_only_named_in_its_role_and_older_than_the_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 seat F5, gnome-keyring-daemon (the lead, 9:48 AM ET; seen unreadable on a real
+    host): its comm "gnome-keyring-d" is acceptable only when named in the flag, in its
+    role (the org.freedesktop.secrets D-Bus service, the gnome-keyring-daemon unit, or a
+    session scope) and started BEFORE the slot was created; the same comm started after
+    the slot, in another role, or not named is refused by name."""
+
+    pids: dict[int, tuple[str, str | None]] = {
+        pid: ("mnt:[1]", _HOST) for pid in (10, 21, 22, 23, 24, 25)
+    }
+    proc = _fake_proc(tmp_path, pids)
+    (proc / "stat").write_text("cpu 0 0 0 0\nbtime 1000000\n", encoding="ascii")
+    hz = os.sysconf("SC_CLK_TCK")
+    unit = "/user.slice/user-1000.slice/user@1000.service/app.slice/gnome-keyring-daemon.service"
+    _hidden(proc, 21, "gnome-keyring-d", _KEYRING_SERVICE, 5 * hz)  # D-Bus activated
+    _hidden(proc, 22, "gnome-keyring-d", unit, 5 * hz)  # its own user unit
+    _hidden(proc, 23, "gnome-keyring-d", "/user.slice/user-1000.slice/session-4.scope", 5 * hz)
+    _hidden(proc, 24, "gnome-keyring-d", _KEYRING_SERVICE, 500 * hz)  # started AFTER the slot
+    _hidden(proc, 25, "gnome-keyring-d",
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/other.service", 5 * hz)
+    real_readlink = os.readlink
+    hidden = (21, 22, 23, 24, 25)
+
+    def readlink(path: str | os.PathLike[str]) -> str:
+        if any(str(path).startswith(str(proc / str(pid)) + "/") for pid in hidden):
+            raise PermissionError(13, "Permission denied")
+        return real_readlink(path)
+
+    monkeypatch.setattr(os, "readlink", readlink)
+    created = 1000000 + 100.0
+    not_named = unitproof.scan_namespaces_for_mount(
+        "0:83", "/slots/slot01", proc_root=proc, accept={"systemd"}, slot_created_epoch=created
+    )
+    assert not_named.accepted == []
+    assert {pid for pid, comm, why in not_named.unreadable_refused
+            if comm == "gnome-keyring-d" and why == "not accepted on the command line"} == {
+        "21", "22", "23", "24", "25"}
+    named = unitproof.scan_namespaces_for_mount(
+        "0:83", "/slots/slot01", proc_root=proc, accept={"gnome-keyring-d"},
+        slot_created_epoch=created,
+    )
+    assert sorted(named.accepted) == sorted([
+        f"21:gnome-keyring-d:{_KEYRING_SERVICE}", f"22:gnome-keyring-d:{unit}",
+        "23:gnome-keyring-d:/user.slice/user-1000.slice/session-4.scope",
+    ])
+    why = {pid: reason for pid, _comm, reason in named.unreadable_refused}
+    assert set(why) == {"24", "25"}
+    assert "did not provably start before the slot was created" in why["24"]  # REQUIRED test
+    assert "is not its expected role" in why["25"]
+    line = wrkslots._unit_proof_line(
+        {"slot": "s1", "result": "retired", "namespace_scan": {"accepted": named.accepted}}
+    )
+    assert f"21:gnome-keyring-d:{_KEYRING_SERVICE}" in line  # echoed on the result line
+
+
 def test_f5_unreadable_namespaces_refuse_by_default_and_accept_only_bound_processes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -280,10 +343,13 @@ def test_f5_unreadable_namespaces_refuse_by_default_and_accept_only_bound_proces
 
 
 def test_f5_buck2_and_unknown_roles_are_never_accepted(tmp_path: Path) -> None:
-    """The former allow-list members without a provable cgroup role are refused by name."""
+    """The former allow-list members without a provable cgroup role are refused by name.
+    (gnome-keyring-d, also a former member, re-entered on 2026-11-28 by the lead's 9:48 AM
+    ET decision only WITH a cgroup role and the start-time bound: see
+    test_f5_gnome_keyring_daemon_is_accepted_only_named_in_its_role_and_older_than_the_slot.)"""
 
     assert "buck2" not in unitproof.ACCEPTABLE_UNREADABLE_ROLES
-    assert "gnome-keyring-d" not in unitproof.ACCEPTABLE_UNREADABLE_ROLES
+    assert unitproof.ACCEPTABLE_UNREADABLE_ROLES["gnome-keyring-d"].pattern.endswith(")$")
     ok, why = unitproof.unreadable_acceptance(tmp_path, "buck2", {"buck2"}, 1e12, tmp_path)
     assert not ok and why == "no cgroup role is known for it"
     with pytest.raises(SystemExit):

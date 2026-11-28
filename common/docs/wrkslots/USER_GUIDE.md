@@ -1255,10 +1255,19 @@ fence, which is then rolled back.
    `namespace-scan-incomplete`. A same-UID process whose namespace the kernel hides (it made
    itself non-dumpable) REFUSES by default: `namespace-unreadable:COMM`, since nothing shows its
    namespace lacks the checkout. `--accept-unreadable-namespace COMM` (repeatable; `systemd`,
-   `(sd-pam)`, `sshd`, `sshd-session`) accepts such a process only when its `comm` is the named
-   one AND it sits in its expected cgroup (the user manager's `init.scope` for `systemd` and
-   `(sd-pam)`; a `session-*.scope` for sshd) AND it started before the slot was created; every
-   accepted process is printed on the result line as `accepted=PID:COMM:CGROUP`.
+   `(sd-pam)`, `sshd`, `sshd-session`, `gnome-keyring-d`) accepts such a process only when its
+   `comm` is the named one AND it sits in its expected cgroup AND it started before the slot was
+   created. The expected cgroups are:
+   - `systemd` and `(sd-pam)`: the user manager's `init.scope`;
+   - sshd: a `session-*.scope`;
+   - `gnome-keyring-d` (the kernel's 15-character name for `gnome-keyring-daemon`): a
+     `session-*.scope`, or its own `gnome-keyring-daemon.service`, or the
+     `org.freedesktop.secrets` D-Bus service, under the user manager's `app.slice`.
+
+   Every accepted process is printed on the result line as `accepted=PID:COMM:CGROUP`. A process
+   that started before the slot existed cannot hold a private copy of the slot's later bind:
+   either it shares a namespace that the host unmount covers, or its private namespace never
+   received the mount.
 4. **Delete** the subvolume with the existing `sudo -n btrfs subvolume delete`, which is O(1);
    the step has 125 seconds (`delete-timeout`, `delete-refused`). An abandoned delete may still
    complete after the command returned; the result says so.
