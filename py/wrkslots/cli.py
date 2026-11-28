@@ -72141,9 +72141,11 @@ def _finish_remove_paths(
             # #1766: a validate checkout whose subvolume is already
             # deleted can still be registered, locked with wrkslots'
             # own lock, in its own or a second repository.  Drop only
-            # that lock and prune every registering repository, so
-            # recovery finishes without a hand git command; a foreign
-            # lock still refuses, naming the repository.
+            # that lock (a foreign lock still refuses, naming the
+            # repository). #2392 (seat F2): the registration itself stays
+            # (no repository-wide `git worktree prune`) and is reported
+            # pending; this is also how an interrupted unit-proof teardown
+            # is resumed, so its only deleter stays the subvolume delete.
             repositories = _registration_repositories(config, checkout, vcs)
             _unlock_own_registration_locks(
                 config,
@@ -72155,22 +72157,29 @@ def _finish_remove_paths(
                 repositories=repositories,
                 already_deleted=True,
             )
-            _prune_registration_repositories(vcs, repositories)
-            still_in = _still_registered_in(
-                vcs, repositories, moved_path=path, canonical=canonical
-            )
-            if still_in is not None:
-                raise Refusal(
-                    f"interrupted checkout {checkout.name} is missing but "
-                    f"Git still registers it in repository {still_in}; "
-                    "preserve the repository registration for recovery"
-                )
+            for registering in dict.fromkeys([repository, *repositories]):
+                registered = vcs.listed_worktrees(registering)
+                for pending in dict.fromkeys((path.absolute(), canonical.absolute())):
+                    if pending in registered:
+                        print(
+                            f"wrkslots: registration-pending: {registering} {pending} "
+                            f"(checkout {checkout.name} of validate slot {record.slot} is "
+                            "gone; no git worktree prune runs)",
+                            file=sys.stderr,
+                        )
         missing_after_remove.append(checkout)
     if missing_after_remove:
         if record.slot_type == "validate":
             for checkout in missing_after_remove:
                 _relative, repository = _stored_repository_path(config, checkout.repository)
-                vcs.delete_branch_at(repository, checkout.branch, checkout.head)
+                if checkout.branch:
+                    # #2392 (lead-014 C10): no branch deletion here; Git may
+                    # still keep it checked out by the pending registration.
+                    print(
+                        f"wrkslots: branch-pending: {repository} {checkout.branch} "
+                        f"(validate slot {record.slot}; the removal deletes no branch)",
+                        file=sys.stderr,
+                    )
         removed.update(item.name for item in missing_after_remove)
         journal["removed"] = sorted(removed)
         _write_journal(config, journal, journal_path=journal_path)
