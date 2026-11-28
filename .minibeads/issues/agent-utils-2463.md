@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - search
 created_at: 2026-11-28T08:11:00-05:00
-updated_at: 2026-11-28T14:30:00-05:00
+updated_at: 2026-11-28T18:00:00-05:00
 ---
 
 # Description
@@ -46,3 +46,4 @@ On a passing trace the walk stands at the list's foot throughout (`scrollHeight 
   - `light-desk-nokeyboard-big-foot-slow`, frame 8 (query `ne`, no key since frame 5): the row being read (message 392) moved +87.00 px (limit 0.5). The digest: the list grew 509 px (height 2984 -> 3493) and `scrollTop` followed by the same 509 px (2234 -> 2743), while the room past the list's foot (`below`) fell 171 px (446.9 -> 275.9) and the reading row handed over to 388; `logTop` (205.1), `padTop` and `padBottom` (0) did not change. So rows arrived in one frame partly below the row being read while the scroll compensated as if all of them stood above it: the place-keeping, not content above the list, on this occurrence.
   - `light-desk-nokeyboard-big-mid-slow`, frame 9 (query `ne`): the row being read (258) "went with no key typed".
   - Not `#2483` (it changes only the Labels drop-down's redraw, which this walk never opens): the walk passed 3/3 on bf279a39 and 3/3 on main e278c885, run in pairs at load1 235-291 (66 of 66 cases each, worst 0.41 px; these two cases 0.31 px every run).
+- Recurred IDENTICALLY in the `#2473` bridge-even-hover-resample gate (head 33f283d3 on main 73345561, a test-only change to the bridge walk; 2026-11-28 5:20-5:55 PM ET; step log kept: `~/.local/state/agent-utils/gate-logs/1795903469679261295-a720c00e/vibe-talk.check.search-typing-stays-browser.log`): the same case `light-desk-nokeyboard-big-foot-slow`, query `ne` (frame 12 this time), row 392 moved +87.00 px, and the failing frame's digest the same to the pixel (`scrollTop` 2743, height 3493, `below` 275.9, `logTop` 205.1, the reading row handed over to 388). The same case, the same 87 px and the same layout numbers in two gates of unrelated changes: a reproducible path under gate load, not noise; the next step is to drive that case's rows-arriving frame on purpose (hold the search answer, then release it while the walk stands at the foot).
