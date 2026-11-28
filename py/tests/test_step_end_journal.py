@@ -35,10 +35,13 @@ class _FullCounters(NoopCgroups):
     enabled = True
 
     def cpu_stats(self, tag: str) -> dict[str, int]:
+        # Under the step's 30 s CPU budget: the runner's 1 Hz CPU monitor reads these
+        # same counters, so on a hot host where `true` takes over a second to exit a
+        # figure above the budget would kill the step and fail this test on timing.
         return {
-            "usage_usec": 259_926_893,
-            "user_usec": 200_000_000,
-            "system_usec": 59_926_893,
+            "usage_usec": 25_926_893,
+            "user_usec": 20_000_000,
+            "system_usec": 5_926_893,
             "nr_throttled": 994,
             "throttled_usec": 431_942_000,
         }
@@ -129,9 +132,9 @@ def test_a_boxed_step_journals_what_it_consumed_and_what_it_was_allowed(
     assert record["ok"] is True
     assert type(record["ok"]) is bool
 
-    assert record["cpu_usage_usec"] == "259926893"
-    assert record["cpu_user_usec"] == "200000000"
-    assert record["cpu_system_usec"] == "59926893"
+    assert record["cpu_usage_usec"] == "25926893"
+    assert record["cpu_user_usec"] == "20000000"
+    assert record["cpu_system_usec"] == "5926893"
     assert record["cpu_nr_throttled"] == "994"
     assert record["cpu_throttled_usec"] == "431942000"
     # The journal-facing split reconciles with the journal-facing total to within
