@@ -127,6 +127,11 @@ export interface Identities extends IdentityReader {
   choose(id: string, bucket: string): void;
   /** Another device said who the accounts are (`#488 slack-app-agents`): its choices replace these. */
   replaceChoices(held: Readonly<Record<string, unknown>>): void;
+  /**
+   * `#2507`: how many times what decides "me" has changed (the reader's choices, the accounts known as
+   * ours): a far search card judged by the author filter is judged again when this moves.
+   */
+  revision(): number;
   /** Remember an author, in the channel they spoke in, so Settings can offer a row for them later. True where that is news. */
   noteAuthor(channelId: unknown, id: unknown, name: unknown, isBot: unknown): boolean;
   /** Keep the census on the device. */
@@ -293,8 +298,13 @@ export function createIdentities(deps: IdentitiesDependencies): Identities {
     return "bot";
   }
 
+  /** `#2507`: bumped by every change to what decides "me" (`revision`). */
+  let revised = 0;
+
   return {
+    revision: () => revised,
     load() {
+      revised += 1;
       const read = <T>(key: string, fallback: T): T => {
         try {
           const held: unknown = JSON.parse(deps.storage().getItem(key) || "null");
@@ -335,6 +345,7 @@ export function createIdentities(deps: IdentitiesDependencies): Identities {
         return false;
       }
       selfAuthorId = found;
+      revised += 1;
       try {
         deps.storage().setItem(SELF_ID_KEY, found);
       } catch (_error) {
@@ -344,8 +355,10 @@ export function createIdentities(deps: IdentitiesDependencies): Identities {
     },
     setOwnerAuthorId(id) {
       ownerAuthorId = id || null;
+      revised += 1;
     },
     learnOwnerIds(list) {
+      revised += 1;
       configuredOwnerIds = new Set(
         (Array.isArray(list) ? (list as unknown[]) : []).filter((id): id is string => typeof id === "string" && id !== "").map(String));
     },
@@ -353,6 +366,7 @@ export function createIdentities(deps: IdentitiesDependencies): Identities {
       deploymentCodingAgents = codingAgentsFrom(described);
     },
     learnProviderAccounts(providers) {
+      revised += 1;
       providerSelfIds = new Set();
       providerOwnerIds = new Set();
       for (const provider of providers) {
@@ -370,10 +384,12 @@ export function createIdentities(deps: IdentitiesDependencies): Identities {
     choiceOf: (id) => identities[id],
     choose(id, bucket) {
       identities[id] = bucket;
+      revised += 1;
       persistJson(deps.identityKey, identities);
     },
     replaceChoices(held) {
       identities = held as Record<string, string>;
+      revised += 1;
     },
     noteAuthor(channelId, id, name, isBot) {
       const channel = String(channelId || "");
