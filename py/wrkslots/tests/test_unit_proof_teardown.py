@@ -2834,7 +2834,7 @@ def test_r1_a_bootstrap_whose_identity_cannot_be_journaled_is_killed_before_it_a
     assert _processes_running(["sleep", marker]) == []
 
 
-def _fake_proc(root: Path, processes: dict[str, tuple[bytes | None, str | None]]) -> Path:
+def _fake_procfs(root: Path, processes: dict[str, tuple[bytes | None, str | None]]) -> Path:
     """A procfs-shaped tree: pid -> (cmdline bytes, stat text); None leaves the file out,
     a stat of "DIR" makes it unreadable (a directory)."""
 
@@ -2865,10 +2865,10 @@ def test_r1_an_empty_or_unreadable_command_line_never_proves_a_helper_gone(
     recovery then refuses with nothing done after the check."""
 
     boot = _boot()
-    entry = {"op": "delete", "argv": ["sleep", "3600.3131"], "boot_id": boot, "at": "t",
-             "state": "launched", "token": _TOKEN}
+    entry: dict[str, object] = {"op": "delete", "argv": ["sleep", "3600.3131"], "boot_id": boot,
+                                "at": "t", "state": "launched", "token": _TOKEN}
     monkeypatch.setattr(supervise, "_EMPTY_REREAD_SECONDS", 0.2)
-    harmless = {
+    harmless: dict[str, tuple[bytes | None, str | None]] = {
         "2": (b"", _stat("2", "S", 0x00200040)),       # kernel thread
         "300": (b"", _stat("300", "Z", 0)),            # exited, not reaped
         "302": (b"", _stat("302", "R", 0x00000004)),   # in exit, mm already released
@@ -2876,7 +2876,7 @@ def test_r1_an_empty_or_unreadable_command_line_never_proves_a_helper_gone(
     }
 
     def check(extra: dict[str, tuple[bytes | None, str | None]], name: str) -> str:
-        monkeypatch.setattr(supervise, "_PROC_ROOT", str(_fake_proc(tmp_path / name, {**harmless, **extra})))
+        monkeypatch.setattr(supervise, "_PROC_ROOT", str(_fake_procfs(tmp_path / name, {**harmless, **extra})))
         (state,) = cast("list[str]", supervise._op_alive({"items": [entry]}))
         return state
 
@@ -2908,7 +2908,7 @@ def test_r1_an_empty_or_unreadable_command_line_never_proves_a_helper_gone(
     _record_helper(project, journal_path, entry)
     monkeypatch.setattr(
         supervise, "_PROC_ROOT",
-        str(_fake_proc(tmp_path / "g", {**harmless, "100": (b"", _stat("100", "S", 0))})),
+        str(_fake_procfs(tmp_path / "g", {**harmless, "100": (b"", _stat("100", "S", 0))})),
     )
     _in_process_recovery_stubs(monkeypatch)
     after = _trap_after_the_helper_check(monkeypatch)
@@ -3050,7 +3050,7 @@ def test_r2_a_stale_journal_write_refuses_when_the_recorded_helpers_cannot_be_re
         assert cast("dict[str, object]", _policy(journal_path))["abandoned"] == [entry]
 
 
-def _seal_journal(project: Path) -> tuple[object, list[object], Path]:
+def _seal_journal(project: Path) -> tuple[wrkslots.Config, list[wrkslots._RegularFileIdentity], Path]:
     config = wrkslots._load_config(str(project), "testhost")
     path = wrkslots._validate_batch_seal_journal_path(config)
     payload = {
@@ -3059,8 +3059,8 @@ def _seal_journal(project: Path) -> tuple[object, list[object], Path]:
         "actor": wrkslots._identity_to_obj(wrkslots._read_process_identity(os.getpid())),
         "targets": [],
     }
-    owned: list[object] = []
-    wrkslots._write_owned_validate_batch_seal_journal(config, payload, owned)  # type: ignore[arg-type]
+    owned: list[wrkslots._RegularFileIdentity] = []
+    wrkslots._write_owned_validate_batch_seal_journal(config, payload, owned)
     return config, owned, path
 
 
@@ -3072,7 +3072,7 @@ def test_r2_the_batch_kill_is_recorded_in_the_seal_journal(tmp_path: Path) -> No
 
     project, _repository, _remote = t.make_project(tmp_path)
     config, owned, path = _seal_journal(project)
-    recorder = wrkslots._SealHelperJournal(config, owned)  # type: ignore[arg-type]
+    recorder = wrkslots._SealHelperJournal(config, owned)
     entry: dict[str, object] = {"op": "kill", "argv": [], "boot_id": _boot(), "at": "t",
                                 "state": "launched", "token": _TOKEN}
 
@@ -3084,10 +3084,10 @@ def test_r2_the_batch_kill_is_recorded_in_the_seal_journal(tmp_path: Path) -> No
     assert member() == [entry]
     recorder.bound(entry, 1234, 5678)
     assert member() == [{**entry, "state": "bound", "pid": 1234, "start": 5678}]
-    assert wrkslots._validate_batch_seal_is_owned(config, owned)  # type: ignore[arg-type]
+    assert wrkslots._validate_batch_seal_is_owned(config, owned)
     recorder.finished(entry)
     assert member() is None
-    assert wrkslots._validate_batch_seal_is_owned(config, owned)  # type: ignore[arg-type]
+    assert wrkslots._validate_batch_seal_is_owned(config, owned)
 
 
 def test_r2_seal_recovery_refuses_while_a_recorded_kill_runs_and_clears_it_after(
@@ -3101,7 +3101,7 @@ def test_r2_seal_recovery_refuses_while_a_recorded_kill_runs_and_clears_it_after
     config, owned, path = _seal_journal(project)
     sleeper = subprocess.Popen(["sleep", "3600.1414"])
     try:
-        recorder = wrkslots._SealHelperJournal(config, owned)  # type: ignore[arg-type]
+        recorder = wrkslots._SealHelperJournal(config, owned)
         entry: dict[str, object] = {"op": "kill", "argv": [], "boot_id": _boot(), "at": "t",
                                     "state": "launched", "token": _TOKEN}
         recorder.launched(entry)
