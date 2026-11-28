@@ -71634,98 +71634,44 @@ def _validate_subvolume_delete_first(
     if bind_slot is not None:
         fenced_slot.rmdir()
     _interrupt_for_test("after-validate-subvolume-delete")
-    if unit_proof is not None:
-        # #2392 (seat F1/F2; lead-014's D3/C10 decisions): the whole-subvolume
-        # delete above is the unit-proof path's ONLY deleter. No `git worktree
-        # prune` (it is repository-wide) and no branch deletion: each
-        # checkout's registrations and its branch stay in Git and are
-        # reported pending, for Git's own prune policy or a later explicit
-        # cleanup.
-        registration_pending = 0
-        branch_pending = 0
-        for checkout in moved_checkouts:
-            _relative, repository = _stored_repository_path(config, checkout.repository)
-            moved_path = moved_paths[checkout.name]
-            canonical = _stored_path(config, checkout.path, "checkout path")
-            for registering in dict.fromkeys(
-                [repository, *registration_repositories[checkout.name]]
-            ):
-                listed = vcs.listed_worktrees(registering)
-                for path in dict.fromkeys((moved_path.absolute(), canonical.absolute())):
-                    if path in listed:
-                        registration_pending += 1
-                        print(
-                            f"wrkslots: registration-pending: {registering} {path} "
-                            f"(checkout {checkout.name} of validate slot {record.slot}; "
-                            "the unit-proof teardown runs no git worktree prune)",
-                            file=sys.stderr,
-                        )
-            if checkout.branch:
-                branch_pending += 1
-                print(
-                    f"wrkslots: branch-pending: {repository} {checkout.branch} (the "
-                    "unit-proof teardown deletes no branch)",
-                    file=sys.stderr,
-                )
-            removed.add(checkout.name)
-            removing.discard(checkout.name)
-        report["registration_pending"] = registration_pending
-        report["branch_pending"] = branch_pending
-        journal["removed"] = sorted(removed)
-        journal["removing"] = sorted(removing)
-        _write_journal(config, journal, journal_path=journal_path)
-        return True
+    # #2392 (seat F1/F2; lead-014's D3/C10 decisions): the whole-subvolume
+    # delete above is this path's ONLY deleter, for the unit-proof teardown
+    # and for the census-based removal alike (an interrupted unit-proof
+    # teardown is finished by 'wrkslots recover' through the latter). No `git
+    # worktree prune` (it is repository-wide) and no branch deletion: each
+    # checkout's registrations and its branch stay in Git and are reported
+    # pending, for Git's own prune policy or a later explicit cleanup.
+    registration_pending = 0
+    branch_pending = 0
     for checkout in moved_checkouts:
         _relative, repository = _stored_repository_path(config, checkout.repository)
-        repositories = registration_repositories[checkout.name]
         moved_path = moved_paths[checkout.name]
         canonical = _stored_path(config, checkout.path, "checkout path")
-        prune_failure = _prune_registration_repositories(vcs, repositories)
-        if prune_failure is not None:
-            raise Refusal(
-                f"{prune_failure} after subvolume delete of validate slot "
-                f"{record.slot}; the subvolume is already deleted and "
-                "cannot be restored; run 'wrkslots recover'"
-            ) from prune_failure
-        still_in = _still_registered_in(
-            vcs, repositories, moved_path=moved_path, canonical=canonical
-        )
-        if still_in is not None:
-            # A registration locked after the pre-check (or listed only
-            # in a second repository) is retried once with wrkslots' own
-            # lock dropped, so an own lock never needs a hand git
-            # command; a foreign lock refuses below (#1766).
-            _unlock_own_registration_locks(
-                config,
-                record,
-                checkout,
-                vcs,
-                moved_path=moved_path,
-                canonical=canonical,
-                repositories=repositories,
-                already_deleted=True,
+        for registering in dict.fromkeys(
+            [repository, *registration_repositories[checkout.name]]
+        ):
+            listed = vcs.listed_worktrees(registering)
+            for path in dict.fromkeys((moved_path.absolute(), canonical.absolute())):
+                if path in listed:
+                    registration_pending += 1
+                    print(
+                        f"wrkslots: registration-pending: {registering} {path} "
+                        f"(checkout {checkout.name} of validate slot {record.slot}; "
+                        "the subvolume delete runs no git worktree prune)",
+                        file=sys.stderr,
+                    )
+        if checkout.branch:
+            branch_pending += 1
+            print(
+                f"wrkslots: branch-pending: {repository} {checkout.branch} (the "
+                "validate subvolume delete deletes no branch)",
+                file=sys.stderr,
             )
-            prune_failure = _prune_registration_repositories(vcs, repositories)
-            if prune_failure is not None:
-                raise Refusal(
-                    f"{prune_failure} after subvolume delete of validate "
-                    f"slot {record.slot}; the subvolume is already deleted "
-                    "and cannot be restored; run 'wrkslots recover'"
-                ) from prune_failure
-            still_in = _still_registered_in(
-                vcs, repositories, moved_path=moved_path, canonical=canonical
-            )
-        if still_in is not None:
-            raise Refusal(
-                f"Git still registers checkout {checkout.name} of validate "
-                f"slot {record.slot} in repository {still_in} after "
-                "subvolume delete and prune; the subvolume is already "
-                "deleted and cannot be restored; preserve the repository "
-                "registration for recovery; run 'wrkslots recover'"
-            )
-        vcs.delete_branch_at(repository, checkout.branch, checkout.head)
         removed.add(checkout.name)
         removing.discard(checkout.name)
+    if unit_proof is not None:
+        report["registration_pending"] = registration_pending
+        report["branch_pending"] = branch_pending
     journal["removed"] = sorted(removed)
     journal["removing"] = sorted(removing)
     _write_journal(config, journal, journal_path=journal_path)

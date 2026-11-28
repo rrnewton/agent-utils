@@ -24925,6 +24925,8 @@ def test_later_participant_finishes_interrupted_validate_removal(
 
     assert recovered.returncode == 0, recovered.stderr
     assert active_slots(project) == []
+    # #2392 (lead-014 C10; changed expectation): the resumed removal deletes no
+    # branch; it is kept and reported branch-pending (it used to be deleted).
     assert git(
         project / "repo",
         "show-ref",
@@ -24932,7 +24934,11 @@ def test_later_participant_finishes_interrupted_validate_removal(
         "--quiet",
         "refs/heads/wrkslots/validate/testhost/slot01/product",
         check=False,
-    ).returncode == 1
+    ).returncode == 0
+    assert (
+        "branch-pending: " in recovered.stderr
+        and "wrkslots/validate/testhost/slot01/product" in recovered.stderr
+    )
 
 
 @pytest.mark.parametrize("slot_type", ("agent", "validate"))
