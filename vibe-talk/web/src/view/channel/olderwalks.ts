@@ -137,6 +137,12 @@ export interface OlderWalksDependencies {
   /** `#1786 vibe-talk-search-scope-server-hits`. Draw one in-scope server hit as a normal message card. */
   serverCardNode?(hit: Message): HTMLElement;
   /**
+   * `#2507`: the page's own filters beyond the words (Links, the author filter) as a far card must pass
+   * them, as a loaded row passes them (searchrows `placedCardFilter`), or null while none is in force.
+   * Optional for doubles.
+   */
+  cardFilter?(): ((row: Element) => boolean) | null;
+  /**
    * `#2426` R4: a far hit's island grows by one around read (readcore `growAround`), the hit held where
    * its card stood while `stillOn()` (the reader still where they tapped).
    */
@@ -996,7 +1002,7 @@ function scheduleServerSearch() {
   // the placed rows away: draw them again for this scope. Scope changes are
   // the reader's acts, never keystrokes, so this stays off the typing path.
   const scope = key === "" ? "" : `${selection().view}:${selection().threadId || ""}:` +
-    `${String(selectedChannelId() || "")}:${serverSearchOwner.allChannels()}`;
+    `${String(selectedChannelId() || "")}:${serverSearchOwner.allChannels()}:${cardFilterKey()}`;
   if (scope !== placedScopeKey) {
     placedScopeKey = scope;
     if (scope !== "") renderServerSearch();
@@ -1226,11 +1232,18 @@ function bucketHits(): Map<string, Message[]> {
   const key = `${now.ticket}|${now.hits.length}|${(now.transcriptHits || []).length}|` +
     `${String(selectedChannelId() || "")}|${columns.main.searched?.loaded || 0}|${el("discord-log").children.length}|` +
     // `#2251`: a thread view's offers read the held store and the thread.
-    `${threadScoped() ? `${String(selection().threadId)}|${heldMessagesById().size}|${searchField.query()}` : ""}`;
+    `${threadScoped() ? `${String(selection().threadId)}|${heldMessagesById().size}|${searchField.query()}` : ""}|` +
+    cardFilterKey();
   if (bucketHitsCache && bucketHitsCache.key === key) return bucketHitsCache.grouped;
   const grouped = new Map<string, Message[]>();
+  // `#2507` (liaison 1206): a hit in this channel stands as a card only when its row would pass the
+  // page's own filters once loaded (Links, the author filter). One the filter would hide is not drawn
+  // at all: no card, no seam, no count — so a growth never gives way to a row the filter hides.
+  const passes = deps.cardFilter && deps.serverCardNode ? deps.cardFilter() : null;
+  const channel = String(selectedChannelId() || "");
   for (const hit of serverFreshHits()) {
     const id = hitBucket(hit);
+    if (passes && String(hit.channel_id) === channel && !passes(placedCard(hit, id))) continue;
     const held = grouped.get(id);
     if (held) held.push(hit);
     else grouped.set(id, [hit]);
@@ -1444,6 +1457,34 @@ let placedNow: Element[] = [];
  * hits a later answer no longer holds are simply never placed again. */
 const placedNodes = new Map<string, HTMLElement>();
 
+/** A hit's placed row in this channel (a result card) for bucket `bucket`, built once and reused. */
+function placedCard(hit: Message, bucket: string): HTMLElement {
+  const nodeKey = `${hit.id}|${bucket}|card`;
+  let node = placedNodes.get(nodeKey);
+  if (!node) {
+    node = deps.serverCardNode ? deps.serverCardNode(hit) : serverHitNode(hit);
+    placedNodes.set(nodeKey, node);
+  }
+  return node;
+}
+
+/** Another channel's hit as placed (a quote, a pointer to it) for bucket `bucket`, built once and reused. */
+function placedQuote(hit: Message, bucket: string): HTMLElement {
+  const nodeKey = `${hit.id}|${bucket}|quote`;
+  let node = placedNodes.get(nodeKey);
+  if (!node) {
+    node = serverHitNode(hit);
+    placedNodes.set(nodeKey, node);
+  }
+  return node;
+}
+
+/** `#2507`: the page's own filters a far card is judged by, as they stand now (part of every key that
+ * decides which cards stand: the hits by bucket, the placement, the scope a filter toggle redraws). */
+function cardFilterKey(): string {
+  return JSON.stringify([searchField.open() && searchField.links(), [...linkKinds.hidden()], authorChoosing()]);
+}
+
 /** `#2426` R4: the hit each placed card stands for, so the reader's acts can fold it (no read). */
 const placedHit = new WeakMap<Element, Message>();
 
@@ -1613,7 +1654,8 @@ function placeServerHits(grouped: Map<string, Message[]>): void {
   const now = serverSearchNow();
   const key = `${now.ticket}|${now.hits.length}|${(now.transcriptHits || []).length}|` +
     `${[...grouped.values()].map((hits) => hits.length).join()}|` +
-    `${[...bucketOn.entries()].join()}|${bucketView()}|${String(selectedChannelId() || "")}|${serverSearchOwner.allChannels()}`;
+    `${[...bucketOn.entries()].join()}|${bucketView()}|${String(selectedChannelId() || "")}|${serverSearchOwner.allChannels()}|` +
+    cardFilterKey();
   const list = el("discord-log");
   if (key === placedFor && placedNow.every((node) => node.parentNode === list)) return;
   placedFor = key;
@@ -1639,12 +1681,7 @@ function placeServerHits(grouped: Map<string, Message[]>): void {
       // A hit already built for this bucket and shape keeps its row: a
       // refined query whose answer holds the same hits reuses the cards
       // instead of rendering them again per answer.
-      const nodeKey = `${hit.id}|${def.id}|${asCard ? "card" : "quote"}`;
-      let node = placedNodes.get(nodeKey);
-      if (!node) {
-        node = asCard && deps.serverCardNode ? deps.serverCardNode(hit) : serverHitNode(hit);
-        placedNodes.set(nodeKey, node);
-      }
+      const node = asCard ? placedCard(hit, def.id) : placedQuote(hit, def.id);
       node.setAttribute(SERVER_HIT_MARK, asCard ? "card" : "quote");
       node.setAttribute("data-bucket", def.id);
       // A reused row may carry the filter's hidden word from when its

@@ -3343,6 +3343,10 @@ const searchRows = createSearchRows({
   pinsOnly: () => pinsView().only,
   isPinnedId: (id) => isPinnedId(id),
   showRowLinks: (row) => showRowLinks(row),
+  // `#2507`: a far card judged by Links and the author filter as its loaded row would be.
+  shownLinkCount: (row) => shownLinkCount(row),
+  cardIsMine: (row) => whoIsWho.bucketFor(row.getAttribute("data-author-id"), row.getAttribute("data-author-bot") === "true",
+    selectedChannelId()) === "me",
   takeDownRowLinks: (row) => takeDownRowLinks(row),
   heldLinks: (row) => heldLinks(row),
   hiddenKindNames: (counts) => hiddenKindNames(counts),
@@ -3404,7 +3408,7 @@ const {
   listEmptied, drawSeams, seamsAfterMidnight, openSearchGap, inOpenedGap,
   rowsChosen, rowDay, markSearchHits: markSearchHitsPass, messageMatches, threadsWithHits, rowMatches,
   linkTerms, threadsWithLinkHits, threadsWithLinks, rowLinkMatch, rowHasLink,
-  sayCardCount, openedGaps, placeSeam, seamDrawn, setEntireThreads, entireThreads, renderSearchScope,
+  sayCardCount, openedGaps, placeSeam, seamDrawn, setEntireThreads, entireThreads, renderSearchScope, placedCardFilter,
 } = searchRows;
 // The search's passes, as the client debug mode's spans (`#2276`): the typing-fast pass inside the key,
 // and the full pass (the settled one runs it, under `search-settled`).
@@ -3698,7 +3702,7 @@ const rowLinksOwner = createRowLinks({
   ownReadOn: () => ownReadSwitch.on(),
 });
 const {
-  authorFilters, showRowLinks, takeDownRowLinks, heldLinks, showingLinks, filterPlace,
+  authorFilters, showRowLinks, shownLinkCount, takeDownRowLinks, heldLinks, showingLinks, filterPlace,
   setLinksOnly, authorChoosing, setAuthorFilter, cycleAuthorFilter, authorEmptySentence,
   setLinkKindShown, setLinksRaw, renderLinkKinds, renderLinkKindCounts, hiddenKindNames,
 } = rowLinksOwner;
@@ -8027,6 +8031,7 @@ const olderWalks = mountOlderWalks({
     return node !== null && messageMatches(node, message);
   },
   serverCardNode: (hit) => discordNode(/** @type {any} */ ([hit])),
+  cardFilter: () => placedCardFilter(),
   // `#2426` R4: a far hit's island grows by around, or is folded whole on the reader's act.
   growAround: (target, stillOn, wanted, anchored) => timelineView.growAround(target, stillOn, wanted, anchored),
   foldHitAsIsland: (hit) => timelineView.foldHitAsIsland(/** @type {any} */ (hit)),

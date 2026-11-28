@@ -65,6 +65,8 @@ export interface RowLinksDependencies {
 export interface RowLinks {
   readonly authorFilters: AuthorFilter;
   showRowLinks(row: Element): number;
+  /** `#2507`: how many links `showRowLinks` would show on `row`, drawing nothing. */
+  shownLinkCount(row: Element): number;
   takeDownRowLinks(row: Element): number;
   heldLinks(row: Element): RowLink[];
   showingLinks(row: Element): boolean;
@@ -168,6 +170,16 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
     return drawn.count;
   }
 
+  /**
+   * `#2507`: the count `showRowLinks` answers for `row` — its links of the kinds not hidden — with
+   * nothing drawn on it: a server search's far card is judged by the Links filter as a loaded row is,
+   * before it is placed, and placing it must not draw a link list a card does not carry.
+   */
+  function shownLinkCount(row: Element): number {
+    const hidden = linkKinds.hidden();
+    return rowLinks(row as LinkRow).filter((link) => !hidden.has(link.kind)).length;
+  }
+
   function takeDownRowLinks(row: Element): number {
     const linkRow = row as LinkRow;
     if (linkRow.linkView) {
@@ -263,7 +275,7 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
   }
 
   return {
-    authorFilters, showRowLinks, takeDownRowLinks, heldLinks, showingLinks, filterPlace,
+    authorFilters, showRowLinks, shownLinkCount, takeDownRowLinks, heldLinks, showingLinks, filterPlace,
     setLinksOnly, authorChoosing, setAuthorFilter, cycleAuthorFilter, authorEmptySentence,
     setLinkKindShown, setLinksRaw, renderLinkKinds, renderLinkKindCounts, hiddenKindNames,
   };
