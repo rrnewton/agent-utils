@@ -3848,17 +3848,29 @@ test("`#2490 search-date-hint-beside-empty-pins`: the date hint is a Try: sugges
   assert.equal(datesOpen(page), true, "a tap on the hint opened no panel");
   await page.el("search-dates-panel").dispatch("keydown", { key: "Escape", preventDefault: () => {} });
 
-  // Drawn as a field's supporting text, never in a chip's dress: muted italic, no edge, no shadow, no
-  // pill, as wide as its words (never stretched across the bar, centred where the bucket chips stand),
-  // and hidden outright unless shown.
+  // Drawn as a caption line in the bar's own sheet (liaison 1204), never a chip and never a note
+  // floating over the list: a child of the bar, hung from its outer foot across its whole width in its
+  // fill and edge, painted under its controls, muted italic, left-aligned; hidden outright unless shown.
+  assert.match(HTML_CODE, /<div id="search-float"[\s\S]*<p id="search-date-hint"[^>]*><\/p>\s*<\/div>/,
+    "the hint is not a line of the bar's own sheet");
   assert.match(cssBlock("#search-date-hint:not([data-shown])"), /display:\s*none\s*!important/);
-  const dress = cssBlock("#search-date-hint:not([hidden])");
+  const dress = cssBlock("#search-float > #search-date-hint:not([hidden])");
+  assert.match(dress, /position:\s*absolute/);
+  assert.match(dress, /top:\s*calc\(100% \+ 1px - var\(--hint-tuck\)\)/, "the caption does not hang from the bar's foot");
+  assert.match(dress, /pointer-events:\s*none/, "the caption's reach over the bar's corners takes the bar's taps");
+  assert.match(dress, /left:\s*-1px/);
+  assert.match(dress, /right:\s*-1px/);
+  assert.match(dress, /z-index:\s*-1/, "the caption paints over the bar's controls");
+  assert.match(dress, /background:\s*var\(--panel\)/, "the caption is not in the bar's fill");
+  assert.match(dress, /border-top:\s*0/);
   assert.match(dress, /font-style:\s*italic/);
   assert.match(dress, /color:\s*var\(--muted\)/);
-  assert.match(dress, /border:\s*0/);
-  assert.match(dress, /box-shadow:\s*none/);
-  assert.doesNotMatch(dress, /border-radius:\s*(999px|8px)/, "the hint is drawn as a pill, a chip's shape");
-  assert.doesNotMatch(dress, /(^|[\s;{])right:/, "the hint is stretched across the bar");
+  assert.match(dress, /text-align:\s*left/);
+  assert.doesNotMatch(dress, /border-radius:\s*999px/, "the hint is drawn as a pill, a chip's shape");
+  assert.match(cssBlock("#search-float > #search-date-hint:not([hidden])::after"), /pointer-events:\s*auto/,
+    "the caption line itself takes no tap, so it cannot open the Dates panel");
+  // Up to 400px the hung Whose disc stands where the caption would hang (#2496): it steps aside.
+  assert.match(cssBlockIn("(max-width: 400px)", "#search-date-hint"), /display:\s*none\s*!important/);
   // On a phone with Discuss's half sheet up, the list's scroll tools (Newest) stand where the hint
   // would: it steps aside, as on a short screen and under the keyboard.
   assert.match(cssBlockIn("not ((min-width: 900px) and (pointer: fine))", ":root[data-discuss-half] #search-date-hint"),

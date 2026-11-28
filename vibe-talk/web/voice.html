@@ -523,14 +523,15 @@
                   <button id="search-dates-use" class="search-dates-use" type="button">Use dates</button>
                 </div>
               </div>
+              <!--
+                `#2425 vibe-talk-search-date-filter` (owner: "remind me the syntax"). Since `#2490`
+                a caption line in the bar's own sheet, under its last row, suggesting the date syntax
+                ("Try: after:7d ..."). It shows only while the field is focused and empty with no
+                other filter standing. The bar floats, so the caption takes no room in the list and
+                nothing in the bar moves when it comes or goes. A tap on it opens the Dates panel.
+              -->
+              <p id="search-date-hint" class="search-date-hint" hidden></p>
             </div>
-            <!--
-              `#2425 vibe-talk-search-date-filter` (owner: "remind me the syntax"). One line under the
-              open bar over the channel, suggesting the date syntax ("Try: after:7d ..."). It shows only
-              while the field is focused and empty with no other filter standing (`#2490`), floats
-              and takes no room, so it never moves anything. A tap on it opens the Dates panel.
-            -->
-            <p id="search-date-hint" class="search-date-hint" hidden></p>
             <!--
               `#1797 vibe-talk-search-bucket-toggles` (owner 145/146, refining
               `#1786`), pinned by `#1899 vibe-talk-search-bucket-chips-pinned`.

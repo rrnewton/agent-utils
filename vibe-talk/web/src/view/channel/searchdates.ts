@@ -254,8 +254,9 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
     // ("Try: ..."), never a row of what look like dates in force. It shows only while the reader is
     // about to type: the field has the focus, holds nothing, and no other filter stands (Labels,
     // Links, Whose), so it never stands beside another filter's empty state ("No pinned messages").
-    // `data-shown` is on the hint alone (it floats and takes no room, so nothing moves). Once a date
-    // is typed, the calendar names it; a typed relative day says there that it moves with today.
+    // `data-shown` is on the hint alone: a caption line in the floating bar's own sheet, under its
+    // last row, so neither the list nor the bar's controls move when it comes or goes. Once a date is
+    // typed, the calendar names it; a typed relative day says there that it moves with today.
     const hint = el("search-date-hint");
     const text = `Try: after:7d · before:${dayText(today)}`;
     if (hint.textContent !== text) hint.textContent = text;

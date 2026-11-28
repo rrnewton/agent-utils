@@ -16,9 +16,11 @@ phone (360x800, light) where the author filter hangs under the bar (a shrunken `
   open the bar, Pinned in force in a channel with no pins (`#2490`) -> "No pinned messages in this
   channel yet" stands with no date hint above it, the field's focus elsewhere or on it; All again;
   the field focused and empty -> the calendar stands on the bar, and the hint under it suggests the
-  date syntax ("Try: after:7d · before:2026-11-27", muted italic, no chip edge or shadow); the hint
-  lies inside the bar's width and the viewport, below the bar; the field blurred -> no hint; focused
-  again -> the hint, and a tap on it opens the Dates panel (Escape gives the field its focus back);
+  date syntax ("Try: after:7d · before:2026-11-27", a muted italic caption line in the bar's own sheet:
+  on the bar's foot, the bar's width and fill); the list scrolled to its newest -> the caption hides
+  the row passing under it as the bar does, never half-masking it (997da194's floating hint did), and
+  the list does not move as it goes; the field blurred -> no hint; focused again -> the hint, and a
+  tap on it opens the Dates panel (Escape gives the field its focus back);
   search "kestrel" -> five loaded rows and the server's two older hits (cards): the old results;
   the calendar -> the Dates panel, inside the viewport, Any time chosen; Last 7 -> the panel says
   "Searches after:2026-11-20" before writing it; Use dates -> the field reads
@@ -311,6 +313,32 @@ HINT_OVER_TEXT_JS = """() => {
 }"""
 
 
+# `#2490` (liaison 1204): the hint is a caption line in the bar's own sheet, or it is a note floating
+# over the list. In the sheet (its top on the bar's outer foot, its sides on the bar's, the bar's own
+# fill), it hides what passes under it the way the bar does; floating, it half-masks whatever row
+# passes under it (clipped glyph tops against "Try:"), so then it must cover no text at all.
+HINT_IN_SHEET_JS = """() => {
+    const hint = document.getElementById('search-date-hint');
+    const bar = document.getElementById('search-float');
+    if (!hint || !bar || !hint.getClientRects().length) return null;
+    const h = hint.getBoundingClientRect();
+    const b = bar.getBoundingClientRect();
+    const fill = (e) => getComputedStyle(e).backgroundColor;
+    // Its box may start inside the bar (over the bar's rounded corners, under its controls): the gap
+    // is how far below the bar's foot it starts, never above zero for a line of the sheet.
+    return {gap: Math.max(0, h.top - b.bottom), below: h.bottom - b.bottom, left: h.left - b.left,
+            right: h.right - b.right, sameFill: fill(hint) === fill(bar), hintFill: fill(hint), barFill: fill(bar)};
+}"""
+
+
+def in_sheet(place: object) -> bool:
+    """Whether a HINT_IN_SHEET_JS answer says the hint is a line of the bar's own sheet."""
+    if not isinstance(place, dict):
+        return False
+    return bool(num(place, "gap") <= 1.0 and num(place, "below") > 0 and abs(num(place, "left")) <= 1.0
+                and abs(num(place, "right")) <= 1.0 and place.get("sameFill") is True)
+
+
 class Walk:
     def __init__(self, page: Page, label: str, shots: Path | None, api: DatesApi, touch: bool) -> None:
         self.page, self.label, self.shots, self.api, self.touch = page, label, shots, api, touch
@@ -319,10 +347,12 @@ class Walk:
         check(condition, f"{self.label}: {why}")
 
     def shot(self, name: str) -> None:
-        # The liaison's condition (#2425 v2): in every state this walk photographs, the floating hint
-        # is a label under the bar, never a note over rows: it intersects no row's text.
-        over = self.page.evaluate(HINT_OVER_TEXT_JS)
-        self.check(over == [], f"{name}: the floating hint stands over a row's text: {over}")
+        # The liaison's condition (#2425 v2, and #2490 liaison 1204): in every state this walk
+        # photographs, the hint is never a note over rows. Either it is a line of the bar's own sheet
+        # (what passes under it is hidden as under the bar), or it intersects no text at all.
+        place = self.page.evaluate(HINT_IN_SHEET_JS)
+        over = [] if in_sheet(place) else self.page.evaluate(HINT_OVER_TEXT_JS)
+        self.check(over == [], f"{name}: the hint floats over the list's text, half-masking it: {over} (place {place})")
         if self.shots is not None:
             self.page.screenshot(path=str(self.shots / f"{self.label}-{name}.png"))
 
@@ -340,6 +370,17 @@ class Walk:
             self.page.tap(selector)
         else:
             self.page.click(selector)
+
+    def press_hint(self) -> None:
+        """Tap the date hint's caption line: the foot of its box (`#2490`: the box reaches up under the
+        bar's controls, over its rounded corners, and takes taps only on the line itself)."""
+        box = self.page.locator("#search-date-hint").bounding_box()
+        assert box is not None
+        at = {"x": 40.0, "y": box["height"] - 9.0}
+        if self.touch:
+            self.page.tap("#search-date-hint", position=at)  # type: ignore[arg-type]
+        else:
+            self.page.click("#search-date-hint", position=at)  # type: ignore[arg-type]
 
     def boxes(self) -> dict[str, object]:
         return dict(self.page.evaluate(BOXES_JS))
@@ -375,8 +416,11 @@ def inside(box: object, width: object, height: object) -> bool:
 
 def walk_through(walk: Walk, keyboard: bool) -> None:
     page, api = walk.page, walk.api
-    # The hint steps aside on a phone while its on-screen keyboard is up (the calendar stays).
-    hint_up = not (walk.touch and keyboard)
+    # The hint steps aside on a phone while its on-screen keyboard is up (the calendar stays), and up
+    # to 400px wide, where the hung Whose disc stands where its caption would hang (`#2490`, #2496).
+    viewport = page.viewport_size
+    narrow = viewport is not None and viewport["width"] <= 400
+    hint_up = not (walk.touch and keyboard) and not narrow
     if keyboard:
         page.evaluate(f"() => window.__iosKeyboard(window.innerHeight - {KEYBOARD_PX})")
         walk.settled()
@@ -430,6 +474,22 @@ def walk_through(walk: Walk, keyboard: bool) -> None:
     walk.until(f"() => document.querySelectorAll('#discord-log > li[data-id]').length === {LOADED}",
                "the channel's thirty messages did not come back")
 
+    # `#2490` (liaison 1204): the list at its newest, where the owner opens search, rows passing under
+    # the bar. A floating hint here half-masked the row under it; the caption, a line of the bar's
+    # sheet, hides it as the bar does (`shot` asserts one or the other), and nothing moves as it goes.
+    walk.press("#search-field")
+    walk.until("() => document.activeElement === document.getElementById('search-field')", "the field took no focus")
+    page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; }")
+    walk.settled()
+    walk.shot("1c-bottom-hint")
+    if hint_up:
+        walk.check(walk.boxes()["hint"] is not None, "at the list's newest, the focused empty field has no hint")
+    bottom_first = walk.boxes()["firstRow"]
+    page.evaluate("() => document.getElementById('search-field').blur()")
+    walk.settled()
+    walk.check(abs(num(walk.boxes()["firstRow"], "top") - num(bottom_first, "top")) <= 0.5,
+               f"at the list's newest, the hint going moved the list: {bottom_first} then {walk.boxes()['firstRow']}")
+
     # 1. The open bar, its field focused and empty: the calendar on it, and the hint, a suggestion
     # (`#2490`: "Try: ...", one example of each form) under it.
     walk.press("#search-field")
@@ -447,20 +507,18 @@ def walk_through(walk: Walk, keyboard: bool) -> None:
         # It floats where the chips float and takes no room: below the bar, inside the viewport.
         walk.check(isinstance(hint, dict), "no hint line under the open bar")
         assert isinstance(hint, dict)
-        walk.check(hint["top"] >= bar["bottom"] - 0.5, f"the hint stands over the bar: hint {hint}, bar {bar}")
+        walk.check(hint["bottom"] >= bar["bottom"] + 15.5, f"the hint's line does not stand under the bar's foot: hint {hint}, bar {bar}")
         walk.check(inside(hint, boxes["width"], boxes["height"]), f"the hint leaves the viewport: {hint}")
-        # Drawn as a field's supporting text, never in a chip's dress (`#2490`): italic, no edge, no
-        # shadow, as wide as its words (well short of the bar) and starting at the field's end of the
-        # bar, not centred where the bucket chips stand.
+        # A caption line of the bar's own sheet, never a chip and never a note over the list (`#2490`):
+        # italic, left-aligned, on the bar's outer foot with the bar's sides and fill.
         dress = page.evaluate("() => { const c = getComputedStyle(document.getElementById('search-date-hint'));"
-                              " return {font: c.fontStyle, border: c.borderTopWidth, shadow: c.boxShadow}; }")
-        walk.check(dress == {"font": "italic", "border": "0px", "shadow": "none"},
-                   f"the hint is not drawn as italic text without a chip's edge and shadow: {dress}")
-        walk.check(hint["right"] - hint["left"] < 0.75 * (bar["right"] - bar["left"]) and hint["left"] - bar["left"] <= 24,
-                   f"the hint is stretched across the bar or centred like the bucket chips: hint {hint}, bar {bar}")
+                              " return {font: c.fontStyle, align: c.textAlign}; }")
+        walk.check(dress == {"font": "italic", "align": "left"}, f"the hint is not an italic caption: {dress}")
+        place = page.evaluate(HINT_IN_SHEET_JS)
+        walk.check(in_sheet(place), f"the hint is not a line of the bar's sheet: {place}")
     else:
-        # A phone with the keyboard up: the hint steps aside.
-        walk.check(hint is None, f"the hint stands while the phone's keyboard is up: {hint}")
+        # A phone with the keyboard up, or up to 400px wide: the hint steps aside.
+        walk.check(hint is None, f"the hint stands where it steps aside (keyboard up, or up to 400px wide): {hint}")
     # `#2490`: the focus gone from the empty field, the hint goes; back on it, the hint is back, and a
     # tap on the hint still opens the Dates panel (the press keeps the field's focus).
     page.evaluate("() => document.getElementById('search-field').blur()")
@@ -476,7 +534,7 @@ def walk_through(walk: Walk, keyboard: bool) -> None:
     walk.settled()
     if hint_up:
         walk.check(walk.boxes()["hint"] is not None, "focused again, the empty field has no hint")
-        walk.press("#search-date-hint")
+        walk.press_hint()
         walk.until("() => !document.getElementById('search-dates-panel').hidden", "a tap on the hint did not open the panel")
         page.keyboard.press("Escape")
         walk.until("() => document.getElementById('search-dates-panel').hidden", "Escape did not put the panel away")
@@ -577,7 +635,10 @@ def walk_through(walk: Walk, keyboard: bool) -> None:
     # The hint gives its line to the bucket chips while they stand; then the calendar opens it.
     hint_shown = bool(page.evaluate("() => { const h = document.getElementById('search-date-hint');"
                                     " return !!h && h.getClientRects().length > 0; }"))
-    walk.press("#search-date-hint" if hint_up and hint_shown else "#search-dates")
+    if hint_up and hint_shown:
+        walk.press_hint()
+    else:
+        walk.press("#search-dates")
     walk.until("() => !document.getElementById('search-dates-panel').hidden", "a tap on the hint did not open the panel")
     page.fill("#search-dates-from", "2026-11-10")
     page.fill("#search-dates-to", "2026-11-15")
