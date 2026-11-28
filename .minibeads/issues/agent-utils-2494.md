@@ -9,7 +9,7 @@ labels:
 - gate
 - hot-host
 created_at: 2026-11-28T14:14:00-05:00
-updated_at: 2026-11-28T14:41:00-05:00
+updated_at: 2026-11-28T15:07:00-05:00
 ---
 
 # Description
@@ -65,6 +65,22 @@ The rate is low:
 # Notes
 
 Filed by `cl-flaketriage` at the coordinator's request (2026-11-28; number pre-assigned), from the #2488 churn repro. Corrected the same day: the hung process is the interpreter launcher, not with-private-tmp's own code. The system python (no launcher, no allocator thread) has not hung in this lane's loops since they moved to it.
+
+Cause, named from a captured hang (2026-11-28). The repro caught one launcher hung in the observed shape, and gdb showed its main thread, innermost first:
+- waiting in a C++ function-static initialization guard, inside the launcher's interposed `kill()`;
+- under a second signal handler frame;
+- inside `dlsym`, which that same `kill()` had called to resolve the real `kill` on first use;
+- under a first signal handler frame;
+- interrupting the launcher's `wait4` for its interpreter child.
+So the launcher forwards a signal through a `kill()` that resolves the real one lazily, under a static-initialization guard. A second signal during that first resolution re-enters the handler and waits on the guard its own interrupted frame holds: a self-deadlock, in a handler that is not async-signal-safe. Only the launcher's first forwarded signal has that window, hence the low rate. The blocked SIGTERM and SIGCHLD are the handler-time signal mask. The allocator thread sat idle in its normal sleep and is not involved. The defect belongs to the launcher's owner; the coordinator has reported it. It is not named here.
+
+Mitigation (this change): `scripts/private_tmp.py` gains `direct_python_environment`. gate.py's child environment (the admitted command and the preflight) and validate.py's dagrun run use it.
+- It resolves the running interpreter once (`os.path.realpath(sys.executable)`).
+- It puts a `python3` link to it, in the run's private root (#2383), first on PATH. Every other variable is kept as it is.
+- So every `python3 ...` and `#!/usr/bin/env python3` below gate.py or validate.py starts the interpreter directly: no launcher parent lives through a step.
+- Where `python3` already is the interpreter, it changes nothing.
+- The operator's own top-level `python3 scripts/gate.py` launch, above everything, stays outside this run's control.
+- Evidence: four real step commands, run with and without the helper, gave the same results. Two run component tests that import from `py/` with pytest from site packages; one goes through with-private-tmp; one through case_timings. Their sampled process trees showed one or two launcher-parent pairs each without the helper, and none with it. In the observed shape, before: 560 runs with 1 hang (the captured one), and the launcher's allocator thread seen on the wrapper in 185 samples. On the change: 200 runs at load1 285-339, 0 hangs, and no wrapper with a launcher parent.
 
 Related:
 - #2383: the private temp root that `with-private-tmp` sets up.

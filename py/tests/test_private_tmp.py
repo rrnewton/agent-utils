@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from types import ModuleType
 
@@ -519,3 +519,152 @@ def test_gate_start_sweeps_finished_host_temp_roots(
     assert not (host / "301").exists() and not (host / "301.owner").exists()
     assert "swept 1 root(s)" in capsys.readouterr().err
     assert "_sweep_host_temp_roots()" in inspect.getsource(gate.run_admitted), "every admitted gate sweeps first"
+
+
+def _program_dir(tmp_path: Path, name: str, target: str | None) -> Path:
+    """A PATH directory whose `python3` is a link to `target`, or a small script when None."""
+    directory = tmp_path / name
+    directory.mkdir()
+    program = directory / "python3"
+    if target is None:
+        program.write_text("#!/bin/sh\nexec /bin/true\n")
+        program.chmod(0o755)
+    else:
+        program.symlink_to(target)
+    return directory
+
+
+def test_direct_python_is_a_no_op_where_python3_is_the_interpreter(
+    pt: ModuleType, tmp_path: Path
+) -> None:
+    """#2494: where `python3` on PATH already is this interpreter, nothing changes."""
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    same = _program_dir(tmp_path, "same", os.path.realpath(sys.executable))
+    environ = {"PATH": f"{same}:/usr/bin", "AGENT_UTILS_RUN_TMP": str(root), "KEEP": "as-is"}
+    assert pt.direct_python_environment(environ) == environ
+    assert not (root / pt.DIRECT_PYTHON_DIR).exists()
+
+
+def test_direct_python_needs_an_active_private_root(pt: ModuleType, tmp_path: Path) -> None:
+    other = _program_dir(tmp_path, "other", None)
+    environ = {"PATH": f"{other}:/usr/bin"}
+    assert pt.direct_python_environment(environ) == environ
+
+
+def test_direct_python_puts_this_interpreter_first_and_keeps_everything_else(
+    pt: ModuleType, tmp_path: Path
+) -> None:
+    """#2494: where `python3` is another program, this run's link to the interpreter comes first.
+
+    Every other variable is kept as it is, the link lives in the run's private root, and a
+    second call (an inner run under an outer one) finds the link and adds nothing.
+    """
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    other = _program_dir(tmp_path, "other", None)
+    environ = {"PATH": f"{other}:/usr/bin", "AGENT_UTILS_RUN_TMP": str(root), "KEEP": "as-is"}
+    env = pt.direct_python_environment(environ)
+    link = root / pt.DIRECT_PYTHON_DIR / "python3"
+    assert env["PATH"] == f"{link.parent}:{other}:/usr/bin"
+    assert {key: value for key, value in env.items() if key != "PATH"} == {
+        key: value for key, value in environ.items() if key != "PATH"
+    }
+    assert os.readlink(link) == os.path.realpath(sys.executable)
+    assert pt.direct_python_environment(env) == env
+
+
+def _without_direct_python(pt: ModuleType, environ: Mapping[str, str]) -> dict[str, str]:
+    """`environ` as the host gives it: no private root, and no run's direct-python link on PATH."""
+    path = [
+        entry for entry in environ.get("PATH", os.defpath).split(os.pathsep)
+        if Path(entry).name != pt.DIRECT_PYTHON_DIR
+    ]
+    env = {key: value for key, value in environ.items() if key != "AGENT_UTILS_RUN_TMP"}
+    env["PATH"] = os.pathsep.join(path)
+    return env
+
+
+def _launcher_ancestors() -> list[int]:
+    """This process's ancestors, up to the gate process, that run their child's own command line
+    with a different executable: a launcher holding the interpreter as its child (#2494)."""
+
+    def cmdline(pid: int) -> list[bytes]:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+
+    def parent_of(pid: int) -> int:
+        status = Path(f"/proc/{pid}/stat").read_text()
+        return int(status[status.rfind(")") + 2:].split()[1])
+
+    found: list[int] = []
+    pid = os.getpid()
+    while True:
+        try:
+            parent = parent_of(pid)
+            if parent <= 1:
+                break
+            parent_args = cmdline(parent)
+            if any(part.endswith(b"gate.py") for part in parent_args):
+                break  # the operator's own launch of the gate stays outside this run (#2494)
+            child_args = cmdline(pid)
+            if parent_args[1:] == child_args[1:] and child_args[1:] and (
+                os.readlink(f"/proc/{parent}/exe") != os.readlink(f"/proc/{pid}/exe")
+            ):
+                found.append(parent)
+        except OSError:
+            break
+        pid = parent
+    return found
+
+
+def _pid_and_parent(argv: list[str], env: dict[str, str]) -> tuple[int, int, int]:
+    """(the pid we started, the pid of the process that ran the code, that process's parent)."""
+    probe = subprocess.Popen(
+        [*argv, "-c", "import os; print(os.getpid(), os.getppid())"],
+        env=env, stdout=subprocess.PIPE, text=True,
+    )
+    out, _ = probe.communicate(timeout=HANG_BACKSTOP_S)
+    pid, parent = (int(value) for value in out.split())
+    return probe.pid, pid, parent
+
+
+def test_a_child_python3_has_no_launcher_parent_under_the_direct_environment(
+    pt: ModuleType, tmp_path: Path
+) -> None:
+    """#2494: under the direct environment, `python3` IS the process the caller started.
+
+    Where this host's `python3` runs the interpreter as a child of another process (a launcher),
+    the plain probe shows that process in between; under `direct_python_environment` the code
+    runs in the very process the caller started, so no such parent can hold a step. Where
+    `python3` is the interpreter itself there is nothing to remove, and the case says so.
+    """
+    environ = _without_direct_python(pt, os.environ)
+    started, ran, _parent = _pid_and_parent(["python3"], environ)
+    if ran == started:
+        pytest.skip(
+            "python3 on this host is the interpreter itself: there is no launcher parent to remove"
+        )
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    env = pt.direct_python_environment({**environ, "AGENT_UTILS_RUN_TMP": str(root)})
+    started, ran, parent = _pid_and_parent(["python3"], env)
+    assert ran == started, "python3 still ran the code in a child of the process we started"
+    assert parent == os.getpid()
+
+
+def test_a_gate_step_has_no_launcher_parent(pt: ModuleType) -> None:
+    """#2494: inside a gate, no process between the gate and this test is a launcher parent.
+
+    Checked only in a gate (GATE_ADMISSION_RUN_ID set), and only where this host's `python3` is a
+    launcher at all; the gate process itself is where the walk stops, since the operator's own
+    launch of the gate is outside the run.
+    """
+    if not os.environ.get("GATE_ADMISSION_RUN_ID"):
+        pytest.skip("only a gate step's process tree is checked; outside a gate the caller chose how python3 starts")
+    started, ran, _parent = _pid_and_parent(["python3"], _without_direct_python(pt, os.environ))
+    if ran == started:
+        pytest.skip(
+            "python3 on this host is the interpreter itself: there is no launcher parent to remove"
+        )
+    assert _launcher_ancestors() == []
+

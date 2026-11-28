@@ -1178,6 +1178,9 @@ def run(
     extra = os.environ.get("VALIDATE_DAGRUN_FLAGS", os.environ.get("BOX_FLAGS", ""))
     env = dict(os.environ)
     env.update(host or {})
+    # #2494: every step's `python3` starts this interpreter directly, never through a launcher
+    # parent that could hang the step; a no-op where python3 is the interpreter itself.
+    env = private_tmp.direct_python_environment(env)
     # Scratch trees this run makes (the gitconfig home and the agentctl
     # registry below) are removed when the run ends (#1917); a failed run
     # keeps them only under AGENT_UTILS_KEEP_TEST_TMP=1, and says where.

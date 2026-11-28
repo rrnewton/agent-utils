@@ -612,6 +612,10 @@ def _child_environment(**overrides: str) -> dict[str, str]:
     if tmp_root is not None:
         tmp_env: dict[str, str] = _private_tmp().environment(tmp_root)
         env.update(tmp_env)
+        # #2494: `python3` in every child starts this interpreter directly, never through a
+        # launcher parent that could hang a step. A no-op where python3 is the interpreter. The
+        # operator's own `python3 scripts/gate.py` launch, above this process, stays outside it.
+        env = _private_tmp().direct_python_environment(env)
     if "AGENTCTL_REGISTRY" not in env:
         registry_base = Path(tempfile.mkdtemp(prefix="agent-utils-gate-agentctl-", dir=tmp_root))
         _CHILD_REGISTRIES.append(registry_base)

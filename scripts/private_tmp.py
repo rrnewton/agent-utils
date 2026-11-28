@@ -143,6 +143,56 @@ def inherited_root(environ: Mapping[str, str] = os.environ) -> Path | None:
     return path
 
 
+#: #2494: the directory, inside a run's private root, holding `python3` -> the running interpreter.
+DIRECT_PYTHON_DIR = "direct-python"
+
+
+def direct_python_environment(
+    environ: Mapping[str, str], interpreter: str | None = None
+) -> dict[str, str]:
+    """`environ` with `python3` resolving to this interpreter itself for every child (#2494).
+
+    On some hosts `python3` is a launcher: it runs the interpreter as its child and stays that
+    child's parent for the whole run, forwarding signals to it. Such a parent was seen to hang
+    after its child exited (its own signal forwarding is not async-signal-safe), at zero CPU and
+    with SIGTERM blocked, which holds a validation step until the step's wall timeout. With this
+    run's link first on PATH, a child that starts `python3 ...`, or a `#!/usr/bin/env python3`
+    script, starts the interpreter directly: no such parent lives through a step.
+
+    The interpreter is resolved once, generically: the real path of `interpreter`, else of this
+    process's own `sys.executable`. The link lives in the run's private root (`MARKER_ENV`), so it
+    goes when the root does. Every other variable in `environ` is kept as it is.
+
+    A copy of `environ`, unchanged, when no private root is active, when `python3` on PATH already
+    resolves to this interpreter (there python3 is the interpreter itself), or when the link
+    cannot be made. An outer run's link is found as `python3` and reused, never stacked.
+    """
+    env = dict(environ)
+    root = inherited_root(env)
+    if root is None:
+        return env
+    real = os.path.realpath(interpreter if interpreter is not None else sys.executable)
+    if not real or not os.access(real, os.X_OK):
+        return env
+    found = shutil.which("python3", path=env.get("PATH", os.defpath))
+    if found is not None and os.path.realpath(found) == real:
+        return env
+    directory = root / DIRECT_PYTHON_DIR
+    link = directory / "python3"
+    try:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if not (link.is_symlink() and os.readlink(link) == real):
+            staged = directory / f".python3.{os.getpid()}"
+            with contextlib.suppress(FileNotFoundError):
+                staged.unlink()
+            os.symlink(real, staged)
+            os.replace(staged, link)
+    except OSError:
+        return env
+    env["PATH"] = os.pathsep.join([str(directory), env.get("PATH", os.defpath)])
+    return env
+
+
 def _unescape_mountinfo(field: str) -> str:
     """Undo mountinfo's octal escapes (`\\040` for a space and so on)."""
     return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), field)
