@@ -9,8 +9,8 @@
 // means the days it meant when it ran (the liaison's settled Q2) — replacing only the plain,
 // top-level date tokens it owns and keeping every other word as typed. The text then runs through the
 // one filter change typing makes (`applyText`), so the server, the loaded rows, the count and the
-// bucket chips all see the date exactly as if typed. The hint under the bar reminds the syntax with
-// a real example, or names the date standing.
+// bucket chips all see the date exactly as if typed. The hint under the bar suggests the syntax
+// ("Try: after:7d ...") while the reader is about to type into an empty field (`#2490`).
 
 import { createListening } from "../dom/index.ts";
 
@@ -225,6 +225,22 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
 
   const standingNow = (): StandingDates => standingDates(deps.query(), deps.today(), deps.dateValue);
 
+  /** Whether a bar toggle says a filter of its own stands (`aria-pressed`, as each one keeps it). */
+  const pressed = (id: string): boolean => el(id).getAttribute("aria-pressed") === "true";
+
+  /**
+   * Whether the hint should show (`#2490`): the field has the focus and is empty, and no other
+   * filter stands: Labels (Pinned or a label, which the Labels button names in
+   * `data-active-label`), Links, or Whose (anyone but everyone).
+   */
+  function hintWanted(): boolean {
+    if (deps.query().trim() !== "") return false;
+    const focused = typeof document !== "undefined" ? document.activeElement : null;
+    if (focused !== el("search-field")) return false;
+    if (el("labels-button").hasAttribute("data-active-label")) return false;
+    return !pressed("links-filter") && !pressed("author-filter");
+  }
+
   function sync(): void {
     const today = deps.today();
     const standing = standingNow();
@@ -234,17 +250,19 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
     const name = `Dates: ${full ?? "any time"}`;
     if (button.getAttribute("aria-label") !== name) button.setAttribute("aria-label", name);
     if (button.getAttribute("aria-pressed") !== String(words !== null)) button.setAttribute("aria-pressed", String(words !== null));
-    // The hint: the syntax with a real example, or the date standing (Q4: it stays while the bar is
-    // open). A typed relative day says that it moves with today.
-    // The hint: the syntax with a real example, while nothing is typed; at the first key it steps
-    // aside (`data-typed`, on the hint alone: it floats and takes no room, so nothing moves) and the
-    // calendar names the dates standing. A typed relative day says that it moves with today there.
+    // The hint (`#2490 search-date-hint-beside-empty-pins`): a suggestion, worded and drawn as one
+    // ("Try: ..."), never a row of what look like dates in force. It shows only while the reader is
+    // about to type: the field has the focus, holds nothing, and no other filter stands (Labels,
+    // Links, Whose), so it never stands beside another filter's empty state ("No pinned messages").
+    // `data-shown` is on the hint alone (it floats and takes no room, so nothing moves). Once a date
+    // is typed, the calendar names it; a typed relative day says there that it moves with today.
     const hint = el("search-date-hint");
-    const text = `after:${dayText(daysBefore(today, 7))} · after:7d · before:${dayText(today)}`;
+    const text = `Try: after:7d · before:${dayText(today)}`;
     if (hint.textContent !== text) hint.textContent = text;
-    if (hint.getAttribute("title") !== `Dates: ${text}`) hint.setAttribute("title", `Dates: ${text}`);
-    const typed = deps.query().trim() !== "";
-    if (hint.hasAttribute("data-typed") !== typed) hint.toggleAttribute("data-typed", typed);
+    const title = `Dates: after:7d, after:${dayText(daysBefore(today, 7))}, before:${dayText(today)}`;
+    if (hint.getAttribute("title") !== title) hint.setAttribute("title", title);
+    const shown = hintWanted();
+    if (hint.hasAttribute("data-shown") !== shown) hint.toggleAttribute("data-shown", shown);
     const moving = standing.after !== null && !standing.before && relative(standing.afterValue);
     const named = `${name}${moving ? ", moving with today" : ""}`;
     if (button.getAttribute("title") !== named) button.setAttribute("title", named);
@@ -383,6 +401,10 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
   listen(el("search-dates"), "click", () => setOpen(el("search-dates-panel").hidden));
   // The hint is the detail one tap away (R5): a tap on it opens the panel, as the calendar does.
   listen(el("search-date-hint"), "click", () => setOpen(true));
+  // It shows only while the field has the focus (`#2490`), and a press on it would take the focus
+  // off the field (the hint takes none) and put the hint away before its click: so the press
+  // leaves the focus where it is, and the click opens the panel.
+  listen<MouseEvent>(el("search-date-hint"), "mousedown", (event) => event.preventDefault());
   // The Labels panel hangs in the same place: opening it puts this one away.
   listen(el("labels-button"), "click", () => {
     if (!el("search-dates-panel").hidden) setOpen(false);
@@ -441,6 +463,10 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
   });
   // Typed, recalled or cleared, the text may name a date: the button and the hint say so at once.
   listen(el("search-field"), "input", () => sync());
+  // The hint follows the field's focus (`#2490`): it comes as the reader is about to type, and goes
+  // when the focus leaves for a toggle, a panel or the list.
+  listen(el("search-field"), "focus", () => sync());
+  listen(el("search-field"), "blur", () => sync());
   sync();
   return {
     open: () => !el("search-dates-panel").hidden,

@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { ALICE, CHANNEL, CODER, CSS, FakeElement, HOLD_MS, HTML, HTML_CODE, LINK_ATTRS, PAGE_CODE,
   RECORD_EPOCH, SCRIPT, UNPACK_STORAGE, allLeavingOut, assertMarkupContains, assistantSays,
   authorChannel, authorState, backlog, beforeOf, boxesOf, brokenModule, builtSince, cardRow, channelSummaryText,
-  chooseAuthor, chooseReadMode, collapsedRows, cssBlock, cssRules, deliver, enterVoice, excerptOf, foldButton,
+  chooseAuthor, chooseReadMode, collapsedRows, cssBlock, cssBlockIn, cssRules, deliver, enterVoice, excerptOf, foldButton,
   gate, headOf, hitsIn, inTwoColumns, json, lineText, longMessage, marksPending, message,
   messageCacheStatus, messageRows, newPage, nodeWithinFixture, openerOf, pagedThreads, pickThread,
   press, reReadChannel, reloadPage, repliesPage, replyHint, rowWithId, ruledRows, said,
@@ -3687,6 +3687,22 @@ async function openDates(page) {
   await page.settle();
 }
 
+/** Give the search field the focus, as a browser tells it (`focus` on the field), and let the page restate. */
+async function focusSearch(page) {
+  const field = page.el("search-field");
+  field.focus();
+  await field.dispatch("focus", { type: "focus", target: field });
+  await page.settle();
+}
+
+/** Take the focus off the search field, as a browser tells it (`blur` on the field). */
+async function blurSearch(page) {
+  const field = page.el("search-field");
+  field.blur();
+  await field.dispatch("blur", { type: "blur", target: field, relatedTarget: null });
+  await page.settle();
+}
+
 /** Press Use dates and let the search the text now holds run. */
 async function useDates(page) {
   await page.el("search-dates-use").click();
@@ -3705,9 +3721,11 @@ test("`#2425`: the calendar stands on the open bar over the channel, the hint sh
   const hint = page.el("search-date-hint");
   assert.equal(button.hidden, false, "no calendar on the open bar");
   assert.equal(hint.hidden, false, "no syntax hint under the open bar");
-  // The page's clock reads 2026-08-19: the example is a real date, a week back.
-  assert.equal(hint.textContent, "after:2026-08-12 · after:7d · before:2026-08-19");
-  assert.equal(hint.hasAttribute("data-typed"), false, "the hint stepped aside with nothing typed");
+  // The page's clock reads 2026-08-19: the example names today (`#2490`: worded as a suggestion).
+  assert.equal(hint.textContent, "Try: after:7d · before:2026-08-19");
+  // `#2490`: the field the bar focused, empty, with nothing else standing: the hint shows.
+  await focusSearch(page);
+  assert.equal(hint.hasAttribute("data-shown"), true, "the hint is not shown on the focused, empty field");
   assert.equal(button.getAttribute("aria-label"), "Dates: any time");
   assert.equal(button.getAttribute("aria-pressed"), "false");
   // As served: the calendar opens a dialog, and the field's description and name carry the syntax.
@@ -3731,7 +3749,7 @@ test("`#2425`: the calendar stands on the open bar over the channel, the hint sh
   assert.equal(button.getAttribute("aria-label"), "Dates: since Aug 12, 2026");
   // Something typed: the hint steps aside (it floats and takes no room, so nothing moves); the
   // calendar names the dates.
-  assert.equal(hint.hasAttribute("data-typed"), true, "the hint stands over a typed search");
+  assert.equal(hint.hasAttribute("data-shown"), false, "the hint stands over a typed search");
   // The same path typing takes: the server is asked with the date inside q.
   page.expireTimers(SERVER_SEARCH_DELAY_MS);
   await page.settle();
@@ -3747,13 +3765,105 @@ test("`#2425`: the calendar stands on the open bar over the channel, the hint sh
   await page.settle();
   assert.equal(page.el("search-field").value, "");
   assert.equal(button.getAttribute("aria-label"), "Dates: any time");
-  assert.equal(hint.textContent, "after:2026-08-12 · after:7d · before:2026-08-19");
-  assert.equal(hint.hasAttribute("data-typed"), false, "cleared, the hint did not come back");
+  assert.equal(hint.textContent, "Try: after:7d · before:2026-08-19");
+  await focusSearch(page);
+  assert.equal(hint.hasAttribute("data-shown"), true, "cleared, the hint did not come back on the focused field");
   // A tap on the hint opens the panel, as the calendar does.
   await page.el("search-date-hint").click();
   await page.settle();
   assert.equal(datesOpen(page), true, "a tap on the hint opened no panel");
   await page.el("search-dates-panel").dispatch("keydown", { key: "Escape", preventDefault: () => {} });
+});
+
+test("`#2490 search-date-hint-beside-empty-pins`: the date hint is a Try: suggestion in muted italic, never a chip, and shows only while the field is focused and empty with no other filter standing", async () => {
+  // Owner-visible (liaison 1191): with Pinned in force in a channel with no pins, the hint stood right
+  // above "No pinned messages in this channel yet", reading like three active (contradictory) date
+  // filters hiding the pins.
+  const page = await serverSearchPage();
+  page.serverSearch = async () => searchAnswer([], [searchedScope()]);
+  await page.el("search-toggle").click();
+  await page.settle();
+  const hint = page.el("search-date-hint");
+  const shown = () => !hint.hidden && hint.hasAttribute("data-shown");
+
+  // Worded as a suggestion, one example of each form: main's "after:2026-08-12 · after:7d ·
+  // before:2026-08-19" read as three dates in force, two of them the same day.
+  assert.equal(hint.textContent, "Try: after:7d · before:2026-08-19", "the hint does not read as a suggestion");
+  assert.equal(hint.getAttribute("title"), "Dates: after:7d, after:2026-08-12, before:2026-08-19");
+  // Focused and empty, nothing else standing: shown.
+  await focusSearch(page);
+  assert.equal(shown(), true, "no hint on the focused, empty field");
+
+  // The focus gone (to the list, a toggle, anywhere): no hint over the open bar's empty field.
+  await blurSearch(page);
+  assert.equal(shown(), false, "the hint stands over an empty field that has no focus");
+  await focusSearch(page);
+  assert.equal(shown(), true, "focused again, the hint did not come back");
+
+  // Typed: no hint; emptied while still focused: back.
+  await search(page, "kestrel");
+  await page.settle();
+  assert.equal(shown(), false, "the hint stands over a typed search");
+  await search(page, "");
+  await page.settle();
+  await focusSearch(page);
+  assert.equal(shown(), true, "emptied, the focused field has no hint");
+
+  // Pinned in force, nothing typed: never beside the pinned view's empty state, focused or not.
+  await showPinned(page);
+  assert.equal(page.el("pane-discord").hasAttribute("data-pinned-only"), true, "Pinned did not take");
+  assert.equal(page.el("labels-button").getAttribute("data-active-label"), "pinned");
+  assert.equal(shown(), false, "the date hint stands with Pinned in force");
+  await focusSearch(page);
+  assert.equal(shown(), false, "the date hint stands on the focused field with Pinned in force");
+  await blurSearch(page);
+  assert.equal(shown(), false, "the date hint stands on the blurred field with Pinned in force");
+  await togglePinned(page);
+  assert.equal(page.el("pane-discord").hasAttribute("data-pinned-only"), false, "All messages did not take");
+  await focusSearch(page);
+  assert.equal(shown(), true, "Pinned put away, the focused, empty field has no hint");
+
+  // Links and Whose are filters too: either one standing puts the hint away.
+  await page.el("links-filter").click();
+  await page.settle();
+  assert.equal(page.el("links-filter").getAttribute("aria-pressed"), "true", "Links did not turn on");
+  await focusSearch(page);
+  assert.equal(shown(), false, "the date hint stands with Links in force");
+  await page.el("links-filter").click();
+  await page.settle();
+  await chooseAuthor(page, "mine");
+  await focusSearch(page);
+  assert.equal(shown(), false, "the date hint stands with Whose in force");
+  await chooseAuthor(page, "everyone");
+  await focusSearch(page);
+  assert.equal(shown(), true, "every filter put away, the focused, empty field has no hint");
+
+  // A press on the hint keeps the focus on the field (the hint takes none), so its click lands and
+  // opens the Dates panel rather than the blur putting the hint away first.
+  let kept = false;
+  await hint.dispatch("mousedown", { type: "mousedown", target: hint, preventDefault: () => { kept = true; } });
+  assert.equal(kept, true, "a press on the hint lets the field's focus go");
+  await hint.click();
+  await page.settle();
+  assert.equal(datesOpen(page), true, "a tap on the hint opened no panel");
+  await page.el("search-dates-panel").dispatch("keydown", { key: "Escape", preventDefault: () => {} });
+
+  // Drawn as a field's supporting text, never in a chip's dress: muted italic, no edge, no shadow, no
+  // pill, as wide as its words (never stretched across the bar, centred where the bucket chips stand),
+  // and hidden outright unless shown.
+  assert.match(cssBlock("#search-date-hint:not([data-shown])"), /display:\s*none\s*!important/);
+  const dress = cssBlock("#search-date-hint:not([hidden])");
+  assert.match(dress, /font-style:\s*italic/);
+  assert.match(dress, /color:\s*var\(--muted\)/);
+  assert.match(dress, /border:\s*0/);
+  assert.match(dress, /box-shadow:\s*none/);
+  assert.doesNotMatch(dress, /border-radius:\s*(999px|8px)/, "the hint is drawn as a pill, a chip's shape");
+  assert.doesNotMatch(dress, /(^|[\s;{])right:/, "the hint is stretched across the bar");
+  // On a phone with Discuss's half sheet up, the list's scroll tools (Newest) stand where the hint
+  // would: it steps aside, as on a short screen and under the keyboard.
+  assert.match(cssBlockIn("not ((min-width: 900px) and (pointer: fine))", ":root[data-discuss-half] #search-date-hint"),
+    /display:\s*none\s*!important/);
+  assert.match(dress, /text-align:\s*left/);
 });
 
 test("`#2425`: the panel replaces only the dates it owns, keeps every other word, writes Between's last day inclusively, and refuses a day that is not one", async () => {

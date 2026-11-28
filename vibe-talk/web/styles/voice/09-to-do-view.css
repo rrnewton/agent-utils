@@ -1638,13 +1638,14 @@ li[data-labels-below] > .meta > .label-chips {
   }
 }
 
-/* `#2425 vibe-talk-search-date-filter`. The date hint: the syntax reminder, floating where the
-   bucket chips float, while the bar stands open with NOTHING typed. It takes no room at the head
-   of the list and moves nothing: it appears with the bar and steps aside at the first key
-   (`data-typed`, on the hint alone), so every typed state lays out exactly as without it — the
-   head room, the chips' foot, the thread view's parking (#2200, #2258) and every landing. The
-   calendar names the dates standing once a search is typed. */
-#search-date-hint[data-typed] {
+/* `#2425 vibe-talk-search-date-filter`. The date hint: the syntax reminder, floating under the bar.
+   It takes no room at the head of the list and moves nothing, so every state lays out exactly as
+   without it — the head room, the chips' foot, the thread view's parking (#2200, #2258) and every
+   landing. `#2490 search-date-hint-beside-empty-pins`: it shows only while the reader is about to
+   type — the field focused and empty, no other filter standing (`data-shown`, set on the hint
+   alone by searchdates.ts) — so it never stands beside Pinned's or another filter's empty state.
+   The calendar names the dates standing once a search is typed. */
+#search-date-hint:not([data-shown]) {
   display: none !important;
 }
 
@@ -1657,26 +1658,48 @@ li[data-labels-below] > .meta > .label-chips {
   }
 }
 
-/* The hint: one line in the chips' panel dress, where the chips' row would start; the chips
-   stand under it. Never wider than the bar; cut with an ellipsis (its title holds it whole). */
+/* `#2490`: and while Discuss's half sheet stands on a phone. The list is then a few lines tall and
+   its scroll tools stand under the bar, where the Newest chip covered the hint's "Try:" and left a
+   bare "before:<today>" that read as a filter (main's pill met it the same way). Keyed off the
+   root's `data-discuss-half`, as the pane's foot is (#2283). */
+@media not ((min-width: 900px) and (pointer: fine)) {
+  :root[data-discuss-half] #search-date-hint {
+    display: none !important;
+  }
+}
+
+/* The hint (`#2490`): a field's supporting text, never a chip. A filter chip is a bordered,
+   shadowed pill, centred where the bucket chips stand, and in that dress the examples read as three
+   dates in force. So: one short line of muted italic ("Try: after:7d · before:<today>"), as wide as
+   its words, starting under the field's own text (the bar's edge and inset, 16px), with no edge,
+   shadow or pill. Its only fill is the page's own background, so over the band under the bar it is
+   bare words, and a row scrolled under it never shows through its letters (rows run under the
+   floating bar as they always have, so a row's letters can still show in the 4px between the bar's
+   foot and the hint, as in main's 5.6px). Never wider than the bar; cut with an ellipsis (its title
+   holds every form). One 16px line, 4px under the bar's foot:
+   the list's first line of text stands about 22px under that foot when the list is at its top, so
+   the hint fits in the band between and covers no text there (main's 1.6rem pill reached into the
+   list's head notice). */
 #search-date-hint:not([hidden]) {
   position: absolute;
-  top: calc(var(--search-bar) / 2 + 0.35rem);
+  top: calc(var(--search-bar) / 2 + 4px);
   left: calc(var(--float-edge) + env(safe-area-inset-left));
-  right: calc(var(--float-edge) + env(safe-area-inset-right));
+  max-width: calc(100% - 2 * var(--float-edge) - env(safe-area-inset-left) - env(safe-area-inset-right));
   box-sizing: border-box;
-  height: 1.6rem;
+  height: 16px;
   margin: 0;
-  padding: 0 0.75rem;
+  padding: 0 8px 0 16px;
   overflow: hidden;
-  background: var(--panel);
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  box-shadow: 0 1px 6px color-mix(in srgb, var(--shadow) 35%, transparent);
+  background: var(--bg);
+  border: 0;
+  /* Barely rounded: at 16px tall, half its height would draw a pill, a chip's shape. */
+  border-radius: 4px;
+  box-shadow: none;
   color: var(--muted);
   font-size: 0.8rem;
-  line-height: calc(1.6rem - 2px);
-  text-align: center;
+  font-style: italic;
+  line-height: 16px;
+  text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
   z-index: var(--z-chips);
