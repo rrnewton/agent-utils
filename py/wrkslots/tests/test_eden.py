@@ -4312,6 +4312,9 @@ def test_b2_unit_proof_remove_refuses_an_eden_row_before_seal_hold_or_any_sink(
     assert wrkslots_cli._load_hold(config, "edenstuck") is None
 
 
+@pytest.mark.ordinary_environment(
+    reason="validation-run handles are judged against host PIDs and the host's user-systemd units (#2065)"
+)
 def test_b2_unit_proof_finish_and_recovery_refuse_an_eden_row_before_the_eden_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

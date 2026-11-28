@@ -2370,8 +2370,17 @@ def _superproject_with_gitlink(tmp_path: Path) -> tuple[Path, Path]:
     return superproject, tree
 
 
+#: A mode-000 fixture is unreadable only outside a user namespace: the shards' mapped
+#: root bypasses permission bits (DAC), so those cases run in the host steps (#2065).
+_UNREADABLE_NEEDS_HOST = pytest.mark.ordinary_environment(
+    reason="a mode-000 fixture is readable to the mapped root of a user namespace (DAC override)"
+)
+
+
 @pytest.mark.parametrize(
-    "state", ["malformed", "unreadable", "dangling", "files-without-git", "uninitialized"]
+    "state",
+    ["malformed", pytest.param("unreadable", marks=_UNREADABLE_NEEDS_HOST), "dangling",
+     "files-without-git", "uninitialized"],
 )
 def test_n5_every_gitlink_is_classified_and_the_unclassifiable_refuse_by_name(
     tmp_path: Path, state: str
@@ -3338,7 +3347,11 @@ def test_r3_the_inventory_lists_every_module_repository_when_complete(tmp_path: 
     ) == {"complete": True, "modules": [], "reasons": []}
 
 
-@pytest.mark.parametrize("case", ["unreadable", "entries", "depth", "symlink-loop", "symlink-modules", "deadline"])
+@pytest.mark.parametrize(
+    "case",
+    [pytest.param("unreadable", marks=_UNREADABLE_NEEDS_HOST), "entries", "depth", "symlink-loop",
+     "symlink-modules", "deadline"],
+)
 def test_r3_an_incomplete_inventory_is_unknown_by_name_never_a_shorter_list(
     tmp_path: Path, case: str
 ) -> None:
