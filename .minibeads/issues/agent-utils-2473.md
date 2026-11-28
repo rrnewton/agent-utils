@@ -1,6 +1,6 @@
 ---
 title: 'bridge-even-hover-resample: the bridge walk re-reads the pack triangle''s hover strength after the settle and can catch the hover gone'
-status: open
+status: closed
 priority: 3
 issue_type: bug
 assignee: cl-filternote
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - tests
 created_at: 2026-11-28T12:35:00-05:00
-updated_at: 2026-11-28T12:35:00-05:00
+updated_at: 2026-11-28T18:48:00-05:00
+closed_at: 2026-11-28T18:48:00-05:00
 ---
 
 # Description
@@ -30,3 +31,11 @@ Not reproduced locally: 13 of 13 passes on the R5 commit and 13 of 13 on main (5
 # Notes
 
 - Filed at the coordinator's request after the `#2442` R5 gate (number pre-assigned); low priority, after `#2453`. Evidence: the R5 gate log of `vibe-talk.check.bridge-even-browser` and the A/B runs in the R5 lane's report.
+
+## Resolution
+
+Fixed in f0c65750 (landed 2026-11-28 6:46 PM ET; test only, nothing to deploy): `hovered_rows()` in `bridge_even_browser.py` reads the runner's rows until the triangle under the mouse is at full strength with its rectangle drawn, and the opacity and rectangle checks run on that same read (no settle and second sample after the wait). Bounded by the hang backstop, never a budget.
+
+- Negative control: with the hover rule taken out of `12-channel-rows.css` the walk fails ("the triangle under the mouse is at opacity 0.55").
+- 20 copies at once: 20 of 20 pass at load1 202-222 (not hot; the acceptance's hot round was not reached by the host before the gate, and no load was generated for it).
+- Gated as 33f283d3 (full form): two unrelated reds, `vibe-talk.check.search-typing-stays-browser` (the `#2463` desk foot jump, identical to the `#2483` gate's) and `vibe-talk.check.read-pause-reply-browser` (known red, `#2175`); both passed on the exclusive rerun. `vibe-talk.check.bridge-even-browser` passed in the gate.
