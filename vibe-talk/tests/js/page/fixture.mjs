@@ -2303,6 +2303,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     directoryFailures: [],
     /** `#371 channel-search-hash`. While set, a promise every directory read waits for before it answers. */
     directoryHold: null,
+    /** `#2483 labels-redraw-drops-focus`. While set, a promise every labels read waits for before it answers. */
+    labelsHold: null,
     /** Make adding answer 409, the way the server does for a source it already reads. */
     addChannelConflict: false,
     /** Whether the provider can move its own read cursor. Default false, like production. */
@@ -4042,6 +4044,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       // `#1825`/`#1853`: the labels browse the drop-down and Settings share:
       // counts over the messages this fixture holds, groups as the page set them.
       if (String(path) === "/api/v1/labels") {
+        if (page.labelsHold) await page.labelsHold;
         const counts = new Map();
         const plainCounts = new Map();
         for (const held of page.messages) {

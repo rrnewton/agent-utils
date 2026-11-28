@@ -28,7 +28,7 @@ import { PAGE_CODE, SETTINGS, ACKNOWLEDGED, ALICE, BOTTOM_SLACK_PX, BOUND_NOTICE
   startTalking, statusText, storedPin, tagged, tallChannel, tapArrow, tapBookmarkClear, tapKind,
   tapPin, tapRow, test, threadBadge, threadButton, threadData, threadPage, threadedService,
   throughHere, timelineAnswer, turnTodoOn, twoColumnServer, twoColumns, unfiltered, unreadChip,
-  unreadSaid, viewOf, wordsIn, yOf, youSay, togglePinned, pickLabel } from "./fixture.mjs";
+  unreadSaid, viewOf, wordsIn, yOf, youSay, togglePinned, pickLabel, FakeElement } from "./fixture.mjs";
 
 const MESSAGE_EPOCH = Date.parse("2026-08-19T04:31:00.000Z");
 
@@ -5779,4 +5779,52 @@ test("`#1853`: the Labels drop-down lists Pinned first, then labels most used fi
   await page.el("labels-filter-input").dispatch("keydown", { key: "Escape", preventDefault: () => {} });
   assert.equal(page.el("labels-panel").hidden, true, "Escape left the panel open");
   assert.equal(button.getAttribute("aria-expanded"), "false");
+});
+
+test("`#2483`: the Labels drop-down's refresh redraw keeps the keyboard on the option it stood on", async () => {
+  const page = newPage();
+  const messages = backlog(3);
+  messages[0].labels = ["kvm"];
+  await signIn(page);
+  await showDiscord(page, messages);
+  await page.el("search-toggle").click();
+  await page.settle();
+  // The labels read held, so its answer (and the redraw it brings) lands between two keys.
+  let answer = null;
+  page.labelsHold = new Promise((resolve) => { answer = resolve; });
+  FakeElement.detachBlurs = true;
+  await page.el("labels-button").click();
+  await page.settle();
+  const key = (target, name) => page.el(target).dispatch("keydown", { key: name, preventDefault: () => {} });
+  const focusedId = () => page.document.activeElement?.id ?? null;
+  assert.equal(focusedId(), "labels-filter-input", "opening the drop-down did not put the keyboard in its filter box");
+  await key("labels-filter-input", "ArrowDown");
+  await key("labels-listbox", "ArrowDown");
+  assert.equal(focusedId(), "labels-option-pinned", "Down, Down did not stand the keyboard on Pinned");
+  answer();
+  page.labelsHold = null;
+  await page.settle();
+  await page.settle();
+  assert.equal(focusedId(), "labels-option-pinned",
+    "the refresh's redraw took the keyboard off Pinned: the next Enter picks nothing");
+  await key("labels-listbox", "Enter");
+  await page.settle();
+  assert.equal(page.el("pane-discord").hasAttribute("data-pinned-only"), true, "Enter after the redraw did not pick Pinned");
+  // The option the keyboard stands on can go in that answer (its label gone from the loaded history):
+  // the keyboard goes to the one standing in for it, the filter in force (Pinned), not to the page.
+  assert.equal(page.el("labels-panel").hidden, true, "picking Pinned left the drop-down open");
+  page.labelsHold = new Promise((resolve) => { answer = resolve; });
+  await page.el("labels-button").click();
+  await page.settle();
+  await key("labels-filter-input", "ArrowDown");
+  await key("labels-listbox", "ArrowDown");
+  await key("labels-listbox", "ArrowDown");
+  assert.equal(focusedId(), "labels-option-kvm", "Down, Down, Down did not stand the keyboard on #kvm");
+  page.messages = page.messages.map((m) => ({ ...m, labels: [] }));
+  answer();
+  page.labelsHold = null;
+  await page.settle();
+  await page.settle();
+  assert.equal(focusedId(), "labels-option-pinned",
+    "with #kvm gone from the refresh's answer, the keyboard did not go to the option standing in for it");
 });

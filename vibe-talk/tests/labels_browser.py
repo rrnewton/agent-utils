@@ -83,6 +83,12 @@ class LabelsApi(FakeApi):
 
     def __init__(self) -> None:
         super().__init__()
+        # `#2483 labels-redraw-drops-focus`: the labels read answers only while this is set, so a
+        # walk can hold the drop-down's refresh until the keyboard stands on an option; and how
+        # many labels reads have arrived, held or not.
+        self.labels_open = threading.Event()
+        self.labels_open.set()
+        self.labels_reads = 0
         self.messages = []
         for index, (words, labels, thread_id, is_root) in enumerate(SCRIPT):
             thread = None
@@ -232,6 +238,8 @@ def labels_handler(api: LabelsApi) -> type[BaseHTTPRequestHandler]:
         def _labels(self, method: str, body: Json | None = None) -> bool:
             path = urlsplit(self.path).path
             if path == "/api/v1/labels" and method == "GET":
+                api.labels_reads += 1
+                api.labels_open.wait(browser_waits.HANG_BACKSTOP_MS / 1000)
                 self.json(200, api.labels_answer())
                 return True
             if method == "GET" and (path.endswith("/search") or path == "/api/v1/search"):
@@ -283,17 +291,21 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--browser-executable", default=os.environ.get("VIBE_TALK_CHROMIUM"))
     parser.add_argument("--web-root", type=Path, default=fixture.WEB_ROOT)
     parser.add_argument("--screenshots", type=Path)
+    parser.add_argument("--only", action="append", default=[], metavar="SIZE-THEME",
+                        help="walk only this reader (phone-light, desk-dark, ...); repeatable")
     return parser.parse_args()
 
 
 class Walk:
     """One reader at one size and theme."""
 
-    def __init__(self, page: Page, label: str, touch: bool, shots: Path | None) -> None:
+    def __init__(self, page: Page, label: str, touch: bool, shots: Path | None,
+                 api: LabelsApi | None = None) -> None:
         self.page = page
         self.label = label
         self.touch = touch
         self.shots = shots
+        self.api = api
 
     def check(self, condition: bool, why: str) -> None:
         check(condition, f"{self.label}: {why}")
@@ -484,12 +496,46 @@ def walk_through(walk: Walk) -> None:
                "All messages did not clear the pinned list")
     # Keyboard alone: Down from the filter box to All, Down again to Pinned,
     # Enter picks it, Escape closes the panel another time.
+    # `#2483 labels-redraw-drops-focus`: the labels read the drop-down sends as it opens is held
+    # until the keyboard stands on Pinned, so its answer redraws the options under the keyboard (on
+    # a hot host it landed there on its own, and the redraw took the keyboard to the page); Enter
+    # after that redraw still picks Pinned.
+    api = walk.api
+    assert api is not None, "the labels walk holds its own fixture's labels read"
+    api.labels_open.clear()
+    reads = api.labels_reads
     walk.press("#labels-button")
+    walk.until("() => document.activeElement && document.activeElement.id === 'labels-filter-input'",
+               "opening the drop-down did not put the keyboard in its filter box")
+    deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
+    while api.labels_reads == reads and time.monotonic() < deadline:
+        page.wait_for_timeout(25)
+    walk.check(api.labels_reads > reads, "opening the drop-down sent no labels read")
     page.keyboard.press("ArrowDown")
+    walk.until("() => document.activeElement && document.activeElement.id === 'labels-option-all'",
+               "Down from the filter box did not stand the keyboard on All")
     page.keyboard.press("ArrowDown")
+    walk.until("() => document.activeElement && document.activeElement.id === 'labels-option-pinned'",
+               "Down from All did not stand the keyboard on Pinned")
+    page.evaluate("() => { document.getElementById('labels-listbox').firstElementChild.dataset.walkDrawn = 'before'; }")
+    api.labels_open.set()
+    walk.until("() => { const first = document.getElementById('labels-listbox').firstElementChild; "
+               "return first !== null && first.dataset.walkDrawn !== 'before'; }",
+               "the held labels read's answer did not redraw the options")
+    walk.settled()
+    # The drop-down as the keyboard holds it once the refresh has redrawn it: Pinned keeps its ring.
+    walk.shot("4c-dropdown-keyboard-after-refresh")
+    focused = page.evaluate("() => document.activeElement ? document.activeElement.id || document.activeElement.tagName : null")
     page.keyboard.press("Enter")
-    walk.until("() => document.getElementById('pane-discord').hasAttribute('data-pinned-only')",
-               "Enter on the first option did not pick Pinned")
+    if focused == "labels-option-pinned":
+        walk.until("() => document.getElementById('pane-discord').hasAttribute('data-pinned-only')",
+                   "Enter on Pinned after the redraw did not pick it")
+    walk.settled()
+    # What the reader sees after that Enter: Pinned picked and the drop-down shut. (Before `#2483` the
+    # keyboard was on the page by then: nothing picked, the drop-down still open, Pinned still ringed.)
+    walk.shot("4d-dropdown-keyboard-enter")
+    walk.check(focused == "labels-option-pinned",
+               f"the refresh's redraw took the keyboard off Pinned (to {focused}): the Enter after it picked nothing")
     walk.press("#labels-button")
     page.keyboard.press("Escape")
     walk.until("() => document.getElementById('labels-panel').hidden", "Escape did not close the drop-down")
@@ -588,6 +634,8 @@ def main() -> None:
     with sync_playwright() as playwright:
         for label, width, height, touch in sizes:
             for theme in ("light", "dark"):
+                if args.only and f"{label}-{theme}" not in args.only:
+                    continue
                 # A fresh fixture per walk: groups made by one walk must not
                 # leak into the next (they did, and shot 8 lied about it).
                 api = LabelsApi()
@@ -607,7 +655,7 @@ def main() -> None:
                         page = context.pages[0] if context.pages else context.new_page()
                         page.add_init_script(IOS_VIEWPORT_JS)
                         page.goto(origin)
-                        walk = Walk(page, f"{label}-{theme}", touch, args.screenshots)
+                        walk = Walk(page, f"{label}-{theme}", touch, args.screenshots, api)
                         if touch:
                             walk.page.evaluate(f"() => window.__iosKeyboard({KEYBOARD_PX})")
                         walk_through(walk)

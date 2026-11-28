@@ -84,6 +84,8 @@ export function createLabelsFilter(deps: LabelsFilterDependencies): LabelsFilter
   let activeValue = "";
   /** Option values in drawn order, All first, for the keyboard. */
   let drawnValues: string[] = [];
+  /** The drawn options by value: the keyboard reaches them here, not by a lookup of their ids. */
+  let drawnItems = new Map<string, HTMLElement>();
 
   /** The filter in force: "pinned", a label name (`#kvm`, `merge queue`), or null. */
   function activeLabel(): string | null {
@@ -144,6 +146,11 @@ export function createLabelsFilter(deps: LabelsFilterDependencies): LabelsFilter
     if (!drawnValues.includes(activeValue)) activeValue = activeLabel() ?? "all";
     const active = activeLabel();
     const list = el("labels-listbox");
+    // `#2483 labels-redraw-drops-focus`: the options are rebuilt, and the one the keyboard stood on
+    // leaves the document with them; the focus fell to the page, so the next Down or Enter did
+    // nothing. The refresh's answer redraws on its own time, often between two keys.
+    const keyed = document.activeElement !== null && document.activeElement.parentNode === list;
+    const items = new Map<string, HTMLElement>();
     list.replaceChildren(
       ...shown.map((row) => {
         const item = document.createElement("li");
@@ -170,9 +177,13 @@ export function createLabelsFilter(deps: LabelsFilterDependencies): LabelsFilter
         // Direct, not delegated: the page tests' DOM does not bubble, and a
         // delegated handler would be no handler there.
         listen(item, "click", () => select(row.value));
+        items.set(row.value, item);
         return item;
       }),
     );
+    drawnItems = items;
+    // The keyboard goes back to the option it stood on (or the one standing in for it, above).
+    if (keyed) drawnItems.get(activeValue)?.focus();
     const onlyBuiltIns = shown.length <= 2;
     el("labels-panel-state").textContent =
       deps.entries().length === 0
@@ -186,7 +197,7 @@ export function createLabelsFilter(deps: LabelsFilterDependencies): LabelsFilter
   function focusValue(value: string): void {
     activeValue = value;
     draw();
-    el(optionId(value))?.focus();
+    drawnItems.get(value)?.focus();
   }
 
   function select(value: string): void {
