@@ -3811,3 +3811,166 @@ def test_s4_a_recovered_teardown_refuses_a_lock_taken_while_interrupted_before_a
     assert killed == [] and deleted == []
     assert journal.exists() and cast("dict[str, object]", _policy(journal))["policy"] == "unit-proof"
     assert _held(project)
+
+
+# ----------------------------- the real kernel: slave copies vs a private copy (seat verdict 5fb1ba6a §4)
+
+_NS_TWIN = r'''
+import hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from wrkslots import unitproof
+root = Path(sys.argv[2])
+root.mkdir(parents=True, exist_ok=False)
+img, top, private_mounts = root / "img", root / "top", root / "private-mounts"
+for directory in (img, top, private_mounts):
+    directory.mkdir()
+
+def run(*argv):
+    subprocess.run(argv, check=True, timeout=60)
+
+run("mount", "-t", "tmpfs", "twin-img", str(img)); run("mount", "--make-shared", str(img))
+run("mount", "-t", "tmpfs", "twin-top", str(top)); run("mount", "--make-shared", str(top))
+subvolume = img / "slot01"
+(subvolume / "sub").mkdir(parents=True)
+sentinel = subvolume / "sub" / "sentinel"
+sentinel.write_text("keep me\n")
+target = top / "slot01"
+target.mkdir()
+holders = {}
+
+def start(name, unshare, script):
+    ready = root / f"{name}.ready"
+    holders[name] = subprocess.Popen(["unshare", *unshare, "sh", "-c", script + f'; touch "{ready}"; exec sleep 600'])
+    deadline = time.monotonic() + 60
+    while not ready.exists():
+        if holders[name].poll() is not None:
+            raise SystemExit(f"holder {name} exited before it was ready: {holders[name].returncode}")
+        if time.monotonic() > deadline:
+            raise SystemExit(f"holder {name} was not ready within 60s")
+        time.sleep(0.05)
+
+def namespace(name):
+    return os.readlink(f"/proc/{holders[name].pid}/ns/mnt")
+
+def copies(name):
+    lines = Path(f"/proc/{holders[name].pid}/mountinfo").read_text().splitlines()
+    return [
+        line.split()[4] for line in lines
+        if line.split()[2] == device
+        and (line.split()[3] == subroot or line.split()[3].startswith(subroot + "/"))
+    ]
+
+start("slave-propagated", ["-m", "--propagation", "slave"], "true")
+run("mount", "--bind", str(subvolume), str(target))   # the host's slot bind
+run("mount", "--make-private", str(target))           # untagged, as the real slot binds
+host_line = next(l for l in Path("/proc/self/mountinfo").read_text().splitlines() if f" {target} " in l)
+device, subroot = host_line.split()[2], host_line.split()[3]
+start("slave-cloned", ["-m", "--propagation", "slave"], "true")
+start("nested-userns", ["-Um", "--propagation", "slave"], "true")
+start("private", ["-m", "--propagation", "private"],
+      f'mkdir -p "{private_mounts}/sub" && mount --bind "{target}/sub" "{private_mounts}/sub"')
+before = {name: {"ns": namespace(name), "copies": copies(name)} for name in holders}
+sentinel_before = hashlib.sha256(sentinel.read_bytes()).hexdigest()
+run("umount", str(target))                            # ONE host unmount, never lazy
+after = {name: copies(name) for name in holders}
+
+def scan_record(scan):
+    problem = unitproof.namespace_scan_problem(scan)
+    return {"complete": scan.complete, "holders": scan.holders, "unknown": scan.unknown,
+            "unreadable_refused": [list(item) for item in scan.unreadable_refused],
+            "problem": problem[0] if problem else None}
+
+with_private = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
+# Injected evidence: an over-limit mount table, and an unreadable namespace link.
+real_limit = unitproof.MOUNTINFO_BYTES_LIMIT
+unitproof.MOUNTINFO_BYTES_LIMIT = 64
+over_limit = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
+unitproof.MOUNTINFO_BYTES_LIMIT = real_limit
+real_readlink = os.readlink
+hidden = holders["slave-cloned"].pid
+
+def readlink(path, *args, **kwargs):
+    if str(path).startswith(f"/proc/{hidden}/"):
+        raise PermissionError(13, "Permission denied")
+    return real_readlink(path, *args, **kwargs)
+
+os.readlink = readlink
+unreadable = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
+os.readlink = real_readlink
+holders["private"].kill(); holders["private"].wait(timeout=60)
+without_private = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
+for proc in holders.values():
+    if proc.poll() is None:
+        proc.kill(); proc.wait(timeout=60)
+print(json.dumps({
+    "device": device, "subroot": subroot, "before": before, "after": after,
+    "with_private": with_private, "over_limit": over_limit, "unreadable": unreadable,
+    "without_private": without_private,
+    "sentinel_unchanged": hashlib.sha256(sentinel.read_bytes()).hexdigest() == sentinel_before,
+}))
+'''
+
+
+def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_refuses(
+    tmp_path: Path,
+) -> None:
+    """The real kernel (unprivileged user + mount + PID namespaces, a fresh /proc):
+    four namespaces hold copies of a slot-like bind -- slave created before it (the copy
+    arrives by propagation), slave cloned after it, a nested user namespace (locked
+    copies, as rootless podman's pause) and a PRIVATE one that also binds a subdirectory.
+    After ONE non-lazy host unmount the three slave copies are gone; the private copy and
+    its subdirectory bind remain, the production scanner names exactly that namespace,
+    and the production decision refuses checkout-mounted-in-another-namespace with the
+    sentinel unchanged. Injected over-limit and unreadable evidence refuse by name. Once
+    the private holder exits, nothing holds and the decision accepts."""
+
+    import shutil
+
+    if shutil.which("unshare") is None:
+        pytest.skip("capability missing: the unshare(1) program is not installed")
+    probe = subprocess.run(["unshare", "-Urmpf", "--mount-proc", "true"],
+                           capture_output=True, text=True, timeout=60, check=False)
+    if probe.returncode != 0:
+        reason = probe.stderr.strip()
+        if any(text in reason for text in ("Operation not permitted", "Function not implemented",
+                                           "Invalid argument")):
+            pytest.skip(f"capability missing: unprivileged user+mount+PID namespaces "
+                        f"(unshare -Urmpf --mount-proc true: {reason})")
+        pytest.fail(f"unshare probe failed unexpectedly (rc {probe.returncode}): {reason}")
+    package = str(Path(wrkslots.__file__).resolve().parent.parent)
+    run = subprocess.run(
+        ["unshare", "-Urmpf", "--mount-proc", sys.executable, "-I", "-c", _NS_TWIN, package,
+         str(tmp_path / "ns")],
+        capture_output=True, text=True, timeout=300, check=False,
+    )
+    assert run.returncode == 0, run.stderr[-4000:]
+    data = cast("dict[str, object]", json.loads(run.stdout.strip().splitlines()[-1]))
+    before = cast("dict[str, dict[str, object]]", data["before"])
+    after = cast("dict[str, list[str]]", data["after"])
+    assert len({info["ns"] for info in before.values()}) == 4  # four distinct namespaces
+    assert all(before[name]["copies"] for name in before)  # every one held a copy
+    for name in ("slave-propagated", "slave-cloned", "nested-userns"):
+        assert after[name] == [], (name, after[name])  # gone with the host unmount
+    assert len(after["private"]) == 2  # the private copy and its subdirectory bind
+    with_private = cast("dict[str, object]", data["with_private"])
+    private_ns = before["private"]["ns"]
+    holders = cast("list[str]", with_private["holders"])
+    assert len(holders) == 2 and all(str(private_ns) in holder for holder in holders), holders
+    assert with_private["complete"] is True
+    assert with_private["unknown"] == [] and with_private["unreadable_refused"] == []
+    assert with_private["problem"] == unitproof.MOUNTED_ELSEWHERE
+    assert data["sentinel_unchanged"] is True
+    over_limit = cast("dict[str, object]", data["over_limit"])
+    assert over_limit["complete"] is False and over_limit["unknown"]
+    assert over_limit["problem"] == unitproof.SCAN_INCOMPLETE  # never an empty success
+    unreadable = cast("dict[str, object]", data["unreadable"])
+    assert unreadable["unreadable_refused"]
+    assert str(unreadable["problem"]) in (
+        unitproof.MOUNTED_ELSEWHERE,  # the private holder still decides first
+        f"{unitproof.NAMESPACE_UNREADABLE}:sleep",
+    )
+    without_private = cast("dict[str, object]", data["without_private"])
+    assert without_private == {
+        "complete": True, "holders": [], "unknown": [], "unreadable_refused": [], "problem": None,
+    }

@@ -72685,32 +72685,7 @@ def _validate_subvolume_delete_first(
                 "unknown": scan.unknown,
                 "accepted": scan.accepted,
             }
-            problem: tuple[str, str] | None = None
-            if not scan.complete:
-                problem = (
-                    unitproof.SCAN_INCOMPLETE,
-                    (
-                        "the one namespace pass could not read all of its evidence: "
-                        if scan.unknown
-                        else f"the one namespace pass passed its "
-                        f"{unitproof.NAMESPACE_SCAN_SECONDS:g}s bound after "
-                    )
-                    + scan.describe(),
-                )
-            elif scan.holders:
-                problem = (
-                    unitproof.MOUNTED_ELSEWHERE,
-                    "the subvolume is still mounted in "
-                    + "; ".join(scan.holders[:8])
-                    + f" ({scan.describe()})",
-                )
-            elif scan.unreadable_refused:
-                pid, comm, why = scan.unreadable_refused[0]
-                problem = (
-                    f"{unitproof.NAMESPACE_UNREADABLE}:{comm}",
-                    f"same-UID process {pid} ({comm}) hides its mount namespace and is "
-                    f"not accepted ({why}); unreadable: " + ", ".join(scan.unreadable),
-                )
+            problem = unitproof.namespace_scan_problem(scan)
             if problem is not None:
                 _unit_proof_rebind(config, mount_dir, bind_slot, fenced_slot)
                 raise Refusal(

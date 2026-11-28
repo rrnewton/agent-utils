@@ -661,6 +661,38 @@ def scan_namespaces_for_mount(
     return result(True)
 
 
+def namespace_scan_problem(scan: NamespaceScan) -> tuple[str, str] | None:
+    """The delete step's decision on the one namespace pass: None (no other namespace
+    holds the subvolume and every namespace was read or accepted), or the named result
+    and its detail. Incomplete evidence, any holder, or any unreadable process that was
+    not accepted refuses; nothing here reads unknown evidence as absence."""
+
+    if not scan.complete:
+        return (
+            SCAN_INCOMPLETE,
+            (
+                "the one namespace pass could not read all of its evidence: "
+                if scan.unknown
+                else f"the one namespace pass passed its {NAMESPACE_SCAN_SECONDS:g}s bound after "
+            )
+            + scan.describe(),
+        )
+    if scan.holders:
+        return (
+            MOUNTED_ELSEWHERE,
+            "the subvolume is still mounted in " + "; ".join(scan.holders[:8])
+            + f" ({scan.describe()})",
+        )
+    if scan.unreadable_refused:
+        pid, comm, why = scan.unreadable_refused[0]
+        return (
+            f"{NAMESPACE_UNREADABLE}:{comm}",
+            f"same-UID process {pid} ({comm}) hides its mount namespace and is "
+            f"not accepted ({why}); unreadable: " + ", ".join(scan.unreadable),
+        )
+    return None
+
+
 # ------------------------------------------------------------- sweep state
 
 
