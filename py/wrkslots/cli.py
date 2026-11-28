@@ -13640,40 +13640,109 @@ def _write_journal(
     _atomic_write_json(selected_path, dict(payload))
 
 
-def _helper_key(item: Mapping[str, object]) -> tuple[object, ...]:
-    return (item.get("op"), tuple(item.get("argv") or ()), item.get("boot_id"), item.get("at"))  # type: ignore[arg-type]
+def _helper_key(item: Mapping[str, object]) -> object:
+    """A recorded helper's identity: its launch token (#2392 seat R1)."""
+
+    return item.get("token")
 
 
 def _carry_recorded_helpers(selected_path: Path, payload: Mapping[str, object]) -> Mapping[str, object]:
-    """``payload`` with every helper the journal FILE records and it lacks carried over."""
+    """``payload`` with the helpers the journal FILE records (#2392 seats N2/R2).
+
+    The file is authoritative for helpers: each entry it holds replaces the
+    payload's copy of the same helper, and one the payload lacks is carried
+    over. Only a journal file that is provably absent has no entries; one that
+    cannot be read, parsed or validated refuses, so nothing is written over the
+    barrier it may hold.
+    """
 
     extension = payload.get("x")
     policy = extension.get("removal_policy") if isinstance(extension, Mapping) else None
     if not isinstance(policy, Mapping):
         return payload
     try:
+        os.lstat(selected_path)
+    except FileNotFoundError:
+        return payload
+    except OSError as exc:
+        raise Refusal(
+            f"{selected_path.name}: the finish journal could not be examined to carry its "
+            f"recorded helpers ({exc}); nothing was written"
+        ) from exc
+    try:
         existing = _strict_json_object(
             _read_bounded_regular_file(selected_path, "finish journal", 1 << 20), "finish journal"
         )
-    except (Refusal, StateError, OSError, ValueError):
-        return payload
-    old_extension = existing.get("x")
-    old_policy = old_extension.get("removal_policy") if isinstance(old_extension, Mapping) else None
-    old = old_policy.get("abandoned") if isinstance(old_policy, Mapping) else None
+        old_policy = _journal_removal_policy(selected_path, existing)
+    except (Refusal, StateError, OSError, ValueError) as exc:
+        raise Refusal(
+            f"{selected_path.name}: the finish journal could not be read to carry its "
+            f"recorded helpers ({exc}); nothing was written"
+        ) from exc
+    old = (old_policy or {}).get("abandoned")
     if not isinstance(old, list) or not old:
         return payload
-    new = [dict(item) for item in cast("list[Mapping[str, object]]", policy.get("abandoned", []))]
-    keys = {_helper_key(item) for item in new}
-    carried = [dict(item) for item in old if isinstance(item, Mapping) and _helper_key(item) not in keys]
-    if not carried:
-        return payload
-    return _with_removal_policy_member(payload, "abandoned", new + carried)
+    recorded = {_helper_key(item): dict(item) for item in old}
+    new = [
+        recorded.pop(_helper_key(item), dict(item))
+        for item in cast("list[Mapping[str, object]]", policy.get("abandoned", []))
+    ]
+    return _with_removal_policy_member(payload, "abandoned", new + list(recorded.values()))
 
 
-class _HelperJournal:
-    """The finish journal as supervise's LAUNCH_RECORDER (#2392 seat N2): a mutating
-    helper is recorded before it is spawned and its entry kept until it is known to
-    have ended (or recovery proves it gone)."""
+class _HelperRecorder:
+    """A LAUNCH_RECORDER over one journal's list of recorded helpers (#2392 seats
+    N2/R1/R2): a mutating helper is recorded before it is spawned, bound to its
+    bootstrap's pid and start before it may act, and kept until it is known to
+    have ended (or recovery proves it gone). Subclasses say which journal."""
+
+    def _rewrite(self, change: Callable[[list[dict[str, object]]], list[dict[str, object]]]) -> None:
+        raise NotImplementedError
+
+    def launched(self, entry: dict[str, object]) -> None:
+        def add(items: list[dict[str, object]]) -> list[dict[str, object]]:
+            if len(items) >= _ABANDONED_LIMIT:
+                raise StateError(
+                    f"{len(items)} helpers are already recorded for this teardown; resolve them "
+                    "with 'wrkslots recover' first"
+                )
+            return [*items, dict(entry)]
+
+        self._rewrite(add)
+
+    def bound(self, entry: dict[str, object], pid: int, start: int) -> None:
+        key = _helper_key(entry)
+
+        def bind(items: list[dict[str, object]]) -> list[dict[str, object]]:
+            if not any(_helper_key(item) == key for item in items):
+                raise StateError(f"the launch of {entry.get('op')} is no longer recorded")
+            return [
+                {**item, "state": "bound", "pid": pid, "start": start}
+                if _helper_key(item) == key
+                else item
+                for item in items
+            ]
+
+        self._rewrite(bind)
+
+    def finished(self, entry: dict[str, object]) -> None:
+        key = _helper_key(entry)
+        self._rewrite(lambda items: [item for item in items if _helper_key(item) != key])
+
+    def abandoned(self, entry: dict[str, object], pid: int, start: int) -> None:
+        key = _helper_key(entry)
+        self._rewrite(
+            lambda items: [
+                {**item, "state": "abandoned", "pid": pid, "start": start}
+                if _helper_key(item) == key
+                else item
+                for item in items
+            ]
+        )
+
+
+class _HelperJournal(_HelperRecorder):
+    """The finish journal's x.removal_policy.abandoned as the recorder."""
 
     def __init__(self, config: Config, journal_path: Path) -> None:
         self.config = config
@@ -13693,31 +13762,46 @@ class _HelperJournal:
         )
         _write_journal(self.config, updated, journal_path=self.journal_path, helpers_authoritative=True)
 
-    def launched(self, entry: dict[str, object]) -> None:
-        def add(items: list[dict[str, object]]) -> list[dict[str, object]]:
-            if len(items) >= _ABANDONED_LIMIT:
-                raise StateError(
-                    f"{len(items)} helpers are already recorded for this teardown; resolve them "
-                    "with 'wrkslots recover' first"
-                )
-            return [*items, dict(entry)]
 
-        self._rewrite(add)
+#: The validation-batch seal journal's x member that records the batch's
+#: unit-proof kill helpers (#2392 seat R2): the kill runs before any finish
+#: journal exists, and the seal (which blocks validate-run) is not lifted
+#: while one of them may still run.
+_SEAL_HELPERS_KEY = "unit_proof_helpers"
 
-    def finished(self, entry: dict[str, object]) -> None:
-        key = _helper_key(entry)
-        self._rewrite(lambda items: [item for item in items if _helper_key(item) != key])
 
-    def abandoned(self, entry: dict[str, object], pid: int, start: int) -> None:
-        key = _helper_key(entry)
-        self._rewrite(
-            lambda items: [
-                {**item, "state": "abandoned", "pid": pid, "start": start}
-                if _helper_key(item) == key
-                else item
-                for item in items
-            ]
+class _SealHelperJournal(_HelperRecorder):
+    """The validation-batch seal journal's x.unit_proof_helpers as the recorder,
+    while the batch's unit-proof kill step runs; only the seal this invocation
+    published (``owned``) is written."""
+
+    def __init__(self, config: Config, owned: list[_RegularFileIdentity]) -> None:
+        self.config = config
+        self.owned = owned
+
+    def _rewrite(self, change: Callable[[list[dict[str, object]]], list[dict[str, object]]]) -> None:
+        if not _validate_batch_seal_is_owned(self.config, self.owned):
+            raise StateError("this batch no longer owns the validation-batch seal journal")
+        loaded = _load_validate_batch_seal_journal(self.config)
+        if loaded is None:
+            raise StateError("the validation-batch seal journal is missing")
+        _path, raw, _targets = loaded
+        journal = dict(raw)
+        extension = dict(cast("Mapping[str, object]", journal.get("x") or {}))
+        items = change(
+            [dict(item) for item in cast("list[Mapping[str, object]]", extension.get(_SEAL_HELPERS_KEY, []))]
         )
+        if items:
+            if not _valid_policy_member("abandoned", items):
+                raise StateError(f"internal: invalid x.{_SEAL_HELPERS_KEY}: {items!r}")
+            extension[_SEAL_HELPERS_KEY] = items
+        else:
+            extension.pop(_SEAL_HELPERS_KEY, None)
+        if extension:
+            journal["x"] = extension
+        else:
+            journal.pop("x", None)
+        _write_owned_validate_batch_seal_journal(self.config, journal, self.owned)
 
 
 def _clear_journal(
@@ -68966,27 +69050,35 @@ def _valid_policy_member(key: str, value: object) -> bool:
     if key == "fenced_underlay":
         return isinstance(value, list) and len(value) == 5 and all(integer(item) for item in value)
     if key == "abandoned":
-        # #2392 seat N2 (the lead, 7:30 AM ET): each entry is one mutating
-        # helper, recorded BEFORE it is spawned ({op, argv, boot_id, at,
-        # state: "launched"}), marked "abandoned" with the wrapper's pid and
-        # start when it timed out; op is one of supervise.OPERATIONS.
+        # #2392 seats N2/R1/R2 (the lead, 7:30, 8:49 and 9:02 AM ET): each
+        # entry is one mutating helper, recorded BEFORE it is spawned ({op,
+        # argv, boot_id, at, token, state: "launched"}), "bound" with its
+        # bootstrap's pid and start before it may act, and "abandoned" (pid
+        # and start kept) when it timed out. op is one of
+        # supervise.MUTATING_OPERATIONS; argv is the privileged command
+        # (empty for a supervised function such as the kill).
         def entry(item: object) -> bool:
             if not isinstance(item, Mapping):
                 return False
-            base = {"op", "argv", "boot_id", "at", "state"}
+            base = {"op", "argv", "boot_id", "at", "state", "token"}
             if item.get("state") == "launched":
                 keys_ok = set(item) == base
-            elif item.get("state") == "abandoned":
+            elif item.get("state") in ("bound", "abandoned"):
                 keys_ok = set(item) == base | {"pid", "start"}
                 keys_ok = keys_ok and integer(item.get("pid")) and integer(item.get("start"))
             else:
                 return False
             argv = item.get("argv")
+            token = item.get("token")
+            op = item.get("op")
+            least = 0 if op in supervise.CALL_OPERATIONS else 1
             return bool(
                 keys_ok
-                and item["op"] in supervise.OPERATIONS
+                and op in supervise.MUTATING_OPERATIONS
+                and isinstance(token, str)
+                and re.fullmatch(r"[0-9a-f]{32}", token) is not None
                 and isinstance(argv, list)
-                and 0 < len(argv) <= 64
+                and least <= len(argv) <= 64
                 and all(isinstance(part, str) and len(part) <= 4096 for part in argv)
                 and isinstance(item["boot_id"], str)
                 and isinstance(item["at"], str)
@@ -70402,6 +70494,13 @@ def _validate_batch_seal_journal(
         raise StateError("validation-batch seal journal has no actor")
     if _seal_operator(raw) is None and _seal_operator_value(raw) is not None:
         raise StateError("validation-batch seal journal has no operator")
+    extension = raw.get("x")
+    if (
+        isinstance(extension, Mapping)
+        and _SEAL_HELPERS_KEY in extension
+        and not _valid_policy_member("abandoned", extension[_SEAL_HELPERS_KEY])
+    ):
+        raise StateError(f"validation-batch seal journal.x.{_SEAL_HELPERS_KEY} is malformed")
     targets = tuple(
         _private_cleanup_target_from_obj(
             config, item, f"validation-batch seal journal.targets[{index}]"
@@ -71012,6 +71111,8 @@ def _recover_validate_batch_seal_journal(
     if loaded is None:
         return False
     path, raw, targets = loaded
+    # #2392 seat R2: nothing is done while a recorded kill helper may still run.
+    raw = _assert_seal_helpers_gone(config, path, raw)
     states, archives = _validate_global_state(config, require_repository=False)
     paired_finishes = _assert_validate_batch_seal_recovery_kind(config, recovery_kind)
     paired_slots = {item.slot for item in paired_finishes}
@@ -78219,6 +78320,7 @@ def _remove_validate_batch_in_scope(
     live_use_recheck = _LiveUseRecheckBudget()
     owned_seal: list[_RegularFileIdentity] = []
     _seal_token = _ACTIVE_REMOVE_LOCK_BUDGET.set(remove_budget)
+    seal_kept: str | None = None
     try:
         _seal_validate_batch_targets(
             config,
@@ -78265,27 +78367,36 @@ def _remove_validate_batch_in_scope(
             # Unit-proof step 1, per sealed slot: kill the validation's
             # slice and wait, bounded and event-driven, until it is empty.
             # A slot whose slice stays populated is retained by name; no
-            # census follows for any slot.
-            for slot, generation in requested:
-                if slot not in private_targets:
-                    continue
-                report = unit_proof_reports.setdefault(slot, {"slot": slot})
-                try:
-                    _unit_proof_kill_step(slot, report)
-                except unitproof.UnitProofError as exc:
-                    report["result"] = exc.result
-                    retained.append(
-                        {
-                            "slot": slot,
-                            "generation": generation,
-                            "reason": (
-                                f"{exc}; nothing was unmounted or deleted "
-                                f"(slot {slot})"
-                            ),
-                        }
-                    )
-                    del private_targets[slot]
-                    continue
+            # census follows for any slot. #2392 seat R2: each kill helper
+            # is recorded in this batch's seal journal before it is spawned
+            # (no finish journal exists yet), and the seal is not lifted
+            # while one may still run.
+            seal_recorder = supervise.LAUNCH_RECORDER.set(
+                _SealHelperJournal(config, owned_seal)
+            )
+            try:
+                for slot, generation in requested:
+                    if slot not in private_targets:
+                        continue
+                    report = unit_proof_reports.setdefault(slot, {"slot": slot})
+                    try:
+                        _unit_proof_kill_step(slot, report)
+                    except unitproof.UnitProofError as exc:
+                        report["result"] = exc.result
+                        retained.append(
+                            {
+                                "slot": slot,
+                                "generation": generation,
+                                "reason": (
+                                    f"{exc}; nothing was unmounted or deleted "
+                                    f"(slot {slot})"
+                                ),
+                            }
+                        )
+                        del private_targets[slot]
+                        continue
+            finally:
+                supervise.LAUNCH_RECORDER.reset(seal_recorder)
         private_paths = [
             private_target.path for private_target in private_targets.values()
         ]
@@ -78477,6 +78588,10 @@ def _remove_validate_batch_in_scope(
                         recovery_kind=_ValidateBatchSealRecoveryKind.SEAL_ONLY,
                         emit=False,
                     )
+        except _HelperStillRunning as exc:
+            # #2392 seat R2: a recorded kill helper may still run, so the
+            # seal stays (validate-run keeps refusing) for 'wrkslots recover'.
+            seal_kept = str(exc)
         except Refusal as retire_exc:
             if isinstance(retire_exc, _LockBusy) and _batch_finish_outstanding(
                 config, requested, include_shared=not single_validate_complete
@@ -78545,6 +78660,8 @@ def _remove_validate_batch_in_scope(
             for slot, _generation in requested
             if slot in unit_proof_reports
         ]
+    if seal_kept is not None:
+        payload["seal_kept"] = seal_kept
     return payload
 
 
@@ -78611,7 +78728,8 @@ def _supervised_kill(cgroup_dir: Path, unified: bool | None) -> unitproof.KillRe
         raise unitproof.UnitProofError(
             unitproof.CGROUP_NOT_EMPTY, f"the kill step's result was incomplete: {exc.detail}"
         ) from exc
-    except supervise.Tainted as exc:
+    except (supervise.Tainted, supervise.NotRecorded) as exc:
+        # #2392 seat R2: the kill is a recorded mutation; unrecorded, it never ran.
         raise unitproof.UnitProofError(unitproof.REFUSED_BEFORE_PROOF, exc.detail) from exc
     mapping = cast("dict[str, object]", value)
     return unitproof.KillResult(str(mapping["state"]), float(cast(float, mapping["seconds"])))
@@ -84527,6 +84645,7 @@ def _recover_finish_resume(
                 and _post_delete_underlay_recovered(config, record, journal, path, fenced)
             ):
                 present = []
+            recovery_report: dict[str, object] = {"slot": record.slot}
             if present:
                 census_path = present[0]
                 identity_verified = False
@@ -84541,15 +84660,21 @@ def _recover_finish_resume(
                         config, census_path, original_mode, private_identity
                     )
                     identity_verified = True
-                    if recovery_unit_proof and supervise.active():
-                        # Seat B6: in a killable child; its verdict only.
-                        recovery_census = _supervised_recovery_census(
-                            census_path,
-                            record,
-                            validate_complete=validate_complete,
-                            live_validate_owner=live_validate_owner,
-                            owner_consented=owner_waived,
-                        )
+                    if recovery_unit_proof:
+                        # #2392 seat R4: no ordinary census under the policy.
+                        # Recovery runs the forward proof: step 1 here (the
+                        # recorded kill of the validation's slice), then the
+                        # delete step's one-shot unmount and ONE namespace
+                        # pass, exactly as the forward teardown, whose
+                        # census is likewise empty.
+                        try:
+                            _unit_proof_kill_step(record.slot, recovery_report)
+                        except unitproof.UnitProofError as kill_error:
+                            raise Refusal(
+                                f"{kill_error}; nothing was unmounted or deleted "
+                                f"(slot {record.slot})"
+                            ) from kill_error
+                        recovery_census = _ProcessPathCensus((), ())
                     else:
                         recovery_census = _capture_process_path_census(
                             (census_path,), budget=recovery_budget
@@ -84597,7 +84722,7 @@ def _recover_finish_resume(
                     recovery_budget,
                     live_use_recheck=selected_live_use_recheck,
                     unit_proof=recovery_unit_proof,
-                    unit_proof_report={"slot": record.slot} if recovery_unit_proof else {},
+                    unit_proof_report=recovery_report if recovery_unit_proof else {},
                     accept_unreadable=_removal_policy_acceptance(path, journal),
                 )
         recovery_finish = _FinishContext(
@@ -84657,53 +84782,89 @@ class _HelperStillRunning(Refusal):
     stops at once, with no restoration and no mount call."""
 
 
-def _assert_abandoned_helpers_gone(
-    config: Config, record: ActiveRecord, journal_path: Path, journal: dict[str, object]
-) -> None:
-    """Refuse while a recorded helper (launched or abandoned) may still run (#2392 B6/N1).
+def _assert_recorded_helpers_gone(recorded: Sequence[Mapping[str, object]], subject: str) -> None:
+    """Refuse while a recorded helper (launched or abandoned) may still run (#2392 B6/N1/R1).
 
-    One check in a killable child: the recorded wrapper (pid + start) AND any
-    process whose command line is the recorded privileged argv (the worker,
-    which can outlive its sudo wrapper), same boot. Only positive evidence
-    clears an entry: a known different boot, or a complete pass that finds
-    neither; an unknown boot id or unreadable evidence is indeterminate and
-    refuses, as does a check that cannot finish. When every entry is gone
-    the record is cleared and recovery re-derives the state (re-bind where
-    the subvolume still exists; the B3 completion where it does not).
+    One check in a killable child: the bound pid + start, the launch token and
+    the recorded privileged argv (the worker, which can outlive its sudo
+    wrapper), same boot. Only positive evidence clears an entry: a known
+    different boot, or a complete pass that finds none of them; an unknown
+    boot id or any unknown command line is indeterminate and refuses, as does a
+    check that cannot finish.
     """
 
-    policy = _journal_removal_policy(journal_path, journal)
-    recorded = cast("list[dict[str, object]]", (policy or {}).get("abandoned", []))
     if not recorded:
         return
     shown = ", ".join(f"{item['op']}:{item.get('pid', '-')}:{item['state']}" for item in recorded)
     try:
         with supervise.scope():
-            states = supervise.helpers_alive(recorded)
+            states = supervise.helpers_alive(list(recorded))
     except (*_SUPERVISED_FAILURES, supervise.ChildError) as exc:
         raise _HelperStillRunning(
-            f"helper-still-running: whether the recorded helper(s) {shown} of slot "
-            f"{record.slot} still run could not be checked ({exc}); nothing was done"
+            f"helper-still-running: whether the recorded helper(s) {shown} of {subject} "
+            f"still run could not be checked ({exc}); nothing was done"
         ) from exc
     running = [(item, state) for item, state in zip(recorded, states, strict=True) if state != "gone"]
     if running:
         raise _HelperStillRunning(
             "helper-still-running: "
             + ", ".join(
-                f"{item['op']} {' '.join(cast('list[str]', item['argv']))} "
+                f"{item['op']} {' '.join(cast('list[str]', item['argv'])) or '(supervised function)'} "
                 f"(wrapper pid {item.get('pid', '-')}, {item['state']}): {state}"
                 for item, state in running
             )
-            + f" -- recorded for slot {record.slot}; nothing was done; rerun 'wrkslots "
+            + f" -- recorded for {subject}; nothing was done; rerun 'wrkslots "
             "recover' once it has exited"
         )
+
+
+def _assert_abandoned_helpers_gone(
+    config: Config, record: ActiveRecord, journal_path: Path, journal: dict[str, object]
+) -> None:
+    """The finish journal's recorded helpers (:func:`_assert_recorded_helpers_gone`);
+    when every entry is gone the record is cleared and recovery re-derives the
+    state (re-bind where the subvolume still exists; the B3 completion where it
+    does not)."""
+
+    policy = _journal_removal_policy(journal_path, journal)
+    recorded = cast("list[dict[str, object]]", (policy or {}).get("abandoned", []))
+    if not recorded:
+        return
+    _assert_recorded_helpers_gone(recorded, f"slot {record.slot}")
     journal.update(_without_removal_policy_member(journal, "abandoned"))
     _write_journal(config, journal, journal_path=journal_path, helpers_authoritative=True)
+    shown = ", ".join(f"{item['op']}:{item.get('pid', '-')}:{item['state']}" for item in recorded)
     print(
         f"wrkslots: unit-proof-recovery: the recorded helper(s) {shown} of slot "
         f"{record.slot} have exited; recovery re-derives the bind and subvolume state",
         file=sys.stderr,
     )
+
+
+def _assert_seal_helpers_gone(
+    config: Config, path: Path, raw: Mapping[str, object]
+) -> Mapping[str, object]:
+    """The seal journal's recorded kill helpers (#2392 seat R2): refuse, with nothing
+    done, while one may still run; clear them once every one is gone. Returns the
+    seal journal as it now stands."""
+
+    extension = raw.get("x")
+    recorded = (
+        cast("list[dict[str, object]]", extension.get(_SEAL_HELPERS_KEY, []))
+        if isinstance(extension, Mapping)
+        else []
+    )
+    if not recorded:
+        return raw
+    _assert_recorded_helpers_gone(recorded, "the validation-batch seal journal")
+    updated = dict(raw)
+    remaining = {key: value for key, value in cast("Mapping[str, object]", extension).items() if key != _SEAL_HELPERS_KEY}
+    if remaining:
+        updated["x"] = remaining
+    else:
+        updated.pop("x", None)
+    _write_validate_batch_seal_journal(config, updated)
+    return updated
 
 
 def _post_delete_underlay_recovered(
@@ -84762,45 +84923,6 @@ def _post_delete_underlay_recovered(
         file=sys.stderr,
     )
     return True
-
-
-def _supervised_recovery_census(
-    census_path: Path,
-    record: ActiveRecord,
-    *,
-    validate_complete: bool,
-    live_validate_owner: bool,
-    owner_consented: bool,
-) -> _ProcessPathCensus:
-    """The unit-proof recovery's process census in a killable child (#2392 seat B6).
-
-    The child runs the census and its slot-use verdict; a refusal comes
-    back as the same Refusal, a timeout as a supervised failure. The census
-    the finish then carries is empty, as for the normal unit-proof path
-    (the delete step's own proof follows).
-    """
-
-    bound = float(_VALIDATE_REMOVE_BATCH_CENSUS_SECONDS)
-    try:
-        with supervise.step(unitproof.REFUSED_BEFORE_PROOF, bound + unitproof.STEP_MARGIN_SECONDS):
-            supervise.call(
-                "census",
-                {
-                    "path": str(census_path),
-                    "record": _record_to_obj(record),
-                    "timeout_seconds": bound,
-                    "validate_complete": validate_complete,
-                    "live_validate_owner": live_validate_owner,
-                    "owner_consented": owner_consented,
-                    "ignore_invoking_ancestry": live_validate_owner
-                    and record.slot_type == "validate",
-                },
-                timeout=bound + unitproof.STEP_MARGIN_SECONDS,
-                result=unitproof.REFUSED_BEFORE_PROOF,
-            )
-    except supervise.ChildError as exc:
-        raise Refusal(exc.message) from exc
-    return _ProcessPathCensus((), ())
 
 
 def _print_unit_proof_recovery_evidence(

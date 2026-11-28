@@ -1251,8 +1251,9 @@ def test_b5_recovery_census_refusal_rolls_back_a_bound_fence_with_the_one_shot_u
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Real entry (recover) of an interrupted unit-proof teardown whose fenced slot is a
-    worktrees-image bind: the recovery census refuses, so recovery rolls the path fence
-    back BEFORE the finish wrapper. That rollback takes the journal's policy: the bind is
+    worktrees-image bind: the recovery's proof refuses (since seat R4 its step 1, the
+    kill of the validation's slice, in place of the ordinary census), so recovery rolls
+    the path fence back BEFORE the finish wrapper. That rollback takes the journal's policy: the bind is
     relocated with the one-shot unmount (once=True), the ordinary retrying unmount is
     unreachable, and its EBUSY is named checkout-in-use-through-host-path; the journal,
     its policy and the hold stay."""
@@ -1263,11 +1264,12 @@ def test_b5_recovery_census_refusal_rolls_back_a_bound_fence_with_the_one_shot_u
     # process too, so the refusing census below applies).
     _in_process_recovery_stubs(monkeypatch)
 
-    class Census:
-        def assert_slot_unused(self, *_a: object, **_k: object) -> None:
-            raise wrkslots.Refusal(f"live process 4242 uses slot {fenced}: cwd={fenced}")
+    def kill_refuses(*_a: object, **_k: object) -> None:
+        raise unitproof.UnitProofError(
+            unitproof.CGROUP_NOT_EMPTY, f"live process 4242 uses slot {fenced}: it stayed in the slice"
+        )
 
-    monkeypatch.setattr(wrkslots, "_capture_process_path_census", lambda *_a, **_k: Census())
+    monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", kill_refuses)
     # The fenced slot is a bind: the rollback relocates it.
     monkeypatch.setattr(
         wrkslots, "_worktrees_bind_slot", lambda _c, path: "val1" if Path(path) == fenced else None
@@ -1294,7 +1296,7 @@ def test_b5_recovery_census_refusal_rolls_back_a_bound_fence_with_the_one_shot_u
     assert code != 0
     assert relocations == [True]  # the one-shot unmount, once
     assert "checkout-in-use-through-host-path: cannot restore path fence" in output.err
-    assert "live process 4242 uses slot" in output.err  # the census refusal itself
+    assert "cgroup-not-empty: live process 4242 uses slot" in output.err  # the kill step's refusal
     assert fenced.is_dir()
     assert journal.exists() and _policy(journal) == {"policy": "unit-proof", "accept_unreadable": []}
     assert _held(project)
@@ -1322,6 +1324,9 @@ def _in_process_recovery_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(wrkslots, "_validation_run_host_evidence", lambda: ((), ()))
     monkeypatch.setattr(wrkslots, "_assert_host_process_view", lambda: None)
+    # #2392 seat R4: unit-proof recovery's step 1 kills the validation's slice;
+    # in-process tests record it instead of touching the host's cgroups.
+    monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", lambda *_a, **_k: None)
 
 
 @pytest.mark.parametrize("outcome", ["refused", "recovered"])
@@ -1819,20 +1824,30 @@ def test_b6_an_unkillable_child_is_abandoned_by_pid_and_start_and_taints_the_sco
 class _Recorder:
     """An in-memory LaunchRecorder: the transitions a journal would record."""
 
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, fail: bool = False, fail_bound: bool = False) -> None:
         self.events: list[tuple[str, dict[str, object]]] = []
         self.fail = fail
+        self.fail_bound = fail_bound
 
     def launched(self, entry: dict[str, object]) -> None:
         if self.fail:
             raise OSError("journal write failed")
         self.events.append(("launched", dict(entry)))
 
+    def bound(self, entry: dict[str, object], pid: int, start: int) -> None:
+        if self.fail_bound:
+            raise OSError("journal write failed")
+        self.events.append(("bound", {**entry, "state": "bound", "pid": pid, "start": start}))
+
     def finished(self, entry: dict[str, object]) -> None:
         self.events.append(("finished", dict(entry)))
 
     def abandoned(self, entry: dict[str, object], pid: int, start: int) -> None:
         self.events.append(("abandoned", {**entry, "pid": pid, "start": start}))
+
+
+#: A launch token for seeded journal entries (#2392 seat R1: every entry carries one).
+_TOKEN = "0123456789abcdef0123456789abcdef"
 
 
 def test_b6_a_privileged_command_that_times_out_is_always_abandoned(
@@ -1873,9 +1888,11 @@ def test_b6_a_privileged_command_that_times_out_is_always_abandoned(
         helper = caught.value.helper
         try:
             assert helper.op == "delete" and helper.result == "delete-timeout"
-            assert [kind for kind, _ in recorder.events] == ["launched", "abandoned"]
-            launched, abandoned = recorder.events[0][1], recorder.events[1][1]
+            assert [kind for kind, _ in recorder.events] == ["launched", "bound", "abandoned"]
+            launched, bound, abandoned = (event for _kind, event in recorder.events)
             assert launched["state"] == "launched" and launched["argv"] == ["sleep", "600"]
+            assert "pid" not in launched and len(str(launched["token"])) == 32
+            assert bound["pid"] == helper.pid and bound["start"] == helper.start
             assert abandoned["pid"] == helper.pid and abandoned["start"] == helper.start
             with pytest.raises(supervise.Tainted):
                 supervise.run_command(["true"], op="qgroup", timeout=5, result="unmount-timeout")
@@ -1899,7 +1916,7 @@ def test_b6_the_alive_check_is_same_boot_and_wrapper_or_worker(tmp_path: Path) -
 
         def item(**fields: object) -> dict[str, object]:
             return {"op": "delete", "argv": argv, "boot_id": boot, "at": "t", "state": "abandoned",
-                    "pid": sleeper.pid, "start": start, **fields}
+                    "pid": sleeper.pid, "start": start, "token": _TOKEN, **fields}
 
         with supervise.scope():
             states = supervise.helpers_alive(
@@ -1953,7 +1970,7 @@ def test_b6_recovery_refuses_while_an_abandoned_helper_runs_and_rederives_after(
             "op": "delete", "argv": ["sleep", "3600.5151"], "state": "abandoned",
             "pid": sleeper.pid, "start": _start_ticks(sleeper.pid),
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            "at": "2026-11-28T11:00:00Z",
+            "at": "2026-11-28T11:00:00Z", "token": _TOKEN,
         }
         journal = cast("dict[str, object]", json.loads(journal_path.read_text(encoding="utf-8")))
         wrkslots._write_journal(
@@ -2492,6 +2509,7 @@ def test_n1_a_live_worker_whose_wrapper_exited_blocks_recovery_with_nothing_done
         _record_helper(project, journal_path, {
             "op": "mount", "argv": ["sleep", "3600.6161"], "boot_id": _boot(),
             "at": "2026-11-28T12:00:00Z", "state": "abandoned", "pid": 2_147_483_000, "start": 1,
+            "token": _TOKEN,
         })
         _in_process_recovery_stubs(monkeypatch)
         after = _trap_after_the_helper_check(monkeypatch)
@@ -2520,7 +2538,7 @@ def test_n1_an_unknown_boot_id_never_proves_a_helper_gone(
     project, _repository, journal_path, _sentinel = _interrupted_unit_proof_teardown(tmp_path)
     _record_helper(project, journal_path, {
         "op": "delete", "argv": ["btrfs", "subvolume", "delete", "/nowhere"], "boot_id": "",
-        "at": "2026-11-28T12:00:00Z", "state": "launched",
+        "at": "2026-11-28T12:00:00Z", "state": "launched", "token": _TOKEN,
     })
     _in_process_recovery_stubs(monkeypatch)
     assert wrkslots.main(["--project-root", str(project), "recover", "--coordinator-authorized",
@@ -2622,7 +2640,7 @@ def test_n2_a_launched_helper_left_by_a_crashed_parent_blocks_recovery_until_it_
     try:
         _record_helper(project, journal_path, {
             "op": "delete", "argv": ["sleep", "3600.8181"], "boot_id": _boot(),
-            "at": "2026-11-28T12:00:00Z", "state": "launched",
+            "at": "2026-11-28T12:00:00Z", "state": "launched", "token": _TOKEN,
         })
         _in_process_recovery_stubs(monkeypatch)
         argv = ["--project-root", str(project), "recover", "--coordinator-authorized",

@@ -29,10 +29,18 @@ waiting for its exit -- goes through ``poll()`` against a monotonic deadline:
 - results are framed ("len N") and bounded apart from the framing; a result
   over its bound or cut short is :class:`SupervisedIncomplete`, never a
   shorter result;
-- a MUTATING helper is recorded by the transaction's :data:`LAUNCH_RECORDER`
-  before it is spawned (or not spawned: :class:`NotRecorded`), so after any
-  crash it is either recorded or never ran; recovery then checks its wrapper
-  AND its worker (:func:`helpers_alive`).
+- a MUTATING helper (:data:`MUTATING_OPERATIONS`, the cgroup kill included)
+  is recorded by the transaction's :data:`LAUNCH_RECORDER` before it is
+  spawned (or not spawned: :class:`NotRecorded`), with a random launch token
+  that its bootstrap also carries in its own argv. The bootstrap reports its
+  identity and then WAITS: it execs its privileged command (or runs its
+  function) only after the parent has journaled that identity (pid and start,
+  which exec keeps) into the same entry and sent it the go byte (or its
+  payload). If the parent dies first, the bootstrap reads EOF and exits
+  without running anything (#2392 seat R1). So after any crash a helper is
+  recorded, and every helper that could have run is bound to one durable
+  identity; recovery checks that identity, the token and the worker's
+  command line (:func:`helpers_alive`).
 
 The bound is a bound on when the COMMAND returns, not on how long an
 abandoned child lives. What the parent still does itself is named in the
@@ -50,6 +58,7 @@ import dataclasses
 import errno
 import json
 import os
+import secrets
 import select
 import signal
 import subprocess
@@ -82,13 +91,24 @@ EXEC_OPERATIONS = frozenset({"unmount", "mount", "delete", "qgroup", "helper"})
 #: ... and supervised functions (call ops; "sleep", "stall" and "bytes" exist
 #: for the supervisor's own tests).
 CALL_OPERATIONS = frozenset(
-    {"kill", "scan", "mountinfo", "census", "alive", "du", "sleep", "stall", "bytes"}
+    {"kill", "scan", "mountinfo", "alive", "du", "inventory", "sleep", "stall", "bytes"}
 )
 OPERATIONS = EXEC_OPERATIONS | CALL_OPERATIONS
-#: Helpers that can change state. Each is recorded durably BEFORE it is spawned
-#: (state "launched"), so a helper is either recorded or never ran (#2392 N2);
-#: the read-only ones (and the idempotent kill) only taint the scope.
-MUTATING_OPERATIONS = frozenset({"unmount", "mount", "delete", "helper"})
+#: Helpers that can change state, the cgroup kill included (#2392 seat R2).
+#: Each is recorded durably BEFORE it is spawned (state "launched"), bound to
+#: its bootstrap's identity before it may act, and dropped only once it is
+#: known to have ended; so a helper is either recorded or never ran.
+MUTATING_OPERATIONS = frozenset({"unmount", "mount", "delete", "helper", "kill"})
+#: Helpers that only read; one left running after its parent can change
+#: nothing, so it only taints the scope. With MUTATING_OPERATIONS this is
+#: an exact partition of OPERATIONS (a test checks it).
+READ_ONLY_OPERATIONS = frozenset(
+    {"qgroup", "scan", "mountinfo", "alive", "du", "inventory", "sleep", "stall", "bytes"}
+)
+#: How a bootstrap's argv carries its launch token (one element).
+LAUNCH_PREFIX = "--launch="
+#: The byte a mutating exec bootstrap waits for before it execs.
+GO = b"g"
 
 _PACKAGE_PARENT = str(Path(__file__).resolve().parent.parent)
 _BOOT = (
@@ -228,10 +248,14 @@ class LaunchRecorder(Protocol):
     """Where a mutating helper is recorded before it runs (the finish journal)."""
 
     def launched(self, entry: dict[str, object]) -> None:
-        """Record ``entry`` (state "launched") durably; raising refuses the spawn."""
+        """Record ``entry`` (state "launched", with its token) durably; raising refuses the spawn."""
+
+    def bound(self, entry: dict[str, object], pid: int, start: int) -> None:
+        """Record ``entry`` as "bound" with the bootstrap's pid and start durably, BEFORE
+        it may act; raising kills the bootstrap, which never acts (#2392 seat R1)."""
 
     def finished(self, entry: dict[str, object]) -> None:
-        """The helper ended normally: drop its entry (a failure keeps it: stricter)."""
+        """The helper ended (or provably never acted): drop its entry (a failure keeps it)."""
 
     def abandoned(self, entry: dict[str, object], pid: int, start: int) -> None:
         """The helper timed out: mark its entry abandoned with the wrapper's identity."""
@@ -241,6 +265,27 @@ class LaunchRecorder(Protocol):
 LAUNCH_RECORDER: contextvars.ContextVar[LaunchRecorder | None] = contextvars.ContextVar(
     "wrkslots_supervise_launch_recorder", default=None
 )
+
+
+#: Test seam: called with "identity" (the bootstrap's identity is read, nothing
+#: journaled yet) and "bound" (its identity is journaled, the go not yet sent),
+#: so a test can kill the parent at exactly those points. Never set by
+#: production code.
+_CRASH_SEAM: Callable[[str], None] | None = None
+
+
+def _seam(point: str) -> None:
+    if _CRASH_SEAM is not None:
+        _CRASH_SEAM(point)
+
+
+class _NotBound(Exception):
+    """The bootstrap's identity could not be journaled; it was killed before it acted."""
+
+    def __init__(self, cause: str, reaped: bool) -> None:
+        super().__init__(cause)
+        self.cause = cause
+        self.reaped = reaped
 
 
 class NotRecorded(SupervisedFailure):
@@ -335,7 +380,13 @@ def _spawn(
     timeout: float,
     result: str,
     always_abandon: bool,
+    token: str | None = None,
+    bind: Callable[[Identity], None] | None = None,
 ) -> tuple[int, bytes, bytes, Identity | None]:
+    """Run one supervised child; with ``bind``, ``stdin`` (the go byte or the
+    payload) is withheld until the child's identity has been passed to ``bind``
+    and ``bind`` returned (#2392 seat R1)."""
+
     scope_state = _SCOPE.get()
     if scope_state is None:
         raise RuntimeError("internal: supervised spawn outside a supervise scope")
@@ -347,11 +398,14 @@ def _spawn(
     if current is not None:
         deadline = min(deadline, current.deadline)
         result = current.result
+    command = [sys.executable, "-I", "-c", _BOOT, _PACKAGE_PARENT, mode, op]
+    if token is not None:
+        command.append(f"{LAUNCH_PREFIX}{token}")
     # Process creation (fork/exec of the interpreter) is the one synchronous
     # step; every wait after it goes through poll() against the deadline
     # (#2392 seat N3), including feeding the child its payload.
     process = subprocess.Popen(
-        [sys.executable, "-I", "-c", _BOOT, _PACKAGE_PARENT, mode, op, *extra],
+        [*command, *extra],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -361,7 +415,8 @@ def _spawn(
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
     stdin_fd = process.stdin.fileno()
     os.set_blocking(stdin_fd, False)
-    pending = memoryview(stdin)
+    gate_open = bind is None
+    pending = memoryview(stdin if gate_open else b"")
     out_fd, err_fd = process.stdout.fileno(), process.stderr.fileno()
     buffers = {out_fd: bytearray(), err_fd: bytearray()}
     limits = {out_fd: OUTPUT_LIMIT + _FRAME_ALLOWANCE, err_fd: _STDERR_LIMIT}
@@ -371,6 +426,7 @@ def _spawn(
     for fd in open_fds:
         poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
     stdin_open = True
+    unbound: str | None = None
 
     def close_stdin() -> None:
         nonlocal stdin_open, pending
@@ -382,12 +438,23 @@ def _spawn(
             stdin_open = False
             pending = memoryview(b"")
 
-    if pending:
-        poller.register(stdin_fd, select.POLLOUT | select.POLLHUP | select.POLLERR)
-    else:
-        close_stdin()
+    def open_gate() -> None:
+        # The child's identity is journaled: only now may it act.
+        nonlocal gate_open, pending
+        gate_open = True
+        pending = memoryview(stdin)
+        if pending:
+            poller.register(stdin_fd, select.POLLOUT | select.POLLHUP | select.POLLERR)
+        else:
+            close_stdin()
+
+    if gate_open:
+        if pending:
+            poller.register(stdin_fd, select.POLLOUT | select.POLLHUP | select.POLLERR)
+        else:
+            close_stdin()
     try:
-        while open_fds:
+        while open_fds and unbound is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -420,16 +487,46 @@ def _spawn(
                 if len(chunk) > room:
                     overflow[fd] = True  # drained, never stored past the bound
                 buffer.extend(chunk[: max(0, room)])
-        returncode: int | None = None
-        while returncode is None and time.monotonic() < deadline:
-            returncode = process.poll()
-            if returncode is None:
-                time.sleep(0.01)
+                if not gate_open and fd == out_fd and b"\n" in buffer:
+                    assert bind is not None
+                    seen, _rest = _read_identity(bytes(buffer))
+                    if seen is None:
+                        unbound = "its first output line is not an identity"
+                        break
+                    _seam("identity")
+                    try:
+                        bind(seen)
+                    except Exception as exc:  # noqa: BLE001 -- any failure: it never acts
+                        unbound = f"its identity could not be recorded ({exc})"
+                        break
+                    _seam("bound")
+                    open_gate()
+        if unbound is None:
+            returncode: int | None = None
+            while returncode is None and time.monotonic() < deadline:
+                returncode = process.poll()
+                if returncode is None:
+                    time.sleep(0.01)
     finally:
         close_stdin()
     stdout = bytes(buffers[out_fd])
     stderr = bytes(buffers[err_fd])
     identity, _rest = _read_identity(stdout)
+    if unbound is not None:
+        # Never sent its go (or payload) and its stdin is closed: it can only
+        # exit. Kill it anyway and wait the fixed grace.
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        settle = time.monotonic() + GRACE_SECONDS
+        while time.monotonic() < settle and process.poll() is None:
+            time.sleep(0.01)
+        reaped = process.poll() is not None
+        with contextlib.suppress(OSError):
+            process.stdout.close()
+            process.stderr.close()
+        if not reaped:
+            _ABANDONED_PROCESSES.append(process)
+        raise _NotBound(unbound, reaped)
     if returncode is not None and not open_fds:
         with contextlib.suppress(OSError):
             process.stdout.close()
@@ -444,6 +541,9 @@ def _spawn(
         if mode == "call":
             stdout = _unframe(op, result, stdout)
         return returncode, stdout, stderr, identity
+    # A child whose gate never opened never acted: a reaped one is a plain
+    # timeout even where a privileged command would be abandoned.
+    always_abandon = always_abandon and gate_open
     # The deadline passed: terminate, kill, and wait only a fixed grace.
     for sig, wait in ((signal.SIGTERM, TERM_SECONDS), (signal.SIGKILL, GRACE_SECONDS)):
         with contextlib.suppress(OSError):
@@ -510,47 +610,108 @@ def _unframe(op: str, result: str, raw: bytes) -> bytes:
     return payload
 
 
+def _launch_entry(op: str, argv: Sequence[str], result: str) -> dict[str, object] | None:
+    """Record a MUTATING helper before it is spawned (#2392 seats N2/R2); None for a
+    read-only one or outside a scope. Refuses (NotRecorded) when it cannot be recorded."""
+
+    scope_state = _SCOPE.get()
+    if scope_state is None or op not in MUTATING_OPERATIONS:
+        return None
+    current = _STEP.get()
+    if current is not None:
+        result = current.result
+    if scope_state.abandoned:
+        raise Tainted(op, scope_state.abandoned[0])
+    entry: dict[str, object] = {
+        "op": op, "argv": list(argv), "boot_id": scope_state.boot_id, "at": _utc_now(),
+        "state": "launched", "token": secrets.token_hex(16),
+    }
+    recorder = LAUNCH_RECORDER.get()
+    if recorder is None:
+        raise NotRecorded(op, result, f"{op} was not started: no journal is open to record it in")
+    try:
+        recorder.launched(entry)
+    except Exception as exc:  # noqa: BLE001 -- any failure: never spawned
+        raise NotRecorded(
+            op, result, f"{op} was not started: its launch could not be recorded ({exc})"
+        ) from exc
+    return entry
+
+
+def _recorded_spawn(
+    entry: dict[str, object] | None,
+    mode: str,
+    op: str,
+    extra: Sequence[str],
+    stdin: bytes,
+    *,
+    timeout: float,
+    result: str,
+    always_abandon: bool,
+) -> tuple[int, bytes, bytes, Identity | None]:
+    """``_spawn`` for a recorded helper: bound before it may act, then finished or
+    abandoned in its journal entry (#2392 seats N2/R1/R2)."""
+
+    if entry is None:
+        return _spawn(mode, op, extra, stdin, timeout=timeout, result=result,
+                      always_abandon=always_abandon)
+    recorder = LAUNCH_RECORDER.get()
+    assert recorder is not None
+
+    def bind(identity: Identity) -> None:
+        recorder.bound(entry, identity.pid, identity.start)
+        entry.update(state="bound", pid=identity.pid, start=identity.start)
+
+    try:
+        outcome = _spawn(
+            mode, op, extra, stdin, timeout=timeout, result=result,
+            always_abandon=always_abandon, token=str(entry["token"]), bind=bind,
+        )
+    except _NotBound as exc:
+        if exc.reaped:
+            with contextlib.suppress(Exception):  # failing, the unbound entry stays
+                recorder.finished(entry)
+        raise NotRecorded(
+            op, result,
+            f"{op} was not started: {exc.cause}; its bootstrap was killed before it could "
+            "act" + ("" if exc.reaped else " (not yet reaped; it can only exit)"),
+        ) from exc
+    except Abandoned as exc:
+        with contextlib.suppress(Exception):  # failing, the entry stays (stricter)
+            recorder.abandoned(entry, exc.helper.pid, exc.helper.start)
+        raise
+    except (SupervisedTimeout, SupervisedIncomplete):
+        # Reaped: it has ended (or never acted).
+        with contextlib.suppress(Exception):  # failing, the entry stays: stricter
+            recorder.finished(entry)
+        raise
+    with contextlib.suppress(Exception):  # failing, the entry stays: stricter
+        recorder.finished(entry)
+    return outcome
+
+
 def run_command(
     argv: Sequence[str], *, op: str, timeout: float, result: str
 ) -> subprocess.CompletedProcess[str]:
     """Run ``argv`` (typically ``sudo -n ...``) as a supervised exec child.
 
     A MUTATING helper is first recorded by the current LAUNCH_RECORDER (state
-    "launched": op, the privileged argv without sudo, boot id, time); if that
-    record cannot be written, or there is no recorder, it is NOT spawned
-    (NotRecorded). It is dropped when the helper ends normally and marked
-    abandoned, with the wrapper's pid and start, when it times out.
+    "launched": op, the privileged argv without sudo, boot id, time, launch
+    token); if that record cannot be written, or there is no recorder, it is
+    NOT spawned (NotRecorded). Its bootstrap execs only after its pid and start
+    are journaled in that entry and the go byte is sent; it is dropped when the
+    helper ends and marked abandoned when it times out.
     """
 
     scope_state = _SCOPE.get()
     if scope_state is not None and scope_state.abandoned:
         raise Tainted(op, scope_state.abandoned[0])
-    entry: dict[str, object] | None = None
-    recorder = LAUNCH_RECORDER.get()
-    if scope_state is not None and op in MUTATING_OPERATIONS:
-        privileged = list(argv[2:]) if list(argv[:2]) == ["sudo", "-n"] else list(argv)
-        entry = {"op": op, "argv": privileged, "boot_id": scope_state.boot_id,
-                 "at": _utc_now(), "state": "launched"}
-        if recorder is None:
-            raise NotRecorded(op, result, f"{op} was not started: no journal is open to record it in")
-        try:
-            recorder.launched(entry)
-        except Exception as exc:  # noqa: BLE001 -- any failure: never spawned
-            raise NotRecorded(
-                op, result, f"{op} was not started: its launch could not be recorded ({exc})"
-            ) from exc
-    try:
-        returncode, stdout, stderr, _identity = _spawn(
-            "exec", op, ["--", *argv], b"", timeout=timeout, result=result, always_abandon=True
-        )
-    except Abandoned as exc:
-        if entry is not None and recorder is not None:
-            with contextlib.suppress(Exception):  # failing, the "launched" entry stays
-                recorder.abandoned(entry, exc.helper.pid, exc.helper.start)
-        raise
-    if entry is not None and recorder is not None:
-        with contextlib.suppress(Exception):  # failing, the entry stays: stricter
-            recorder.finished(entry)
+    privileged = list(argv[2:]) if list(argv[:2]) == ["sudo", "-n"] else list(argv)
+    entry = _launch_entry(op, privileged, result)
+    returncode, stdout, stderr, _identity = _recorded_spawn(
+        entry, "exec", op, ["--", *argv], GO if entry is not None else b"",
+        timeout=timeout, result=result, always_abandon=True,
+    )
     return subprocess.CompletedProcess(
         list(argv), returncode,
         stdout.decode("utf-8", "surrogateescape"), stderr.decode("utf-8", "surrogateescape"),
@@ -558,12 +719,23 @@ def run_command(
 
 
 def call(op: str, payload: Mapping[str, object], *, timeout: float, result: str) -> object:
-    """Run the supervised function ``op`` on ``payload``; its JSON result, or ChildError."""
+    """Run the supervised function ``op`` on ``payload``; its JSON result, or ChildError.
 
+    A MUTATING op (the cgroup kill) is recorded first, exactly as
+    :func:`run_command` records a privileged command; its payload is what lets
+    it act, so it is sent only after the bootstrap's identity is journaled.
+    """
+
+    entry = _launch_entry(op, [], result)
     if IN_PROCESS.get():
-        return _decode_result(op, _run_op(op, dict(payload)))
-    returncode, stdout, stderr, _identity = _spawn(
-        "call", op, [], json.dumps(payload).encode("utf-8"),
+        value = _decode_result(op, _run_op(op, dict(payload)))
+        if entry is not None:
+            recorder = LAUNCH_RECORDER.get()
+            with contextlib.suppress(Exception):
+                recorder.finished(entry)  # type: ignore[union-attr]
+        return value
+    returncode, stdout, stderr, _identity = _recorded_spawn(
+        entry, "call", op, [], json.dumps(payload).encode("utf-8"),
         timeout=timeout, result=result, always_abandon=False,
     )
     if returncode != 0:
@@ -607,12 +779,14 @@ def read_self_mountinfo(limit: int) -> str:
 
 
 def helpers_alive(helpers: Sequence[Mapping[str, object]]) -> list[str]:
-    """For each recorded helper: "alive", "gone" or "indeterminate" (#2392 seat N1).
+    """For each recorded helper: "alive", "gone" or "indeterminate" (#2392 seats N1/R1).
 
     Gone only on positive evidence: a known different boot, or (same boot) no live
-    wrapper with the recorded pid and start AND no process whose command line is the
-    recorded privileged argv (with or without its sudo wrapper), in one complete
-    pass. An unknown boot id or any unreadable evidence is indeterminate.
+    process with the bound pid and start, none carrying the entry's launch token
+    and none whose command line is the recorded privileged argv (with or without
+    its sudo wrapper), in one complete pass over procfs. An unknown boot id, or
+    any process whose command line is unreadable or empty without proof that it
+    exited or is a kernel thread, is indeterminate.
     """
 
     value = call("alive", {"items": list(helpers)}, timeout=CHECK_SECONDS, result="alive")
@@ -653,44 +827,96 @@ def _op_scan(payload: dict[str, object]) -> object:
     return dataclasses.asdict(scan)
 
 
-def _proc_command_lines() -> tuple[set[tuple[str, ...]], int]:
-    """Every live process's argv in one pass over /proc, and how many could not be read."""
+#: Test seam: the procfs root the "alive" check reads. Production: /proc.
+_PROC_ROOT = "/proc"
+#: /proc/PID/stat flags bit of a kernel thread (whose cmdline is always empty).
+_PF_KTHREAD = 0x00200000
+#: Bound on one process's command line; a longer one is unknown evidence.
+_CMDLINE_LIMIT = 1 << 20
+
+
+def _empty_cmdline_harmless(pid: str) -> bool | None:
+    """For a process whose command line read EMPTY: True when its stat positively
+    shows it exited (Z/X) or is a kernel thread, None when it is gone, False when
+    neither is established (#2392 seat R1: empty is not proof of exit)."""
+
+    try:
+        text = Path(f"{_PROC_ROOT}/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError:
+        return False
+    try:
+        fields = text.rsplit(")", 1)[1].split()
+        state, flags = fields[0], int(fields[6])
+    except (IndexError, ValueError):
+        return False
+    return state in ("Z", "X") or bool(flags & _PF_KTHREAD)
+
+
+def _proc_command_lines() -> tuple[set[tuple[str, ...]], set[str], list[str]]:
+    """One pass over procfs: every live process's argv, the launch tokens those argv
+    carry, and the processes whose argv is UNKNOWN (unreadable, over the bound, or
+    empty without proof of exit or of being a kernel thread)."""
 
     seen: set[tuple[str, ...]] = set()
-    unreadable = 0
-    for entry in os.scandir("/proc"):
+    launches: set[str] = set()
+    unknown: list[str] = []
+    for entry in os.scandir(_PROC_ROOT):
         if not entry.name.isdigit():
             continue
         try:
-            with open(f"/proc/{entry.name}/cmdline", "rb") as handle:
-                raw = handle.read(1 << 16)
+            with open(f"{_PROC_ROOT}/{entry.name}/cmdline", "rb") as handle:
+                raw = handle.read(_CMDLINE_LIMIT + 1)
         except (FileNotFoundError, ProcessLookupError):
             continue
-        except OSError:
-            unreadable += 1
+        except OSError as exc:
+            unknown.append(f"{entry.name}: command line unreadable ({exc.strerror or exc})")
             continue
-        if raw:
-            seen.add(tuple(part.decode("utf-8", "surrogateescape") for part in raw.rstrip(b"\0").split(b"\0")))
-    return seen, unreadable
+        if len(raw) > _CMDLINE_LIMIT:
+            unknown.append(f"{entry.name}: command line over {_CMDLINE_LIMIT} bytes")
+            continue
+        if not raw:
+            harmless = _empty_cmdline_harmless(entry.name)
+            if harmless is False:
+                unknown.append(f"{entry.name}: empty command line, not exited, not a kernel thread")
+            continue
+        argv = tuple(part.decode("utf-8", "surrogateescape") for part in raw.rstrip(b"\0").split(b"\0"))
+        seen.add(argv)
+        launches.update(part[len(LAUNCH_PREFIX):] for part in argv if part.startswith(LAUNCH_PREFIX))
+    return seen, launches, unknown
 
 
 def _wrapper_state(pid: int, start: int) -> str:
     try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+        text = Path(f"{_PROC_ROOT}/{pid}/stat").read_text(encoding="ascii", errors="replace")
     except (FileNotFoundError, ProcessLookupError):
         return "gone"
     except OSError:
         return "indeterminate"
-    fields = text.rsplit(")", 1)[1].split()
-    if fields[0] in ("Z", "X"):
+    try:
+        fields = text.rsplit(")", 1)[1].split()
+        state, process_start = fields[0], int(fields[19])
+    except (IndexError, ValueError):
+        return "indeterminate"
+    if state in ("Z", "X"):
         return "gone"  # exited, waiting to be reaped: can do nothing
-    return "alive" if start == 0 or int(fields[19]) == start else "gone"
+    return "alive" if start == 0 or process_start == start else "gone"
 
 
 def _op_alive(payload: dict[str, object]) -> object:
+    """Each recorded helper: alive, gone or indeterminate (#2392 seats N1/R1).
+
+    Alive when, on the same boot, (a) its bound pid is live with the recorded
+    start, (b) a process carries its launch token (a bootstrap, before or
+    without exec), or (c) a process's argv is its privileged argv, with or
+    without "sudo -n". Otherwise indeterminate when any process's argv is
+    unknown in this pass; otherwise gone.
+    """
+
     current = _boot_id()
     states: list[str] = []
-    command_lines: tuple[set[tuple[str, ...]], int] | None = None
+    scan: tuple[set[tuple[str, ...]], set[str], list[str]] | None = None
     for item in payload.get("items", []) or []:  # type: ignore[attr-defined]
         assert isinstance(item, Mapping)
         boot = str(item.get("boot_id", ""))
@@ -700,52 +926,27 @@ def _op_alive(payload: dict[str, object]) -> object:
         if boot != current:
             states.append("gone")  # another boot: certainly gone
             continue
-        wrapper = "gone"
         if "pid" in item:
             wrapper = _wrapper_state(int(item["pid"]), int(item.get("start", 0)))
-        if wrapper != "gone":
-            states.append(wrapper)
-            continue
+            if wrapper != "gone":
+                states.append(wrapper)
+                continue
         argv = [str(part) for part in item.get("argv", []) or []]
-        if not argv:
+        token = str(item.get("token") or "")
+        if not argv and not token:
             states.append("indeterminate")
             continue
-        if command_lines is None:
-            command_lines = _proc_command_lines()
-        seen, unreadable = command_lines
-        forms = {tuple(argv), ("sudo", "-n", *argv)}
-        if seen & forms:
+        if scan is None:
+            scan = _proc_command_lines()
+        seen, launches, unknown = scan
+        forms = {tuple(argv), ("sudo", "-n", *argv)} if argv else set()
+        if (token and token in launches) or seen & forms:
             states.append("alive")
-        elif unreadable:
+        elif unknown:
             states.append("indeterminate")
         else:
             states.append("gone")
     return states
-
-
-def _op_census(payload: dict[str, object]) -> object:
-    from wrkslots import cli
-
-    path = Path(str(payload["path"]))
-    record = cli._record_from_obj(payload["record"], "census record")
-    budget = cli._ReadOnlyCommandBudget.start(
-        timeout_seconds=float(payload["timeout_seconds"]),  # type: ignore[arg-type]
-        stdout_limit=cli._PROCESS_CENSUS_OUTPUT_BYTES_LIMIT,
-        stderr_limit=64 * 1024,
-        input_limit=cli._MOUNTINFO_CENSUS_BYTES_LIMIT,
-    )
-    census = cli._capture_process_path_census((path,), budget=budget)
-    census.assert_slot_unused(
-        path,
-        cli._record_for_slot_use_check(
-            record,
-            validate_complete=bool(payload["validate_complete"]),
-            allow_live_validate_owner=bool(payload["live_validate_owner"]),
-            owner_consented=bool(payload["owner_consented"]),
-        ),
-        ignore_invoking_ancestry=bool(payload["ignore_invoking_ancestry"]),
-    )
-    return {"unused": True}
 
 
 def tree_bytes(path: Path, seconds: float) -> int | None:
@@ -785,7 +986,6 @@ _OPS: dict[str, Callable[[dict[str, object]], object]] = {
     "kill": _op_kill,
     "scan": _op_scan,
     "alive": _op_alive,
-    "census": _op_census,
     "du": _op_du,
     "sleep": _op_sleep,
 }
@@ -815,15 +1015,31 @@ def _run_op(op: str, payload: dict[str, object]) -> bytes:
 
 def _child_main(argv: Sequence[str]) -> None:
     mode, op, *rest = argv
+    launch = rest[0][len(LAUNCH_PREFIX):] if rest[:1] and rest[0].startswith(LAUNCH_PREFIX) else None
+    if launch is not None:
+        rest = rest[1:]
     out = sys.stdout.buffer
     out.write(json.dumps(_own_identity()).encode("ascii") + b"\n")
     out.flush()
     if mode == "exec":
         command = rest[1:] if rest[:1] == ["--"] else rest
+        if launch is not None:
+            # #2392 seat R1: exec only once the parent has journaled this
+            # identity and sent the go byte; EOF (the parent is gone) or
+            # anything else exits without exec.
+            try:
+                go = os.read(0, 1)
+            except OSError:
+                go = b""
+            if go != GO:
+                os._exit(3)
         os.execvp(command[0], command)
     if op == "stall":
         time.sleep(3600)  # test-only: never reads its payload (seat N3)
-    payload = json.loads(sys.stdin.buffer.read() or b"{}")
+    raw = sys.stdin.buffer.read()
+    if launch is not None and not raw:
+        os._exit(3)  # a mutating call whose payload never came: it never acts
+    payload = json.loads(raw or b"{}")
     data = _run_op(op, payload)
     out.write(b"len %d\n" % len(data) + data)
     out.flush()
