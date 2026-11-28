@@ -783,6 +783,54 @@ test("`#1880 vibe-talk-no-programmatic-scroll-after-user-scroll` x `#1880b`: a r
     "a redraw hold moved the anchor off the reader's chosen place");
 });
 
+test("`#2507` guard (a): a held row that a redraw puts back hidden by the page's own filter is not measured; the next drawn row is held", () => {
+  const { createScrollKeeping } = CHANNEL_VIEW;
+  const area = { scrollTop: 500, getBoundingClientRect: () => ({ top: 100 }), addEventListener: () => {} };
+  const log = { id: "discord-log", children: [] };
+  // Rows laid out in list order, 40 px each, from the list's head at the area's top less the scroll; a
+  // row the filter hides takes no room and has no box (a zero rect, as the page's boxes have).
+  const top = (row) => {
+    let y = 100 - area.scrollTop;
+    for (const one of log.children) {
+      if (one === row) return y;
+      if (!one.hiddenByFilter) y += 40;
+    }
+    return y;
+  };
+  const row = (id, hiddenByFilter = false) => {
+    const one = {
+      id, hiddenByFilter, parentNode: log,
+      getAttribute: (name) => (name === "data-id" ? id : name === "class" ? (one.hiddenByFilter ? "search-hidden" : "") : null),
+      getBoundingClientRect: () => (one.hiddenByFilter ? { top: 0, bottom: 0 } : { top: top(one), bottom: top(one) + 40 }),
+      getClientRects: () => (one.hiddenByFilter ? [] : [{}]),
+    };
+    return one;
+  };
+  for (let i = 0; i < 16; i += 1) log.children.push(row(`m${i}`));
+  const els = { "discord-log": log, "pinned-log": { id: "pinned-log", children: [] }, "scroll-area": area,
+    "load-older": { hidden: true, getBoundingClientRect: () => ({ top: 0 }) }, transcript: { children: [] } };
+  const keep = createScrollKeeping({
+    el: (id) => els[id], onMain: () => true, currentView: () => "discord", channelView: () => "main", pinnedOnly: () => false,
+    heldFilterRow: () => null, searchWalk: () => null, atBottom: () => false,
+    scrollToNewest: () => { throw new Error("the newest line was followed over a reader up the list"); },
+    renderJumpNewest: () => {}, setJumpNewest: () => {},
+  });
+  // m12 stands across the list's top edge (80..120 under an edge at 100): the reader's top row, and the
+  // keeper's anchor. A landing replaces it with its message's real row, which the page's filter hides
+  // (a far search card grown under Links, review 7bb8): the rows below close up into its place.
+  const below = log.children[13];
+  const belowTop = below.getBoundingClientRect().top;
+  keep.preservingScroll(() => {
+    const old = log.children[12];
+    old.parentNode = null;
+    log.children[12] = row("m12", true);
+  });
+  assert.equal(area.scrollTop, 500,
+    "the keeper measured the hidden row's zero box and moved the list by the old row's top (review 7bb8, #2507)");
+  assert.equal(below.getBoundingClientRect().top, belowTop - 40,
+    "the row below did not close up into the hidden row's place, held where the anchor stood");
+});
+
 test("`#2422 search-hits-vanish-after-redraw`: a redraw keeps the placed search results in time order, and drops one whose own row it now draws", () => {
   const { patchRows } = CHANNEL_VIEW;
   const list = {
