@@ -8,7 +8,7 @@
 
 import { shrinkCase } from "./anchorpolicy.ts";
 import type { AnchorCheck } from "./anchorpolicy.ts";
-import { shownRowFor } from "./rows.ts";
+import { HIT_SEAM_MARK, shownRowFor } from "./rows.ts";
 
 /**
  * Why the change a mark is taken for happens (`#2354 two-column-search-replies-place-left-scroll`,
@@ -49,6 +49,14 @@ export interface ScrollMark {
   /** Why the change happens (`#2354`): "other" holds a reader at the foot by their row in a
    * channel list; any other cause, or none, follows the newest line from the foot as before. */
   readonly cause?: ScrollCause;
+  /**
+   * `#2507` guard (a): the row drawn below the anchor as the mark was taken (never a far search card's
+   * seam, which placement takes away), its message id and its top then. Held, at that top, when the
+   * anchor stands with no box (`heldRow`).
+   */
+  readonly below?: Element | null;
+  readonly belowId?: string | null;
+  readonly belowTop?: number;
 }
 
 /** A walk for the search whose control holds still while it reads, as far as keeping the reader reads it. */
@@ -775,12 +783,16 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
       walk.anchored = false;
     }
     const anchor = scrollAnchor(area);
+    const below = anchor ? drawnBelow(anchor) : null;
     return {
       // Rest, not the slack, as `followsNewest` reads it (`#1209`'s near-foot case).
       pinned: deps.atBottom(area, deps.restSlackPx),
       anchor,
       top: anchor ? anchor.getBoundingClientRect().top : 0,
       anchorId: anchor ? anchor.getAttribute("data-id") : null,
+      below,
+      belowId: below ? below.getAttribute("data-id") : null,
+      belowTop: below ? below.getBoundingClientRect().top : undefined,
       composerTop: composerBefore(area),
       inputAt: userInputAt,
       scrollTop: area.scrollTop,
@@ -807,11 +819,62 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     return null;
   }
 
+  /**
+   * `#2507` guard (a): the row drawn below `row` in its list, read without a layout read until one is
+   * found (as `scrollAnchor` reads what is drawn): not hidden, not a member of a collapsed read run, not
+   * hidden by a search, and not a far search card's seam (placement takes that away). Null when none.
+   */
+  function drawnBelow(row: Element): Element | null {
+    for (let next = row.nextElementSibling; next; next = next.nextElementSibling) {
+      if ((next as HTMLElement).hidden || next.getAttribute("data-read-run") === "member") continue;
+      if (next.getAttribute(HIT_SEAM_MARK) !== null) continue;
+      if (/(^|\s)search-hidden(\s|$)/.test(next.getAttribute("class") || "")) continue;
+      return next;
+    }
+    return null;
+  }
+
+  /** Whether `row` has a box to measure: a row the page's own filter hides has none, and its top reads 0. */
+  function hasBox(row: Element): boolean {
+    const box = row.getBoundingClientRect();
+    return box.bottom > box.top;
+  }
+
+  /** `row` in the list as drawn now: itself while it stands there, else the row a redraw put back for message `id`. */
+  function standingNow(row: Element | null | undefined, id: string | null | undefined): Element | null {
+    if (row && row.parentNode) return row;
+    if (!id) return null;
+    return [...visibleList().children].find((one) => one.getAttribute("data-id") === id) ?? null;
+  }
+
+  /**
+   * The row a restore holds for `mark`, and the top it holds it at: the anchor (or the row a redraw put
+   * back for its message, re-found by id), or the line of the read run it joined (`shownRowFor`), at the
+   * mark's top. `#2507` guard (a): never a row with no box — one the page's own filter hides, live or
+   * re-found — whose top reads 0, so holding it moved the list by the old row's whole top: the row drawn
+   * below it as the mark was taken is held instead, at ITS top then, so every row still on screen stays
+   * where it stood (rule 370). Null when the anchor is gone altogether, or stands boxless with nothing
+   * standing below.
+   */
+  function heldRow(mark: ScrollMark): { row: Element; top: number } | null {
+    const anchor = standingNow(mark.anchor, mark.anchorId);
+    if (!anchor) return null;
+    const shown = (shownRowFor(anchor) || anchor) as Element;
+    if (hasBox(shown)) return { row: shown, top: mark.top };
+    const below = standingNow(mark.below, mark.belowId);
+    if (below && mark.belowTop !== undefined && hasBox(below)) return { row: below, top: mark.belowTop };
+    return null;
+  }
+
   /** Hold `anchor` at `targetTop` in `area` across `mutate`, the selection kept as in `preservingScroll`. */
   function preservingScrollAt(area: HTMLElement, anchor: Element, targetTop: number, mutate: () => void): void {
     const selection = deps.selectionIn ? deps.selectionIn(area) : null;
     const list = anchor.parentNode;
     const id = anchor.getAttribute ? anchor.getAttribute("data-id") : null;
+    // `#2507` guard (a): the row below, held at its own top should the anchor come back with no box.
+    const below = drawnBelow(anchor);
+    const belowId = below ? below.getAttribute("data-id") : null;
+    const belowTop = below ? below.getBoundingClientRect().top : undefined;
     mutate();
     // `#2279 vibe-talk-post-facto-labels`: an act whose redraw REBUILT the touched row (its
     // message changed, so the row was drawn again) holds the row that stands for it now, found
@@ -820,14 +883,15 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     if (!anchor.parentNode && list && id !== null) {
       kept = ([...(list as Element).children] as Element[]).find((row) => row.getAttribute("data-id") === id) ?? null;
     }
-    if (!kept || !kept.parentNode) {
-      deps.renderJumpNewest();
-    } else {
-      const shown = shownRowFor(kept);
-      const held = shown !== kept ? shown as Element : kept;
-      writeHold(area, held, held.getBoundingClientRect().top - targetTop);
-      deps.renderJumpNewest();
+    const shown = kept && kept.parentNode ? (shownRowFor(kept) || kept) as Element : null;
+    const keptBelow = below && below.parentNode ? below
+      : belowId && list ? ([...(list as Element).children] as Element[]).find((row) => row.getAttribute("data-id") === belowId) ?? null : null;
+    if (shown && hasBox(shown)) {
+      writeHold(area, shown, shown.getBoundingClientRect().top - targetTop);
+    } else if (shown && keptBelow && belowTop !== undefined && hasBox(keptBelow)) {
+      writeHold(area, keptBelow, keptBelow.getBoundingClientRect().top - belowTop);
     }
+    deps.renderJumpNewest();
     if (selection && deps.restoreSelectionIn) deps.restoreSelectionIn(area, selection);
   }
 
@@ -954,14 +1018,8 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
       if (selection && deps.restoreSelectionIn) deps.restoreSelectionIn(area, selection);
       return;
     }
-    if (mark.anchor && mark.anchor.parentNode) {
-      const shown = shownRowFor(mark.anchor);
-      const held = shown !== mark.anchor ? shown as Element : mark.anchor;
-      writeHold(area, held, compensatedDelta(area, mark, held.getBoundingClientRect().top));
-    } else if (mark.anchorId) {
-      const refound = [...visibleList().children].find((one) => one.getAttribute("data-id") === mark.anchorId);
-      if (refound) writeHold(area, refound as Element, compensatedDelta(area, mark, (refound as Element).getBoundingClientRect().top));
-    }
+    const held = heldRow(mark);
+    if (held) writeHold(area, held.row, compensatedDelta(area, { ...mark, top: held.top }, held.row.getBoundingClientRect().top));
     if (selection && deps.restoreSelectionIn) deps.restoreSelectionIn(area, selection);
   }
 
@@ -1267,21 +1325,16 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
       return;
     }
     // A redraw that replaced the anchor's row has taken the held node with it: the row is
-    // re-found by its message id in the list as drawn now, and held by the new node. Only a
-    // mark whose row is gone altogether leaves the position alone, as before.
-    if (mark.anchor && !mark.anchor.parentNode && mark.anchorId) {
-      const refound = [...visibleList().children].find((one) => one.getAttribute("data-id") === mark.anchorId);
-      if (refound) mark = { ...mark, anchor: refound as Element };
-    }
-    if (!mark.anchor || !mark.anchor.parentNode) {
+    // re-found by its message id in the list as drawn now, and held by the new node. An anchor
+    // that has just joined a collapsed run of read messages is held by the run's line, where it
+    // went (`#221 read-modes`). `#2507` guard (a): one with no box is never measured (`heldRow`).
+    // Only a mark whose row is gone altogether leaves the position alone, as before.
+    const held = heldRow(mark);
+    if (!held) {
       deps.renderJumpNewest();
       return;
     }
-    // An anchor that has just joined a collapsed run of read messages is held by the run's line,
-    // where it went. `#221 read-modes`.
-    const shown = shownRowFor(mark.anchor);
-    if (shown !== mark.anchor) mark = { ...mark, anchor: shown as Element };
-    writeHold(area, mark.anchor as Element, compensatedDelta(area, mark, (mark.anchor as Element).getBoundingClientRect().top));
+    writeHold(area, held.row, compensatedDelta(area, { ...mark, top: held.top }, held.row.getBoundingClientRect().top));
     // Wherever that put the reader decides the jump, now: up the history it is offered, on the
     // newest line it is not. `#207 scrollback-jump`.
     deps.renderJumpNewest();

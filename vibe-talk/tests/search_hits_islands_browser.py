@@ -26,8 +26,13 @@ directly on a shown held row. Then:
   * interrupt-close: the reader scrolls on and closes the search while a growth's read is out (the card
     the clear keeps is not the tapped one): the read, answered before any of the kept island's fills,
     lands nothing, and the reader's message stays where the clear put it;
-  * links: words with Links on (the server is asked for the words alone, so far cards stand for hits with
-    no link): a growth whose real row the Links pass hides as it lands leaves the reader's row in place;
+  * links (`#2507`, liaison 1206): words with Links on, half the far hits holding a link. The server is
+    asked for the words alone, but a far card stands only where its row would pass Links once loaded: the
+    cards, their seams and the bucket chip's count are the linked hits only. The top-edge case (review
+    7bb8): the reader's top row is a far card standing across the list's top edge, and its own seam is
+    tapped: the row being read holds (rule 370);
+  * author (`#2507`): as links, with the author filter on Mine and half the far hits the owner's: only
+    the owner's cards stand, with their seams and count, and a growth holds the reader;
   * clear (every loaded row hidden by the search): the reader scrolls among the far cards and clears
     with every read held: the card #2423's hold takes as the found message is folded whole (no read
     answered) and keeps its top (rule 370), and the list holds what the view held plus that one island;
@@ -78,6 +83,9 @@ WORD = "kestrel"
 LABEL = "#kestrel"
 # Fifty hits, every twentieth message from 100 to 1,080: all older than the newest page the view holds.
 HIT_INDEXES = list(range(100, 1100, 20))
+# `#2507`: the far hits holding a link (the links scene), and those the owner wrote (the author scene).
+LINK_HITS = frozenset(HIT_INDEXES[::2])
+MINE_HITS = frozenset(HIT_INDEXES[1::2])
 # The routes that change read state (as the owner, on the live page): never asked by a search.
 READ_WRITES = ("/upstream-read", "/dismiss", "/own-read", "/voice-heard", "/restore", "/read")
 ROWS_JS = "() => document.querySelectorAll('#discord-log > li[data-id]:not([data-server-hit])').length"
@@ -102,12 +110,20 @@ class SearchIslandApi(IslandApi):
     """The islands channel, with a search route: fifty messages say WORD, all far back (and the held
     messages in `held_hits` too, which the page's own filter matches and the server is not asked for)."""
 
-    def __init__(self, held_hits: tuple[int, ...] = ()) -> None:
+    def __init__(self, held_hits: tuple[int, ...] = (), linked: bool = False, mine: bool = False) -> None:
         super().__init__()
         for index in [*HIT_INDEXES, *held_hits]:
-            self.messages[index]["content"] = f"Message {index}. {WORD} " + FILL
+            # `#2507`: with `linked`, the hits in LINK_HITS hold a link (Links passes them, and only them).
+            link = f" https://example.test/kestrel/{index}" if linked and index in LINK_HITS else ""
+            # With `linked` or `mine` the far hits are long: a card standing across the list's top edge must
+            # reach below the search bar and its chips floating over the list's head for its seam to be tapped.
+            self.messages[index]["content"] = f"Message {index}. {WORD}{link} " + FILL * (5 if linked or mine else 1)
             # The far hits carry the hashtag label LABEL too (the server's `labels`), for the Labels filter.
             self.messages[index]["labels"] = [LABEL]
+            # `#2507`: with `mine`, the owner wrote the hits in MINE_HITS (the author filter's Mine).
+            if mine and index in MINE_HITS:
+                self.messages[index].update(author="owner", author_id=fixture.OWNER_ID, author_is_bot=False)
+        self.mine = mine
         self.searches: list[dict[str, list[str]]] = []
         # A growth's own read (an `around` read with rows asked both ways; an island seam's fill asks one way)
         # waits here while cleared, its ask logged first ("grow") and its answer after ("grow-answered"). With
@@ -144,6 +160,9 @@ class SearchIslandApi(IslandApi):
 
     def client_config(self, scope: str) -> Json:
         plain = super().client_config(scope)
+        # `#2507`: with `mine`, the page knows the owner's account (the author filter's Mine).
+        if self.mine:
+            plain = {**plain, "owner_author_id": fixture.OWNER_ID}
         return {**plain, "message_cache": {"available": True, "enabled": True, "bytes": 1024, "channels": 1,
                                            "max_days": 65535, "max_megabytes": 100, "messages": len(self.messages)}}
 
@@ -190,8 +209,9 @@ class SearchThreadIslandApi(SearchIslandApi):
     1195, so opening it on the right puts a message older than the left list's window into the channel's
     store (review 2c99 item 1)."""
 
-    def __init__(self, held_hits: tuple[int, ...] = (), old_thread: bool = False) -> None:
-        super().__init__(held_hits)
+    def __init__(self, held_hits: tuple[int, ...] = (), old_thread: bool = False, linked: bool = False,
+                 mine: bool = False) -> None:
+        super().__init__(held_hits, linked=linked, mine=mine)
         root_at, reply_at = (50, 1195) if old_thread else (1190, 1191)
         root = self.messages[root_at]
         # With `old_thread`, the thread is long enough to scroll on the right (review f1ec W3): THREAD_REPLIES
@@ -428,6 +448,109 @@ TAPPABLE_JS = """() => { const a = document.getElementById('scroll-area'); const
   out.sort((x, y) => y[0] - x[0]); return out.map((one) => one[1]); }"""
 
 
+# `#2507` (review F8): the row the scroll keeper holds right now, as it would capture it: [id, server-hit mark].
+KEEPER_ANCHOR_JS = """() => { const mark = scrollKeeping.captureScroll(); const a = mark && mark.anchor;
+  return a ? [a.getAttribute('data-id'), a.getAttribute('data-server-hit')] : null; }"""
+
+# `#2507`: the message row drawn below the far card `id` (a card or a loaded row, never a seam): [id, top] or null.
+BELOW_JS = """(id) => { const card = document.querySelector(`#discord-log > li[data-id="${id}"][data-server-hit="card"]`); if (!card) return null;
+  for (let one = card.nextElementSibling; one; one = one.nextElementSibling) {
+    if (!one.hasAttribute('data-id') || one.classList.contains('search-hidden') || one.getClientRects().length === 0) continue;
+    return [one.getAttribute('data-id'), one.getBoundingClientRect().top]; }
+  return null; }"""
+
+
+def bucket_chip(page: Page) -> str:
+    """The Main bucket chip's words ("25 in main"), or "" while no chip stands (with no result anywhere the chip
+    row stays down, `#1899`, its chips keeping their last words unseen)."""
+    return str(page.evaluate("""() => { const chip = document.getElementById('search-bucket-main');
+      return chip && !chip.hidden && chip.getClientRects().length > 0 ? chip.textContent || '' : ''; }""")).strip()
+
+
+def filter_step(page: Page, label: str, button: str, attribute: str, value: str, cards: set[str], chip: str, what: str) -> None:
+    """`#2507` (review F9): press a filter control until `attribute` reads `value`; the far cards standing are then
+    exactly `cards`, each with its seam, and the Main chip's words start with `chip` ("" for no chip standing)."""
+    page.click(button)
+    browser_waits.wait_until(page, f"() => document.querySelector('{button}').getAttribute('{attribute}') === '{value}'",
+                             f"{label}: {what}: {button} did not turn to {value}")
+    if button == "#author-filter":
+        browser_waits.wait_until(page, "() => document.getElementById('author-filter-chip').hidden", f"{label}: the author chip did not go")
+    settle(page)
+    standing = set(page.evaluate(STANDING_CARDS_JS))
+    check(standing == cards, f"{label}: {what}: {len(standing)} far cards stand, not {len(cards)} "
+          f"(extra {sorted(standing - cards)[:4]}, missing {sorted(cards - standing)[:4]})")
+    seams = set(page.evaluate(SEAM_IDS_JS))
+    check(seams == standing, f"{label}: {what}: the seams stand for {sorted(seams ^ standing)[:4]} wrongly")
+    said = bucket_chip(page)
+    line = str(page.evaluate("() => document.getElementById('search-count').textContent || ''")).strip()
+    check(said.startswith(chip) and (chip != "" or said == ""),
+          f"{label}: {what}: the bucket chip says {said!r}, not {chip.strip() or 'nothing (no chip)'} (the count line {line!r})")
+
+
+# `#2507`: the far cards' seams standing, by the card each grows.
+SEAM_IDS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-hit-seam]')]
+  .filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0).map((li) => li.getAttribute('data-hit-seam'))"""
+
+# `#2507`: the far cards standing (drawn, not hidden by the filter), by id.
+STANDING_CARDS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-server-hit="card"]')]
+  .filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0).map((li) => li.getAttribute('data-id'))"""
+
+# A standing far card whose top is on screen below the search bar, one of `prefer` where one stands, and the move that puts it
+# across the list's top edge with its own seam clear of the search bar and its chips floating over the
+# list's head (`#search-float` and the bucket chip row under it, `#search-bucket-row`): its bottom 4 px
+# below them, or 4 px across the edge if that is lower. Answers [id, dy] or null.
+EDGE_PICK_JS = """(prefer) => { const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect(); const foot = b.top + a.clientHeight;
+  let clear = b.top; for (const one of document.querySelectorAll('#search-float, #search-float *, #search-bucket-row, #search-bucket-row *')) {
+    if (one.getClientRects().length === 0) continue; const r = one.getBoundingClientRect();
+    if (r.bottom > clear && r.top < b.top + a.clientHeight / 2) clear = r.bottom; }
+  const cards = [...document.querySelectorAll('#discord-log > li[data-server-hit="card"]')]
+    .filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0)
+    .map((li) => { const r = li.getBoundingClientRect(); return { id: li.getAttribute('data-id'), top: r.top, h: r.bottom - r.top }; })
+    .filter((one) => one.top > clear + 8 && one.top < foot - 60);
+  const chosen = cards.find((one) => prefer.includes(one.id)) || cards[0];
+  if (!chosen) return null; const wanted = Math.min(b.top - 4, clear + 4 - chosen.h);
+  return [chosen.id, chosen.top - wanted]; }"""
+
+# The card `id` against the list's top edge: whether it stands across it, its own seam's button wholly on
+# screen and uncovered, and the move that would put its bottom 4 px below what floats over the list's head
+# now (`#search-float` and the bucket chip row), or 4 px across the edge if that is lower.
+EDGE_STATE_JS = """(id) => { const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect(); const foot = b.top + a.clientHeight;
+  const li = document.querySelector(`#discord-log > li[data-id="${id}"][data-server-hit="card"]`); if (!li) return null;
+  const r = li.getBoundingClientRect(); const seam = document.querySelector(`#discord-log > li[data-hit-seam="${id}"]`);
+  let clear = b.top; for (const one of document.querySelectorAll('#search-float, #search-float *, #search-bucket-row, #search-bucket-row *')) {
+    if (one.getClientRects().length === 0) continue; const box = one.getBoundingClientRect();
+    if (box.bottom > clear && box.top < b.top + a.clientHeight / 2) clear = box.bottom; }
+  const button = seam && seam.querySelector('button'); let tappable = false; let over = null; let at = null;
+  if (button) { const c = button.getBoundingClientRect(); const hit = document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2);
+    tappable = !!hit && button.contains(hit) && c.top >= b.top && c.bottom <= foot;
+    over = hit ? `${hit.tagName}#${hit.id}` : null; at = [Math.round(c.top), Math.round(c.bottom)]; }
+  const wanted = Math.min(b.top - 4, clear + 4 - (r.bottom - r.top));
+  return { across: r.top < b.top - 2 && r.bottom > b.top + 2, tappable, dy: r.top - wanted, over, at,
+    card: [Math.round(r.top), Math.round(r.bottom)], edge: Math.round(b.top), clear: Math.round(clear) }; }"""
+
+def edge_card(page: Page, prefer: list[str], label: str) -> str:
+    """Put a standing far card across the list's top edge (one of `prefer` where one stands) by the scroll
+    owner, then hand the list back quiet: answers the card."""
+    pick = page.evaluate(EDGE_PICK_JS, prefer)
+    check(isinstance(pick, list), f"{label}: no far card stood in the screen's middle to put at the top edge")
+    target, dy = str(pick[0]), float(pick[1])
+    states = []
+    # What floats over the list's head may itself move with the list (its chips settle after a move): the
+    # placement is measured again and corrected until the card stands across the edge with its seam clear.
+    for _ in range(4):
+        page.evaluate(OWNER_MOVE_JS, dy)
+        frames(page, 3)
+        quiet(page)
+        state = page.evaluate(EDGE_STATE_JS, target)
+        states.append(state)
+        check(isinstance(state, dict), f"{label}: far card {target} is gone while being put at the top edge")
+        if state["across"] and state["tappable"]:
+            return target
+        dy = float(state["dy"])
+    check(False, f"{label}: far card {target} could not stand across the list's top edge with its seam clear: {states}")
+    return target
+
+
 def tappable_card(page: Page, avoid: set[object] | None = None) -> str | None:
     """The lowest far card whose seam stands wholly on screen, other than `avoid`."""
     for mid in page.evaluate(TAPPABLE_JS):
@@ -436,12 +559,28 @@ def tappable_card(page: Page, avoid: set[object] | None = None) -> str | None:
     return None
 
 
-def tap_still(page: Page, target: str, touch: bool, label: str) -> None:
-    """Tap `target`'s seam, checking the tap scrolled nothing (no input stamp from a scroll into view)."""
+def tap_seam_at(page: Page, target: str, touch: bool) -> None:
+    """The reader taps a far card's seam where it stands on screen, by touch or a click: no scroll into view
+    first (`#2507`: a seam just under the list's top edge is in view, inside the list's scroll padding)."""
+    spot = page.evaluate(f"""() => {{ const b = document.querySelector('#discord-log > li[data-hit-seam="{target}"] button');
+        if (!b) return null; const r = b.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }}""")
+    check(isinstance(spot, list), f"far card {target}'s seam has no button to tap")
+    if touch:
+        page.touchscreen.tap(float(spot[0]), float(spot[1]))
+    else:
+        page.mouse.click(float(spot[0]), float(spot[1]))
+
+
+def tap_still(page: Page, target: str, touch: bool, label: str, at_point: bool = False) -> None:
+    """Tap `target`'s seam, checking the tap scrolled nothing (no input stamp from a scroll into view); with
+    `at_point`, where it stands (`tap_seam_at`)."""
     page.evaluate(WRITERS_JS)
     written = int(page.evaluate("() => window.__writersTotal || 0"))
     before = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
-    tap_seam(page, target, touch)
+    if at_point:
+        tap_seam_at(page, target, touch)
+    else:
+        tap_seam(page, target, touch)
     after = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
     check(abs(after - before) <= 1, f"{label}: tapping {target}'s seam scrolled the list {after - before:.1f} px "
           f"(writes since: {page.evaluate('(n) => (window.__writers || []).slice(-Math.max(1, (window.__writersTotal || 0) - n))', written)})")
@@ -601,8 +740,8 @@ def clear_on_card(page: Page, api: SearchIslandApi, label: str, two: bool, touch
 # The screens: phone by touch, a desk, and a desk with two columns up (`#2445`).
 PROFILES = {"phone": ("phone-412", 412, 915, True, False), "desk": ("desk-1280", 1280, 800, False, False),
             "desk2": ("desk2-1920", 1920, 1080, False, True)}
-SCENES = ("grow", "interrupt-scroll", "interrupt-page", "interrupt-close", "links", "clear", "note", "closed", "closed-moved",
-          "label", "open-thread")
+SCENES = ("grow", "interrupt-scroll", "interrupt-page", "interrupt-close", "links", "author", "clear", "note", "closed",
+          "closed-moved", "label", "open-thread")
 
 
 def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int, height: int, touch: bool,
@@ -612,8 +751,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
     scenes = [one for one in SCENES if one in wanted and (two or one != "open-thread")]
     for scene in scenes:
         held_hits = NOTE_HELD_HITS if scene in ("grow", "note") else ()
-        api: SearchIslandApi = (SearchThreadIslandApi(held_hits, old_thread=scene == "open-thread") if two
-                                else SearchIslandApi(held_hits))
+        linked, mine = scene == "links", scene == "author"
+        api: SearchIslandApi = (SearchThreadIslandApi(held_hits, old_thread=scene == "open-thread", linked=linked, mine=mine)
+                                if two else SearchIslandApi(held_hits, linked=linked, mine=mine))
         server = ThreadingHTTPServer(("127.0.0.1", 0), island_handler(api))
         server.daemon_threads = True
         thread_ = threading.Thread(target=server.serve_forever, daemon=True)
@@ -823,42 +963,99 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     notes.append(f"interrupt-close: a growth's read answered (before any island fill) after the reader scrolled on "
                                  f"({scrolled_on:.0f} px) and closed the search (its card not the kept one, {kept_cards}): it landed "
                                  f"nothing and left {after_clear} within {moved_clear:.2f} px")
-                elif scene == "links":
-                    # Review b241 F1: words with Links on. The server is asked for the words alone, so far cards stand for
-                    # hits with no link; a growth's real row is then hidden by the Links pass as it lands. The reader's
-                    # row must not move (rule 370): the tapped card simply gives way to a row the filter hides.
-                    page.click("#links-filter")
-                    browser_waits.wait_until(page, "() => document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
-                                             f"{label}: Links did not turn on")
+                elif scene in ("links", "author"):
+                    # `#2507` (liaison 1206): words with Links on (or the author filter on Mine). The server is asked
+                    # for the words alone, but a far card stands only where its row would pass the page's filter once
+                    # loaded, so no card can give way to a row the filter hides.
+                    wanted_ids = {str(api.messages[i]["id"]) for i in (LINK_HITS if scene == "links" else MINE_HITS)}
+                    scene_filter = "Links on" if scene == "links" else "Mine chosen"
+                    filtered_out = [str(api.messages[i]["id"]) for i in HIT_INDEXES if str(api.messages[i]["id"]) not in wanted_ids]
+                    said_count = ""
+                    if scene == "links":
+                        page.click("#links-filter")
+                        browser_waits.wait_until(page, "() => document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
+                                                 f"{label}: Links did not turn on")
+                    else:
+                        page.click("#author-filter")
+                        browser_waits.wait_until(page, "() => document.getElementById('author-filter').getAttribute('data-author') === 'mine'",
+                                                 f"{label}: the author filter did not turn to Mine")
+                        # The chip naming where the press landed floats over the list's head until it goes.
+                        browser_waits.wait_until(page, "() => document.getElementById('author-filter-chip').hidden",
+                                                 f"{label}: the author chip did not go")
                     api.hold.set()
                     settle(page)
-                    check(int(page.evaluate(CARDS_JS)) == len(HIT_INDEXES), f"{label}: with Links on the far cards did not stand")
+                    # The chip and the count line read the same fold, at once: the hits the filter passes (review F6:
+                    # under Links the line said "0 of 50 loaded" while 25 cards and "25 in main" stood).
+                    # Read now, asserted after the growth's rule-370 check (which a negative control should measure first).
+                    chip_before = bucket_chip(page)
+                    said_count = str(page.evaluate("() => document.getElementById('search-count').textContent || ''")).strip()
                     api.hold.clear()
                     to_middle(page, touch)
-                    target = tappable_card(page)
-                    check(target is not None, f"{label}: no far card's seam stood on screen with Links on")
-                    assert target is not None
-                    rows = page.evaluate(ON_SCREEN_JS)
-                    reading = top_row(rows, {target})
-                    check(reading is not None, f"{label}: no row on screen to read with Links on")
-                    assert reading is not None
+                    # The top-edge case (review 7bb8): a far card across the list's top edge, the reader's top row
+                    # and the scroll keeper's anchor, grown by its own seam. The card the filter would hide where
+                    # one stands (the review's case; none may stand), else one it passes.
+                    target = edge_card(page, filtered_out, label)
+                    card_top = float(page.evaluate(TOP_JS, target))
+                    # The card is the row the scroll keeper holds at this moment (review F8): no landed jump, filter
+                    # hold or search walk outranks it.
+                    keeper = page.evaluate(KEEPER_ANCHOR_JS)
+                    check(keeper == [target, "card"], f"{label}: the scroll keeper's anchor at the tap is {keeper}, not far card {target}")
+                    below = page.evaluate(BELOW_JS, target)
+                    check(isinstance(below, list), f"{label}: no message row stands below far card {target}")
                     asked = api.count("grow")
-                    tap_still(page, target, touch, label)
+                    tap_still(page, target, touch, label, at_point=True)
                     wait_asked(page, api, "grow", asked)
                     check(api.count("grow") == asked + 1, f"{label}: the seam tap asked {api.count('grow') - asked} growth reads, not one")
                     api.hold.set()
                     wait_grown(page, target, label)
                     settle(page)
                     frames(page, 4)
-                    hidden = page.evaluate(f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{target}"]');
-                        return !!li && li.getClientRects().length === 0; }}""")
-                    check(bool(hidden), f"{label}: with Links on the grown hit {target} is not hidden (the case does not arise)")
-                    now = page.evaluate(ANY_TOP_JS, reading)
-                    moved = abs(float(now) - float(rows[reading]["top"])) if now is not None else float("inf")
-                    check(rule_370(moved), f"{label}: with Links on, the growth of {target} (hidden as it landed) moved the reader's row "
-                          f"{reading} {moved:.2f} px")
-                    notes.append(f"links: with Links on, the growth of {target} landed hidden by the Links pass and the reader's row "
-                                 f"{reading} stood within {moved:.2f} px")
+                    # The grown hit holds its card's top; were it hidden by the filter, the row that stood below the card
+                    # holds ITS top instead (guard (a), review F1): either way no row on screen moves (rule 370).
+                    grown_top = page.evaluate(ANY_TOP_JS, target)
+                    if grown_top is not None:
+                        moved, what = abs(float(grown_top) - card_top), "its hit"
+                    else:
+                        now_below = page.evaluate(ANY_TOP_JS, below[0])
+                        moved = abs(float(now_below) - float(below[1])) if now_below is not None else float("inf")
+                        what = f"the row below it ({below[0]})"
+                    print(f"{label}: {scene}: the growth of {target} at the list's top edge moved {what} {moved:.2f} px "
+                          f"(its card {'one the filter hides' if target in filtered_out else 'one the filter passes'})", flush=True)
+                    check(rule_370(moved), f"{label}: the growth of {target} at the list's top edge moved {what} {moved:.2f} px "
+                          f"(its card {'one the filter hides' if target in filtered_out else 'one the filter passes'})")
+                    check(chip_before.startswith(f"{len(wanted_ids)} "),
+                          f"{label}: with {scene_filter} the bucket chip said {chip_before!r} before the growth, not {len(wanted_ids)}")
+                    check(said_count.startswith(f"{len(wanted_ids)} found"),
+                          f"{label}: with {scene_filter} the count line said {said_count!r} before the growth, not {len(wanted_ids)} found")
+                    check(grown_top is not None, f"{label}: the grown hit {target} is hidden by the filter: its card should not have stood")
+                    # The cards, their seams and the bucket chip's count are the hits the filter passes, and only those.
+                    standing = page.evaluate(STANDING_CARDS_JS)
+                    hidden_cards = sorted(set(standing) - wanted_ids)
+                    check(not hidden_cards, f"{label}: {len(hidden_cards)} far cards the filter would hide stand: {hidden_cards[:6]}")
+                    check(len(standing) == len(wanted_ids) - 1,
+                          f"{label}: {len(standing)} far cards stand after the growth, not {len(wanted_ids) - 1}")
+                    seams = page.evaluate(SEAM_IDS_JS)
+                    check(set(seams) == set(standing), f"{label}: the standing seams belong to {sorted(set(seams) - set(standing))[:6]} "
+                          f"(no standing card), and {sorted(set(standing) - set(seams))[:6]} stand with none")
+                    chip = bucket_chip(page)
+                    check(chip.startswith(f"{len(wanted_ids)} "), f"{label}: the bucket chip says {chip!r}, not {len(wanted_ids)} (the hits the filter passes)")
+                    # Every key the filter state joined redraws both ways (review F9): a hidden link kind and back, Theirs,
+                    # and the filter off again, the cards and the chip following each.
+                    if scene == "links":
+                        filter_step(page, label, "#link-kind-other", "aria-pressed", "false", set(), "", "the Other links hidden")
+                        filter_step(page, label, "#link-kind-other", "aria-pressed", "true", set(standing), f"{len(wanted_ids)} ", "the Other links shown again")
+                        filter_step(page, label, "#links-filter", "aria-pressed", "false", set(standing) | set(filtered_out),
+                                    f"{len(HIT_INDEXES)} ", "Links off")
+                    else:
+                        filter_step(page, label, "#author-filter", "data-author", "theirs", set(filtered_out), f"{len(filtered_out)} ", "Theirs")
+                        filter_step(page, label, "#author-filter", "data-author", "everyone", set(standing) | set(filtered_out),
+                                    f"{len(HIT_INDEXES)} ", "Everyone")
+                    notes.append(f"{scene}: with {'Links on' if scene == 'links' else 'Mine chosen'}, {len(wanted_ids)} of {len(HIT_INDEXES)} "
+                                 f"far hits stand as cards (the others drawn nowhere: no card, no seam; {len(standing)} after the growth, "
+                                 f"{len(seams)} seams, all theirs), the chip says {chip!r}"
+                                 f"{f', the count line {said_count!r}' if said_count else ''}; the "
+                                 f"growth of {target} across the list's top edge (the scroll keeper's anchor) held its hit within "
+                                 f"{moved:.2f} px of its card; the cards and the chip followed the filter both ways")
                 elif scene == "closed":
                     # Review 2c99 T6: every loaded row hidden, and the reader does not scroll: the clear keeps today's
                     # close (the emptied list's own place, the newest), and nothing is folded.
