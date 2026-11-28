@@ -72631,7 +72631,8 @@ def _validate_subvolume_delete_first(
                     _unit_proof_kill_step(record.slot, report)
                 except unitproof.UnitProofError as kill_error:
                     raise Refusal(
-                        f"{kill_error}; nothing was unmounted or deleted (slot {record.slot})"
+                        f"{kill_error}; no delete-step unmount or deletion occurred and no "
+                        f"checkout was deleted (slot {record.slot})"
                     ) from kill_error
                 _interrupt_for_test("after-unit-proof-kill")
                 started = time.monotonic()

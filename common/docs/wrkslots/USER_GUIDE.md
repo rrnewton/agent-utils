@@ -1328,13 +1328,19 @@ the kill (recorded in the finish journal), the one-shot unmount, the one namespa
 delete. It runs no process census.
 
 The batch's seal journal records the policy too (`x.removal_policy`, written with the seal), so
-every later seal recovery follows it, whatever process runs it. Under this policy no seal
+every later seal recovery follows it, whatever process runs it. Under this policy no ordinary seal
 recovery or seal liveness check runs an operator process scan, and no step lists `/proc` to size
-an unused census budget. A sealed target that is absent while its row remains, with its
-coordinator not proven dead, stays until that coordinator has exited. An older wrkslots that
-meets an interrupted teardown keeps the seal: its seal recovery is paired with the held finish
-journal, and its `recover` and `remove` refuse the held slot. The only way it releases the slot
-is an explicit old `wrkslots unhold` followed by an old `recover`. A
+an unused census budget. The one exception is the explicit operator override `wrkslots recover
+--override-unjudgeable-seal`, which still runs that scan before it retires a seal. A sealed target
+that is absent while its row remains, with its coordinator not proven dead, stays until that
+coordinator has exited.
+
+An older wrkslots that meets an interrupted teardown keeps the seal: its seal recovery is paired
+with the held finish journal, and its `recover`, `remove` and `create` refuse. On the tested older
+release, its `unhold` also refuses while the seal exists, and so does `recover
+--override-unjudgeable-seal`. No releasing sequence was observed. An older reader is not bound by
+this policy, though, so an operator's explicit override on another older release remains a policy
+concern, not a guarantee. A
 recovery that used `--accept-unreadable-namespace` prints what it accepted
 (`unit-proof-recovery ... accepted=...`) on success and on refusal. The hold is released only under the
 registry locks, at the end of the command that completed the teardown, or of the one that ran

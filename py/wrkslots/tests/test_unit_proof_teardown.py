@@ -3899,6 +3899,9 @@ os.readlink = readlink
 unreadable = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
 os.readlink = real_readlink
 holders["private"].kill(); holders["private"].wait(timeout=60)
+os.readlink = readlink  # the unreadable injection again, now with no holder left
+unreadable_alone = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
+os.readlink = real_readlink
 without_private = scan_record(unitproof.scan_namespaces_for_mount(device, subroot))
 for proc in holders.values():
     if proc.poll() is None:
@@ -3906,10 +3909,17 @@ for proc in holders.values():
 print(json.dumps({
     "device": device, "subroot": subroot, "before": before, "after": after,
     "with_private": with_private, "over_limit": over_limit, "unreadable": unreadable,
-    "without_private": without_private,
+    "unreadable_alone": unreadable_alone, "without_private": without_private,
     "sentinel_unchanged": hashlib.sha256(sentinel.read_bytes()).hexdigest() == sentinel_before,
 }))
 '''
+
+
+#: The twin's namespaces (seat U1): user, mount and PID namespaces with a fresh /proc; the
+#: forked namespace init is bound to the wrapper (--kill-child=KILL sets its parent-death
+#: signal), so when the wrapper dies -- a test timeout kills it -- the init dies and with it
+#: every process of the PID namespace.
+_TWIN_UNSHARE = ["unshare", "-Urmpf", "--mount-proc", "--kill-child=KILL"]
 
 
 def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_refuses(
@@ -3929,19 +3939,18 @@ def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_re
 
     if shutil.which("unshare") is None:
         pytest.skip("capability missing: the unshare(1) program is not installed")
-    probe = subprocess.run(["unshare", "-Urmpf", "--mount-proc", "true"],
+    probe = subprocess.run(_TWIN_UNSHARE + ["true"],
                            capture_output=True, text=True, timeout=60, check=False)
     if probe.returncode != 0:
         reason = probe.stderr.strip()
         if any(text in reason for text in ("Operation not permitted", "Function not implemented",
                                            "Invalid argument")):
             pytest.skip(f"capability missing: unprivileged user+mount+PID namespaces "
-                        f"(unshare -Urmpf --mount-proc true: {reason})")
+                        f"({' '.join(_TWIN_UNSHARE)} true: {reason})")
         pytest.fail(f"unshare probe failed unexpectedly (rc {probe.returncode}): {reason}")
     package = str(Path(wrkslots.__file__).resolve().parent.parent)
     run = subprocess.run(
-        ["unshare", "-Urmpf", "--mount-proc", sys.executable, "-I", "-c", _NS_TWIN, package,
-         str(tmp_path / "ns")],
+        _TWIN_UNSHARE + [sys.executable, "-I", "-c", _NS_TWIN, package, str(tmp_path / "ns")],
         capture_output=True, text=True, timeout=300, check=False,
     )
     assert run.returncode == 0, run.stderr[-4000:]
@@ -3970,7 +3979,55 @@ def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_re
         unitproof.MOUNTED_ELSEWHERE,  # the private holder still decides first
         f"{unitproof.NAMESPACE_UNREADABLE}:sleep",
     )
+    # With no holder left, the unreadable namespace ALONE must refuse, by name (seat U2).
+    unreadable_alone = cast("dict[str, object]", data["unreadable_alone"])
+    assert unreadable_alone["holders"] == [] and unreadable_alone["unreadable_refused"]
+    assert unreadable_alone["problem"] == f"{unitproof.NAMESPACE_UNREADABLE}:sleep"
     without_private = cast("dict[str, object]", data["without_private"])
     assert without_private == {
         "complete": True, "holders": [], "unknown": [], "unreadable_refused": [], "problem": None,
     }
+
+
+def test_real_kernel_twin_timeout_takes_down_the_whole_namespace_tree(tmp_path: Path) -> None:
+    """seat U1: the twin's timeout contains its forked process tree. A deliberately
+    waiting fixture (the same unshare invocation; its namespace init forks two waiters
+    and waits forever) is timed out by subprocess.run, which kills the wrapper; every
+    recorded descendant -- found on the host by its unique command line -- must then be
+    gone. Same named capability skip as the twin; anything else fails. Named residual: a
+    task in uninterruptible sleep outlives SIGKILL until its kernel call returns; the
+    waiters here are interruptible, and a residual of that kind would FAIL this test,
+    never skip it."""
+
+    import shutil
+
+    if shutil.which("unshare") is None:
+        pytest.skip("capability missing: the unshare(1) program is not installed")
+    probe = subprocess.run(_TWIN_UNSHARE + ["true"], capture_output=True, text=True,
+                           timeout=60, check=False)
+    if probe.returncode != 0:
+        reason = probe.stderr.strip()
+        if any(text in reason for text in ("Operation not permitted", "Function not implemented",
+                                           "Invalid argument")):
+            pytest.skip(f"capability missing: unprivileged user+mount+PID namespaces "
+                        f"({' '.join(_TWIN_UNSHARE)} true: {reason})")
+        pytest.fail(f"unshare probe failed unexpectedly (rc {probe.returncode}): {reason}")
+    marker = f"3600.{os.getpid() % 100000}{time.monotonic_ns() % 1000}"
+    ready = tmp_path / "ready"
+    script = (f'sleep {marker} & sleep {marker} & touch "{ready}"; wait')
+    process = subprocess.Popen(_TWIN_UNSHARE + ["sh", "-c", script])
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists():
+            assert process.poll() is None, f"the fixture exited early: {process.returncode}"
+            assert time.monotonic() < deadline, "the waiting fixture was not ready within 60s"
+            time.sleep(0.05)
+        waiters = _processes_running(["sleep", marker])
+        assert len(waiters) == 2, waiters  # the recorded descendants, by host pid
+        with pytest.raises(subprocess.TimeoutExpired):
+            process.wait(timeout=1)  # it waits forever: the timeout path
+    finally:
+        process.kill()  # what subprocess.run does to the wrapper on its timeout
+        process.wait(timeout=60)
+    assert all(_wait_gone(pid) for pid in waiters), [p for p in waiters if not _wait_gone(p, 0.1)]
+    assert _processes_running(["sleep", marker]) == []
