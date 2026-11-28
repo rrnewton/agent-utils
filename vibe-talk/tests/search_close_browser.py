@@ -72,7 +72,11 @@ STATE_JS = """() => {
     return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height}; };
   const close = document.getElementById('search-close');
   const bar = document.getElementById('search-float');
-  const others = [...bar.children].filter((el) => el !== close && !el.hidden);
+  // A control takes taps. The date caption (`#2490`) is the bar's last line, painted under the
+  // controls; its box reaches up behind them over the bar's rounded foot and takes no taps there
+  // (pointer-events: none; only its own line does, through ::after), so it is not a control here.
+  const others = [...bar.children].filter((el) => el !== close && !el.hidden
+    && getComputedStyle(el).pointerEvents !== 'none');
   return {top: area.scrollTop,
     firstVisible: visible.length ? visible[0].dataset.id : null,
     shown: shown.length,
