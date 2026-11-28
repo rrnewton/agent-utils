@@ -72075,17 +72075,25 @@ def _assert_unit_proof_placement(config: Config, record: ActiveRecord, vcs: _Git
         )
     for checkout in record.checkouts:
         _moved, path = _checkout_at_slot(config, record, checkout, slot_path)
-        # (b): an operator's Git lock on the checkout refuses here too.
-        _relative, repository = _stored_repository_path(config, checkout.repository)
-        try:
-            lock = vcs.worktree_lock_state(repository, path)
-        except Refusal:
-            lock = None
-        if lock is not None and lock[0] and lock != (True, WORKTREES_IMAGE_LOCK_REASON):
-            raise not_placed(
-                f"checkout {checkout.name} is locked in repository {repository} "
-                f"({lock[1] or 'no reason given'})"
-            )
+        # (b) / #2392 seat R6: an operator's Git lock on the checkout refuses
+        # here too, in EVERY repository that may register it (the set the
+        # delete step's own lock guard uses), at its current and its recorded
+        # path; a lock state that cannot be read refuses as well.
+        canonical = _stored_path(config, checkout.path, "checkout path")
+        for registering in _registration_repositories(config, checkout, vcs):
+            for candidate in dict.fromkeys((path.absolute(), canonical.absolute())):
+                try:
+                    lock = vcs.worktree_lock_state(registering, candidate)
+                except (Refusal, StateError, OSError) as exc:
+                    raise not_placed(
+                        f"the Git lock state of checkout {checkout.name} in repository "
+                        f"{registering} could not be read ({exc})"
+                    ) from exc
+                if lock is not None and lock[0] and lock != (True, WORKTREES_IMAGE_LOCK_REASON):
+                    raise not_placed(
+                        f"checkout {checkout.name} is locked in repository {registering} "
+                        f"({lock[1] or 'no reason given'})"
+                    )
         _private, refusals = _unit_proof_submodules(vcs, path)
         if refusals:
             raise not_placed(f"checkout {checkout.name}: {refusals[0]}")

@@ -2726,6 +2726,50 @@ def test_b_admission_refuses_an_inconsistent_bind_or_a_locked_checkout_before_an
     assert "is locked in repository" in capsys.readouterr().err
     assert killed == []
     assert not list(t.control_directory(project).glob("FINISH.*")) and not _held(project)
+    t.git(repository, "worktree", "unlock", str(checkout))
+    config = wrkslots._load_config(str(project), "testhost")
+
+    def untouched() -> None:
+        assert killed == []
+        assert not list(t.control_directory(project).glob("FINISH.*")) and not _held(project)
+        assert not wrkslots._validate_batch_seal_journal_path(config).exists()
+        assert not list(t.control_directory(project).parent.glob("**/.val1.fenced.*"))
+
+    # #2392 seat R6: a lock state that cannot be read refuses (never "no lock") ...
+    real_lock_state = wrkslots._GitVcs.worktree_lock_state
+
+    def refusing(self: object, repo: Path, path: Path) -> object:
+        raise wrkslots.Refusal("git worktree list failed: injected")
+
+    monkeypatch.setattr(wrkslots._GitVcs, "worktree_lock_state", refusing)
+    assert wrkslots.main(argv) != 0
+    err = capsys.readouterr().err
+    assert "the Git lock state of checkout" in err and "could not be read" in err and "injected" in err
+    untouched()
+    monkeypatch.setattr(wrkslots._GitVcs, "worktree_lock_state", real_lock_state)
+    # ... and a lock held only in a SECOND repository that registers the checkout
+    # refuses too (the admission asks every repository of the delete step's set).
+    second = tmp_path / "second"
+    second.mkdir()
+    t.git(second, "init", "-q", "-b", "main")
+    entry = second / ".git" / "worktrees" / "val1-elsewhere"
+    entry.mkdir(parents=True)
+    (entry / "gitdir").write_text(f"{checkout}/.git\n")
+    (entry / "commondir").write_text("../..\n")
+    (entry / "HEAD").write_text("ref: refs/heads/main\n")
+    (entry / "locked").write_text("operator in the second repository")
+    assert wrkslots._GitVcs().worktree_lock_state(second, checkout) == (
+        True, "operator in the second repository"
+    )
+    real_set = wrkslots._registration_repositories
+    monkeypatch.setattr(
+        wrkslots, "_registration_repositories",
+        lambda *a, **k: [*real_set(*a, **k), second],
+    )
+    assert wrkslots.main(argv) != 0
+    err = capsys.readouterr().err
+    assert f"is locked in repository {second} (operator in the second repository)" in err
+    untouched()
 
 
 # ----------------------------------------- #2392 seats R1/R2: one identity, recorded kill
