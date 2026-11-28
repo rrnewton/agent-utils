@@ -115,7 +115,9 @@ class SearchIslandApi(IslandApi):
         for index in [*HIT_INDEXES, *held_hits]:
             # `#2507`: with `linked`, the hits in LINK_HITS hold a link (Links passes them, and only them).
             link = f" https://example.test/kestrel/{index}" if linked and index in LINK_HITS else ""
-            self.messages[index]["content"] = f"Message {index}. {WORD}{link} " + FILL
+            # With `linked` or `mine` the far hits are long: a card standing across the list's top edge must
+            # reach below the search bar and its chips floating over the list's head for its seam to be tapped.
+            self.messages[index]["content"] = f"Message {index}. {WORD}{link} " + FILL * (5 if linked or mine else 1)
             # The far hits carry the hashtag label LABEL too (the server's `labels`), for the Labels filter.
             self.messages[index]["labels"] = [LABEL]
             # `#2507`: with `mine`, the owner wrote the hits in MINE_HITS (the author filter's Mine).
