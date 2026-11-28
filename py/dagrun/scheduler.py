@@ -275,6 +275,8 @@ def _warn(message: str) -> None:
 #: cgroup ``cpu.stat`` counters worth keeping, mapped to journal keys that name their unit.
 _CPU_JOURNAL_COUNTERS = (
     ("usage_usec", "cpu_usage_usec"),
+    ("user_usec", "cpu_user_usec"),
+    ("system_usec", "cpu_system_usec"),
     ("nr_throttled", "cpu_nr_throttled"),
     ("throttled_usec", "cpu_throttled_usec"),
 )

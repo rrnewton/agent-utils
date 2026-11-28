@@ -37,9 +37,10 @@ class _FullCounters(NoopCgroups):
     def cpu_stats(self, tag: str) -> dict[str, int]:
         return {
             "usage_usec": 259_926_893,
+            "user_usec": 200_000_000,
+            "system_usec": 59_926_893,
             "nr_throttled": 994,
             "throttled_usec": 431_942_000,
-            "user_usec": 1,
         }
 
 
@@ -83,13 +84,38 @@ def _step_end(
 
 def test_absent_counters_stay_absent_and_present_ones_keep_their_units() -> None:
     assert _cpu_journal_fields(None) == []
-    assert _cpu_journal_fields(
-        {"usage_usec": 259_926_893, "nr_throttled": 994, "throttled_usec": 431_942_000}
-    ) == [
+    fields = _cpu_journal_fields(
+        {
+            "usage_usec": 259_926_893,
+            "user_usec": 200_000_000,
+            "system_usec": 59_926_893,
+            "nr_throttled": 994,
+            "throttled_usec": 431_942_000,
+        }
+    )
+    assert fields == [
         ("cpu_usage_usec", "259926893"),
+        ("cpu_user_usec", "200000000"),
+        ("cpu_system_usec", "59926893"),
         ("cpu_nr_throttled", "994"),
         ("cpu_throttled_usec", "431942000"),
     ]
+    # The split comes from the same cpu.stat read as the total, so user + system must
+    # reconcile with it. In cgroup v2 nice time is a subset of user, not a third
+    # remainder (kernel/cgroup/rstat.c, cputime_adjust): on retained cpu.stat
+    # records user + system equals usage exactly, or within 1 usec of per-field
+    # truncation (616783758 = 501080657 + 115703101; another run measured usage
+    # 255539055 against a sum of 255539054). Two microseconds of slack covers
+    # truncation of the two fields; it is not workload tolerance.
+    by_name = dict(fields)
+    usage, user, system = (
+        int(by_name["cpu_usage_usec"]),
+        int(by_name["cpu_user_usec"]),
+        int(by_name["cpu_system_usec"]),
+    )
+    assert user >= 0 and system >= 0
+    assert user + system <= usage
+    assert usage - (user + system) <= 2
     # A kernel that publishes only some counters contributes only those. Inventing the rest as 0
     # would put a measurement in the record that was never measured.
     assert _cpu_journal_fields({"usage_usec": 7}) == [("cpu_usage_usec", "7")]
@@ -104,8 +130,21 @@ def test_a_boxed_step_journals_what_it_consumed_and_what_it_was_allowed(
     assert type(record["ok"]) is bool
 
     assert record["cpu_usage_usec"] == "259926893"
+    assert record["cpu_user_usec"] == "200000000"
+    assert record["cpu_system_usec"] == "59926893"
     assert record["cpu_nr_throttled"] == "994"
     assert record["cpu_throttled_usec"] == "431942000"
+    # The journal-facing split reconciles with the journal-facing total to within
+    # 2 usec of per-field truncation (nice time is inside user, not a remainder;
+    # see the function-level test for the retained-record sums).
+    usage, user, system = (
+        int(record["cpu_usage_usec"]),
+        int(record["cpu_user_usec"]),
+        int(record["cpu_system_usec"]),
+    )
+    assert user >= 0 and system >= 0
+    assert user + system <= usage
+    assert usage - (user + system) <= 2
 
     # Both ceilings, each named for the quantity it bounds. Without them the consumption figures
     # above are unjudgeable: a number with no bound beside it is not evidence about a budget.
@@ -122,6 +161,8 @@ def test_a_partially_reporting_kernel_contributes_only_what_it_reported(
 ) -> None:
     record = _step_end(tmp_path / "partial", _PartialCounters(), cpu_timeout=30)
     assert record["cpu_usage_usec"] == "7"
+    assert "cpu_user_usec" not in record
+    assert "cpu_system_usec" not in record
     assert "cpu_nr_throttled" not in record
     assert "cpu_throttled_usec" not in record
 

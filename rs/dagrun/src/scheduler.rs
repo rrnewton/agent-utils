@@ -366,6 +366,8 @@ fn cpu_journal_fields(cpu_stats: Option<&BTreeMap<String, i64>>) -> Vec<(&'stati
     };
     [
         ("usage_usec", "cpu_usage_usec"),
+        ("user_usec", "cpu_user_usec"),
+        ("system_usec", "cpu_system_usec"),
         ("nr_throttled", "cpu_nr_throttled"),
         ("throttled_usec", "cpu_throttled_usec"),
     ]
@@ -9873,17 +9875,50 @@ int main(void) {
     fn cpu_journal_fields_name_their_units_and_never_invent_a_zero() {
         let full = BTreeMap::from([
             ("usage_usec".to_string(), 259_926_893i64),
+            ("user_usec".to_string(), 200_000_000),
+            ("system_usec".to_string(), 59_926_893),
             ("nr_throttled".to_string(), 994),
             ("throttled_usec".to_string(), 431_942_000),
-            ("user_usec".to_string(), 1),
+            // A counter the journal does not keep: it contributes nothing.
+            ("guest_usec".to_string(), 3),
         ]);
+        let fields = cpu_journal_fields(Some(&full));
         assert_eq!(
-            cpu_journal_fields(Some(&full)),
+            fields,
             vec![
                 ("cpu_usage_usec", "259926893".to_string()),
+                ("cpu_user_usec", "200000000".to_string()),
+                ("cpu_system_usec", "59926893".to_string()),
                 ("cpu_nr_throttled", "994".to_string()),
                 ("cpu_throttled_usec", "431942000".to_string()),
             ]
+        );
+
+        // The split comes from the same cpu.stat read as the total, so
+        // user + system must reconcile with it. In cgroup v2 nice time is a
+        // subset of user, not a third remainder (kernel/cgroup/rstat.c,
+        // cputime_adjust scales utime/stime to the total): on retained
+        // cpu.stat records here user + system equals usage exactly, or
+        // within 1 usec of per-field truncation (616783758 =
+        // 501080657 + 115703101; another run measured usage 255539055
+        // against a sum of 255539054). Two microseconds of slack covers
+        // truncation of the two fields; it is not workload tolerance.
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.parse::<i64>().unwrap())
+                .unwrap_or_else(|| panic!("{key} missing from {fields:?}"))
+        };
+        let (usage, user, system) = (
+            get("cpu_usage_usec"),
+            get("cpu_user_usec"),
+            get("cpu_system_usec"),
+        );
+        assert!(user >= 0 && system >= 0, "{fields:?}");
+        assert!(
+            user + system <= usage && usage - (user + system) <= 2,
+            "user {user} + system {system} does not reconcile with usage {usage} within 2 usec"
         );
 
         // A kernel that publishes only some counters contributes only those. Inventing the rest
