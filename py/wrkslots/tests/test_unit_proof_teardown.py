@@ -13,8 +13,11 @@ import argparse
 import ast
 import contextlib
 import contextvars
+import errno
+import inspect
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -3535,17 +3538,10 @@ print(json.dumps({
 _TWIN_UNSHARE = ["unshare", "-Urmpf", "--mount-proc", "--kill-child=KILL"]
 
 
-def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_is_residual_a(
-    tmp_path: Path,
-) -> None:
-    """The real kernel (unprivileged user + mount + PID namespaces, a fresh /proc):
-    four namespaces hold copies of a slot-like bind -- slave created before it (the copy
-    arrives by propagation), slave cloned after it, a nested user namespace (locked
-    copies, as rootless podman's pause) and a PRIVATE one that also binds a subdirectory.
-    After ONE non-lazy host unmount the three slave copies are gone with it. The private
-    copy and its subdirectory bind remain and still read the checkout: that is residual A,
-    which unit-proof removal accepts and the user guide states (there is no namespace
-    pass to refuse it). The sentinel is unchanged."""
+def _require_twin_namespaces() -> None:
+    """The twins' one named capability skip: only "unshare -Urmpf true" failing with
+    EPERM, ENOSYS or EINVAL (or no unshare(1) at all) skips, naming the capability and
+    the OS error. Any other probe failure fails."""
 
     import shutil
 
@@ -3560,6 +3556,21 @@ def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_is
             pytest.skip(f"capability missing: unprivileged user+mount+PID namespaces "
                         f"({' '.join(_TWIN_UNSHARE)} true: {reason})")
         pytest.fail(f"unshare probe failed unexpectedly (rc {probe.returncode}): {reason}")
+
+
+def test_real_kernel_slave_copies_go_with_the_host_unmount_and_a_private_copy_is_residual_a(
+    tmp_path: Path,
+) -> None:
+    """The real kernel (unprivileged user + mount + PID namespaces, a fresh /proc):
+    four namespaces hold copies of a slot-like bind -- slave created before it (the copy
+    arrives by propagation), slave cloned after it, a nested user namespace (locked
+    copies, as rootless podman's pause) and a PRIVATE one that also binds a subdirectory.
+    After ONE non-lazy host unmount the three slave copies are gone with it. The private
+    copy and its subdirectory bind remain and still read the checkout: that is residual A,
+    which unit-proof removal accepts and the user guide states (there is no namespace
+    pass to refuse it). The sentinel is unchanged."""
+
+    _require_twin_namespaces()
     run = subprocess.run(
         _TWIN_UNSHARE + [sys.executable, "-I", "-c", _NS_TWIN, str(tmp_path / "ns")],
         capture_output=True, text=True, timeout=300, check=False,
@@ -3582,55 +3593,277 @@ def test_real_kernel_twin_timeout_takes_down_the_whole_namespace_tree(tmp_path: 
     waiting fixture (the same unshare invocation; its namespace init forks two waiters
     and waits forever) hits a timeout (Popen.wait(timeout=1)), and its wrapper is then
     killed exactly as subprocess.run kills it on a timeout (kill + wait); every recorded
-    descendant -- found on the host by its unique command line -- must then be gone. Same named capability skip as the twin; anything else fails. Named residual: a
+    descendant -- found on the host by its unique command line -- must then be gone.
+    Same named capability skip as the twin; anything else fails. Named residual: a
     task in uninterruptible sleep outlives SIGKILL until its kernel call returns; the
     waiters here are interruptible, and a residual of that kind would FAIL this test,
     never skip it."""
 
-    import shutil
-
-    if shutil.which("unshare") is None:
-        pytest.skip("capability missing: the unshare(1) program is not installed")
-    probe = subprocess.run(_TWIN_UNSHARE + ["true"], capture_output=True, text=True,
-                           timeout=60, check=False)
-    if probe.returncode != 0:
-        reason = probe.stderr.strip()
-        if any(text in reason for text in ("Operation not permitted", "Function not implemented",
-                                           "Invalid argument")):
-            pytest.skip(f"capability missing: unprivileged user+mount+PID namespaces "
-                        f"({' '.join(_TWIN_UNSHARE)} true: {reason})")
-        pytest.fail(f"unshare probe failed unexpectedly (rc {probe.returncode}): {reason}")
+    _require_twin_namespaces()
+    _require_pidfds()
     marker = f"3600.{os.getpid() % 100000}{time.monotonic_ns() % 1000}"
     ready = tmp_path / "ready"
     script = (f'sleep {marker} & sleep {marker} & touch "{ready}"; wait')
-    waiters: list[int] = []
+    waiters = _FixtureWaiters()
     process = subprocess.Popen(_TWIN_UNSHARE + ["sh", "-c", script])
     try:
         _assert_the_namespace_tree_dies_with_its_wrapper(process, ready, marker, waiters)
     finally:
         # A regression (the containment flag removed) fails the assertion above and
-        # would leave the fixture's own waiters alive: end exactly those, by their
-        # recorded literal pids (the seat's P3 on afe932e9).
-        for pid in waiters:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
+        # would leave the fixture's own waiters alive. They are ended ONLY through the
+        # pidfds taken while they were known fixture members (the seat's P2 on
+        # 4c847caa): a waiter already proved gone is not signalled at all, and the
+        # pidfd of one that exited reaches nobody, even if its pid number was reused.
+        waiters.kill_unproven()
+        waiters.close()
 
 
 def _assert_the_namespace_tree_dies_with_its_wrapper(
-    process: subprocess.Popen[bytes], ready: Path, marker: str, waiters: list[int]
+    process: subprocess.Popen[bytes], ready: Path, marker: str, waiters: _FixtureWaiters
 ) -> None:
+    argv = ["sleep", marker]
     try:
         deadline = time.monotonic() + 60
-        while not ready.exists():
+        found = _processes_running(argv)
+        while not ready.exists() or len(found) < 2:
             assert process.poll() is None, f"the fixture exited early: {process.returncode}"
-            assert time.monotonic() < deadline, "the waiting fixture was not ready within 60s"
+            assert time.monotonic() < deadline, f"the waiting fixture was not ready within 60s: {found}"
             time.sleep(0.05)
-        waiters.extend(_processes_running(["sleep", marker]))
-        assert len(waiters) == 2, waiters  # the recorded descendants, by host pid
+            found = _processes_running(argv)
+        assert len(found) == 2, found  # the recorded descendants, by host pid
+        for pid in found:  # handles taken while the wrapper and its init still run
+            waiters.adopt(pid, argv)
         with pytest.raises(subprocess.TimeoutExpired):
             process.wait(timeout=1)  # it waits forever: the timeout path
     finally:
         process.kill()  # what subprocess.run does to the wrapper on its timeout
         process.wait(timeout=60)
-    assert all(_wait_gone(pid) for pid in waiters), [p for p in waiters if not _wait_gone(p, 0.1)]
-    assert _processes_running(["sleep", marker]) == []
+    alive = [pid for pid in waiters.pids() if not waiters.wait_gone(pid, 30.0)]
+    assert alive == [], alive
+    assert _processes_running(argv) == []
+
+
+# --------------------------- fixture process handles that cannot reach a replacement (P2, 4c847caa)
+
+
+class _FixtureWaiters:
+    """Handles on a fixture's own processes that can never reach another process.
+
+    Each handle is a pidfd, taken while the process is a known fixture member and
+    verified after it is taken: the command line read through ``/proc/PID`` must be
+    the fixture's, and a null signal through the pidfd must still find the process
+    alive AFTER that read, so the pid named the pidfd's own process during the read.
+    Cleanup signals ONLY through these pidfds. The kernel answers ESRCH for the pidfd
+    of a process that has exited and delivers to nobody, even when the pid number now
+    names a different process. There is no numeric-pid fallback, and a process already
+    proved gone (its pidfd polled readable) is not signalled at all. (Self-contained:
+    the real pid-reuse test runs this class's source inside a PID namespace.)"""
+
+    def __init__(self) -> None:
+        self._fds: dict[int, int] = {}
+        self.gone: set[int] = set()
+
+    def pids(self) -> list[int]:
+        return list(self._fds)
+
+    def adopt(self, pid: int, argv: list[str]) -> None:
+        fd = os.pidfd_open(pid)
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                seen = handle.read().rstrip(b"\0").split(b"\0")
+            signal.pidfd_send_signal(fd, 0)  # still alive after the read: same process
+        except BaseException:
+            os.close(fd)
+            raise
+        if seen != [part.encode() for part in argv]:
+            os.close(fd)
+            raise AssertionError(f"pid {pid} is not the fixture's {argv}: {seen!r}")
+        self._fds[pid] = fd
+
+    def wait_gone(self, pid: int, seconds: float) -> bool:
+        poller = select.poll()
+        poller.register(self._fds[pid], select.POLLIN)
+        if poller.poll(int(seconds * 1000)):
+            self.gone.add(pid)
+            return True
+        return False
+
+    def kill_unproven(self, sig: int = signal.SIGKILL) -> list[int]:
+        signalled: list[int] = []
+        for pid, fd in self._fds.items():
+            if pid in self.gone:
+                continue
+            try:
+                signal.pidfd_send_signal(fd, sig)
+            except ProcessLookupError:
+                self.gone.add(pid)  # it exited: the kernel signalled nobody
+                continue
+            signalled.append(pid)
+        return signalled
+
+    def close(self) -> None:
+        for fd in self._fds.values():
+            os.close(fd)
+        self._fds.clear()
+
+
+def _require_pidfds() -> None:
+    """The fixture handles' named capability: pidfds (Linux 5.3). Without them the test
+    SKIPS before any fixture starts; it never falls back to numeric pids."""
+
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        pytest.skip("capability missing: pidfds (os.pidfd_open, signal.pidfd_send_signal)")
+    try:
+        os.close(os.pidfd_open(os.getpid()))
+    except OSError as exc:
+        if exc.errno == errno.ENOSYS:
+            pytest.skip(f"capability missing: pidfd_open(2) ({exc})")
+        raise
+
+
+def _stopped_not_killed(pid: int) -> bool:
+    """True when ``pid`` (our unreaped child) stops on OUR SIGSTOP: it had received no
+    SIGKILL before it. A SIGKILL sent earlier -- by a cleanup -- would have ended it, and
+    SIGSTOP cannot be ignored, so this needs no clock."""
+
+    os.kill(pid, signal.SIGSTOP)
+    _, status = os.waitpid(pid, os.WUNTRACED)
+    return os.WIFSTOPPED(status)
+
+
+def test_fixture_waiters_never_signal_a_gone_or_replaced_waiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The seat's P2 on 4c847caa, on the host: a waiter that exited and was reaped (its
+    pid free for reuse) and a waiter proved gone are adopted fixture members; a
+    replacement with the very same command line then runs. Cleanup signals nobody: it
+    makes no numeric-pid call at all (os.kill and os.killpg are traps), skips the proved
+    waiter without a call, and its one pidfd signal, to the reaped waiter, reaches no
+    process (ESRCH). The replacement then stops on our own SIGSTOP, which proves it got
+    no SIGKILL. A process that is not the fixture's is refused a handle."""
+
+    _require_pidfds()
+    marker = f"3600.{os.getpid() % 100000}{time.monotonic_ns() % 1000}7"
+    argv = ["sleep", marker]
+    waiters = _FixtureWaiters()
+    started: list[subprocess.Popen[bytes]] = []
+    try:
+        reaped = subprocess.Popen(argv)
+        started.append(reaped)
+        proved = subprocess.Popen(argv)
+        started.append(proved)
+        waiters.adopt(reaped.pid, argv)
+        waiters.adopt(proved.pid, argv)
+        reaped.kill()
+        reaped.wait(timeout=60)  # reaped: its pid may now be given to anyone
+        proved.kill()
+        assert waiters.wait_gone(proved.pid, 60.0)
+        proved.wait(timeout=60)
+        replacement = subprocess.Popen(argv)  # looks exactly like a reused waiter
+        started.append(replacement)
+        with pytest.raises(AssertionError, match="is not the fixture's"):
+            waiters.adopt(replacement.pid, ["sleep", f"{marker}9"])
+        assert sorted(waiters.pids()) == sorted([reaped.pid, proved.pid])
+        tried: list[int] = []
+        real_send = signal.pidfd_send_signal
+
+        def numeric(*_args: object) -> None:
+            raise AssertionError("cleanup signalled a numeric pid")
+
+        def spy(fd: int, sig: int, *rest: object) -> None:
+            tried.append(fd)
+            real_send(fd, sig)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "kill", numeric)
+            patch.setattr(os, "killpg", numeric)
+            patch.setattr(signal, "pidfd_send_signal", spy)
+            assert waiters.kill_unproven() == []  # nothing was signalled
+        assert len(tried) == 1  # only the reaped waiter's pidfd, which answered ESRCH
+        assert waiters.gone == {reaped.pid, proved.pid}
+        assert _stopped_not_killed(replacement.pid)
+    finally:
+        waiters.close()
+        for child in started:  # our own unreaped children: their pids cannot be reused
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=60)
+
+
+_PID_REUSE = r"""
+import ctypes, json, os, select, signal, struct, sys, time
+CLASS_SOURCE
+libc = ctypes.CDLL(None, use_errno=True)
+
+def spawn(argv, pid=0):
+    # clone3(2) with set_tid: the new process gets exactly ``pid`` in this PID
+    # namespace (we hold CAP_SYS_ADMIN in the user namespace that owns it).
+    tids = (ctypes.c_int * 1)(pid)
+    raw = struct.pack("=11Q", 0, 0, 0, 0, int(signal.SIGCHLD), 0, 0, 0,
+                      ctypes.addressof(tids) if pid else 0, 1 if pid else 0, 0)
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    child = libc.syscall(435, buf, ctypes.c_size_t(len(raw)))
+    if child == 0:
+        try:
+            os.execvp(argv[0], argv)
+        finally:
+            os._exit(127)
+    if child < 0:
+        raise OSError(ctypes.get_errno(), "clone3")
+    return child
+
+def wait_exec(pid, argv):
+    # A clone3 child runs our code until its exec; adopt() rightly refuses it
+    # before then, so wait (event-polled, generous bound) for the exec.
+    want = [part.encode() for part in argv]
+    deadline = time.monotonic() + 60
+    while True:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            if handle.read().rstrip(b"\0").split(b"\0") == want:
+                return
+        if time.monotonic() > deadline:
+            raise SystemExit(f"process {pid} did not exec {argv} within 60s")
+        time.sleep(0.01)
+
+argv = ["sleep", sys.argv[1]]
+waiters = _FixtureWaiters()
+first = spawn(argv)
+wait_exec(first, argv)
+waiters.adopt(first, argv)
+os.kill(first, signal.SIGKILL)
+os.waitpid(first, 0)                  # reaped: its pid is free
+second = spawn(argv, pid=first)       # a NEW process with the same pid and command line
+wait_exec(second, argv)
+signalled = waiters.kill_unproven()
+os.kill(second, signal.SIGSTOP)
+_, status = os.waitpid(second, os.WUNTRACED)
+stopped = os.WIFSTOPPED(status)
+os.kill(second, signal.SIGKILL)
+os.waitpid(second, 0)
+waiters.close()
+print(json.dumps({"first": first, "second": second, "signalled": signalled,
+                  "gone": sorted(waiters.gone), "stopped": stopped}))
+"""
+
+
+def test_real_kernel_a_reused_pid_receives_no_cleanup_signal() -> None:
+    """The seat's P2 on 4c847caa, with a REAL pid reuse: in a fresh user + PID
+    namespace a waiter is adopted, killed and reaped, and a new process is created with
+    the SAME pid and the same command line (clone3 set_tid). The cleanup, run from the
+    class's own source, signals nobody (its pidfd answers ESRCH), and the replacement
+    then stops on our SIGSTOP: it received no SIGKILL. Same named capability skip as
+    the twin; a clone3 without set_tid support (ENOSYS) is not expected on a supported
+    kernel and fails."""
+
+    _require_twin_namespaces()
+    _require_pidfds()
+    marker = f"3600.{os.getpid() % 100000}{time.monotonic_ns() % 1000}5"
+    script = _PID_REUSE.replace("CLASS_SOURCE", inspect.getsource(_FixtureWaiters))
+    run = subprocess.run(_TWIN_UNSHARE + [sys.executable, "-I", "-c", script, marker],
+                         capture_output=True, text=True, timeout=120, check=False)
+    assert run.returncode == 0, run.stderr[-4000:]
+    data = cast("dict[str, object]", json.loads(run.stdout.strip().splitlines()[-1]))
+    assert data["second"] == data["first"]  # the pid really was reused
+    assert data["signalled"] == []  # the cleanup reached nobody
+    assert data["gone"] == [data["first"]]  # it knows the adopted waiter exited
+    assert data["stopped"] is True  # the replacement got no SIGKILL
