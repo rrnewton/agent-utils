@@ -22157,7 +22157,12 @@ def test_recover_clears_leftover_registration_only_in_second_repo(
 ) -> None:
     # Review (5): the subvolume is gone and the recorded repository
     # no longer lists the checkout; a locked-own leftover only in the
-    # second repository is still cleared by recover.
+    # second repository no longer blocks recover.
+    # #2392 (the lead's D3/C10, slice commit 1b7eea6f; a stated goalpost
+    # change): a resumed validate removal whose files are gone runs no
+    # repository-wide `git worktree prune`. recover still drops wrkslots'
+    # own lock on that leftover, but the registration itself stays, is
+    # reported registration-pending, and is left to Git's own prune policy.
     project, fenced, foreign, fenced_checkout = (
         _fenced_validate_with_foreign_registration(
             tmp_path, wrkslots.WORKTREES_IMAGE_LOCK_REASON
@@ -22170,7 +22175,11 @@ def test_recover_clears_leftover_registration_only_in_second_repo(
     recovered = _recover_command(project)
     assert recovered.returncode == 0, recovered.stderr
     listed = git(foreign, "worktree", "list", "--porcelain").stdout
-    assert str(fenced_checkout) not in listed
+    assert f"worktree {fenced_checkout}\n" in listed  # kept, not pruned
+    entry = listed.split(f"worktree {fenced_checkout}\n", 1)[1].split("\n\n", 1)[0]
+    assert "locked" not in entry, entry  # wrkslots' own lock was dropped
+    assert not (foreign / ".git" / "worktrees" / "foreign1" / "locked").exists()
+    assert f"registration-pending: {foreign} {fenced_checkout}" in recovered.stderr
     assert [row["slot"] for row in active_slots(project) if isinstance(row, dict)] == ["holder"]
 
 
