@@ -8,7 +8,7 @@ labels:
 - agentctl
 - testing
 created_at: 2026-11-21T12:45:00-05:00
-updated_at: 2026-11-28T18:38:00-05:00
+updated_at: 2026-11-28T19:17:00-05:00
 ---
 
 # Description
@@ -151,6 +151,7 @@ The holder scan's 600 s timeouts in the two image unmount tests are the #2372 su
 - **Page one-offs (2026-11-28), from cl-flaketriage's runs for #2525 and #2526 on main 981f2ec9's page. Each seen once there and in no kept gate log; no number.** Read from that lane's scratch logs.
   - `vibe-talk.shots.screenshots-phones`, state '48e-bookmark-popover-keyboard-open': the walk into it timed out (`Page.wait_for_function: Timeout 15000ms exceeded`) in 1 of 4 full phones runs, load1 181 to 251 (run r1, phones-2). Cause not established.
   - `vibe-talk.check.read-pause-reply-browser`, "react-agent-412: jump, playing: the chip dropped 1 time(s) through a step's wait": 1 of 12 runs four at a time, load1 306 (run r4, rp-b3-1). Cause not established.
+  - `vibe-talk.shots.screenshots-phones`, android-412 state '154-label-longpress-picker': the walk failed at the long-press act's `scroll_into_view_if_needed` on the channel's last row, with "Element is not attached to the DOM". This was right after the glossary-channel switch, in the #2494 re-gate: gate 1795905931500938120-3b106c8b, step log `vibe-talk.shots.screenshots-phones.log`, load1 272-286. Not reproduced in 54 runs with or without the direct interpreter (24 + 24 in batches of 8, 3 + 3 under a 20 per cent CPU quota) or in 4 full phones runs. Likely the row re-rendered between locate and scroll; not established.
 - **Related.**
   - Two `test_worktrees_image` busy-holder tests hit the 600 s per-test timeout inside `scan_mount_holders` on another gate. #2372's test fix (906b54fc) gives them a fixture proc root, and its production change (#2372 50a174b4, pending) parses each distinct mount table once.
   - Outside #2065, noted for #2382's audit annex: `cross.herdr-run.differential`, `rust.merge-queue.test` and `vibe-talk.check.documents-browser` were red in the discovery gate.
