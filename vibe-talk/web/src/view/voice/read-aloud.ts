@@ -2586,6 +2586,82 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   }
 
   /** Light the sentence being said in the block being read, and look again shortly. */
+  /**
+   * The rows drawn for read `id`'s `segment`, the rows the reader can see first, each with the sentences
+   * it cuts the segment's block into. `#540 read-aloud-desktop`: in every row drawn for the read (the
+   * thread list's, the right column's), not only the left column's list; a row drawn from part of the
+   * message (a split card's rest) may cut it into other sentences. Shared by `showReadingSentence` and
+   * `relightHeldSentence` (`#2534`), so a held light is found again exactly as it was lit.
+   */
+  function litRowsFor(id: string, segment: SpeechSegment) {
+    return readingRowsOf(id)
+      .sort((one, other) => Number(rowSeen(other)) - Number(rowSeen(one))).map((row) => {
+      const drawn = preparedBlocksOf(row, segment.part);
+      const block = drawn ? drawn[segment.block!]! : null;
+      // `#486 read-aloud-pieces`. A piece of the block lights its own sentences, or itself whole when it
+      // is one; where the page cuts the block otherwise, every sentence of the block. `#847
+      // read-aloud-table-rows`: a table's piece is a row, whose sentences are its cells.
+      const cells = block ? tableRowCells(block) : null;
+      // A table whose rows the page cannot match lights nothing inside it: no run of its words cut as prose,
+      // and not its sentences, which run across every row while the voice says one.
+      const table = block !== null && block !== undefined && block.kind === "table";
+      const piece = block && !table ? readPieceOf(block) : null;
+      const sentences = cells || (table ? [] : block ? sentencesOf(block.element, piece) : []);
+      return block ? { piece, row: cells !== null, sentences } : null;
+    }).filter((one) => one !== null && one!.sentences.length > 0);
+  }
+
+  /**
+   * `#2534 read-pause-held-sentence-moves`. A held read's light is set once, at the pause:
+   * `holdReadingSentence` stops the sentence timer, so `showReadingSentence` (which lights a row
+   * drawn again) does not run while the read is held. A render that takes the held row out of the
+   * list and puts it back, or draws it again (a reply box opening, a Send, a poll), collapses the
+   * light's live Range, and the held sentence went dark until Resume (owner-visible: pause, reply,
+   * and the light is gone). While a read is held this watches the page and, after each change, lights
+   * the held sentence again where its Range has collapsed or left the document: the same words, found
+   * in the row as drawn now, never a sentence further on, and no scroll (`#2527`). Nothing is lit
+   * where nothing is held; the watch ends itself once the hold has.
+   */
+  let heldLightWatch: MutationObserver | null = null;
+
+  function watchHeldLight(): void {
+    if (typeof MutationObserver !== "function" || typeof document === "undefined" || !document.body) return;
+    if (heldLightWatch === null) heldLightWatch = new MutationObserver(() => relightHeldSentence());
+    heldLightWatch.observe(document.body, { childList: true, subtree: true });
+  }
+
+  function relightHeldSentence(): void {
+    const playing = nowPlaying;
+    const held = heldSentence;
+    if (playing === null || !playing.paused || held === null) {
+      if (heldLightWatch !== null) heldLightWatch.disconnect();
+      return;
+    }
+    if (!sentenceHighlightSupported() || litSentence === "" || held.text === "") return;
+    const range = litSentenceRange;
+    if (range && !range.collapsed && range.startContainer.isConnected && range.endContainer.isConnected) return;
+    const segment = playing.segments ? playing.segments[playing.segment || 0] : null;
+    if (!segment || segment.block === null) return;
+    const rows = litRowsFor(playing.id, segment);
+    const ranges: Range[] = [];
+    for (const one of rows) {
+      for (const sentence of one!.sentences) {
+        const candidate = document.createRange();
+        candidate.setStart(sentence.from[0]!, sentence.from[1]!);
+        candidate.setEnd(sentence.to[0]!, sentence.to[1]!);
+        if (wordsOf(candidate.toString()) === held.text) {
+          ranges.push(candidate);
+          break;
+        }
+      }
+    }
+    if (ranges.length === 0) return;
+    CSS.highlights.set(SENTENCE_HIGHLIGHT, new Highlight(...ranges));
+    litSentenceNodes = rows.map((one) => one!.sentences[0]!.from[0]!);
+    litSentenceRange = ranges[0]!;
+    litSentenceText = wordsOf(ranges[0]!.toString());
+  }
+
   function showReadingSentence() {
     if (!sentenceHighlightSupported()) return;
     if (sentenceTimer !== null) clearTimeout(sentenceTimer);
@@ -2605,21 +2681,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // not only the left column's list: the same sentence of the same block in each.
     // The rows the reader can see first: the sentence is timed from the first, and a row drawn from
     // part of the message (a split card's rest) may cut it into other sentences.
-    const lit = segment && segment.block !== null ? readingRowsOf(playing.id)
-      .sort((one, other) => Number(rowSeen(other)) - Number(rowSeen(one))).map((row) => {
-      const drawn = preparedBlocksOf(row, segment.part);
-      const block = drawn ? drawn[segment.block!]! : null;
-      // `#486 read-aloud-pieces`. A piece of the block lights its own sentences, or itself whole when it
-      // is one; where the page cuts the block otherwise, every sentence of the block. `#847
-      // read-aloud-table-rows`: a table's piece is a row, whose sentences are its cells.
-      const cells = block ? tableRowCells(block) : null;
-      // A table whose rows the page cannot match lights nothing inside it: no run of its words cut as prose,
-      // and not its sentences, which run across every row while the voice says one.
-      const table = block !== null && block !== undefined && block.kind === "table";
-      const piece = block && !table ? readPieceOf(block) : null;
-      const sentences = cells || (table ? [] : block ? sentencesOf(block.element, piece) : []);
-      return block ? { piece, row: cells !== null, sentences } : null;
-    }).filter((one) => one !== null && one!.sentences.length > 0) : [];
+    const lit = segment && segment.block !== null ? litRowsFor(playing.id, segment) : [];
     const timeline = player && typeof player.timeline === "function" ? player.timeline() : null;
     const piece = lit.length > 0 ? lit[0]!.piece : null;
     const row = lit.length > 0 && lit[0]!.row;
@@ -2747,6 +2809,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     sentenceTimer = null;
     heldSentence = heard ? heard.held : null;
     heldAnchor = heard ? heard.anchor : null;
+    // `#2534`: a render while held must not put the held light out.
+    if (heldSentence !== null && litSentence !== "") watchHeldLight();
   }
 
   /**
@@ -3825,6 +3889,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // `#821 voice-page-read-aloud-react`. Carried on: nothing is held, and the light goes on with the read.
     heldSentence = null;
     heldAnchor = null;
+    if (heldLightWatch !== null) heldLightWatch.disconnect();
     // What it was held on has gone (see `heldReadStale`): read the held block again instead of
     // resuming onto a dead URL or a closed context and failing the whole read. A transport that
     // repairs itself (the device voice re-speaks its held chunk) is left to it.
