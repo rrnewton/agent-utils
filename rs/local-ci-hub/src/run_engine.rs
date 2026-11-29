@@ -352,8 +352,12 @@ pub fn liveness(runs_dir: &Path, handle: &RunHandle) -> &'static str {
 
 /// (live runs, cleanup-pending runs) over the retained handles.
 /// A non-terminal handle counts as live only while its claim or
-/// life lock is held by the executing process.
-fn count_runs(layout: &Layout) -> (u32, u32) {
+/// life lock is held by the executing process. The run being
+/// admitted excludes itself by id: it already holds its claim
+/// lock when admission counts, and must not consume its own
+/// slot (probing its own lock from this process would also be
+/// at the mercy of same-process flock conversion semantics).
+fn count_runs(layout: &Layout, exclude_run_id: Option<&str>) -> (u32, u32) {
     let (mut live, mut pending) = (0u32, 0u32);
     let Ok(entries) = std::fs::read_dir(&layout.runs) else {
         return (0, 0);
@@ -369,6 +373,9 @@ fn count_runs(layout: &Layout) -> (u32, u32) {
         let Ok(handle) = serde_json::from_str::<RunHandle>(&text) else {
             continue;
         };
+        if exclude_run_id == Some(handle.run_id.as_str()) {
+            continue;
+        }
         if handle.cleanup == CleanupState::Pending {
             pending += 1;
         }
@@ -1533,7 +1540,7 @@ pub fn execute(
     admission_file
         .lock_exclusive()
         .map_err(|e| format!("admission lock: {e}"))?;
-    let (live, pending) = count_runs(&layout);
+    let (live, pending) = count_runs(&layout, Some(&run_id));
     if live >= project.admission_slots {
         return no_row_finish(
             &layout,
