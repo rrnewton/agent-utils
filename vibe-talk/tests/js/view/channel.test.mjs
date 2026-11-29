@@ -5454,16 +5454,17 @@ test("`#2425 vibe-talk-search-date-filter`: the dates a query's text stands on, 
 
 /** `#2545`: a scroll keeper over a fake list whose input events a test fires by hand: `fire(type,
  * target, key)` on the list (keys on the document, where the keeper hears them), `settle()` for the
- * document's `scrollend` of the list. `fakeArea()` makes another list, for a column swap. */
-function handKeeper() {
+ * document's `scrollend` of the list. `fakeArea()` makes another list, for a column swap. `shared`
+ * (another keeper's `{ doc, documentListeners }`) puts this one on the same document: a second column. */
+function handKeeper(shared = null) {
   const { createScrollKeeping } = CHANNEL_VIEW;
   const listeners = {};
-  const documentListeners = {};
+  const documentListeners = shared ? shared.documentListeners : {};
   let top = 300;
   const row = (id, at) => ({ id, parentNode: {}, getAttribute: () => null, getBoundingClientRect: () => ({ top: at, bottom: at + 40 }) });
   const rows = [row("a", -80), row("b", -40), row("c", 0), row("d", 40)];
   const log = { id: "discord-log", children: rows };
-  const doc = {
+  const doc = shared ? shared.doc : {
     body: { tagName: "BODY" }, documentElement: { tagName: "HTML" },
     addEventListener: (type, fn) => { (documentListeners[type] ||= []).push(fn); },
     removeEventListener: (type, fn) => { documentListeners[type] = (documentListeners[type] || []).filter((one) => one !== fn); },
@@ -5744,6 +5745,42 @@ test("`#2545 keys-on-body`: a scroll key with focus on the body (a click on blan
     area.scrollTop += 30;
     fire("scroll");
     assert.equal(keep.inputStamp(), pressed, "a key on a header button counted as the reader scrolling the list");
+  });
+});
+
+test("`#2545 two-columns`: with focus on the body, a scroll key reaches every column's keeper, but it is the reader's input only on the list it scrolls: the other column records none, and its hand ends after the quiet frames", () => {
+  withNoScrollEnd(({ keep, area, doc, documentListeners, fire, now, frame }) => {
+    const right = handKeeper({ doc, documentListeners });
+    right.keep.captureScroll();
+    assert.equal((documentListeners.keydown || []).length, 2, "each column's keeper hears keys on the one document");
+    const leftWas = keep.inputStamp();
+    const rightWas = right.keep.inputStamp();
+    fire("keydown", doc.body, "PageDown");
+    now.at += 10;
+    area.scrollTop += 600;
+    fire("scroll");
+    assert.ok(keep.inputStamp() > leftWas, "PageDown with focus on the body did not count as the reader's on the list it scrolled");
+    assert.equal(right.keep.inputStamp(), rightWas,
+      "PageDown with focus on the body, which scrolled only the left list, stamped the reader's input on the right column's keeper");
+    frame();
+    frame();
+    frame();
+    now.at += 10;
+    right.area.scrollTop += 80;
+    right.fire("scroll");
+    assert.equal(right.keep.inputStamp(), rightWas, "the right column's hand outlived the quiet frames: a page scroll there counted as the reader's");
+  });
+});
+
+test("`#2545 key-then-write`: a keeper write between a scroll key with focus on the body and the scroll it causes does not take that scroll from the reader", () => {
+  withNoScrollEnd(({ keep, area, doc, fire, now }) => {
+    fire("keydown", doc.body, "PageDown");
+    const mark = keep.captureScroll();
+    keep.nudge(area, 20);
+    now.at += 10;
+    area.scrollTop += 600;
+    fire("scroll");
+    assert.ok(keep.userMovedSince(mark), "a keeper write before the key's scroll arrived made that scroll the page's");
   });
 });
 
