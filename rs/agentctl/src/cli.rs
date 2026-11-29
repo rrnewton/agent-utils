@@ -2511,12 +2511,12 @@ enum ChatCommand {
     Help(ChatHelp),
     /// Print one thread's retained messages as quoted text, oldest first, without writes
     #[command(
-        after_help = "Examples:\n  agentctl chat thread 007\n  agentctl chat thread --bridge-state ~/.local/state/agentctl/chat \\\n    --thread spaces/example/threads/one --last 20\n\nWith a reply ID it prints the thread of the request that gave it, finding the bridge as\n`chat reply` does. A request prompt for a reply in an existing thread prints this command, with\nthe reply ID when agents find the bridge by caller lookup, else with the service's own\nexecutable, its exact state directory, and the thread. The output lists the thread's retained requests and the replies captured\nfor them, each with its UTC time and age. It drops the line breaks at the end of each request or\nreply and prefixes every line of message text with `> `, or an empty line with `>` alone.\nThe bridge retains only requests it admitted from allowed senders that have not been retired, so\nthe provider's own thread remains the complete record. It reads under the shared state lock\nand never writes state or contacts Herdr, a helper, or a provider."
+        after_help = "Examples:\n  agentctl chat thread 007\n  agentctl chat thread --bridge-state ~/.local/state/agentctl/chat \\\n    --thread spaces/example/threads/one --last 20\n\nWith a reply ID it prints the thread of the request that gave it, finding the bridge as\n`chat reply` does. A request prompt for a reply in an existing thread prints this command, with\nthe reply ID when agents find the bridge by caller lookup, else with the service's own\nexecutable, its exact state directory, and the thread. The output lists the thread's retained requests and the replies captured\nfor them, each with its UTC time and age. It drops the line breaks at the end of each request or\nreply and prefixes every line of message text with `> `, or an empty line with `>` alone.\nThe bridge retains only requests it admitted from allowed senders that have not been retired, so\nthe provider's own thread remains the complete record. For a request that was retired it prints\nthat the request was retired and when, and exits 69. It reads under the shared state lock\nand never writes state or contacts Herdr, a helper, or a provider."
     )]
     Thread(ChatThread),
     /// List the replies the bridge holds, newest first: what was sent, when, and as which message
     #[command(
-        after_help = "Examples:\n  agentctl chat sent 007\n  agentctl chat sent\n  agentctl chat sent --bridge-state ~/.local/state/agentctl/chat --request <KEY> --json\n\nWith a reply ID it lists that request's replies. Without --bridge-state or --bridge it finds the\nbridge as `chat reply` does.\n\nEach reply shows when it was sent (or captured, while unsent, or for a record kept before send\ntimes were recorded, which it says) in UTC and how long ago, its\nnumber within its request, the request key, the chat message and thread it answers, and its\noutcome: `sent as <provider message ID>` once the chat provider accepted it, `captured, not yet\nsent`, or `send in progress or outcome unknown`, which the service retries with the same\noperation ID so it is never posted twice. The first 300 characters of each reply follow, every\nline prefixed with `> `. --json prints one document (schema agentctl-chat-sent/v1) with the\nsame fields, times as Unix milliseconds, and each reply's whole text.\n\nThe bridge holds only the replies of requests that are not retired, so the chat thread itself\nis the complete record. It reads under the shared state lock and never writes state or\ncontacts Herdr, a helper, or a provider."
+        after_help = "Examples:\n  agentctl chat sent 007\n  agentctl chat sent\n  agentctl chat sent --bridge-state ~/.local/state/agentctl/chat --request <KEY> --json\n\nWith a reply ID it lists that request's replies. Without --bridge-state or --bridge it finds the\nbridge as `chat reply` does.\n\nEach reply shows when it was sent (or captured, while unsent, or for a record kept before send\ntimes were recorded, which it says) in UTC and how long ago, its\nnumber within its request, the request key, the chat message and thread it answers, and its\noutcome: `sent as <provider message ID>` once the chat provider accepted it, `captured, not yet\nsent`, or `send in progress or outcome unknown`, which the service retries with the same\noperation ID so it is never posted twice. The first 300 characters of each reply follow, every\nline prefixed with `> `. --json prints one document (schema agentctl-chat-sent/v1) with the\nsame fields, times as Unix milliseconds, and each reply's whole text.\n\nThe bridge holds only the replies of requests that are not retired, so the chat thread itself\nis the complete record. For a request that was retired it prints that the request was retired\nand when, and exits 69. It reads under the shared state lock and never writes state or\ncontacts Herdr, a helper, or a provider."
     )]
     Sent(ChatSent),
     /// List the replies a restarted bridge holds back as stale, or send or drop one
@@ -8168,9 +8168,22 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
             )?;
             let thread = match (value.thread, &resolved.request) {
                 (Some(thread), _) => thread,
-                (None, Some(key)) => crate::chat_runtime::BridgeState::inspect(&resolved.state)
-                    .and_then(|state| state.thread_of_request(key))
-                    .map_err(|error| Failure::Chat(error.into()))?,
+                (None, Some(key)) => {
+                    match crate::chat_runtime::BridgeState::inspect(&resolved.state)
+                        .and_then(|state| state.thread_of_request(key))
+                    {
+                        Ok(thread) => thread,
+                        // A retired request is a final answer, not a failure
+                        // to retry: name it and exit 69 (#2455).
+                        Err(
+                            error @ crate::chat_runtime::ChatRuntimeError::RequestRetired { .. },
+                        ) => {
+                            eprintln!("agentctl: {error}");
+                            return Ok(69);
+                        }
+                        Err(error) => return Err(Failure::Chat(error.into())),
+                    }
+                }
                 (None, None) => {
                     return Err(Failure::Usage(
                         "chat thread requires a reply ID or --thread".to_owned(),
@@ -8189,13 +8202,22 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 &value.target,
                 value.reply_id.as_deref(),
             )?;
-            let listing = crate::chat_service::sent_replies(
+            let listing = match crate::chat_service::sent_replies(
                 &resolved.state,
                 value.request.as_deref().or(resolved.request.as_deref()),
                 value.last,
                 value.json,
-            )
-            .map_err(Failure::Chat)?;
+            ) {
+                Ok(listing) => listing,
+                // As for `chat thread`: a retired request is final (#2455).
+                Err(crate::chat_service::ChatServiceError::Runtime(
+                    error @ crate::chat_runtime::ChatRuntimeError::RequestRetired { .. },
+                )) => {
+                    eprintln!("agentctl: {error}");
+                    return Ok(69);
+                }
+                Err(error) => return Err(Failure::Chat(error)),
+            };
             write_text(&listing).map_err(Failure::Output)?;
             Ok(0)
         }

@@ -527,6 +527,14 @@ pub enum ChatRuntimeError {
     /// Sender grants changed while a provider item was in flight. Nothing from that batch was
     /// admitted or acknowledged; subscribe again from the previous durable cursor.
     SenderScopeChanged,
+    /// The request was retired (#2455 chat-retired-request-message): its
+    /// record and replies were removed by design, and its tombstone keeps
+    /// only when that happened. Readers name this instead of surfacing the
+    /// missing record file as a raw I/O error.
+    RequestRetired {
+        /// When the request retired, in Unix milliseconds.
+        retired_at_millis: u64,
+    },
 }
 
 impl ChatRuntimeError {
@@ -552,6 +560,11 @@ impl fmt::Display for ChatRuntimeError {
             Self::SenderScopeChanged => {
                 formatter.write_str("sender grants changed during provider receive")
             }
+            Self::RequestRetired { retired_at_millis } => write!(
+                formatter,
+                "this request was retired on {}; its record is no longer held by this bridge, so read the thread in the chat provider for its text",
+                utc_timestamp(*retired_at_millis)
+            ),
         }
     }
 }
@@ -11703,6 +11716,17 @@ and running this, once per reply: {command}{sent}"
         let mut retained = 0_usize;
         {
             let _snapshot = self.lock_state_snapshot()?;
+            // A retired request holds no replies by design; say so by name
+            // instead of reporting an empty hold (#2455).
+            if let Some(wanted) = request {
+                if fs::symlink_metadata(self.request_path(wanted)).is_err() {
+                    if let Ok(Some(index)) = self.retired_key(wanted) {
+                        return Err(ChatRuntimeError::RequestRetired {
+                            retired_at_millis: index.retired_at_millis,
+                        });
+                    }
+                }
+            }
             for (path, key) in self.request_paths()? {
                 if request.is_some_and(|wanted| wanted != key) {
                     continue;
@@ -12841,7 +12865,25 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
     /// No retained request has this key, or its record cannot be read.
     pub fn thread_of_request(&self, key: &str) -> Result<String> {
         let _snapshot = self.lock_state_snapshot()?;
-        Ok(self.read_request(key)?.message.thread_id)
+        match self.read_request(key) {
+            Ok(record) => Ok(record.message.thread_id),
+            Err(error) => Err(self.retired_refusal(key, error)),
+        }
+    }
+
+    /// Name `error` as a retirement when `key`'s record is gone but its
+    /// tombstone remains (#2455); otherwise keep `error` as it was. Callers
+    /// must hold a state snapshot or lock, as `retired_key` reads state.
+    fn retired_refusal(&self, key: &str, error: ChatRuntimeError) -> ChatRuntimeError {
+        if !matches!(&error, ChatRuntimeError::Io(io) if io.kind() == io::ErrorKind::NotFound) {
+            return error;
+        }
+        match self.retired_key(key) {
+            Ok(Some(index)) => ChatRuntimeError::RequestRetired {
+                retired_at_millis: index.retired_at_millis,
+            },
+            _ => error,
+        }
     }
 
     /// The Slack permalink of `message`'s thread, built locally from the
@@ -13265,6 +13307,35 @@ form works anywhere:\n  {explicit}\n"
             let (record, _) = self.load_request_record(&path, &key)?;
             if record.reply_nonce == nonce {
                 return Ok(Some(key));
+            }
+        }
+        // A retired request's record is gone, but its tombstone keeps its
+        // reply nonce (#2455): resolving it lets the reader name the
+        // retirement instead of reporting the ID as unknown.
+        let tombstones = self.root.join("tombstones");
+        let entries = match fs::read_dir(&tombstones) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(ChatRuntimeError::Io(error)),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("key-") || !name.ends_with(".json") {
+                continue;
+            }
+            let index: RetiredRouteIndex =
+                match read_document(&entry.path(), MAX_REQUEST_RECORD_BYTES) {
+                    Ok(index) => index,
+                    Err(ChatRuntimeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+            index.validate()?;
+            if index.reply_nonce == nonce {
+                return Ok(Some(index.request_key));
             }
         }
         Ok(None)
