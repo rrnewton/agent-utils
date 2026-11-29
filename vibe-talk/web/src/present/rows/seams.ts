@@ -18,6 +18,12 @@ export interface SeamRow {
   readonly day: number | null;
   /** How many messages it stands for. */
   readonly count: number;
+  /**
+   * `#2502 search-unmatched-count-spans-cards`: a row that ends a hidden stretch and stands for none of its
+   * messages: a far search card, its seam, or an island's gap seam (what lies across it was never loaded
+   * between). While a filter chooses rows, no gap is counted across it and no line is wanted on it.
+   */
+  readonly barrier?: boolean;
 }
 
 /** A line: a day (`kind` "day") or an unmatched gap ("gap"), and its words. */
@@ -28,7 +34,7 @@ export interface Seam {
 
 /** The lines a list wants, by the index of the row each stands on. */
 export interface SeamPlan {
-  /** What each shown row that is not a run's member has above and below it. */
+  /** What each shown row that is not a run's member has above and below it (and, `#2502`, a barrier its stretch's line). */
   readonly wanted: Map<number, { above: Seam | null; below: Seam | null }>;
   /** What each collapsed run's line says of its days, by the index of its head ("" for nothing). */
   readonly runDays: Map<number, string>;
@@ -54,8 +60,42 @@ function seamPlan(rows: readonly SeamRow[], gaps: boolean, clock: DayClock): Sea
     const later = days.filter((day): day is number => day !== null && (said === null || day > said));
     return later.length ? { from: Math.min(...later), to: Math.max(...later) } : null;
   };
+  // `#2502`: the barrier the stretch now hidden began after, while no row has been shown since it.
+  let afterBarrier: number | null = null;
+  const lineOn = (at: number, below: boolean, seam: Seam): void => {
+    const lines = wanted.get(at) || { above: null, below: null };
+    if (below) lines.below = seam;
+    else lines.above = seam;
+    wanted.set(at, lines);
+  };
+  // The stretch hidden since the last row shown, or since a barrier, ends (at the barrier `endAt`, or at the end):
+  // its gap is a line saying only its own messages and days. It stands below the last row shown; with none on its
+  // side, right after the barrier it began after (liaison 1247), or, at the head of the list, above the barrier
+  // that ends it.
+  const closeStretch = (endAt: number | null): void => {
+    if (gaps && hidden > 0) {
+      const span = fresh(hiddenDays);
+      const gap: Seam = { kind: "gap", words: gapWords(hidden, span ? dayRangeWords(span.from, span.to, clock) : "") };
+      if (last !== null) lineOn(last, true, gap);
+      else if (afterBarrier !== null) lineOn(afterBarrier, true, gap);
+      else if (endAt !== null) lineOn(endAt, false, gap);
+      if (span) said = said === null ? span.to : Math.max(said, span.to);
+    }
+    hidden = 0;
+    hiddenDays = [];
+  };
   for (let at = 0; at < rows.length; at += 1) {
     const row = rows[at] as SeamRow;
+    // `#2502`: while a filter chooses rows, a barrier ends the stretch hidden before it, and the next stretch is
+    // counted from it: no line stands across it, and none below a row on its other side.
+    if (row.barrier) {
+      if (gaps) {
+        closeStretch(at);
+        last = null;
+        afterBarrier = at;
+      }
+      continue;
+    }
     // A row hidden in a collapsed run is said by its run's line.
     if (row.role === "member") continue;
     if (!row.shown) {
@@ -87,12 +127,9 @@ function seamPlan(rows: readonly SeamRow[], gaps: boolean, clock: DayClock): Sea
     hidden = 0;
     hiddenDays = [];
     last = at;
+    afterBarrier = null;
   }
-  if (last !== null && gaps && hidden > 0) {
-    const span = fresh(hiddenDays);
-    const lines = wanted.get(last);
-    if (lines) lines.below = { kind: "gap", words: gapWords(hidden, span ? dayRangeWords(span.from, span.to, clock) : "") };
-  }
+  closeStretch(null);
   return { wanted, runDays };
 }
 

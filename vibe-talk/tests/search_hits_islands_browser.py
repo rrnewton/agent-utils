@@ -114,8 +114,10 @@ TOUCHING_JS = """() => { const shown = (li) => li && !li.classList.contains('sea
 HELD_IDS_JS = "() => [...document.querySelectorAll('#discord-log > li[data-id]:not([data-server-hit])')].map((li) => li.getAttribute('data-id'))"
 TOP_JS = """(id) => document.querySelector(`#discord-log > li[data-id="${id}"]`).getBoundingClientRect().top"""
 CARDS_JS = "() => document.querySelectorAll('#discord-log > li[data-server-hit=\"card\"]').length"
+# The words of each standing far card's seam: its own line (`#2502`: the seam may also carry the line of the hidden
+# stretch after it, a gap line of its own).
 SEAMS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-hit-seam]')]
-  .filter((li) => !li.classList.contains('search-hidden')).map((li) => li.textContent.trim())"""
+  .filter((li) => !li.classList.contains('search-hidden')).map((li) => (li.querySelector('.island-gap-line')?.textContent || '').trim())"""
 
 
 class SearchIslandApi(IslandApi):
@@ -557,6 +559,131 @@ COVER_PICK_JS = """(y) => { const seams = [...document.querySelectorAll('#discor
 # `#2547`: the seam button of far card `id`, as [left, top, right, bottom], or null.
 SEAM_BOX_JS = """(id) => { const b = document.querySelector(`#discord-log > li[data-hit-seam='${id}'] button`); if (!b) return null;
   const r = b.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; }"""
+# `#2502` (liaison 1247): while a search stands, every hidden held message is said exactly once. The counts of the
+# "N unmatched messages" lines standing, plus the messages of the held rows shown, are the messages held.
+COUNTS_JS = """() => { const rows = [...document.querySelectorAll('#discord-log > li[data-id]')]
+    .filter((li) => !li.hasAttribute('data-server-hit') && !li.hasAttribute('data-card'));
+  const weight = (li) => Math.max(1, (li.getAttribute('data-ids') || '').split(/[\\s,]+/).filter(Boolean).length);
+  const held = rows.reduce((sum, li) => sum + weight(li), 0);
+  const shown = rows.filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0).reduce((sum, li) => sum + weight(li), 0);
+  let said = 0; let lines = 0; const misplaced = [];
+  const standsNext = (from, below) => { let one = below ? from.nextElementSibling : from.previousElementSibling;
+    while (one && !one.getClientRects().length) one = below ? one.nextElementSibling : one.previousElementSibling; return one; };
+  for (const line of document.querySelectorAll('#discord-log .row-seam')) { if (!line.getClientRects().length) continue;
+    const m = /(\\d+)\\s+unmatched/.exec(line.textContent || ''); if (!m) continue; said += Number(m[1]); lines += 1;
+    // A line said is a line the reader can see: in its own room against the row (or seam) it belongs to, just
+    // below its foot or above its head, and clear of the next thing standing on that side.
+    const host = line.parentElement; const below = line.classList.contains('row-seam-below');
+    const l = line.getBoundingClientRect(); const h = host.getBoundingClientRect(); const next = standsNext(host, below);
+    const n = next ? next.getBoundingClientRect() : null;
+    const placed = (below ? Math.abs(l.top - h.bottom) <= 3 : Math.abs(l.bottom - h.top) <= 3) && l.height > 0
+      && (!n || (below ? l.bottom <= n.top + 1 : l.top >= n.bottom - 1));
+    if (!placed) misplaced.push(`${m[1]} on ${host.getAttribute('data-id') || 'seam ' + (host.getAttribute('data-hit-seam') || host.className)}`
+      + ` at ${Math.round(l.top)}..${Math.round(l.bottom)} (its row ${Math.round(h.top)}..${Math.round(h.bottom)}`
+      + `${n ? ', next ' + Math.round(n.top) + '..' + Math.round(n.bottom) : ''})`); }
+  const standing = [...document.querySelectorAll('#discord-log > li')].filter((li) => (li.getAttribute('data-server-hit') === 'card'
+    || li.hasAttribute('data-hit-seam') || li.hasAttribute('data-island-gap')) && li.getClientRects().length > 0).length;
+  return { held, shown, said, lines, standing, misplaced }; }"""
+
+# `#2502`: the unmatched lines a seam carries (a far card's or an island's), with where to tap each and whether it stands
+# wholly in view below the search bar's foot, as `SEAM_SPOT_JS` judges a seam.
+LINE_SPOTS_JS = """() => { const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect(); const foot = b.top + a.clientHeight;
+  let bar = b.top; for (const one of document.querySelectorAll('#search-float, #search-float *, #search-bucket-row, #search-bucket-row *')) {
+    if (one.getClientRects().length === 0) continue; const box = one.getBoundingClientRect();
+    if (box.bottom > bar && box.top < b.top + a.clientHeight / 2) bar = box.bottom; }
+  const lines = [...document.querySelectorAll('#discord-log > li.island-gap > .row-seam')]
+    .filter((l) => l.getClientRects().length && /\\d+\\s+unmatched/.test(l.textContent || ''));
+  return { bar, foot, lines: lines.map((l) => { const r = l.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2;
+    const hit = document.elementFromPoint(x, y); const host = l.parentElement;
+    return { x, y, top: r.top, bottom: r.bottom, said: Number(/(\\d+)\\s+unmatched/.exec(l.textContent)[1]),
+      seam: host.getAttribute('data-hit-seam') || host.getAttribute('data-island-gap') || '', hostTop: host.getBoundingClientRect().top,
+      at: [...host.parentElement.children].indexOf(host), below: l.classList.contains('row-seam-below'),
+      inView: r.top >= bar && r.bottom <= foot, tappable: !!hit && l.contains(hit) }; }) }; }"""
+
+
+# How many times a walk found nothing standing in the list to carry a line (no held row shown, no far card or seam).
+EMPTY_LISTS: list[str] = []
+
+
+def check_counts(page: Page, label: str, where: str) -> dict[str, int]:
+    """`#2502` (liaison 1247): the unmatched lines' counts plus the shown held rows are the held rows, and each line
+    counted stands where the reader sees it, in its own room beside the row or seam it belongs to. With nothing
+    standing in the list at all (no held row shown, no far card or seam), no line has a place to stand, and none is
+    said: that state is recorded (`EMPTY_LISTS`), not passed over."""
+    settle(page)
+    frames(page, 2)
+    raw = page.evaluate(COUNTS_JS)
+    misplaced = [str(one) for one in raw.pop("misplaced")]
+    got = {k: int(v) for k, v in raw.items()}
+    check(not misplaced, f"{label}: {where}: an unmatched line is said where the reader cannot see it: {'; '.join(misplaced[:3])}")
+    if got["shown"] == 0 and got["standing"] == 0:
+        check(got["said"] == 0, f"{label}: {where}: nothing stands in the list, yet lines say {got['said']}")
+        EMPTY_LISTS.append(f"{label}: {where} ({got['held']} held)")
+        return got
+    check(got["said"] + got["shown"] == got["held"],
+          f"{label}: {where}: the unmatched lines say {got['said']} and {got['shown']} held messages are shown, but "
+          f"{got['held']} are held ({got['lines']} lines)")
+    return got
+
+
+def press_seam_line(page: Page, label: str, touch: bool, where: str) -> str:
+    """`#2502` (liaison 1247, (a)): a line a seam carries is pressable, and a press opens its stretch. The first seam-carried
+    line is brought wholly into view (as `to_middle` does: the list put there, then a scroll of the reader's own) and
+    tapped where the reader sees it; the rows it said are shown, the other lines keep their counts, and the invariant
+    holds after it. How far the press moves what stood just above the stretch is reported, not asserted: the press
+    holds the page's reading row, not the line pressed (`#2552`; liaison 1250: whichever of the two lands second
+    asserts it). Answers a note."""
+    spots = page.evaluate(LINE_SPOTS_JS)
+    check(bool(spots["lines"]), f"{label}: {where}: no seam carries an unmatched line (a hidden stretch beside a far card's seam)")
+    pick = next((one for one in spots["lines"] if one["inView"]), None)
+    moved_list = pick is None
+    if pick is None:
+        first = spots["lines"][0]
+        # As `to_middle`: the list put there, then a scroll of the reader's own, so the place is theirs.
+        quiet(page)
+        page.evaluate("(by) => { const a = document.getElementById('scroll-area'); a.scrollTop += by; a.dispatchEvent(new Event('scroll')); }",
+                      first["y"] - (spots["bar"] + spots["foot"]) / 2)
+        frames(page, 3)
+        quiet(page)
+        if touch:
+            touch_scroll(page, 120)
+        else:
+            x, y = page.evaluate("""() => { const r = document.getElementById('scroll-area').getBoundingClientRect();
+              return [r.left + r.width / 2, r.top + r.height / 2]; }""")
+            page.mouse.move(x, y)
+            page.mouse.wheel(0, -120)
+        frames(page, 3)
+        quiet(page)
+        spots = page.evaluate(LINE_SPOTS_JS)
+        pick = next((one for one in spots["lines"] if one["at"] == first["at"]), None)
+    check(pick is not None and pick["inView"] and pick["tappable"],
+          f"{label}: {where}: the unmatched line on seam {pick['seam'] if pick else '?'} does not stand wholly in view and "
+          f"tappable below the bar ({pick})")
+    assert pick is not None
+    before = page.evaluate(COUNTS_JS)
+    room = "() => { const a = document.getElementById('scroll-area'); return [a.scrollTop, a.scrollHeight - a.clientHeight]; }"
+    room_before = page.evaluate(room)
+    # What stands just above the stretch the press opens (the seam itself for a line below it, else the thing standing
+    # before the seam) is where the reader's eye is; it is measured across the press.
+    above = page.evaluate_handle("""([at, below]) => { const host = document.getElementById('discord-log').children[at]; if (below) return host;
+      let one = host.previousElementSibling; while (one && !one.getClientRects().length) one = one.previousElementSibling; return one; }""",
+                                 [pick["at"], pick["below"]]).as_element()
+    above_box = above.bounding_box() if above else None
+    tap_at(page, (float(pick["x"]), float(pick["y"])), touch)
+    settle(page)
+    frames(page, 4)
+    after = page.evaluate(COUNTS_JS)
+    check(after["shown"] == before["shown"] + pick["said"] and after["said"] == before["said"] - pick["said"],
+          f"{label}: {where}: pressing the line that said {pick['said']} on seam {pick['seam']} showed "
+          f"{after['shown'] - before['shown']} held messages and left the lines saying {after['said']} (they said {before['said']})")
+    check_counts(page, label, f"{where}, after pressing the line on seam {pick['seam']}")
+    after_box = above.bounding_box() if above else None
+    shift = abs(after_box["y"] - above_box["y"]) if above_box and after_box else float("nan")
+    room_after = page.evaluate(room)
+    return (f"pressed the unmatched line on seam {pick['seam']} ({'brought into view first' if moved_list else 'in view'}): "
+            f"its {pick['said']} messages shown, the lines then said {after['said']}; what stood just above the stretch moved "
+            f"{shift:.2f} px, reported, not asserted: the press holds the page's reading row, tracked by #2552 (the list's "
+            f"position {room_before[0]:.0f} of {room_before[1]:.0f} before, {room_after[0]:.0f} of {room_after[1]:.0f} after)")
 
 
 # `#2551 search-fill-unfiltered`: every island gap seam in the list: whether it stands (shown, not merged into the seam
@@ -748,6 +875,7 @@ def filter_step(page: Page, label: str, button: str, attribute: str, value: str,
     line = str(page.evaluate("() => document.getElementById('search-count').textContent || ''")).strip()
     check(said.startswith(chip) and (chip != "" or said == ""),
           f"{label}: {what}: the bucket chip says {said!r}, not {chip.strip() or 'nothing (no chip)'} (the count line {line!r})")
+    check_counts(page, label, what)
 
 
 # `#2507`: the far cards' seams standing, by the card each grows.
@@ -925,6 +1053,7 @@ def searched(page: Page, api: SearchIslandApi, label: str, held: int, query: str
     check(touching is None, f"{label}: the newest far card stands directly on {touching!r}")
     on_rows = page.evaluate(TOUCHING_JS)
     check(not on_rows, f"{label}: far cards stand directly on held rows: {on_rows}")
+    check_counts(page, label, "the search")
     return during, cards
 
 
@@ -1049,6 +1178,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     frames(page, 4)
                     moved = worst_move(page.evaluate(DISARM_JS), top)
                     check(moved <= 0.5, f"{label}: growing the hit moved it {moved:.2f} px (rule 370: at most 0.5)")
+                    check_counts(page, label, f"after growing {target}")
                     real = page.evaluate(f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{target}"]');
                         return li ? li.hasAttribute('data-server-hit') : null; }}""")
                     check(real is False, f"{label}: after the growth the hit is still a card ({real})")
@@ -1289,6 +1419,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     check(said_count.startswith(f"{len(wanted_ids)} found"),
                           f"{label}: with {scene_filter} the count line said {said_count!r} before the growth, not {len(wanted_ids)} found")
                     check(grown_top is not None, f"{label}: the grown hit {target} is hidden by the filter: its card should not have stood")
+                    check_counts(page, label, f"{scene_filter}, after growing {target}")
                     # The cards, their seams and the bucket chip's count are the hits the filter passes, and only those.
                     standing = page.evaluate(STANDING_CARDS_JS)
                     hidden_cards = sorted(set(standing) - wanted_ids)
@@ -1300,6 +1431,8 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                           f"(no standing card), and {sorted(set(standing) - set(seams))[:6]} stand with none")
                     chip = bucket_chip(page)
                     check(chip.startswith(f"{len(wanted_ids)} "), f"{label}: the bucket chip says {chip!r}, not {len(wanted_ids)} (the hits the filter passes)")
+                    if scene == "author":
+                        notes.append(f"{scene}: " + press_seam_line(page, label, touch, f"{scene_filter}, after growing {target}"))
                     # Every key the filter state joined redraws both ways (review F9): a hidden link kind and back, Theirs,
                     # and the filter off again, the cards and the chip following each.
                     if scene == "links":
@@ -1574,6 +1707,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             server.shutdown()
             server.server_close()
             thread_.join()
+    empty = [one for one in EMPTY_LISTS if one.startswith(f"{label}:")]
+    notes.append(f"unmatched counts (#2502): lines plus shown rows were the held rows wherever anything stood; nothing stood to "
+                 f"carry a line in {len(empty)} state(s){': ' + '; '.join(one.split(': ', 1)[1] for one in empty) if empty else ''}")
     notes.append("read-state writes: 0 in every scene" + (" (two columns up)" if two else ""))
     return [f"{label}: {note}" for note in notes]
 

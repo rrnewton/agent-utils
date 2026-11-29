@@ -8037,6 +8037,9 @@ const olderWalks = mountOlderWalks({
   serverCardNode: (hit) => discordNode(/** @type {any} */ ([hit])),
   cardFilter: () => placedCardFilter(),
   identityRevision: () => whoIsWho.revision(),
+  // `#2502`: far cards and their seams end the hidden stretches the "unmatched" lines count: placed, rebuilt or
+  // taken away, the lines are drawn again.
+  seamsChanged: () => drawSeams(el("discord-log")),
   // `#2426` R4: a far hit's island grows by around, or is folded whole on the reader's act.
   growAround: (target, stillOn, wanted, anchored) => timelineView.growAround(target, stillOn, wanted, anchored),
   foldHitAsIsland: (hit) => timelineView.foldHitAsIsland(/** @type {any} */ (hit)),
