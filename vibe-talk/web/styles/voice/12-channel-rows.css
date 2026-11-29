@@ -470,3 +470,10 @@
 .messages li.island-gap[aria-busy="true"] .island-gap-line {
   color: var(--ink);
 }
+
+/* `#2502` (liaisons 1222, 1247): a seam folded into the seam standing just before it (nothing loaded between the
+   two, so they stand for one unloaded stretch) is not drawn. The module that owns it keeps it, and the search's
+   next pass shows it again once something stands between (searchrows.ts `collapseSeams`). */
+.messages li.island-gap[data-seam-merged] {
+  display: none;
+}

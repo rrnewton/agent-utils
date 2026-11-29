@@ -1283,7 +1283,9 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
   function openSearchGap(row: Element, below: boolean): HTMLElement | null {
     const list = row.parentNode;
     if (!list) return null;
-    const rows = [...list.children].filter((one) => isMessageRow(one) && !one.hasAttribute("data-card")) as HTMLElement[];
+    // `#2502`: the stretch a gap's line counts ends at a far card, its seam or an island's gap seam; so does what its
+    // press shows.
+    const rows = [...list.children].filter((one) => (isMessageRow(one) && !one.hasAttribute("data-card")) || isSearchBarrier(one)) as HTMLElement[];
     const at = rows.indexOf(row as HTMLElement);
     if (at < 0) return null;
     const opened = openedGapIds(true);
@@ -1293,15 +1295,60 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
       for (const id of idsOf(one)) opened.add(id);
       if (first === null || !below) first = one;
     };
+    const ends = (one: HTMLElement): boolean => isSearchBarrier(one) || rowShown(one);
     if (below) {
-      for (let next = at + 1; next < rows.length && !rowShown(rows[next] as HTMLElement); next += 1) take(rows[next] as HTMLElement);
+      for (let next = at + 1; next < rows.length && !ends(rows[next] as HTMLElement); next += 1) take(rows[next] as HTMLElement);
     } else {
-      for (let next = at - 1; next >= 0 && !rowShown(rows[next] as HTMLElement); next -= 1) take(rows[next] as HTMLElement);
+      for (let next = at - 1; next >= 0 && !ends(rows[next] as HTMLElement); next -= 1) take(rows[next] as HTMLElement);
     }
     if (first === null) return null;
     if (deps.screen() === "main" && deps.view() === "discord") deps.preservingScroll(applySearch, "other");
     else applySearch();
     return first;
+  }
+
+  /** `#2502`: the mark on a seam folded into the seam standing just before it (hidden by the stylesheet). */
+  const SEAM_MERGED = "data-seam-merged";
+
+  /**
+   * `#2502 search-unmatched-count-spans-cards`: whether `row` ends a hidden stretch of the list: a far search
+   * card standing in this channel, a far card's seam, or an island's gap seam. Between two held rows on its two
+   * sides, messages were never loaded, so no count or press runs across it.
+   */
+  function isSearchBarrier(row: Element): boolean {
+    return row.getAttribute("data-server-hit") === "card" || row.hasAttribute("data-hit-seam") || row.hasAttribute("data-island-gap");
+  }
+
+  /** `#2502`: whether a barrier stands on screen: not hidden by its bucket, and not merged into the seam before it. */
+  function barrierStands(row: Element): boolean {
+    return !(row as HTMLElement).hidden && !classWords(row as SearchRow).includes("search-hidden") && !row.hasAttribute(SEAM_MERGED);
+  }
+
+  /**
+   * `#2502` (liaisons 1222, 1247): two "Messages not loaded" seams (a far card's seam above or below it, an island's
+   * gap seam) with nothing loaded between them stand for one unloaded stretch. The first stays; each next one is
+   * marked merged, hidden by the stylesheet but kept by the module that owns it, and every pass draws it again, so a
+   * filter change or a load that puts something between them shows it once more. The one that stays is a live tap:
+   * a far card's seam grows its card. (An island's gap seam stands hidden while a search is typed, as before; `#2551`
+   * lets it stand once a fill during a search runs the search pass on what it brings.)
+   */
+  function collapseSeams(list: HTMLElement): void {
+    if (list.id !== "discord-log") return;
+    let open = false;
+    for (const row of [...list.children]) {
+      if (row.hasAttribute("data-hit-seam") || row.hasAttribute("data-island-gap")) {
+        const standing = !(row as HTMLElement).hidden && !classWords(row as SearchRow).includes("search-hidden");
+        const merge = standing && open;
+        if (merge !== row.hasAttribute(SEAM_MERGED)) {
+          if (merge) row.setAttribute(SEAM_MERGED, "");
+          else row.removeAttribute(SEAM_MERGED);
+        }
+        if (standing) open = true;
+        continue;
+      }
+      // Anything loaded between two seams (a held row, shown or hidden, or a placed card) keeps them apart.
+      if (isMessageRow(row) || row.hasAttribute("data-server-hit")) open = false;
+    }
   }
 
   function rowDay(row: SearchRow): number | null {
@@ -1313,19 +1360,28 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
 
   interface Seam { kind: string; words: string }
 
-  function seamsFor(list: HTMLElement): { rows: SearchRow[]; wanted: Map<SearchRow, { above: Seam | null; below: Seam | null }>; runDays: Map<SearchRow, string>; today: number } {
+  function seamsFor(list: HTMLElement): { rows: SearchRow[]; drawn: SearchRow[]; wanted: Map<SearchRow, { above: Seam | null; below: Seam | null }>; runDays: Map<SearchRow, string>; today: number } {
     // `#1786`: server-placed rows open no gaps of their own and count in none.
-    const rows = ([...list.children] as SearchRow[]).filter((row) => isMessageRow(row) && !row.hasAttribute("data-card") && !row.hasAttribute("data-server-hit"));
+    const children = [...list.children] as SearchRow[];
+    const rows = children.filter((row) => isMessageRow(row) && !row.hasAttribute("data-card") && !row.hasAttribute("data-server-hit"));
     const gaps = rowsChosen();
     const clock = dayClock();
-    const plan = seamPlan(rows.map((row) => ({
+    // `#2502`: while a filter chooses rows, a far card, its seam and an island's gap seam end a hidden stretch,
+    // so no "unmatched" count runs across them.
+    const held = new Set<Element>(rows);
+    const planned = gaps ? children.filter((row) => held.has(row) || (isSearchBarrier(row) && barrierStands(row))) : rows;
+    const plan = seamPlan(planned.map((row) => (held.has(row) ? {
       role: row.getAttribute("data-read-run"), shown: rowShown(row), day: rowDay(row), count: idsOf(row).length,
-    })) as never, gaps, clock as never) as { wanted: Map<number, { above: Seam | null; below: Seam | null }>; runDays: Map<number, string> };
+    } : { role: null, shown: false, day: null, count: 0, barrier: true })) as never, gaps, clock as never) as {
+      wanted: Map<number, { above: Seam | null; below: Seam | null }>; runDays: Map<number, string>;
+    };
     const wanted = new Map<SearchRow, { above: Seam | null; below: Seam | null }>();
-    for (const [at, lines] of plan.wanted) wanted.set(rows[at] as SearchRow, lines);
+    for (const [at, lines] of plan.wanted) wanted.set(planned[at] as SearchRow, lines);
     const runDays = new Map<SearchRow, string>();
-    for (const [at, days] of plan.runDays) runDays.set(rows[at] as SearchRow, days);
-    return { rows, wanted, runDays, today: (clock as { today: number }).today };
+    for (const [at, days] of plan.runDays) runDays.set(planned[at] as SearchRow, days);
+    // Lines are drawn (and taken away) on every barrier too: one that stopped standing keeps none.
+    const drawn = gaps ? children.filter((row) => held.has(row) || isSearchBarrier(row)) : rows;
+    return { rows, drawn, wanted, runDays, today: (clock as { today: number }).today };
   }
 
   const seamsDrawnOn = new WeakMap<object, number>();
@@ -1346,18 +1402,19 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
   }
 
   function drawSeams(list: HTMLElement): void {
-    const { rows, wanted, runDays, today } = seamsFor(list);
+    collapseSeams(list);
+    const { rows, drawn, wanted, runDays, today } = seamsFor(list);
     seamsDrawnOn.set(list, today);
     rewordRowTimes(list, rows, today);
     const none = { above: null, below: null };
-    const changed = rows.some((row) => {
+    const changed = drawn.some((row) => {
       const want = wanted.get(row) || none;
       return !seamDrawn(row as never, want.above as never, false) || !seamDrawn(row as never, want.below as never, true) ||
         (runDays.has(row) && deps.runDaysOf(row) !== runDays.get(row));
     });
     if (!changed) return;
     const apply = (): void => {
-      for (const row of rows) {
+      for (const row of drawn) {
         const want = wanted.get(row) || none;
         placeSeam(row as never, want.above as never, false);
         placeSeam(row as never, want.below as never, true);

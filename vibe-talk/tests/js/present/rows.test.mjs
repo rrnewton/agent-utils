@@ -345,6 +345,38 @@ test("`#624 voice-page-modularity`: the lines between rows — a day rule, a run
   assert.equal(seamPlan([row(20261010), row(20261011, { shown: false, count: 3 }), row(20261012)], false, clock).wanted.get(2).above.kind, "day");
 });
 
+test("`#2502 search-unmatched-count-spans-cards`: while a filter chooses rows, a far card, its seam or an island's gap seam ends a hidden stretch: no count runs across it", () => {
+  const { seamPlan } = ROWS;
+  const clock = { now: new Date(2026, 9, 12, 15), today: 20261012, yesterday: 20261011, year: 2026 };
+  const row = (fields = {}) => ({ role: null, shown: true, day: 20261012, count: 1, ...fields });
+  const hidden = (count) => row({ shown: false, count });
+  const barrier = { role: null, shown: false, day: null, count: 0, barrier: true };
+  // The grown hit (0), 10 of its island hidden after it, the island's gap seam and a far card with its seam, 10 held
+  // rows hidden, then a held hit (6): 10 below the hit, 10 above the held hit. Before #2502 the held hit said 20.
+  const plan = seamPlan([row(), hidden(10), barrier, barrier, barrier, hidden(10), row()], true, clock);
+  assert.match(plan.wanted.get(0).below.words, /10\sunmatched\smessages/);
+  assert.match(plan.wanted.get(6).above.words, /10\sunmatched\smessages/);
+  assert.equal(plan.wanted.has(2) || plan.wanted.has(3) || plan.wanted.has(4), false, "a barrier wants a line");
+  // A stretch with no row shown on its side (liaison 1247): its own line, right after the barrier it began after;
+  // the row across the barrier says only its own stretch.
+  const tail = seamPlan([row(), hidden(10), barrier, hidden(50)], true, clock);
+  assert.match(tail.wanted.get(0).below.words, /10\sunmatched\smessages/);
+  assert.match(tail.wanted.get(2).below.words, /50\sunmatched\smessages/);
+  // Between two barriers: after the first. At the head of the list, with no barrier before: above the one that ends it.
+  const between = seamPlan([barrier, hidden(21), barrier, row()], true, clock);
+  assert.match(between.wanted.get(0).below.words, /21\sunmatched\smessages/);
+  const head = seamPlan([hidden(7), barrier, row()], true, clock);
+  assert.match(head.wanted.get(1).above.words, /7\sunmatched\smessages/);
+  // Every hidden message is said exactly once: counts plus shown rows are the held rows (liaison 1247).
+  const said = (plan) => [...plan.wanted.values()].flatMap((lines) => [lines.above, lines.below]).filter((one) => one && one.kind === "gap")
+    .reduce((sum, one) => sum + Number(/(\d+)\sunmatched/.exec(one.words)[1]), 0);
+  assert.equal(said(plan), 20);
+  assert.equal(said(tail), 60);
+  // Without a filter choosing rows a barrier changes nothing: the days are said as before.
+  const plain = seamPlan([row({ day: 20261010 }), barrier, row({ day: 20261012 })], false, clock);
+  assert.equal(plain.wanted.get(2).above.words, "Today, Oct 12, Mon");
+});
+
 test("`#624 voice-page-modularity`: Unpack's state and each thread's own choice, kept and read back, from the module alone", () => {
   const { createCardPacking, THREADS_UNPACKED_KEY, THREAD_CARD_STATES_KEY, THREAD_CARD_STATES_KEPT } = ROWS;
   const kept = new Map();

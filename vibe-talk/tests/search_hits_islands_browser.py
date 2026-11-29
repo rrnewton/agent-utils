@@ -102,8 +102,10 @@ TOUCHING_JS = """() => { const shown = (li) => li && !li.classList.contains('sea
 HELD_IDS_JS = "() => [...document.querySelectorAll('#discord-log > li[data-id]:not([data-server-hit])')].map((li) => li.getAttribute('data-id'))"
 TOP_JS = """(id) => document.querySelector(`#discord-log > li[data-id="${id}"]`).getBoundingClientRect().top"""
 CARDS_JS = "() => document.querySelectorAll('#discord-log > li[data-server-hit=\"card\"]').length"
+# The words of each standing far card's seam: its own line (`#2502`: the seam may also carry the line of the hidden
+# stretch after it, a gap line of its own).
 SEAMS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-hit-seam]')]
-  .filter((li) => !li.classList.contains('search-hidden')).map((li) => li.textContent.trim())"""
+  .filter((li) => !li.classList.contains('search-hidden')).map((li) => (li.querySelector('.island-gap-line')?.textContent || '').trim())"""
 
 
 class SearchIslandApi(IslandApi):
@@ -532,6 +534,40 @@ COVER_PICK_JS = """(y) => { const seams = [...document.querySelectorAll('#discor
 # `#2547`: the seam button of far card `id`, as [left, top, right, bottom], or null.
 SEAM_BOX_JS = """(id) => { const b = document.querySelector(`#discord-log > li[data-hit-seam='${id}'] button`); if (!b) return null;
   const r = b.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; }"""
+# `#2502` (liaison 1247): while a search stands, every hidden held message is said exactly once. The counts of the
+# "N unmatched messages" lines standing, plus the messages of the held rows shown, are the messages held.
+COUNTS_JS = """() => { const rows = [...document.querySelectorAll('#discord-log > li[data-id]')]
+    .filter((li) => !li.hasAttribute('data-server-hit') && !li.hasAttribute('data-card'));
+  const weight = (li) => Math.max(1, (li.getAttribute('data-ids') || '').split(/[\\s,]+/).filter(Boolean).length);
+  const held = rows.reduce((sum, li) => sum + weight(li), 0);
+  const shown = rows.filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0).reduce((sum, li) => sum + weight(li), 0);
+  let said = 0; let lines = 0;
+  for (const line of document.querySelectorAll('#discord-log .row-seam')) { if (!line.getClientRects().length) continue;
+    const m = /(\\d+)\\s+unmatched/.exec(line.textContent || ''); if (!m) continue; said += Number(m[1]); lines += 1; }
+  const standing = [...document.querySelectorAll('#discord-log > li')].filter((li) => (li.getAttribute('data-server-hit') === 'card'
+    || li.hasAttribute('data-hit-seam') || li.hasAttribute('data-island-gap')) && li.getClientRects().length > 0).length;
+  return { held, shown, said, lines, standing }; }"""
+
+
+# How many times a walk found nothing standing in the list to carry a line (no held row shown, no far card or seam).
+EMPTY_LISTS: list[str] = []
+
+
+def check_counts(page: Page, label: str, where: str) -> dict[str, int]:
+    """`#2502` (liaison 1247): the unmatched lines' counts plus the shown held rows are the held rows. With nothing
+    standing in the list at all (no held row shown, no far card or seam), no line has a place to stand, and none is
+    said: that state is recorded (`EMPTY_LISTS`), not passed over."""
+    settle(page)
+    frames(page, 2)
+    got = {k: int(v) for k, v in page.evaluate(COUNTS_JS).items()}
+    if got["shown"] == 0 and got["standing"] == 0:
+        check(got["said"] == 0, f"{label}: {where}: nothing stands in the list, yet lines say {got['said']}")
+        EMPTY_LISTS.append(f"{label}: {where} ({got['held']} held)")
+        return got
+    check(got["said"] + got["shown"] == got["held"],
+          f"{label}: {where}: the unmatched lines say {got['said']} and {got['shown']} held messages are shown, but "
+          f"{got['held']} are held ({got['lines']} lines)")
+    return got
 
 
 def bucket_chip(page: Page) -> str:
@@ -559,6 +595,7 @@ def filter_step(page: Page, label: str, button: str, attribute: str, value: str,
     line = str(page.evaluate("() => document.getElementById('search-count').textContent || ''")).strip()
     check(said.startswith(chip) and (chip != "" or said == ""),
           f"{label}: {what}: the bucket chip says {said!r}, not {chip.strip() or 'nothing (no chip)'} (the count line {line!r})")
+    check_counts(page, label, what)
 
 
 # `#2507`: the far cards' seams standing, by the card each grows.
@@ -736,6 +773,7 @@ def searched(page: Page, api: SearchIslandApi, label: str, held: int, query: str
     check(touching is None, f"{label}: the newest far card stands directly on {touching!r}")
     on_rows = page.evaluate(TOUCHING_JS)
     check(not on_rows, f"{label}: far cards stand directly on held rows: {on_rows}")
+    check_counts(page, label, "the search")
     return during, cards
 
 
@@ -860,6 +898,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     frames(page, 4)
                     moved = worst_move(page.evaluate(DISARM_JS), top)
                     check(moved <= 0.5, f"{label}: growing the hit moved it {moved:.2f} px (rule 370: at most 0.5)")
+                    check_counts(page, label, f"after growing {target}")
                     real = page.evaluate(f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{target}"]');
                         return li ? li.hasAttribute('data-server-hit') : null; }}""")
                     check(real is False, f"{label}: after the growth the hit is still a card ({real})")
@@ -1100,6 +1139,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     check(said_count.startswith(f"{len(wanted_ids)} found"),
                           f"{label}: with {scene_filter} the count line said {said_count!r} before the growth, not {len(wanted_ids)} found")
                     check(grown_top is not None, f"{label}: the grown hit {target} is hidden by the filter: its card should not have stood")
+                    check_counts(page, label, f"{scene_filter}, after growing {target}")
                     # The cards, their seams and the bucket chip's count are the hits the filter passes, and only those.
                     standing = page.evaluate(STANDING_CARDS_JS)
                     hidden_cards = sorted(set(standing) - wanted_ids)
@@ -1323,6 +1363,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             server.shutdown()
             server.server_close()
             thread_.join()
+    empty = [one for one in EMPTY_LISTS if one.startswith(f"{label}:")]
+    notes.append(f"unmatched counts (#2502): lines plus shown rows were the held rows wherever anything stood; nothing stood to "
+                 f"carry a line in {len(empty)} state(s){': ' + '; '.join(one.split(': ', 1)[1] for one in empty) if empty else ''}")
     notes.append("read-state writes: 0 in every scene" + (" (two columns up)" if two else ""))
     return [f"{label}: {note}" for note in notes]
 
