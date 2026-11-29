@@ -10971,6 +10971,12 @@ class _EventMemo:
     chains: dict[tuple[str, str], _VerifiedEventChain] = dataclasses.field(
         default_factory=dict
     )
+    #: Event-file identities computed once in this scope (#2567): every
+    #: prefix-trust pass reuses them instead of re-statting the whole log.
+    #: Appends forget them (see _forget_event_chain).
+    identities: dict[str, _EventFileIdentity | None] = dataclasses.field(
+        default_factory=dict
+    )
     #: Derived states of _resumable_event_fold at a verified tip (#2468):
     #: (count, tip digest, state, file identities), keyed by (config,
     #: machine, fold name). Small: a fold keeps what it derives, never events.
@@ -11020,6 +11026,26 @@ def _event_file_identity(path: str | Path) -> tuple[int, int, int, int, int] | N
         status.st_mtime_ns,
         status.st_ctime_ns,
     )
+
+
+def _memoized_event_file_identity(
+    path: str | Path,
+) -> _EventFileIdentity | None:
+    """An event file's identity, computed once per command (#2567).
+
+    The append-only log never rewrites an existing file, so within one
+    command a file's identity cannot change except by this command's own
+    appends, which forget it (see _forget_event_chain). Outside a memo
+    scope this is exactly _event_file_identity.
+    """
+
+    if not _ACTIVE_EVENT_MEMO:
+        return _event_file_identity(path)
+    cache = _ACTIVE_EVENT_MEMO[-1].identities
+    key = str(path)
+    if key not in cache:
+        cache[key] = _event_file_identity(path)
+    return cache[key]
 
 
 def _load_event_paths(
@@ -11088,7 +11114,11 @@ def _forget_event_chain(directory: Path, machine: str) -> None:
     """Drop the kept chain of a log that is about to change."""
 
     if _ACTIVE_EVENT_MEMO:
-        _ACTIVE_EVENT_MEMO[-1].chains.pop((str(directory), machine), None)
+        memo = _ACTIVE_EVENT_MEMO[-1]
+        memo.chains.pop((str(directory), machine), None)
+        prefix = str(directory) + os.sep
+        for key in [key for key in memo.identities if key.startswith(prefix)]:
+            del memo.identities[key]
 
 
 def _load_events(config: Config, machine: str | None = None) -> tuple[dict[str, object], ...]:
@@ -11374,7 +11404,7 @@ def _event_writer(config: Config, machine: str) -> _EventWriter:
         path = directory / name
         raw: dict[str, object] | None = None
         if memo is not None:
-            identity = _event_file_identity(path)
+            identity = _memoized_event_file_identity(path)
             cached = memo.get((str(path), machine))
             if (
                 identity is not None
@@ -12076,7 +12106,7 @@ def _stream_prefix_trusted(
         and len(identities) == count
         and all(identity is not None for identity in identities)
         and all(
-            _event_file_identity(directory / names[index]) == identities[index]
+            _memoized_event_file_identity(directory / names[index]) == identities[index]
             for index in range(count)
         )
     ):
@@ -12295,7 +12325,7 @@ def _resumable_event_fold(
     files = None if memo is None else memo.files
     for sequence in range(start + 1, len(names) + 1):
         path = directory / names[sequence - 1]
-        identity = _event_file_identity(path)
+        identity = _memoized_event_file_identity(path)
         kept = None if files is None else files.get((str(path), machine))
         after: _EventFileIdentity | None
         if identity is not None and kept is not None and kept[:3] == (

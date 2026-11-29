@@ -1328,3 +1328,44 @@ def test_scoped_journal_provenance_reuses_the_episode_at_the_same_tip(
     assert str(warm.value) == expected
     assert str(again.value) == expected
     assert str(cold.value) == expected
+
+
+def test_status_sweeps_event_identities_once_per_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One command stats each event file a bounded number of times (#2567).
+
+    Every pass that trusts a remembered prefix used to re-stat every event
+    file, so one status paid ~26 identity sweeps over the log. The sweep is
+    computed once per command and reused; the count, never wall time, is the
+    pinned cost, and the answer is the cold answer.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    cli._ensure_event_log(config)
+    writer = cli._event_writer(config, "testhost")
+    for _ in range(30):
+        writer.append(
+            "operation-progress-recorded",
+            {
+                "slot": "bench",
+                "operation": "heartbeat",
+                "journal": {"schema": 1, "kind": "heartbeat", "slot": "bench", "generation": 1},
+            },
+        )
+    total = len(cli._event_files(cli._event_directory(config)))
+    calls = 0
+    identity = cli._event_file_identity
+
+    def counted(path: object) -> object:
+        nonlocal calls
+        calls += 1
+        return identity(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "_event_file_identity", counted)
+    argv = ["--project-root", str(project), "--machine", "testhost", "status", "--format", "json"]
+    assert cli.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["control_dir"] == str(config.control)
+    assert calls <= 4 * total + 16, f"{calls} identity stats for {total} events"
