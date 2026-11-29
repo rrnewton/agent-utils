@@ -414,7 +414,22 @@ def _fake_vcs_bin(base: Path) -> Path:
 def test_transfer_rename_eden_uses_sapling_in_both_editions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#2520: a rename judges an Eden checkout with Sapling, never Git."""
+    """#2520: a rename judges an Eden checkout with Sapling, never Git.
+
+    Flake cause (one combined-suite failure on a hot host, not
+    reproduced in repeated pair runs): the wrkslotsd adapter binary
+    comes from the shared content-keyed adapter cache, whose
+    build/publish/place surface other suites on the host share;
+    after a same-worktree build storm a cold build there is the
+    timing surface. This test therefore isolates its adapter-cache
+    root and rebuilds the session binary from it, so no other
+    suite's cache traffic can race its four transfers.
+    """
+    from tests import adapter_cache
+    from wrkslots.tests import rust_binary
+
+    monkeypatch.setattr(adapter_cache, "ROOT", tmp_path / "adapter-cache")
+    rust_binary.rust_wrkslotsd.cache_clear()
     bin_dir = _fake_vcs_bin(tmp_path)
     monkeypatch.setenv(
         "PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
