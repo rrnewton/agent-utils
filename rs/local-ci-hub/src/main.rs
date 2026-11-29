@@ -26,7 +26,7 @@ use local_ci_hub::verdict::{
     assess, is_qualified_measurement, qualified_sort_key, Policy, Verdict,
 };
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
 
 #[derive(Parser)]
@@ -195,6 +195,16 @@ enum LedgerAction {
     /// time order: HARD greens with a positive executed count and
     /// complete gate accounting (the green-timing population).
     QualifiedRows,
+    /// Spool event lines from a file (or stdin with `-`) and fan
+    /// them out to the configured stores; refused events stay
+    /// spooled and exit 1 names them.
+    Append {
+        /// Event-lines file, or `-` (default) for stdin.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Publish the spool to git: drain only once ancestry proves it.
+    Publish,
     /// Print one scope-aware verdict label per queried commit id
     /// (prefix match either way): PASS, FAIL, NO-VERDICT,
     /// TARGETED-ONLY or SCOPE-UNDECLARED. A targeted run never
@@ -685,6 +695,258 @@ fn run_metrics(cli: &Cli, action: &MetricsAction) -> ! {
     std::process::exit(0);
 }
 
+/// Build the configured fan-out (default: one local store at the
+/// repo root) plus the spool directory and publish settings.
+fn build_writers(
+    deployment: &DeploymentConfig,
+    project: &ProjectConfig,
+    repo_default: &Path,
+) -> Result<
+    (
+        local_ci_hub::store::FanOut,
+        PathBuf,
+        Option<local_ci_hub::publish::PublishConfig>,
+    ),
+    String,
+> {
+    use local_ci_hub::store::{FanOut, GitStore, LocalStore, MemoryStore, Role, Store, WireStore};
+    let role_of = |name: &str| match name {
+        "publish" => Role::Publish,
+        "local" => Role::Local,
+        _ => Role::Record,
+    };
+    let spool_dir = deployment
+        .spool_dir
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| project.state_dir.join("spool"));
+    let mut stores: Vec<Box<dyn Store>> = Vec::new();
+    if deployment.stores.is_empty() {
+        stores.push(Box::new(
+            LocalStore::open("local", Role::Local, repo_default.to_path_buf())
+                .map_err(|e| format!("{e}"))?,
+        ));
+    } else {
+        for config in &deployment.stores {
+            let role = role_of(&config.role);
+            let evidence = config.evidence_root.clone().map(PathBuf::from);
+            let store: Box<dyn Store> = match config.kind.as_str() {
+                "memory" => Box::new(MemoryStore::new(config.id.clone(), role)),
+                "local" => {
+                    let mut store = LocalStore::open(
+                        config.id.clone(),
+                        role,
+                        PathBuf::from(config.root.clone().unwrap_or_default()),
+                    )
+                    .map_err(|e| format!("{e}"))?;
+                    if let Some(root) = evidence {
+                        store = store.with_evidence_root(root);
+                    }
+                    Box::new(store)
+                }
+                "git" => {
+                    let mut store = GitStore::new(
+                        config.id.clone(),
+                        role,
+                        PathBuf::from(config.repo.clone().unwrap_or_default()),
+                        "HEAD",
+                    );
+                    if let Some(root) = evidence {
+                        store = store.with_evidence_root(root);
+                    }
+                    Box::new(store)
+                }
+                "wire" => Box::new(
+                    WireStore::spawn(
+                        config.id.clone(),
+                        role,
+                        config.command.as_deref().unwrap_or(&[]),
+                    )
+                    .map_err(|e| format!("{e}"))?,
+                ),
+                other => return Err(format!("unknown store kind {other:?}")),
+            };
+            stores.push(store);
+        }
+    }
+    let authority = deployment
+        .read_authority
+        .clone()
+        .unwrap_or_else(|| stores[0].connector_id().to_owned());
+    let publish = deployment.publish.as_ref().map(|p| {
+        let mut config = local_ci_hub::publish::PublishConfig {
+            repo: PathBuf::from(&p.checkout),
+            spool_dir: spool_dir.clone(),
+            source_root: Some(repo_default.to_path_buf()),
+            identity_name: p.identity_name.clone(),
+            identity_email: p.identity_email.clone(),
+            attribution: p.attribution.clone(),
+            ..Default::default()
+        };
+        if let Some(remote) = &p.remote {
+            config.remote = remote.clone();
+        }
+        if let Some(branch) = &p.branch {
+            config.branch = branch.clone();
+        }
+        if let Some(attempts) = p.attempts {
+            config.attempts = attempts as usize;
+        }
+        if let Some(writer) = &p.writer {
+            config.transport = local_ci_hub::publish::Transport::SerializedWriter(writer.clone());
+        }
+        config
+    });
+    Ok((FanOut::new(stores, authority), spool_dir, publish))
+}
+
+/// `ledger append`: spool first (never lost), then fan out.
+fn run_append(cli: &Cli, file: &Option<PathBuf>) -> ! {
+    use std::io::Read;
+    let fail = |error: String| -> ! {
+        eprintln!("local-ci-hub: {error}");
+        std::process::exit(2);
+    };
+    let text = match file {
+        Some(path) if path.as_os_str() != "-" => std::fs::read_to_string(path)
+            .unwrap_or_else(|e| fail(format!("cannot read {}: {e}", path.display()))),
+        _ => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .unwrap_or_else(|e| fail(format!("cannot read stdin: {e}")));
+            buf
+        }
+    };
+    let mut events: Vec<local_ci_hub::event::RawEvent> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match local_ci_hub::event::parse_line(line) {
+            Ok(event) => events.push(event),
+            Err(error) => fail(format!("{error}")),
+        }
+    }
+    if events.is_empty() {
+        fail("refusing to spool an empty batch".to_owned());
+    }
+    let (deployment, project) = match load_configs(cli) {
+        Ok(pair) => pair,
+        Err(error) => fail(error),
+    };
+    let project = project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")));
+    let repo_default = cli
+        .repo
+        .clone()
+        .or_else(|| deployment.repo.clone().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let (mut fanout, spool_dir, _publish) =
+        match build_writers(&deployment, &project, &repo_default) {
+            Ok(built) => built,
+            Err(error) => fail(error),
+        };
+    let spooled_path = match local_ci_hub::publish::spool(&spool_dir, &events) {
+        Ok(path) => path,
+        Err(error) => fail(format!("{error}")),
+    };
+    let batch: Vec<local_ci_hub::store::BatchLine> = events
+        .iter()
+        .map(|event| local_ci_hub::store::BatchLine {
+            event_id: event.get_str("event_id").unwrap_or("").to_owned(),
+            line: local_ci_hub::pyjson::dumps_sorted(&event.value),
+        })
+        .collect();
+    let mut any_refused = false;
+    for (connector, result) in fanout.append_all(&batch) {
+        match result {
+            Ok(acks) => {
+                for ack in acks {
+                    let (status, class, message) = match &ack.status {
+                        local_ci_hub::store::AckStatus::Stored => ("stored", None, None),
+                        local_ci_hub::store::AckStatus::Duplicate => ("duplicate", None, None),
+                        local_ci_hub::store::AckStatus::Refused { class, message } => {
+                            any_refused = true;
+                            ("refused", Some(class.as_wire()), Some(message.as_str()))
+                        }
+                    };
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "connector": connector,
+                            "event_id": ack.event_id,
+                            "status": status,
+                            "class": class,
+                            "message": message,
+                        })
+                    );
+                }
+            }
+            Err(error) => {
+                any_refused = true;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "connector": connector,
+                        "status": "refused",
+                        "class": error.class.as_wire(),
+                        "message": error.message,
+                    })
+                );
+            }
+        }
+    }
+    eprintln!("spooled: {}", spooled_path.display());
+    std::process::exit(if any_refused { 1 } else { 0 });
+}
+
+/// `ledger publish`: drain the spool to git, ancestry-proven.
+fn run_publish(cli: &Cli) -> ! {
+    let fail = |error: String| -> ! {
+        eprintln!("local-ci-hub: {error}");
+        std::process::exit(2);
+    };
+    let (deployment, project) = match load_configs(cli) {
+        Ok(pair) => pair,
+        Err(error) => fail(error),
+    };
+    let project = project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")));
+    let repo_default = cli
+        .repo
+        .clone()
+        .or_else(|| deployment.repo.clone().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let (_fanout, _spool, publish) = match build_writers(&deployment, &project, &repo_default) {
+        Ok(built) => built,
+        Err(error) => fail(error),
+    };
+    let Some(config) = publish else {
+        fail("no publish settings configured (deployment publish object)".to_owned());
+    };
+    match local_ci_hub::publish::publish(&config) {
+        Ok(report) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "published": report.published,
+                    "commit": report.commit,
+                    "attempts": report.attempts,
+                    "shards": report.shards,
+                    "note": report.note,
+                    "retained": report.retained,
+                    "reaped_retained": report.reaped_retained,
+                    "left_spooled": report.left_spooled,
+                })
+            );
+            std::process::exit(0);
+        }
+        Err(error) => {
+            eprintln!("local-ci-hub: publish refused: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn resolve_commit(eff: &Effective, commit: &str) -> String {
     if commit != "HEAD" && commit != "@" {
         return commit.to_owned();
@@ -767,6 +1029,18 @@ fn main() {
     }
     if let Command::Metrics { action } = command {
         run_metrics(&cli, action);
+    }
+    if let Command::Ledger {
+        action: LedgerAction::Append { file },
+    } = command
+    {
+        run_append(&cli, file);
+    }
+    if let Command::Ledger {
+        action: LedgerAction::Publish,
+    } = command
+    {
+        run_publish(&cli);
     }
     let loaded = match load(&eff) {
         Ok(loaded) => loaded,
@@ -956,5 +1230,11 @@ fn main() {
                 println!("{}", dumps_sorted(row));
             }
         }
+        Command::Ledger {
+            action: LedgerAction::Append { file },
+        } => run_append(&cli, file),
+        Command::Ledger {
+            action: LedgerAction::Publish,
+        } => run_publish(&cli),
     }
 }

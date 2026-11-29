@@ -19,6 +19,7 @@ pub mod full_cover;
 pub mod green_hours;
 pub mod index;
 pub mod project_config;
+pub mod publish;
 pub mod pyjson;
 pub mod run_handle;
 pub mod store;

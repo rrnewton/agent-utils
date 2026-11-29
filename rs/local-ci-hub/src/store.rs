@@ -1045,6 +1045,999 @@ impl Store for GitStore {
     }
 }
 
+/// Ceiling for one ledger shard part file: publishers roll to the
+/// next part before a part crosses it (half the hard hosting refusal).
+pub const SHARD_CEILING_BYTES: u64 = 48 * 1024 * 1024;
+
+/// Canonical shard path for `part` of one month (part 0 is the
+/// month's first file).
+pub fn shard_part_path(team: &str, host: &str, month: &str, part: u32) -> String {
+    if part == 0 {
+        format!("ledger/{team}/{host}/{month}.jsonl")
+    } else {
+        format!("ledger/{team}/{host}/{month}.part-{part:04}.jsonl")
+    }
+}
+
+/// Parse a canonical ledger shard path into (team, host, month, part).
+pub fn parse_shard_part_path(path: &str) -> Option<(String, String, String, u32)> {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() != 4 || parts[0] != "ledger" {
+        return None;
+    }
+    if parts[1].is_empty() || parts[2].is_empty() || parts[1] == ".." || parts[2] == ".." {
+        return None;
+    }
+    let file = parts[3].strip_suffix(".jsonl")?;
+    let (month, part) = match file.split_once(".part-") {
+        Some((month, digits)) => {
+            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) || digits == "0000"
+            {
+                return None;
+            }
+            (month, digits.parse().ok()?)
+        }
+        None => (file, 0),
+    };
+    let month_ok = month.len() == 7
+        && month.as_bytes()[4] == b'-'
+        && month
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 4 || b.is_ascii_digit());
+    if !month_ok {
+        return None;
+    }
+    Some((
+        parts[1].to_owned(),
+        parts[2].to_owned(),
+        month.to_owned(),
+        part,
+    ))
+}
+
+/// Enumerate shard files under a filesystem root (both roots the git
+/// connector reads), in path order.
+pub fn list_shard_files(root: &std::path::Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if path.is_dir() {
+                walk(&path, &format!("{rel}/"), out);
+            } else if is_shard_path(&rel) {
+                out.push(rel);
+            }
+        }
+    }
+    for shard_root in ["ledger", "ledger-recovery"] {
+        walk(
+            &root.join(shard_root),
+            &format!("{shard_root}/"),
+            &mut paths,
+        );
+    }
+    paths.sort();
+    paths
+}
+
+/// Event id parsed from a stored line, for identity indexing without
+/// full validation (malformed lines stay in shards, never indexed).
+pub(crate) fn event_id_of_line(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    value
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+}
+
+/// Local-filesystem connector: shards as plain files under a root,
+/// appended with one `O_APPEND` write per line so concurrent
+/// producers interleave whole lines and never tear one. Reads share
+/// the lazy one-shard-at-a-time tail with every other connector.
+/// Head tokens are `local-<total-bytes>`; ancestry is prefix
+/// verification, exactly as for the git connector's read rules.
+pub struct LocalStore {
+    id: String,
+    role: Role,
+    root: PathBuf,
+    by_id: BTreeMap<String, String>,
+    evidence_root: Option<PathBuf>,
+}
+
+impl LocalStore {
+    /// Open (creating if needed) a local store rooted at `root`,
+    /// indexing identities from the shards already present.
+    pub fn open(id: impl Into<String>, role: Role, root: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&root).map_err(|e| {
+            StoreRefusal::new(
+                RefusalClass::Unavailable,
+                format!("local store root {} unusable: {e}", root.display()),
+            )
+        })?;
+        let mut store = Self {
+            id: id.into(),
+            role,
+            root,
+            by_id: BTreeMap::new(),
+            evidence_root: None,
+        };
+        store.reindex()?;
+        Ok(store)
+    }
+
+    /// Evidence archive root for [`Store::fetch_object`].
+    pub fn with_evidence_root(mut self, root: PathBuf) -> Self {
+        self.evidence_root = Some(root);
+        self
+    }
+
+    /// The store root on disk.
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    fn reindex(&mut self) -> Result<()> {
+        self.by_id.clear();
+        for rel in list_shard_files(&self.root) {
+            let bytes = std::fs::read(self.root.join(&rel)).map_err(|e| {
+                StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    format!("local shard {rel} unreadable: {e}"),
+                )
+            })?;
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                if let Some(event_id) = event_id_of_line(line) {
+                    self.by_id
+                        .entry(event_id)
+                        .or_insert_with(|| line.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn head_token(&self, sizes: &BTreeMap<String, u64>) -> String {
+        format!("local-{}", sizes.values().sum::<u64>())
+    }
+
+    fn sizes(&self) -> BTreeMap<String, u64> {
+        list_shard_files(&self.root)
+            .into_iter()
+            .map(|rel| {
+                let size = std::fs::metadata(self.root.join(&rel))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                (rel, size)
+            })
+            .collect()
+    }
+
+    /// Highest existing part path for `(team, host, month)` and its size.
+    fn append_target(&self, team: &str, host: &str, month: &str) -> (String, u64) {
+        let mut best: Option<(u32, String, u64)> = None;
+        for rel in list_shard_files(&self.root) {
+            if let Some((t, h, m, part)) = parse_shard_part_path(&rel) {
+                if t == team && h == host && m == month {
+                    let size = std::fs::metadata(self.root.join(&rel))
+                        .map(|meta| meta.len())
+                        .unwrap_or(0);
+                    if best.as_ref().is_none_or(|(p, _, _)| part >= *p) {
+                        best = Some((part, rel, size));
+                    }
+                }
+            }
+        }
+        match best {
+            Some((_part, rel, size)) => (rel, size),
+            None => (shard_part_path(team, host, month, 0), 0),
+        }
+    }
+
+    fn append_line_bytes(&self, rel: &str, line: &str) -> Result<()> {
+        use std::io::Write;
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    format!("local shard parent uncreatable: {e}"),
+                )
+            })?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .map_err(|e| {
+                StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    format!("local shard {rel} unopenable: {e}"),
+                )
+            })?;
+        let mut payload = line.as_bytes().to_vec();
+        payload.push(b'\n');
+        file.write_all(&payload).map_err(|e| {
+            StoreRefusal::new(
+                RefusalClass::Unavailable,
+                format!("local shard {rel} write failed: {e}"),
+            )
+        })
+    }
+}
+
+/// (team, host, month) routing for one event line, from the parsed
+/// envelope; refusal text when a routing field is unusable.
+fn route_of(line: &str) -> std::result::Result<(String, String, String), String> {
+    let event = crate::event::parse_line(line).map_err(|r| format!("{r}"))?;
+    let clean = |key: &str| -> std::result::Result<String, String> {
+        match event.get_str(key) {
+            Some(value) if !value.is_empty() && !value.contains(['/', '\\']) && value != ".." => {
+                Ok(value.to_owned())
+            }
+            _ => Err(format!("event has no usable {key} for shard routing")),
+        }
+    };
+    let team = clean("team")?;
+    let host = clean("host")?;
+    let emitted = event
+        .get_str("emitted_at")
+        .filter(|v| v.len() >= 7)
+        .ok_or_else(|| "event has no emitted_at for shard routing".to_owned())?;
+    Ok((team, host, emitted[..7].to_owned()))
+}
+
+impl Store for LocalStore {
+    fn role(&self) -> Role {
+        self.role
+    }
+
+    fn connector_id(&self) -> &str {
+        &self.id
+    }
+
+    fn append(&mut self, batch: &[BatchLine]) -> Result<Vec<EventAck>> {
+        let refused = |id: &str, message: String| EventAck {
+            event_id: id.to_owned(),
+            status: AckStatus::Refused {
+                class: RefusalClass::BadRequest,
+                message,
+            },
+        };
+        let mut acks = Vec::with_capacity(batch.len());
+        for line in batch {
+            match self.by_id.get(&line.event_id) {
+                Some(existing) if *existing == line.line => {
+                    acks.push(EventAck {
+                        event_id: line.event_id.clone(),
+                        status: AckStatus::Duplicate,
+                    });
+                    continue;
+                }
+                Some(_) => {
+                    acks.push(EventAck {
+                        event_id: line.event_id.clone(),
+                        status: AckStatus::Refused {
+                            class: RefusalClass::ConflictingEventId,
+                            message: format!(
+                                "event_id {} already stored with different bytes",
+                                line.event_id
+                            ),
+                        },
+                    });
+                    continue;
+                }
+                None => {}
+            }
+            let (team, host, month) = match route_of(&line.line) {
+                Ok(route) => route,
+                Err(message) => {
+                    acks.push(refused(&line.event_id, message));
+                    continue;
+                }
+            };
+            let (mut rel, mut size) = self.append_target(&team, &host, &month);
+            let width = line.line.len() as u64 + 1;
+            if width > SHARD_CEILING_BYTES {
+                acks.push(refused(
+                    &line.event_id,
+                    format!("one row is {width} bytes, over the shard ceiling"),
+                ));
+                continue;
+            }
+            if size + width > SHARD_CEILING_BYTES {
+                let next = parse_shard_part_path(&rel).map_or(1, |(_, _, _, p)| p + 1);
+                rel = shard_part_path(&team, &host, &month, next);
+                size = 0;
+            }
+            match self.append_line_bytes(&rel, &line.line) {
+                Ok(()) => {
+                    let _ = size;
+                    self.by_id.insert(line.event_id.clone(), line.line.clone());
+                    acks.push(EventAck {
+                        event_id: line.event_id.clone(),
+                        status: AckStatus::Stored,
+                    });
+                }
+                Err(error) => {
+                    acks.push(EventAck {
+                        event_id: line.event_id.clone(),
+                        status: AckStatus::Refused {
+                            class: error.class,
+                            message: error.message.clone(),
+                        },
+                    });
+                }
+            }
+        }
+        Ok(acks)
+    }
+
+    fn head(&self) -> Result<Cursor> {
+        let sizes = self.sizes();
+        let mut shards = BTreeMap::new();
+        for rel in list_shard_files(&self.root) {
+            let bytes = std::fs::read(self.root.join(&rel)).map_err(|e| {
+                StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    format!("local shard {rel} unreadable: {e}"),
+                )
+            })?;
+            shards.insert(
+                rel,
+                ShardPos {
+                    offset: bytes.len() as u64,
+                    prefix_sha256: sha256_of(&bytes),
+                },
+            );
+        }
+        Ok(Cursor {
+            authority: self.id.clone(),
+            head: self.head_token(&sizes),
+            shards,
+        })
+    }
+
+    fn read_from(&self, cursor: &Cursor, limits: ReadLimits) -> Result<ReadPage> {
+        let paths = list_shard_files(&self.root);
+        let sizes = self.sizes();
+        let head = self.head_token(&sizes);
+        let root = self.root.clone();
+        let load = |path: &str| -> Result<Vec<u8>> {
+            std::fs::read(root.join(path)).map_err(|e| {
+                StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    format!("local shard {path} unreadable: {e}"),
+                )
+            })
+        };
+        // Local appends are fast-forwards by construction; a cursor
+        // minted under another authority never descends.
+        let descends = cursor.head.is_empty() || cursor.authority == self.id;
+        let mut verified = std::collections::HashSet::new();
+        tail_shards(
+            &self.id,
+            &head,
+            &paths,
+            &sizes,
+            cursor,
+            descends,
+            limits,
+            &load,
+            &mut verified,
+        )
+    }
+
+    fn fetch_object(&self, sha256: &str, max_bytes: u64) -> Result<FetchStream> {
+        let git = GitStore::new(self.id.clone(), self.role, self.root.clone(), "HEAD");
+        let git = match &self.evidence_root {
+            Some(root) => git.with_evidence_root(root.clone()),
+            None => git,
+        };
+        git.fetch_object(sha256, max_bytes)
+    }
+}
+
+/// Negotiated bounds from the wire `hello` exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireLimits {
+    /// `max_events_per_append`.
+    pub max_events_per_append: u64,
+    /// `max_append_bytes`.
+    pub max_append_bytes: u64,
+    /// `max_events_per_read`.
+    pub max_events_per_read: u64,
+    /// `max_read_bytes`.
+    pub max_read_bytes: u64,
+    /// `max_line_bytes`.
+    pub max_line_bytes: u64,
+    /// `max_event_line_bytes`.
+    pub max_event_line_bytes: u64,
+    /// `max_object_bytes`.
+    pub max_object_bytes: u64,
+}
+
+impl WireLimits {
+    fn from_json(value: &serde_json::Value) -> Result<Self> {
+        let get = |key: &str| -> Result<u64> {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    StoreRefusal::new(
+                        RefusalClass::BadRequest,
+                        format!("wire hello limits missing {key}"),
+                    )
+                })
+        };
+        Ok(Self {
+            max_events_per_append: get("max_events_per_append")?,
+            max_append_bytes: get("max_append_bytes")?,
+            max_events_per_read: get("max_events_per_read")?,
+            max_read_bytes: get("max_read_bytes")?,
+            max_line_bytes: get("max_line_bytes")?,
+            max_event_line_bytes: get("max_event_line_bytes")?,
+            max_object_bytes: get("max_object_bytes")?,
+        })
+    }
+}
+
+fn b64_decode(text: &str) -> std::result::Result<Vec<u8>, String> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut table = [255_u8; 256];
+    for (i, b) in ALPHABET.iter().enumerate() {
+        table[*b as usize] = i as u8;
+    }
+    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clean.len() % 4 != 0 {
+        return Err("invalid base64 length".to_owned());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks(4) {
+        let pad = chunk.iter().filter(|b| **b == b'=').count();
+        if pad > 2 || (pad > 0 && &chunk[4 - pad..] != vec![b'='; pad].as_slice()) {
+            return Err("invalid base64 padding".to_owned());
+        }
+        let mut acc: u32 = 0;
+        for (i, b) in chunk.iter().enumerate() {
+            let value = if *b == b'=' {
+                0
+            } else {
+                let digit = table[*b as usize];
+                if digit == 255 {
+                    return Err("invalid base64 character".to_owned());
+                }
+                u32::from(digit)
+            };
+            acc |= value << (18 - 6 * i);
+        }
+        out.push((acc >> 16) as u8);
+        if pad < 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(acc as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn refusal_from_wire(value: &serde_json::Value) -> StoreRefusal {
+    let class = match value.get("class").and_then(|v| v.as_str()) {
+        Some("unavailable") => RefusalClass::Unavailable,
+        Some("auth") => RefusalClass::Auth,
+        Some("rate-limited") => RefusalClass::RateLimited,
+        Some("version-unsupported") => RefusalClass::VersionUnsupported,
+        Some("conflicting-event-id") => RefusalClass::ConflictingEventId,
+        Some("cursor-invalid") => RefusalClass::CursorInvalid,
+        Some("store-rewrite") => RefusalClass::StoreRewrite,
+        Some("object-missing") => RefusalClass::ObjectMissing,
+        Some("object-too-large") => RefusalClass::ObjectTooLarge,
+        Some("object-digest-mismatch") => RefusalClass::ObjectDigestMismatch,
+        _ => RefusalClass::BadRequest,
+    };
+    let message = value
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("wire refusal")
+        .to_owned();
+    StoreRefusal::new(class, message)
+}
+
+fn cursor_to_json(cursor: &Cursor) -> serde_json::Value {
+    let shards: serde_json::Map<String, serde_json::Value> = cursor
+        .shards
+        .iter()
+        .map(|(path, pos)| {
+            (
+                path.clone(),
+                serde_json::json!({"offset": pos.offset, "prefix_sha256": pos.prefix_sha256}),
+            )
+        })
+        .collect();
+    serde_json::json!({"authority": cursor.authority, "head": cursor.head, "shards": shards})
+}
+
+fn cursor_from_json(value: &serde_json::Value) -> Result<Cursor> {
+    let bad = || StoreRefusal::new(RefusalClass::BadRequest, "wire cursor is malformed");
+    let authority = value
+        .get("authority")
+        .and_then(|v| v.as_str())
+        .ok_or_else(bad)?
+        .to_owned();
+    let head = value
+        .get("head")
+        .and_then(|v| v.as_str())
+        .ok_or_else(bad)?
+        .to_owned();
+    let mut shards = BTreeMap::new();
+    if let Some(map) = value.get("shards").and_then(|v| v.as_object()) {
+        for (path, pos) in map {
+            shards.insert(
+                path.clone(),
+                ShardPos {
+                    offset: pos
+                        .get("offset")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(bad)?,
+                    prefix_sha256: pos
+                        .get("prefix_sha256")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(bad)?
+                        .to_owned(),
+                },
+            );
+        }
+    }
+    Ok(Cursor {
+        authority,
+        head,
+        shards,
+    })
+}
+
+/// Subprocess connector speaking `ci-hub-store-wire/v1`.
+///
+/// One long-lived child, strictly sequential JSONL requests. The
+/// connector honours negotiated limits by splitting batches before
+/// sending; an event line above the negotiated bound refuses
+/// locally with `bad-request` and is never sent (it stays spooled
+/// upstream, per contract §3.1).
+struct WireSession {
+    _child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    next_id: u64,
+}
+
+/// A live wire connector with negotiated limits. Reads borrow the
+/// session through interior mutability: the protocol is strictly
+/// sequential, so one borrow at a time is the whole discipline.
+pub struct WireStore {
+    id: String,
+    role: Role,
+    session: std::cell::RefCell<WireSession>,
+    limits: WireLimits,
+}
+
+impl WireStore {
+    /// Spawn `argv` and negotiate `hello` for `role`.
+    pub fn spawn(id: impl Into<String>, role: Role, argv: &[String]) -> Result<Self> {
+        let unavailable = |e: std::io::Error| {
+            StoreRefusal::new(
+                RefusalClass::Unavailable,
+                format!("wire connector spawn failed: {e}"),
+            )
+        };
+        let (program, rest) = argv
+            .split_first()
+            .ok_or_else(|| StoreRefusal::new(RefusalClass::BadRequest, "wire command is empty"))?;
+        let mut child = Command::new(program)
+            .args(rest)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .map_err(unavailable)?;
+        let stdin = child.stdin.take().expect("stdin piped");
+        let stdout = std::io::BufReader::new(child.stdout.take().expect("stdout piped"));
+        let mut store = Self {
+            id: id.into(),
+            role,
+            session: std::cell::RefCell::new(WireSession {
+                _child: child,
+                stdin,
+                stdout,
+                next_id: 0,
+            }),
+            limits: WireLimits {
+                max_events_per_append: 1000,
+                max_append_bytes: 67_108_864,
+                max_events_per_read: 1000,
+                max_read_bytes: 16_777_216,
+                max_line_bytes: 67_108_864,
+                max_event_line_bytes: 67_108_864,
+                max_object_bytes: 50_331_648,
+            },
+        };
+        let hello = store.request(serde_json::json!({
+            "op": "hello",
+            "protocol": "ci-hub-store-wire/v1",
+            "role": role.as_wire(),
+            "client": format!("local-ci-hub/{}", env!("CARGO_PKG_VERSION")),
+        }))?;
+        let version = hello.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+        if version != "ci-hub-store-wire/v1" {
+            return Err(StoreRefusal::new(
+                RefusalClass::VersionUnsupported,
+                format!("wire hello answered unsupported protocol {version:?}"),
+            ));
+        }
+        if hello.get("role").and_then(|v| v.as_str()) != Some(role.as_wire()) {
+            return Err(StoreRefusal::new(
+                RefusalClass::BadRequest,
+                "wire hello role mismatch",
+            ));
+        }
+        store.limits = WireLimits::from_json(hello.get("limits").ok_or_else(|| {
+            StoreRefusal::new(RefusalClass::BadRequest, "wire hello missing limits")
+        })?)?;
+        Ok(store)
+    }
+
+    /// The negotiated limits.
+    pub fn limits(&self) -> WireLimits {
+        self.limits
+    }
+
+    fn send_line(&self, line: &str) -> Result<()> {
+        use std::io::Write;
+        if line.len() as u64 + 1 > self.limits.max_line_bytes {
+            return Err(StoreRefusal::new(
+                RefusalClass::BadRequest,
+                "wire request line exceeds the negotiated max_line_bytes",
+            ));
+        }
+        let mut session = self.session.borrow_mut();
+        session
+            .stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| session.stdin.write_all(b"\n"))
+            .and_then(|()| session.stdin.flush())
+            .map_err(|e| {
+                StoreRefusal::new(RefusalClass::Unavailable, format!("wire write failed: {e}"))
+            })
+    }
+
+    fn read_line(&self) -> Result<String> {
+        use std::io::BufRead;
+        let mut line = String::new();
+        let n = self
+            .session
+            .borrow_mut()
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| {
+                StoreRefusal::new(RefusalClass::Unavailable, format!("wire read failed: {e}"))
+            })?;
+        if n == 0 {
+            return Err(StoreRefusal::new(
+                RefusalClass::Unavailable,
+                "wire connector closed the connection",
+            ));
+        }
+        Ok(line.trim_end_matches(['\n', '\r']).to_owned())
+    }
+
+    fn request(&self, mut body: serde_json::Value) -> Result<serde_json::Value> {
+        let id = {
+            let mut session = self.session.borrow_mut();
+            session.next_id += 1;
+            session.next_id.to_string()
+        };
+        body["id"] = serde_json::json!(id);
+        let line = serde_json::to_string(&body).map_err(|e| {
+            StoreRefusal::new(
+                RefusalClass::BadRequest,
+                format!("request not serializable: {e}"),
+            )
+        })?;
+        self.send_line(&line)?;
+        let raw = self.read_line()?;
+        let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            StoreRefusal::new(
+                RefusalClass::Unavailable,
+                format!("wire response is not JSON: {e}"),
+            )
+        })?;
+        if value.get("id").and_then(|v| v.as_str()) != Some(id.as_str()) {
+            return Err(StoreRefusal::new(
+                RefusalClass::Unavailable,
+                "wire response id mismatch; connection is unusable",
+            ));
+        }
+        if value.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            Ok(value)
+        } else {
+            Err(refusal_from_wire(&value))
+        }
+    }
+}
+
+impl Store for WireStore {
+    fn role(&self) -> Role {
+        self.role
+    }
+
+    fn connector_id(&self) -> &str {
+        &self.id
+    }
+
+    fn append(&mut self, batch: &[BatchLine]) -> Result<Vec<EventAck>> {
+        // Split by negotiated bounds; over-long lines refuse locally.
+        let mut results: Vec<Option<EventAck>> = vec![None; batch.len()];
+        let mut pending: Vec<usize> = Vec::new();
+        for (index, line) in batch.iter().enumerate() {
+            let escaped_len = serde_json::to_string(&line.line)
+                .map(|s| s.len() as u64)
+                .unwrap_or(u64::MAX);
+            if escaped_len > self.limits.max_event_line_bytes {
+                results[index] = Some(EventAck {
+                    event_id: line.event_id.clone(),
+                    status: AckStatus::Refused {
+                        class: RefusalClass::BadRequest,
+                        message: "event line exceeds the negotiated max_event_line_bytes; refused before send".to_owned(),
+                    },
+                });
+            } else {
+                pending.push(index);
+            }
+        }
+        let mut start = 0_usize;
+        while start < pending.len() {
+            let mut end = start;
+            let mut bytes: u64 = 0;
+            while end < pending.len() {
+                let width = batch[pending[end]].line.len() as u64;
+                if end > start
+                    && ((end - start) as u64 >= self.limits.max_events_per_append
+                        || bytes + width > self.limits.max_append_bytes)
+                {
+                    break;
+                }
+                bytes += width;
+                end += 1;
+            }
+            let chunk = &pending[start..end];
+            let events: Vec<serde_json::Value> = chunk
+                .iter()
+                .map(
+                    |i| serde_json::json!({"event_id": batch[*i].event_id, "line": batch[*i].line}),
+                )
+                .collect();
+            let response = self.request(serde_json::json!({"op": "append", "events": events}))?;
+            let acks = response
+                .get("acks")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    StoreRefusal::new(RefusalClass::Unavailable, "wire append acks missing")
+                })?;
+            if acks.len() != chunk.len() {
+                return Err(StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    "wire append ack count differs from the batch",
+                ));
+            }
+            for (slot, ack) in chunk.iter().zip(acks.iter()) {
+                let status = match ack.get("status").and_then(|v| v.as_str()) {
+                    Some("stored") => AckStatus::Stored,
+                    Some("duplicate") => AckStatus::Duplicate,
+                    _ => {
+                        let refusal = refusal_from_wire(ack);
+                        AckStatus::Refused {
+                            class: refusal.class,
+                            message: refusal.message,
+                        }
+                    }
+                };
+                results[*slot] = Some(EventAck {
+                    event_id: batch[*slot].event_id.clone(),
+                    status,
+                });
+            }
+            start = end;
+        }
+        Ok(results
+            .into_iter()
+            .map(|ack| ack.expect("every slot acked"))
+            .collect())
+    }
+
+    fn head(&self) -> Result<Cursor> {
+        self.wire_head()
+    }
+
+    fn read_from(&self, cursor: &Cursor, limits: ReadLimits) -> Result<ReadPage> {
+        self.read_page(cursor, limits)
+    }
+
+    fn fetch_object(&self, sha256: &str, max_bytes: u64) -> Result<FetchStream> {
+        // The trait streams; the wire fetch completes into memory
+        // here (bounded by the negotiated cap), then streams from it.
+        let data = self.fetch(sha256, max_bytes)?;
+        let len = data.len() as u64;
+        Ok(FetchStream::new(
+            Box::new(std::io::Cursor::new(data)),
+            len,
+            sha256.to_owned(),
+        ))
+    }
+}
+
+impl WireStore {
+    /// `head()` over the mutable session (the trait's `head` is
+    /// `&self`; the wire protocol is stateful, so callers that need
+    /// wire reads use these inherent methods).
+    pub fn wire_head(&self) -> Result<Cursor> {
+        let response = self.request(serde_json::json!({"op": "head"}))?;
+        cursor_from_json(response.get("cursor").ok_or_else(|| {
+            StoreRefusal::new(RefusalClass::Unavailable, "wire head cursor missing")
+        })?)
+    }
+
+    /// One `read_from` page over the mutable session.
+    pub fn read_page(&self, cursor: &Cursor, limits: ReadLimits) -> Result<ReadPage> {
+        let limit = limits
+            .max_events
+            .min(self.limits.max_events_per_read as usize);
+        let response = self.request(serde_json::json!({
+            "op": "read_from",
+            "cursor": cursor_to_json(cursor),
+            "limit": limit,
+        }))?;
+        let mut events = Vec::new();
+        if let Some(list) = response.get("events").and_then(|v| v.as_array()) {
+            for event in list {
+                events.push(ShardEvent {
+                    shard: event
+                        .get("shard")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    offset: event
+                        .get("offset")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    line: event
+                        .get("line")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                });
+            }
+        }
+        let cursor_reset = response
+            .get("cursor_reset")
+            .and_then(|v| v.get("reason"))
+            .and_then(|v| v.as_str())
+            .map(|reason| match reason {
+                "prefix-mismatch" => ResetReason::PrefixMismatch,
+                "shard-removed" => ResetReason::ShardRemoved,
+                _ => ResetReason::HeadRewrite,
+            });
+        Ok(ReadPage {
+            events,
+            next_cursor: cursor_from_json(response.get("next_cursor").ok_or_else(|| {
+                StoreRefusal::new(RefusalClass::Unavailable, "wire next_cursor missing")
+            })?)?,
+            more: response
+                .get("more")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            cursor_reset,
+        })
+    }
+
+    /// One bounded `fetch` over the mutable session, verified.
+    pub fn fetch(&self, sha256: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let cap = max_bytes.min(self.limits.max_object_bytes);
+        let id = {
+            let mut session = self.session.borrow_mut();
+            session.next_id += 1;
+            session.next_id.to_string()
+        };
+        let request = serde_json::json!({
+            "id": id, "op": "fetch", "sha256": sha256, "max_bytes": cap,
+        });
+        self.send_line(&serde_json::to_string(&request).expect("serializable"))?;
+        let begin: serde_json::Value = serde_json::from_str(&self.read_line()?).map_err(|e| {
+            StoreRefusal::new(
+                RefusalClass::Unavailable,
+                format!("wire fetch response is not JSON: {e}"),
+            )
+        })?;
+        if begin.get("id").and_then(|v| v.as_str()) != Some(id.as_str()) {
+            return Err(StoreRefusal::new(
+                RefusalClass::Unavailable,
+                "wire response id mismatch; connection is unusable",
+            ));
+        }
+        if begin.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            return Err(refusal_from_wire(&begin));
+        }
+        let declared = begin
+            .get("declared_len")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                StoreRefusal::new(RefusalClass::Unavailable, "wire fetch declared_len missing")
+            })?;
+        if declared > cap {
+            return Err(StoreRefusal::new(
+                RefusalClass::ObjectTooLarge,
+                format!("declared length {declared} exceeds max_bytes {cap}"),
+            ));
+        }
+        let mut data: Vec<u8> = Vec::new();
+        loop {
+            let line: serde_json::Value =
+                serde_json::from_str(&self.read_line()?).map_err(|e| {
+                    StoreRefusal::new(
+                        RefusalClass::Unavailable,
+                        format!("wire fetch line is not JSON: {e}"),
+                    )
+                })?;
+            if line.get("id").and_then(|v| v.as_str()) != Some(id.as_str()) {
+                return Err(StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    "wire response id mismatch; connection is unusable",
+                ));
+            }
+            match line.get("phase").and_then(|v| v.as_str()) {
+                Some("chunk") => {
+                    let b64 = line.get("data_b64").and_then(|v| v.as_str()).unwrap_or("");
+                    let decoded = b64_decode(b64)
+                        .map_err(|e| StoreRefusal::new(RefusalClass::ObjectDigestMismatch, e))?;
+                    if decoded.len() > 1024 * 1024 {
+                        return Err(StoreRefusal::new(
+                            RefusalClass::ObjectDigestMismatch,
+                            "fetch chunk exceeds 1 MiB decoded",
+                        ));
+                    }
+                    data.extend_from_slice(&decoded);
+                    if data.len() as u64 > declared {
+                        return Err(StoreRefusal::new(
+                            RefusalClass::ObjectDigestMismatch,
+                            "object overruns its declared length",
+                        ));
+                    }
+                }
+                Some("end") => break,
+                Some("abort") => return Err(refusal_from_wire(&line)),
+                _ => {
+                    return Err(StoreRefusal::new(
+                        RefusalClass::Unavailable,
+                        "wire fetch phase missing or unknown",
+                    ))
+                }
+            }
+        }
+        if data.len() as u64 != declared || sha256_of(&data) != sha256 {
+            return Err(StoreRefusal::new(
+                RefusalClass::ObjectDigestMismatch,
+                "object sha256 or length differs",
+            ));
+        }
+        Ok(data)
+    }
+}
+
 fn decompress_bounded(compressed: &[u8], max_bytes: u64) -> Result<Vec<u8>> {
     use std::io::Write;
     let mut child = Command::new("zstd")

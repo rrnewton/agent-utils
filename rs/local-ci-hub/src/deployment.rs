@@ -19,6 +19,49 @@ pub const DEFAULT_BINDING_TREE_FIELD: &str = "tree";
 /// Built-in default for `--evidence-head-field`.
 pub const DEFAULT_EVIDENCE_HEAD_FIELD: &str = "validated_head_sha";
 
+/// One configured store connector (`stores[]` entry).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreConfig {
+    /// Connector id (cursor authority for its reads).
+    pub id: String,
+    /// `record`, `publish`, or `local`.
+    pub role: String,
+    /// `memory`, `local`, `git`, or `wire`.
+    pub kind: String,
+    /// Local store root (kind `local`).
+    pub root: Option<String>,
+    /// Checkout/repo path (kind `git`).
+    pub repo: Option<String>,
+    /// Evidence archive root for object fetch.
+    pub evidence_root: Option<String>,
+    /// Plugin command argv (kind `wire`).
+    pub command: Option<Vec<String>>,
+}
+
+/// Publication settings (`publish` object).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishSettings {
+    /// Dedicated clean checkout of the ledger repository.
+    pub checkout: String,
+    /// Remote name (default `origin`).
+    pub remote: Option<String>,
+    /// Branch name (default `main`).
+    pub branch: Option<String>,
+    /// Publish attempts (default 5).
+    pub attempts: Option<u32>,
+    /// Committer/author name (explicit, never inherited).
+    pub identity_name: String,
+    /// Committer/author email.
+    pub identity_email: String,
+    /// One final commit-message attribution line, when required.
+    pub attribution: Option<String>,
+    /// Serialized-writer command argv (`<argv> publish <commit>`),
+    /// replacing the direct push.
+    pub writer: Option<Vec<String>>,
+}
+
 /// One deployment's front-door settings, as stored in a `--config` file.
 ///
 /// Every field is optional in the file: an absent key (or, for the two
@@ -51,6 +94,15 @@ pub struct DeploymentConfig {
     /// Index file path (`--index`); `null` means an ephemeral
     /// in-memory index.
     pub index: Option<String>,
+    /// Configured store connectors (fan-out write set).
+    #[serde(default)]
+    pub stores: Vec<StoreConfig>,
+    /// Connector id that is the single read authority.
+    pub read_authority: Option<String>,
+    /// Local spool directory for publish-bound batches.
+    pub spool_dir: Option<String>,
+    /// Publication settings, when publishing to git.
+    pub publish: Option<PublishSettings>,
 }
 
 fn require_non_empty(field: &str, value: &str) -> Result<(), String> {
@@ -101,6 +153,66 @@ impl DeploymentConfig {
         }
         if let Some(value) = &self.index {
             require_non_empty("index", value)?;
+        }
+        if let Some(value) = &self.spool_dir {
+            require_non_empty("spool_dir", value)?;
+        }
+        if let Some(value) = &self.read_authority {
+            require_non_empty("read_authority", value)?;
+            if !self.stores.iter().any(|s| s.id == *value) {
+                return Err("deployment config read_authority names no configured store".to_owned());
+            }
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for store in &self.stores {
+            require_non_empty("stores[].id", &store.id)?;
+            if !ids.insert(store.id.clone()) {
+                return Err(format!(
+                    "deployment config duplicates store id {:?}",
+                    store.id
+                ));
+            }
+            if !matches!(store.role.as_str(), "record" | "publish" | "local") {
+                return Err(format!(
+                    "deployment config store {:?} has unknown role {:?}",
+                    store.id, store.role
+                ));
+            }
+            match store.kind.as_str() {
+                "memory" => {}
+                "local" => match &store.root {
+                    Some(root) => require_non_empty("stores[].root", root)?,
+                    None => return Err("deployment config local store needs root".to_owned()),
+                },
+                "git" => match &store.repo {
+                    Some(repo) => require_non_empty("stores[].repo", repo)?,
+                    None => return Err("deployment config git store needs repo".to_owned()),
+                },
+                "wire" => match &store.command {
+                    Some(command) if !command.is_empty() => {}
+                    _ => return Err("deployment config wire store needs a command".to_owned()),
+                },
+                other => {
+                    return Err(format!(
+                        "deployment config store {:?} has unknown kind {other:?}",
+                        store.id
+                    ))
+                }
+            }
+            if let Some(root) = &store.evidence_root {
+                require_non_empty("stores[].evidence_root", root)?;
+            }
+        }
+        if let Some(publish) = &self.publish {
+            require_non_empty("publish.checkout", &publish.checkout)?;
+            require_non_empty("publish.identity_name", &publish.identity_name)?;
+            require_non_empty("publish.identity_email", &publish.identity_email)?;
+            if publish.writer.as_ref().is_some_and(|w| w.is_empty()) {
+                return Err("deployment config publish.writer is empty".to_owned());
+            }
+            if publish.attempts == Some(0) {
+                return Err("deployment config publish.attempts must be at least 1".to_owned());
+            }
         }
         Ok(())
     }
