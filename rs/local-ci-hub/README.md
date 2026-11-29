@@ -42,10 +42,13 @@ local-ci-hub ledger verdicts       # one JSON verdict per commit
 
 `history newest-green` answers the newest first-parent commit whose
 folded rows qualify (exit 0; 3 when the window has records but no
-green; 4 when it has no evidence). `history first-bad --cell NAME`
-localizes a gate/cell pass-to-fail transition (exit 0), or reports
-an indeterminate window with a bisect probe (75), a failure with
-no known good (3), or no evidence/transition (4). Both name the
+qualifying green; 4 when it has no evidence). `history first-bad
+--cell NAME` is anchored on the newest recorded outcome: it
+localizes the current pass-to-fail transition (exit 0), or
+reports an indeterminate window or flaky evidence (75, rerun to
+localize), a failure with no known good (3), or a tip whose
+newest record passes / no evidence (4). A healed historical
+failure is never blamed. Both name the
 consumer behaviors they do not evaluate — tree matches,
 gate-schema floors, ledger freshness, an answer cache, and
 admission-floor proofs — in text and JSON output, rather than

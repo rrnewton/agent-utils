@@ -7,18 +7,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp_base(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "local-ci-hub-history-{tag}-{}",
-        std::process::id()
-            ^ (std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u32)
-                .unwrap_or(0))
-    ))
+    // Under the crate's target dir, never host /tmp.
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/test-tmp")
+        .join(format!(
+            "local-ci-hub-history-{tag}-{}",
+            std::process::id()
+                ^ (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u32)
+                    .unwrap_or(0))
+        ))
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    local_ci_hub::store::clear_git_env(&mut command);
+    let out = command
+        .env("GIT_NO_LAZY_FETCH", "1")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -109,6 +115,9 @@ fn hub_json(repo: &Path, extra: &[&str]) -> std::process::Output {
 }
 
 fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    // Never open a non-regular file for the snapshot either: the
+    // runs fixture includes a symlink, and opening special files
+    // could block or spin exactly like the code under test must not.
     fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
             .unwrap()
@@ -116,15 +125,24 @@ fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
             .collect();
         entries.sort();
         for path in entries {
-            if path.is_dir() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            if metadata.file_type().is_symlink() {
+                out.insert(
+                    rel,
+                    format!("symlink->{}", std::fs::read_link(&path).unwrap().display())
+                        .into_bytes(),
+                );
+            } else if metadata.is_dir() {
                 walk(&path, root, out);
-            } else {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned();
+            } else if metadata.is_file() {
                 out.insert(rel, std::fs::read(&path).unwrap());
+            } else {
+                out.insert(rel, b"<non-regular>".to_vec());
             }
         }
     }
@@ -154,14 +172,24 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
             "e1",
             &commits[0],
             "pass",
-            &[("cell-a", "pass"), ("cell-b", "pass")],
+            &[("cell-a", "pass"), ("cell-b", "pass"), ("cell-d", "pass")],
         ),
-        event_line("e2", &commits[1], "fail", &[("cell-a", "fail")]),
+        event_line(
+            "e2",
+            &commits[1],
+            "fail",
+            &[("cell-a", "fail"), ("cell-d", "fail")],
+        ),
         event_line(
             "e3",
             &commits[2],
             "pass",
-            &[("cell-a", "pass"), ("cell-b", "fail"), ("cell-c", "fail")],
+            &[
+                ("cell-a", "pass"),
+                ("cell-b", "fail"),
+                ("cell-c", "fail"),
+                ("cell-d", "fail"),
+            ],
         ),
     ];
     std::fs::write(
@@ -184,12 +212,42 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
     )
     .unwrap();
     std::fs::write(runs_dir.join("broken.json"), "not json").unwrap();
+    // A duplicate of run-old under another file name, a symlink
+    // to a valid handle outside the directory, and an oversize
+    // file: list must keep the duplicate visible and report the
+    // other two unreadable without following or reading them.
+    std::fs::copy(
+        runs_dir.join("run-old.json"),
+        runs_dir.join("run-old-copy.json"),
+    )
+    .unwrap();
+    let outside = base.join("outside-handle.json");
+    std::fs::copy(runs_dir.join("run-new.json"), &outside).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, runs_dir.join("link.json")).unwrap();
+    let oversize = std::fs::File::create(runs_dir.join("oversize.json")).unwrap();
+    oversize.set_len(1_048_577).unwrap();
+    // A non-SQLite persistent-index sentinel: history must skip
+    // the persistent index, never delete or rewrite this file.
+    let index_path = base.join("index.sqlite3");
+    std::fs::write(&index_path, "not-sqlite").unwrap();
+    let index_arg = index_path.to_string_lossy().into_owned();
 
     let before = snapshot(&base);
 
     // newest-green: code commit 3, with the ledger commit and
     // unrecorded commit 4 above it.
-    let out = hub(&repo, &["history", "newest-green", "--branch", "main"]);
+    let out = hub(
+        &repo,
+        &[
+            "history",
+            "newest-green",
+            "--branch",
+            "main",
+            "--index",
+            &index_arg,
+        ],
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -240,9 +298,21 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // first-bad: adjacent localization, wide window, missing good,
-    // and no evidence keep their distinct exits.
+    // first-bad is tip-anchored: cell-a healed (its newest
+    // record passes), cell-d is the adjacent current break.
     let out = hub(&repo, &["history", "first-bad", "--cell", "cell-a"]);
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("FIRST-BAD TIP-GREEN"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = hub(&repo, &["history", "first-bad", "--cell", "cell-d"]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -290,6 +360,11 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
     let old_at = text.find("run-old").expect("lists old run");
     assert!(new_at < old_at, "newest first: {text}");
     assert!(text.contains("UNREADABLE broken.json"), "{text}");
+    assert!(
+        text.contains("UNREADABLE link.json: not a regular file"),
+        "{text}"
+    );
+    assert!(text.contains("UNREADABLE oversize.json"), "{text}");
     assert!(text.contains("liveness=not-evaluated"), "{text}");
 
     let out = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
@@ -305,6 +380,22 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
         .output()
         .expect("hub runs");
     assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("UNREADABLE broken.json"),
+        "missing status keeps unreadable handles visible: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Duplicate run ids refuse by name instead of picking one.
+    let out = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
+        .args(["run", "status", "run-old", "--runs-dir", &runs])
+        .output()
+        .expect("hub runs");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("duplicate run handle run-old"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // The whole surface is read-only: every byte of the fixture
     // (repo including .git, and the runs directory) is unchanged.

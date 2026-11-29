@@ -6,7 +6,9 @@
 //! `ledger digest-rows` / `ledger verdicts` expose the folded history.
 //! Every answer names the read authority and cursor it folded. Exit
 //! codes: 0 qualified, 1 not-qualified or refused, 2 no-result or
-//! cannot-tell, 75 could-not-run. History and read-only run listing
+//! cannot-tell, 75 could-not-run — reused by `history first-bad`
+//! to mean indeterminate or flaky evidence: rerun to localize; it
+//! is neither a pass nor a failure verdict. History and read-only run listing
 //! are S5 step 1; starting runs arrives in later S5 steps and is
 //! absent (never stubbed) here.
 
@@ -241,13 +243,14 @@ enum HistoryAction {
         /// (default: the project root, else `.`).
         #[arg(long)]
         source_repo: Option<PathBuf>,
-        /// First-parent window cap (0 = no cap).
+        /// First-parent window cap (1..=100000).
         #[arg(long, default_value_t = 500)]
         max_commits: usize,
     },
-    /// First bad commit for one named gate or cell. Exit 0
-    /// localized, 75 indeterminate window, 3 failure without a
-    /// known good, 4 no evidence or no transition.
+    /// First bad commit for one named gate or cell, anchored on
+    /// the newest recorded outcome. Exit 0 localized, 75
+    /// indeterminate window or flaky evidence, 3 failure without
+    /// a known good, 4 tip-green or no evidence.
     FirstBad {
         /// Gate name, cell test/name, or slash-joined cell identity.
         #[arg(long, required = true)]
@@ -259,7 +262,7 @@ enum HistoryAction {
         /// (default: the project root, else `.`).
         #[arg(long)]
         source_repo: Option<PathBuf>,
-        /// First-parent window cap (0 = no cap).
+        /// First-parent window cap (1..=100000).
         #[arg(long, default_value_t = 500)]
         max_commits: usize,
     },
@@ -476,7 +479,7 @@ fn run_history(eff: &Effective, loaded: &Loaded, action: &HistoryAction) -> ! {
             std::process::exit(report.exit_code());
         }
         HistoryAction::FirstBad { cell, .. } => {
-            let report = history::first_bad(&rows, &commits, &branch, cell);
+            let report = history::first_bad(&rows, &commits, &branch, cell, &policy(eff));
             if eff.json {
                 println!(
                     "{}",
@@ -528,23 +531,46 @@ fn read_run_entries(dir: &Path) -> Result<Vec<RunEntry>, String> {
     paths.sort();
     let mut handles: Vec<RunEntry> = Vec::new();
     let mut unreadable: Vec<RunEntry> = Vec::new();
+    // A handle is a few hundred bytes; anything larger, linked,
+    // or not a plain file (a FIFO would hang the listing, a
+    // device would exhaust memory) is reported unreadable
+    // without ever being opened.
+    const MAX_RUN_HANDLE_BYTES: u64 = 1_048_576;
     for path in paths {
         let file = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let parsed = std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| {
-                let value: serde_json::Value =
-                    serde_json::from_str(&text).map_err(|e| e.to_string())?;
-                if value.get("schema").and_then(serde_json::Value::as_str)
-                    != Some("local-ci-hub/run/v1")
-                {
-                    return Err("unexpected schema (want local-ci-hub/run/v1)".to_owned());
-                }
-                serde_json::from_value::<RunHandle>(value).map_err(|e| e.to_string())
-            });
+        let read_capped = || -> Result<String, String> {
+            use std::io::Read;
+            let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if !metadata.file_type().is_file() {
+                return Err("not a regular file".to_owned());
+            }
+            if metadata.len() > MAX_RUN_HANDLE_BYTES {
+                return Err(format!("handle file exceeds {MAX_RUN_HANDLE_BYTES} bytes"));
+            }
+            let handle = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+            let mut bytes = Vec::new();
+            handle
+                .take(MAX_RUN_HANDLE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > MAX_RUN_HANDLE_BYTES {
+                return Err(format!("handle file exceeds {MAX_RUN_HANDLE_BYTES} bytes"));
+            }
+            String::from_utf8(bytes).map_err(|e| e.to_string())
+        };
+        let parsed = read_capped().and_then(|text| {
+            let value: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            if value.get("schema").and_then(serde_json::Value::as_str)
+                != Some("local-ci-hub/run/v1")
+            {
+                return Err("unexpected schema (want local-ci-hub/run/v1)".to_owned());
+            }
+            serde_json::from_value::<RunHandle>(value).map_err(|e| e.to_string())
+        });
         match parsed {
             Ok(handle) => handles.push(RunEntry::Handle {
                 file,
@@ -640,10 +666,42 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             std::process::exit(0);
         }
         RunAction::Status { run_id, .. } => {
-            let found = entries.iter().find(|entry| {
-                matches!(entry, RunEntry::Handle { handle, .. } if handle.run_id == *run_id)
-            });
-            match found {
+            let found: Vec<&RunEntry> = entries
+                .iter()
+                .filter(|entry| {
+                    matches!(entry, RunEntry::Handle { handle, .. } if handle.run_id == *run_id)
+                })
+                .collect();
+            if found.len() > 1 {
+                let files: Vec<&str> = found
+                    .iter()
+                    .map(|entry| match entry {
+                        RunEntry::Handle { file, .. } => file.as_str(),
+                        RunEntry::Unreadable { file, .. } => file.as_str(),
+                    })
+                    .collect();
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "found": false,
+                            "run_id": run_id,
+                            "duplicate_files": files,
+                            "runs_dir": runs_dir.display().to_string(),
+                            "not_evaluated": ["process-liveness"],
+                        })
+                    );
+                } else {
+                    eprintln!(
+                        "local-ci-hub: duplicate run handle {run_id} in {} ({})",
+                        runs_dir.display(),
+                        files.join(", ")
+                    );
+                }
+                std::process::exit(2);
+            }
+            match found.into_iter().next() {
                 Some(entry) => {
                     if cli.json {
                         println!(
@@ -679,6 +737,11 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                     std::process::exit(0);
                 }
                 None => {
+                    let unreadable: Vec<serde_json::Value> = entries
+                        .iter()
+                        .filter(|entry| matches!(entry, RunEntry::Unreadable { .. }))
+                        .map(entry_json)
+                        .collect();
                     if cli.json {
                         println!(
                             "{}",
@@ -687,6 +750,7 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                                 "found": false,
                                 "run_id": run_id,
                                 "runs_dir": runs_dir.display().to_string(),
+                                "unreadable": unreadable,
                                 "not_evaluated": ["process-liveness"],
                             })
                         );
@@ -695,6 +759,11 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                             "local-ci-hub: no run handle {run_id} in {}",
                             runs_dir.display()
                         );
+                        for entry in &entries {
+                            if let RunEntry::Unreadable { file, error } = entry {
+                                eprintln!("local-ci-hub: UNREADABLE {file}: {error}");
+                            }
+                        }
                     }
                     std::process::exit(2);
                 }
@@ -709,6 +778,17 @@ fn refusal_exit(refusal: &Refusal) -> ! {
 }
 
 fn load(eff: &Effective) -> Result<Loaded, String> {
+    load_indexed(eff, false)
+}
+
+/// Load with an ephemeral index even when `--index` names a
+/// file: history verbs are read-only and must never create,
+/// append to, refold into, or delete a persistent index.
+fn load_ephemeral(eff: &Effective) -> Result<Loaded, String> {
+    load_indexed(eff, true)
+}
+
+fn load_indexed(eff: &Effective, ephemeral_index: bool) -> Result<Loaded, String> {
     let authority = "git-lcd".to_owned();
     let mut store = GitStore::new(
         authority.clone(),
@@ -720,9 +800,11 @@ fn load(eff: &Effective) -> Result<Loaded, String> {
         store = store.with_evidence_root(root.clone());
     }
     let workspace_root = eff.repo.display().to_string();
-    let mut index = match &eff.index {
-        Some(path) => Index::open(path, &authority, &workspace_root).map_err(|e| format!("{e}"))?,
-        None => Index::in_memory(&authority, &workspace_root).map_err(|e| format!("{e}"))?,
+    let mut index = match (&eff.index, ephemeral_index) {
+        (Some(path), false) => {
+            Index::open(path, &authority, &workspace_root).map_err(|e| format!("{e}"))?
+        }
+        _ => Index::in_memory(&authority, &workspace_root).map_err(|e| format!("{e}"))?,
     };
     let start = index.cursor().map_err(|e| format!("{e}"))?;
     let config = ExpandConfig {
@@ -1449,7 +1531,11 @@ fn main() {
     {
         run_publish(&cli);
     }
-    let loaded = match load(&eff) {
+    let loaded = match if matches!(command, Command::History { .. }) {
+        load_ephemeral(&eff)
+    } else {
+        load(&eff)
+    } {
         Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("local-ci-hub: {error}");

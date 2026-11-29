@@ -757,7 +757,7 @@ fn gates_list(row: &PyValue) -> Vec<&PyValue> {
 
 /// A red gate: not aborted, with its result (or kind, when no truthy
 /// result is present) in the failure vocabulary.
-fn gate_is_red(gate: &PyValue) -> bool {
+pub(crate) fn gate_is_red(gate: &PyValue) -> bool {
     if matches!(gate.get("aborted"), Some(PyValue::Bool(true))) {
         return false;
     }
@@ -887,7 +887,7 @@ pub fn disposition(row: &PyValue, sha: &str, policy: &Policy) -> Disposition {
     Disposition::Failed
 }
 
-fn counted(row: &PyValue, policy: &Policy) -> bool {
+pub(crate) fn counted(row: &PyValue, policy: &Policy) -> bool {
     match &policy.counted_repos {
         None => true,
         Some(repos) => match row.get("repo") {

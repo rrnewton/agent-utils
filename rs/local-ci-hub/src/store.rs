@@ -49,6 +49,7 @@ pub fn clear_git_env(command: &mut Command) {
         "GIT_REPLACE_REF_BASE",
         "GIT_PROXY_COMMAND",
         "GIT_ALLOW_PROTOCOL",
+        "GIT_GRAFT_FILE",
     ] {
         command.env_remove(var);
     }
