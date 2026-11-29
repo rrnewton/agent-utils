@@ -416,14 +416,14 @@ def test_transfer_rename_eden_uses_sapling_in_both_editions(
 ) -> None:
     """#2520: a rename judges an Eden checkout with Sapling, never Git.
 
-    Flake cause (one combined-suite failure on a hot host, not
-    reproduced in repeated pair runs): the wrkslotsd adapter binary
-    comes from the shared content-keyed adapter cache, whose
-    build/publish/place surface other suites on the host share;
-    after a same-worktree build storm a cold build there is the
-    timing surface. This test therefore isolates its adapter-cache
-    root and rebuilds the session binary from it, so no other
-    suite's cache traffic can race its four transfers.
+    Flake cause (intermittent combined-suite failure): the fixture
+    owner identity captures the process start tick from /proc, and
+    the tick each edition re-reads when it writes its state-imported
+    event can roll by one between the two runs, so the imported
+    payloads differ in start_ticks alone. The test isolates its
+    adapter-cache root (the shared build/publish surface is the
+    other hot-host timing surface) and scrubs start_ticks, like
+    pid, from the compared payloads.
     """
     from tests import adapter_cache
     from wrkslots.tests import rust_binary
@@ -456,7 +456,7 @@ def test_transfer_rename_eden_uses_sapling_in_both_editions(
         def scrub(item: object) -> object:
             if isinstance(item, dict):
                 return {
-                    key: 0 if key == "pid" else scrub(item_value)
+                    key: 0 if key in ("pid", "start_ticks") else scrub(item_value)
                     for key, item_value in item.items()
                 }
             if isinstance(item, list):
