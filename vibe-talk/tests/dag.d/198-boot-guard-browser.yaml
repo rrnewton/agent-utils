@@ -1,0 +1,20 @@
+steps:
+  # `#2569 walk-boot-signin-stall`: the boot's start acts ran in a plain loop, and one that threw skipped every act
+  # after it, the sign-in screen's included, leaving a page with no screen. The walk serves the page script with the
+  # control bar's start act forced to throw: the sign-in screen still comes up, the error panel (in the page's flow,
+  # never over the sign-in) says once which part did not start, the failure is logged once, and signing in works.
+  - group: check
+    job: boot-guard-browser
+    desc: a start act forced to throw still leaves the sign-in screen up, with one plain sentence in the in-flow error panel and the rest of the page working (signing in reaches the main screen), in current Chromium at 393x852 by touch and 1280x800, light and dark (#2569)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/boot_guard_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 600
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 15
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824
