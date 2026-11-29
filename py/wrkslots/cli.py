@@ -18367,18 +18367,22 @@ def _undeclared_nested_linked_worktree(
     target_slot: Path,
     expected_common_by_path: Mapping[Path, Path],
     tolerated_paths: AbstractSet[Path],
+    cache_patterns_by_checkout: Mapping[Path, tuple[str, ...]],
 ) -> tuple[Path, Path, Path] | None:
     """First undeclared linked worktree inside ``target_slot`` (#2309).
 
     A linked worktree is recognised by its ``.git`` file: the gitdir it
     names lives under a ``worktrees`` directory of the owning
-    repository's common directory.  Submodule pointers name a gitdir
-    under ``modules`` instead and are judged by the nested-repository
-    rules, not here.  Declared checkouts (``expected_common_by_path``)
-    and explicitly tolerated paths are exempt.  Returns
-    ``(path, repository, common)`` in deterministic path order, or
-    ``None``.  An unreadable gitfile inside the slot fails closed by
-    the caller: its repository cannot be proven declared.
+    repository's common directory.  Anything whose common directory
+    lies under a ``modules`` directory is submodule-owned (including a
+    shared submodule's placed worktree) and is judged by the
+    nested-repository rules, not here, as is anything inside a
+    configured cache directory of its checkout.  Declared checkouts
+    (``expected_common_by_path``) and explicitly tolerated paths are
+    exempt.  Returns ``(path, repository, common)`` in deterministic
+    path order, or ``None``.  An unreadable gitfile inside the slot
+    fails closed by the caller: its repository cannot be proven
+    declared.
     """
 
     candidates: list[tuple[Path, Path, Path]] = []
@@ -18404,6 +18408,18 @@ def _undeclared_nested_linked_worktree(
             continue
         candidate = Path(dirpath).absolute()
         if candidate in expected_common_by_path or candidate in tolerated_paths:
+            continue
+        in_cache = any(
+            _path_is_within(candidate, checkout_path)
+            and any(
+                _cache_glob_contains_path(
+                    pattern, candidate.relative_to(checkout_path).as_posix()
+                )
+                for pattern in patterns
+            )
+            for checkout_path, patterns in cache_patterns_by_checkout.items()
+        )
+        if in_cache:
             continue
         gitdir: Path | None = None
         try:
@@ -18447,6 +18463,8 @@ def _undeclared_nested_linked_worktree(
                 )
             )
         if expected_common_by_path.get(candidate) == common:
+            continue
+        if "modules" in common.parts:
             continue
         repository = common.parent if common.name == ".git" else common
         candidates.append((candidate, repository, common))
@@ -18531,8 +18549,21 @@ def _assert_no_cross_repository_target_registrations(
         # refuses it by name, with case A's remedy; the refusal is a
         # StateError, whose #2104 refusal class is ``operator`` (it
         # clears when the operator declares or moves the worktree).
+        cache_patterns_by_checkout: dict[Path, tuple[str, ...]] = {}
+        for checkout in record.checkouts:
+            if checkout.vcs == "eden":
+                continue
+            checkout_path = _stored_path(
+                config, checkout.path, "checkout path"
+            ).absolute()
+            cache_patterns_by_checkout[checkout_path] = _cache_globs_for(
+                config, checkout.name
+            )
         undeclared = _undeclared_nested_linked_worktree(
-            target_slot, expected_common_by_path, tolerated_paths
+            target_slot,
+            expected_common_by_path,
+            tolerated_paths,
+            cache_patterns_by_checkout,
         )
         if undeclared is not None:
             nested_path, nested_repository, nested_common = undeclared

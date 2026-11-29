@@ -4838,12 +4838,6 @@ struct PreparedRemove {
     latest_read: Option<Value>,
 }
 
-/// Lock-free candidate validation for `remove_slot` (#1287): the fleet
-/// validation, the state-home reclaim preparation, the storage and
-/// handoff gates, the salvage gates and the process-use census all run
-/// here, before the mutation locks are taken. The locked commit only
-/// re-checks that this slot's record is unchanged (#1857).
-#[allow(clippy::too_many_arguments)]
 /// Refuse an undeclared nested linked worktree inside the slot (#2309).
 ///
 /// A linked worktree is recognised by its `.git` file: the gitdir it
@@ -4937,6 +4931,12 @@ fn refuse_undeclared_nested_linked_worktree(
                 };
             }
         }
+        if common
+            .components()
+            .any(|part| part.as_os_str() == std::ffi::OsStr::new("modules"))
+        {
+            continue;
+        }
         let repository = if common.file_name() == Some(std::ffi::OsStr::new(".git")) {
             common.parent().map(Path::to_path_buf).unwrap_or_default()
         } else {
@@ -4962,6 +4962,12 @@ fn refuse_undeclared_nested_linked_worktree(
     Ok(())
 }
 
+/// Lock-free candidate validation for `remove_slot` (#1287): the fleet
+/// validation, the state-home reclaim preparation, the storage and
+/// handoff gates, the salvage gates and the process-use census all run
+/// here, before the mutation locks are taken. The locked commit only
+/// re-checks that this slot's record is unchanged (#1857).
+#[allow(clippy::too_many_arguments)]
 fn prepare_remove(
     root: Option<&Path>,
     cfg: &Cfg,
