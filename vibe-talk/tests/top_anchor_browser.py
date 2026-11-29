@@ -234,12 +234,15 @@ def probe_frames(page: Page, extra_frames: int = 30) -> list[float]:
 
 def park(page: Page, index: int, where: str) -> dict[str, float]:
     """Put the reader at the end of the history, or with message `index` mid-list."""
+    # `#2545`: the reader's hand first (a wheel), so the move is the reader's own, not a page write.
     if where == "end":
-        page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; }")
+        page.evaluate("() => { const a = document.getElementById('scroll-area'); "
+                      "a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop = a.scrollHeight; }")
     else:
         page.evaluate("""(id) => {
           const area = document.getElementById('scroll-area');
           const row = document.querySelector(`#discord-log > li[data-id="${id}"]`);
+          area.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true}));
           area.scrollTop += row.getBoundingClientRect().top - area.getBoundingClientRect().top - area.clientHeight * 0.4;
         }""", message_id(index))
     settled(page)
@@ -287,6 +290,59 @@ def fold_walk(page: Page, label: str, index: int, last: int, where: str) -> str:
         start = park(page, index, where)
         notes.append(fold_toggle(page, label, index, start, "fold"))
     return "; ".join(notes)
+
+
+# `#2545`: resolves true once the list's place has stood unchanged for five frames (a condition, no clock).
+LIST_STILL_JS = """() => new Promise((done) => { const a = document.getElementById('scroll-area'); let last = a.scrollTop;
+  let run = 0; let seen = 0;
+  const step = () => { const now = a.scrollTop; run = now === last ? run + 1 : 0; last = now; seen += 1;
+    if (run >= 5) done(true); else if (seen >= 600) done(false); else requestAnimationFrame(step); };
+  requestAnimationFrame(step); })"""
+AREA_TOP_JS = "() => document.getElementById('scroll-area').scrollTop"
+FOOT_ROOM_JS = "() => scrollKeeping.footRoom(document.getElementById('scroll-area'))"
+
+
+def list_still(page: Page, label: str, what: str) -> None:
+    """Wait until the list stands still (`LIST_STILL_JS`)."""
+    for _ in range(40):
+        if page.evaluate(LIST_STILL_JS):
+            return
+    check(False, f"{label}: the list never stood still for five frames {what}")
+
+
+def keys_on_body(page: Page, label: str) -> str:
+    """`#2545`: at a desk, a scroll key with focus on the page's body (where a click on blank page or a header leaves
+    it) scrolls the list, and the page takes it for the reader's own scroll: `userMovedSince` turns true, and the room
+    held past the foot after a fold at the very end goes, the place being the reader's again (`#2076`). The keeper
+    hears keys on the document; before, it heard them on the list only and took this scroll for the page's."""
+    last = COUNT - 1
+    start = park(page, last, "end")
+    folded = page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{message_id(last)}\"]').getAttribute('data-collapsed')")
+    if folded == "true":
+        fold_toggle(page, label, last, start, "expand")
+        start = park(page, last, "end")
+    fold_toggle(page, label, last, start, "fold")
+    list_still(page, label, "after the fold at the end")
+    room = float(page.evaluate(FOOT_ROOM_JS))
+    check(room > 0, f"{label}: the fold at the very end held no room past the foot ({room}), so this proves nothing")
+    page.evaluate("() => { if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur(); }")
+    check(bool(page.evaluate("() => document.activeElement === document.body")), f"{label}: focus is not on the body")
+    moves: list[float] = []
+    for key in ("PageUp", "PageDown"):
+        page.evaluate("() => { window.__keyMark = scrollKeeping.captureScroll(); }")
+        before = float(page.evaluate(AREA_TOP_JS))
+        page.keyboard.press(key)
+        list_still(page, label, f"after {key}")
+        moved = float(page.evaluate(AREA_TOP_JS)) - before
+        check(abs(moved) >= 100, f"{label}: {key} with focus on the body moved the list only {moved:.1f} px")
+        check(bool(page.evaluate("() => scrollKeeping.userMovedSince(window.__keyMark)")),
+              f"{label}: {key} with focus on the body was not taken for the reader's scroll")
+        if key == "PageUp":
+            left = float(page.evaluate(FOOT_ROOM_JS))
+            check(left == 0, f"{label}: the room past the foot stayed ({left} px) after the reader's PageUp")
+        moves.append(moved)
+    return (f"keys on the body: PageUp {moves[0]:.0f} px and PageDown {moves[1]:+.0f} px, both the reader's; "
+            f"the room past the foot ({room:.0f} px) went")
 
 
 def details_walk(page: Page, label: str) -> str:
@@ -553,6 +609,8 @@ def run(chromium: object, args: argparse.Namespace, label: str, width: int, heig
                 report.append(f"{name}: {details_walk(page, name)}")
                 report.append(f"{name}: {arrival_holds(page, api, name)}")
                 report.append(f"{name}: {arrival_during_act(page, api, name, end_target(page, name))}")
+                if not touch:
+                    report.append(f"{name}: {keys_on_body(page, name)}")
             check(not errors, f"{name}: the page threw: {errors}")
             context.close()
     finally:

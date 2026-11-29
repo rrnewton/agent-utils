@@ -197,8 +197,9 @@ def walk(page: Page, api: PerfApi, label: str, total: int) -> list[dict[str, obj
     rows.append(measure(page, label, "refresh", refresh))
 
     def scroll() -> None:
+        # `#2545`: the reader's hand first (a wheel), so the scroll is the reader's, not a page write's.
         page.evaluate("""() => { const a = document.getElementById('scroll-area');
-            a.scrollTop = 0; a.dispatchEvent(new Event('scroll')); }""")
+            a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop = 0; a.dispatchEvent(new Event('scroll')); }""")
         page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
 
     rows.append(measure(page, label, "scroll-burst", scroll))

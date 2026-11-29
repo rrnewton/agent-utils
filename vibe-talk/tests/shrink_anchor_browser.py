@@ -310,9 +310,11 @@ def open_fold(page: Page) -> None:
 
 
 def scroll_row_to(page: Page, index: int, offset: float) -> None:
+    # `#2545`: the reader's hand first (a wheel), so the move is the reader's own, not a page write.
     page.evaluate("""([id, off]) => {
       const area = document.getElementById('scroll-area');
       const row = document.querySelector(`#discord-log > li[data-id="${id}"]`);
+      area.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true}));
       area.scrollTop += row.getBoundingClientRect().top - area.getBoundingClientRect().top - off;
     }""", [message_id(index), offset])
     settled(page)
@@ -518,7 +520,9 @@ def fuzz(page: Page, api: ShrinkApi, seed: int, steps: int, label: str) -> str:
         before = page.evaluate(SNAP, acted)
         check(before is not None, f"fuzz seed={seed} step={step}: no geometry for {acted}")
         if before["atFoot"]:
-            page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop -= 240; }")
+            # `#2545`: the reader's own move up, so their hand first.
+            page.evaluate("() => { const a = document.getElementById('scroll-area'); "
+                          "a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop -= 240; }")
             settled(page)
             before = page.evaluate(SNAP, acted)
         page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{acted}\"] .done-button').click()")

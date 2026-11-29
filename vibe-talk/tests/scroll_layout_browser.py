@@ -100,6 +100,8 @@ def walk(page: Page, label: str, shots: Path | None) -> None:
     until(page, "() => { const b = document.getElementById('jump-newest'); return b && !b.hidden; }",
           f"{label}: no jump-to-newest offer after scrolling up the history")
     page.evaluate("() => { window.__rect = 0; }")
+    # `#2545`: the reader's hand on the list, so the scrolls below take the reader's path, as before.
+    page.evaluate("() => document.getElementById('scroll-area').dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true}))")
     for _ in range(20):
         page.evaluate("() => document.getElementById('scroll-area').dispatchEvent(new Event('scroll'))")
     page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")

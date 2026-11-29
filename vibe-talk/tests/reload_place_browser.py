@@ -96,6 +96,8 @@ def walk(page: Page, base: str, label: str) -> None:
     # Read mid-channel, then filter with a search, as the owner did.
     page.evaluate("""() => {
       const area = document.getElementById('scroll-area');
+      // `#2545`: the reader's hand first, so this scroll is the reader's own, not a page write.
+      area.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true}));
       area.scrollTop = Math.round((area.scrollHeight - area.clientHeight) * 0.5);
       area.dispatchEvent(new Event('scroll'));
     }""")

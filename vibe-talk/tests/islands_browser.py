@@ -407,7 +407,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                                      "return s ? s.getBoundingClientRect().top : null; }")
             band = page.evaluate("() => { const a = document.getElementById('scroll-area'); const r = a.getBoundingClientRect(); "
                                  "return { top: r.top, bottom: r.top + a.clientHeight }; }")
-            page.evaluate("(dy) => { const a = document.getElementById('scroll-area'); a.scrollTop += dy; "
+            page.evaluate("(dy) => { const a = document.getElementById('scroll-area'); a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop += dy; "
                           "a.dispatchEvent(new Event('scroll')); }", seam_top - band["bottom"] + 100)
             waited = 0
             while api.count("around-error") == errors_before and waited < 300:
@@ -427,7 +427,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 page.screenshot(path=str(args.screenshots / f"{label}-1a-fill-failed.png"))
             # Scrolling again does not hammer the failed read (it waits); a tap after the server recovers fills.
             failed_count = api.count("around-error")
-            page.evaluate("() => document.getElementById('scroll-area').dispatchEvent(new Event('scroll'))")
+            # `#2545`: the reader scrolls again: their hand first (a wheel), then the scroll.
+            page.evaluate("() => { const a = document.getElementById('scroll-area'); "
+                          "a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.dispatchEvent(new Event('scroll')); }")
             frames(page, 5)
             check(api.count("around-error") == failed_count, f"{label}: scrolling at once asked the failed fill again")
             api.error_around = False
@@ -465,7 +467,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     check(seam_top is not None, f"{label}: no seam below the far-back island")
                     band = page.evaluate("() => { const a = document.getElementById('scroll-area'); const r = a.getBoundingClientRect(); "
                                          "return { top: r.top, bottom: r.top + a.clientHeight }; }")
-                    page.evaluate("(dy) => { const a = document.getElementById('scroll-area'); a.scrollTop += dy; "
+                    page.evaluate("(dy) => { const a = document.getElementById('scroll-area'); a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop += dy; "
                                   "a.dispatchEvent(new Event('scroll')); }", seam_top - band["bottom"] + 100)
                     waited = 0
                     while api.count("around") == asked and waited < 300:
@@ -534,7 +536,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             notes.append(f"after the top trim: steps back {steps} (around below the oldest held, then the cursor)")
             # 2. Newest from the far-back island: zero timeline reads, lands on the newest message.
             reads = len(api.read_log)
-            page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight * 0.1; "
+            page.evaluate("() => { const a = document.getElementById('scroll-area'); a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop = a.scrollHeight * 0.1; "
                           "a.dispatchEvent(new Event('scroll')); }")
             frames(page, 3)
             reads = len(api.read_log)
@@ -573,7 +575,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     continue
                 area_top = page.evaluate("() => document.getElementById('scroll-area').getBoundingClientRect().top")
                 # Scroll so the seam stands just above the band (the reader below it): it fills from below.
-                page.evaluate("(dy) => { const a = document.getElementById('scroll-area'); a.scrollTop += dy; "
+                page.evaluate("(dy) => { const a = document.getElementById('scroll-area'); a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop += dy; "
                               "a.dispatchEvent(new Event('scroll')); }", (seam_top - area_top) - 200)
                 waited = 0
                 while api.count("around") == asked and waited < 300:
@@ -669,7 +671,7 @@ def left_out_walk(chromium: BrowserType, args: argparse.Namespace, label: str, w
                     break
                 area_top = page.evaluate("() => document.getElementById('scroll-area').getBoundingClientRect().top")
                 asked = api.count("around")
-                page.evaluate("(dy) => { const a = document.getElementById('scroll-area'); a.scrollTop += dy; "
+                page.evaluate("(dy) => { const a = document.getElementById('scroll-area'); a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop += dy; "
                               "a.dispatchEvent(new Event('scroll')); }", (seam_top - area_top) - 200)
                 waited = 0
                 while api.count("around") == asked and waited < 300:

@@ -331,7 +331,9 @@ def to_middle(page: Page, touch: bool) -> None:
     """The reader goes into the middle of the results (off the list's head, where nothing can hold a
     row), ending with a scroll of their own, so the search's entry place is theirs to leave."""
     quiet(page)
+    # `#2545`: the reader's hand first (a wheel), so this scroll is theirs, not a page write.
     page.evaluate("""() => { const a = document.getElementById('scroll-area');
+      a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true}));
       a.scrollTop = Math.round((a.scrollHeight - a.clientHeight) / 2); a.dispatchEvent(new Event('scroll')); }""")
     frames(page, 3)
     quiet(page)
@@ -344,6 +346,7 @@ def to_middle(page: Page, touch: bool) -> None:
         page.mouse.wheel(0, -120)
     frames(page, 3)
     quiet(page)
+    stand_still(page, "the list never stood still for five frames after the reader went into the middle of the results")
 
 
 def card_on_screen(page: Page, whole: bool = True) -> str | None:
@@ -430,11 +433,7 @@ def seam_spot(page: Page, target: str, label: str) -> tuple[float, float]:
     itself, through the browser and not through `scrollTop` (so the walk's write log never sees it), whenever it judges
     the element not wholly in view. On a starved host that moved the list 124 px under a seam the walk had placed on
     screen, while the fling of the walk's own swipe was still settling (`#2538`, nightly main gate 2026-11-28)."""
-    for _ in range(40):
-        if page.evaluate(STILL_JS, [target, 5, 600]):
-            break
-    else:
-        check(False, f"{label}: the list never stood still for five frames before the tap on {target}'s seam")
+    stand_still(page, f"{label}: the list never stood still for five frames before the tap on {target}'s seam", target)
     spot = page.evaluate(SEAM_SPOT_JS, target)
     check(isinstance(spot, dict), f"{label}: far card {target}'s seam has no button drawn to tap")
     assert isinstance(spot, dict)
@@ -472,7 +471,8 @@ def wait_asked(page: Page, api: SearchIslandApi, kind: str, before: int) -> None
 
 
 def reader_scroll(page: Page, touch: bool, dy: float) -> None:
-    """The reader's own scroll toward older rows: a swipe on the phone, the wheel over the list at a desk."""
+    """The reader's own scroll toward older rows: a swipe on the phone, the wheel over the list at a desk. It ends when
+    the list stands still, so what the walk reads next is where the reader's scroll left them."""
     if touch:
         touch_scroll(page, dy)
     else:
@@ -482,6 +482,19 @@ def reader_scroll(page: Page, touch: bool, dy: float) -> None:
         page.mouse.wheel(0, -dy)
     frames(page, 3)
     quiet(page)
+    stand_still(page, "the list never stood still for five frames after the reader's scroll")
+
+
+def stand_still(page: Page, failure: str, target: str = "") -> None:
+    """`#2538`, `#2545`: wait until the list stands still: its place (and `target`'s seam, where one is named) unchanged
+    for five frames, a condition with no clock. A starved host can turn the walk's own swipe into a fling that is still
+    moving when the next step reads the list: `#2545`'s capped runs caught a 90 px swipe flinging on 1200 px, with the
+    walk's "before" read taken mid-fling (the reader's row then "moved" 26 px through a read that held it), and a far
+    card picked from a moving list that had flown off screen by its tap."""
+    for _ in range(40):
+        if page.evaluate(STILL_JS, [target, 5, 600]):
+            return
+    check(False, failure)
 
 
 # The far cards whose own seam stands wholly on screen and uncovered (a tap on it scrolls nothing), bottom first.

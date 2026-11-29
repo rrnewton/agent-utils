@@ -211,8 +211,9 @@ STILL_JS = """() => { const ids = [...document.querySelectorAll('#discord-log > 
   return { n: ids.length, first: ids[0] || null, last: ids[ids.length - 1] || null, idle }; }"""
 TWO_FRAMES_JS = "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))"
 SEAMS_JS = "() => [...document.querySelectorAll('#discord-log > li.island-gap')].map((li) => li.textContent.trim())"
-TO_TOP_JS = "() => { const a = document.getElementById('scroll-area'); a.scrollTop = 0; a.dispatchEvent(new Event('scroll')); }"
-TO_FOOT_JS = "() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; }"
+# `#2545`: the reader's own moves start with their hand (a wheel); a bare scroll is the page's.
+TO_TOP_JS = "() => { const a = document.getElementById('scroll-area'); a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop = 0; a.dispatchEvent(new Event('scroll')); }"
+TO_FOOT_JS = "() => { const a = document.getElementById('scroll-area'); a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop = a.scrollHeight; }"
 READING_JS = """() => {
   const a = document.getElementById('scroll-area'); const band = a.getBoundingClientRect();
   const rows = [...document.querySelectorAll('#discord-log > li[data-id]')];

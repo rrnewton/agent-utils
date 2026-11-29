@@ -116,7 +116,8 @@ SEAM_TOP_JS = ("() => { const s = document.querySelector('#discord-log > li.isla
                "return s ? s.getBoundingClientRect().top : null; }")
 AT_FOOT_JS = ("() => { const a = document.getElementById('scroll-area'); "
               "return a.scrollHeight - a.scrollTop - a.clientHeight < 4; }")
-SCROLL_BY_JS = ("(dy) => { const a = document.getElementById('scroll-area'); a.scrollTop += dy; "
+# `#2545`: a reader's scroll starts with their hand (a wheel); a bare scroll is the page's own.
+SCROLL_BY_JS = ("(dy) => { const a = document.getElementById('scroll-area'); a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop += dy; "
                 "a.dispatchEvent(new Event('scroll')); }")
 NOT_LOADED = re.compile(r"^(\d+) messages? not loaded$")
 
@@ -436,7 +437,7 @@ class Walk:
         self.shot("1-far-back")
 
         # 2. Newest from the far-back island: no timeline request, the newest message at the foot.
-        page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight * 0.1; "
+        page.evaluate("() => { const a = document.getElementById('scroll-area'); a.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true})); a.scrollTop = a.scrollHeight * 0.1; "
                       "a.dispatchEvent(new Event('scroll')); }")
         frames(page, 3)
         quiet(page)

@@ -5451,3 +5451,308 @@ test("`#2425 vibe-talk-search-date-filter`: the dates a query's text stands on, 
   // A field before a quote takes the phrase as its value, as the language reads it.
   assert.deepStrictEqual(dateTokens("after:\"2026-11-20\" x").map((t) => [t.value, t.owned]), [["2026-11-20", true]]);
 });
+
+/** `#2545`: a scroll keeper over a fake list whose input events a test fires by hand: `fire(type,
+ * target, key)` on the list (keys on the document, where the keeper hears them), `settle()` for the
+ * document's `scrollend` of the list. `fakeArea()` makes another list, for a column swap. */
+function handKeeper() {
+  const { createScrollKeeping } = CHANNEL_VIEW;
+  const listeners = {};
+  const documentListeners = {};
+  let top = 300;
+  const row = (id, at) => ({ id, parentNode: {}, getAttribute: () => null, getBoundingClientRect: () => ({ top: at, bottom: at + 40 }) });
+  const rows = [row("a", -80), row("b", -40), row("c", 0), row("d", 40)];
+  const log = { id: "discord-log", children: rows };
+  const doc = {
+    body: { tagName: "BODY" }, documentElement: { tagName: "HTML" },
+    addEventListener: (type, fn) => { (documentListeners[type] ||= []).push(fn); },
+    removeEventListener: (type, fn) => { documentListeners[type] = (documentListeners[type] || []).filter((one) => one !== fn); },
+  };
+  let area = null;
+  const fakeArea = (own) => {
+    const made = {
+      getBoundingClientRect: () => ({ top: 0 }), scrollHeight: 2000, clientHeight: 700, ownerDocument: doc,
+      addEventListener: (type, fn) => { (own[type] ||= []).push(fn); },
+    };
+    let at = 300;
+    Object.defineProperty(made, "scrollTop", { get: () => (made === area ? top : at), set: (value) => { if (made === area) top = value; else at = value; } });
+    return made;
+  };
+  area = fakeArea(listeners);
+  const chip = { hidden: true, getBoundingClientRect: () => ({ top: 0 }) };
+  const els = { "discord-log": log, "pinned-log": { id: "pinned-log", children: [] }, "scroll-area": area, "load-older": chip, transcript: { children: [] } };
+  const keep = createScrollKeeping({
+    el: (id) => els[id], onMain: () => true, currentView: () => "discord", channelView: () => "main", pinnedOnly: () => false,
+    heldFilterRow: () => null, searchWalk: () => null, atBottom: () => false,
+    scrollToNewest: () => {}, renderJumpNewest: () => {}, setJumpNewest: () => {},
+  });
+  const fire = (type, target = area, key = "PageDown") => {
+    const event = { type, target, key };
+    for (const fn of (type === "keydown" ? documentListeners[type] : listeners[type]) || []) fn(event);
+  };
+  const settle = () => { for (const fn of documentListeners.scrollend || []) fn({ type: "scrollend", target: area }); };
+  return { keep, area, rows, listeners, documentListeners, doc, els, fakeArea, fire, settle, top: () => top };
+}
+
+/** `#2545`: a stand-in frame clock for the keeper's frame loops: `frame()` runs one rendering frame. */
+function frameClock() {
+  const real = globalThis.requestAnimationFrame;
+  const had = Object.prototype.hasOwnProperty.call(globalThis, "requestAnimationFrame");
+  let queue = [];
+  globalThis.requestAnimationFrame = (fn) => { queue.push(fn); return queue.length; };
+  return {
+    frame: () => { const due = queue; queue = []; for (const fn of due) fn(0); },
+    restore: () => { if (had) globalThis.requestAnimationFrame = real; else delete globalThis.requestAnimationFrame; },
+  };
+}
+
+test("`#2545 scrollkeep-own-write-window`: the keeper's own write is never the reader's input, however late its scroll event arrives; a scroll after the reader's hand still is", () => {
+  // A busy device can deliver the scroll event of the keeper's own write more than a second
+  // after the write. Whose scroll it was is decided by whether the reader's hand came first (a
+  // wheel, a touch drag, a scroll key, a press on the scrollbar), never by how long ago the
+  // keeper wrote: a late echo of a page write must not move the reader's input stamp.
+  const { keep, area, listeners, fire, top } = handKeeper();
+  const realNow = Date.now;
+  let now = realNow.call(Date);
+  Date.now = () => now;
+  try {
+    const mark = keep.captureScroll();
+    assert.ok(listeners.scroll && listeners.scroll.length > 0, "the keeper watches the list's scroll");
+    const before = keep.inputStamp();
+    keep.nudge(area, 120);
+    assert.equal(top(), 420, "the keeper wrote the list's place");
+    now += 1500;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), before, "the late scroll event of the keeper's own write counted as the reader's input");
+    assert.equal(keep.userMovedSince(mark), false, "the page's own write read as the reader moving since the mark");
+    // A tap opens no hand: a touch that scrolled nothing leaves the page's next write the page's.
+    fire("touchstart");
+    const tapped = keep.inputStamp();
+    keep.nudge(area, 30);
+    now += 1500;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), tapped, "the page's write after a tap counted as the reader's scroll");
+    // A wheel that moved nothing (at the list's end) gives way to the keeper's next write.
+    fire("wheel");
+    const wheeled = keep.inputStamp();
+    now += 5;
+    keep.nudge(area, 30);
+    now += 1500;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), wheeled, "the page's write after a wheel that scrolled nothing counted as the reader's");
+    // The positive half: the reader's hand, then the scroll it makes, is the reader, however soon after a write.
+    keep.nudge(area, 40);
+    now += 10;
+    fire("wheel");
+    area.scrollTop = top() + 25;
+    fire("scroll");
+    assert.ok(keep.inputStamp() > wheeled, "a scroll after the reader's wheel did not count as the reader's");
+    assert.equal(keep.userMovedSince(mark), true);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("`#2545`: a touch drag, a scroll key and a press on the scrollbar are the reader's hand, a tap, a press on a row or a key typed in a field is not; a fling's momentum holds through a page write until its scroll settles, the write's own echo never does", () => {
+  const { keep, area, rows, listeners, documentListeners, fire, settle } = handKeeper();
+  const realNow = Date.now;
+  let now = realNow.call(Date);
+  Date.now = () => now;
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, "window");
+  const realWindow = globalThis.window;
+  try {
+    keep.captureScroll();
+    for (const type of ["scroll", "wheel", "touchstart", "touchmove", "pointerdown"]) {
+      assert.ok(listeners[type] && listeners[type].length > 0, `the keeper does not watch the list's ${type}`);
+    }
+    assert.ok(documentListeners.keydown && documentListeners.keydown.length > 0, "the keeper does not hear keys on the document");
+    // The keeper writes, then the input, then a scroll soon after the write that moves the list on
+    // from where the write put it (not the write's own echo): whether that scroll counted as the
+    // reader's (beyond any stamp the input gave itself). Then the gesture settles.
+    const scrollCounted = (input) => {
+      keep.nudge(area, 10);
+      now += 10;
+      input();
+      const given = keep.inputStamp();
+      now += 10;
+      area.scrollTop += 12;
+      fire("scroll");
+      const counted = keep.inputStamp() > given;
+      settle();
+      return counted;
+    };
+    for (const [what, input] of [
+      ["touch drag", () => { fire("touchstart"); fire("touchmove"); }],
+      ["scroll key", () => fire("keydown")],
+      ["press on the scrollbar", () => fire("pointerdown")],
+    ]) assert.ok(scrollCounted(input), `a scroll after the reader's ${what} did not count as the reader's`);
+    for (const [what, input] of [
+      ["tap", () => fire("touchstart")],
+      ["press on a row", () => fire("pointerdown", rows[2])],
+      ["scroll key typed in a field", () => fire("keydown", { tagName: "INPUT" })],
+      ["key that scrolls nothing", () => fire("keydown", area, "ArrowLeft")],
+    ]) assert.ok(!scrollCounted(input), `the page's scroll after a ${what} counted as the reader's`);
+    // Where the browser reports a scroll settling, a fling under way is still the reader's through a
+    // page write, but the write's own echo is not. A starved device reports the fling's end late:
+    // the keeper writes twice in the meantime, and neither echo is the reader's.
+    globalThis.window = { onscrollend: null };
+    fire("touchstart");
+    fire("touchmove");
+    now += 10;
+    area.scrollTop += 30;
+    fire("scroll");
+    const flung = keep.inputStamp();
+    keep.nudge(area, 20);
+    now += 10;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), flung, "the keeper's own write's echo counted as the reader's, mid-fling");
+    now += 10;
+    area.scrollTop += 25;
+    fire("scroll");
+    const momentum = keep.inputStamp();
+    assert.ok(momentum > flung, "the fling's momentum after a page write stopped counting as the reader's");
+    now += 10;
+    keep.nudge(area, -15);
+    now += 300;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), momentum, "a later write's echo, before the fling's late end, counted as the reader's");
+    settle();
+    const settled = keep.inputStamp();
+    keep.nudge(area, 20);
+    now += 1500;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), settled, "the page's write after the fling settled counted as the reader's");
+    // A wheel at the list's end scrolls nothing: it gives way to the page's write there too.
+    fire("wheel");
+    const wheeled = keep.inputStamp();
+    keep.nudge(area, 20);
+    now += 10;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), wheeled, "the page's write after a wheel that scrolled nothing counted as the reader's");
+    // A scroll the page hands the browser (into view, a glide) takes the list over: the fling it
+    // interrupts is over, and none of that scroll is the reader's, however late the settling.
+    fire("touchstart");
+    fire("touchmove");
+    now += 10;
+    area.scrollTop += 30;
+    fire("scroll");
+    keep.intoView({ scrollIntoView: () => { area.scrollTop += 200; } }, "center");
+    const glided = keep.inputStamp();
+    now += 10;
+    fire("scroll");
+    now += 10;
+    area.scrollTop += 40;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), glided, "the page's scroll into view counted as the reader's fling");
+  } finally {
+    Date.now = realNow;
+    if (hadWindow) globalThis.window = realWindow;
+    else delete globalThis.window;
+  }
+});
+
+/** `#2545`: run `body` against a fresh keeper with no `scrollend` (Safari before 26.2), a frame clock and a held clock. */
+function withNoScrollEnd(body) {
+  const kept = handKeeper();
+  const realNow = Date.now;
+  const now = { at: realNow.call(Date) };
+  Date.now = () => now.at;
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, "window");
+  const realWindow = globalThis.window;
+  if (hadWindow) globalThis.window = {};
+  const clock = frameClock();
+  try {
+    kept.keep.captureScroll();
+    body({ ...kept, now, frame: clock.frame });
+  } finally {
+    clock.restore();
+    Date.now = realNow;
+    if (hadWindow) globalThis.window = realWindow;
+  }
+}
+
+test("`#2545 no-scrollend fling`: with no scrollend, a reader's fling with a keeper write in it stays the reader's: the write's echo is not theirs, the momentum after it is, in every frame it moves", () => {
+  withNoScrollEnd(({ keep, area, fire, now, frame }) => {
+    fire("touchstart");
+    fire("touchmove");
+    now.at += 10;
+    area.scrollTop += 30;
+    fire("scroll");
+    frame();
+    const flung = keep.inputStamp();
+    keep.nudge(area, 20);
+    now.at += 10;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), flung, "the keeper's own write's echo counted as the reader's");
+    frame();
+    now.at += 10;
+    area.scrollTop += 25;
+    fire("scroll");
+    assert.ok(keep.inputStamp() > flung, "with no scrollend, the fling's momentum after a page write stopped counting as the reader's");
+    for (let i = 0; i < 12; i += 1) {
+      frame();
+      now.at += 16;
+      const was = keep.inputStamp();
+      area.scrollTop += 4;
+      fire("scroll");
+      assert.ok(keep.inputStamp() > was, `the fling's scroll in its frame ${i + 1} stopped counting as the reader's`);
+    }
+  });
+});
+
+test("`#2545 no-scrollend pause`: with no scrollend, a gesture that has stood still three frames is over: a later scroll the page causes is not the reader's, after a fling and after a wheel that scrolled nothing", () => {
+  withNoScrollEnd(({ keep, area, fire, now, frame }) => {
+    fire("touchstart");
+    fire("touchmove");
+    now.at += 10;
+    area.scrollTop += 30;
+    fire("scroll");
+    frame();
+    frame();
+    frame();
+    const rested = keep.inputStamp();
+    now.at += 10;
+    area.scrollTop += 100;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), rested, "a page scroll after the reader's gesture had stood still counted as the reader's");
+    fire("wheel");
+    const wheeled = keep.inputStamp();
+    frame();
+    frame();
+    frame();
+    now.at += 10;
+    area.scrollTop += 50;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), wheeled, "a page scroll after a wheel that scrolled nothing, and a pause, counted as the reader's");
+  });
+});
+
+test("`#2545 keys-on-body`: a scroll key with focus on the body (a click on blank page or a header) is the reader's hand; Space on a focused header button is not", () => {
+  withNoScrollEnd(({ keep, area, doc, fire, now, frame }) => {
+    fire("keydown", doc.body, "PageDown");
+    const keyed = keep.inputStamp();
+    now.at += 10;
+    area.scrollTop += 600;
+    fire("scroll");
+    assert.ok(keep.inputStamp() > keyed, "PageDown with focus on the body did not count as the reader's");
+    frame();
+    frame();
+    frame();
+    fire("keydown", { tagName: "BUTTON" }, " ");
+    const pressed = keep.inputStamp();
+    now.at += 10;
+    area.scrollTop += 30;
+    fire("scroll");
+    assert.equal(keep.inputStamp(), pressed, "a key on a header button counted as the reader scrolling the list");
+  });
+});
+
+test("`#2545 rearm-listeners`: when the watch moves to another list (a column swap), the document keeps one keydown and one scrollend listener of the keeper's", () => {
+  withNoScrollEnd(({ keep, els, fakeArea, documentListeners }) => {
+    assert.equal((documentListeners.keydown || []).length, 1, "the keeper does not hear keys on the document");
+    els["scroll-area"] = fakeArea({});
+    keep.captureScroll();
+    assert.equal((documentListeners.keydown || []).length, 1, "a column swap left the old keydown listener on the document");
+    assert.equal((documentListeners.scrollend || []).length, 1, "a column swap left the old scrollend listener on the document");
+  });
+});
