@@ -1616,8 +1616,27 @@ fn run_verify_floor(file: &Path, source_repo: &Option<PathBuf>) -> ! {
         eprintln!("local-ci-hub: {error}");
         std::process::exit(2);
     };
-    let text = std::fs::read_to_string(file)
-        .unwrap_or_else(|e| fail2(format!("cannot read {}: {e}", file.display())));
+    // The row file is user-supplied: cap its size and bracket
+    // depth before the recursive parser ever sees it.
+    let text = {
+        use std::io::Read;
+        const MAX_ROW_BYTES: u64 = 16 * 1024 * 1024;
+        let raw = std::fs::File::open(file)
+            .unwrap_or_else(|e| fail2(format!("cannot read {}: {e}", file.display())));
+        let mut text = String::new();
+        raw.take(MAX_ROW_BYTES + 1)
+            .read_to_string(&mut text)
+            .unwrap_or_else(|e| fail2(format!("cannot read {}: {e}", file.display())));
+        if text.len() as u64 > MAX_ROW_BYTES
+            || local_ci_hub::run_engine::json_bracket_depth(&text) > 128
+        {
+            fail2(format!(
+                "{} exceeds the row size/depth caps",
+                file.display()
+            ));
+        }
+        text
+    };
     let value = local_ci_hub::pyjson::parse(&text)
         .ok()
         .filter(|v| v.is_object())

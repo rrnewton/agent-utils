@@ -333,9 +333,14 @@ pub fn adapt_result(raw: &PyValue) -> Vec<(String, PyValue)> {
             }
         }
     }
+    // Verbatim objects are size-capped: an oversized blob is
+    // dropped, never copied wholesale into a ledger row.
+    const MAX_ADAPTED_BYTES: usize = 256 * 1024;
     for name in ["e2e_payload", "coverage", "cell_results"] {
         if let Some(obj @ PyValue::Object(_)) = raw.get(name) {
-            out.push((name.to_owned(), obj.clone()));
+            if dumps_sorted(obj).len() <= MAX_ADAPTED_BYTES {
+                out.push((name.to_owned(), obj.clone()));
+            }
         }
     }
     let gaps = raw
@@ -347,7 +352,10 @@ pub fn adapt_result(raw: &PyValue) -> Vec<(String, PyValue)> {
         }
     }
     if let Some(PyValue::Array(items)) = raw.get("gates") {
-        out.push(("gates".to_owned(), PyValue::Array(items.clone())));
+        let gates = PyValue::Array(items.clone());
+        if dumps_sorted(&gates).len() <= MAX_ADAPTED_BYTES {
+            out.push(("gates".to_owned(), gates));
+        }
     }
     out
 }
@@ -355,7 +363,7 @@ pub fn adapt_result(raw: &PyValue) -> Vec<(String, PyValue)> {
 /// Deepest bracket nesting in a JSON text (strings and escapes
 /// honoured), so a hostile result file cannot drive the
 /// recursive parser past its stack before we ever call it.
-fn json_bracket_depth(text: &str) -> usize {
+pub fn json_bracket_depth(text: &str) -> usize {
     let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
     for byte in text.bytes() {
         if in_string {
@@ -534,9 +542,13 @@ fn build_event(
             .unwrap_or("")
             .to_owned()
     };
+    // The event id is host-namespaced: an explicit --run-id is
+    // only unique per host, and two bodies under one event_id on
+    // a shared ledger would refuse the whole read union. The
+    // run_id field inside stays the bare run id.
     let event = PyValue::Object(vec![
         ("schema".to_owned(), s(crate::event::SCHEMA)),
-        ("event_id".to_owned(), s(run_id)),
+        ("event_id".to_owned(), s(&format!("{run_id}@{host}"))),
         ("event_type".to_owned(), s("run.result")),
         ("emitted_at".to_owned(), s(finished_at)),
         ("team".to_owned(), s(&project.team)),
@@ -634,16 +646,54 @@ extern "C" fn kill_child_group_on_signal(sig: libc::c_int) {
 }
 
 /// Install the group-kill handler for the stopping signals.
+/// An inherited `SIG_IGN` (nohup, a background job) stays
+/// ignored: the guard replaces dispositions, never un-ignores.
 fn install_signal_guard() {
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: plain handler registration for this process.
         unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
             libc::signal(
                 sig,
                 kill_child_group_on_signal as extern "C" fn(libc::c_int) as usize
                     as libc::sighandler_t,
             )
         };
+    }
+}
+
+/// The stopping-signal set, for masking around spawn.
+fn stopping_signal_set() -> libc::sigset_t {
+    // SAFETY: plain sigset construction.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        set
+    }
+}
+
+/// Whether `pid` has exited, WITHOUT reaping it: waitid with
+/// WNOWAIT peeks at the zombie, so its pid (and process group)
+/// cannot be recycled before the group kill that follows.
+fn peek_exited(pid: libc::pid_t) -> bool {
+    // SAFETY: waitid on our own child with a zeroed siginfo.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+            && info.si_signo == libc::SIGCHLD
     }
 }
 
@@ -820,7 +870,22 @@ pub fn execute(
     if fetch {
         if let Some(remote) = &project.validate_remote {
             let refspec = format!("+refs/heads/{branch}:{observed_ref}");
-            if git(repo, &["fetch", "--no-tags", remote, &refspec], true).is_err() {
+            // Concurrent fetches into the same tracking ref can
+            // lose the ref lock; that one transient failure is
+            // retried once (bounded git generally is #2543).
+            let fetch_once =
+                |repo: &Path| git(repo, &["fetch", "--no-tags", remote, &refspec], true);
+            let fetched = match fetch_once(repo) {
+                Ok(_) => Ok(()),
+                Err(error)
+                    if error.contains("cannot lock ref")
+                        || error.contains("Unable to create") && error.contains(".lock") =>
+                {
+                    fetch_once(repo).map(|_| ())
+                }
+                Err(error) => Err(error),
+            };
+            if fetched.is_err() {
                 return no_row_finish(
                     &layout,
                     &mut handle,
@@ -926,8 +991,17 @@ pub fn execute(
     let result_file = layout.results.join(format!("{run_id}.result.json"));
     handle.state = RunState::Materializing;
     handle.cleanup = CleanupState::Pending;
-    write_handle(&layout, &handle)?;
-    write_sidecar(
+    if write_handle(&layout, &handle).is_err() {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "handle-write-failed",
+            None,
+            log,
+        );
+    }
+    let sidecar_result = write_sidecar(
         &layout,
         &run_id,
         &serde_json::json!({
@@ -950,27 +1024,48 @@ pub fn execute(
             "live_at_admission": live,
             "cleanup_pending_at_admission": pending,
         }),
-    )?;
+    );
+    if sidecar_result.is_err() {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "sidecar-write-failed",
+            None,
+            log,
+        );
+    }
     // The life lock marks this supervisor as the run's owner for
     // admission counting; held until the terminal handle lands.
-    let life_file = OpenOptions::new()
+    // From the journal on, failures are could-not-run, not usage.
+    let life_file = match OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(layout.engine.join(format!("{run_id}.lock")))
-        .map_err(|e| format!("run life lock: {e}"))?;
-    if life_file.try_lock_exclusive().is_err() {
-        return Err(format!("run {run_id} is already executing"));
-    }
-    // The validator inherits the life-lock fd (CLOEXEC cleared),
-    // so slot liveness follows the whole process group, not just
-    // this supervisor: the flock frees only when the last holder
-    // in the group exits.
     {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: clearing FD_CLOEXEC on our own open file.
-        unsafe { libc::fcntl(life_file.as_raw_fd(), libc::F_SETFD, 0) };
+        Ok(file) => file,
+        Err(_) => {
+            return no_row_finish(
+                &layout,
+                &mut handle,
+                RunState::CouldNotRun,
+                "life-lock-failed",
+                None,
+                log,
+            )
+        }
+    };
+    if life_file.try_lock_exclusive().is_err() {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "run-already-executing",
+            None,
+            log,
+        );
     }
     let _admission = fs2::FileExt::unlock(&admission_file);
     // Materialize the exact commit and prove it. From here on
@@ -1008,9 +1103,21 @@ pub fn execute(
         );
     }
     // A sparse checkout inherited from the source would present a
-    // partial tree as clean; restore the full tree (a no-op error
-    // when sparse was never enabled) before proving exactness.
-    let _ = git(&checkout, &["sparse-checkout", "disable"], false);
+    // partial tree as clean; restore the full tree before proving
+    // exactness. Only when sparse is actually on: `sparse-checkout
+    // disable` otherwise still writes extensions.worktreeConfig
+    // into the SOURCE repository's shared config (git 2.53.1,
+    // reproduced), and an engine run must never mutate its source.
+    if git(
+        &checkout,
+        &["config", "--get", "core.sparseCheckout"],
+        false,
+    )
+    .map(|value| value == "true")
+    .unwrap_or(false)
+    {
+        let _ = git(&checkout, &["sparse-checkout", "disable"], false);
+    }
     let head = git(&checkout, &["rev-parse", "HEAD^{commit}"], false).unwrap_or_default();
     let status = git(
         &checkout,
@@ -1082,8 +1189,35 @@ pub fn execute(
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
         .process_group(0);
+    // The validator (and only the validator) inherits the
+    // life-lock fd: CLOEXEC is cleared in its pre_exec, after
+    // fork, so no git child or daemon spawned earlier by this
+    // engine can pin the slot. Slot liveness then follows the
+    // whole group — the flock frees when the last holder exits
+    // (a validator could flock-unlock the shared description;
+    // that is trusted-code territory, like moving refs).
+    {
+        use std::os::unix::io::AsRawFd;
+        let life_fd = life_file.as_raw_fd();
+        // SAFETY: the closure runs in the child between fork and
+        // exec and only calls fcntl on the inherited fd.
+        unsafe {
+            command.pre_exec(move || {
+                libc::fcntl(life_fd, libc::F_SETFD, 0);
+                Ok(())
+            });
+        }
+    }
+    // Block the stopping signals across spawn + pgid publish so
+    // a signal in that window cannot orphan the validator (the
+    // child's own mask is reset by Rust's spawn).
+    let signal_set = stopping_signal_set();
+    let mut previous_set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: plain mask manipulation in this thread.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signal_set, &mut previous_set) };
     let run_started = Instant::now();
-    let mut child = match command.spawn() {
+    let spawn_result = command.spawn();
+    let mut child = match spawn_result {
         Ok(child) => child,
         Err(_) => {
             handle.cleanup = if retire_checkout(repo, &checkout) {
@@ -1107,26 +1241,28 @@ pub fn execute(
     // (normal, error, or unwind); nothing removes the checkout
     // while the group may still live in it.
     let guard = GroupGuard(pgid);
+    // SAFETY: restoring the caller's signal mask after publish.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &previous_set, std::ptr::null_mut()) };
     let deadline = (project.child_deadline_seconds > 0)
         .then(|| Duration::from_secs(project.child_deadline_seconds));
     let mut expired = false;
+    // Wait WITHOUT reaping first (WNOWAIT peek): the un-reaped
+    // zombie pins its pid/pgid, so the group kill below can
+    // never hit a recycled pgid. Kill first, then reap.
     let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if matches!(deadline, Some(d) if run_started.elapsed() > d) {
-                    expired = true;
-                    guard.kill();
-                    break child.wait().ok();
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => break None,
+        if peek_exited(pgid) {
+            guard.kill();
+            CHILD_PGID.store(-1, std::sync::atomic::Ordering::SeqCst);
+            break child.wait().ok();
         }
+        if matches!(deadline, Some(d) if run_started.elapsed() > d) {
+            expired = true;
+            guard.kill();
+            CHILD_PGID.store(-1, std::sync::atomic::Ordering::SeqCst);
+            break child.wait().ok();
+        }
+        std::thread::sleep(Duration::from_millis(25));
     };
-    // Background grandchildren of an exited validator die too,
-    // before anything touches their checkout.
-    guard.kill();
     let real_seconds = run_started.elapsed().as_secs_f64();
     if expired {
         handle.cleanup = if retire_checkout(repo, &checkout) {
@@ -1271,30 +1407,32 @@ pub fn execute(
     };
     handle.outcome = Some(if passed { "pass" } else { "fail" }.to_owned());
     handle.exit_code = Some(i64::from(validator_exit));
-    if write_handle(&layout, &handle).is_err() {
-        return no_row_finish(
-            &layout,
-            &mut handle,
-            RunState::CouldNotRun,
-            "handle-write-failed",
-            Some(checkout),
-            log,
-        );
-    }
+    // The append already happened: a failed terminal-handle
+    // write must never report could-not-run / no-row over a row
+    // that IS in the ledger. Report the run honestly and name
+    // the stale handle (sweep reconciles it later).
+    let handle_written = write_handle(&layout, &handle).is_ok();
     drop(guard);
     drop(life_file);
+    let stale = if handle_written {
+        String::new()
+    } else {
+        "; terminal-handle-write-failed".to_owned()
+    };
     match append_result {
         Ok(()) => Ok(RunReport {
             run_id,
             state: if passed { "passed" } else { "failed" }.to_owned(),
             exit_code: if passed { 0 } else { 1 },
             row_written: true,
-            reason: if passed {
-                "validator-passed"
-            } else {
-                "validator-failed"
-            }
-            .to_owned(),
+            reason: format!(
+                "{}{stale}",
+                if passed {
+                    "validator-passed"
+                } else {
+                    "validator-failed"
+                }
+            ),
             checkout: Some(checkout),
             log,
         }),
@@ -1303,7 +1441,7 @@ pub fn execute(
             state: if passed { "passed" } else { "failed" }.to_owned(),
             exit_code: 1,
             row_written: false,
-            reason: format!("append-refused: {reason}"),
+            reason: format!("append-refused: {reason}{stale}"),
             checkout: Some(checkout),
             log,
         }),

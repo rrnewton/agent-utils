@@ -79,7 +79,8 @@ case "$TOY_MODE" in
     while [ ! -f "$TOY_RELEASE" ]; do sleep 0.05; done
     exit 0 ;;
   grandchild)
-    sh -c 'echo $$ > "$1"; sleep 60' sh "$TOY_GPID" &
+    sleep 3600 &
+    echo $! > "$TOY_GPID"
     sleep 60
     exit 0 ;;
   noresult)
@@ -236,6 +237,9 @@ fn handle_text(fx: &Fixture, run_id: &str) -> String {
 #[test]
 fn pass_run_qualifies_through_receipt_verify() {
     let fx = fixture("pass");
+    // An engine run must never mutate its source repository,
+    // shared .git/config included.
+    let source_config_before = std::fs::read(fx.src.join(".git/config")).expect("source config");
     let out = hub(
         &fx,
         "pass",
@@ -251,6 +255,11 @@ fn pass_run_qualifies_through_receipt_verify() {
         ],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(
+        std::fs::read(fx.src.join(".git/config")).expect("source config"),
+        source_config_before,
+        "source .git/config mutated by the run"
+    );
     assert!(
         stdout(&out).contains("\"row_written\":true"),
         "{}",
@@ -449,8 +458,17 @@ fn slot_cap_refuses_a_second_concurrent_start() {
     let fx = fixture("slots");
     write_config(&fx.config, &fx.ledger, &fx.state, 1, 0);
     // The first validator blocks on a release file this test
-    // controls, never on a fixed sleep (rule 346).
+    // controls, never on a fixed sleep (rule 346). The guard
+    // releases it even when an assert below panics, so a red
+    // run never leaks a blocked validator.
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
     let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
     let release_arg = release.to_string_lossy().into_owned();
     let src_arg = fx.src.to_string_lossy().into_owned();
     let ledger_arg = fx.ledger.to_string_lossy().into_owned();
@@ -527,10 +545,18 @@ fn slot_cap_refuses_a_second_concurrent_start() {
         ],
     );
     assert_eq!(dupe.status.code(), Some(2), "{}", stdout(&dupe));
-    assert!(
-        handle_text(&fx, "run-first").contains("\"state\": \"running\""),
-        "live handle untouched"
-    );
+    // The first run may still be materializing its checkout
+    // when the quick refusals return (under load its worktree
+    // add is slow): wait for the running state as a CONDITION
+    // (generous backstop only), never assume it from timing.
+    let running_deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while !handle_text(&fx, "run-first").contains("\"state\": \"running\"") {
+        assert!(
+            std::time::Instant::now() < running_deadline,
+            "first run never reached running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     std::fs::write(&release, "go\n").expect("release file");
     let first_out = first.join().expect("first thread");
     assert_eq!(first_out.status.code(), Some(0), "{}", stdout(&first_out));
@@ -603,9 +629,8 @@ fn validator_without_result_file_inherits_no_counts() {
 #[test]
 fn deadline_kills_the_whole_group_and_signaled_is_could_not_run() {
     let fx = fixture("deadline");
-    write_config_full(&fx.config, &fx.ledger, &fx.state, 2, 0, 1, "main");
+    write_config_full(&fx.config, &fx.ledger, &fx.state, 2, 0, 10, "main");
     let gpid_file = fx.base.join("gpid");
-    let run_started = std::time::Instant::now();
     let out = hub_env(
         &fx,
         "grandchild",
@@ -621,15 +646,10 @@ fn deadline_kills_the_whole_group_and_signaled_is_could_not_run() {
             fx.src.to_str().expect("utf8"),
         ],
     );
-    // The validator and its grandchild both sleep 60 s; the hub
-    // returning far inside that proves the deadline KILLED the
-    // group rather than outwaiting it (a no-kill build returns
-    // only after ~60 s and fails here, however loaded the host).
-    assert!(
-        run_started.elapsed() < std::time::Duration::from_secs(45),
-        "hub took {:?}: deadline did not kill the group",
-        run_started.elapsed()
-    );
+    // No wall-clock budget proves anything here (rule 346):
+    // the grandchild sleeps an HOUR, so its /proc being gone
+    // (condition below) can only mean the deadline killed the
+    // whole group; a no-kill build leaves it alive and reds.
     assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
     assert!(
         stdout(&out).contains("validator-deadline-exceeded"),
@@ -681,6 +701,71 @@ fn deadline_kills_the_whole_group_and_signaled_is_could_not_run() {
         stdout(&out)
     );
     assert!(shard_lines(&fx).is_empty(), "signaled writes no row");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn inherited_sigign_stays_ignored_for_the_validator_group() {
+    // A hub started with SIGINT ignored (nohup, a background
+    // job) must not have the ignore replaced by the engine's
+    // group-kill handler: SIGINT then does nothing, and the
+    // run completes normally once released.
+    let fx = fixture("sigign");
+    let release = fx.base.join("release");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let _guard = ReleaseOnDrop(release.clone());
+    let mut command = Command::new("sh");
+    local_ci_hub::store::clear_git_env(&mut command);
+    let child = command
+        .env("TOY_MODE", "block")
+        .env("TOY_RELEASE", &release)
+        .arg("-c")
+        .arg(format!(
+            "trap '' INT; exec {} --config {} --repo {} run start --wait {} --run-id run-sigign --source-repo {}",
+            env!("CARGO_BIN_EXE_local-ci-hub"),
+            fx.config.display(),
+            fx.ledger.display(),
+            fx.c2,
+            fx.src.display()
+        ))
+        .current_dir(&fx.src)
+        .spawn()
+        .expect("hub under sh");
+    let sidecar = fx.state.join("runs-engine/run-sigign.json");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while !sidecar.exists()
+        || !std::fs::read_to_string(fx.state.join("runs/run-sigign.json"))
+            .unwrap_or_default()
+            .contains("\"state\": \"running\"")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run never reached running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // SAFETY: signalling our own spawned hub process.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    // Give a wrongly-installed handler its chance to misfire:
+    // the run must still be running afterwards (condition: the
+    // handle still says running after a grace backstop).
+    let grace = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < grace {
+        assert!(
+            handle_text(&fx, "run-sigign").contains("\"state\": \"running\""),
+            "SIGINT was not ignored"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::fs::write(&release, "go\n").expect("release file");
+    let out = child.wait_with_output().expect("hub finishes");
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(shard_lines(&fx).len(), 1);
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 

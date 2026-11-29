@@ -642,18 +642,19 @@ pub fn admission_floor_refusal(row: &PyValue) -> Option<String> {
             return Err("admission-floor-target-sha-unbound".to_owned());
         }
         // The evidence must agree with the row's own tree and base
-        // fields whenever the row carries them as strings: an
-        // evidence block pasted onto a foreign row refuses.
+        // fields, which an evidence-carrying (engine) row must
+        // always carry: an evidence block pasted onto a foreign
+        // or partial row refuses.
         let target_tree = hex40("target_tree")?;
-        if matches!(str_of(row, "tree"), Some(tree) if tree != target_tree) {
+        if str_of(row, "tree") != Some(target_tree) {
             return Err("admission-floor-target-tree-unbound".to_owned());
         }
         let floor_sha = hex40("floor_sha")?;
-        if matches!(str_of(row, "base_sha"), Some(base) if base != floor_sha) {
+        if str_of(row, "base_sha") != Some(floor_sha) {
             return Err("admission-floor-floor-sha-unbound".to_owned());
         }
         let floor_tree = hex40("floor_tree")?;
-        if matches!(str_of(row, "base_tree"), Some(base) if base != floor_tree) {
+        if str_of(row, "base_tree") != Some(floor_tree) {
             return Err("admission-floor-floor-tree-unbound".to_owned());
         }
         if hex40("observed_main_sha")? != floor_sha {
@@ -1396,7 +1397,10 @@ mod tests {
     }
 
     fn row_with_floor(evidence: PyValue) -> PyValue {
+        // Evidence rows are engine rows: they always carry the
+        // tree and base fields the validator now requires.
         let row = set(&happy(), "run_id", s("run-1"));
+        let row = set(&row, "tree", hex40("a"));
         set(&row, "admission_floor_evidence", evidence)
     }
 
@@ -1568,6 +1572,18 @@ mod tests {
         // A row whose own tree agrees with the evidence qualifies.
         let row = set(&row_with_floor(valid_floor_evidence()), "tree", hex40("a"));
         assert_eq!(admission_floor_refusal(&row), None);
+        // An evidence row that omits tree/base refuses: engine
+        // rows always carry them.
+        let row = remove(&row_with_floor(valid_floor_evidence()), "tree");
+        assert_eq!(
+            admission_floor_refusal(&row).as_deref(),
+            Some("admission-floor-target-tree-unbound")
+        );
+        let row = remove(&row_with_floor(valid_floor_evidence()), "base_sha");
+        assert_eq!(
+            admission_floor_refusal(&row).as_deref(),
+            Some("admission-floor-floor-sha-unbound")
+        );
     }
 
     #[test]

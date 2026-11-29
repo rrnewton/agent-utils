@@ -91,7 +91,10 @@ expiry writes the terminal handle (`refused` / `could-not-run`)
 and NO ledger row. A validator that dirties tracked files writes
 an honest `tree_dirty` row, which can never qualify. Detached
 start, `run stop`, and `run sweep` are a later step and refuse
-by name until they land.
+by name until they land; until sweep exists, a crash between
+admission and materialization can leave an `admitted` handle
+that nothing counts or retires — step 3's sweep reconciles
+exactly those.
 
 Every writer-constructed row carries `profile` and
 `selection_mode` at the event top level and inside `legacy_row`,
