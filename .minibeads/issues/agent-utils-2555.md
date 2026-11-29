@@ -8,7 +8,7 @@ labels:
 - agentctl
 - chat
 created_at: 2026-11-29T06:55:00-05:00
-updated_at: 2026-11-29T06:55:00-05:00
+updated_at: 2026-11-29T11:00:00-05:00
 ---
 
 # Description
@@ -42,3 +42,7 @@ Every path by which the bridge can post to the owner unsolicited was audited for
 # Notes
 
 Reported 2026-11-29 by the liaison, relayed by the lead coordinator. Related: #2338 (reply windows and retirement), #2455 (chat thread / chat sent after a request retires), #2456 (closure notice ids unknown to the bridge). The 48 h unanswered window itself is intended; the defect is the unsupported factual claim in the notice and the startup batch post.
+
+- Update 2026-11-29 (design consequence, recorded before the fix lands): with local evidence alone the bridge can prove "answered" (a captured reply, a reply stored with `chat reply --file`, or a publish into the thread recorded in its publish ledger) but never "unanswered", because an inline provider reply is invisible to it. The owner closure notice will therefore in practice stop posting, and every request the bridge cannot verify goes to the target agent's summary instead, with its thread link or id, admitted time, and why it is unknown, in a bounded list. The provider read that could prove some of those answered is #2568 thread-replies-helper-action. The startup-backlog rule (summarise, never batch-post) is part of the same change.
+
+[watermelon-full-preview] mu-chathist, design consequence note.
