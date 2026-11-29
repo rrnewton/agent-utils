@@ -474,6 +474,7 @@
         "py/wrkslots/tests/test_ensure_states_rust.py",
         "py/wrkslots/tests/test_event_index.py",
         "py/wrkslots/tests/test_event_memo.py",
+        "py/wrkslots/tests/test_failed_create_journal.py",
         "py/wrkslots/tests/test_fault_fsync.py",
         "py/wrkslots/tests/test_fence_salvage_recovery.py",
         "py/wrkslots/tests/test_fenced_finish_lock_wait.py",

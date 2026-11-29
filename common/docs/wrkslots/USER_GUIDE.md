@@ -408,6 +408,14 @@ is not an interrupted mutation: `classify-create-journals` reports it as retryab
 waits and retries instead of losing its job. A dead or
 indeterminate owner keeps the hard `interrupted ... cannot coexist` refusal.
 
+A create whose post-provision hook failed leaves a named failed create, not a registry-wide
+block: `status` and `doctor` list it as FAILED-CREATE with the cleanup command
+`wrkslots recover --coordinator-pid PID --slot SLOT --abort-create`. Mutations of other slots
+(including heartbeat, so a live lane's lease never lapses behind it) proceed with a note naming
+the failed slot; a mutation of the failed slot itself, and any registry-wide rewrite, refuses
+and names the same cleanup command. A create still running its hook keeps the busy behaviour
+above.
+
 A removal's `finish` journal names the removing process as its owner (#1121), and a `recover`
 that resumes the journal names itself instead. So while `remove` deletes the fenced slot with the
 registry lock released, the journal reads as busy; if the remover dies, it reads as interrupted. A

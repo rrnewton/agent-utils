@@ -45556,6 +45556,7 @@ def _journal_report(
     """
 
     slot: str | None = None
+    failed_slot: str | None = None
     kind: object = None
     schema: object = None
     actor_pid: int | None = None
@@ -45602,6 +45603,16 @@ def _journal_report(
             actor_pid = identities[0].pid
         classification, actor, _since, detail = _journal_blocker(raw, path)
         reason = detail
+        try:
+            failed_slot = _verified_failed_create_slot(config, raw, path)
+        except (Refusal, StateError):
+            failed_slot = None
+        if failed_slot is not None:
+            state = "failed-create"
+            reason = (
+                "post-provision hook failed; clean it up with "
+                f"'{_failed_create_cleanup_command(failed_slot)}'"
+            )
         if classification == "live":
             state = "in-progress"
             alive = True
@@ -45620,7 +45631,11 @@ def _journal_report(
         "alive": alive,
         "state": state,
         "age_seconds": age_seconds,
-        "recover_command": _recover_command(slot, kind),
+        "recover_command": (
+            _failed_create_cleanup_command(failed_slot)
+            if failed_slot is not None
+            else _recover_command(slot, kind)
+        ),
         "reason": reason,
     }
 
@@ -45636,12 +45651,58 @@ def _format_journal_report(report: Mapping[str, object]) -> str:
     alive_text = "true" if alive is True else "false" if alive is False else "unknown"
     age = report["age_seconds"]
     age_text = f"{age}s" if isinstance(age, int) else "unknown"
-    label = "IN-PROGRESS" if report["state"] == "in-progress" else "INTERRUPTED"
+    label = (
+        "IN-PROGRESS"
+        if report["state"] == "in-progress"
+        else "FAILED-CREATE"
+        if report["state"] == "failed-create"
+        else "INTERRUPTED"
+    )
     return (
         f"{label} slot={report['slot']} kind={report['kind']} "
         f"schema={report['schema']} actor_pid={report['actor_pid']} "
         f"alive={alive_text} age={age_text} "
         f"recover=\"{report['recover_command']}\" journal={report['journal']}"
+    )
+
+
+def _verified_failed_create_slot(
+    config: Config, raw: Mapping[str, object], path: Path
+) -> str | None:
+    """The slot a failed create journal provably concerns, or None (#2457).
+
+    Only a create journal recording a finished hook failure (status
+    ``failed`` or ``failed-to-start``, never ``running``) whose slot
+    and machine agree with its scoped filename may be treated as a
+    named failed create scoped to that slot; anything else stays
+    unscoped and blocks every mutation, as before.
+    """
+
+    if raw.get("kind") not in {"create", _CREATE_EDEN_KIND}:
+        return None
+    failure = raw.get("hook_failure")
+    if not isinstance(failure, Mapping):
+        return None
+    if failure.get("status") not in {"failed", "failed-to-start"}:
+        return None
+    slot = raw.get("slot")
+    machine = raw.get("machine")
+    if not isinstance(slot, str) or not slot or not isinstance(machine, str):
+        return None
+    if machine != config.machine:
+        return None
+    try:
+        expected = _create_journal_path(config, slot, machine)
+    except (Refusal, StateError):
+        return None
+    if path != expected:
+        return None
+    return slot
+
+
+def _failed_create_cleanup_command(slot: str) -> str:
+    return (
+        f"wrkslots recover --coordinator-pid PID --slot {slot} --abort-create"
     )
 
 
@@ -45835,6 +45896,23 @@ def _assert_no_journal(
             if classification == "live":
                 blocker = (path, raw, reason)
                 break
+            failed_slot: str | None = None
+            try:
+                failed_slot = _verified_failed_create_slot(config, raw, path)
+            except (Refusal, StateError):
+                failed_slot = None
+            if (
+                failed_slot is not None
+                and target_slot is not None
+                and failed_slot != target_slot
+            ):
+                tolerated.append(
+                    f"wrkslots: proceeding beside the failed create of slot "
+                    f"{failed_slot!r} in {path.name} (post-provision hook "
+                    f"failed); clean it up with "
+                    f"'{_failed_create_cleanup_command(failed_slot)}'"
+                )
+                continue
             scoped_slot: str | None = None
             if classification == "dead":
                 try:
@@ -45868,6 +45946,20 @@ def _assert_no_journal(
         )
         slot = blocked_raw.get("slot")
         slot_text = slot if isinstance(slot, str) else None
+        failed_blocked: str | None = None
+        try:
+            failed_blocked = _verified_failed_create_slot(
+                config, blocked_raw, blocked_path
+            )
+        except (Refusal, StateError):
+            failed_blocked = None
+        if failed_blocked is not None:
+            raise Refusal(
+                f"slot {failed_blocked!r} is a failed create (its "
+                "post-provision hook failed); clean it up with "
+                f"'{_failed_create_cleanup_command(failed_blocked)}'",
+                refusal_class="operator",
+            )
         command = _recover_command(slot_text, blocked_raw.get("kind"))
         detail = f" (kind {blocked_raw.get('kind')!r}, slot {slot!r}: {reason})"
         if classification == "live":
@@ -53354,6 +53446,29 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
     wait_seconds = _heartbeat_wait_seconds(args, ttl_seconds)
     _validate_name(args.slot, "slot")
     _validate_name(args.agent, "agent")
+    # A failed create has no ACTIVE row to keep alive (#2457): its own
+    # heartbeat refuses by name with the cleanup command, before the
+    # record lookup can only call it missing.
+    for journal_path in _outstanding_journals(config):
+        try:
+            _loaded, journal_raw = _load_journal(
+                config, selected_path=journal_path
+            )
+        except (Refusal, StateError):
+            continue
+        try:
+            failed_own = _verified_failed_create_slot(
+                config, journal_raw, journal_path
+            )
+        except (Refusal, StateError):
+            failed_own = None
+        if failed_own == args.slot:
+            raise Refusal(
+                f"slot {args.slot!r} is a failed create (its "
+                "post-provision hook failed); clean it up with "
+                f"'{_failed_create_cleanup_command(args.slot)}'",
+                refusal_class="operator",
+            )
     owner = _capture_caller_process(args.owner_pid, "owner")
 
     # Notes a validation prints ("proceeding beside ...") are captured per

@@ -480,11 +480,12 @@ pub(crate) fn heartbeat(
     if !sealed {
         let journals = parse_journals(root)?;
         if let Some(names) = journals.get("journals").and_then(Value::as_array) {
-            if let Some(first) = names.first().and_then(Value::as_str) {
-                return Err(crate::journals_state::journal_blocker_message(
-                    &cfg.control,
-                    first,
-                ));
+            for name in names.iter().filter_map(Value::as_str) {
+                if let Some(message) =
+                    crate::journals_state::journal_blocker_message_scoped(&cfg.control, name, slot)
+                {
+                    return Err(message);
+                }
             }
         }
     }
@@ -595,11 +596,12 @@ pub(crate) fn heartbeat(
     if !sealed {
         let journals = parse_journals(root)?;
         if let Some(names) = journals.get("journals").and_then(Value::as_array) {
-            if let Some(first) = names.first().and_then(Value::as_str) {
-                return Err(crate::journals_state::journal_blocker_message(
-                    &cfg.control,
-                    first,
-                ));
+            for name in names.iter().filter_map(Value::as_str) {
+                if let Some(message) =
+                    crate::journals_state::journal_blocker_message_scoped(&cfg.control, name, slot)
+                {
+                    return Err(message);
+                }
             }
         }
     }

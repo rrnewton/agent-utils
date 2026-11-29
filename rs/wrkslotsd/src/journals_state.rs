@@ -371,6 +371,78 @@ pub(crate) fn wait_for_control_change(control: &Path, timeout: std::time::Durati
     let _ = poll(&mut fds, Some(&timespec));
 }
 
+/// The slot a failed create journal provably concerns, or None (#2457).
+///
+/// Mirrors the Python `_verified_failed_create_slot`: only a create
+/// journal recording a finished hook failure whose slot and machine
+/// agree with its scoped filename is a named failed create.
+pub(crate) fn verified_failed_create_slot(
+    raw: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Option<String> {
+    let kind = raw.get("kind").and_then(Value::as_str)?;
+    if kind != "create" && kind != "create-eden" {
+        return None;
+    }
+    let status = raw
+        .get("hook_failure")
+        .and_then(Value::as_object)
+        .and_then(|failure| failure.get("status"))
+        .and_then(Value::as_str)?;
+    if status != "failed" && status != "failed-to-start" {
+        return None;
+    }
+    let slot = raw.get("slot").and_then(Value::as_str)?;
+    let machine = raw.get("machine").and_then(Value::as_str)?;
+    if slot.is_empty() || machine.is_empty() {
+        return None;
+    }
+    let expected = format!(
+        "CREATE.{}.{}.{}.{}.journal",
+        machine.len(),
+        machine,
+        slot.len(),
+        slot
+    );
+    if name != expected {
+        return None;
+    }
+    Some(slot.to_string())
+}
+
+pub(crate) fn failed_create_cleanup_command(slot: &str) -> String {
+    format!("wrkslots recover --coordinator-pid PID --slot {slot} --abort-create")
+}
+
+/// Journal refusal for a slot-scoped mutation, or None when the
+/// journal is a failed create of another slot and may be stepped
+/// past with a note by the caller (#2457).
+pub(crate) fn journal_blocker_message_scoped(
+    control: &Path,
+    name: &str,
+    target_slot: &str,
+) -> Option<String> {
+    let path = control.join(name);
+    if let Ok(contents) = std::fs::read_to_string(&path) {
+        if let Ok(raw) = serde_json::from_str::<Value>(&contents) {
+            if let Some(raw) = raw.as_object() {
+                if let Some(failed) = verified_failed_create_slot(raw, name) {
+                    if failed != target_slot {
+                        return None;
+                    }
+                    return Some(format!(
+                        "slot '{failed}' is a failed create (its \
+                         post-provision hook failed); clean it up with \
+                         '{}'",
+                        failed_create_cleanup_command(&failed)
+                    ));
+                }
+            }
+        }
+    }
+    Some(journal_blocker_message(control, name))
+}
+
 /// The exact command that resumes one interrupted mutation (#1700).
 pub(crate) fn recover_command(slot: Option<&str>, kind: Option<&str>) -> String {
     match (slot, kind) {
@@ -469,6 +541,7 @@ pub(crate) fn journal_reports(control: &Path, names: &[String]) -> Vec<Value> {
             } else {
                 None
             };
+            let failed = verified_failed_create_slot(&raw, name);
             json!({
                 "journal": name,
                 "slot": slot,
@@ -476,10 +549,19 @@ pub(crate) fn journal_reports(control: &Path, names: &[String]) -> Vec<Value> {
                 "schema": raw.get("schema").cloned().unwrap_or(Value::Null),
                 "actor_pid": live_pid.or(actor_pid),
                 "alive": alive,
-                "state": state,
+                "state": if failed.is_some() { "failed-create" } else { state },
                 "age_seconds": age,
-                "recover_command": recover_command(slot, kind),
-                "reason": reason,
+                "recover_command": match &failed {
+                    Some(slot) => failed_create_cleanup_command(slot),
+                    None => recover_command(slot, kind),
+                },
+                "reason": match &failed {
+                    Some(slot) => format!(
+                        "post-provision hook failed; clean it up with '{}'",
+                        failed_create_cleanup_command(slot)
+                    ),
+                    None => reason,
+                },
             })
         })
         .collect()
@@ -501,10 +583,10 @@ pub(crate) fn format_journal_report(report: &Value) -> String {
         Some(Value::Number(value)) => format!("{value}s"),
         _ => "unknown".to_string(),
     };
-    let label = if report.get("state").and_then(Value::as_str) == Some("in-progress") {
-        "IN-PROGRESS"
-    } else {
-        "INTERRUPTED"
+    let label = match report.get("state").and_then(Value::as_str) {
+        Some("in-progress") => "IN-PROGRESS",
+        Some("failed-create") => "FAILED-CREATE",
+        _ => "INTERRUPTED",
     };
     format!(
         "{label} slot={} kind={} schema={} actor_pid={} alive={alive} age={age} recover=\"{}\" journal={}",
@@ -525,6 +607,49 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let day_of_year = (153 * month_prime + 2) / 5 + day as i64 - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{failed_create_cleanup_command, verified_failed_create_slot};
+    use serde_json::json;
+
+    fn failed_raw(status: &str) -> serde_json::Map<String, serde_json::Value> {
+        json!({
+            "kind": "create",
+            "machine": "testhost",
+            "slot": "badslot",
+            "hook_failure": {"status": status},
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn failed_create_needs_exact_scoped_name_and_finished_failure() {
+        let name = "CREATE.8.testhost.7.badslot.journal";
+        assert_eq!(
+            verified_failed_create_slot(&failed_raw("failed"), name),
+            Some("badslot".to_string())
+        );
+        assert_eq!(
+            verified_failed_create_slot(&failed_raw("failed-to-start"), name),
+            Some("badslot".to_string())
+        );
+        assert_eq!(
+            verified_failed_create_slot(&failed_raw("running"), name),
+            None
+        );
+        assert_eq!(
+            verified_failed_create_slot(&failed_raw("failed"), "CREATE.8.testhost.7.other.journal"),
+            None
+        );
+        assert_eq!(
+            failed_create_cleanup_command("badslot"),
+            "wrkslots recover --coordinator-pid PID --slot badslot --abort-create"
+        );
+    }
 }
 
 /// Epoch seconds for a `YYYY-MM-DDTHH:MM:SSZ` journal timestamp.
