@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - hot-host
 created_at: 2026-11-29T12:30:00-05:00
-updated_at: 2026-11-29T14:18:00-05:00
+updated_at: 2026-11-29T16:07:00-05:00
 ---
 
 # Description
@@ -45,3 +45,13 @@ The guard, the liaison's review 1284 (an owner fast track, done before the setup
 - the page makes sure a screen is up, says once in its existing in-flow error panel "Couldn't start <part>; the rest of the page works.", and logs each failure with its stack to the console.
 
 Follow-up, not in this change: the console is the only client log the failures reach. Reporting them to the server's log would need a new report kind on the freeze report route (a server and contract change), raised again if the owner or the liaison wants it.
+
+Landed, 2026-11-29:
+- The start-act guard (the liaison's 1284 and 1286) landed as dbad6fad and is live since 3:24:41 PM ET, with a clean 15-minute watch. It has a boot guard walk and a dag step.
+- The setup helper landed as bd0e6869, test only:
+  - browser_waits.SetupWatch and sign_in, adopted in read_start_follow and desktop_layout;
+  - a setup watch walk and a dag step.
+  - A stalled setup now names the failed script request or the page error.
+  - Both walks passed 5 of 5 at CPUQuota 10% (load1 173-292) with no setup timeout.
+Still open: the short setup clocks in the other 61 test files of the inventory, adopted in their own commits (never mu-typingstays's walk files).
+
