@@ -7501,3 +7501,54 @@ for (const how of ["stream", "bare-stream", "poll-only"]) {
     assert.equal(tagOf(rowOf(page, "300")).text, "Thread(3)", `${how}: Main's root does not count its replies`);
   });
 }
+
+// `#2569 walk-boot-signin-stall`. The boot's start acts ran in a plain loop: one that threw skipped
+// every act after it, the sign-in screen's included, and left a page with no screen at all, the
+// owner's worst failure. Now each act runs guarded, a screen always comes up, and the error panel
+// (in the page's flow, never a note floated over text) says once, plainly, which part did not start.
+
+/** Arrange a page to note every sentence put in its error panel, before its script runs. */
+const noteErrorsShown = (shown) => (p) => {
+  const box = p.el("error");
+  let text = box.textContent;
+  Object.defineProperty(box, "textContent", {
+    configurable: true,
+    get: () => text,
+    set: (value) => {
+      text = value;
+      if (value) shown.push(value);
+    },
+  });
+};
+
+/** A page booted from `script`, or the assertion that its boot threw out and left no screen. */
+function bootedPage(script, shown) {
+  try {
+    return newPage(new Map(), script, noteErrorsShown(shown));
+  } catch (error) {
+    assert.fail(`a start act's throw escaped the boot and left the page with no screen: ${error.message}`);
+  }
+}
+
+test("`#2569 walk-boot-signin-stall`: two start acts that throw still leave the sign-in screen up, and one plain sentence names both", async () => {
+  const shown = [];
+  const page = bootedPage(await brokenScriptEach(
+    ['setTokenState(token() ? "token saved in this browser" : noTokenSentence())', '(() => { throw new Error("forced: the sign-in note"); })()'],
+    ["barPlacement.set(barPlacement.stored())", '(() => { throw new Error("forced: the control bar"); })()'],
+  ), shown);
+  await page.settle();
+  assert.equal(page.el("screen-signin").hidden, false, "no screen came up after two start acts threw");
+  assert.equal(page.el("screen-main").hidden, true);
+  assert.deepStrictEqual(shown, ["Couldn't start the sign-in note and the control bar; the rest of the page works."],
+    "the failures were not said once, in one plain sentence naming both");
+  assert.equal(page.el("error-wrap").hidden, false, "the sentence was not shown in the error panel");
+});
+
+test("`#2569 walk-boot-signin-stall`: the act that picks the opening screen throwing partway still ends on the sign-in screen", async () => {
+  const shown = [];
+  const page = bootedPage(await brokenScript('      } else {\n        showScreen("signin");\n      }\n',
+    '      } else {\n        throw new Error("forced: the opening screen");\n      }\n'), shown);
+  await page.settle();
+  assert.equal(page.el("screen-signin").hidden, false, "the opening screen's act threw and no screen came up");
+  assert.deepStrictEqual(shown, ["Couldn't start the opening screen; the rest of the page works."]);
+});

@@ -125,3 +125,49 @@ test("`#624 voice-page-modularity`: tracking mounts in place collects them for a
   app.track(mount("c")());
   assert.deepStrictEqual(log, ["mount:a", "mount:b", "start:s", "unmount:b", "unmount:a", "mount:c", "unmount:c"]);
 });
+
+test("`#2569 walk-boot-signin-stall`: a start act that throws stops none after it, and every failure is handed over once, by name", () => {
+  const { createApplication } = APP;
+  const log = [];
+  const handed = [];
+  const app = createApplication({
+    mounts: [],
+    starts: [
+      { name: "the sign-in note", act: () => { throw new Error("note broke"); } },
+      () => log.push("start:token-check"),
+      { name: "the control bar", act: () => { throw new Error("bar broke"); } },
+      { name: "the opening screen", act: () => log.push("start:opening-screen") },
+    ],
+    startFailed: (failures) => handed.push(failures.map((failure) => [failure.name, failure.error.message])),
+  });
+  app.mount();
+  app.start();
+  assert.deepStrictEqual(log, ["start:token-check", "start:opening-screen"], "an act after a throwing one never ran");
+  assert.deepStrictEqual(handed, [[["the sign-in note", "note broke"], ["the control bar", "bar broke"]]],
+    "the failures were not handed over once, in order, by name");
+});
+
+test("`#2569 walk-boot-signin-stall`: with no one to hand failures to, every act still runs and the first failure is thrown after them", () => {
+  const { createApplication } = APP;
+  const log = [];
+  const app = createApplication({
+    mounts: [],
+    starts: [() => { throw new Error("first broke"); }, () => log.push("start:after"), () => { throw new Error("second broke"); }],
+  });
+  app.mount();
+  assert.throws(() => app.start(), /first broke/, "a start failure with nobody to hand it to was swallowed");
+  assert.deepStrictEqual(log, ["start:after"], "the act after a throwing one never ran");
+});
+
+test("`#2569 walk-boot-signin-stall`: a failure handler that throws itself does not escape start()", () => {
+  const { createApplication } = APP;
+  const log = [];
+  const app = createApplication({
+    mounts: [],
+    starts: [() => { throw new Error("broke"); }, () => log.push("start:after")],
+    startFailed: () => { throw new Error("the handler broke too"); },
+  });
+  app.mount();
+  app.start();
+  assert.deepStrictEqual(log, ["start:after"]);
+});
