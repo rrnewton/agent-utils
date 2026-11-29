@@ -17,6 +17,24 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+/// Clear the inherited `GIT_*` location variables for a child: an
+/// inherited `GIT_DIR` (say from a bisect session in the caller's
+/// shell) overrides `-C <repo>` discovery and would silently point
+/// the child's git work at a different repository.
+pub(crate) fn clear_git_env(command: &mut Command) {
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+    ] {
+        command.env_remove(var);
+    }
+}
+
 /// Connector role in a deployment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -763,7 +781,9 @@ impl GitStore {
     }
 
     fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let output = Command::new("git")
+        let mut command = Command::new("git");
+        clear_git_env(&mut command);
+        let output = command
             .arg("-C")
             .arg(&self.repo)
             .args(args)
@@ -794,7 +814,9 @@ impl GitStore {
         if ancestor.is_empty() {
             return true;
         }
-        Command::new("git")
+        let mut command = Command::new("git");
+        clear_git_env(&mut command);
+        command
             .arg("-C")
             .arg(&self.repo)
             .args(["merge-base", "--is-ancestor", ancestor, descendant])
@@ -1276,7 +1298,13 @@ fn route_of(line: &str) -> std::result::Result<(String, String, String), String>
     let event = crate::event::parse_line(line).map_err(|r| format!("{r}"))?;
     let clean = |key: &str| -> std::result::Result<String, String> {
         match event.get_str(key) {
-            Some(value) if !value.is_empty() && !value.contains(['/', '\\']) && value != ".." => {
+            Some(value)
+                if !value.is_empty()
+                    && !value.contains(['/', '\\'])
+                    && !value.contains("__")
+                    && value != ".."
+                    && value != "." =>
+            {
                 Ok(value.to_owned())
             }
             _ => Err(format!("event has no usable {key} for shard routing")),
@@ -1284,11 +1312,18 @@ fn route_of(line: &str) -> std::result::Result<(String, String, String), String>
     };
     let team = clean("team")?;
     let host = clean("host")?;
-    let emitted = event
-        .get_str("emitted_at")
-        .filter(|v| v.len() >= 7)
-        .ok_or_else(|| "event has no emitted_at for shard routing".to_owned())?;
-    Ok((team, host, emitted[..7].to_owned()))
+    let emitted = event.get_str("emitted_at").unwrap_or("");
+    let month = emitted.get(..7).filter(|m| {
+        m.len() == 7
+            && m.as_bytes()[4] == b'-'
+            && m.bytes()
+                .enumerate()
+                .all(|(i, b)| i == 4 || b.is_ascii_digit())
+    });
+    match month {
+        Some(month) => Ok((team, host, month.to_owned())),
+        None => Err("event has no usable emitted_at month for shard routing".to_owned()),
+    }
 }
 
 impl Store for LocalStore {
@@ -1616,7 +1651,8 @@ const WIRE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 struct WireSession {
     child: std::process::Child,
-    stdin: std::sync::Arc<std::sync::Mutex<std::process::ChildStdin>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    stdin: Option<std::process::ChildStdin>,
     lines: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
     next_id: u64,
     poisoned: bool,
@@ -1644,7 +1680,11 @@ impl WireStore {
         let (program, rest) = argv
             .split_first()
             .ok_or_else(|| StoreRefusal::new(RefusalClass::BadRequest, "wire command is empty"))?;
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        // The plugin may do its own git work; it must not inherit a
+        // caller-shell GIT_DIR pointing at some other repository.
+        clear_git_env(&mut command);
+        let mut child = command
             .args(rest)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1653,31 +1693,61 @@ impl WireStore {
             .map_err(unavailable)?;
         let stdin = child.stdin.take().expect("stdin piped");
         let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout piped"));
-        let (tx, lines) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
-        std::thread::spawn(move || {
-            use std::io::{BufRead, Read};
+        // Bounded queue: at most two unread response lines wait
+        // here (plus the one the reader is accumulating), so a
+        // flooding or never-newline plugin backs up against the
+        // pipe instead of piling lines into memory between
+        // requests. The protocol is strictly sequential, so a
+        // small queue costs nothing.
+        let (tx, lines) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(2);
+        let reader = std::thread::spawn(move || {
+            use std::io::BufRead;
             // Hard ceiling per line (the largest negotiable bound):
             // a plugin that never sends a newline cannot grow this
             // buffer without bound; an over-long line still arrives
             // and the session refuses it by name.
             const MAX_WIRE_LINE: u64 = 67_108_864;
-            loop {
+            'lines: loop {
                 let mut buf: Vec<u8> = Vec::new();
-                match stdout
-                    .by_ref()
-                    .take(MAX_WIRE_LINE + 2)
-                    .read_until(b'\n', &mut buf)
-                {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if tx.send(Ok(buf)).is_err() {
-                            break;
+                loop {
+                    match stdout.fill_buf() {
+                        // EOF: deliver any unterminated final line
+                        // below; the empty next pass ends the loop.
+                        Ok([]) => break,
+                        Ok(chunk) => {
+                            let room = (MAX_WIRE_LINE as usize + 2).saturating_sub(buf.len());
+                            match chunk.iter().position(|b| *b == b'\n') {
+                                Some(pos) => {
+                                    let take = (pos + 1).min(room);
+                                    buf.extend_from_slice(&chunk[..take]);
+                                    stdout.consume(pos + 1);
+                                    break;
+                                }
+                                None => {
+                                    let take = room.min(chunk.len());
+                                    buf.extend_from_slice(&chunk[..take]);
+                                    let consumed = chunk.len();
+                                    stdout.consume(consumed);
+                                    if buf.len() > MAX_WIRE_LINE as usize + 1 {
+                                        // Over-long line: deliver what
+                                        // we have; the session refuses
+                                        // it by name and poisons.
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break 'lines;
                         }
                     }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        break;
-                    }
+                }
+                if buf.is_empty() {
+                    break;
+                }
+                if tx.send(Ok(buf)).is_err() {
+                    break;
                 }
             }
         });
@@ -1686,7 +1756,8 @@ impl WireStore {
             role,
             session: std::cell::RefCell::new(WireSession {
                 child,
-                stdin: std::sync::Arc::new(std::sync::Mutex::new(stdin)),
+                reader: Some(reader),
+                stdin: Some(stdin),
                 lines,
                 next_id: 0,
                 poisoned: false,
@@ -1731,8 +1802,23 @@ impl WireStore {
         self.limits
     }
 
+    /// Mark the session unusable: after a protocol error the byte
+    /// stream can no longer be trusted to be aligned to requests,
+    /// so every later call refuses by name instead of guessing.
+    fn poison(&self) {
+        self.session.borrow_mut().poisoned = true;
+    }
+
+    /// Poison, and kill the child so a stream still in flight (a
+    /// fetch body the client has stopped consuming) cannot pile
+    /// up against a full pipe behind our back.
+    fn poison_and_kill(&self) {
+        let mut session = self.session.borrow_mut();
+        session.poisoned = true;
+        let _ = session.child.kill();
+    }
+
     fn send_line(&self, line: &str) -> Result<()> {
-        use std::io::Write;
         if self.session.borrow().poisoned {
             return Err(StoreRefusal::new(
                 RefusalClass::Unavailable,
@@ -1745,26 +1831,43 @@ impl WireStore {
                 "wire request line exceeds the negotiated max_line_bytes",
             ));
         }
-        // The write runs on a helper thread: a plugin that stops
-        // reading fills the pipe (~64 KiB) and would block a direct
-        // write forever; the deadline turns that into a refusal and
-        // the child is killed, so the blocked writer dies with it.
-        let stdin = self.session.borrow().stdin.clone();
+        // The write runs on a helper thread that OWNS stdin for the
+        // call and returns it through the done channel: a plugin
+        // that stops reading fills the pipe (~64 KiB) and would
+        // block a direct write forever; the deadline turns that into
+        // a refusal, the child is killed, and the blocked writer
+        // dies with it (its handle is simply never reclaimed).
+        let stdin = {
+            let mut session = self.session.borrow_mut();
+            match session.stdin.take() {
+                Some(stdin) => stdin,
+                None => {
+                    return Err(StoreRefusal::new(
+                        RefusalClass::Unavailable,
+                        "wire session stdin already moved (poisoned)",
+                    ))
+                }
+            }
+        };
         let mut payload = line.as_bytes().to_vec();
         payload.push(b'\n');
-        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
-        std::thread::spawn(move || {
-            let result = match stdin.lock() {
-                Ok(mut guard) => guard.write_all(&payload).and_then(|()| guard.flush()),
-                Err(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "wire stdin lock poisoned",
-                )),
-            };
+        let (done_tx, done_rx) =
+            std::sync::mpsc::sync_channel::<std::io::Result<std::process::ChildStdin>>(1);
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut stdin = stdin;
+            let result = stdin
+                .write_all(&payload)
+                .and_then(|()| stdin.flush())
+                .map(|()| stdin);
             let _ = done_tx.send(result);
         });
         match done_rx.recv_timeout(WIRE_REQUEST_TIMEOUT) {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(stdin)) => {
+                self.session.borrow_mut().stdin = Some(stdin);
+                let _ = writer.join();
+                Ok(())
+            }
             Ok(Err(e)) => {
                 self.session.borrow_mut().poisoned = true;
                 Err(StoreRefusal::new(
@@ -1886,8 +1989,17 @@ impl WireStore {
 
 impl Drop for WireStore {
     fn drop(&mut self) {
-        let _ = self.session.borrow_mut().child.kill();
-        let _ = self.session.borrow_mut().child.wait();
+        let mut session = self.session.borrow_mut();
+        let _ = session.child.kill();
+        let _ = session.child.wait();
+        // The reader thread is deliberately detached, never joined:
+        // a double-forking launcher shim can leave the real plugin
+        // orphaned holding stdout open after our direct child dies,
+        // and a join would then hang Drop forever. The reader exits
+        // on its own at EOF or when the dropped channel receiver
+        // rejects its next line; at worst it idles in read() until
+        // process exit. One thread per store, no shared state.
+        drop(session.reader.take());
     }
 }
 
@@ -1920,18 +2032,35 @@ impl Store for WireStore {
                 pending.push(index);
             }
         }
+        // Split accounting counts the whole request line, not bare
+        // event lines: each event travels as a serialized
+        // {"event_id":...,"line":...} object inside the
+        // {"id":...,"op":"append","events":[...]} wrapper. Counting
+        // only the escaped line undercounts by the id, the keys and
+        // the wrapper, so a strict connector would refuse the same
+        // chunk on every retry and wedge the spool. The estimate
+        // (a maximal-width id, one comma per event) is never below
+        // the bytes actually sent.
+        let request_overhead = serde_json::to_string(&serde_json::json!({
+            "id": "00000000000000000000", "op": "append", "events": [],
+        }))
+        .map(|s| s.len() as u64)
+        .unwrap_or(u64::MAX);
+        let request_bound = self.limits.max_append_bytes.min(self.limits.max_line_bytes);
         let mut start = 0_usize;
         while start < pending.len() {
             let mut end = start;
-            let mut bytes: u64 = 0;
+            let mut bytes: u64 = request_overhead;
             while end < pending.len() {
-                // Bounds count WIRE bytes: the JSON-escaped line.
-                let width = serde_json::to_string(&batch[pending[end]].line)
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(u64::MAX);
+                let item = &batch[pending[end]];
+                let width = serde_json::to_string(&serde_json::json!({
+                    "event_id": item.event_id, "line": item.line,
+                }))
+                .map(|s| s.len() as u64 + 1)
+                .unwrap_or(u64::MAX);
                 if end > start
                     && ((end - start) as u64 >= self.limits.max_events_per_append
-                        || bytes + width > self.limits.max_append_bytes)
+                        || bytes + width > request_bound)
                 {
                     break;
                 }
@@ -1946,22 +2075,28 @@ impl Store for WireStore {
                 )
                 .collect();
             let response = self.request(serde_json::json!({"op": "append", "events": events}))?;
-            let acks = response
-                .get("acks")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| {
-                    StoreRefusal::new(RefusalClass::Unavailable, "wire append acks missing")
-                })?;
+            let acks = match response.get("acks").and_then(|v| v.as_array()) {
+                Some(acks) => acks,
+                None => {
+                    self.poison();
+                    return Err(StoreRefusal::new(
+                        RefusalClass::Unavailable,
+                        "wire append acks missing; connection is unusable",
+                    ));
+                }
+            };
             if acks.len() != chunk.len() {
+                self.poison();
                 return Err(StoreRefusal::new(
                     RefusalClass::Unavailable,
-                    "wire append ack count differs from the batch",
+                    "wire append ack count differs from the batch; connection is unusable",
                 ));
             }
             for (slot, ack) in chunk.iter().zip(acks.iter()) {
                 if ack.get("event_id").and_then(|v| v.as_str())
                     != Some(batch[*slot].event_id.as_str())
                 {
+                    self.poison();
                     return Err(StoreRefusal::new(
                         RefusalClass::Unavailable,
                         "wire ack event_id does not name the event it answers; connection is unusable",
@@ -2018,9 +2153,17 @@ impl WireStore {
     /// wire reads use these inherent methods).
     pub fn wire_head(&self) -> Result<Cursor> {
         let response = self.request(serde_json::json!({"op": "head"}))?;
-        cursor_from_json(response.get("cursor").ok_or_else(|| {
-            StoreRefusal::new(RefusalClass::Unavailable, "wire head cursor missing")
-        })?)
+        let cursor = match response.get("cursor") {
+            Some(cursor) => cursor,
+            None => {
+                self.poison();
+                return Err(StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    "wire head cursor missing; connection is unusable",
+                ));
+            }
+        };
+        cursor_from_json(cursor).inspect_err(|_| self.poison())
     }
 
     /// One `read_from` page over the mutable session.
@@ -2034,25 +2177,36 @@ impl WireStore {
             "limit": limit,
         }))?;
         let mut events = Vec::new();
-        if let Some(list) = response.get("events").and_then(|v| v.as_array()) {
-            for event in list {
-                events.push(ShardEvent {
-                    shard: event
-                        .get("shard")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_owned(),
-                    offset: event
-                        .get("offset")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0),
-                    line: event
-                        .get("line")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_owned(),
-                });
-            }
+        let malformed = |what: &str| {
+            self.session.borrow_mut().poisoned = true;
+            StoreRefusal::new(
+                RefusalClass::Unavailable,
+                format!("wire read page malformed: {what}"),
+            )
+        };
+        let list = response
+            .get("events")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| malformed("events missing"))?;
+        for event in list {
+            let shard = event
+                .get("shard")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| malformed("event shard missing"))?;
+            let offset = event
+                .get("offset")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| malformed("event offset missing"))?;
+            let line = event
+                .get("line")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| malformed("event line missing"))?;
+            events.push(ShardEvent {
+                shard: shard.to_owned(),
+                offset,
+                line: line.to_owned(),
+            });
         }
         let cursor_reset = response
             .get("cursor_reset")
@@ -2068,6 +2222,7 @@ impl WireStore {
                 .max_events
                 .min(self.limits.max_events_per_read as usize)
         {
+            self.poison();
             return Err(StoreRefusal::new(
                 RefusalClass::Unavailable,
                 "wire page exceeds the requested event limit; connection is unusable",
@@ -2075,16 +2230,26 @@ impl WireStore {
         }
         let page_bytes: u64 = events.iter().map(|e| e.line.len() as u64).sum();
         if page_bytes > limits.max_bytes.min(self.limits.max_read_bytes) {
+            self.poison();
             return Err(StoreRefusal::new(
                 RefusalClass::Unavailable,
                 "wire page exceeds the requested byte budget; connection is unusable",
             ));
         }
+        let next = match response.get("next_cursor") {
+            Some(next) => next,
+            None => {
+                self.poison();
+                return Err(StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    "wire next_cursor missing; connection is unusable",
+                ));
+            }
+        };
+        let next_cursor = cursor_from_json(next).inspect_err(|_| self.poison())?;
         Ok(ReadPage {
             events,
-            next_cursor: cursor_from_json(response.get("next_cursor").ok_or_else(|| {
-                StoreRefusal::new(RefusalClass::Unavailable, "wire next_cursor missing")
-            })?)?,
+            next_cursor,
             more: response
                 .get("more")
                 .and_then(serde_json::Value::as_bool)
@@ -2105,12 +2270,16 @@ impl WireStore {
             "id": id, "op": "fetch", "sha256": sha256, "max_bytes": cap,
         });
         self.send_line(&serde_json::to_string(&request).expect("serializable"))?;
-        let begin: serde_json::Value = serde_json::from_str(&self.read_line()?).map_err(|e| {
-            StoreRefusal::new(
-                RefusalClass::Unavailable,
-                format!("wire fetch response is not JSON: {e}"),
-            )
-        })?;
+        let begin: serde_json::Value = match serde_json::from_str(&self.read_line()?) {
+            Ok(value) => value,
+            Err(e) => {
+                self.session.borrow_mut().poisoned = true;
+                return Err(StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    format!("wire fetch response is not JSON: {e}"),
+                ));
+            }
+        };
         if begin.get("id").and_then(|v| v.as_str()) != Some(id.as_str()) {
             self.session.borrow_mut().poisoned = true;
             return Err(StoreRefusal::new(
@@ -2121,13 +2290,23 @@ impl WireStore {
         if begin.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
             return Err(refusal_from_wire(&begin));
         }
-        let declared = begin
+        let declared = match begin
             .get("declared_len")
             .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
-                StoreRefusal::new(RefusalClass::Unavailable, "wire fetch declared_len missing")
-            })?;
+        {
+            Some(declared) => declared,
+            None => {
+                self.poison_and_kill();
+                return Err(StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    "wire fetch declared_len missing; connection is unusable",
+                ));
+            }
+        };
         if declared > cap {
+            // The body is already on its way; not consuming it
+            // would leave the stream misaligned for the next call.
+            self.poison_and_kill();
             return Err(StoreRefusal::new(
                 RefusalClass::ObjectTooLarge,
                 format!("declared length {declared} exceeds max_bytes {cap}"),
@@ -2135,13 +2314,16 @@ impl WireStore {
         }
         let mut data: Vec<u8> = Vec::new();
         loop {
-            let line: serde_json::Value =
-                serde_json::from_str(&self.read_line()?).map_err(|e| {
-                    StoreRefusal::new(
+            let line: serde_json::Value = match serde_json::from_str(&self.read_line()?) {
+                Ok(value) => value,
+                Err(e) => {
+                    self.session.borrow_mut().poisoned = true;
+                    return Err(StoreRefusal::new(
                         RefusalClass::Unavailable,
                         format!("wire fetch line is not JSON: {e}"),
-                    )
-                })?;
+                    ));
+                }
+            };
             if line.get("id").and_then(|v| v.as_str()) != Some(id.as_str()) {
                 self.session.borrow_mut().poisoned = true;
                 return Err(StoreRefusal::new(
@@ -2152,9 +2334,15 @@ impl WireStore {
             match line.get("phase").and_then(|v| v.as_str()) {
                 Some("chunk") => {
                     let b64 = line.get("data_b64").and_then(|v| v.as_str()).unwrap_or("");
-                    let decoded = b64_decode(b64)
-                        .map_err(|e| StoreRefusal::new(RefusalClass::ObjectDigestMismatch, e))?;
+                    let decoded = match b64_decode(b64) {
+                        Ok(decoded) => decoded,
+                        Err(e) => {
+                            self.poison_and_kill();
+                            return Err(StoreRefusal::new(RefusalClass::ObjectDigestMismatch, e));
+                        }
+                    };
                     if decoded.len() > 1024 * 1024 {
+                        self.poison_and_kill();
                         return Err(StoreRefusal::new(
                             RefusalClass::ObjectDigestMismatch,
                             "fetch chunk exceeds 1 MiB decoded",
@@ -2162,6 +2350,7 @@ impl WireStore {
                     }
                     data.extend_from_slice(&decoded);
                     if data.len() as u64 > declared {
+                        self.poison_and_kill();
                         return Err(StoreRefusal::new(
                             RefusalClass::ObjectDigestMismatch,
                             "object overruns its declared length",
@@ -2171,10 +2360,11 @@ impl WireStore {
                 Some("end") => break,
                 Some("abort") => return Err(refusal_from_wire(&line)),
                 _ => {
+                    self.poison_and_kill();
                     return Err(StoreRefusal::new(
                         RefusalClass::Unavailable,
-                        "wire fetch phase missing or unknown",
-                    ))
+                        "wire fetch phase missing or unknown; connection is unusable",
+                    ));
                 }
             }
         }

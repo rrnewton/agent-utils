@@ -985,7 +985,21 @@ fn resolve_commit(eff: &Effective, commit: &str) -> String {
     if commit != "HEAD" && commit != "@" {
         return commit.to_owned();
     }
-    let output = ProcCommand::new("git")
+    let mut command = ProcCommand::new("git");
+    // An inherited GIT_DIR overrides -C discovery; HEAD must come
+    // from the configured repository, not the caller's shell.
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+    ] {
+        command.env_remove(var);
+    }
+    let output = command
         .arg("-C")
         .arg(&eff.repo)
         .args(["rev-parse", "HEAD"])

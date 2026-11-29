@@ -163,7 +163,9 @@ fn full_nodes_at_uncached(
     if !is_lower_hex40(target) {
         return None;
     }
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    crate::store::clear_git_env(&mut command);
+    let output = command
         .arg("-C")
         .arg(repo)
         .env("GIT_NO_LAZY_FETCH", "1")

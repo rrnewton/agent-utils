@@ -70,7 +70,14 @@ for raw in sys.stdin:
 "#;
 
 fn plugin_path() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("local-ci-hub-wire-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "local-ci-hub-wire-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("plugin.py");
     std::fs::write(&path, PLUGIN).unwrap();
@@ -132,4 +139,316 @@ fn wire_client_speaks_the_contract() {
     let missing = store.fetch(&"0".repeat(64), 1024).unwrap_err();
     assert_eq!(missing.class, RefusalClass::ObjectMissing);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+const PLUGIN_MISBEHAVE: &str = r#"
+import sys, json, time, os
+mode = sys.argv[1]
+if len(sys.argv) > 2:
+    with open(sys.argv[2], "w") as fh:
+        fh.write(str(os.getpid()))
+limits = {"max_events_per_append": 1000, "max_append_bytes": 67108864,
+  "max_events_per_read": 1000, "max_read_bytes": 16777216,
+  "max_line_bytes": 67108864, "max_event_line_bytes": 67108864,
+  "max_object_bytes": 50331648}
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+if mode == "stopreading":
+    # Answer hello, then never read again: the client's next big
+    # write fills the pipe and must hit its write deadline.
+    req = json.loads(sys.stdin.buffer.readline())
+    send({"id": req["id"], "ok": True, "protocol": "ci-hub-store-wire/v1",
+          "role": req["role"], "connector": "fixture/1", "limits": limits})
+    time.sleep(300)
+    sys.exit(0)
+for raw in sys.stdin:
+    req = json.loads(raw)
+    rid, op = req["id"], req["op"]
+    if op == "hello":
+        use = dict(limits, max_line_bytes=2048) if mode == "bigline" else limits
+        send({"id": rid, "ok": True, "protocol": "ci-hub-store-wire/v1",
+              "role": req["role"], "connector": "fixture/1", "limits": use})
+    elif mode == "silent":
+        time.sleep(120)
+    elif mode == "bigline":
+        send({"id": rid, "ok": True,
+              "cursor": {"authority": "wire-1", "head": "h" * 5000, "shards": {}}})
+    elif mode == "oversize":
+        # header announces a page far over the client's event limit
+        send({"id": rid, "ok": True, "events": [
+            {"shard": "ledger/t/h/2026-11.jsonl", "offset": 0, "line": "{}"}] * 5,
+            "next_cursor": {"authority": "wire-1", "head": "h1", "shards": {}}, "more": False})
+    elif mode == "badid":
+        send({"id": "nope", "ok": True,
+              "cursor": {"authority": "wire-1", "head": "h1", "shards": {}}})
+    elif mode == "nonjson":
+        sys.stdout.write("this is not json\n"); sys.stdout.flush()
+    else:
+        send({"id": rid, "ok": True,
+              "cursor": {"authority": "wire-1", "head": "h1", "shards": {}}})
+"#;
+
+fn misbehave_store(mode: &str) -> WireStore {
+    misbehave_store_arg(mode, None)
+}
+
+fn misbehave_store_arg(mode: &str, extra: Option<&std::path::Path>) -> WireStore {
+    let dir = std::env::temp_dir().join(format!(
+        "local-ci-hub-wire-bad-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("plugin.py");
+    std::fs::write(&path, PLUGIN_MISBEHAVE).unwrap();
+    let mut argv = vec![
+        "python3".to_owned(),
+        path.to_string_lossy().into_owned(),
+        mode.to_owned(),
+    ];
+    if let Some(extra) = extra {
+        argv.push(extra.to_string_lossy().into_owned());
+    }
+    WireStore::spawn("wire-1", Role::Record, &argv).expect("hello negotiates")
+}
+
+#[test]
+fn wire_silent_plugin_times_out_and_poisons() {
+    let store = misbehave_store("silent");
+    let started = std::time::Instant::now();
+    let error = store.wire_head().expect_err("silent plugin must time out");
+    assert!(
+        error.message.contains("timed out"),
+        "named timeout: {error}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(90),
+        "deadline bound the wait"
+    );
+    // Poisoned: the next call refuses at once, by name.
+    let again = store.wire_head().expect_err("poisoned session refuses");
+    assert!(again.message.contains("poisoned"), "{again}");
+}
+
+#[test]
+fn wire_oversize_page_and_bad_ids_refuse() {
+    let store = misbehave_store("oversize");
+    let error = store
+        .read_page(
+            &Cursor::new("wire-1", ""),
+            local_ci_hub::store::ReadLimits {
+                max_events: 2,
+                max_bytes: 1_000_000,
+            },
+        )
+        .expect_err("oversize page must refuse");
+    assert!(error.message.contains("event limit"), "{error}");
+    // Every protocol error poisons: the next call refuses at once.
+    let again = store.wire_head().expect_err("poisoned after oversize page");
+    assert!(again.message.contains("poisoned"), "{again}");
+
+    let store = misbehave_store("badid");
+    let error = store.wire_head().expect_err("id mismatch must refuse");
+    assert!(error.message.contains("id mismatch"), "{error}");
+    let again = store.wire_head().expect_err("poisoned after id mismatch");
+    assert!(again.message.contains("poisoned"), "{again}");
+
+    let store = misbehave_store("nonjson");
+    let error = store.wire_head().expect_err("non-JSON must refuse");
+    assert!(error.message.contains("not JSON"), "{error}");
+    let again = store.wire_head().expect_err("poisoned after non-JSON");
+    assert!(again.message.contains("poisoned"), "{again}");
+}
+
+#[test]
+fn wire_stop_reading_plugin_hits_the_write_deadline() {
+    let mut store = misbehave_store("stopreading");
+    // One request line far beyond the pipe capacity: with nobody
+    // reading, the write blocks and the deadline must refuse,
+    // kill the connector, and poison the session.
+    let big = vec![BatchLine {
+        event_id: "big".to_owned(),
+        line: format!(
+            "{{\"event_id\":\"big\",\"pad\":\"{}\"}}",
+            "x".repeat(262_144)
+        ),
+    }];
+    let started = std::time::Instant::now();
+    let error = store
+        .append(&big)
+        .expect_err("blocked write must hit the deadline");
+    assert!(
+        error.message.contains("wire write timed out"),
+        "named write timeout: {error}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(90),
+        "deadline bound the wait"
+    );
+    let again = store.wire_head().expect_err("poisoned after write timeout");
+    assert!(again.message.contains("poisoned"), "{again}");
+}
+
+#[test]
+fn wire_oversize_line_refuses_and_poisons() {
+    // The plugin negotiates a 2048-byte line bound, then answers
+    // with a ~5 KB line: the client refuses it by name.
+    let store = misbehave_store("bigline");
+    let error = store.wire_head().expect_err("oversize line must refuse");
+    assert!(
+        error.message.contains("max_line_bytes"),
+        "named refusal: {error}"
+    );
+    let again = store.wire_head().expect_err("poisoned after oversize line");
+    assert!(again.message.contains("poisoned"), "{again}");
+}
+
+#[test]
+fn wire_drop_kills_the_child() {
+    let dir = std::env::temp_dir().join(format!(
+        "local-ci-hub-wire-pid-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid_path = dir.join("pid");
+    let store = misbehave_store_arg("okpid", Some(&pid_path));
+    let pid: u32 = std::fs::read_to_string(&pid_path)
+        .expect("plugin wrote its pid")
+        .trim()
+        .parse()
+        .expect("numeric pid");
+    let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+    assert!(proc_dir.is_dir(), "plugin alive while the store lives");
+    drop(store);
+    let mut gone = false;
+    for _ in 0..100 {
+        if !proc_dir.is_dir() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(gone, "plugin killed on Drop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const PLUGIN_STRICT: &str = r#"
+import sys, json
+bound = int(sys.argv[1])
+limits = {"max_events_per_append": 1000, "max_append_bytes": bound,
+  "max_events_per_read": 1000, "max_read_bytes": 16777216,
+  "max_line_bytes": 67108864, "max_event_line_bytes": 67108864,
+  "max_object_bytes": 50331648}
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+for raw in sys.stdin:
+    req = json.loads(raw)
+    rid, op = req["id"], req["op"]
+    if op == "hello":
+        send({"id": rid, "ok": True, "protocol": "ci-hub-store-wire/v1",
+              "role": req["role"], "connector": "fixture/1", "limits": limits})
+    elif op == "append":
+        # The strict reading of the bound: the whole request line
+        # as received (fixture lines are pure ASCII, so len in
+        # characters is length in bytes).
+        wire_len = len(raw.rstrip("\n"))
+        if wire_len > bound:
+            send({"id": rid, "ok": False, "class": "bad-request",
+                  "message": "append request %d bytes exceeds max_append_bytes %d" % (wire_len, bound)})
+        else:
+            send({"id": rid, "ok": True, "acks": [
+                {"event_id": ev["event_id"], "status": "stored"}
+                for ev in req["events"]]})
+    else:
+        send({"id": rid, "ok": True,
+              "cursor": {"authority": "wire-1", "head": "h1", "shards": {}}})
+"#;
+
+#[test]
+fn wire_split_counts_the_event_id_and_wrapper() {
+    // Three events sized so that counting only their escaped
+    // lines fits the bound, but the actual request (event objects
+    // with ids, inside the append wrapper) does not. A split that
+    // undercounts would be refused by this strict plugin on
+    // every retry; the two-chunk split stores cleanly.
+    let batch: Vec<BatchLine> = ["e1", "e2", "e3"]
+        .iter()
+        .map(|id| {
+            let skeleton = format!("{{\"event_id\":\"{id}\",\"pad\":\"\"}}");
+            let pad = 200 - skeleton.len();
+            BatchLine {
+                event_id: (*id).to_owned(),
+                line: format!("{{\"event_id\":\"{id}\",\"pad\":\"{}\"}}", "x".repeat(pad)),
+            }
+        })
+        .collect();
+    let escaped_sum: usize = batch
+        .iter()
+        .map(|b| serde_json::to_string(&b.line).unwrap().len())
+        .sum();
+    let objects: Vec<String> = batch
+        .iter()
+        .map(|b| {
+            serde_json::to_string(&serde_json::json!({
+                "event_id": b.event_id, "line": b.line,
+            }))
+            .unwrap()
+        })
+        .collect();
+    let whole_request = serde_json::to_string(&serde_json::json!({
+        "id": "2", "op": "append",
+        "events": batch.iter().map(|b| serde_json::json!({
+            "event_id": b.event_id, "line": b.line,
+        })).collect::<Vec<_>>(),
+    }))
+    .unwrap();
+    // Halfway between the undercount and the true request size.
+    let bound = (escaped_sum + whole_request.len()) / 2;
+    assert!(
+        escaped_sum <= bound,
+        "precondition: escaped-only accounting fits ({escaped_sum} <= {bound})"
+    );
+    assert!(
+        whole_request.len() > bound,
+        "precondition: the true request does not fit ({} > {bound})",
+        whole_request.len()
+    );
+    assert!(
+        objects[0].len() + objects[1].len() < bound,
+        "precondition: a two-event chunk fits"
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "local-ci-hub-wire-strict-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("plugin.py");
+    std::fs::write(&path, PLUGIN_STRICT).unwrap();
+    let argv = vec![
+        "python3".to_owned(),
+        path.to_string_lossy().into_owned(),
+        bound.to_string(),
+    ];
+    let mut store = WireStore::spawn("wire-1", Role::Record, &argv).expect("hello negotiates");
+    assert_eq!(store.limits().max_append_bytes, bound as u64);
+    let acks = store
+        .append(&batch)
+        .expect("the split counts ids and wrapper, so no chunk is refused");
+    assert!(
+        acks.iter().all(|a| a.status == AckStatus::Stored),
+        "all stored: {acks:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

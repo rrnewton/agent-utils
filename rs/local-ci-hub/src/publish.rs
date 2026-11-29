@@ -378,17 +378,7 @@ fn git(
 ) -> PublishResult<GitOut> {
     use std::io::Write;
     let mut command = Command::new("git");
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-    ] {
-        command.env_remove(var);
-    }
+    crate::store::clear_git_env(&mut command);
     command
         .arg("-C")
         .arg(repo)
@@ -772,6 +762,17 @@ fn plan_month(
         .collect())
 }
 
+/// Restore the publisher checkout to the fetched branch tip after
+/// a refusal partway through an attempt. Without this, written or
+/// staged files (or an unpushed commit) stay behind and every
+/// later run refuses as "not clean" instead of for the real
+/// reason. Best-effort: the caller still reports the refusal and
+/// the spool is retained either way.
+fn reset_checkout(repo: &Path, branch_ref: &str, env: &[(&str, &str)]) {
+    let _ = git(repo, &["checkout", "-f", "--detach", branch_ref], env, None);
+    let _ = git(repo, &["clean", "-fd", "--", "ledger"], env, None);
+}
+
 /// Publish the spool: drain only once ancestry proves it.
 pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
     let repo = config
@@ -915,48 +916,62 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
         let mut rels: Vec<String> = Vec::new();
         for (rel, text) in &writes {
             let target = repo.join(rel);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| unavailable(format!("publisher write failed: {e}")))?;
+            let write_result = target
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&target, text));
+            if let Err(e) = write_result {
+                reset_checkout(&repo, &branch_ref, &identity_env);
+                return Err(unavailable(format!("publisher write failed: {e}")));
             }
-            std::fs::write(&target, text)
-                .map_err(|e| unavailable(format!("publisher write failed: {e}")))?;
             rels.push(rel.clone());
         }
         let pathspec = rels
             .iter()
             .map(|rel| format!("{rel}\0"))
             .collect::<String>();
-        git_ok(
+        if let Err(e) = git_ok(
             &repo,
             &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
             &identity_env,
             Some(&pathspec),
-        )?;
+        ) {
+            reset_checkout(&repo, &branch_ref, &identity_env);
+            return Err(e);
+        }
         // Verify the STAGED blobs (git show :path), not in-memory
         // text: eol attributes or clean filters must not sneak a
-        // rewrite past the append-only check.
-        for (rel, remote_bytes, merged) in &planned_all {
-            let staged = git(&repo, &["show", &format!(":{rel}")], &[], None)?;
-            if !staged.status.success() {
-                return Err(refused(format!(
-                    "{rel}: cannot read the staged blob to verify it; spool retained"
-                )));
+        // rewrite past the append-only check. A refusal here must
+        // not wedge the checkout: reset it first, or every later
+        // run refuses as "not clean".
+        let staged_check = (|| -> PublishResult<()> {
+            for (rel, remote_bytes, merged) in &planned_all {
+                let staged = git(&repo, &["show", &format!(":{rel}")], &[], None)?;
+                if !staged.status.success() {
+                    return Err(refused(format!(
+                        "{rel}: cannot read the staged blob to verify it; spool retained"
+                    )));
+                }
+                let staged_ref: &[u8] = staged.stdout.as_slice();
+                let violations = verify_append_only(remote_bytes, staged_ref);
+                if !violations.is_empty() || staged_ref != merged.as_slice() {
+                    return Err(refused(format!(
+                        "{rel}: staged blob would violate append-only {violations:?}"
+                    )));
+                }
             }
-            let staged_ref: &[u8] = staged.stdout.as_slice();
-            let violations = verify_append_only(remote_bytes, staged_ref);
-            if !violations.is_empty() || staged_ref != merged.as_slice() {
-                return Err(refused(format!(
-                    "{rel}: staged blob would violate append-only {violations:?}"
-                )));
-            }
+            Ok(())
+        })();
+        if let Err(error) = staged_check {
+            reset_checkout(&repo, &branch_ref, &identity_env);
+            return Err(error);
         }
         let subject = format!("ledger: append {primary_count} event(s)");
         let message = match &config.attribution {
             Some(line) => format!("{subject}\n\n{line}"),
             None => subject,
         };
-        git_ok(
+        if let Err(e) = git_ok(
             &repo,
             &[
                 "commit",
@@ -968,26 +983,39 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
             ],
             &identity_env,
             Some(&pathspec),
-        )?;
-        let commit = git_ok(&repo, &["rev-parse", "HEAD"], &[], None)?
-            .text()
-            .trim()
-            .to_owned();
+        ) {
+            reset_checkout(&repo, &branch_ref, &identity_env);
+            return Err(e);
+        }
+        let commit = match git_ok(&repo, &["rev-parse", "HEAD"], &[], None) {
+            Ok(out) => out.text().trim().to_owned(),
+            Err(e) => {
+                reset_checkout(&repo, &branch_ref, &identity_env);
+                return Err(e);
+            }
+        };
         // Verify the COMMITTED blobs, not only the index: commit
         // hooks/filters could still rewrite bytes after staging.
-        for (rel, remote_bytes, merged) in &planned_all {
-            let committed = git(&repo, &["show", &format!("HEAD:{rel}")], &[], None)?;
-            if !committed.status.success() {
-                return Err(refused(format!(
-                    "{rel}: cannot read the committed blob to verify it; spool retained"
-                )));
+        let committed_check = (|| -> PublishResult<()> {
+            for (rel, remote_bytes, merged) in &planned_all {
+                let committed = git(&repo, &["show", &format!("HEAD:{rel}")], &[], None)?;
+                if !committed.status.success() {
+                    return Err(refused(format!(
+                        "{rel}: cannot read the committed blob to verify it; spool retained"
+                    )));
+                }
+                let violations = verify_append_only(remote_bytes, &committed.stdout);
+                if !violations.is_empty() || committed.stdout != *merged {
+                    return Err(refused(format!(
+                        "{rel}: committed blob would violate append-only {violations:?}; spool retained"
+                    )));
+                }
             }
-            let violations = verify_append_only(remote_bytes, &committed.stdout);
-            if !violations.is_empty() || committed.stdout != *merged {
-                return Err(refused(format!(
-                    "{rel}: committed blob would violate append-only {violations:?}; spool retained"
-                )));
-            }
+            Ok(())
+        })();
+        if let Err(error) = committed_check {
+            reset_checkout(&repo, &branch_ref, &identity_env);
+            return Err(error);
         }
         let pushed = match &config.transport {
             Transport::Direct => git(
@@ -1004,7 +1032,11 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
                 let (program, rest) = argv
                     .split_first()
                     .ok_or_else(|| refused("serialized writer command is empty"))?;
-                let output = Command::new(program)
+                let mut command = Command::new(program);
+                // Same GIT_* hygiene as git(): an inherited GIT_DIR
+                // would redirect the writer's own git work.
+                crate::store::clear_git_env(&mut command);
+                let output = command
                     .args(rest)
                     .args(["publish", &commit])
                     .current_dir(&repo)
@@ -1064,8 +1096,7 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
         };
         // Non-fast-forward: loop re-reads and re-merges, preserving
         // every remote line. Restore the checkout first.
-        let _ = git(&repo, &["checkout", "--", "."], &[], None);
-        let _ = git(&repo, &["clean", "-fd", "--", "ledger"], &[], None);
+        reset_checkout(&repo, &branch_ref, &identity_env);
     }
     Err(refused(format!(
         "gave up after {} attempts; spool retained. last error: {last_error}",
@@ -1196,14 +1227,37 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("local-ci-hub-spool-id-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let line =
-            "{\"event_id\":123,\"event_type\":\"run.result\",\"schema\":\"validate-ledger/v1\",\
-             \"emitted_at\":\"2026-11-01T00:00:00Z\",\"team\":\"team-a\",\"host\":\"host-1\"}";
-        let Ok(bad) = crate::event::parse_line(line) else {
-            return; // envelope layer already refuses it: also correct
+        // Build the numeric-id event by mutation so the refusal
+        // under test is spool's, whatever the envelope parser does
+        // with such a line.
+        let numeric_id = |id: &str| {
+            let mut event = event(id, "2026-11-01T00:00:00Z");
+            if let crate::pyjson::PyValue::Object(pairs) = &mut event.value {
+                for (key, value) in pairs.iter_mut() {
+                    if key == "event_id" {
+                        *value = crate::pyjson::PyValue::Int(id.to_owned());
+                    }
+                }
+            }
+            event
         };
+        let bad = numeric_id("123");
+        let refused = event_id_key(&bad).expect_err("numeric id refuses by name");
+        assert!(refused.message.contains("non-empty string"), "{refused}");
         assert!(spool(&dir, std::slice::from_ref(&bad)).is_err());
         assert!(!dir.exists(), "nothing was written");
+        // The first review's loss scenario, at merge level: the
+        // authority holds numeric 124, the spool holds 123 — the
+        // merge refuses instead of keying both to one id and
+        // draining 123 as if it were already published.
+        let on_remote = numeric_id("124");
+        let remote = canonical_line_text(&on_remote.value).into_bytes();
+        let mut remote_line = remote.clone();
+        remote_line.push(b'\n');
+        assert!(
+            merge_lines(&remote_line, std::slice::from_ref(&bad)).is_err(),
+            "numeric-id events refuse at merge, never collapse onto one key"
+        );
     }
 
     #[test]
@@ -1221,6 +1275,52 @@ mod tests {
         let (lines, additions) = merge_lines(&remote, &[]).unwrap();
         assert_eq!(lines, vec![remote]);
         assert!(additions.is_empty());
+    }
+
+    #[test]
+    fn route_refuses_traversal_and_missing_month() {
+        let dir = std::env::temp_dir().join(format!("local-ci-hub-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut traversal = event("e1", "2026-11-01T00:00:00Z");
+        if let crate::pyjson::PyValue::Object(pairs) = &mut traversal.value {
+            for (key, value) in pairs.iter_mut() {
+                if key == "team" {
+                    *value = crate::pyjson::PyValue::Str("../escape".into());
+                }
+            }
+        }
+        assert!(spool(&dir, std::slice::from_ref(&traversal)).is_err());
+        assert!(!dir.exists());
+        let mut no_month = event("e2", "2026-11-01T00:00:00Z");
+        if let crate::pyjson::PyValue::Object(pairs) = &mut no_month.value {
+            pairs.retain(|(key, _)| key != "emitted_at");
+        }
+        assert!(route_key(&no_month).is_err());
+        assert!(spool(&dir, std::slice::from_ref(&no_month)).is_err());
+        // A double-underscore team would make batch names ambiguous.
+        let mut underscored = event("e3", "2026-11-01T00:00:00Z");
+        if let crate::pyjson::PyValue::Object(pairs) = &mut underscored.value {
+            for (key, value) in pairs.iter_mut() {
+                if key == "team" {
+                    *value = crate::pyjson::PyValue::Str("a__b".into());
+                }
+            }
+        }
+        assert!(route_key(&underscored).is_err());
+    }
+
+    #[test]
+    fn spool_mixed_groups_split_per_event() {
+        let dir =
+            std::env::temp_dir().join(format!("local-ci-hub-spool-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let november = event("e1", "2026-11-01T00:00:00Z");
+        let december = event("e2", "2026-12-01T00:00:00Z");
+        let paths = spool(&dir, &[november, december]).expect("spools grouped");
+        assert_eq!(paths.len(), 2, "one batch per (team, host, month)");
+        let groups = spooled(&dir).expect("reads back");
+        assert_eq!(groups.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

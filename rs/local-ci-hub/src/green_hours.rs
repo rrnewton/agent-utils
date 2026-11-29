@@ -377,7 +377,9 @@ pub fn main_history(
     remote: &str,
     push_records: Option<&Path>,
 ) -> Result<Vec<(f64, String)>, String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    crate::store::clear_git_env(&mut command);
+    let output = command
         .arg("-C")
         .arg(repo)
         .args([

@@ -10,7 +10,11 @@ use std::path::PathBuf;
 fn temp_root(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "local-ci-hub-localstore-{}-{}",
-        std::process::id(),
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0)),
         tag
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -89,5 +93,29 @@ fn unroutable_events_refuse_by_name() {
         AckStatus::Refused { message, .. } => assert!(message.contains("team"), "{message}"),
         other => panic!("expected refusal, got {other:?}"),
     }
+    // Routing fields that would corrupt the shard layout refuse
+    // per-event, never panic, and are never acked as stored: a
+    // "__" team would make spool names ambiguous, "." is not a
+    // usable segment, and the month must be a char-safe YYYY-MM
+    // (a multibyte emitted_at must not slice mid-character).
+    let cases = [
+        event("e10", "a__b", "host-1", "2026-11-01T00:00:00Z"),
+        event("e11", "team-a", ".", "2026-11-01T00:00:00Z"),
+        event("e12", "team-a", "host-1", "ééééT00:00:00Z"),
+        event("e13", "team-a", "host-1", "2026-1x-01T00:00:00Z"),
+    ];
+    let acks = store.append(&cases).unwrap();
+    for ack in &acks {
+        match &ack.status {
+            AckStatus::Refused { message, .. } => {
+                assert!(message.contains("no usable"), "{}: {message}", ack.event_id)
+            }
+            other => panic!("{}: expected refusal, got {other:?}", ack.event_id),
+        }
+    }
+    assert!(
+        !dir.join("ledger").exists(),
+        "no shard was created for unroutable events"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

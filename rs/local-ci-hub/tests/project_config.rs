@@ -122,7 +122,14 @@ fn refusals_are_named() {
 
 #[test]
 fn discovery_order_matches_python() {
-    let base = std::env::temp_dir().join(format!("local-ci-hub-discover-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "local-ci-hub-discover-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("ci")).unwrap();
     assert_eq!(ProjectConfig::discover(&base), None);
@@ -153,7 +160,14 @@ fn qualifying_row(commit: &str) -> String {
 
 #[test]
 fn toml_config_drives_receipt_verify_end_to_end() {
-    let repo = std::env::temp_dir().join(format!("local-ci-hub-toml-{}", std::process::id()));
+    let repo = std::env::temp_dir().join(format!(
+        "local-ci-hub-toml-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ));
     let _ = std::fs::remove_dir_all(&repo);
     std::fs::create_dir_all(repo.join("ledger/team-a/host-1")).unwrap();
     git(&repo, &["init", "-q", "-b", "main", "."]);
@@ -213,7 +227,14 @@ fn toml_config_drives_receipt_verify_end_to_end() {
 
 #[test]
 fn commit_verdict_labels_never_call_a_targeted_pass() {
-    let repo = std::env::temp_dir().join(format!("local-ci-hub-cv-{}", std::process::id()));
+    let repo = std::env::temp_dir().join(format!(
+        "local-ci-hub-cv-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ));
     let _ = std::fs::remove_dir_all(&repo);
     std::fs::create_dir_all(repo.join("ledger/team-a/host-1")).unwrap();
     git(&repo, &["init", "-q", "-b", "main", "."]);
@@ -291,7 +312,14 @@ fn commit_verdict_labels_never_call_a_targeted_pass() {
 
 #[test]
 fn green_hours_measures_a_toy_history() {
-    let repo = std::env::temp_dir().join(format!("local-ci-hub-gh-{}", std::process::id()));
+    let repo = std::env::temp_dir().join(format!(
+        "local-ci-hub-gh-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ));
     let _ = std::fs::remove_dir_all(&repo);
     std::fs::create_dir_all(repo.join("runs")).unwrap();
     std::fs::create_dir_all(repo.join("artifacts")).unwrap();
@@ -382,7 +410,14 @@ fn green_hours_measures_a_toy_history() {
 
 #[test]
 fn green_time_renders_from_a_toy_store() {
-    let dir = std::env::temp_dir().join(format!("local-ci-hub-gt-cli-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "local-ci-hub-gt-cli-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("store")).unwrap();
     let a = "a".repeat(40);
