@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - hot-host
 created_at: 2026-11-28T22:30:00-05:00
-updated_at: 2026-11-29T08:22:00-05:00
+updated_at: 2026-11-29T10:15:00-05:00
 ---
 
 # Description
@@ -54,3 +54,11 @@ Accepted limits of the hand rule (the liaison's review 1251, nit n2). Two scroll
 Neither is worth a listener. The page then treats the move as its own, as it treated any scroll inside 1000 ms of its own write before. A scroll key with focus on another control (Space on a focused button presses it) is not the reader's scroll either.
 
 Accepted limit (the liaison's review 1266, issue note only): rendering frames stop in a hidden tab, so a hand with nothing else to end it (no scrollend, or no scroll) that opened just before the tab was hidden stays open until the tab is visible again and three frames pass. A scroll the page causes in those first frames back counts as the reader's. No code change.
+
+Landed on main as 0200272c (2026-11-29). Its owner gate (run f9a3f85c, on the gated head 118d3088) was green apart from one step, vibe-talk.check.desktop-layout-browser; that step passed alone on an exclusive rerun (d9b99e34).
+
+Named cause of that one red, accepted by the liaison (review 1268): a boot stall under three concurrent gates, with no page error. In the gate, the two-column run (desk-1920) never showed the sign-in field in 120 s. The step used 17.8 s of CPU in 133 s and started no test, so it was waiting, not starved. The scroll keeper's input watch, with its document listeners, arms only after sign-in, at the first capture once the channel has rendered. The evidence:
+- the same two-column run, 10 times on the head and 10 times on main (26eb1b25), alternating, all at CPUQuota 25%, load1 152-223: 20 of 20 green;
+- every run served the page and its script, with no page error, failed request, crash or console error;
+- the sign-in field showed at 3.8-5.1 s on the head and 3.7-5.1 s on main, and sign-in finished at 5.4-7.2 s on both;
+- the whole walk, 3 runs on each tree plus 1 each at CPUQuota 25%: 8 of 8 green, every sign-in in 0.3-2.1 s.
