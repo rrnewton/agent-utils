@@ -119,17 +119,13 @@ def until(page: "Page", script: str, why: str, arg: object = None) -> None:
 
 
 def sign_in(page: "Page", url: str) -> None:
+    # `#2569 walk-boot-signin-stall`: every setup step waits on its condition under the hang backstop, and one that
+    # never comes names the page's state and what it did (its errors, failed requests, screens), where a swallowed 3 s
+    # Welcome check and a 30 s clock for the last row said nothing. `#1781`: sign-in lands on the channel already.
+    watch = browser_waits.SetupWatch(page)
     page.goto(url, wait_until="load")
-    page.fill("#api-token", follow.TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781)
-    # `#1781`: sign-in lands on the channel already.
-    page.wait_for_selector(f'#discord-log > li[data-id="{IDS[-1]}"]', timeout=int(follow.STATE_S * 1000))
+    browser_waits.sign_in(page, follow.TOKEN, watch, ready=f'#discord-log > li[data-id="{IDS[-1]}"]',
+                          ready_what="the channel's last row")
 
 
 def reader_scroll(context: "BrowserContext", page: "Page", touch: bool) -> None:

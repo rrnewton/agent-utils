@@ -276,6 +276,8 @@ class Desk:
         self.width = width
         self.height = height
         self.notes: list[str] = []
+        # `#2569`: made with the page, before it is opened, so a setup that never finishes names why.
+        self.watch = browser_waits.SetupWatch(page)
 
     def shot(self, name: str) -> None:
         if self.screenshots:
@@ -300,15 +302,9 @@ class Desk:
         check(condition, f"{self.label}: {why}")
 
     def signed_in(self) -> None:
-        self.page.fill("#api-token", TOKEN)
-        self.page.click("#save-token")
-        try:
-            self.page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-            if self.page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                self.page.click("#welcome-start")
-        except Exception:
-            pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-        self.page.wait_for_selector("#open-settings", state="visible", timeout=10_000)
+        # `#2569 walk-boot-signin-stall`: each step a condition under the hang backstop (a 3 s Welcome check swallowed
+        # on a timeout, then a 10 s clock, before); a step that never comes names what the page did.
+        browser_waits.sign_in(self.page, TOKEN, self.watch, ready="#open-settings", ready_what="the Settings button")
         self.settled()
 
 

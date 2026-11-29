@@ -18,7 +18,7 @@ import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from playwright.sync_api import BrowserContext, Page
+    from playwright.sync_api import BrowserContext, ConsoleMessage, Error, Page, Request, Response
 
 HANG_BACKSTOP_MS = 120_000
 """The outer bound on any one wait or action: a hang detector, never a budget. Matches the
@@ -76,3 +76,108 @@ def click_when_clear(page: Page, selector: str, *, seconds: float = HANG_BACKSTO
                 raise AssertionError(
                     f"{selector} still not clickable after the hang backstop ({seconds:g}s): {state}") from None
             page.wait_for_timeout(int(_POLL_S * 1000))
+
+
+# --- a walk's setup: open, sign in, first rows (`#2569 walk-boot-signin-stall`) ---------------------------------------
+
+SCREEN_STATE_JS = """() => ({ ready: document.readyState,
+  screens: [...document.querySelectorAll('.screen')].filter((s) => !s.hidden).map((s) => s.id),
+  scripts: document.scripts.length })"""
+WELCOME_OR_MAIN_JS = ("() => !document.getElementById('screen-welcome').hidden"
+                      " || !document.getElementById('screen-main').hidden")
+WELCOME_SHOWN_JS = "() => !document.getElementById('screen-welcome').hidden"
+MAIN_SHOWN_JS = "() => !document.getElementById('screen-main').hidden"
+
+
+class SetupWatch:
+    """What a page did while a walk set it up: its page errors, console errors, failed requests, the answers to its
+    document, script and stylesheet requests (and any answer of 400 or more), and a crash. Made BEFORE the page is
+    opened, so its first requests are seen. A setup wait that never comes then fails naming the page's state and what
+    it did, not with a bare timeout: in an owner gate a walk sat 120 s on a page whose sign-in never rendered, its page
+    errors collected but checked only after the walk, and no failed request noted (`#2569`)."""
+
+    def __init__(self, page: Page) -> None:
+        self._page = page
+        self._started = time.monotonic()
+        self._lines: list[str] = []
+        page.on("pageerror", self._page_error)
+        page.on("console", self._console)
+        page.on("requestfailed", self._request_failed)
+        page.on("response", self._response)
+        page.on("crash", self._crashed)
+
+    def _note(self, text: str) -> None:
+        self._lines.append(f"+{time.monotonic() - self._started:.1f}s {text}")
+
+    def _page_error(self, error: Error) -> None:
+        self._note(f"page error: {error}")
+
+    def _console(self, message: ConsoleMessage) -> None:
+        if message.type == "error":
+            self._note(f"console error: {message.text}")
+
+    def _request_failed(self, request: Request) -> None:
+        self._note(f"request failed: {request.method} {_path(request.url)} ({request.failure})")
+
+    def _response(self, response: Response) -> None:
+        if response.request.resource_type in ("document", "script", "stylesheet") or response.status >= 400:
+            self._note(f"{response.status} for {response.request.resource_type} {_path(response.url)}")
+
+    def _crashed(self, _page: Page) -> None:
+        self._note("the page crashed")
+
+    def report(self) -> str:
+        """The page's state now, and what it did while it was set up."""
+        try:
+            state = str(self._page.evaluate(SCREEN_STATE_JS))
+        except Exception as error:  # noqa: BLE001 - a page that cannot answer is itself the news
+            state = f"unreadable ({error})"
+        seen = "; ".join(self._lines[-24:]) if self._lines else "nothing"
+        return f"page state {state}; what the page did: {seen}"
+
+    def wait(self, expression: str, what: str, *, seconds: float | None = None) -> None:
+        """Wait for a page-side condition under the hang backstop; failing, name it and what the page did."""
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        limit = HANG_BACKSTOP_MS / 1000 if seconds is None else seconds
+        try:
+            self._page.wait_for_function(expression, timeout=limit * 1000)
+        except PlaywrightTimeoutError:
+            raise AssertionError(f"waiting for {what}: still not there after the hang backstop ({limit:g}s); "
+                                 f"{self.report()}") from None
+
+    def wait_for(self, selector: str, what: str, *, seconds: float | None = None) -> None:
+        """Wait for `selector` to be visible under the hang backstop; failing, name it and what the page did."""
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        limit = HANG_BACKSTOP_MS / 1000 if seconds is None else seconds
+        try:
+            self._page.wait_for_selector(selector, state="visible", timeout=limit * 1000)
+        except PlaywrightTimeoutError:
+            raise AssertionError(f"waiting for {what} ({selector}): still not visible after the hang backstop "
+                                 f"({limit:g}s); {self.report()}") from None
+
+
+def _path(url: str) -> str:
+    """A request's path and query, without the walk's host and port."""
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    return parts.path + (f"?{parts.query}" if parts.query else "")
+
+
+def sign_in(page: Page, token: str, watch: SetupWatch, *, ready: str | None = None, ready_what: str = "") -> None:
+    """The walks' common sign-in, on a page already opened: the sign-in field, the token saved, the first-run Welcome
+    passed where it shows, the main screen, then `ready` (a selector) when given. Each step waits on its condition
+    under the hang backstop and, failing, names the page's state and what it did (`watch`). It replaces a sign-in
+    whose Welcome check was a 3 s clock swallowed on a timeout, which under load could skip a Welcome that came late."""
+    watch.wait_for("#api-token", "the sign-in field")
+    page.fill("#api-token", token)
+    page.click("#save-token")
+    watch.wait(WELCOME_OR_MAIN_JS, "the Welcome or main screen after signing in")
+    if page.evaluate(WELCOME_SHOWN_JS):
+        page.click("#welcome-start")
+    watch.wait(MAIN_SHOWN_JS, "the main screen")
+    if ready:
+        watch.wait_for(ready, ready_what or ready)
+
