@@ -6,11 +6,13 @@ row (`#search-bucket-row`) stood at the top of the scrolling list and left
 the screen with the first scroll, and pressed and unpressed chips read the
 same. This walk serves the real page and a fake chat upstream (only the
 upstream is stubbed; the server search answers through the real route) over
-a channel whose server copy holds one "lantern" hit in main and two in
-threads, among enough loaded messages to scroll at both sizes (one loaded
-reply also says "lantern", so the fold counts three in threads):
+a channel among enough loaded messages to scroll at both sizes. The loaded
+messages hold one "lantern" hit in main (the lantern thread's root) and three
+in threads (its replies); the server's copy holds three older ones, one in
+main and two in threads. The fold counts loaded and fresh together (`#2200`),
+once the server's answer is in: 2 in main, 5 in threads (`#2531`):
 
-  search "lantern" -> "1 in main" and "3 in threads", both pressed (All
+  search "lantern" -> "2 in main" and "5 in threads", both pressed (All
   starts both on, `#2200`/owner 349), the pressed pair told apart from
   the unpressed Transcripts chip by filled ground, check and
   `aria-pressed` in light and dark; scroll the results to the bottom ->
@@ -158,7 +160,30 @@ class Walk:
     def settled(self) -> None:
         self.page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
 
-    def until(self, script: str, why: str, seconds: float = 15) -> None:
+    def steady(self, why: str) -> None:
+        """`#2531`: the list reads the same over consecutive frame-separated samples (`#1512`), not two
+        frames a loaded host can outrun, before a geometry check."""
+        snap = ("() => { const a = document.getElementById('scroll-area'); "
+                "const r = document.getElementById('search-bucket-row'); "
+                "return JSON.stringify([a.scrollTop, a.scrollHeight, a.clientHeight, "
+                "r ? Math.round(r.getBoundingClientRect().bottom) : null, "
+                "document.querySelectorAll('#discord-log > li[data-id]').length]); }")
+        deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
+        last, stable = None, 0
+        while True:
+            self.settled()
+            now = str(self.page.evaluate(snap))
+            stable = stable + 1 if now == last else 0
+            last = now
+            if stable >= 2:
+                return
+            self.check(time.monotonic() < deadline, f"{why}; last {now}")
+            self.page.wait_for_timeout(25)
+
+    def until(self, script: str, why: str, seconds: float = browser_waits.HANG_BACKSTOP_MS / 1000) -> None:
+        # `#2531`: the bound is the hang backstop, never a guess at how long a state takes: 15 s ran
+        # out under a starved run while the page was still on its way to the state (the server's
+        # answer for "routine" that puts the empty bucket row away).
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline and not self.page.evaluate(script):
             self.page.wait_for_timeout(25)
@@ -192,14 +217,25 @@ def walk_through(walk: Walk, keyboard: bool) -> None:
                " return r && !r.hidden && !document.getElementById('search-bucket-main').hidden"
                " && !document.getElementById('search-bucket-threads').hidden; }",
                "the bucket chips never appeared under the bar")
+    # `#2531`: the server's copy is asked once the search text has rested (400 ms, core/search's
+    # SERVER_SEARCH_DELAY_MS), and its older hits then join the loaded ones in the chips. The counts are
+    # judged once that answer is in, never in the window before the server is asked: a walk read them
+    # before it on an idle host and after it on a starved one (5 in threads, 2 in main, and rows
+    # inserted above that moved the list under the scroll below).
+    walk.until("() => { const m = document.getElementById('search-bucket-main');"
+               " const t = document.getElementById('search-bucket-threads');"
+               " return Boolean(m && t) && /^2 in main/.test(m.textContent.trim())"
+               " && /^5 in threads/.test(t.textContent.trim()); }",
+               "the chips never counted the server copy's hits with the loaded ones")
     main = page.evaluate(CHIP_JS, "search-bucket-main")
     threads = page.evaluate(CHIP_JS, "search-bucket-threads")
     transcripts = page.evaluate(CHIP_JS, "search-bucket-transcripts")
-    # `#2200`: the fold counts loaded and fresh together — one loaded reply
-    # says "lantern" too — and in All both buckets start on (owner 349).
-    walk.check(main is not None and main["text"] == "1 in main" and main["pressed"] == "true",
+    # `#2200`: the fold counts loaded and fresh together — the loaded root and
+    # replies with the server copy's three older hits — and in All both buckets
+    # start on (owner 349).
+    walk.check(main is not None and main["text"] == "2 in main" and main["pressed"] == "true",
                f"the main chip says {main}")
-    walk.check(threads is not None and threads["text"] == "3 in threads" and threads["pressed"] == "true",
+    walk.check(threads is not None and threads["text"] == "5 in threads" and threads["pressed"] == "true",
                f"the threads chip says {threads}")
     walk.check(transcripts is not None and transcripts["text"] == "0 in Transcripts"
                and transcripts["pressed"] == "false",
@@ -214,15 +250,14 @@ def walk_through(walk: Walk, keyboard: bool) -> None:
     # The shot starts from the head of the list, so the first row stands
     # whole under the chips rather than wherever the search landing left it.
     page.evaluate("() => { document.getElementById('scroll-area').scrollTop = 0; }")
-    walk.settled()
+    walk.steady("the list never stood still at its head")
     # `#2200`: the first result starts below the chip panel, never under it.
-    first_below = page.evaluate("""() => {
+    walk.until("""() => {
       const row = document.getElementById('search-bucket-row');
       const first = [...document.querySelectorAll('#discord-log > li[data-id]')]
         .find((li) => li.getClientRects().length);
       return Boolean(first) && first.getBoundingClientRect().top >= row.getBoundingClientRect().bottom - 1;
-    }""")
-    walk.check(first_below, "the chip panel covers the first result")
+    }""", "the chip panel covers the first result")
     walk.shot("chips-under-bar")
     # Scroll the results to the bottom: the chips stay under the bar.
     page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; }")
