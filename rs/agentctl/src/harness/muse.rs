@@ -376,6 +376,18 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
                             activity.bookkeeping(at, kind);
                         }
                         "top_level_turn_started" => activity.prompt(at),
+                        // #2523: a run that ended `failed` (a model call chain that ran out of
+                        // attempts, a transport error) ends the turn with no reply.
+                        "terminal" if event["terminal"] == "failed" => {
+                            let reason = event["reason"].as_str().unwrap_or_default();
+                            activity.turn_failed(super::transcript::TurnError {
+                                at,
+                                status: api_error_status(reason),
+                                kind: Some("failed".to_owned()),
+                                transient: None,
+                                detail: super::transcript::TurnError::short(reason),
+                            });
+                        }
                         _ => activity.bookkeeping(at, if kind.is_empty() { "run" } else { kind }),
                     }
                 }
@@ -670,6 +682,14 @@ fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The HTTP status a Muse failure reason names as `API error NNN` (`model failed after 2 attempts:
+/// API error 503 ...`), when it names one.
+fn api_error_status(reason: &str) -> Option<u64> {
+    let rest = reason.split("API error ").nth(1)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    (digits.len() == 3).then(|| digits.parse().ok()).flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::transcript::{Activity, Hints, ToolLimit};
@@ -717,6 +737,53 @@ mod tests {
         let mut activity = Activity::default();
         read_transcript(&all[..lines.min(all.len())], &mut activity);
         activity
+    }
+
+    #[test]
+    fn a_run_that_ended_failed_ends_the_turn_on_its_reason() {
+        // #2523: Muse records the turn's end as a run `terminal` event; `failed` carries why.
+        let run = |micros: u64, event: &str| {
+            format!(
+                r#"{{"recorded_at":{micros},"payload_type":"runtime.session","payload":{{"kind":"run","event":{event}}}}}"#
+            )
+        };
+        let failed = [
+            run(1_795_338_000_000_000, r#"{"kind":"model_request_configured"}"#),
+            run(
+                1_795_338_060_000_000,
+                r#"{"kind":"terminal","terminal":"failed","reason":"model failed after 2 attempts: API error 503 [request_id=r1]: The backend is temporarily unavailable"}"#,
+            ),
+        ]
+        .join("\n");
+        let activity = read_text(&failed, 10);
+        let error = activity
+            .turn_error
+            .expect("a failed run ends the turn on an error");
+        assert_eq!(error.at, 1_795_338_060.0);
+        assert_eq!(error.status, Some(503));
+        assert_eq!(error.kind.as_deref(), Some("failed"));
+        assert!(error
+            .detail
+            .starts_with("model failed after 2 attempts: API error 503"));
+        assert_eq!(activity.request_since, None);
+        // A transport failure names no status; a completed or cancelled run is no error.
+        let transport = run(
+            1_795_338_060_000_000,
+            r#"{"kind":"terminal","terminal":"failed","reason":"transport error: error sending request"}"#,
+        );
+        assert_eq!(
+            read_text(&transport, 10).turn_error.and_then(|e| e.status),
+            None
+        );
+        for terminal in ["completed", "cancelled"] {
+            let line = run(
+                1_795_338_060_000_000,
+                &format!(r#"{{"kind":"terminal","terminal":"{terminal}","reason":null}}"#),
+            );
+            assert_eq!(read_text(&line, 10).turn_error, None, "{terminal}");
+        }
+        assert_eq!(api_error_status("API error 504 [x]"), Some(504));
+        assert_eq!(api_error_status("API error 50"), None);
     }
 
     #[test]

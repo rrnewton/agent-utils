@@ -83,6 +83,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Permission bypass at launch | supported | supported | supported | n/a | supported |
 | Chat-bridge delivery | supported | supported | supported | partial | supported (Claude and Muse) |
 | Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | none (skipped) |
+| Turn ended on an API error (#2523) | supported | none (screen only) | supported | none | none (skipped) |
 | Raw messages (no sender header) | supported | supported | supported | partial | supported (Claude and Muse) |
 | Goal commands | supported | supported | supported | none | partial |
 | Skill installation | supported | supported | supported | none | n/a |
@@ -917,6 +918,37 @@ on screen, whatever harness drew it; progress evidence is per-harness.
   by record; their supervision is the wrapper's own health reporting.
 - **agentcloud**: none — skipped the same way; it has no local screen
   at all (`rs/agentctl/src/harness/agentcloud.rs`).
+
+### Turn ended on an API error (#2523)
+
+When the model provider refuses a turn (a 429 rate limit, a 5xx, a
+transport failure) the harness can end the turn on the error and leave
+the agent idle, with no verdict and, once the error row has scrolled
+away, nothing on screen that says so. The transcript reader records the
+failed turn (`turn_error` in `Activity`,
+`rs/agentctl/src/harness/transcript.rs`), and any later output or prompt
+clears it. For an idle agent with that record and no error left on
+screen, `watch-agents` raises `api-error` after the idle threshold: "API
+error (429 rate_limit) ended the turn N min ago; idle since: ..."
+(`turn_error_finding` in `rs/agentctl/src/agent_watch.rs`). An error
+still on screen stays the screen's `Stuck` cause (`api-rate-limit`,
+`model-capacity`), the only one the opt-in transient recovery acts on,
+since it re-reads the error on screen before it types anything.
+
+- **Claude Code**: supported — the synthetic assistant entry with
+  `isApiErrorMessage: true`, `apiErrorStatus`, `error` and
+  `apiErrorIsTransient` (`read_transcript` in
+  `rs/agentctl/src/harness/claude.rs`).
+- **Codex**: none (screen only) — its rollouts record no API error: a
+  turn ends `task_complete` or `turn_aborted` (reason `interrupted`) and
+  no error event or item is written (checked on 2026-11-28 against 605
+  local rollouts). The screen recognizers (`stuck::classify`, the retry
+  banner) still apply.
+- **Muse**: supported — the run's `terminal` event with `terminal:
+  "failed"` and its `reason`; a reason naming `API error NNN` gives the
+  status (`read_transcript` in `rs/agentctl/src/harness/muse.rs`).
+- **Unknown TUI**: none — no transcript adapter.
+- **Headless**: none — the watcher skips headless agents by record.
 
 ### Raw messages (no sender header)
 

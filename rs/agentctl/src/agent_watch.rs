@@ -215,7 +215,7 @@ impl WatchAgentsOptions {
         match kind {
             EpisodeKind::Stuck(_) => Duration::ZERO,
             EpisodeKind::ApprovalPrompt => self.approval,
-            EpisodeKind::IdleNoVerdict => self.idle,
+            EpisodeKind::IdleNoVerdict | EpisodeKind::ApiError => self.idle,
             EpisodeKind::ChildDone => self.child_done,
             EpisodeKind::Stalled
             | EpisodeKind::ToolBlocked
@@ -244,6 +244,9 @@ pub enum EpisodeKind {
     ApprovalPrompt,
     /// The agent went idle or done without a verdict marker in its last reply.
     IdleNoVerdict,
+    /// The agent's last turn ended on a model-provider error its transcript records (#2523),
+    /// and it has sat idle since with no error left on screen (one still on screen is `Stuck`).
+    ApiError,
     /// The agent is marked working but its screen has not changed.
     Stalled,
     /// The record says running but the harness cannot be reached.
@@ -280,6 +283,7 @@ impl EpisodeKind {
             Self::Stuck(cause) => cause.as_str(),
             Self::ApprovalPrompt => "approval-prompt",
             Self::IdleNoVerdict => "idle-no-verdict",
+            Self::ApiError => "api-error",
             Self::Stalled => "stalled",
             Self::Dead => "dead",
             Self::ChildDone => "child-done",
@@ -317,6 +321,7 @@ impl EpisodeKind {
         matches!(
             self,
             Self::TurnQueued
+                | Self::ApiError
                 | Self::NoProgress
                 | Self::ToolBlocked
                 | Self::StreamSilent
@@ -335,6 +340,10 @@ impl EpisodeKind {
             Self::ApprovalPrompt => format!(
                 "at a harness approval or permission prompt for over {} minutes",
                 minutes(options.approval)
+            ),
+            Self::ApiError => format!(
+                "idle for over {} minutes after a model-provider error ended its turn",
+                minutes(options.idle)
             ),
             Self::IdleNoVerdict => format!(
                 "idle for over {} minutes without a {} verdict",
@@ -1884,6 +1893,44 @@ fn is_standing(observation: &Observation, options: &WatchAgentsOptions) -> bool 
     observation.standing || options.standing.contains(&observation.name)
 }
 
+/// An idle agent whose last turn ended on a model-provider error its transcript records
+/// (#2523): the harness gave up on the turn, and nothing on screen need say so any more (the
+/// error row scrolled away, or no retry banner was drawn). An error still on screen was already
+/// raised as its `Stuck` cause by `blocked_finding`; this is the case the screen no longer shows,
+/// so it is `ApiError`, which transient recovery (it re-reads the error on screen before it
+/// types anything) never acts on. The episode starts when the error was recorded.
+fn turn_error_finding(observation: &Observation, now: f64) -> Option<Finding> {
+    if !matches!(observation.status.as_str(), "idle" | "done") {
+        return None;
+    }
+    let error = observation.transcript.as_ref()?.turn_error.as_ref()?;
+    let named = [
+        error.status.map(|status| status.to_string()),
+        error.kind.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    let what = if named.is_empty() {
+        "API error".to_owned()
+    } else {
+        format!("API error ({named})")
+    };
+    let age = crate::turn_state::format_age((now - error.at).max(0.0));
+    let mut detail = format!("{what} ended the turn {age} ago; idle since");
+    if !error.detail.is_empty() {
+        detail.push_str(": ");
+        detail.push_str(&error.detail);
+    }
+    Some(Finding::timed(
+        EpisodeKind::ApiError,
+        detail,
+        error.at,
+        None,
+    ))
+}
+
 fn classify(
     observation: &Observation,
     options: &WatchAgentsOptions,
@@ -1899,6 +1946,9 @@ fn classify(
     let screen = observation.screen.as_deref()?;
     if let Some((kind, detail)) = blocked_finding(screen) {
         return Some(Finding::new(kind, detail));
+    }
+    if let Some(finding) = turn_error_finding(observation, now) {
+        return Some(finding);
     }
     if observation
         .harness
@@ -7872,6 +7922,100 @@ mod tests {
         );
         assert_eq!(skipped2, skipped1, "a real change is not a skip");
         fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    fn failed_turn(status: Option<u64>, kind: &str, at: f64) -> Activity {
+        Activity {
+            turn_error: Some(crate::harness::transcript::TurnError {
+                at,
+                status,
+                kind: Some(kind.to_owned()),
+                transient: Some(false),
+                detail: "API Error: Request rejected".to_owned(),
+            }),
+            ..Activity::default()
+        }
+    }
+
+    #[test]
+    fn an_idle_agent_whose_turn_ended_on_an_api_error_is_raised_with_no_error_on_screen() {
+        // #2523: the screen shows only an idle prompt; the transcript says the turn failed.
+        let options = options();
+        let quiet = Some("\u{276f} \n");
+        let mut rate_limited = observation("lane", "idle", quiet);
+        rate_limited.harness = Some("claude".to_owned());
+        rate_limited.transcript = Some(failed_turn(Some(429), "rate_limit", 1_000.0));
+        let found = classify(&rate_limited, &options, &AgentMemory::default(), 1_600.0)
+            .expect("an API error that ended the turn is raised");
+        assert_eq!(found.kind, EpisodeKind::ApiError);
+        assert_eq!(
+            found.since,
+            Some(1_000.0),
+            "the episode starts at the error"
+        );
+        assert_eq!(
+            found.detail,
+            "API error (429 rate_limit) ended the turn 10 min ago; idle since: API Error: Request rejected"
+        );
+        // Any recorded error is the same kind, held for the idle threshold.
+        let mut failed = rate_limited.clone();
+        failed.transcript = Some(failed_turn(Some(503), "server_error", 1_000.0));
+        let found = classify(&failed, &options, &AgentMemory::default(), 1_600.0).unwrap();
+        assert_eq!(found.kind, EpisodeKind::ApiError);
+        assert_eq!(options.threshold(EpisodeKind::ApiError), options.idle);
+        assert!(found
+            .detail
+            .starts_with("API error (503 server_error) ended the turn"));
+        // An error still on screen stays the screen's Stuck cause, which recovery may act on.
+        let mut on_screen = rate_limited.clone();
+        on_screen.screen = Some("API Error: 429 rate_limit_error\n\u{276f} \n".to_owned());
+        assert_eq!(
+            classify(&on_screen, &options, &AgentMemory::default(), 1_600.0).map(|f| f.kind),
+            Some(EpisodeKind::Stuck(crate::stuck::StuckCause::ApiRateLimit))
+        );
+        // A working agent, or one with no recorded error, is not this finding.
+        let mut working = failed.clone();
+        working.status = "working".to_owned();
+        assert!(turn_error_finding(&working, 1_600.0).is_none());
+        let mut clean = failed;
+        clean.transcript = Some(Activity::default());
+        assert!(turn_error_finding(&clean, 1_600.0).is_none());
+    }
+
+    #[test]
+    fn an_api_error_episode_is_reported_once_after_the_idle_threshold() {
+        // #2523 end to end through a watch pass: no verdict, no retry banner, only the
+        // transcript's record that the turn failed.
+        let options = options();
+        let idle = || {
+            let mut row = observation("lane", "idle", Some("\u{276f} \n"));
+            row.harness = Some("muse".to_owned());
+            row.transcript = Some(failed_turn(Some(503), "failed", 0.0));
+            vec![row]
+        };
+        let mut probe = ScriptedProbe(vec![idle(), idle(), idle()]);
+        let mut notifier = RecordingNotifier::default();
+        let mut state = WatchState::default();
+        let early = pass(&mut probe, &mut notifier, &mut state, 60.0, &options);
+        assert!(
+            notifier.sent.is_empty(),
+            "held for the idle threshold: {early}"
+        );
+        let due = options.idle.as_secs_f64() + 60.0;
+        pass(&mut probe, &mut notifier, &mut state, due, &options);
+        let text = notifier
+            .sent
+            .iter()
+            .map(|(_, text, _)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("API error (503 failed) ended the turn"),
+            "{text}"
+        );
+        let sent = notifier.sent.len();
+        pass(&mut probe, &mut notifier, &mut state, due + 900.0, &options);
+        assert_eq!(notifier.sent.len(), sent, "one notice per episode");
     }
 
     fn observation(name: &str, status: &str, screen: Option<&str>) -> Observation {

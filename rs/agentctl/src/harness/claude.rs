@@ -483,7 +483,7 @@ pub(crate) fn transcript_model(lines: &[&[u8]]) -> Option<String> {
 /// block without its `tool_result` is a call in flight. Every other entry (attachments, titles,
 /// modes, snapshots) is bookkeeping: it moves the last-event clock only.
 fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) {
-    use super::transcript::{parse_utc, ToolCall, ToolLimit};
+    use super::transcript::{parse_utc, ToolCall, ToolLimit, TurnError};
     use serde_json::Value;
     let mut open: Vec<ToolCall> = Vec::new();
     for line in lines {
@@ -500,6 +500,22 @@ fn read_transcript(lines: &[&[u8]], activity: &mut super::transcript::Activity) 
         match kind {
             "assistant" => {
                 let Some(at) = at else { continue };
+                // #2523: a turn the provider refused ends with a synthetic assistant entry that
+                // says so. It is no reply: the harness gave up, and the agent waits.
+                if entry["isApiErrorMessage"] == true {
+                    let text = blocks
+                        .iter()
+                        .find_map(|block| block["text"].as_str())
+                        .unwrap_or_default();
+                    activity.turn_failed(TurnError {
+                        at,
+                        status: entry["apiErrorStatus"].as_u64(),
+                        kind: entry["error"].as_str().map(str::to_owned),
+                        transient: entry["apiErrorIsTransient"].as_bool(),
+                        detail: TurnError::short(text),
+                    });
+                    continue;
+                }
                 let mut label = "assistant";
                 for block in &blocks {
                     match block["type"].as_str() {
@@ -747,6 +763,42 @@ mod tests {
         let mut activity = Activity::default();
         read_transcript(&all[..lines.min(all.len())], &mut activity);
         activity
+    }
+
+    #[test]
+    fn an_api_error_entry_ends_the_turn_and_is_not_output() {
+        // #2523: the synthetic entry Claude Code writes when the provider refuses a turn.
+        let lines: Vec<&[u8]> = vec![
+            br#"{"type":"user","timestamp":"2026-11-28T09:00:00.000Z","message":{"role":"user","content":"go on"}}"#,
+            br#"{"type":"assistant","timestamp":"2026-11-28T09:00:05.000Z","message":{"model":"claude-x","content":[{"type":"text","text":"Working on it."}]}}"#,
+            br#"{"type":"assistant","timestamp":"2026-11-28T09:00:58.456Z","isApiErrorMessage":true,"error":"rate_limit","apiErrorStatus":429,"apiErrorIsTransient":false,"message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: Request rejected (429) \u00b7 The shared model capacity is temporarily exhausted upstream\nretry later"}]}}"#,
+        ];
+        let mut activity = Activity::default();
+        read_transcript(&lines, &mut activity);
+        let error = activity
+            .turn_error
+            .clone()
+            .expect("the turn ended on an API error");
+        assert_eq!(error.status, Some(429));
+        assert_eq!(error.kind.as_deref(), Some("rate_limit"));
+        assert_eq!(error.transient, Some(false));
+        assert_eq!(
+            error.detail,
+            "API Error: Request rejected (429) \u{b7} The shared model capacity is temporarily exhausted upstream"
+        );
+        assert_eq!(
+            activity.last_output_at,
+            Some(1_795_856_405.0),
+            "the error is not output"
+        );
+        // A prompt after it means the agent moved on.
+        let mut later = lines.clone();
+        later.push(
+            br#"{"type":"user","timestamp":"2026-11-28T09:10:00.000Z","message":{"role":"user","content":"try again"}}"#,
+        );
+        let mut activity = Activity::default();
+        read_transcript(&later, &mut activity);
+        assert_eq!(activity.turn_error, None);
     }
 
     #[test]

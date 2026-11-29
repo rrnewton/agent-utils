@@ -187,6 +187,44 @@ pub struct Activity {
     /// Why the transcript could not be read, when it could not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The model-provider error the newest turn ended on (#2523), when no output or prompt has
+    /// come since: the harness gave up on the turn, so the agent sits idle until someone acts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_error: Option<TurnError>,
+}
+
+/// A turn that ended on a model-provider error rather than a reply (#2523), as the harness's
+/// transcript records it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct TurnError {
+    /// When the harness recorded it, Unix seconds.
+    pub at: f64,
+    /// The HTTP status, when the harness recorded one (`429`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u64>,
+    /// The harness's short name for the error (`rate_limit`, `server_error`), when it gives one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Whether the harness called it transient, when it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    /// What the harness said about it: its first line, at most 200 characters.
+    pub detail: String,
+}
+
+impl TurnError {
+    /// `detail` cut to its first line and 200 characters, as recorded.
+    #[must_use]
+    pub fn short(detail: &str) -> String {
+        detail
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(200)
+            .collect()
+    }
 }
 
 impl Activity {
@@ -209,6 +247,7 @@ impl Activity {
     /// Note model output of `kind` at `at`; it answers any request sent before it.
     pub fn output(&mut self, at: f64, kind: &str) {
         self.event(at, kind);
+        self.clear_turn_error(at);
         if self.last_output_at.is_none_or(|last| at >= last) {
             self.last_output_at = Some(at);
             self.last_output = Some(kind.to_owned());
@@ -231,6 +270,25 @@ impl Activity {
         self.event(at, "prompt");
         self.prompt_at = Some(at);
         self.request_since = None;
+        self.clear_turn_error(at);
+    }
+
+    /// Note a turn that ended on a model-provider error (#2523). It is not model output: no
+    /// reply came, and the open request, if any, is over.
+    pub fn turn_failed(&mut self, error: TurnError) {
+        let at = error.at;
+        self.event(at, "api error");
+        self.request_since = None;
+        if self.turn_error.as_ref().is_none_or(|last| at >= last.at) {
+            self.turn_error = Some(error);
+        }
+    }
+
+    /// Output or a prompt at `at` means the turn that failed before it is behind the agent.
+    fn clear_turn_error(&mut self, at: f64) {
+        if self.turn_error.as_ref().is_some_and(|error| at >= error.at) {
+            self.turn_error = None;
+        }
     }
 
     /// Record the calls still in flight at the end of the tail.
@@ -493,5 +551,37 @@ mod tests {
             Some(40.0),
             "bookkeeping is not progress"
         );
+    }
+    #[test]
+    fn a_turn_error_holds_until_output_or_a_prompt_comes_after_it() {
+        // #2523: the failed turn stays the agent's last word until something newer happens.
+        let failed = |at: f64| TurnError {
+            at,
+            status: Some(429),
+            kind: Some("rate_limit".to_owned()),
+            transient: Some(false),
+            detail: "API Error: Request rejected (429)".to_owned(),
+        };
+        let mut activity = Activity::default();
+        activity.request(10.0);
+        activity.turn_failed(failed(20.0));
+        assert_eq!(activity.turn_error, Some(failed(20.0)));
+        assert_eq!(activity.request_since, None, "the request is over");
+        assert_eq!(
+            activity.last_output_at, None,
+            "an error is not model output"
+        );
+        activity.output(15.0, "assistant text");
+        assert!(
+            activity.turn_error.is_some(),
+            "older output does not clear it"
+        );
+        activity.output(30.0, "assistant text");
+        assert_eq!(activity.turn_error, None);
+        activity.turn_failed(failed(40.0));
+        activity.prompt(41.0);
+        assert_eq!(activity.turn_error, None);
+        assert_eq!(TurnError::short("first line\nsecond"), "first line");
+        assert_eq!(TurnError::short(&"x".repeat(300)).len(), 200);
     }
 }
