@@ -139,6 +139,27 @@ enum MetricsAction {
         #[arg(long)]
         classifications: Option<PathBuf>,
     },
+    /// Green-time integral (form B): percent of conclusive
+    /// authoritative-run wall-clock green; no-result and gap are
+    /// excluded from the denominator and always printed beside it.
+    GreenTime {
+        /// Repository identity as rows spell it.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Keep runs created at or after this date/timestamp text.
+        #[arg(long)]
+        since: Option<String>,
+        /// Authoritative workflow name (repeatable).
+        #[arg(long = "workflow")]
+        workflow: Vec<String>,
+        /// Per-bucket trend instead of the snapshot: day or week.
+        #[arg(long)]
+        trend: Option<String>,
+        /// Append this snapshot as JSONL (default: the store dir's
+        /// log; a value names another path).
+        #[arg(long, num_args = 0..=1, require_equals = true)]
+        append_log: Option<Option<PathBuf>>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -479,8 +500,102 @@ fn run_commit_verdict(eff: &Effective, commits: &[String]) -> ! {
 /// `main`), then each further configured line as its own block (a
 /// line's missing checkout or unreadable inputs print a no_result
 /// line and never fail the run).
+fn run_green_time(
+    cli: &Cli,
+    repo: &Option<String>,
+    since: &Option<String>,
+    workflow: &[String],
+    trend: &Option<String>,
+    append_log: &Option<Option<PathBuf>>,
+) -> ! {
+    use local_ci_hub::green_hours as gh;
+    let project = match load_configs(cli) {
+        Ok((_deployment, project)) => {
+            project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")))
+        }
+        Err(error) => {
+            eprintln!("local-ci-hub: {error}");
+            std::process::exit(2);
+        }
+    };
+    let mut inputs = project.green_time.clone();
+    // Deployment keys still steer the ledger corroboration reader.
+    if let Some(root) = &cli.evidence_root {
+        inputs.evidence_root = Some(root.clone());
+    }
+    if let Some(repo) = repo {
+        inputs.repo = repo.clone();
+    }
+    let workflows: Option<&[String]> = if workflow.is_empty() {
+        None
+    } else {
+        Some(workflow)
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0);
+    if let Some(bucket) = trend {
+        if bucket != "day" && bucket != "week" {
+            eprintln!("local-ci-hub: unknown --trend {bucket:?} (want day or week)");
+            std::process::exit(2);
+        }
+        match gh::green_time_trend(&inputs, since.as_deref(), workflows, bucket, now) {
+            Ok(result) => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&result).unwrap_or_default()
+                    );
+                } else {
+                    println!("{}", gh::render_green_time_trend(&result));
+                }
+                std::process::exit(0);
+            }
+            Err(error) => {
+                eprintln!("local-ci-hub: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let mut result = match gh::green_time(&inputs, since.as_deref(), workflows, now) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("local-ci-hub: {error}");
+            std::process::exit(2);
+        }
+    };
+    if let Some(path_arg) = append_log {
+        if let Ok(path) = gh::append_green_time_log(&inputs, &result, path_arg.as_deref(), now) {
+            result.insert(
+                "appended_log".into(),
+                serde_json::json!(path.display().to_string()),
+            );
+        }
+    }
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).unwrap_or_default()
+        );
+    } else {
+        println!("{}", gh::render_green_time(&result));
+    }
+    std::process::exit(0);
+}
+
 fn run_metrics(cli: &Cli, action: &MetricsAction) -> ! {
     use local_ci_hub::green_hours as gh;
+    if let MetricsAction::GreenTime {
+        repo,
+        since,
+        workflow,
+        trend,
+        append_log,
+    } = action
+    {
+        run_green_time(cli, repo, since, workflow, trend, append_log);
+    }
     let MetricsAction::GreenHours {
         from,
         to,
@@ -489,7 +604,10 @@ fn run_metrics(cli: &Cli, action: &MetricsAction) -> ! {
         artifacts_dir,
         push_records,
         classifications,
-    } = action;
+    } = action
+    else {
+        unreachable!("green-time handled by the caller")
+    };
     let project = match load_configs(cli) {
         Ok((_deployment, project)) => {
             project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")))

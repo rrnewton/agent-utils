@@ -381,6 +381,43 @@ fn green_hours_measures_a_toy_history() {
 }
 
 #[test]
+fn green_time_renders_from_a_toy_store() {
+    let dir = std::env::temp_dir().join(format!("local-ci-hub-gt-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("store")).unwrap();
+    let a = "a".repeat(40);
+    let b = "b".repeat(40);
+    std::fs::write(
+        dir.join("store/gha-runs.csv"),
+        format!(
+            "repo,run_id,run_attempt,workflow_id,workflow_name,event,head_branch,head_sha,pull_requests,status,conclusion,created_at,run_started_at,updated_at,queue_s,run_s,html_url,display_title,runner_s,jobs_n,jobs_src\n\
+             owner/repo,1,1,1,CI,push,main,{a},,completed,success,2026-11-01T00:00:00Z,2026-11-01T00:00:00Z,2026-11-01T01:00:00Z,0,0,,t,,,\n\
+             owner/repo,2,1,1,CI,push,main,{b},,completed,failure,2026-11-01T03:00:00Z,2026-11-01T03:00:00Z,2026-11-01T04:00:00Z,0,0,,t,,,\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("local-ci-hub.toml"),
+        "[project]\nname=\"toy\"\n[metrics]\nstore_dir=\"store\"\nrepo=\"owner/repo\"\nworkflows=[\"CI\"]\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
+        .current_dir(&dir)
+        .args(["metrics", "green-time", "--json"])
+        .output()
+        .expect("binary runs");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("\"green_pct\": 100.0"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn config_extension_selects_the_format() {
     let out = hub(&[
         "--config=nowhere.yaml".into(),

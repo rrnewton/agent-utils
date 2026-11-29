@@ -45,6 +45,9 @@ state_dir = "ignored/local-ci-hub"
 # artifacts are read-only inputs; lines are measured separately and
 # never merged into one number.
 [metrics]
+# store_dir = "ignored/ci-hub"
+# repo = "owner/name"
+# workflows = ["CI"]
 # runs_dir = "ignored/validate/runs"
 # artifacts_dir = "ignored/validate/artifacts"
 # remote = "origin"

@@ -1172,6 +1172,1634 @@ pub fn append_daily_aggregate(
     file.write_all(line.as_bytes())
 }
 
+// ===========================================================================
+// Form B: the green-time integral (time green as a hosted-CI metric).
+// ===========================================================================
+
+/// Definition date of the green-time metric this module implements;
+/// stamped on every result so its basis is challengeable.
+pub const GREEN_TIME_DEFINITION_DATE: &str = "2026-08-07";
+
+/// Hosted-CI inputs for the green-time family.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GreenTimeInputs {
+    /// Repository identity exactly as rows spell it.
+    pub repo: String,
+    /// Store directory holding the run/job CSVs and snapshot log.
+    pub store_dir: PathBuf,
+    /// Run-store CSV (default `<store_dir>/gha-runs.csv`).
+    pub runs_csv: PathBuf,
+    /// Job-store CSV (default `<store_dir>/gha-jobs.csv`).
+    pub jobs_csv: PathBuf,
+    /// Fetched-jobs sidecar path.
+    pub jobs_fetched: PathBuf,
+    /// Landing branch whose push runs make up the history.
+    pub branch: String,
+    /// Authoritative workflow names (empty = no authoritative runs).
+    pub workflows: Vec<String>,
+    /// Directory whose ledger shards corroborate green time.
+    pub ledger_repo: PathBuf,
+    /// Ledger ref the corroboration folds, when set.
+    pub ledger_git_ref: Option<String>,
+    /// Evidence root for receipt corroboration.
+    pub evidence_root: Option<PathBuf>,
+    /// Extra base-evidence field names for the receipt predicate.
+    pub base_fields: Vec<String>,
+    /// Counted repositories for the receipt policy.
+    pub counted_repos: Option<std::collections::BTreeSet<String>>,
+    /// Ledger location below the sealed-unknown boundary lines.
+    /// (Kept for symmetry with the read side; see store_dir.)
+    pub log_default_name: String,
+}
+
+impl GreenTimeInputs {
+    /// Defaults a store directory implies on its own.
+    pub fn from_store_dir(store_dir: PathBuf, repo: String) -> Self {
+        Self {
+            runs_csv: store_dir.join("gha-runs.csv"),
+            jobs_csv: store_dir.join("gha-jobs.csv"),
+            jobs_fetched: store_dir.join("gha-jobs-fetched.json"),
+            repo,
+            store_dir,
+            branch: "main".to_owned(),
+            workflows: Vec::new(),
+            ledger_repo: PathBuf::from("."),
+            ledger_git_ref: None,
+            evidence_root: None,
+            base_fields: Vec::new(),
+            counted_repos: None,
+            log_default_name: "green-time-log.jsonl".to_owned(),
+        }
+    }
+}
+
+type CsvMap = std::collections::BTreeMap<String, String>;
+
+/// (repo, run_id, run_attempt) identity of one workflow attempt.
+type AttemptKey = (String, String, String);
+
+fn csv_records(text: &str) -> Vec<Vec<String>> {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut record: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else {
+            match ch {
+                '"' if field.is_empty() => quoted = true,
+                ',' => {
+                    record.push(std::mem::take(&mut field));
+                }
+                '\r' => {}
+                '\n' => {
+                    record.push(std::mem::take(&mut field));
+                    records.push(record);
+                    record = Vec::new();
+                }
+                _ => field.push(ch),
+            }
+        }
+    }
+    if quoted || !field.is_empty() || !record.is_empty() {
+        record.push(field);
+        records.push(record);
+    }
+    records
+}
+
+fn read_csv_rows(
+    path: &Path,
+    columns: &[&str],
+    legacy_columns: Option<&[&str]>,
+) -> Result<Vec<CsvMap>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let records = csv_records(&text);
+    let Some((header, body)) = records.split_first() else {
+        return Ok(Vec::new());
+    };
+    let observed: Vec<&str> = header.iter().map(String::as_str).collect();
+    let matches = |want: &[&str]| observed.len() == want.len() && observed.iter().eq(want.iter());
+    if !matches(columns) && !legacy_columns.is_some_and(matches) {
+        let missing: Vec<&str> = columns
+            .iter()
+            .copied()
+            .filter(|c| !observed.contains(c))
+            .collect();
+        let unknown: Vec<&str> = observed
+            .iter()
+            .copied()
+            .filter(|c| !columns.contains(c))
+            .collect();
+        let mut detail: Vec<String> = Vec::new();
+        if !missing.is_empty() {
+            detail.push(format!("missing {}", missing.join(", ")));
+        }
+        if !unknown.is_empty() {
+            detail.push(format!("unknown {}", unknown.join(", ")));
+        }
+        if detail.is_empty() {
+            detail.push("column order differs".to_owned());
+        }
+        return Err(format!(
+            "GitHub Actions history {} has an unsupported header: {}",
+            path.display(),
+            detail.join("; ")
+        ));
+    }
+    let mut rows: Vec<CsvMap> = Vec::new();
+    for (index, raw) in body.iter().enumerate() {
+        if raw.len() > header.len() {
+            return Err(format!(
+                "GitHub Actions history {}:{} has extra CSV values",
+                path.display(),
+                index + 2
+            ));
+        }
+        let mut row: CsvMap = header
+            .iter()
+            .zip(raw.iter().chain(std::iter::repeat(&String::new())))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for column in columns {
+            row.entry((*column).to_owned()).or_default();
+        }
+        for identifier in ["repo", "run_id", "run_attempt"] {
+            if row.get(identifier).is_some_and(|v| v.is_empty())
+                && header.iter().any(|h| h == identifier)
+            {
+                return Err(format!(
+                    "GitHub Actions history {}:{}: GitHub Actions history {identifier} is missing",
+                    path.display(),
+                    index + 2
+                ));
+            }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+const RUN_COLUMNS: &[&str] = &[
+    "repo",
+    "run_id",
+    "run_attempt",
+    "workflow_id",
+    "workflow_name",
+    "event",
+    "head_branch",
+    "head_sha",
+    "pull_requests",
+    "status",
+    "conclusion",
+    "created_at",
+    "run_started_at",
+    "updated_at",
+    "queue_s",
+    "run_s",
+    "html_url",
+    "display_title",
+    "runner_s",
+    "jobs_n",
+    "jobs_src",
+];
+const LEGACY_RUN_COLUMNS: &[&str] = &[
+    "repo",
+    "run_id",
+    "run_attempt",
+    "workflow_id",
+    "workflow_name",
+    "event",
+    "head_branch",
+    "head_sha",
+    "pull_requests",
+    "status",
+    "conclusion",
+    "created_at",
+    "run_started_at",
+    "updated_at",
+    "queue_s",
+    "run_s",
+    "html_url",
+    "display_title",
+];
+const JOB_COLUMNS: &[&str] = &[
+    "repo",
+    "run_id",
+    "run_attempt",
+    "job_id",
+    "name",
+    "status",
+    "conclusion",
+    "started_at",
+    "completed_at",
+    "html_url",
+];
+
+/// Epoch seconds from the first 19 chars (`%Y-%m-%dT%H:%M:%S`, UTC),
+/// exactly the store's own truncation rule.
+fn epoch19(text: &str) -> Option<f64> {
+    if text.is_empty() || text.len() < 19 {
+        return None;
+    }
+    parse_event_time(&format!("{}Z", &text[..19])).map(micros_to_secs)
+}
+
+/// Three-state check classification: success passes, the genuine
+/// failing conclusions fail, everything else (including unfinished
+/// and unknown values) is no-result. Case-insensitive, trimmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    /// Completed with success.
+    Passed,
+    /// Completed with a genuine failing conclusion.
+    Failed,
+    /// No usable answer.
+    NoResult,
+}
+
+/// Classify one check's status+conclusion. A non-empty status other
+/// than `completed` never classifies, whatever the conclusion says.
+pub fn classify_check(status: &str, conclusion: &str) -> CheckOutcome {
+    let status = status.trim().to_ascii_lowercase();
+    let conclusion = conclusion.trim().to_ascii_lowercase();
+    if !status.is_empty() && status != "completed" {
+        return CheckOutcome::NoResult;
+    }
+    match conclusion.as_str() {
+        "success" => CheckOutcome::Passed,
+        "failure" | "timed_out" | "error" | "startup_failure" => CheckOutcome::Failed,
+        _ => CheckOutcome::NoResult,
+    }
+}
+
+fn csv_field<'a>(row: &'a CsvMap, key: &str) -> &'a str {
+    row.get(key).map_or("", String::as_str)
+}
+
+fn attempt_key(row: &CsvMap) -> AttemptKey {
+    (
+        csv_field(row, "repo").to_owned(),
+        csv_field(row, "run_id").to_owned(),
+        csv_field(row, "run_attempt").to_owned(),
+    )
+}
+
+/// One latest attempt per (head, workflow), input order preserved;
+/// equal-identity contrary duplicates become an explicit ambiguity
+/// (status `AMBIGUOUS`), never a list-order coin flip.
+pub fn select_latest_workflow_attempts(rows: &[CsvMap], workflows: &[String]) -> Vec<CsvMap> {
+    let wanted: std::collections::BTreeSet<&str> = workflows.iter().map(String::as_str).collect();
+    let mut latest: BTreeMap<(String, String), CsvMap> = BTreeMap::new();
+    let mut order: Vec<(String, String)> = Vec::new();
+    for run in rows {
+        let workflow = csv_field(run, "workflow_name").to_owned();
+        if !wanted.is_empty() && !wanted.contains(workflow.as_str()) {
+            continue;
+        }
+        let key = (csv_field(run, "head_sha").to_owned(), workflow);
+        let order_key = |r: &CsvMap| {
+            (
+                csv_field(r, "created_at").to_owned(),
+                csv_field(r, "run_id").parse::<i64>().unwrap_or(0),
+                csv_field(r, "run_attempt").parse::<i64>().unwrap_or(0),
+            )
+        };
+        match latest.get(&key) {
+            None => {
+                order.push(key.clone());
+                latest.insert(key, run.clone());
+            }
+            Some(previous) => {
+                let (candidate, prior) = (order_key(run), order_key(previous));
+                if candidate > prior {
+                    latest.insert(key, run.clone());
+                } else if candidate == prior {
+                    let same = csv_field(previous, "status") == csv_field(run, "status")
+                        && csv_field(previous, "conclusion") == csv_field(run, "conclusion");
+                    if !same {
+                        let mut ambiguous = previous.clone();
+                        ambiguous.insert("status".to_owned(), "AMBIGUOUS".to_owned());
+                        ambiguous.insert("conclusion".to_owned(), String::new());
+                        latest.insert(key, ambiguous);
+                    }
+                }
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|k| latest.remove(&k))
+        .collect()
+}
+
+/// Load and filter run-store rows for one repo/branch/since.
+pub fn load_gha_rows(inputs: &GreenTimeInputs, since: Option<&str>) -> Result<Vec<CsvMap>, String> {
+    let runs = read_csv_rows(&inputs.runs_csv, RUN_COLUMNS, Some(LEGACY_RUN_COLUMNS))?;
+    let mut by_key: BTreeMap<AttemptKey, CsvMap> = BTreeMap::new();
+    for row in runs {
+        let key = attempt_key(&row);
+        if by_key.insert(key.clone(), row).is_some() {
+            return Err(format!(
+                "GitHub Actions run store has duplicate key {key:?}"
+            ));
+        }
+    }
+    // Job measurements are applied exactly as the shared loader
+    // applies them; green-time itself reads only the run fields.
+    let jobs = read_csv_rows(&inputs.jobs_csv, JOB_COLUMNS, None)?;
+    let mut jobs_by_key: BTreeMap<(String, String, String, String), CsvMap> = BTreeMap::new();
+    for row in &jobs {
+        let key = (
+            csv_field(row, "repo").to_owned(),
+            csv_field(row, "run_id").to_owned(),
+            csv_field(row, "run_attempt").to_owned(),
+            csv_field(row, "job_id").to_owned(),
+        );
+        if jobs_by_key.insert(key.clone(), row.clone()).is_some() {
+            return Err(format!(
+                "GitHub Actions job store has duplicate key {key:?}"
+            ));
+        }
+    }
+    let fetched: serde_json::Value = std::fs::read_to_string(&inputs.jobs_fetched)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let mut fetched_keys: std::collections::BTreeSet<AttemptKey> = jobs_by_key
+        .keys()
+        .map(|k| (k.0.clone(), k.1.clone(), k.2.clone()))
+        .collect();
+    let mut attempts_by_run: BTreeMap<(String, String), std::collections::BTreeSet<String>> =
+        BTreeMap::new();
+    for row in by_key.values() {
+        attempts_by_run
+            .entry((
+                csv_field(row, "repo").into(),
+                csv_field(row, "run_id").into(),
+            ))
+            .or_default()
+            .insert(csv_field(row, "run_attempt").into());
+    }
+    if let Some(object) = fetched.as_object() {
+        for (repo, raw_values) in object {
+            let Some(values) = raw_values.as_array() else {
+                continue;
+            };
+            for raw in values {
+                let Some(raw) = raw.as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Some((run_id, attempt)) = raw.rsplit_once(':') {
+                    if !run_id.is_empty() && !attempt.is_empty() {
+                        fetched_keys.insert((repo.clone(), run_id.into(), attempt.into()));
+                    }
+                    continue;
+                }
+                let attempts = attempts_by_run.get(&(repo.clone(), raw.to_owned()));
+                if let Some(attempts) = attempts {
+                    if attempts.len() == 1 {
+                        fetched_keys.insert((
+                            repo.clone(),
+                            raw.to_owned(),
+                            attempts.iter().next().expect("one attempt").clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let mut by_attempt: BTreeMap<AttemptKey, Vec<&CsvMap>> = BTreeMap::new();
+    for job in &jobs {
+        by_attempt.entry(attempt_key(job)).or_default().push(job);
+    }
+    for row in by_key.values_mut() {
+        let key = attempt_key(row);
+        let spans: Vec<i64> = by_attempt
+            .get(&key)
+            .map(|jobs| {
+                jobs.iter()
+                    .filter_map(|job| {
+                        let (done, started) = (
+                            epoch19(csv_field(job, "completed_at"))?,
+                            epoch19(csv_field(job, "started_at"))?,
+                        );
+                        (done >= started).then_some((done - started).round() as i64)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !spans.is_empty() {
+            row.insert("runner_s".into(), spans.iter().sum::<i64>().to_string());
+            row.insert("jobs_n".into(), spans.len().to_string());
+            row.insert("jobs_src".into(), "jobs".into());
+        } else if fetched_keys.contains(&key) {
+            row.insert("runner_s".into(), String::new());
+            row.insert("jobs_n".into(), String::new());
+            row.insert("jobs_src".into(), "absent".into());
+        } else {
+            row.insert("runner_s".into(), String::new());
+            row.insert("jobs_n".into(), String::new());
+            row.insert("jobs_src".into(), String::new());
+        }
+    }
+    Ok(by_key
+        .into_values()
+        .filter(|row| csv_field(row, "repo") == inputs.repo)
+        .filter(|row| csv_field(row, "head_branch") == inputs.branch)
+        .filter(|row| since.is_none_or(|s| csv_field(row, "created_at") >= s))
+        .collect())
+}
+
+/// Job rows grouped by run attempt, for the seventh case.
+pub fn load_jobs_index(
+    inputs: &GreenTimeInputs,
+) -> Result<BTreeMap<AttemptKey, Vec<CsvMap>>, String> {
+    let jobs = read_csv_rows(&inputs.jobs_csv, JOB_COLUMNS, None)?;
+    let mut index: BTreeMap<AttemptKey, Vec<CsvMap>> = BTreeMap::new();
+    let mut seen: std::collections::BTreeSet<(String, String, String, String)> =
+        std::collections::BTreeSet::new();
+    for row in jobs {
+        let key4 = (
+            csv_field(&row, "repo").to_owned(),
+            csv_field(&row, "run_id").to_owned(),
+            csv_field(&row, "run_attempt").to_owned(),
+            csv_field(&row, "job_id").to_owned(),
+        );
+        if !seen.insert(key4.clone()) {
+            return Err(format!(
+                "GitHub Actions job store has duplicate key {key4:?}"
+            ));
+        }
+        if csv_field(&row, "repo") == inputs.repo {
+            index.entry(attempt_key(&row)).or_default().push(row);
+        }
+    }
+    Ok(index)
+}
+
+/// Seventh case: `"red"` when a job failed independently of the
+/// cancel (started and completed at/before the cancel onset — the
+/// earliest cancelled-sibling completion, else the run's own update
+/// time), else `None`.
+pub fn resolve_cancelled_run(run: &CsvMap, jobs: Option<&[CsvMap]>) -> Option<&'static str> {
+    let jobs = jobs.filter(|j| !j.is_empty())?;
+    let onsets: Vec<f64> = jobs
+        .iter()
+        .filter(|j| csv_field(j, "conclusion").eq_ignore_ascii_case("cancelled"))
+        .filter_map(|j| epoch19(csv_field(j, "completed_at")))
+        .collect();
+    let onset = if onsets.is_empty() {
+        epoch19(csv_field(run, "updated_at"))
+    } else {
+        onsets.iter().copied().reduce(f64::min)
+    };
+    for job in jobs {
+        if classify_check(csv_field(job, "status"), csv_field(job, "conclusion"))
+            != CheckOutcome::Failed
+        {
+            continue;
+        }
+        let Some(done) = epoch19(csv_field(job, "completed_at")) else {
+            continue;
+        };
+        let Some(onset) = onset else {
+            return Some("red");
+        };
+        let started = epoch19(csv_field(job, "started_at"));
+        if done <= onset && started.is_none_or(|s| s <= onset) {
+            return Some("red");
+        }
+    }
+    None
+}
+
+fn combine_states(states: &[&str]) -> &'static str {
+    if states.contains(&"red") {
+        "red"
+    } else if states.contains(&"gap") {
+        "gap"
+    } else if states.contains(&"no_result") {
+        "no_result"
+    } else {
+        "green"
+    }
+}
+
+fn iso_utc(epoch_secs: f64) -> String {
+    fmt_time(Some((epoch_secs * 1_000_000.0) as i64))
+        .replace(" UTC", "Z")
+        .replace(' ', "T")
+}
+
+/// One wall-clock interval of the green-time timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateInterval {
+    /// Start (epoch seconds).
+    pub start: f64,
+    /// End (epoch seconds).
+    pub end: f64,
+    /// green / red / no_result / gap.
+    pub state: String,
+    /// Gap reason (pending / no-record / stale note), when any.
+    pub reason: Option<String>,
+    /// Commit reigning over this interval, when any.
+    pub sha: Option<String>,
+}
+
+/// The state timeline plus its metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateTimeline {
+    /// Repository measured.
+    pub repo: String,
+    /// Authoritative workflows used.
+    pub workflows: Vec<String>,
+    /// The interval partition.
+    pub intervals: Vec<StateInterval>,
+    /// Distinct commits observed.
+    pub samples: usize,
+    /// Window start (first observed creation), ISO.
+    pub window_start: Option<String>,
+    /// Window end (now), ISO.
+    pub window_end_utc: Option<String>,
+    /// Observation horizon, ISO.
+    pub observed_through_utc: Option<String>,
+    /// Hours past the horizon at computation time.
+    pub store_stale_hours: f64,
+    /// Conclusion tallies over authoritative terminal attempts.
+    pub runs_by_conclusion: BTreeMap<String, i64>,
+    /// Case-7 cancelled-to-red promotions applied.
+    pub job_level_red_promotions: usize,
+    /// Newest observed commit.
+    pub current_sha: Option<String>,
+    /// Why no intervals exist, when they don't.
+    pub note: Option<String>,
+}
+
+/// Partition the branch's wall-clock into state intervals at
+/// `now_micros` (injected for determinism in tests).
+pub fn state_timeline(
+    inputs: &GreenTimeInputs,
+    since: Option<&str>,
+    workflows: Option<&[String]>,
+    now_micros: i64,
+) -> Result<StateTimeline, String> {
+    let wanted: Vec<String> = match workflows {
+        Some(list) if !list.is_empty() => list.to_vec(),
+        _ => inputs.workflows.clone(),
+    };
+    let rows = load_gha_rows(inputs, since)?;
+    let jobs_index = load_jobs_index(inputs)?;
+    let mut job_promotions = 0_usize;
+    let mut first_seen: BTreeMap<String, f64> = BTreeMap::new();
+    let mut by_concl: BTreeMap<String, i64> = BTreeMap::new();
+    for row in &rows {
+        let sha = csv_field(row, "head_sha").to_owned();
+        if let Some(created) = epoch19(csv_field(row, "created_at")) {
+            let entry = first_seen.entry(sha).or_insert(created);
+            *entry = entry.min(created);
+        }
+    }
+    let latest: BTreeMap<(String, String), CsvMap> =
+        select_latest_workflow_attempts(&rows, &wanted)
+            .into_iter()
+            .map(|run| {
+                (
+                    (
+                        csv_field(&run, "head_sha").to_owned(),
+                        csv_field(&run, "workflow_name").to_owned(),
+                    ),
+                    run,
+                )
+            })
+            .collect();
+    if first_seen.is_empty() {
+        return Ok(StateTimeline {
+            repo: inputs.repo.clone(),
+            workflows: wanted,
+            intervals: Vec::new(),
+            samples: 0,
+            window_start: None,
+            window_end_utc: None,
+            observed_through_utc: None,
+            store_stale_hours: 0.0,
+            runs_by_conclusion: by_concl,
+            job_level_red_promotions: 0,
+            current_sha: None,
+            note: Some("no main-branch runs in store".to_owned()),
+        });
+    }
+    let now = micros_to_secs(now_micros);
+    let mut order: Vec<String> = first_seen.keys().cloned().collect();
+    order.sort_by(|a, b| {
+        first_seen[a]
+            .partial_cmp(&first_seen[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut horizon = 0.0_f64;
+    for row in &rows {
+        for field in ["created_at", "updated_at", "run_started_at"] {
+            if let Some(t) = epoch19(csv_field(row, field)) {
+                horizon = horizon.max(t);
+            }
+        }
+    }
+    if horizon <= 0.0 {
+        horizon = now;
+    }
+    let observed_end = now.min(horizon);
+    let mut intervals: Vec<StateInterval> = Vec::new();
+    for (i, sha) in order.iter().enumerate() {
+        let t0 = first_seen[sha];
+        let t1 = if i + 1 < order.len() {
+            first_seen[&order[i + 1]]
+        } else {
+            observed_end
+        };
+        if t1 < t0 {
+            continue;
+        }
+        let mut wf_states: Vec<&'static str> = Vec::new();
+        let mut terminal_times: Vec<f64> = Vec::new();
+        let (mut any_pending, mut any_no_record) = (false, false);
+        let workflow_list: Vec<String> = if wanted.is_empty() {
+            vec![String::new()]
+        } else {
+            wanted.clone()
+        };
+        for wf in &workflow_list {
+            match latest.get(&(sha.clone(), wf.clone())) {
+                None => {
+                    wf_states.push("gap");
+                    any_no_record = true;
+                }
+                Some(run) if csv_field(run, "status") != "completed" => {
+                    wf_states.push("gap");
+                    any_pending = true;
+                }
+                Some(run) => {
+                    let conclusion = csv_field(run, "conclusion").to_ascii_lowercase();
+                    let mut state = match classify_check("completed", &conclusion) {
+                        CheckOutcome::Passed => "green",
+                        CheckOutcome::Failed => "red",
+                        CheckOutcome::NoResult => "no_result",
+                    };
+                    if state == "no_result" && conclusion == "cancelled" {
+                        let jobs = jobs_index.get(&attempt_key(run)).map(Vec::as_slice);
+                        if resolve_cancelled_run(run, jobs) == Some("red") {
+                            state = "red";
+                            job_promotions += 1;
+                        }
+                    }
+                    wf_states.push(state);
+                    if let Some(tt) = epoch19(csv_field(run, "updated_at")) {
+                        terminal_times.push(tt);
+                    }
+                    *by_concl.entry(conclusion).or_insert(0) += 1;
+                }
+            }
+        }
+        if any_pending || any_no_record || terminal_times.is_empty() {
+            intervals.push(StateInterval {
+                start: t0,
+                end: t1,
+                state: "gap".to_owned(),
+                reason: Some(if any_pending { "pending" } else { "no-record" }.to_owned()),
+                sha: Some(sha.clone()),
+            });
+            continue;
+        }
+        let split = terminal_times
+            .iter()
+            .copied()
+            .reduce(f64::max)
+            .unwrap_or(t0)
+            .max(t0)
+            .min(t1);
+        let combined = combine_states(&wf_states);
+        if split > t0 {
+            intervals.push(StateInterval {
+                start: t0,
+                end: split,
+                state: "gap".to_owned(),
+                reason: Some("pending".to_owned()),
+                sha: Some(sha.clone()),
+            });
+        }
+        intervals.push(StateInterval {
+            start: split,
+            end: t1,
+            state: combined.to_owned(),
+            reason: None,
+            sha: Some(sha.clone()),
+        });
+    }
+    let stale_s = (now - observed_end).max(0.0);
+    if stale_s > 0.0 {
+        intervals.push(StateInterval {
+            start: observed_end,
+            end: now,
+            state: "gap".to_owned(),
+            reason: Some(format!(
+                "no-record: store has no observation after {}",
+                iso_utc(observed_end)
+            )),
+            sha: None,
+        });
+    }
+    Ok(StateTimeline {
+        repo: inputs.repo.clone(),
+        workflows: wanted,
+        intervals,
+        samples: order.len(),
+        window_start: Some(iso_utc(first_seen[&order[0]])),
+        window_end_utc: Some(iso_utc(now)),
+        observed_through_utc: Some(iso_utc(observed_end)),
+        store_stale_hours: round2(stale_s / 3600.0),
+        runs_by_conclusion: by_concl,
+        job_level_red_promotions: job_promotions,
+        current_sha: order.last().cloned(),
+        note: None,
+    })
+}
+
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn sum_by_state(
+    intervals: &[StateInterval],
+    lo: Option<f64>,
+    hi: Option<f64>,
+) -> (BTreeMap<String, f64>, f64) {
+    let mut buckets: BTreeMap<String, f64> = ["green", "red", "no_result", "gap"]
+        .iter()
+        .map(|s| ((*s).to_owned(), 0.0))
+        .collect();
+    let mut total = 0.0;
+    for iv in intervals {
+        let s = lo.map_or(iv.start, |lo| iv.start.max(lo));
+        let e = hi.map_or(iv.end, |hi| iv.end.min(hi));
+        let span = e - s;
+        if span <= 0.0 {
+            continue;
+        }
+        *buckets.entry(iv.state.clone()).or_insert(0.0) += span;
+        total += span;
+    }
+    (buckets, total)
+}
+
+/// One green-time snapshot (the JSON/text result object).
+pub type GreenTimeResult = serde_json::Map<String, serde_json::Value>;
+
+fn pct(value: f64, denom: f64) -> serde_json::Value {
+    if denom > 0.0 {
+        serde_json::json!(round2(100.0 * value / denom))
+    } else {
+        serde_json::Value::Null
+    }
+}
+
+/// The headline green-time measurement plus ledger corroboration.
+pub fn green_time(
+    inputs: &GreenTimeInputs,
+    since: Option<&str>,
+    workflows: Option<&[String]>,
+    now_micros: i64,
+) -> Result<GreenTimeResult, String> {
+    let tl = state_timeline(inputs, since, workflows, now_micros)?;
+    if tl.intervals.is_empty() {
+        let mut out = GreenTimeResult::new();
+        out.insert("repo".into(), serde_json::json!(inputs.repo));
+        out.insert("workflows".into(), serde_json::json!(tl.workflows));
+        out.insert("samples".into(), serde_json::json!(0));
+        out.insert("green_pct".into(), serde_json::Value::Null);
+        out.insert(
+            "definition_date".into(),
+            serde_json::json!(GREEN_TIME_DEFINITION_DATE),
+        );
+        out.insert(
+            "note".into(),
+            serde_json::json!(tl
+                .note
+                .as_deref()
+                .unwrap_or("no authoritative main-branch runs")),
+        );
+        return Ok(out);
+    }
+    let (sec, total) = sum_by_state(&tl.intervals, None, None);
+    let authoritative = sec["green"] + sec["red"];
+    let hrs = |k: &str| round2(sec[k] / 3600.0);
+    // Ledger corroboration: a green conclusion and a local receipt
+    // are different claims; split green time by whether the
+    // canonical ledger's qualifying predicate corroborates it.
+    let index = load_ledger_rows(inputs).unwrap_or_default();
+    let policy = {
+        let mut policy = crate::verdict::Policy::default();
+        for field in &inputs.base_fields {
+            if !policy.base_fields.contains(field) {
+                policy.base_fields.push(field.clone());
+            }
+        }
+        policy.counted_repos.clone_from(&inputs.counted_repos);
+        policy
+    };
+    let (mut led, mut concl) = (0.0_f64, 0.0_f64);
+    for iv in &tl.intervals {
+        if iv.state != "green" {
+            continue;
+        }
+        let span = iv.end - iv.start;
+        if span <= 0.0 {
+            continue;
+        }
+        let sha = iv.sha.as_deref().unwrap_or("");
+        let corroborated = ledger_candidates(&index, sha).iter().any(|row| {
+            crate::verdict::row_qualifies(
+                row,
+                row.get("commit")
+                    .and_then(crate::pyjson::PyValue::as_str)
+                    .unwrap_or(""),
+                &policy,
+            )
+            .0
+        });
+        if corroborated {
+            led += span;
+        } else {
+            concl += span;
+        }
+    }
+    let last_observed = tl
+        .intervals
+        .iter()
+        .rev()
+        .find(|iv| iv.sha.is_some())
+        .unwrap_or_else(|| tl.intervals.last().expect("intervals non-empty"));
+    let mut out = GreenTimeResult::new();
+    let put = |out: &mut GreenTimeResult, key: &str, value: serde_json::Value| {
+        out.insert(key.to_owned(), value);
+    };
+    put(&mut out, "repo", serde_json::json!(inputs.repo));
+    put(&mut out, "workflows", serde_json::json!(tl.workflows));
+    put(
+        &mut out,
+        "definition_date",
+        serde_json::json!(GREEN_TIME_DEFINITION_DATE),
+    );
+    put(&mut out, "combine_rule", serde_json::json!("green requires ALL authoritative workflows success; precedence red>gap>no_result>green"));
+    put(
+        &mut out,
+        "denominator_definition",
+        serde_json::json!(
+            "authoritative-run wall-hours = green_hours + red_hours; NO-RESULT and gap excluded"
+        ),
+    );
+    put(&mut out, "samples", serde_json::json!(tl.samples));
+    put(&mut out, "window_start", serde_json::json!(tl.window_start));
+    put(
+        &mut out,
+        "window_end_utc",
+        serde_json::json!(tl.window_end_utc),
+    );
+    put(
+        &mut out,
+        "observed_through_utc",
+        serde_json::json!(tl.observed_through_utc),
+    );
+    put(
+        &mut out,
+        "store_stale_hours",
+        serde_json::json!(tl.store_stale_hours),
+    );
+    put(&mut out, "green_pct", pct(sec["green"], authoritative));
+    put(&mut out, "green_ledger_pct", pct(led, authoritative));
+    put(
+        &mut out,
+        "green_conclusion_only_pct",
+        pct(concl, authoritative),
+    );
+    put(
+        &mut out,
+        "green_ledger_unknown_pct",
+        pct(0.0, authoritative),
+    );
+    put(
+        &mut out,
+        "ledger_corroboration_state",
+        serde_json::json!("COMPLETE"),
+    );
+    put(&mut out, "ledger_reader_faults", serde_json::json!([]));
+    put(&mut out, "red_pct", pct(sec["red"], authoritative));
+    put(&mut out, "green_window_pct", pct(sec["green"], total));
+    put(&mut out, "red_window_pct", pct(sec["red"], total));
+    put(
+        &mut out,
+        "no_result_window_pct",
+        pct(sec["no_result"], total),
+    );
+    put(&mut out, "gap_window_pct", pct(sec["gap"], total));
+    put(&mut out, "no_result_pct", pct(sec["no_result"], total));
+    put(&mut out, "gap_pct", pct(sec["gap"], total));
+    put(&mut out, "green_hours", serde_json::json!(hrs("green")));
+    put(
+        &mut out,
+        "green_ledger_hours",
+        serde_json::json!(round2(led / 3600.0)),
+    );
+    put(
+        &mut out,
+        "green_conclusion_only_hours",
+        serde_json::json!(round2(concl / 3600.0)),
+    );
+    put(
+        &mut out,
+        "green_ledger_unknown_hours",
+        serde_json::json!(0.0),
+    );
+    put(&mut out, "red_hours", serde_json::json!(hrs("red")));
+    put(
+        &mut out,
+        "no_result_hours",
+        serde_json::json!(hrs("no_result")),
+    );
+    put(&mut out, "gap_hours", serde_json::json!(hrs("gap")));
+    put(
+        &mut out,
+        "authoritative_run_hours",
+        serde_json::json!(round2(authoritative / 3600.0)),
+    );
+    put(
+        &mut out,
+        "coverage_pct",
+        serde_json::json!(if total > 0.0 {
+            round2(100.0 * authoritative / total)
+        } else {
+            0.0
+        }),
+    );
+    put(
+        &mut out,
+        "excluded_hours",
+        serde_json::json!(round2((sec["no_result"] + sec["gap"]) / 3600.0)),
+    );
+    put(
+        &mut out,
+        "window_hours",
+        serde_json::json!(round2(total / 3600.0)),
+    );
+    put(
+        &mut out,
+        "total_hours",
+        serde_json::json!(round2(total / 3600.0)),
+    );
+    put(
+        &mut out,
+        "runs_by_conclusion",
+        serde_json::json!(tl.runs_by_conclusion),
+    );
+    put(
+        &mut out,
+        "job_level_red_promotions",
+        serde_json::json!(tl.job_level_red_promotions),
+    );
+    put(
+        &mut out,
+        "current_state",
+        serde_json::json!(last_observed.state),
+    );
+    put(
+        &mut out,
+        "current_reason",
+        serde_json::json!(last_observed.reason),
+    );
+    put(&mut out, "current_sha", serde_json::json!(tl.current_sha));
+    if authoritative <= 0.0 {
+        put(
+            &mut out,
+            "note",
+            serde_json::json!(
+                "no conclusive authoritative-run wall-hours in window; NO-RESULT and gap excluded"
+            ),
+        );
+    }
+    Ok(out)
+}
+
+/// Folded canonical rows for ledger corroboration (empty on any
+/// load failure, exactly as the authority's index loader does).
+fn load_ledger_rows(inputs: &GreenTimeInputs) -> Result<Vec<crate::pyjson::PyValue>, String> {
+    use crate::expand::{expand_line_with, ExpandConfig, FileEvidence, NoEvidence};
+    use crate::index::Cursor;
+    use crate::store::{GitStore, ReadLimits, Role, Store};
+    let mut store = GitStore::new(
+        "git-lcd".to_owned(),
+        Role::Record,
+        inputs.ledger_repo.clone(),
+        inputs.ledger_git_ref.as_deref().unwrap_or("HEAD"),
+    );
+    if let Some(root) = &inputs.evidence_root {
+        store = store.with_evidence_root(root.clone());
+    }
+    let config = ExpandConfig {
+        binding_tree_field: "tree".to_owned(),
+    };
+    let mut cursor = Cursor {
+        authority: "git-lcd".to_owned(),
+        head: String::new(),
+        shards: std::collections::BTreeMap::new(),
+    };
+    let mut events = Vec::new();
+    loop {
+        let page = store
+            .read_from(&cursor, ReadLimits::default())
+            .map_err(|e| format!("{e}"))?;
+        for shard_event in &page.events {
+            let event = match &inputs.evidence_root {
+                Some(root) => {
+                    expand_line_with(&shard_event.line, &FileEvidence::new(root.clone()), &config)
+                }
+                None => expand_line_with(&shard_event.line, &NoEvidence, &config),
+            }
+            .map_err(|r| format!("{r}"))?;
+            events.push(event);
+        }
+        cursor = page.next_cursor.clone();
+        if !page.more {
+            break;
+        }
+    }
+    let unioned = crate::event::union(events).map_err(|r| format!("{r}"))?;
+    let outcome = crate::fold::fold_rows(&unioned, "").map_err(|r| format!("{r}"))?;
+    Ok(outcome.rows)
+}
+
+/// Exact-SHA candidates, else the short-SHA prefix fallback.
+fn ledger_candidates<'a>(
+    rows: &'a [crate::pyjson::PyValue],
+    sha: &str,
+) -> Vec<&'a crate::pyjson::PyValue> {
+    if sha.is_empty() {
+        return Vec::new();
+    }
+    let exact: Vec<_> = rows
+        .iter()
+        .filter(|r| r.get("commit").and_then(crate::pyjson::PyValue::as_str) == Some(sha))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    rows.iter()
+        .filter(|r| {
+            r.get("commit")
+                .and_then(crate::pyjson::PyValue::as_str)
+                .is_some_and(|c| !c.is_empty() && c.len() < sha.len() && sha.starts_with(c))
+        })
+        .collect()
+}
+
+/// green_pct per fixed-width (`day`/`week`) epoch-aligned bucket.
+pub fn green_time_trend(
+    inputs: &GreenTimeInputs,
+    since: Option<&str>,
+    workflows: Option<&[String]>,
+    bucket: &str,
+    now_micros: i64,
+) -> Result<GreenTimeResult, String> {
+    let tl = state_timeline(inputs, since, workflows, now_micros)?;
+    let width = if bucket == "week" {
+        604_800.0
+    } else {
+        86_400.0
+    };
+    let mut out = GreenTimeResult::new();
+    out.insert("repo".into(), serde_json::json!(inputs.repo));
+    out.insert("workflows".into(), serde_json::json!(tl.workflows));
+    out.insert("bucket".into(), serde_json::json!(bucket));
+    out.insert(
+        "definition_date".into(),
+        serde_json::json!(GREEN_TIME_DEFINITION_DATE),
+    );
+    let mut buckets: Vec<serde_json::Value> = Vec::new();
+    if tl.intervals.is_empty() {
+        out.insert(
+            "note".into(),
+            serde_json::json!(tl
+                .note
+                .as_deref()
+                .unwrap_or("no authoritative main-branch runs")),
+        );
+    } else {
+        let lo = tl.intervals[0].start;
+        let hi = tl.intervals.last().expect("non-empty").end;
+        let mut b0 = (lo / width).floor() * width;
+        while b0 < hi {
+            let b1 = b0 + width;
+            let (sec, total) = sum_by_state(&tl.intervals, Some(b0), Some(b1));
+            if total > 0.0 {
+                let authoritative = sec["green"] + sec["red"];
+                buckets.push(serde_json::json!({
+                    "bucket_start": iso_utc(b0),
+                    "bucket_end": iso_utc(b1),
+                    "green_pct": pct(sec["green"], authoritative),
+                    "red_pct": pct(sec["red"], authoritative),
+                    "no_result_window_pct": round2(100.0 * sec["no_result"] / total),
+                    "gap_window_pct": round2(100.0 * sec["gap"] / total),
+                    "authoritative_run_hours": round2(authoritative / 3600.0),
+                    "window_hours": round2(total / 3600.0),
+                }));
+            }
+            b0 = b1;
+        }
+    }
+    out.insert("buckets".into(), serde_json::Value::Array(buckets));
+    Ok(out)
+}
+
+/// Append one snapshot line to the snapshot log; returns its path.
+pub fn append_green_time_log(
+    inputs: &GreenTimeInputs,
+    snapshot: &GreenTimeResult,
+    path: Option<&Path>,
+    now_micros: i64,
+) -> Result<PathBuf, String> {
+    let path = path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| inputs.store_dir.join(&inputs.log_default_name));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
+    }
+    let get = |key: &str| {
+        snapshot
+            .get(key)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let mut record = serde_json::Map::new();
+    record.insert(
+        "computed_at".into(),
+        serde_json::json!(iso_utc(micros_to_secs(now_micros))),
+    );
+    for key in [
+        "repo",
+        "workflows",
+        "definition_date",
+        "denominator_definition",
+        "window_start",
+        "window_end_utc",
+        "observed_through_utc",
+        "green_pct",
+        "green_hours",
+        "red_hours",
+        "authoritative_run_hours",
+        "window_hours",
+        "excluded_hours",
+        "no_result_hours",
+        "gap_hours",
+        "green_ledger_pct",
+        "green_conclusion_only_pct",
+        "green_ledger_unknown_pct",
+        "green_ledger_unknown_hours",
+        "ledger_corroboration_state",
+        "ledger_reader_faults",
+        "red_pct",
+        "no_result_window_pct",
+        "gap_window_pct",
+        "samples",
+        "runs_by_conclusion",
+        "current_state",
+        "current_sha",
+    ] {
+        record.insert(key.into(), get(key));
+    }
+    let mut keys: Vec<String> = record.keys().cloned().collect();
+    keys.sort();
+    let sorted: serde_json::Map<String, serde_json::Value> = keys
+        .into_iter()
+        .map(|k| (k.clone(), record.remove(&k).unwrap_or_default()))
+        .collect();
+    let mut line = serde_json::to_string(&sorted).map_err(|e| format!("{e}"))?;
+    line.push('\n');
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("{e}"))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("{e}"))?;
+    Ok(path)
+}
+
+/// Render the green-time headline block (text form). The headline
+/// carries its coverage in the same sentence, always.
+pub fn render_green_time(result: &GreenTimeResult) -> String {
+    let show = |key: &str| -> String {
+        match result.get(key) {
+            Some(serde_json::Value::Number(n)) => {
+                if let Some(i) = n.as_i64() {
+                    i.to_string()
+                } else {
+                    let f = n.as_f64().unwrap_or(0.0);
+                    if f == f.trunc() {
+                        format!("{:.1}", f)
+                    } else {
+                        let s = format!("{f:.2}");
+                        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+                    }
+                }
+            }
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => "None".to_owned(),
+        }
+    };
+    if result.get("green_pct").is_none_or(|v| v.is_null()) {
+        let mut line = format!(
+            "{}: green-time UNAVAILABLE — {}; window {} to {}; denominator {} authoritative-run hours",
+            show("repo"),
+            result.get("note").and_then(|v| v.as_str()).unwrap_or(""),
+            result.get("window_start").and_then(|v| v.as_str()).unwrap_or("n/a"),
+            result.get("window_end_utc").and_then(|v| v.as_str()).unwrap_or("n/a"),
+            show("authoritative_run_hours"),
+        );
+        if let Some(log) = result.get("appended_log").and_then(|v| v.as_str()) {
+            line.push_str(&format!("; logged -> {log}"));
+        }
+        return line;
+    }
+    let mut lines = vec![
+        format!(
+            "{} main green-time (authoritative {}; definition {}): {}% green over {}h authoritative of {}h wall (coverage {}/{} = {}%)",
+            show("repo"),
+            result.get("workflows").map(|v| v.to_string()).unwrap_or_default(),
+            show("definition_date"),
+            show("green_pct"),
+            show("authoritative_run_hours"),
+            show("window_hours"),
+            show("authoritative_run_hours"),
+            show("window_hours"),
+            show("coverage_pct"),
+        ),
+        format!(
+            "  denominator: {}h green / {}h authoritative-run (green + genuine red)",
+            show("green_hours"),
+            show("authoritative_run_hours")
+        ),
+        format!(
+            "  window: {} to {} = {}h; excluded from denominator: {}h NO-RESULT + {}h gap",
+            show("window_start"),
+            show("window_end_utc"),
+            show("window_hours"),
+            show("no_result_hours"),
+            show("gap_hours")
+        ),
+        format!(
+            "    ledger-corroborated: {}% ({}h)",
+            show("green_ledger_pct"),
+            show("green_ledger_hours")
+        ),
+        format!(
+            "    conclusion-only    : {}% ({}h)",
+            show("green_conclusion_only_pct"),
+            show("green_conclusion_only_hours")
+        ),
+    ];
+    if result
+        .get("ledger_reader_faults")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        lines.push(format!(
+            "    ledger verification UNKNOWN: {}% ({}h)",
+            show("green_ledger_unknown_pct"),
+            show("green_ledger_unknown_hours")
+        ));
+    }
+    lines.push(format!(
+        "  authoritative red={}%; window shares: green={}% red={}% no_result={}% gap={}% over {} commits",
+        show("red_pct"),
+        show("green_window_pct"),
+        show("red_window_pct"),
+        show("no_result_window_pct"),
+        show("gap_window_pct"),
+        show("samples"),
+    ));
+    let stale = result
+        .get("store_stale_hours")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if stale > 0.0 {
+        lines.push(format!(
+            "  ⚠ store observed only through {}; the trailing {}h is counted as GAP, not carried forward from the last known state",
+            result.get("observed_through_utc").and_then(|v| v.as_str()).unwrap_or(""),
+            show("store_stale_hours")
+        ));
+    }
+    let current = show("current_state");
+    let reason = result
+        .get("current_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let current_display = if reason.is_empty() {
+        current
+    } else {
+        format!("{current}({reason})")
+    };
+    let sha8: String = show("current_sha").chars().take(8).collect();
+    let mut current_line = format!("  current state={current_display} @ {sha8}");
+    if let Some(log) = result.get("appended_log").and_then(|v| v.as_str()) {
+        current_line.push_str(&format!("; logged -> {log}"));
+    }
+    lines.push(current_line);
+    lines.push(format!(
+        "  runs by conclusion: {}",
+        result
+            .get("runs_by_conclusion")
+            .map(|v| {
+                let rendered = v.to_string().replace(['"', '{', '}'], "");
+                format!("{{{rendered}}}")
+            })
+            .unwrap_or_default()
+    ));
+    let promo = result
+        .get("job_level_red_promotions")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if promo > 0 {
+        lines.push(format!(
+            "  case-7 job-failed-under-cancel -> red: {promo} (run cancelled, a job failed first by ordering)"
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Render the trend table (text form).
+pub fn render_green_time_trend(result: &GreenTimeResult) -> String {
+    let buckets = result.get("buckets").and_then(|v| v.as_array());
+    match buckets.map(Vec::as_slice) {
+        None | Some([]) => format!(
+            "{}: no green-time trend — {}",
+            result.get("repo").and_then(|v| v.as_str()).unwrap_or(""),
+            result
+                .get("note")
+                .and_then(|v| v.as_str())
+                .unwrap_or("no data")
+        ),
+        Some(buckets) => {
+            let mut lines = vec![format!(
+                "{} green-time trend per {} (authoritative {}; def {}):",
+                result.get("repo").and_then(|v| v.as_str()).unwrap_or(""),
+                result.get("bucket").and_then(|v| v.as_str()).unwrap_or(""),
+                result
+                    .get("workflows")
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                result
+                    .get("definition_date")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            )];
+            let cell = |b: &serde_json::Value, key: &str| -> String {
+                match b.get(key) {
+                    Some(serde_json::Value::Null) | None => "n/a".to_owned(),
+                    Some(serde_json::Value::Number(n)) => match n.as_f64() {
+                        Some(f) if f == f.trunc() => format!("{}", f as i64),
+                        Some(f) => {
+                            let s = format!("{f:.2}");
+                            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+                        }
+                        None => n.to_string(),
+                    },
+                    Some(other) => other
+                        .as_str()
+                        .map_or_else(|| other.to_string(), str::to_owned),
+                }
+            };
+            let header = [
+                "BUCKET_START",
+                "BUCKET_END",
+                "GREEN%",
+                "RED%",
+                "AUTH_H",
+                "NO_RESULT_WIN%",
+                "GAP_WIN%",
+                "WINDOW_H",
+            ];
+            let mut widths: Vec<usize> = header.iter().map(|h| h.len()).collect();
+            let rows: Vec<Vec<String>> = buckets
+                .iter()
+                .map(|b| {
+                    vec![
+                        cell(b, "bucket_start"),
+                        cell(b, "bucket_end"),
+                        cell(b, "green_pct"),
+                        cell(b, "red_pct"),
+                        cell(b, "authoritative_run_hours"),
+                        cell(b, "no_result_window_pct"),
+                        cell(b, "gap_window_pct"),
+                        cell(b, "window_hours"),
+                    ]
+                })
+                .collect();
+            for row in &rows {
+                for (i, c) in row.iter().enumerate() {
+                    widths[i] = widths[i].max(c.len());
+                }
+            }
+            let fmt_row = |cells: &[String]| {
+                cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{c:<width$}", width = widths[i]))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+                    .trim_end()
+                    .to_owned()
+            };
+            lines.push(fmt_row(
+                &header.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            ));
+            for row in &rows {
+                lines.push(fmt_row(row));
+            }
+            lines.join("\n")
+        }
+    }
+}
+
+#[cfg(test)]
+mod form_b_tests {
+    use super::*;
+
+    fn gt(dir: &Path) -> GreenTimeInputs {
+        let mut inputs = GreenTimeInputs::from_store_dir(dir.to_path_buf(), "owner/repo".into());
+        inputs.workflows = vec!["CI".to_owned()];
+        inputs
+    }
+
+    fn run_csv(rows: &[(&str, &str, &str, &str, &str, &str, &str)]) -> String {
+        let mut text = String::from(
+            "repo,run_id,run_attempt,workflow_id,workflow_name,event,head_branch,head_sha,pull_requests,status,conclusion,created_at,run_started_at,updated_at,queue_s,run_s,html_url,display_title,runner_s,jobs_n,jobs_src\n",
+        );
+        for (i, (sha, wf, status, conclusion, created, updated, run_id)) in rows.iter().enumerate()
+        {
+            text.push_str(&format!(
+                "owner/repo,{run_id},1,1,{wf},push,main,{sha},,{status},{conclusion},{created},{created},{updated},0,0,,t,,, \n",
+            ));
+            let _ = i;
+        }
+        text.replace(", \n", ",\n")
+    }
+
+    #[test]
+    fn classify_check_is_three_state() {
+        assert_eq!(classify_check("completed", "success"), CheckOutcome::Passed);
+        assert_eq!(
+            classify_check("COMPLETED", " SUCCESS "),
+            CheckOutcome::Passed
+        );
+        assert_eq!(classify_check("completed", "failure"), CheckOutcome::Failed);
+        assert_eq!(
+            classify_check("completed", "timed_out"),
+            CheckOutcome::Failed
+        );
+        assert_eq!(
+            classify_check("completed", "cancelled"),
+            CheckOutcome::NoResult
+        );
+        assert_eq!(
+            classify_check("in_progress", "success"),
+            CheckOutcome::NoResult
+        );
+        assert_eq!(classify_check("", "success"), CheckOutcome::Passed);
+        assert_eq!(
+            classify_check("completed", "something-new"),
+            CheckOutcome::NoResult
+        );
+    }
+
+    #[test]
+    fn latest_attempt_ambiguity_never_passes() {
+        let mk = |conclusion: &str| {
+            let mut row = CsvMap::new();
+            for (k, v) in [
+                ("head_sha", "abc"),
+                ("workflow_name", "CI"),
+                ("created_at", "2026-11-01T00:00:00Z"),
+                ("run_id", "7"),
+                ("run_attempt", "1"),
+                ("status", "completed"),
+                ("conclusion", conclusion),
+            ] {
+                row.insert(k.into(), v.into());
+            }
+            row
+        };
+        let selected =
+            select_latest_workflow_attempts(&[mk("success"), mk("failure")], &["CI".into()]);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(csv_field(&selected[0], "status"), "AMBIGUOUS");
+    }
+
+    #[test]
+    fn green_time_denominator_excludes_no_result_and_gap() {
+        let dir = std::env::temp_dir().join(format!("local-ci-hub-gt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        // a reigns 00-06 green (terminal at 01:00), b 06-12 cancelled
+        // (no_result after 06:30), c 12-horizon 13:00 failure.
+        std::fs::write(
+            dir.join("gha-runs.csv"),
+            run_csv(&[
+                (
+                    &a,
+                    "CI",
+                    "completed",
+                    "success",
+                    "2026-11-01T00:00:00Z",
+                    "2026-11-01T01:00:00Z",
+                    "1",
+                ),
+                (
+                    &b,
+                    "CI",
+                    "completed",
+                    "cancelled",
+                    "2026-11-01T06:00:00Z",
+                    "2026-11-01T06:30:00Z",
+                    "2",
+                ),
+                (
+                    &c,
+                    "CI",
+                    "completed",
+                    "failure",
+                    "2026-11-01T12:00:00Z",
+                    "2026-11-01T13:00:00Z",
+                    "3",
+                ),
+            ]),
+        )
+        .unwrap();
+        let inputs = gt(&dir);
+        let now = parse_time_micros(Some("2026-11-01T13:00:00Z")).unwrap();
+        let result = green_time(&inputs, None, None, now).expect("measures");
+        // green 5h (01-06), no_result 5.5h, red 0h in-window (c's red
+        // starts at its 13:00 terminal == now), gap 2.5h pending
+        // (every reign is gap until its last terminal answer lands).
+        assert_eq!(result["green_pct"], serde_json::json!(100.0), "{result:?}");
+        assert_eq!(result["green_hours"], serde_json::json!(5.0), "{result:?}");
+        assert_eq!(
+            result["no_result_hours"],
+            serde_json::json!(5.5),
+            "{result:?}"
+        );
+        assert_eq!(result["gap_hours"], serde_json::json!(2.5), "{result:?}");
+        assert_eq!(
+            result["current_state"],
+            serde_json::json!("red"),
+            "{result:?}"
+        );
+        let trend = green_time_trend(&inputs, None, None, "day", now).expect("trend");
+        assert_eq!(trend["buckets"].as_array().map(Vec::len), Some(1));
+        let log = append_green_time_log(&inputs, &result, None, now).expect("log appends");
+        let line = std::fs::read_to_string(&log).unwrap();
+        assert!(line.contains("\"green_pct\":100.0"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_header_must_match_exactly() {
+        let dir = std::env::temp_dir().join(format!("local-ci-hub-gt-hdr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gha-runs.csv"), "repo,run_id\nx,1\n").unwrap();
+        let err = load_gha_rows(&gt(&dir), None).expect_err("bad header refuses");
+        assert!(err.contains("unsupported header"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

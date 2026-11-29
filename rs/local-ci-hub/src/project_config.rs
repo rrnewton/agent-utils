@@ -113,6 +113,10 @@ struct HealthSection {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MetricsSection {
+    store_dir: Option<String>,
+    repo: Option<String>,
+    #[serde(default)]
+    workflows: Vec<String>,
     runs_dir: Option<String>,
     artifacts_dir: Option<String>,
     remote: Option<String>,
@@ -234,6 +238,8 @@ pub struct ProjectConfig {
     /// The green-hours configuration built from `[metrics]` plus
     /// the shared keys it falls back to.
     pub metrics: crate::green_hours::GreenHoursConfig,
+    /// The green-time (form B) inputs built from `[metrics]`.
+    pub green_time: crate::green_hours::GreenTimeInputs,
 }
 
 fn resolve(root: &Path, value: &str) -> PathBuf {
@@ -429,6 +435,48 @@ impl ProjectConfig {
                 remote: m.remote.clone().unwrap_or_else(|| "origin".to_owned()),
             }
         };
+        let green_time = {
+            let store_dir = raw
+                .metrics
+                .store_dir
+                .as_deref()
+                .map(|value| resolve(&root, value))
+                .unwrap_or_else(|| root.join("ignored/ci-hub"));
+            let repo = raw
+                .metrics
+                .repo
+                .clone()
+                .or_else(|| raw.project.repo.clone())
+                .or_else(|| raw.ledger.repo.clone())
+                .unwrap_or_default();
+            let mut inputs = crate::green_hours::GreenTimeInputs::from_store_dir(store_dir, repo);
+            inputs.branch = raw
+                .metrics
+                .landing_branch
+                .clone()
+                .unwrap_or_else(|| "main".to_owned());
+            inputs.workflows = raw.metrics.workflows.clone();
+            inputs.ledger_repo = root.clone();
+            inputs.evidence_root = raw
+                .ledger
+                .evidence_root
+                .as_deref()
+                .map(|value| resolve(&root, value));
+            // Same rule as the read side: a loaded project config
+            // carries its allow-list even when empty.
+            inputs.counted_repos = if !loaded {
+                None
+            } else {
+                let mut set: std::collections::BTreeSet<String> =
+                    raw.ledger.counted_repos.iter().cloned().collect();
+                set.extend(raw.ledger.repo_aliases.iter().cloned());
+                if let Some(repo) = raw.project.repo.clone().or_else(|| raw.ledger.repo.clone()) {
+                    set.insert(repo);
+                }
+                Some(set)
+            };
+            inputs
+        };
         Ok(Self {
             path: PathBuf::from("local-ci-hub.toml"),
             loaded,
@@ -476,6 +524,7 @@ impl ProjectConfig {
             known_gaps: raw.receipt.known_gaps,
             era_records: raw.receipt.era_records,
             probes: raw.health.probes,
+            green_time,
             metrics,
             state_dir,
         })
