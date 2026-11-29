@@ -877,7 +877,7 @@ fn shadow_and_dry_runs_change_nothing() {
 fn aimd_runner(barrier: &std::path::Path) -> String {
     let barrier = barrier.display();
     format!(
-        "mkdir -p '{barrier}'; touch '{barrier}/arrived-$$'\n\
+        "mkdir -p '{barrier}'; touch '{barrier}'/arrived-$$\n\
          if [ ! -e '{barrier}/paired' ]; then i=0; \
          while [ $i -lt 480 ]; do \
          set -- '{barrier}'/arrived-*; \
