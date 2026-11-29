@@ -101,6 +101,23 @@ fn config_refuses_unknown_empty_and_wrong_typed_values() {
 }
 
 #[test]
+fn publish_lock_wait_parses_and_zero_refuses() {
+    let config = DeploymentConfig::from_json(
+        r#"{"publish":{"checkout":"x","identity_name":"bot","identity_email":"bot@example.com","lock_wait_seconds":600}}"#,
+    )
+    .expect("publish lock wait parses");
+    assert_eq!(
+        config.publish.expect("publish settings").lock_wait_seconds,
+        Some(600)
+    );
+    let zero = DeploymentConfig::from_json(
+        r#"{"publish":{"checkout":"x","identity_name":"bot","identity_email":"bot@example.com","lock_wait_seconds":0}}"#,
+    )
+    .expect_err("zero lock wait must refuse");
+    assert!(zero.contains("publish.lock_wait_seconds"), "{zero}");
+}
+
+#[test]
 fn binary_reads_config_file_and_flag_overrides_config() {
     // Temporary git ledger only; no real ledger is touched.
     let repo = std::env::temp_dir().join(format!("local-ci-hub-deploy-{}", std::process::id()));

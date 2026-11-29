@@ -461,7 +461,7 @@ struct CheckoutLock {
     _file: std::fs::File,
 }
 
-fn checkout_lock(repo: &Path) -> PublishResult<CheckoutLock> {
+fn checkout_lock(repo: &Path, lock_wait: std::time::Duration) -> PublishResult<CheckoutLock> {
     let git_dir_out = git_ok(repo, &["rev-parse", "--absolute-git-dir"], &[], None)?;
     let git_dir = PathBuf::from(git_dir_out.text().trim().to_owned());
     let path = git_dir.join("ci-hub-ledger-publisher.lock");
@@ -474,10 +474,11 @@ fn checkout_lock(repo: &Path) -> PublishResult<CheckoutLock> {
         .map_err(|e| unavailable(format!("publisher lock unusable: {e}")))?;
     // Backstop only, not a progress budget: a live holder is
     // doing real publish work (a dead holder's flock is released
-    // by the kernel), and on a hot host that work can take
-    // minutes. Ten minutes distinguishes wedged from merely slow
-    // without flaking same-checkout publishers under load.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    // by the kernel). The wait is configurable because how long
+    // a publisher may legitimately run is a deployment choice;
+    // hot-host tests pass a large one rather than production
+    // silently inheriting a test-driven default.
+    let deadline = std::time::Instant::now() + lock_wait;
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(CheckoutLock { _file: file }),
@@ -580,6 +581,9 @@ pub struct PublishConfig {
     pub attempts: usize,
     /// Push transport.
     pub transport: Transport,
+    /// How long to wait for the publisher checkout flock before
+    /// refusing with the spool retained (default 60 s).
+    pub lock_wait: std::time::Duration,
     /// Committer/author identity (never inherited from config).
     pub identity_name: String,
     /// Committer/author email.
@@ -598,6 +602,7 @@ impl Default for PublishConfig {
             branch: "main".to_owned(),
             attempts: 5,
             transport: Transport::Direct,
+            lock_wait: std::time::Duration::from_secs(60),
             identity_name: "local-ci-hub".to_owned(),
             identity_email: "local-ci-hub@localhost".to_owned(),
             attribution: None,
@@ -833,7 +838,7 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
         ("GIT_COMMITTER_NAME", config.identity_name.as_str()),
         ("GIT_COMMITTER_EMAIL", config.identity_email.as_str()),
     ];
-    let _lock = checkout_lock(&repo)?;
+    let _lock = checkout_lock(&repo, config.lock_wait)?;
     require_source_repository(
         &repo,
         config.source_root.as_deref(),

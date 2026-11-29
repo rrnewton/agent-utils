@@ -803,6 +803,9 @@ fn publish_settings(
         if let Some(attempts) = p.attempts {
             config.attempts = attempts as usize;
         }
+        if let Some(lock_wait_seconds) = p.lock_wait_seconds {
+            config.lock_wait = std::time::Duration::from_secs(lock_wait_seconds);
+        }
         if let Some(writer) = &p.writer {
             config.transport = local_ci_hub::publish::Transport::SerializedWriter(writer.clone());
         }

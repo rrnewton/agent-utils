@@ -45,6 +45,10 @@ pub fn clear_git_env(command: &mut Command) {
         "GIT_SSH",
         "GIT_SSH_COMMAND",
         "GIT_SSH_VARIANT",
+        "GIT_EXEC_PATH",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PROXY_COMMAND",
+        "GIT_ALLOW_PROTOCOL",
     ] {
         command.env_remove(var);
     }
@@ -1488,6 +1492,13 @@ impl Store for LocalStore {
     }
 }
 
+/// Hard ceiling for one wire line, whatever hello negotiates:
+/// the reader accumulates a whole line in memory, so an
+/// unbounded negotiated `max_line_bytes` must never become an
+/// unbounded allocation. This was the fixed reader cap before
+/// it became negotiated; negotiation can only lower it.
+const MAX_WIRE_LINE_BYTES: u64 = 67_108_864;
+
 /// Negotiated bounds from the wire `hello` exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WireLimits {
@@ -1525,7 +1536,7 @@ impl WireLimits {
             max_append_bytes: get("max_append_bytes")?,
             max_events_per_read: get("max_events_per_read")?,
             max_read_bytes: get("max_read_bytes")?,
-            max_line_bytes: get("max_line_bytes")?,
+            max_line_bytes: get("max_line_bytes")?.min(MAX_WIRE_LINE_BYTES),
             max_event_line_bytes: get("max_event_line_bytes")?,
             max_object_bytes: get("max_object_bytes")?,
         })
@@ -1672,7 +1683,12 @@ fn kill_wire_child(child: &mut std::process::Child) {
         if pid > 0 {
             // SAFETY: kill(2) has no memory-safety preconditions;
             // the negative pid targets exactly the process group
-            // spawned for this connector.
+            // spawned for this connector. The no-reuse argument
+            // assumes the host process keeps the default SIGCHLD
+            // disposition: with SIGCHLD set to SIG_IGN the child
+            // would auto-reap and its pid/pgid could be reused
+            // before this call. Nothing in this crate or binary
+            // sets that disposition.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
     }
@@ -1720,6 +1736,13 @@ impl WireStore {
         clear_git_env(&mut command);
         #[cfg(unix)]
         {
+            // Own process group (not the terminal's foreground
+            // group): the plugin is a pipe-only protocol child,
+            // so it must not receive terminal job-control
+            // signals; its lifecycle is the pipes plus
+            // kill_wire_child. Group leadership is also what
+            // lets a kill reach the real plugin behind a
+            // launcher shim.
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
@@ -1739,7 +1762,7 @@ impl WireStore {
         // requests. The protocol is strictly sequential, so a
         // small queue costs nothing.
         let (tx, lines) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(2);
-        let line_cap = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(67_108_864));
+        let line_cap = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(MAX_WIRE_LINE_BYTES));
         let reader_cap = line_cap.clone();
         let reader = std::thread::spawn(move || {
             use std::io::BufRead;
@@ -1750,10 +1773,15 @@ impl WireStore {
             // over-long line still arrives (truncated at the cap)
             // and the session refuses it by name.
             'lines: loop {
-                let max_wire_line = reader_cap.load(std::sync::atomic::Ordering::Relaxed);
-                let cap = usize::try_from(max_wire_line).unwrap_or(usize::MAX);
                 let mut buf: Vec<u8> = Vec::new();
                 loop {
+                    // Load the cap per chunk, not per line: the
+                    // negotiated value lands while the reader is
+                    // already parked in fill_buf for the first
+                    // post-hello line, and that line must be read
+                    // under the negotiated cap too.
+                    let max_wire_line = reader_cap.load(std::sync::atomic::Ordering::Relaxed);
+                    let cap = usize::try_from(max_wire_line).unwrap_or(usize::MAX);
                     match stdout.fill_buf() {
                         // EOF: deliver any unterminated final line
                         // below; the empty next pass ends the loop.
@@ -1811,7 +1839,7 @@ impl WireStore {
                 max_append_bytes: 67_108_864,
                 max_events_per_read: 1000,
                 max_read_bytes: 16_777_216,
-                max_line_bytes: 67_108_864,
+                max_line_bytes: MAX_WIRE_LINE_BYTES,
                 max_event_line_bytes: 67_108_864,
                 max_object_bytes: 50_331_648,
             },

@@ -51,6 +51,9 @@ pub struct PublishSettings {
     pub branch: Option<String>,
     /// Publish attempts (default 5).
     pub attempts: Option<u32>,
+    /// Seconds to wait for the publisher checkout flock
+    /// (default 60).
+    pub lock_wait_seconds: Option<u64>,
     /// Committer/author name (explicit, never inherited).
     pub identity_name: String,
     /// Committer/author email.
@@ -212,6 +215,11 @@ impl DeploymentConfig {
             }
             if publish.attempts == Some(0) {
                 return Err("deployment config publish.attempts must be at least 1".to_owned());
+            }
+            if publish.lock_wait_seconds == Some(0) {
+                return Err(
+                    "deployment config publish.lock_wait_seconds must be at least 1".to_owned(),
+                );
             }
         }
         Ok(())

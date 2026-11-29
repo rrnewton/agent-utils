@@ -665,6 +665,10 @@ fn two_publishers_same_checkout_serialize() {
         source_root: Some(producer.clone()),
         identity_name: "fixture-bot".into(),
         identity_email: "bot@example.com".into(),
+        // Hot-host backstop: the flock holder does real work for
+        // an unbounded-by-test duration under gate load; this is
+        // a test configuration, not a production default change.
+        lock_wait: std::time::Duration::from_secs(600),
         ..Default::default()
     };
     let (ca, cb) = (mk(), mk());

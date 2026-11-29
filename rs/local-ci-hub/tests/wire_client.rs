@@ -142,9 +142,9 @@ fn wire_client_speaks_the_contract() {
 }
 
 const PLUGIN_MISBEHAVE: &str = r#"
-import sys, json, time, os
+import sys, json, time, os, signal
 mode = sys.argv[1]
-if len(sys.argv) > 2:
+if len(sys.argv) > 2 and mode != "sleeperpid":
     with open(sys.argv[2], "w") as fh:
         fh.write(str(os.getpid()))
 limits = {"max_events_per_append": 1000, "max_append_bytes": 67108864,
@@ -153,11 +153,26 @@ limits = {"max_events_per_append": 1000, "max_append_bytes": 67108864,
   "max_object_bytes": 50331648}
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
-if mode in ("stopreading", "sleeperpid"):
+if mode == "sleeperpid":
+    # Fork a grandchild (from the client's view) that records
+    # its own pid and pauses forever; only a process-GROUP kill
+    # can reach it — killing the direct child or closing stdin
+    # cannot, which is exactly what the Drop test proves.
+    req = json.loads(sys.stdin.buffer.readline())
+    if os.fork() == 0:
+        with open(sys.argv[2], "w") as fh:
+            fh.write(str(os.getpid()))
+        signal.pause()
+        os._exit(0)
+    while not os.path.exists(sys.argv[2]):
+        time.sleep(0.01)
+    send({"id": req["id"], "ok": True, "protocol": "ci-hub-store-wire/v1",
+          "role": req["role"], "connector": "fixture/1", "limits": limits})
+    time.sleep(300)
+    sys.exit(0)
+if mode == "stopreading":
     # Answer hello, then never read again: the client's next big
-    # write fills the pipe and must hit its write deadline; for
-    # sleeperpid this also means only a kill (not stdin EOF on
-    # store drop) can end the process.
+    # write fills the pipe and must hit its write deadline.
     req = json.loads(sys.stdin.buffer.readline())
     send({"id": req["id"], "ok": True, "protocol": "ci-hub-store-wire/v1",
           "role": req["role"], "connector": "fixture/1", "limits": limits})
@@ -167,9 +182,15 @@ for raw in sys.stdin:
     req = json.loads(raw)
     rid, op = req["id"], req["op"]
     if op == "hello":
-        use = dict(limits, max_line_bytes=2048) if mode == "bigline" else limits
+        use = dict(limits, max_line_bytes=2048) if mode == "bigline" else dict(limits, max_line_bytes=10**15) if mode == "hugeflood" else limits
         send({"id": rid, "ok": True, "protocol": "ci-hub-store-wire/v1",
               "role": req["role"], "connector": "fixture/1", "limits": use})
+    elif mode == "hugeflood":
+        # No newline, far past any sane cap, then park: a capped
+        # reader refuses from its buffer bound, an uncapped one
+        # would accumulate until its read deadline instead.
+        sys.stdout.buffer.write(b"x" * (68 * 1024 * 1024)); sys.stdout.buffer.flush()
+        time.sleep(300)
     elif mode == "ackmissing" and op == "append":
         send({"id": rid, "ok": True})
     elif mode == "ackcount" and op == "append":
@@ -209,6 +230,14 @@ for raw in sys.stdin:
             for _ in range(10):
                 send({"id": rid, "phase": "chunk", "data_b64": ""})
             send({"id": rid, "phase": "end", "bytes": 0})
+        elif mode == "fetchreset":
+            send({"id": rid, "ok": True, "phase": "begin", "declared_len": 4, "sha256": sha})
+            for _ in range(3):
+                send({"id": rid, "phase": "chunk", "data_b64": ""})
+            send({"id": rid, "phase": "chunk", "data_b64": "YWJjZA=="})
+            for _ in range(3):
+                send({"id": rid, "phase": "chunk", "data_b64": ""})
+            send({"id": rid, "phase": "end", "bytes": 4})
     elif mode == "silent":
         time.sleep(120)
     elif mode == "bigline":
@@ -375,17 +404,31 @@ fn wire_drop_kills_the_child() {
         .parse()
         .expect("numeric pid");
     let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
-    assert!(proc_dir.is_dir(), "plugin alive while the store lives");
+    assert!(
+        proc_dir.is_dir(),
+        "grandchild alive while the store lives (pid {pid})"
+    );
+    let drop_started = std::time::Instant::now();
     drop(store);
-    // Condition wait: the plugin sleeps and ignores stdin, so
-    // only Drop's kill can make /proc/<pid> disappear. The
-    // generous deadline is a wedged-process backstop, not a
-    // progress budget for a hot host.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    // The proof is causal, not a timing race: the grandchild
+    // pauses forever and ignores stdin, so only Drop's
+    // process-group kill can make /proc/<pid> disappear, and
+    // Drop itself must return long before the plugin's 300 s
+    // sleep could end on its own. The 60 s bounds are generous
+    // hot-host backstops, still five times under that sleep:
+    // with the group kill removed this test goes red here.
+    assert!(
+        drop_started.elapsed() < std::time::Duration::from_secs(60),
+        "Drop returned without waiting out the plugin sleep"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while proc_dir.is_dir() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(!proc_dir.is_dir(), "plugin killed on Drop");
+    assert!(
+        !proc_dir.is_dir(),
+        "grandchild killed by Drop's process-group kill"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -587,6 +630,40 @@ fn wire_protocol_errors_poison_the_session() {
     let error = store.wire_head().expect_err("non-UTF-8 must refuse");
     assert!(error.message.contains("not UTF-8"), "{error}");
     assert_poisoned(&store);
+}
+
+#[test]
+fn wire_huge_negotiated_line_cap_is_clamped_and_flood_refuses() {
+    // Hello negotiates max_line_bytes = 1e15, then the plugin
+    // floods 68 MiB with no newline and parks. The negotiated
+    // value must clamp to the 64 MiB hard ceiling, and the
+    // reader must refuse from that bound (named max_line_bytes),
+    // not accumulate until the per-line deadline.
+    let store = misbehave_store("hugeflood");
+    assert_eq!(store.limits().max_line_bytes, 67_108_864);
+    let error = store
+        .wire_head()
+        .expect_err("a no-newline flood past the hard cap must refuse");
+    assert!(
+        error.message.contains("max_line_bytes"),
+        "named cap refusal, not a deadline: {error}"
+    );
+    assert_poisoned(&store);
+}
+
+#[test]
+fn wire_fetch_empty_chunk_counter_resets_on_progress() {
+    // Three empty chunks, real bytes, three more empties: total
+    // empties exceed the cap, but no run does, so the fetch
+    // completes and verifies.
+    let store = misbehave_store("fetchreset");
+    let data = store
+        .fetch(
+            "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589",
+            1024,
+        )
+        .expect("progress resets the empty-chunk counter");
+    assert_eq!(data, b"abcd");
 }
 
 #[test]
