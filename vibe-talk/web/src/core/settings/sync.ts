@@ -134,6 +134,14 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
    * to whenever the reader next refocuses the page. */
   let settingsPassesSinceRead = 0;
 
+  /**
+   * The values this device's push on the wire sent, by key, until its answer has been taken (`#2576
+   * settings-sync-stale-echo`). A key the reader moved again since it was sent is still a local change on
+   * its way, even where it moved BACK to the value agreed before: that push's answer, or its frame, is an
+   * older echo, and the latest local choice wins over it.
+   */
+  const sentInFlight = new Map<string, string | null>();
+
   /** This device's kept value for a synced key, or null where it holds none. */
   function localSettingValue(key: string): string | null {
     try {
@@ -186,9 +194,11 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
       // A local change the server has not taken yet stands: it lands after this entry and wins
       // by the same arrival rule, and taking the remote value now would lose it silently. On
       // the first read there is no agreement yet, so "changed" is against the snapshot.
-      const pendingLocal = agreed
+      const sent = sentInFlight.get(entry.key);
+      const pendingLocal = (agreed
         ? local !== agreed.value
-        : settingsAtStart.has(entry.key) && local !== settingsAtStart.get(entry.key);
+        : settingsAtStart.has(entry.key) && local !== settingsAtStart.get(entry.key))
+        || (sent !== undefined && local !== sent);
       syncedArchive.set(entry.key, { value: entry.value, updatedMs: entry.updated_ms });
       if (pendingLocal || local === entry.value) continue;
       // `#488 slack-app-agents`. Who is who was kept per device until it synced, so the first read
@@ -221,7 +231,8 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
           continue;
         }
         const local = localSettingValue(key);
-        const pendingLocal = local !== agreed.value;
+        const sent = sentInFlight.get(key);
+        const pendingLocal = local !== agreed.value || (sent !== undefined && local !== sent);
         syncedArchive.set(key, { value: null, updatedMs: agreed.updatedMs });
         if (pendingLocal || local === null) continue;
         keepLocalSetting(key, null);
@@ -230,6 +241,26 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
       }
     }
     deps.landed();
+  }
+
+  /**
+   * Take a push's answer, then settle each key it sent that the reader has not moved since (`#2576`). The
+   * answer, and every frame met while the push was on the wire, are in the archive now: a key still at the
+   * value it sent but agreed at another lost to that value — another device's newer write, met in a frame
+   * that outran this push's own echo, or the earlier device's value a seed may not move — and that value
+   * is put into force here, as it would have been had it arrived after the answer. Left as it was, the key
+   * would read as a local change and the next pass would push the beaten value back over it.
+   */
+  function takePushAnswer(entries: readonly ServerEntry[]): void {
+    takeServerSettings(entries, true);
+    for (const [key, sent] of sentInFlight) {
+      const agreed = syncedArchive.get(key);
+      const local = localSettingValue(key);
+      if (!agreed || local !== sent || local === agreed.value) continue;
+      keepLocalSetting(key, agreed.value);
+      deps.apply(key);
+      adoptAppliedSetting(key, agreed.value, agreed.updatedMs);
+    }
   }
 
   async function syncSettingsOnce(): Promise<void> {
@@ -253,13 +284,18 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         // A read-scope token reads the document and applies it, and writes nothing:
         // asking would only be refused, on every pass, beside work it may do.
         if (seed.length > 0 && deps.tokenScope() !== "read") {
-          const answer = await deps.decoded("ClientSettings", "/api/v1/client-settings", {
-            method: "PUT",
-            body: { set: [], seed },
-          });
-          // The whole document back: a seed another device beat this one to arrives here as
-          // that device's value, and replaces the stale local copy it outraced.
-          takeServerSettings(answer.settings, true);
+          for (const entry of seed) sentInFlight.set(entry.key, entry.value);
+          try {
+            const answer = await deps.decoded("ClientSettings", "/api/v1/client-settings", {
+              method: "PUT",
+              body: { set: [], seed },
+            });
+            // The whole document back: a seed another device beat this one to arrives here as
+            // that device's value, and replaces the stale local copy it outraced.
+            takePushAnswer(answer.settings);
+          } finally {
+            sentInFlight.clear();
+          }
         }
         deps.status("");
         return;
@@ -297,11 +333,16 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         return;
       }
       deps.status("Settings are being saved to the server…");
-      const answer = await deps.decoded("ClientSettings", "/api/v1/client-settings", {
-        method: "PUT",
-        body: { set, seed: [] },
-      });
-      takeServerSettings(answer.settings, true);
+      for (const entry of set) sentInFlight.set(entry.key, entry.value);
+      try {
+        const answer = await deps.decoded("ClientSettings", "/api/v1/client-settings", {
+          method: "PUT",
+          body: { set, seed: [] },
+        });
+        takePushAnswer(answer.settings);
+      } finally {
+        sentInFlight.clear();
+      }
       deps.status("");
     } catch (error) {
       if (settingsSyncRefused(error)) {

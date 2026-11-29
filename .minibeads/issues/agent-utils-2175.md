@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - flaky-test
 created_at: 2026-11-24T06:00:00-05:00
-updated_at: 2026-11-29T17:58:00-05:00
+updated_at: 2026-11-29T18:25:00-05:00
 ---
 
 # Description
@@ -47,7 +47,7 @@ Desk screenshot walk on #2258's head (tip) against unmodified main, alternating,
 
 A second form of the Discuss cloud-prepare race: `vibe-talk.check.discuss-browser` failing with "the cloud read prepared [], not the Discuss key" — no speech prepare was recorded when the walk counted them. First seen on an owner gate (log kept with that gate's evidence), on a head whose change does not reach Discuss read preparation. A solo rerun of the step on that head passed, and a main control (four runs of the walk against main's page, alternating with the head's page) was green in all four, with the head's page also green in three of four (its one failure the close/reopen prepare-count form above).
 
-SIGNATURE vibe-talk.check.discuss-browser "the cloud read prepared \[\], not the Discuss key" #2175; main control: 4/4 green on main as above; EXPIRES 2026-12-13
+Retired with `#2576`'s fix: the known-red signature for this form (vibe-talk.check.discuss-browser, "the cloud read prepared [], not the Discuss key", set to expire 2026-12-13) named the settings sync's stale echo. A recurrence of this form goes red.
 
 ## The "cloud read prepared []" form: five occurrences and the cause, 2026-11-29 (cl-flaketriage)
 
