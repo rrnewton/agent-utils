@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - flaky-test
 created_at: 2026-11-24T06:00:00-05:00
-updated_at: 2026-11-26T19:56:00-05:00
+updated_at: 2026-11-29T17:58:00-05:00
 ---
 
 # Description
@@ -48,3 +48,19 @@ Desk screenshot walk on #2258's head (tip) against unmodified main, alternating,
 A second form of the Discuss cloud-prepare race: `vibe-talk.check.discuss-browser` failing with "the cloud read prepared [], not the Discuss key" — no speech prepare was recorded when the walk counted them. First seen on an owner gate (log kept with that gate's evidence), on a head whose change does not reach Discuss read preparation. A solo rerun of the step on that head passed, and a main control (four runs of the walk against main's page, alternating with the head's page) was green in all four, with the head's page also green in three of four (its one failure the close/reopen prepare-count form above).
 
 SIGNATURE vibe-talk.check.discuss-browser "the cloud read prepared \[\], not the Discuss key" #2175; main control: 4/4 green on main as above; EXPIRES 2026-12-13
+
+## The "cloud read prepared []" form: five occurrences and the cause, 2026-11-29 (cl-flaketriage)
+
+The form occurred 5 times on 2026-11-29, on heads that do not reach Discuss read preparation:
+- 12fd3bdd: gate f6b09844, 4:49 AM ET (the first-seen run above).
+- 7a130cb2f: owner gate b8b790f8, 2:46 PM ET.
+- 4f2225dd: gate f677b232 at 4:50 PM ET, then its solo rerun 7d1fd8fe at 5:04 PM ET.
+- Main 5df3fa07: one run of the A/B below, at 5:10 PM ET.
+
+The A/B ran the walk on a local fixture server, alternating 3 runs of each tree, then 1 run of each at CPUQuota 25% (load1 220-247):
+- 4f2225dd: 4 of 4 green.
+- Main 5df3fa07: 3 of 4 green; its first run failed with this form (load1 238-240).
+
+The cause is `#2576` settings-sync-stale-echo. The walk turns the cloud voice off and on again within one sync pass. When a pass pushes the OFF ("device") in between and its answer is taken after the ON click, the page applies the stale "device" over the newer choice, and the read goes to the device voice with no cloud prepare. It is deterministic on main, failing 3 of 3 with two in-page levers (the pass timer at 100 ms, and the PUT answer held until the local choice moves on). Natural runs failed 0 of 15 (load1 160-182).
+
+The SIGNATURE line above is retired in `#2576`'s change. After that lands, a recurrence of this form must go red: it is then a new bug, not this race.
