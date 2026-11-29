@@ -19975,7 +19975,8 @@ def _item_budget_refusal(what: str) -> Refusal:
         f"budget for work before deletion at {what}{measured}; nothing in the "
         "slot was deleted and the slot was kept; retry it later, or remove it "
         "alone with 'wrkslots remove --no-lock-budget', which has no such "
-        f"budget (budget phase when it ran out: {phase})"
+        f"budget (budget phase when it ran out: {phase})",
+        refusal_class="moment",
     )
 
 
@@ -19996,7 +19997,8 @@ def _item_backstop_refusal(what: str) -> Refusal:
         "nothing in the slot was deleted and the slot was kept; retry it "
         "later, or remove it alone with 'wrkslots remove "
         "--no-lock-budget', which has no such budget "
-        f"(budget phase when it ran out: {phase})"
+        f"(budget phase when it ran out: {phase})",
+        refusal_class="moment",
     )
 
 
