@@ -102,8 +102,10 @@ TOUCHING_JS = """() => { const shown = (li) => li && !li.classList.contains('sea
 HELD_IDS_JS = "() => [...document.querySelectorAll('#discord-log > li[data-id]:not([data-server-hit])')].map((li) => li.getAttribute('data-id'))"
 TOP_JS = """(id) => document.querySelector(`#discord-log > li[data-id="${id}"]`).getBoundingClientRect().top"""
 CARDS_JS = "() => document.querySelectorAll('#discord-log > li[data-server-hit=\"card\"]').length"
+# The words of each standing far card's seam: its own line (`#2502`: the seam may also carry the line of the hidden
+# stretch after it, a gap line of its own).
 SEAMS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-hit-seam]')]
-  .filter((li) => !li.classList.contains('search-hidden')).map((li) => li.textContent.trim())"""
+  .filter((li) => !li.classList.contains('search-hidden')).map((li) => (li.querySelector('.island-gap-line')?.textContent || '').trim())"""
 
 
 class SearchIslandApi(IslandApi):
