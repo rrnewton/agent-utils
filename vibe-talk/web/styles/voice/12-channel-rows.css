@@ -470,3 +470,28 @@
 .messages li.island-gap[aria-busy="true"] .island-gap-line {
   color: var(--ink);
 }
+
+/* `#2502` (liaisons 1222, 1247): a seam folded into the seam standing just before it (nothing loaded between the
+   two, so they stand for one unloaded stretch) is not drawn. The module that owns it keeps it, and the search's
+   next pass shows it again once something stands between (searchrows.ts `collapseSeams`). */
+.messages li.island-gap[data-seam-merged] {
+  display: none;
+}
+
+/* `#2502`: while a filter chooses rows, a seam (a far card's, an island's) carries the "N unmatched messages" line
+   of the hidden stretch on its side (seams.ts `placeSeam`), as a message row does. The line is placed from the
+   seam it belongs to, in room the seam keeps for it above or below itself, exactly as a row keeps room for its
+   line (05-inbox-view.css): without both, it would be placed from some far ancestor, off where the reader looks. */
+.messages li.island-gap[data-seam],
+.messages li.island-gap[data-seam-below] {
+  position: relative;
+  --seam-room: var(--gap-room);
+}
+
+.messages li.island-gap[data-seam] {
+  margin-top: var(--gap-room);
+}
+
+.messages li.island-gap[data-seam-below] {
+  margin-bottom: var(--gap-room);
+}

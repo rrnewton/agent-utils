@@ -79,6 +79,11 @@ export interface OlderWalksDependencies {
   renderJumpNewest(): void;
   applySearch(): void;
   /**
+   * `#2502 search-unmatched-count-spans-cards`: the far cards or their seams were placed, rebuilt or taken away. They
+   * end the hidden stretches the "unmatched" lines count, so the lines are drawn again.
+   */
+  seamsChanged?(): void;
+  /**
    * `#2425`: where the search's own date window starts (its latest top-level after: day, at the
    * start of that day in the reader's zone), in milliseconds, or null with no such date. Absent:
    * no window.
@@ -1407,8 +1412,15 @@ function onScreenMessageIds(): Set<string> {
 /** Take every row the server search placed out of the timeline again. */
 function clearServerHits(): void {
   const list = el("discord-log");
-  for (const node of [...list.children]) if (node.hasAttribute(SERVER_HIT_MARK) || node.hasAttribute(HIT_SEAM)) list.removeChild(node);
+  let took = false;
+  for (const node of [...list.children]) {
+    if (node.hasAttribute(SERVER_HIT_MARK) || node.hasAttribute(HIT_SEAM)) {
+      list.removeChild(node);
+      took = true;
+    }
+  }
   if (el("server-hits").children.length > 0) el("server-hits").replaceChildren();
+  if (took && deps.seamsChanged) deps.seamsChanged();
 }
 
 /** The Agent Transcripts bucket's fresh hits, oldest first (`#1608`). */
@@ -1724,6 +1736,7 @@ function placeServerHits(grouped: Map<string, Message[]>): void {
   for (const { at, node } of placed) node.setAttribute(SERVER_HIT_AT, String(at));
   insertPlacedHits(list, placed);
   placedNow = placed.map(({ node }) => node);
+  if (deps.seamsChanged) deps.seamsChanged();
 }
 
 /** A bucket's chip, or null where the page has none (a bucket plugged in later brings its own). */
