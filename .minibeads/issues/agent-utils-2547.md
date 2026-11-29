@@ -1,6 +1,6 @@
 ---
 title: 'search-chip-panel-taps-through: on the phone the opaque search bucket chip panel passes taps on its empty background to the row it covers, so such a tap can grow a far card the reader cannot see'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-loading
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-28T23:11:00-05:00
-updated_at: 2026-11-28T23:11:00-05:00
+updated_at: 2026-11-29T01:41:00-05:00
+closed_at: 2026-11-29T01:41:00-05:00
 ---
 
 # Description
@@ -42,3 +43,18 @@ Either way, a tap on what the reader sees as the panel never acts on a row hidde
 Filed by cl-loading at coordb's request, 2026-11-28 ~11:15 PM ET; the number is coordb's, and the liaison ranks it.
 
 Related: `#2538` (the walk's tap check that surfaced it), `#2507` (the phone author top-edge case it blocks), `#2426` R4.
+
+## Resolution
+
+Landed as 2ea352ba on 2026-11-29 ~1:40 AM ET (gate 1795932698809013197-d08b8ee5 on 22eebfc5, owner priority: 245 steps, none red; liaison OK 1246). It took the first design option: the dressed panel takes its own taps (liaison 1237).
+- The fix, one stylesheet rule (09-to-do-view.css): `#search-bucket-row:not([hidden]):has(> .search-bucket-chip:not([hidden])) { pointer-events: auto; }`.
+  - The row takes the taps on its own background whenever a chip stands, which is exactly when it wears the opaque panel dress. The chips keep their own taps.
+  - The bare row keeps 5730d703's `pointer-events: none`. Since `#1899`'s follow-up a row with no chip is not drawn at all, so the "empty while pending" state the old comment guarded no longer stands on screen.
+- The test: a new panel-taps scene in the R4 walk (`vibe-talk/tests/search_hits_islands_browser.py`), at 412x915 by touch, 1280x800 and 1920x1080 with two columns:
+  - it puts a far card's seam under the chip panel;
+  - elementFromPoint at six points of the panel's background (inset corners and side middles, clear of every chip) must return the panel;
+  - a tap there over the hidden seam must ask no growth read, write no scrollTop, choose nothing, and leave the card a card;
+  - the Threads chip must still turn off and back on.
+  On main's page the scene failed on every profile: the background taps landed on the hidden seam's button and on the message rows under the panel.
+- The look is unchanged. Of 36 before/after matrix pairs (phone, desk, desk2, light and dark), 24 were pixel-identical. The rest differed only by the search field's caret, a 2 px edge, or (2 phone cells) the list landing about 1 px lower; the panel and the chips were identical.
+- Checked alongside, at the liaison's request: the Links category chip row (`#link-kinds`) is see-through (transparent row and buttons; only the pills, drawn by `::before` with no pointer events), and every point across it lands on a kind button, so nothing passes through. `#2495` (the selection chip strip covering the next card's Reply and More buttons) is a different cause, its placement, and went to its own lane.
