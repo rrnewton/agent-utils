@@ -1,0 +1,52 @@
+---
+title: 'settings-sync-stale-echo: a setting moved back while its push is in flight is overwritten by the answer to that push (the latest local choice must win)'
+status: open
+priority: 1
+issue_type: bug
+assignee: cl-flaketriage
+labels:
+- vibe-talk
+- owner-ui
+created_at: 2026-11-29T17:49:00-05:00
+updated_at: 2026-11-29T18:40:00-05:00
+---
+
+# Description
+
+The settings sync (`vibe-talk/web/src/core/settings/sync.ts`) pushes local changes to the server once per sync pass (every 1.75 s), then takes back the server's answer and its stream frames. A local value counts as a pending local change only while it differs from the value last agreed with the server. Suppose a reader moves a setting A -> B -> A while the push of B is in flight. The local value is then back at the OLD agreed value, so the answer to that push (or its stream frame), which carries B, reads as the server's newer value and is applied over the reader's newer choice. The setting silently flips back to the value before last. Every synced setting is exposed; the reader sees a toggle that undoes itself a moment later.
+
+This is the cause of the Discuss walk's "the cloud read prepared [], not the Discuss key" (`#2175`). The walk turns the cloud voice off and on again within one pass. When a pass pushes the OFF ("device") in between and its answer is taken after the ON click, the page applies "device" and the read goes to the device voice, with no cloud prepare. The form occurred 5 times on 2026-11-29 (listed in `#2175`).
+
+Evidence, from a local fixture server only, on main 5df3fa07. A probe logged, on one timeline, every storage write of `vibe-talk.voice.read-audio-source` with its stack, every settings PUT and its answer, and the clicks.
+- Natural runs: 0 failures in 15 (load1 160-182); the window is narrow.
+- With two in-page levers (the pass timer at 100 ms, and the answer to the PUT sending "device" held until the local choice moves on), the walk fails 3 of 3 with the gate's exact message.
+- In each failing run the held answer is released, `takeServerSettings` writes "device" to storage, `applySyncedSetting` sets the read audio source, and the switch shows off.
+
+Two related holes, found while building the unit table, also fail on main:
+- Two tabs. Our push of B is on the wire, and the other tab's newer C reaches this page in a frame before our own echo does. That happens when a stream subscribed after our write or lagged past it, or when C comes on one of the page's two live streams before our echo comes on the other. C is rightly kept out while our push is unanswered. But our answer, B at an older stamp, is then skipped, and the next pass pushes B again over the other tab's newer C.
+- The seed. When another device's value lands between this page's first read and its seed, the server keeps the other value (first writer wins). The page keeps its local copy anyway and pushes it over the other device's value on the next pass, though the code's comment says the other value replaces it.
+
+# Design
+
+The rule: the latest choice wins over an older echo.
+- While a push is on the wire, a key is also pending if its local value differs from the value that push sent. The sync keeps the values sent with the push, by key, and clears them once its answer has been taken, or when the push fails. `takeServerSettings` uses them in the per-entry loop and in the whole-document branch for keys absent from the answer. The next pass then pushes the newer local value.
+- Once the push's answer has been taken, each key it sent that the reader has not moved since is settled. If the archive (the answer plus every frame met during the push) agrees on a different value, the push lost to that value: another device's newer write, or, for a seed, the earlier device's value. That value is put into force, as it would have been had it arrived after the answer.
+- Nothing persisted changes.
+
+# Acceptance Criteria
+
+- A unit table over every synced key, all green with the fix. The cases main gets wrong are red on main:
+  - red on main: A -> B -> A with B in flight, the answer before its frame and the frame before its answer;
+  - green on main: A -> B -> C with B in flight, answered in order, and with C answered before B's late frame;
+  - green on main: a frame carrying the value agreed before the push, met during the push;
+  - red on main: two tabs, the other tab's newer change met during our push with our echo missed, and the same change met on one stream before our echo on the other;
+  - green on main: two tabs, the other tab's newer change met after our echo or after our answer; and the other tab's change taken before our push, which loses to it.
+- A seed beaten by another device takes that device's value, over every synced key (red on main).
+- No stuck pending: in every case, the replica, the archive and the server end at one value, and the next pass pushes nothing.
+- A walk on the real page with a local fixture server and the probe's two levers: red on main, green on the fix.
+- The Discuss walk passes 10 of 10 on the fix at CPUQuota 25%, and the node test glob passes, with load1 and PIPESTATUS recorded.
+- `#2175`'s "the cloud read prepared []" known-red signature is retired in the same change, so a recurrence goes red.
+
+# Notes
+
+Owner fast track (the liaison, via coordb). The change has no visible surface, so no stills.
