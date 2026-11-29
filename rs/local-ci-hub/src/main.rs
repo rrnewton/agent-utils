@@ -444,8 +444,13 @@ fn run_history(eff: &Effective, loaded: &Loaded, action: &HistoryAction) -> ! {
     // which branch history answers about.
     let branch = match branch_arg.clone() {
         Some(branch) => branch,
-        None => match history::default_branch_ref(&source_repo) {
-            Ok(branch) => branch,
+        None => match history::default_branch_ref_with_note(&source_repo) {
+            Ok((branch, note)) => {
+                if let Some(note) = note {
+                    eprintln!("local-ci-hub: note: {note}");
+                }
+                branch
+            }
             Err(error) => {
                 eprintln!("local-ci-hub: {error}");
                 std::process::exit(2);
@@ -508,8 +513,9 @@ fn run_history(eff: &Effective, loaded: &Loaded, action: &HistoryAction) -> ! {
                 );
             } else {
                 println!(
-                    "FIRST-BAD {} cell={} first-bad={} last-good={} between={} mixed={} bisect-probe={} tip-recorded={} unrecorded={} persists-across-gap={} matched={} hint={} not-evaluated: {}",
+                    "FIRST-BAD {} branch={} cell={} first-bad={} last-good={} between={} mixed={} bisect-probe={} tip-recorded={} unrecorded={} persists-across-gap={} hint={:?} not-evaluated: {}",
                     report.verdict,
+                    report.branch,
                     report.query,
                     dash(&report.first_bad_sha),
                     dash(&report.last_good_sha),
@@ -519,10 +525,12 @@ fn run_history(eff: &Effective, loaded: &Loaded, action: &HistoryAction) -> ! {
                     report.branch_tip_recorded,
                     report.unrecorded_commits_in_window,
                     report.blame_assumes_persistence_across_gap,
-                    report.matched_identities.join(","),
                     report.hint.unwrap_or("-"),
                     report.not_evaluated.join(",")
                 );
+                for identity in &report.matched_identities {
+                    println!("matched: {identity}");
+                }
             }
             std::process::exit(report.exit_code());
         }
@@ -569,10 +577,32 @@ fn read_run_entries(dir: &Path) -> Result<Vec<RunEntry>, String> {
             .unwrap_or_default();
         let read_capped = || -> Result<String, String> {
             use std::io::Read;
-            // Open first with no-follow/nonblocking flags, then
-            // check the OPEN HANDLE's metadata: a path checked
-            // before open could be swapped for a FIFO or symlink
-            // in between and hang or escape the directory.
+            // Probe with O_PATH first (opens no device and
+            // cannot block), judge that descriptor's metadata,
+            // then open for reading no-follow/nonblocking and
+            // judge the read handle again: a path swapped for a
+            // FIFO or symlink at any point can neither hang the
+            // listing nor escape the directory.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut probe_options = std::fs::OpenOptions::new();
+                probe_options
+                    .read(true)
+                    .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                match probe_options.open(&path) {
+                    Ok(probe) => {
+                        let is_file = probe
+                            .metadata()
+                            .map(|metadata| metadata.file_type().is_file())
+                            .unwrap_or(false);
+                        if !is_file {
+                            return Err("not a regular file".to_owned());
+                        }
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
             let mut options = std::fs::OpenOptions::new();
             options.read(true);
             #[cfg(unix)]

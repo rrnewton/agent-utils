@@ -227,6 +227,15 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
     std::os::unix::fs::symlink(&outside, runs_dir.join("link.json")).unwrap();
     let oversize = std::fs::File::create(runs_dir.join("oversize.json")).unwrap();
     oversize.set_len(1_048_577).unwrap();
+    #[cfg(unix)]
+    assert!(
+        Command::new("mkfifo")
+            .arg(runs_dir.join("fifo.json"))
+            .status()
+            .unwrap()
+            .success(),
+        "mkfifo fixture"
+    );
     // A non-SQLite persistent-index sentinel: history must skip
     // the persistent index, never delete or rewrite this file.
     let index_path = base.join("index.sqlite3");
@@ -395,6 +404,11 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
         "{text}"
     );
     assert!(text.contains("UNREADABLE oversize.json"), "{text}");
+    #[cfg(unix)]
+    assert!(
+        text.contains("UNREADABLE fifo.json: not a regular file"),
+        "{text}"
+    );
     assert!(text.contains("liveness=not-evaluated"), "{text}");
 
     let out = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))

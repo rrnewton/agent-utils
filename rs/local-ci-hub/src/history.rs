@@ -134,18 +134,39 @@ fn resolve_branch_ref(repo: &Path, branch_ref: &str) -> Result<String, String> {
 /// else a local `main`, then `master`. An undeterminable default
 /// refuses by name instead of silently using some other ref.
 pub fn default_branch_ref(repo: &Path) -> Result<String, String> {
+    default_branch_ref_with_note(repo).map(|(branch, _)| branch)
+}
+
+/// [`default_branch_ref`], also reporting when a configured
+/// symbolic default existed but was unusable and a fallback
+/// branch was used instead, so the fallback is never silent.
+pub fn default_branch_ref_with_note(repo: &Path) -> Result<(String, Option<String>), String> {
+    let mut notes: Vec<String> = Vec::new();
     for symref in ["refs/remotes/origin/HEAD", "HEAD"] {
         let output = git_output(repo, &["symbolic-ref", "--quiet", symref])?;
         if output.status.success() {
             let target = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if let Ok(canonical) = resolve_branch_ref(repo, &target) {
-                return Ok(canonical);
+            match resolve_branch_ref(repo, &target) {
+                Ok(canonical) => {
+                    let note = (!notes.is_empty()).then(|| notes.join("; "));
+                    return Ok((canonical, note));
+                }
+                Err(_) => notes.push(format!("{symref} -> {target} is not a usable branch")),
             }
+        } else if symref == "HEAD" {
+            notes.push("HEAD is detached".to_owned());
         }
     }
     for name in ["main", "master"] {
         if let Ok(canonical) = resolve_branch_ref(repo, name) {
-            return Ok(canonical);
+            let note = (!notes.is_empty()).then(|| {
+                format!(
+                    "{}; using local {}",
+                    notes.join("; "),
+                    canonical.trim_start_matches("refs/heads/")
+                )
+            });
+            return Ok((canonical, note));
         }
     }
     Err(format!(
@@ -729,7 +750,17 @@ pub fn first_bad(
         );
     }
     if recorded == 0 {
-        return base("NO-EVIDENCE", 4, None, None, 0, false, None, false, None);
+        return base(
+            "NO-EVIDENCE",
+            4,
+            None,
+            None,
+            0,
+            false,
+            None,
+            false,
+            Some("no such identity in the walked window (check the query spelling)"),
+        );
     }
     let last_good_before = |timeline: &[(String, CellClass)], end: usize| {
         timeline[..end]
@@ -913,6 +944,16 @@ mod tests {
     // typed serialization, not the raw fallback.
     fn typed_row(commit: &str, result: &str, cells: &[(&str, &str, &str, &str, &str, &str)]) -> V {
         fn verdict(state: &str) -> V {
+            if matches!(
+                state,
+                "performs-no-comparison-by-design" | "unavailable-with-reason"
+            ) {
+                return V::Object(vec![
+                    ("state".to_owned(), s(state)),
+                    ("comparison_tier".to_owned(), s("canonical-bitwise")),
+                    ("reason".to_owned(), s("fixture")),
+                ]);
+            }
             V::Object(vec![
                 ("state".to_owned(), s(state)),
                 ("comparison_tier".to_owned(), s("canonical-bitwise")),
@@ -1303,6 +1344,29 @@ mod tests {
             report.commits_with_cell_record, 1,
             "unknown verdict state is non-evidence: {report:?}"
         );
+    }
+
+    #[test]
+    fn first_bad_canonical_noncomparing_states_are_non_evidence() {
+        for state in [
+            "performs-no-comparison-by-design",
+            "unavailable-with-reason",
+        ] {
+            let rows = vec![
+                with_gate(row(&sha(1), "pass"), "cell-a", "pass"),
+                typed_row(
+                    &sha(2),
+                    "pass",
+                    &[("lane", "cat", "cell-a", "mode-a", "backend", state)],
+                ),
+            ];
+            let report = first_bad(&rows, &history(), "main", "cell-a", &Policy::default());
+            assert_eq!(report.verdict, "TIP-GREEN", "{state}: {report:?}");
+            assert_eq!(
+                report.commits_with_cell_record, 1,
+                "{state} must not count as evidence: {report:?}"
+            );
+        }
     }
 
     #[test]
