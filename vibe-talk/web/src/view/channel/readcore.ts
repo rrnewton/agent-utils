@@ -1661,7 +1661,7 @@ async function readWalkCursor(): Promise<void> {
 
 /** @param {AbortSignal} [signal] Stops the read on the wire: see `loadOlder`. */
 
-async function loadOlderTimeline(signal?: CancelSignal): Promise<void> {
+async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promise<void> {
   // `#2426` R2: after a top trim the walk goes on below the oldest row held, by one around read.
   const seed = !olderPages().cursor && olderPages().moreAbove ? olderPages().aroundSeed || null : null;
   if (!seed && !olderPages().cursor && olderPages().moreAbove && !olderPages().inFlight && walkCursorOwed()) {
@@ -1672,11 +1672,10 @@ async function loadOlderTimeline(signal?: CancelSignal): Promise<void> {
   // `#229 desktop-two-column`. The column this step is for, which its work after the wait is done in.
   const steps = columnSteps();
   const context = channelContextKey();
-  const generation = loadState().generation;
+  const sent = olderPages().cursor;
   olderPages().inFlight = true;
   renderOlderControl();
   try {
-    const sent = olderPages().cursor;
     const path = seed
       ? `${timelineReader.timelinePath(null, null, timelineReader.olderReadReason())}&around=${encodeURIComponent(seed)}&below=${DISCORD_PAGE_LIMIT}&above=0`
       : timelineReader.timelinePath(sent, null, timelineReader.olderReadReason());
@@ -1687,7 +1686,22 @@ async function loadOlderTimeline(signal?: CancelSignal): Promise<void> {
     } finally {
       steps.resume();
     }
-    if (context !== channelContextKey() || generation !== loadState().generation) return;
+    if (context !== channelContextKey()) return;
+    // `#2549 older-step-discarded-by-read`: what this answer depends on is the channel it was
+    // read in and the cursor (or seed) it was sent from — not the global read generation, which
+    // every unrelated read moves (a mutation delta, a poll) while the step is on the wire. Such
+    // a read never moves the walk's cursor, so the page still merges. Only a cursor a full read
+    // has since moved makes the answer stale: then the step is taken again from the cursor now
+    // held, once, and a second stale answer is shown as failed on the control — a press is
+    // never silently dropped to an idle button.
+    if (seed ? olderPages().aroundSeed !== seed : olderPages().cursor !== sent) {
+      if (!retried && olderPages().moreAbove) {
+        olderPages().inFlight = false;
+        return loadOlderTimeline(signal, true);
+      }
+      olderPages().failedAt = olderPages().cursor;
+      return;
+    }
     olderPages().inFlight = false;
     if (seed) {
       olderPages().aroundSeed = null;
@@ -1739,7 +1753,18 @@ async function loadOlderTimeline(signal?: CancelSignal): Promise<void> {
   } catch (error) {
     // Stopped by the walk that asked for it: no failure, and nothing to draw. `#262 search-load-older`.
     if (signal && signal.aborted) return;
-    if (generation !== loadState().generation || context !== channelContextKey()) return;
+    if (context !== channelContextKey()) return;
+    // `#2549`: a read that failed for a step the walk no longer holds is stale the same way a
+    // stale answer is: retaken once from the cursor now held, or shown as failed — never
+    // silently swallowed because an unrelated read started while it was on the wire.
+    if (seed ? olderPages().aroundSeed !== seed : olderPages().cursor !== sent) {
+      if (!retried && olderPages().moreAbove) {
+        olderPages().inFlight = false;
+        return loadOlderTimeline(signal, true);
+      }
+      olderPages().failedAt = olderPages().cursor;
+      return;
+    }
     if (/cursor.*expired|snapshot.*expired/i.test((error as { detail?: string; message?: string }).detail || (error as { message?: string }).message || "")) {
       olderPages().inFlight = false;
       olderPages().cursor = null;
@@ -1849,15 +1874,15 @@ function loadOlder(signal?: CancelSignal): Promise<void> | null {
  * @param {AbortSignal} [signal]
  */
 
-async function loadOlderPage(signal?: CancelSignal): Promise<void> {
+async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<void> {
   if (olderPages().moreAbove !== true || !olderPages().cursor || olderPages().inFlight) {
     return;
   }
   const channel = selectedChannelId();
-  const generation = loadState().generation;
   if (!channel) {
     return;
   }
+  const sent = olderPages().cursor;
   olderPages().inFlight = true;
   renderOlderControl();
   try {
@@ -1865,16 +1890,37 @@ async function loadOlderPage(signal?: CancelSignal): Promise<void> {
     try {
       payload = await api(
         `/api/v1/channels/${encodeURIComponent(channel)}/page` +
-          `?limit=${DISCORD_PAGE_LIMIT}&before=${encodeURIComponent(olderPages().cursor as string)}&render=html` +
+          `?limit=${DISCORD_PAGE_LIMIT}&before=${encodeURIComponent(sent as string)}&render=html` +
           `&reason=${timelineReader.olderReadReason()}`,
         signal ? { signal } : undefined
       );
     } catch (error) {
       // Stopped by the walk that asked for it: no failure, and nothing to draw. `#262`.
       if (signal && signal.aborted) return;
+      // `#2549`: a read that failed for a step the walk no longer holds: retaken once from the
+      // cursor now held, or shown as failed on the control — as in `loadOlderTimeline`.
+      if (channel === selectedChannelId() && olderPages().cursor !== sent) {
+        if (!retried && olderPages().moreAbove) {
+          olderPages().inFlight = false;
+          return loadOlderPage(signal, true);
+        }
+        olderPages().failedAt = olderPages().cursor;
+        return;
+      }
       throw error;
     }
-    if (generation !== loadState().generation || channel !== selectedChannelId()) return;
+    if (channel !== selectedChannelId()) return;
+    // `#2549 older-step-discarded-by-read`: as in `loadOlderTimeline`, the answer is stale
+    // only when the cursor it was sent from is no longer the walk's — a read that merely
+    // started meanwhile (which is all the global generation ever recorded) does not stale it.
+    if (olderPages().cursor !== sent) {
+      if (!retried && olderPages().moreAbove) {
+        olderPages().inFlight = false;
+        return loadOlderPage(signal, true);
+      }
+      olderPages().failedAt = olderPages().cursor;
+      return;
+    }
     // `#427 server-thread-hues`: the step back's colours, before its rows are built.
     noteServerThreadHuesIn(payload.messages || [], [], String(channel));
     observeOutgoingMessages(payload.messages || []);

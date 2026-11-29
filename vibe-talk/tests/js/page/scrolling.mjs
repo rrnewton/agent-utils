@@ -964,6 +964,88 @@ test("`#2264`: a step back of All answered from the server's copy draws its rows
   assert.ok(rowWithId(page, all[all.length - 5].id), "the row just older than the page is not on screen");
 });
 
+test("`#2549 older-step-discarded-by-read`: a mutation read that starts while an older step is on the wire does not discard the step (threaded timeline)", async () => {
+  const page = newPage();
+  const all = searchHistory(page, { threads: true, pages: 4 });
+  await signIn(page);
+  await showDiscord(page, page.messages);
+  const log = page.el("discord-log");
+  assert.equal(log.children.length, 4, "fixture: the first read is one page, not the whole channel");
+
+  // The older read is held open until the test lets it land (`searchHistory`'s own hold).
+  let landOlder = () => {};
+  page.olderHold = { promise: new Promise((resolve) => { landOlder = resolve; }) };
+  const servedBefore = page.pagesServed.length;
+  page.el("load-older").click();
+  await page.settle();
+  assert.equal(page.pagesServed.length, servedBefore + 1, "the press did not start an older step");
+  assert.match(page.pagesServed[page.pagesServed.length - 1], /[?&]before=/, "the read that went out is not the older step");
+  assert.equal(page.el("load-older").textContent, "Loading older messages…");
+  assert.equal(log.children.length, 4, "the held step drew rows before its answer landed");
+
+  // A live edit lands on a held row while the step is on the wire: the page owes a mutation
+  // read for it, and that read starts now — the overlap that used to discard the step.
+  const edited = { ...all[all.length - 1], content: "edited while the older step was on the wire" };
+  await deliver(page, page.stream(), sseUpdate("u-2549", edited));
+  await page.settle();
+  const midFlight = page.pagesServed.slice(servedBefore + 1);
+  assert.ok(
+    midFlight.some((path) => /reason=mutation/.test(path)),
+    `no mutation read started while the older step was on the wire: ${JSON.stringify(page.pagesServed)}`
+  );
+
+  landOlder();
+  await page.settle();
+  await page.settle();
+  const ids = log.children.map((li) => li.getAttribute("data-id"));
+  assert.deepStrictEqual(ids, all.slice(8).map((m) => m.id), "the older page did not land above the first page");
+  assert.equal(new Set(ids).size, ids.length, "the landing drew a row twice");
+  assert.equal(
+    page.pagesServed.filter((path) => /[?&]before=/.test(path)).length, 1,
+    "the step was read again instead of landed"
+  );
+  assert.equal(page.el("load-older").textContent, "Older messages");
+});
+
+test("`#2549 older-step-discarded-by-read`: a mutation read that starts while an older step is on the wire does not discard the step (plain page route)", async () => {
+  const page = newPage();
+  const all = searchHistory(page, { threads: false, pages: 4, content: (i) => longMessage(`m${i}`) });
+  await signIn(page);
+  await showDiscord(page, page.messages);
+  const log = page.el("discord-log");
+  assert.equal(log.children.length, 4, "fixture: the first read is one page, not the whole channel");
+  // The reader's place before the step, on a row the step grows above (rule 370).
+  const area = page.el("scroll-area");
+  assert.ok(area.scrollHeight > area.clientHeight, "the channel does not overflow");
+  area.scrollTop = Math.round((area.scrollHeight - area.clientHeight) * 0.5);
+  const anchor = readerOn(page);
+
+  let landOlder = () => {};
+  page.olderHold = { promise: new Promise((resolve) => { landOlder = resolve; }) };
+  const servedBefore = page.pagesServed.length;
+  page.el("load-older").click();
+  await page.settle();
+  assert.equal(page.pagesServed.length, servedBefore + 1, "the press did not start an older step");
+  assert.equal(page.el("load-older").textContent, "Loading older messages…");
+
+  const edited = { ...all[all.length - 1], content: "edited while the older step was on the wire" };
+  await deliver(page, page.stream(), sseUpdate("u-2549p", edited));
+  await page.settle();
+  const midFlight = page.pagesServed.slice(servedBefore + 1);
+  assert.ok(midFlight.length > 0, `no read started while the older step was on the wire: ${JSON.stringify(page.pagesServed)}`);
+
+  landOlder();
+  await page.settle();
+  await page.settle();
+  const ids = log.children.map((li) => li.getAttribute("data-id"));
+  assert.deepStrictEqual(ids, all.slice(8).map((m) => m.id), "the older page did not land above the first page");
+  assert.equal(new Set(ids).size, ids.length, "the landing drew a row twice");
+  assert.equal(page.el("load-older").textContent, "Older messages");
+  const after = readerOn(page);
+  assert.equal(after.id, anchor.id, "the reader's row changed across the step");
+  assert.ok(Math.abs(after.top - anchor.top) <= 0.5, `the reader's row moved ${after.top - anchor.top}px as older rows landed above`);
+});
+
 test("A SCROLL THAT IS NOT NEAR THE TOP LOADS NOTHING", async () => {
   // The other edge of the automatic trigger, and the one the "reaching the top" test above cannot
   // see: it sets scrollTop to exactly zero, so it stays green for ANY positive trigger, including
