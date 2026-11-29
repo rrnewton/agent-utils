@@ -300,7 +300,14 @@ def walk(desk: Desk, api: VoicesApi, voice: str, args: argparse.Namespace) -> No
         wait_until(page, "() => window.deviceSpeech.filter((one) => one.started !== null).length >= 2",
                    "device: the read never reached its second sentence")
     else:
-        desk.wait_for(SECOND_BLOCK_JS, "agent: the read never reached its second block", STATE_S)
+        # `#2534 read-pause-held-sentence-moves`. Paused in the third block, the one of this message
+        # whose two sentences draw a light (its first two are one sentence each and draw none), so the
+        # held light's checks below run on every run. They ran only when a slow run happened to pause
+        # there, which is how a held light lost to the row's redraw passed for months.
+        desk.wait_for("() => !document.getElementById('read-steer').hidden"
+                      " && document.getElementById('read-steer-count').textContent === '3 of 3'"
+                      f" && ({LIT_JS})() !== null",
+                      "agent: the read never lit a sentence in its third block", STATE_S)
     desk.check(label(page) == "Pause", f"{voice}: Read says {label(page)!r} while the read plays")
     tap(page, "#read-aloud")
     desk.wait_for("() => document.getElementById('read-aloud-label').textContent === 'Resume'",
@@ -322,6 +329,8 @@ def walk(desk: Desk, api: VoicesApi, voice: str, args: argparse.Namespace) -> No
     held_k, held_n = held_block if held_block is not None else (0, 0)
     steps_at_pause = int(page.evaluate("() => window.steerSteps.length")) if voice == "agent" else 0
     held_lit = page.evaluate(LIT_JS) if voice == "agent" else None
+    if voice == "agent":
+        desk.check(held_lit is not None, "agent: the pause held no lit sentence, so the held light would go unchecked")
     if voice == "agent":
         desk.check(held_block is not None and 2 <= held_k <= held_n,
                    f"agent: the read was paused at {held_count!r}, not in its second or a later block")
@@ -1233,7 +1242,15 @@ def run(browser: Browser, args: argparse.Namespace, voice: str) -> str:
         page.add_init_script(ANDROID_VOICE)
         desk = PauseDesk(page, args.screenshots, f"pause-reply-{voice}", PHONE[0], PHONE[1])
         page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
-        walk(desk, api, voice, args)
+        # `#2534`: the agent's walk pauses in its last block, so its blocks are the steady length the
+        # quote and React walks use: time for the Pause tap to land inside that block on a loaded host.
+        previous_block_s = read_aloud_views_browser.BLOCK_SECONDS
+        if voice == "agent":
+            read_aloud_views_browser.BLOCK_SECONDS = STEADY_BLOCK_S
+        try:
+            walk(desk, api, voice, args)
+        finally:
+            read_aloud_views_browser.BLOCK_SECONDS = previous_block_s
         check(not errors, f"{voice}: the page threw: {errors}")
         context.close()
         return f"{version}, the {voice} voice: " + "; ".join(desk.notes)
