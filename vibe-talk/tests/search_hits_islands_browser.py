@@ -1087,6 +1087,10 @@ def clear_on_card(page: Page, api: SearchIslandApi, label: str, two: bool, touch
     api.hold.set()
     settle(page)
     reach(page, touch)
+    # `#2544`: the measure waits for a still list, whatever the reach. A reader's swipe still flinging when the cards
+    # are read moves them on before the clear, and the page then holds the reader where the fling left them: a
+    # starved host's fling once read as the clear moving the folded message 66 px, with the page's share 0.00 px.
+    stand_still(page, f"{label}: the list never stood still for five frames before the clear's measure")
     before = page.evaluate(ON_SCREEN_JS)
     card_tops = {mid: one["top"] for mid, one in before.items() if one["card"]}
     check(bool(card_tops), f"{label}: no far card stood on screen to read")
