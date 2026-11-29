@@ -1,0 +1,19 @@
+steps:
+  # `#2569 walk-boot-signin-stall`: a walk's setup that never finishes names why. The walk breaks the page script on
+  # purpose (its request fails, or it throws as it starts) and drives two walks' real setups against it: each must
+  # fail naming the failed request or the page error, not a bare timeout. Its own backstop is short (10 s).
+  - group: check
+    job: setup-watch-browser
+    desc: a walk's setup against a page whose script never arrives or throws fails naming the failed request or the page error, not a bare timeout (read_start_follow's sign_in and desktop_layout's signed_in), in current Chromium (#2569)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/setup_watch_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 600
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 50
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824
