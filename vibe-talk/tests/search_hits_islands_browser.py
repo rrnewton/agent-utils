@@ -35,6 +35,13 @@ directly on a shown held row. Then:
     the owner's cards stand, with their seams and count, and a growth holds the reader. The growth is the
     top-edge case at every size: on the phone, where the bar and its chip panel float over the list's head,
     it is a tall card (a table, drawn whole by the fold) that stands across the edge (`#2548`);
+  * in links and author (`#2551`): the grown hit's island stands with its gap seam during the search, and
+    a tap on it fills the stretch toward the reader (twice under Mine, once under Links): each fill is one
+    around read whose rows pass the filter like every other row (none it hides stands), the reader's row
+    holds (rule 370) and the unmatched counts add up after it. The filter steps then walk over the filled
+    island (`#2557 filter-walk-past-far-cards`): no plain older read, the list in time order, every found
+    message a card or a row. In every filter step and around every fill, no two "Messages not loaded" seams
+    stand with nothing loaded between them: such a pair stands as one, the one tapped (`#2584`);
   * clear (every loaded row hidden by the search): the reader scrolls among the far cards and clears
     with every read held: the card #2423's hold takes as the found message is folded whole (no read
     answered) and keeps its top (rule 370), and the list holds what the view held plus that one island;
@@ -53,6 +60,8 @@ directly on a shown held row. Then:
     words typed again with Mine still chosen,
     and only then the read answers: none of the rows it brought that Mine hides stands, and the reader's
     row holds (rule 370);
+  * label-fill (`#2551`): the Labels filter, a far card grown, then its island's gap seam tapped until
+    the stretch to the next card is loaded: what the fill brings is judged by the label;
   * open-thread (two columns): a long thread whose root is older than every far hit is open on the right,
     read mid-thread; the seams still stand (the view's own oldest row decides what is far, not the
     channel store's); a click chooses a far card on the left and the clear keeps it; every row of the
@@ -142,8 +151,10 @@ class SearchIslandApi(IslandApi):
             # With `linked` or `mine` the far hits are long: a card standing across the list's top edge must
             # reach below the search bar and its chips floating over the list's head for its seam to be tapped.
             self.messages[index]["content"] = f"Message {index}. {WORD}{link} " + FILL * (5 if linked or mine else 1)
-            # The far hits carry the hashtag label LABEL too (the server's `labels`), for the Labels filter.
-            self.messages[index]["labels"] = [LABEL]
+            # The far hits carry the hashtag label LABEL too (the server's `labels`), for the Labels filter. `#2551`: as the
+            # server serves it, the bare slug (`#1825`; core/channels/labels.ts), so the page's own match on a loaded row
+            # (`label:#kestrel` names the slug `kestrel`) finds it as the server's search did.
+            self.messages[index]["labels"] = [LABEL.lstrip("#")]
             # `#2507`: with `mine`, the owner wrote the hits in MINE_HITS (the author filter's Mine).
             if mine and index in MINE_HITS:
                 self.messages[index].update(author="owner", author_id=fixture.OWNER_ID, author_is_bot=False)
@@ -215,7 +226,7 @@ class SearchIslandApi(IslandApi):
         def says(row: Json) -> bool:
             if words.startswith("label:"):
                 labels = row.get("labels")
-                return isinstance(labels, list) and words[len("label:"):] in [str(one).lower() for one in labels]
+                return isinstance(labels, list) and words[len("label:"):].lstrip("#") in [str(one).lower() for one in labels]
             return bool(words) and words in str(row["content"]).lower()
 
         hits = [row for row in rows if says(row) and (below_ms is None or ms(row) < below_ms)]
@@ -880,6 +891,96 @@ def late_fill(page: Page, api: SearchIslandApi, label: str, touch: bool) -> str:
             f"standing; the reader's row ({reading}) moved {moved:.2f} px")
 
 
+def fill_island_seams(page: Page, api: SearchIslandApi, label: str, touch: bool, where: str, passes: set[str],
+                      pairs: int = 1) -> str:
+    """`#2551 search-fill-unfiltered`: while the search stands, an island's gap seam stands too, and a tap on it fills the
+    stretch it stands for toward the reader. The rows a fill brings pass through the search's filter (`passes`: the ids
+    it lets stand) like every other row: none it hides stands. The first standing island seam with a far card just after
+    it (a collapsed pair: the card's own seam is merged into it) is tapped until the stretch between the message before it
+    and that card is loaded, `pairs` times over (the next pair's seam is the same island's, narrowed). Each tap: one
+    around read, rows brought, the reader's row (the scroll keeper's anchor) within rule 370, and the counts invariant.
+    Answers a note."""
+    said = []
+    worst = 0.0
+    anchors: list[str] = []
+    brought = hidden = taps = 0
+    filled: list[str] = []
+    spans: list[str] = []
+    # `#2584`: taps on a seam another seam was merged into (the pair stands as one, and the one standing is a live tap).
+    kept_taps = 0
+    for _ in range(pairs):
+        state = page.evaluate(ISLAND_SEAMS_JS)
+        standing = [one for one in state["seams"] if one["standing"]]
+        check(bool(standing), f"{label}: {where}: no island gap seam stands while the search does ({len(state['seams'])} drawn, "
+              f"{sum(1 for one in state['seams'] if one['hidden'])} hidden by the search): the stretch between two islands has no "
+              "control to fill it")
+        pick = next((one for one in standing if one["card"]), None)
+        check(pick is not None, f"{label}: {where}: no standing island seam has a far card just after it ({standing})")
+        assert pick is not None
+        card, before_it = str(pick["card"]), str(pick["prev"])
+        key = str(pick["key"])
+        for tap in range(1, 4):
+            spot = island_seam_in_view(page, key, touch, label, where)
+            check_seam_pairs(page, label, f"{where}, before fill tap {tap} on island seam {key}")
+            merges = page.evaluate(SEAM_PAIRS_JS)["merged"]
+            kept_taps += any(keep == f"island {key}" for keep, _ in merges)
+            # The row the scroll keeper holds at the tap (a message, or a seam standing at the list's head): the element
+            # itself is measured across the fill.
+            held_el = page.evaluate_handle("() => { const mark = scrollKeeping.captureScroll(); return mark && mark.anchor; }").as_element()
+            check(held_el is not None, f"{label}: {where}: the scroll keeper holds nothing before the tap on island seam {key}")
+            assert held_el is not None
+            reading = str(page.evaluate(ANCHOR_NAME_JS, held_el))
+            reading_box = held_el.bounding_box()
+            ids_before = page.evaluate(HELD_SHOWN_JS)
+            counts_before = page.evaluate(COUNTS_JS)
+            asked = api.count("around")
+            tap_at(page, spot, touch)
+            wait_asked(page, api, "around", asked)
+            check(api.count("around") == asked + 1, f"{label}: {where}: the tap on island seam {key} asked {api.count('around') - asked} "
+                  "around reads, not one")
+            browser_waits.wait_until(page, f"() => ({HELD_SHOWN_JS})().held.length > {len(ids_before['held'])}",
+                                     f"{label}: {where}: the fill of island seam {key} landed nothing")
+            settle(page)
+            frames(page, 4)
+            ids_after = page.evaluate(HELD_SHOWN_JS)
+            new = set(ids_after["held"]) - set(ids_before["held"])
+            shown_new = new & set(ids_after["shown"])
+            wrong = sorted(shown_new - passes, key=lambda one: (len(one), one))
+            check(not wrong, f"{label}: {where}: the fill of island seam {key} brought {len(new)} rows, and {len(wrong)} the search's "
+                  f"filter hides stand: {wrong[:8]}")
+            still_there = bool(page.evaluate("(el) => el.isConnected", held_el))
+            now_box = held_el.bounding_box() if still_there else None
+            now_y = now_box["y"] if now_box else None
+            if not still_there and reading.isdigit():
+                # A far card the fill loaded gives way to its message's row: the reader's place is that row now.
+                now_y = page.evaluate(HELD_TOP_JS, reading)
+            moved = abs(float(now_y) - reading_box["y"]) if now_y is not None and reading_box else float("inf")
+            check(rule_370(moved), f"{label}: {where}: the fill of island seam {key} moved the reader's row ({reading}"
+                  f"{'' if still_there else ', its card loaded as a row' if now_y is not None else ', taken out of the list'}) {moved:.2f} px")
+            got = check_counts(page, label, f"{where}, after fill tap {tap} on island seam {key}")
+            check_seam_pairs(page, label, f"{where}, after fill tap {tap} on island seam {key}")
+            taps += 1
+            order = sorted(new, key=lambda one: (len(one), one))
+            spans.append(f"{order[0]}..{order[-1]}" + (f" (shown: {', '.join(sorted(shown_new, key=lambda one: (len(one), one)))})" if shown_new else ""))
+            brought += len(new)
+            hidden += len(new) - len(shown_new)
+            worst = max(worst, moved)
+            anchors.append(reading)
+            said.append(f"{counts_before['said']}->{got['said']}")
+            state = page.evaluate(ISLAND_SEAMS_JS)
+            if not any(one["standing"] and one["card"] == card and one["prev"] == before_it for one in state["seams"]):
+                filled.append(f"{before_it}..{card} in {tap} tap{'s' if tap > 1 else ''}")
+                break
+            # The same island's seam, narrowed: its key names its new edge.
+            key = str(next(one for one in state["seams"] if one["standing"] and one["card"] == card)["key"])
+        else:
+            check(False, f"{label}: {where}: three taps on the island seam did not fill the stretch from {before_it} to far card {card}")
+    return (f"filled the stretch between two islands {', '.join(filled)} by tapping its island seam (standing in the search) "
+            f"toward the reader: {brought} rows brought in {taps} around reads ({'; '.join(spans)}), {hidden} of them hidden by the filter and said by the "
+            f"lines (they said {', '.join(said)}), none it hides standing; the reader's row ({', '.join(dict.fromkeys(anchors))}) "
+            f"moved at most {worst:.2f} px; {kept_taps} of the {taps} taps were on a seam a far card's seam was merged into (#2584)")
+
+
 def bucket_chip(page: Page) -> str:
     """The Main bucket chip's words ("25 in main"), or "" while no chip stands (with no result anywhere the chip
     row stays down, `#1899`, its chips keeping their last words unseen)."""
@@ -906,6 +1007,39 @@ def filter_step(page: Page, label: str, button: str, attribute: str, value: str,
     check(said.startswith(chip) and (chip != "" or said == ""),
           f"{label}: {what}: the bucket chip says {said!r}, not {chip.strip() or 'nothing (no chip)'} (the count line {line!r})")
     check_counts(page, label, what)
+    check_seam_pairs(page, label, what)
+
+
+# `#2584 search-seam-merge-unwalked`: the seams in list order ("Messages not loaded": a far card's seam or an island's
+# gap seam), read as `#2502`'s collapseSeams reads them. Anything loaded between two seams (a held row, shown or
+# hidden, or a placed card) keeps them apart. Answers the pairs of standing seams with nothing loaded between them
+# (`#2502`: never; they stand as one) and the pairs merged into one: [the one standing, the one merged into it].
+SEAM_PAIRS_JS = """() => { const key = (li) => li.getAttribute('data-hit-seam') ? `card ${li.getAttribute('data-hit-seam')}`
+    : `island ${li.getAttribute('data-island-gap') || li.getAttribute('data-gap-key') || '?'}`;
+  const pairs = []; const merged = []; let last = null;
+  for (const li of document.getElementById('discord-log').children) {
+    if (li.hasAttribute('data-hit-seam') || li.hasAttribute('data-island-gap')) {
+      const standing = !li.hidden && !li.classList.contains('search-hidden');
+      if (!standing) continue;
+      if (li.hasAttribute('data-seam-merged')) { merged.push([last ? key(last) : null, key(li)]); continue; }
+      if (last) pairs.push([key(last), key(li)]);
+      last = li; continue; }
+    if (li.hasAttribute('data-id') || li.hasAttribute('data-server-hit')) last = null; }
+  return { pairs, merged }; }"""
+
+# `#2584`: the merged pairs each profile's walk saw, by state, for its report: a walk that never builds one proves nothing.
+SEAM_MERGES: dict[str, list[str]] = {}
+
+
+def check_seam_pairs(page: Page, label: str, what: str) -> None:
+    """`#2584`: no two "Messages not loaded" seams stand with nothing loaded between them (they stand as one), and a
+    seam merged into another has a standing seam just before it; the merges seen are kept for the report."""
+    state = page.evaluate(SEAM_PAIRS_JS)
+    check(not state["pairs"], f"{label}: {what}: seams stand with nothing loaded between them: {state['pairs'][:4]}")
+    check(all(keep is not None for keep, _ in state["merged"]),
+          f"{label}: {what}: a seam is merged into none standing before it: {state['merged'][:4]}")
+    if state["merged"]:
+        SEAM_MERGES.setdefault(label, []).append(f"{what}: {', '.join(f'{one} into {keep}' for keep, one in state['merged'][:3])}")
 
 
 # `#2507`: the far cards' seams standing, by the card each grows.
@@ -1169,7 +1303,7 @@ def clear_on_card(page: Page, api: SearchIslandApi, label: str, two: bool, touch
 PROFILES = {"phone": ("phone-412", 412, 915, True, False), "desk": ("desk-1280", 1280, 800, False, False),
             "desk2": ("desk2-1920", 1920, 1080, False, True)}
 SCENES = ("grow", "interrupt-scroll", "interrupt-page", "interrupt-close", "links", "author", "clear", "note", "closed",
-          "closed-moved", "label", "panel-taps", "late-fill", "open-thread", "filterwalk")
+          "closed-moved", "label", "label-fill", "panel-taps", "late-fill", "open-thread", "filterwalk")
 
 
 def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int, height: int, touch: bool,
@@ -1203,7 +1337,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     check(bool(page.evaluate(NOTE_WATCH_JS, list(SENTENCES))), f"{label}: the page offers no shellNotices.holdStatus")
                 # Growth waits on the wire until the walk lets it go: the counts below are of what the page asks.
                 api.hold.clear()
-                during, cards = searched(page, api, f"{label} {scene}", held, f"label:{LABEL}" if scene == "label" else WORD)
+                during, cards = searched(page, api, f"{label} {scene}", held, f"label:{LABEL}" if scene in ("label", "label-fill") else WORD)
                 if args.screenshots:
                     page.screenshot(path=str(args.screenshots / f"{label}-{scene}-searching.png"))
                 if scene == "grow":
@@ -1489,17 +1623,34 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     check(chip.startswith(f"{len(wanted_ids)} "), f"{label}: the bucket chip says {chip!r}, not {len(wanted_ids)} (the hits the filter passes)")
                     if scene == "author":
                         notes.append(f"{scene}: " + press_seam_line(page, label, touch, f"{scene_filter}, after growing {target}"))
+                    # `#2551`: the grown hit's island stands with a gap seam toward the newer cards, and under the filter it
+                    # fills: what each fill brings is filtered like every other row (two pairs under Mine, one under Links).
+                    notes.append(f"{scene}: " + fill_island_seams(page, api, label, touch, f"{scene_filter}, after growing {target}",
+                                                                  wanted_ids, pairs=2 if scene == "author" else 1))
+                    # The hits the growth and the fills hold as rows stand as rows under every filter, never as cards.
+                    all_hits = {str(api.messages[i]["id"]) for i in HIT_INDEXES}
+                    hit_rows = set(page.evaluate(HELD_IDS_JS)) & all_hits
+                    cards_now = set(page.evaluate(STANDING_CARDS_JS))
+                    older_before = api.count("before")
                     # Every key the filter state joined redraws both ways (review F9): a hidden link kind and back, Theirs,
-                    # and the filter off again, the cards and the chip following each.
+                    # and the filter off again, the cards and the chip following each, over the filled island
+                    # (`#2557 filter-walk-past-far-cards`: no plain older read while far cards stand).
                     if scene == "links":
                         filter_step(page, label, "#link-kind-other", "aria-pressed", "false", set(), "", "the Other links hidden")
-                        filter_step(page, label, "#link-kind-other", "aria-pressed", "true", set(standing), f"{len(wanted_ids)} ", "the Other links shown again")
-                        filter_step(page, label, "#links-filter", "aria-pressed", "false", set(standing) | set(filtered_out),
+                        filter_step(page, label, "#link-kind-other", "aria-pressed", "true", cards_now, f"{len(wanted_ids)} ", "the Other links shown again")
+                        filter_step(page, label, "#links-filter", "aria-pressed", "false", (cards_now | set(filtered_out)) - hit_rows,
                                     f"{len(HIT_INDEXES)} ", "Links off")
                     else:
-                        filter_step(page, label, "#author-filter", "data-author", "theirs", set(filtered_out), f"{len(filtered_out)} ", "Theirs")
-                        filter_step(page, label, "#author-filter", "data-author", "everyone", set(standing) | set(filtered_out),
+                        filter_step(page, label, "#author-filter", "data-author", "theirs", set(filtered_out) - hit_rows,
+                                    f"{len(filtered_out)} ", "Theirs")
+                        filter_step(page, label, "#author-filter", "data-author", "everyone", (cards_now | set(filtered_out)) - hit_rows,
                                     f"{len(HIT_INDEXES)} ", "Everyone")
+                    check(api.count("before") == older_before,
+                          f"{label}: {scene}: the filter steps read {api.count('before') - older_before} plain older pages while far cards stood")
+                    order = [int(one) for one in page.evaluate(ORDER_JS)]
+                    check(order == sorted(order), f"{label}: {scene}: after the filter steps the list is out of time order: {order[:12]}")
+                    missing = sorted(all_hits - set(page.evaluate(PRESENT_JS)))
+                    check(not missing, f"{label}: {scene}: after the filter steps found messages stand as neither card nor row: {missing[:6]}")
                     grown_where = ("across the list's top edge (the scroll keeper's anchor"
                                    f"{', a tall card: a table, drawn whole' if tall_case else ''})")
                     notes.append(f"{scene}: with {'Links on' if scene == 'links' else 'Mine chosen'}, {len(wanted_ids)} of {len(HIT_INDEXES)} "
@@ -1548,11 +1699,16 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         if api.count("around") > around_before:
                             fills += 1
                     older_before = api.count("before")
-                    filter_step(page, label, "#author-filter", "data-author", "theirs", theirs_ids,
-                                f"{len(theirs_ids)} ", "Theirs")
-                    # Hits the island now holds as rows (the grown hit, and any hit its reads brought)
-                    # stand as rows under Everyone, not as cards.
+                    # Hits the island now holds as rows (the grown hit, and any hit its reads brought) stand as rows
+                    # under Theirs and Everyone, not as cards (`#2507`); with island seams standing in the search
+                    # (`#2551`) both presses fill, and their reads can bring hits of either author.
                     held_hit_ids = set(page.evaluate(HELD_IDS_JS)) & (mine_ids | theirs_ids)
+                    filter_step(page, label, "#author-filter", "data-author", "theirs", theirs_ids - held_hit_ids,
+                                f"{len(theirs_ids)} ", "Theirs")
+                    theirs_rows = sorted(held_hit_ids & theirs_ids)
+                    shown_rows = set(page.evaluate(HELD_SHOWN_JS)["shown"])
+                    check(set(theirs_rows) <= shown_rows,
+                          f"{label}: under Theirs the hits held as rows {sorted(set(theirs_rows) - shown_rows)[:6]} stand as neither card nor row")
                     filter_step(page, label, "#author-filter", "data-author", "everyone",
                                 (mine_ids | theirs_ids) - held_hit_ids, f"{len(HIT_INDEXES)} ", "Everyone")
                     check(api.count("before") == older_before,
@@ -1568,8 +1724,33 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         frames(page, 3)
                         page.screenshot(path=str(args.screenshots / f"{label}-filterwalk-everyone-light.png"))
                         page.emulate_media(color_scheme="dark")
-                    notes.append(f"filterwalk: grew {target} under Mine, {fills} island fills, then Theirs and Everyone: "
+                    notes.append(f"filterwalk: grew {target} under Mine, {fills} island fills, then Theirs (the hits held as rows, "
+                                 f"{', '.join(theirs_rows) or 'none'}, standing as rows) and Everyone: "
                                  f"no plain older read, the list in time order, every hit a card or a row")
+                elif scene == "label-fill":
+                    # `#2551`: the Labels filter (a lone `label:#kestrel`, which every far hit carries and no held row does):
+                    # a far card grown into an island, then the island's gap seam tapped until the stretch to the next card
+                    # is loaded; what each fill brings is judged by the label like every other row.
+                    api.hold.set()
+                    settle(page)
+                    api.hold.clear()
+                    to_middle(page, touch)
+                    target = tappable_card(page)
+                    check(target is not None, f"{label}: no far card's seam stood wholly on screen to grow")
+                    assert target is not None
+                    asked = api.count("grow")
+                    tap_still(page, target, touch, label)
+                    wait_asked(page, api, "grow", asked)
+                    api.hold.set()
+                    wait_grown(page, target, label)
+                    settle(page)
+                    frames(page, 4)
+                    # The grown hit carries the label: loaded, it passes the page's own Labels match as its card did.
+                    check(page.evaluate(HELD_TOP_JS, target) is not None and target in page.evaluate(HELD_SHOWN_JS)["shown"],
+                          f"{label}: under Labels the grown hit {target} is hidden: its card stood, so its row must pass the filter")
+                    labelled = {str(api.messages[i]["id"]) for i in HIT_INDEXES}
+                    notes.append("label-fill: " + fill_island_seams(page, api, label, touch, f"Labels ({LABEL}), after growing {target}",
+                                                                    labelled))
                 elif scene == "panel-taps":
                     # `#2547` (liaison 1237): the bucket chip panel floats over the head of the list, opaque. A tap on its
                     # own background lands on the panel and acts on nothing: never on a row it hides (here, a far card's
@@ -1766,6 +1947,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
     empty = [one for one in EMPTY_LISTS if one.startswith(f"{label}:")]
     notes.append(f"unmatched counts (#2502): lines plus shown rows were the held rows wherever anything stood; nothing stood to "
                  f"carry a line in {len(empty)} state(s){': ' + '; '.join(one.split(': ', 1)[1] for one in empty) if empty else ''}")
+    merges = SEAM_MERGES.get(label, [])
+    notes.append(f"seams (#2584): no two stood with nothing loaded between them in any state checked; a pair merged into one "
+                 f"stood in {len(merges)} of them{': ' + '; '.join(merges[:2]) if merges else ''}")
     notes.append("read-state writes: 0 in every scene" + (" (two columns up)" if two else ""))
     return [f"{label}: {note}" for note in notes]
 
