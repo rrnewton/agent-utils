@@ -104,6 +104,7 @@ import json
 import multiprocessing
 import os
 import pathlib
+import re
 import struct
 import sys
 import time
@@ -3762,24 +3763,74 @@ def _act_reply_marker(driver: Driver) -> None:
     driver.settle(300)
 
 
+def _reply_landed_ms() -> int:
+    """`#2525`: how long the page keeps a landed row lit, read from the page's own source.
+
+    Read rather than restated, so the hold below follows the page if the light's length changes,
+    and refuses loudly if the constant is gone instead of holding nothing.
+    """
+    source = pathlib.Path(__file__).resolve().parents[1] / "web/src/view/channel/replyarrows.ts"
+    found = re.search(r"const REPLY_LANDED_MS = (\d+);", source.read_text(encoding="utf-8"))
+    if found is None:
+        raise RuntimeError(f"no REPLY_LANDED_MS in {source.name}: the landing light's hold has nothing to hold")
+    return int(found.group(1))
+
+
+def _hold_reply_landing_light(driver: Driver) -> None:
+    """`#2525`: hold the one timer that puts the landing's light out, until the scene is captured.
+
+    The page lights a landed row for `REPLY_LANDED_MS` (2 s) on a timer, and the scene's checks and
+    picture come after the click's round trips, a settle and `capture`'s own checks: on a starved
+    host that took longer than the light lasts, the light was out before the first check, and the
+    scene failed for good although the page did what it should (a 5 % CPU quota showed it). The
+    harness, not the host's speed, decides how long the state it photographs stands: the first
+    timer the page asks for with exactly that delay is kept, not scheduled, and `setTimeout` is put
+    back at once, so every other timer runs as it would. `_release_reply_landing_light` runs the
+    kept one once the scene is captured, so the light goes out as the page means it to.
+    """
+    driver.js(
+        "(() => { const real = window.setTimeout; window.__replyLandingHeld = null; "
+        f"const ms = {_reply_landed_ms()}; "
+        "window.setTimeout = function (fn, delay, ...rest) { "
+        "if (delay !== ms) return real.call(window, fn, delay, ...rest); "
+        "window.setTimeout = real; "
+        "window.__replyLandingHeld = () => real.call(window, fn, 0, ...rest); "
+        "return real.call(window, () => {}, 0); }; return true; })()"
+    )
+
+
+def _release_reply_landing_light(driver: Driver) -> None:
+    """`#2525`: run the light's held timer, so the light goes out and later scenes find no row lit."""
+    driver.js(
+        "(() => { const run = window.__replyLandingHeld; window.__replyLandingHeld = null; "
+        "if (run) run(); return Boolean(run); })()"
+    )
+
+
 def _act_reply_marker_jump(driver: Driver) -> None:
     """`#228 reply-visible`: a real click on the circle, and where it lands.
 
     The first tap goes to the earliest of the two replies, the seeded one, which comes to the head
     of the list lit, as a tap on an arrow brings what it answers; the circle now says the next tap
-    goes to the second.
+    goes to the second. The light is held from the click until the scene is captured (`#2525`).
     """
     _act_reply_marker(driver)
     driver.js(
         f"(() => {{ const row = window.__replyRow({json.dumps(REPLY_MARKER_PARENT)}); "
         "row.querySelector(':scope > .reply-marker').id = 'reply-marker-probe'; return true; })()"
     )
+    _hold_reply_landing_light(driver)
     driver.click("reply-marker-probe")
     driver.page.wait_for_function(
         f"() => {{ const row = window.__replyRow({json.dumps(REPLY_MARKER_FIRST_REPLY)}); "
         "return row && row.getAttribute('data-landed') === 'true'; }",
         timeout=5_000,
     )
+    if not driver.js("typeof window.__replyLandingHeld === 'function'"):
+        raise RuntimeError(
+            "the landing lit its row without the light's timer (REPLY_LANDED_MS) being asked for: "
+            "the hold held nothing, so the scene would race the light again"
+        )
     # The landing's light fades over two seconds, and a capture with animations disabled would
     # show it already out: held at its start instead, as the reader sees it on arriving.
     driver.js(
@@ -9292,6 +9343,7 @@ SCENES: tuple[Scene, ...] = (
         name="43-reply-marker-jumped",
         what="the circle tapped: the first reply at the head of the list, lit, and the circle on to the next",
         act=_act_reply_marker_jump,
+        after=_release_reply_landing_light,
         # The act holds the landing's light where it starts; disabling animations would end it.
         freeze_animations=False,
         profiles=("android-412", "laptop-1280"),
