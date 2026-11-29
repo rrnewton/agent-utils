@@ -388,6 +388,11 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
   let readerHand = false;
   /** Whether the reader's open gesture has scrolled the list yet (a fling under way). */
   let handScrolled = false;
+  /** Whether the open gesture is a scroll key from outside the list (focus on the body), not yet
+   * stamped as the reader's input. Every column's keeper hears that key, and only the list it scrolls
+   * is the reader's, so it stamps at that list's first scroll (`#2545`, two columns); until then this
+   * owner's own write does not end it either, so the key's scroll stays the reader's. */
+  let handUnstamped = false;
   /** Where this owner's last direct write put the list's place, until the next scroll event: that
    * event, standing there within a pixel, is the write's own echo, never the reader's, even with the
    * reader's hand still on the list (a starved device can report the fling's end long after it). */
@@ -405,13 +410,14 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
    * and only the momentum counts: the write's own echo does not (`noteWritten`). */
   function noteOwnWrite(): void {
     ownWriteCount += 1;
-    if (!handScrolled) endHand();
+    if (!handScrolled && !handUnstamped) endHand();
   }
 
   /** The reader's gesture is over: no scroll is theirs until their hand comes back. */
   function endHand(): void {
     readerHand = false;
     handScrolled = false;
+    handUnstamped = false;
   }
 
   /**
@@ -444,8 +450,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
    * the page takes the scroll over, so the reader's gesture ends here and none of that scroll is theirs. */
   function noteOwnGlide(): void {
     noteOwnWrite();
-    readerHand = false;
-    handScrolled = false;
+    endHand();
     echoTop = null;
   }
 
@@ -724,14 +729,22 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     inputPort = area;
     const stamp = () => { userInputAt = Date.now(); readerInputAt = userInputAt; };
     // A hand already on the list keeps what it has scrolled (a drag's next move, a wheel's next notch).
-    const hand = () => { if (!readerHand) handScrolled = false; readerHand = true; stamp(); watchQuiet(); };
-    area.addEventListener("wheel", hand, { passive: true });
+    // A hand on this list itself is the reader's input at once; a scroll key from outside it is stamped
+    // only by the scroll it causes here (`handUnstamped`).
+    const hand = (onList: boolean): void => {
+      if (!readerHand) { handScrolled = false; handUnstamped = !onList; } else if (onList) handUnstamped = false;
+      readerHand = true;
+      if (onList) stamp();
+      watchQuiet();
+    };
+    const onListHand = (): void => hand(true);
+    area.addEventListener("wheel", onListHand, { passive: true });
     // A touch is the reader's input (`#2091`), but only a drag scrolls: a tap opens no hand, so the
     // page's next write is never credited to the reader who tapped a card.
     area.addEventListener("touchstart", stamp, { passive: true });
-    area.addEventListener("touchmove", hand, { passive: true });
+    area.addEventListener("touchmove", onListHand, { passive: true });
     // The scrollbar is the port itself under the pointer; a row, a button or a chip is not.
-    area.addEventListener("pointerdown", (event: Event) => { if (event.target === area) hand(); }, { passive: true });
+    area.addEventListener("pointerdown", (event: Event) => { if (event.target === area) hand(true); }, { passive: true });
     // Keys and the gesture's end are heard on the document, in its capture phase, and taken off when
     // the watch moves to another area. A scroll key reaches the list with focus on the body too (a click
     // on blank page or a header leaves it there): `isReaderScrollKey`. `scrollend` does not bubble, but
@@ -741,7 +754,13 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     portDocListeners = null;
     const doc = area.ownerDocument;
     if (doc && typeof doc.addEventListener === "function") {
-      const keys = (event: Event): void => { if (isReaderScrollKey(event, area)) hand(); };
+      // With focus on the body, the key reaches every column's keeper: it is this list's only if this
+      // list then scrolls.
+      const keys = (event: Event): void => {
+        if (!isReaderScrollKey(event, area)) return;
+        const target = event.target as Node | null;
+        hand(!!target && (target === area || (typeof area.contains === "function" && area.contains(target))));
+      };
       const ended = (event: Event): void => { if (event.target === area) endHand(); };
       doc.addEventListener("keydown", keys, { capture: true });
       doc.addEventListener("scrollend", ended, { capture: true, passive: true });
@@ -761,7 +780,12 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
       trimFloor(area);
       // The reader's own scroll (not a page write) reclaims the held room past the foot
       // (`#2076`): the place is theirs again, room included.
-      if (readerHand && !echo) { handScrolled = true; quietFrames = 0; userInputAt = Date.now(); clearFootRoom(); }
+      if (readerHand && !echo) {
+        handScrolled = true;
+        quietFrames = 0;
+        if (handUnstamped) { handUnstamped = false; stamp(); } else userInputAt = Date.now();
+        clearFootRoom();
+      }
     }, { passive: true });
   }
 
