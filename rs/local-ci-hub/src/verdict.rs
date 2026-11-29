@@ -906,6 +906,13 @@ pub(crate) fn counted(row: &PyValue, policy: &Policy) -> bool {
 /// composition and green-flaky supersede escapes from the latch are
 /// not implemented here (stricter; see the module documentation).
 pub fn assess(rows: &[PyValue], sha: &str, policy: &Policy) -> Assessment {
+    let refs: Vec<&PyValue> = rows.iter().collect();
+    assess_refs(&refs, sha, policy)
+}
+
+/// [`assess`] over borrowed rows, so callers that already hold
+/// references (grouped histories) need not clone row values.
+pub(crate) fn assess_refs(rows: &[&PyValue], sha: &str, policy: &Policy) -> Assessment {
     let mut any_row = false;
     let mut any_failed = false;
     let mut any_qualifying = false;

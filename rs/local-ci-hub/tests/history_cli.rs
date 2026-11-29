@@ -262,20 +262,23 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
         "gate-schema-floors",
         "ledger-freshness",
         "answer-cache",
+        "admission-floor-proofs",
     ] {
         assert!(text.contains(name), "human output names {name}: {text}");
     }
     let out = hub_json(&repo, &["history", "newest-green", "--branch", "main"]);
     assert_eq!(out.status.code(), Some(0));
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json report");
-    assert_eq!(parsed["not_evaluated"].as_array().unwrap().len(), 5);
-    assert!(
-        parsed["not_evaluated"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "tree-match"),
-        "json names not-evaluated items: {parsed}"
+    assert_eq!(
+        parsed["not_evaluated"],
+        serde_json::json!([
+            "tree-match",
+            "gate-schema-floors",
+            "ledger-freshness",
+            "answer-cache",
+            "admission-floor-proofs"
+        ]),
+        "json names every not-evaluated item exactly: {parsed}"
     );
 
     // A window too small to reach any row is NOT-VALIDATED (4),
@@ -339,6 +342,33 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
+    let out = hub_json(&repo, &["history", "first-bad", "--cell", "cell-d"]);
+    assert_eq!(out.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json report");
+    assert_eq!(
+        parsed["not_evaluated"],
+        serde_json::json!([
+            "tree-match",
+            "gate-schema-floors",
+            "ledger-freshness",
+            "answer-cache",
+            "admission-floor-proofs"
+        ]),
+        "first-bad json names every not-evaluated item exactly: {parsed}"
+    );
+    let out = hub(&repo, &["history", "first-bad", "--cell", "cell-d"]);
+    for name in [
+        "tree-match",
+        "gate-schema-floors",
+        "ledger-freshness",
+        "answer-cache",
+        "admission-floor-proofs",
+    ] {
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(name),
+            "first-bad human output names {name}"
+        );
+    }
     let out = hub(&repo, &["history", "first-bad", "--cell", "cell-none"]);
     assert_eq!(
         out.status.code(),

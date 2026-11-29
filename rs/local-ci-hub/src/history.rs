@@ -8,7 +8,9 @@
 //! printed as if it were the whole question.
 
 use crate::pyjson::PyValue;
-use crate::verdict::{assess, counted, disposition, gate_is_red, Disposition, Policy, Verdict};
+use crate::verdict::{
+    assess_refs, counted, disposition, gate_is_red, Disposition, Policy, Verdict,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -74,8 +76,19 @@ fn resolve_branch_ref(repo: &Path, branch_ref: &str) -> Result<String, String> {
         if !output.status.success() {
             return Err("branch ref \"HEAD\" is detached; name a branch instead".to_owned());
         }
-        vec![String::from_utf8_lossy(&output.stdout).trim().to_owned()]
-    } else if branch_ref.starts_with("refs/heads/") || branch_ref.starts_with("refs/remotes/") {
+        let target = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !target.starts_with("refs/heads/") && !target.starts_with("refs/remotes/") {
+            return Err(format!(
+                "branch ref \"HEAD\" points at {target:?}, which is not a branch"
+            ));
+        }
+        vec![target]
+    } else if branch_ref.starts_with("refs/") {
+        if !branch_ref.starts_with("refs/heads/") && !branch_ref.starts_with("refs/remotes/") {
+            return Err(format!(
+                "branch ref {branch_ref:?} is not under refs/heads or refs/remotes"
+            ));
+        }
         vec![branch_ref.to_owned()]
     } else {
         vec![
@@ -83,6 +96,7 @@ fn resolve_branch_ref(repo: &Path, branch_ref: &str) -> Result<String, String> {
             format!("refs/remotes/{branch_ref}"),
         ]
     };
+    let mut resolved: Vec<String> = Vec::new();
     for candidate in candidates {
         let shown = git_output(repo, &["show-ref", "--verify", "--quiet", &candidate])?;
         if !shown.status.success() {
@@ -98,11 +112,44 @@ fn resolve_branch_ref(repo: &Path, branch_ref: &str) -> Result<String, String> {
             ],
         )?;
         if verify.status.success() {
-            return Ok(candidate);
+            resolved.push(candidate);
+        }
+    }
+    match resolved.len() {
+        1 => Ok(resolved.into_iter().next().unwrap_or_default()),
+        0 => Err(format!(
+            "branch ref {branch_ref:?} does not resolve to an existing branch in {}",
+            repo.display()
+        )),
+        _ => Err(format!(
+            "branch ref {branch_ref:?} is ambiguous in {}: it matches {}; use a fully-qualified ref",
+            repo.display(),
+            resolved.join(", ")
+        )),
+    }
+}
+
+/// The source repository's default branch ref: `origin/HEAD`'s
+/// target when present, else this checkout's symbolic `HEAD`,
+/// else a local `main`, then `master`. An undeterminable default
+/// refuses by name instead of silently using some other ref.
+pub fn default_branch_ref(repo: &Path) -> Result<String, String> {
+    for symref in ["refs/remotes/origin/HEAD", "HEAD"] {
+        let output = git_output(repo, &["symbolic-ref", "--quiet", symref])?;
+        if output.status.success() {
+            let target = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if let Ok(canonical) = resolve_branch_ref(repo, &target) {
+                return Ok(canonical);
+            }
+        }
+    }
+    for name in ["main", "master"] {
+        if let Ok(canonical) = resolve_branch_ref(repo, name) {
+            return Ok(canonical);
         }
     }
     Err(format!(
-        "branch ref {branch_ref:?} does not resolve to an existing branch in {}",
+        "could not determine the default branch of {}; pass --branch",
         repo.display()
     ))
 }
@@ -213,11 +260,8 @@ pub fn newest_green(
     let mut failed = 0_usize;
     let mut green: Option<(usize, String)> = None;
     for (index, sha) in history.iter().enumerate() {
-        let commit_rows: Vec<PyValue> = grouped
-            .get(sha.as_str())
-            .map(|items| items.iter().map(|row| (*row).clone()).collect())
-            .unwrap_or_default();
-        let assessment = assess(&commit_rows, sha, policy);
+        let commit_rows: Vec<&PyValue> = grouped.get(sha.as_str()).cloned().unwrap_or_default();
+        let assessment = assess_refs(&commit_rows, sha, policy);
         match assessment.verdict {
             Verdict::Qualified => {
                 recorded += 1;
@@ -270,33 +314,61 @@ enum CellOutcome {
     Fail,
 }
 
-/// Aggregate observable outcomes for `query` over one commit's
-/// rows as an (any pass, any fail) pair. Only rows the qualifying
-/// predicate would count and classify as Qualifying or Failed
-/// bear cell evidence: other repositories' rows, dirty or
-/// unanchored rows, truncated/needs-rerun rows and environment
-/// faults are withheld exactly as `assess` withholds them. A
-/// query matches a gate by its `name` (redness by the predicate's
-/// own `gate_is_red`), or a typed cell by `test`/`name`, or by
-/// the slash-joined identity `[lane/][category/]test[/mode][/backend]`.
-fn cell_outcomes(rows: &[&PyValue], commit: &str, query: &str, policy: &Policy) -> (bool, bool) {
+type OutcomesByIdentity = BTreeMap<String, (bool, bool)>;
+
+/// Which evidence family a first-bad query selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryKind {
+    Any,
+    Gate,
+    Cell,
+}
+
+fn parse_cell_query(query: &str) -> (QueryKind, &str) {
+    if let Some(name) = query.strip_prefix("gate:") {
+        (QueryKind::Gate, name)
+    } else if let Some(name) = query.strip_prefix("cell:") {
+        (QueryKind::Cell, name)
+    } else {
+        (QueryKind::Any, query)
+    }
+}
+
+/// Observable outcomes for `query` over one commit's rows, keyed
+/// by FULL identity (`gate:<name>` or `cell:<joined identity>`)
+/// as (any pass, any fail) pairs: identities are never pooled,
+/// so one mode breaking while another passes cannot read as one
+/// flaky cell. Only rows the qualifying predicate would count
+/// and classify as Qualifying or Failed bear cell evidence:
+/// other repositories' rows, dirty or unanchored rows,
+/// truncated/needs-rerun rows and environment faults are
+/// withheld exactly as `assess` withholds them. Vocabulary is
+/// the predicate's: gates are red by `gate_is_red`; passes are
+/// exactly pass/passed; typed cells add their canonical states
+/// compared-and-matched (pass) and compared-and-diverged (fail).
+fn cell_outcomes_by_identity(
+    rows: &[&PyValue],
+    commit: &str,
+    query: &str,
+    policy: &Policy,
+) -> OutcomesByIdentity {
     fn classify(text: &str) -> Option<CellOutcome> {
         match text.to_ascii_lowercase().as_str() {
-            "pass" | "passed" | "ok" | "success" | "compared-and-matched" | "matched" => {
-                Some(CellOutcome::Pass)
-            }
-            "fail" | "failed" | "failure" | "timeout" | "mismatch" | "mismatched" | "error" => {
-                Some(CellOutcome::Fail)
-            }
+            "pass" | "passed" | "compared-and-matched" => Some(CellOutcome::Pass),
+            "fail" | "failed" | "timeout" | "compared-and-diverged" => Some(CellOutcome::Fail),
             _ => None,
         }
     }
-    let mut any_pass = false;
-    let mut any_fail = false;
-    let mut note = |outcome: Option<CellOutcome>| match outcome {
-        Some(CellOutcome::Pass) => any_pass = true,
-        Some(CellOutcome::Fail) => any_fail = true,
-        None => {}
+    let (kind, query) = parse_cell_query(query);
+    let mut by_identity: OutcomesByIdentity = BTreeMap::new();
+    let mut note = |identity: String, outcome: Option<CellOutcome>| {
+        if let Some(outcome) = outcome {
+            let entry = by_identity.entry(identity).or_default();
+            match outcome {
+                CellOutcome::Pass => entry.0 = true,
+                CellOutcome::Fail => entry.1 = true,
+            }
+        }
     };
     for row in rows {
         if !counted(row, policy)
@@ -307,26 +379,35 @@ fn cell_outcomes(rows: &[&PyValue], commit: &str, query: &str, policy: &Policy) 
         {
             continue;
         }
-        if let Some(PyValue::Array(gates)) = row.get("gates") {
-            for gate in gates {
-                if gate.get("name").and_then(PyValue::as_str) != Some(query) {
-                    continue;
-                }
-                if matches!(gate.get("aborted"), Some(PyValue::Bool(true))) {
-                    continue;
-                }
-                if gate_is_red(gate) {
-                    note(Some(CellOutcome::Fail));
-                    continue;
-                }
-                let text = match gate.get("result") {
-                    Some(value) if value.truthy() => value.as_str().unwrap_or(""),
-                    _ => gate.get("kind").and_then(PyValue::as_str).unwrap_or(""),
-                };
-                if let Some(CellOutcome::Pass) = classify(text) {
-                    note(Some(CellOutcome::Pass));
+        if kind != QueryKind::Cell {
+            if let Some(PyValue::Array(gates)) = row.get("gates") {
+                for gate in gates {
+                    let Some(name) = gate.get("name").and_then(PyValue::as_str) else {
+                        continue;
+                    };
+                    if name != query {
+                        continue;
+                    }
+                    if matches!(gate.get("aborted"), Some(PyValue::Bool(true))) {
+                        continue;
+                    }
+                    let identity = format!("gate:{name}");
+                    if gate_is_red(gate) {
+                        note(identity, Some(CellOutcome::Fail));
+                        continue;
+                    }
+                    let text = match gate.get("result") {
+                        Some(value) if value.truthy() => value.as_str().unwrap_or(""),
+                        _ => gate.get("kind").and_then(PyValue::as_str).unwrap_or(""),
+                    };
+                    if let Some(CellOutcome::Pass) = classify(text) {
+                        note(identity, Some(CellOutcome::Pass));
+                    }
                 }
             }
+        }
+        if kind == QueryKind::Gate {
+            continue;
         }
         let Some(cells) = row
             .get("cell_results")
@@ -345,18 +426,33 @@ fn cell_outcomes(rows: &[&PyValue], commit: &str, query: &str, policy: &Policy) 
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join("/");
-            if field("test") != query && field("name") != query && joined != query {
+            let identity_name = if !joined.is_empty() {
+                joined.as_str()
+            } else {
+                field("name")
+            };
+            if identity_name.is_empty() {
+                continue;
+            }
+            let matches = match kind {
+                QueryKind::Cell => identity_name == query,
+                QueryKind::Any => {
+                    field("test") == query || field("name") == query || identity_name == query
+                }
+                QueryKind::Gate => false,
+            };
+            if !matches {
                 continue;
             }
             for key in ["result", "outcome", "status", "state"] {
                 if let Some(outcome) = cell.get(key).and_then(PyValue::as_str).and_then(classify) {
-                    note(Some(outcome));
+                    note(format!("cell:{identity_name}"), Some(outcome));
                     break;
                 }
             }
         }
     }
-    (any_pass, any_fail)
+    by_identity
 }
 
 /// One first-bad answer for one named cell.
@@ -364,21 +460,38 @@ fn cell_outcomes(rows: &[&PyValue], commit: &str, query: &str, policy: &Policy) 
 pub struct FirstBadReport {
     /// Report schema version (1).
     pub schema_version: u32,
-    /// `FIRST-BAD`, `INDETERMINATE`, `FLAKY`,
+    /// `FIRST-BAD`, `INDETERMINATE`, `FLAKY`, `AMBIGUOUS`,
     /// `FAILURE-WITHOUT-KNOWN-GOOD`, `TIP-GREEN` or `NO-EVIDENCE`.
     pub verdict: &'static str,
-    /// Process exit code: 0, 75, 75, 3, 4 or 4 respectively.
-    /// Here 75 means indeterminate/flaky evidence (rerun to
-    /// localize), reused from the could-not-run class.
+    /// Process exit code: 0, 75, 75, 2, 3, 4 or 4 respectively.
+    /// Here 75 means indeterminate/flaky evidence (rerun a full
+    /// clean validation to localize; a targeted rerun adds no
+    /// counted evidence), reused from the could-not-run class.
     pub exit_code: i32,
     /// Branch ref as queried.
     pub branch: String,
     /// Cell query as given.
     pub query: String,
+    /// Full identities the query matched (`gate:<name>` or
+    /// `cell:<joined identity>`), sorted. More than one is an
+    /// ambiguous query and names no culprit.
+    pub matched_identities: Vec<String>,
     /// Whether the branch tip commit itself has a cell record.
     pub branch_tip_recorded: bool,
-    /// The localized first bad commit (only for `FIRST-BAD`;
-    /// the newer failing endpoint for `INDETERMINATE`/`FLAKY`).
+    /// Branch commits in the window with no observable outcome
+    /// for the selected identity.
+    pub unrecorded_commits_in_window: usize,
+    /// Whether naming this endpoint assumes the break persisted
+    /// across unrecorded commits (a transition window or a gap
+    /// inside the failing segment).
+    pub blame_assumes_persistence_across_gap: bool,
+    /// Operator hint for verdicts whose next step is not obvious
+    /// from the verdict alone.
+    pub hint: Option<&'static str>,
+    /// The localized first bad commit (`FIRST-BAD`), the newer
+    /// failing endpoint (`INDETERMINATE`/`FLAKY`), or the
+    /// earliest recorded failure of the current segment
+    /// (`FAILURE-WITHOUT-KNOWN-GOOD`).
     pub first_bad_sha: Option<String>,
     /// The newest good commit at or before the transition.
     pub last_good_sha: Option<String>,
@@ -426,24 +539,50 @@ pub fn first_bad(
     policy: &Policy,
 ) -> FirstBadReport {
     let grouped = rows_by_commit(rows);
-    // Oldest to newest, one class per recorded commit.
-    let mut timeline: Vec<(String, CellClass)> = Vec::new();
+    // Discover every full identity the query matches first:
+    // pooling two identities would manufacture flaky commits.
+    let mut per_commit: Vec<(String, OutcomesByIdentity)> = Vec::new();
+    let mut matched: Vec<String> = Vec::new();
     for sha in history.iter().rev() {
         let commit_rows: Vec<&PyValue> = grouped.get(sha.as_str()).cloned().unwrap_or_default();
-        let class = match cell_outcomes(&commit_rows, sha, query, policy) {
-            (true, true) => Some(CellClass::Flaky),
-            (true, false) => Some(CellClass::Good),
-            (false, true) => Some(CellClass::Bad),
-            (false, false) => None,
-        };
-        if let Some(class) = class {
-            timeline.push((sha.clone(), class));
+        let by_identity = cell_outcomes_by_identity(&commit_rows, sha, query, policy);
+        for identity in by_identity.keys() {
+            if !matched.contains(identity) {
+                matched.push(identity.clone());
+            }
+        }
+        per_commit.push((sha.clone(), by_identity));
+    }
+    matched.sort();
+    let recorded_any = per_commit
+        .iter()
+        .filter(|(_, by_identity)| !by_identity.is_empty())
+        .count();
+    // Oldest to newest, one class for the selected identity.
+    let mut timeline: Vec<(String, CellClass)> = Vec::new();
+    if matched.len() == 1 {
+        let selected = &matched[0];
+        for (sha, by_identity) in &per_commit {
+            let class = match by_identity.get(selected) {
+                Some((true, true)) => Some(CellClass::Flaky),
+                Some((true, false)) => Some(CellClass::Good),
+                Some((false, true)) => Some(CellClass::Bad),
+                _ => None,
+            };
+            if let Some(class) = class {
+                timeline.push((sha.clone(), class));
+            }
         }
     }
-    let recorded = timeline.len();
+    let recorded = if matched.len() > 1 {
+        recorded_any
+    } else {
+        timeline.len()
+    };
     let tip_recorded = history
         .first()
         .is_some_and(|tip| timeline.iter().any(|(sha, _)| sha == tip));
+    let unrecorded = history.len().saturating_sub(recorded);
     let between_of = |a: &str, b: &str| -> (usize, Option<String>) {
         let ai = history.iter().position(|sha| sha == a).unwrap_or(0);
         let bi = history.iter().position(|sha| sha == b).unwrap_or(0);
@@ -454,23 +593,42 @@ pub fn first_bad(
         (between, probe)
     };
     let base =
-        |verdict, exit_code, first_bad_sha, last_good_sha, between, mixed, probe| FirstBadReport {
-            schema_version: HISTORY_REPORT_SCHEMA,
-            verdict,
-            exit_code,
-            branch: branch.to_owned(),
-            query: query.to_owned(),
-            branch_tip_recorded: tip_recorded,
-            first_bad_sha,
-            last_good_sha,
-            commits_with_cell_record: recorded,
-            commits_between: between,
-            first_bad_commit_has_mixed_outcomes: mixed,
-            bisect_probe: probe,
-            not_evaluated: NEWEST_GREEN_NOT_EVALUATED.to_vec(),
+        |verdict, exit_code, first_bad_sha, last_good_sha, between, mixed, probe, persist, hint| {
+            FirstBadReport {
+                schema_version: HISTORY_REPORT_SCHEMA,
+                verdict,
+                exit_code,
+                branch: branch.to_owned(),
+                query: query.to_owned(),
+                matched_identities: matched.clone(),
+                branch_tip_recorded: tip_recorded,
+                unrecorded_commits_in_window: unrecorded,
+                blame_assumes_persistence_across_gap: persist,
+                hint,
+                first_bad_sha,
+                last_good_sha,
+                commits_with_cell_record: recorded,
+                commits_between: between,
+                first_bad_commit_has_mixed_outcomes: mixed,
+                bisect_probe: probe,
+                not_evaluated: NEWEST_GREEN_NOT_EVALUATED.to_vec(),
+            }
         };
+    if matched.len() > 1 {
+        return base(
+            "AMBIGUOUS",
+            2,
+            None,
+            None,
+            0,
+            false,
+            None,
+            false,
+            Some("refine the query to one full identity (gate:<name> or cell:<joined identity>)"),
+        );
+    }
     if recorded == 0 {
-        return base("NO-EVIDENCE", 4, None, None, 0, false, None);
+        return base("NO-EVIDENCE", 4, None, None, 0, false, None, false, None);
     }
     let last_good_before = |timeline: &[(String, CellClass)], end: usize| {
         timeline[..end]
@@ -479,16 +637,46 @@ pub fn first_bad(
             .find(|(_, class)| *class == CellClass::Good)
             .map(|(sha, _)| sha.clone())
     };
+    let branch_index = |sha: &str| history.iter().position(|item| item == sha).unwrap_or(0);
+    // Whether recorded commits in timeline[from..=to] skip any
+    // branch commit: blaming across that span assumes the break
+    // persisted through the unrecorded commits inside it.
+    let segment_has_gap = |from: usize, to: usize| -> bool {
+        let branch_span = branch_index(&timeline[from].0).abs_diff(branch_index(&timeline[to].0));
+        branch_span > from.abs_diff(to)
+    };
     let (latest_sha, latest_class) = timeline[timeline.len() - 1].clone();
     match latest_class {
-        CellClass::Good => base("TIP-GREEN", 4, None, Some(latest_sha), 0, false, None),
+        CellClass::Good => base(
+            "TIP-GREEN",
+            4,
+            None,
+            Some(latest_sha.clone()),
+            0,
+            false,
+            None,
+            false,
+            None,
+        ),
         CellClass::Flaky => {
             let good = last_good_before(&timeline, timeline.len() - 1);
-            let (between, probe) = good
+            let (between, _) = good
                 .as_deref()
                 .map(|good| between_of(good, &latest_sha))
                 .unwrap_or((0, None));
-            base("FLAKY", 75, Some(latest_sha), good, between, true, probe)
+            base(
+                "FLAKY",
+                75,
+                Some(latest_sha.clone()),
+                good,
+                between,
+                true,
+                // The useful probe is the flaky commit itself:
+                // rerun it (full clean) before bisecting past it.
+                Some(latest_sha),
+                between > 0,
+                Some("rerun the flaky commit with a full clean validation"),
+            )
         }
         CellClass::Bad => {
             // Walk back over the current failing segment only:
@@ -500,13 +688,25 @@ pub fn first_bad(
             if start > 0 && timeline[start - 1].1 == CellClass::Flaky {
                 let flaky_sha = timeline[start - 1].0.clone();
                 let good = last_good_before(&timeline, start - 1);
-                let (between, probe) = good
+                let (between, _) = good
                     .as_deref()
                     .map(|good| between_of(good, &flaky_sha))
                     .unwrap_or((0, None));
-                return base("FLAKY", 75, Some(flaky_sha), good, between, true, probe);
+                let persist = between > 0 || segment_has_gap(start - 1, timeline.len() - 1);
+                return base(
+                    "FLAKY",
+                    75,
+                    Some(flaky_sha.clone()),
+                    good,
+                    between,
+                    true,
+                    Some(flaky_sha),
+                    persist,
+                    Some("rerun the flaky commit with a full clean validation"),
+                );
             }
             let bad_sha = timeline[start].0.clone();
+            let segment_gap = segment_has_gap(start, timeline.len() - 1);
             let Some(good_sha) = last_good_before(&timeline, start) else {
                 return base(
                     "FAILURE-WITHOUT-KNOWN-GOOD",
@@ -516,6 +716,8 @@ pub fn first_bad(
                     0,
                     false,
                     None,
+                    segment_gap,
+                    Some("window may be too small; widen --max-commits"),
                 );
             };
             let (between, probe) = between_of(&good_sha, &bad_sha);
@@ -528,6 +730,8 @@ pub fn first_bad(
                     0,
                     false,
                     None,
+                    segment_gap,
+                    None,
                 )
             } else {
                 base(
@@ -538,6 +742,8 @@ pub fn first_bad(
                     between,
                     false,
                     probe,
+                    true,
+                    Some("run a full clean validation at the bisect probe"),
                 )
             }
         }
@@ -767,6 +973,137 @@ mod tests {
         let report = first_bad(&rows, &history(), "main", "cell-a", &Policy::default());
         assert_eq!(report.verdict, "TIP-GREEN");
         assert_eq!(report.commits_with_cell_record, 1);
+    }
+
+    #[test]
+    fn first_bad_never_pools_distinct_cell_identities() {
+        // Same test name, two modes: A breaks at sha(2) and stays
+        // broken, B keeps passing. Pooling by test name would
+        // read every later commit as pass+fail (FLAKY); grouped
+        // by full identity the bare query is ambiguous instead.
+        let two_cells = |commit: &str, result: &str, a: &str, b: &str| {
+            let mut value = row(commit, result);
+            if let V::Object(pairs) = &mut value {
+                pairs.push((
+                    "cell_results".to_owned(),
+                    V::Object(vec![(
+                        "cells".to_owned(),
+                        V::Array(vec![
+                            V::Object(vec![
+                                ("lane".to_owned(), s("lane")),
+                                ("category".to_owned(), s("cat")),
+                                ("test".to_owned(), s("cell-a")),
+                                ("mode".to_owned(), s("mode-a")),
+                                ("backend".to_owned(), s("backend")),
+                                ("state".to_owned(), s(a)),
+                            ]),
+                            V::Object(vec![
+                                ("lane".to_owned(), s("lane")),
+                                ("category".to_owned(), s("cat")),
+                                ("test".to_owned(), s("cell-a")),
+                                ("mode".to_owned(), s("mode-b")),
+                                ("backend".to_owned(), s("backend")),
+                                ("state".to_owned(), s(b)),
+                            ]),
+                        ]),
+                    )]),
+                ));
+            }
+            value
+        };
+        let rows = vec![
+            two_cells(
+                &sha(1),
+                "pass",
+                "compared-and-matched",
+                "compared-and-matched",
+            ),
+            two_cells(
+                &sha(2),
+                "pass",
+                "compared-and-diverged",
+                "compared-and-matched",
+            ),
+        ];
+        let report = first_bad(&rows, &history(), "main", "cell-a", &Policy::default());
+        assert_eq!(report.verdict, "AMBIGUOUS");
+        assert_eq!(report.exit_code(), 2);
+        assert_eq!(report.matched_identities.len(), 2, "{report:?}");
+        assert_eq!(report.first_bad_sha, None);
+        // The full identity for mode-a localizes cleanly.
+        let refined = first_bad(
+            &rows,
+            &history(),
+            "main",
+            "cell:lane/cat/cell-a/mode-a/backend",
+            &Policy::default(),
+        );
+        assert_eq!(refined.verdict, "FIRST-BAD");
+        assert_eq!(refined.first_bad_sha.as_deref(), Some(sha(2).as_str()));
+    }
+
+    #[test]
+    fn branch_resolution_refuses_ambiguity_and_non_branch_heads() {
+        fn git(dir: &std::path::Path, args: &[&str]) {
+            let mut command = Command::new("git");
+            crate::store::clear_git_env(&mut command);
+            let out = command
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!(
+                "local-ci-hub-history-refs-{}",
+                std::process::id()
+                    ^ (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u32)
+                        .unwrap_or(0))
+            ));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "dev", "."]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "seed",
+            ],
+        );
+        git(&repo, &["branch", "main"]);
+        // A detached HEAD still defaults via the local main branch.
+        git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
+        assert_eq!(
+            default_branch_ref(&repo).as_deref(),
+            Ok("refs/heads/main"),
+            "detached HEAD must not become the branch"
+        );
+        // A shorthand present locally and as a remote-tracking ref is ambiguous.
+        git(&repo, &["update-ref", "refs/remotes/main", "HEAD"]);
+        let error = resolve_branch_ref(&repo, "main").unwrap_err();
+        assert!(error.contains("ambiguous"), "{error}");
+        // A symbolic HEAD outside branch namespaces refuses by name.
+        git(&repo, &["tag", "v1"]);
+        git(&repo, &["symbolic-ref", "HEAD", "refs/tags/v1"]);
+        let error = resolve_branch_ref(&repo, "HEAD").unwrap_err();
+        assert!(error.contains("not a branch"), "{error}");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

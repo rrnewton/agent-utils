@@ -236,7 +236,7 @@ enum HistoryAction {
     /// Newest first-parent fully-qualified commit on a branch.
     /// Exit 0 found, 3 recorded but none green, 4 no evidence.
     NewestGreen {
-        /// Branch ref to walk (default: the configured git ref).
+        /// Branch ref to walk (default: the source repo's default branch).
         #[arg(long)]
         branch: Option<String>,
         /// Repository holding the branch history
@@ -255,7 +255,7 @@ enum HistoryAction {
         /// Gate name, cell test/name, or slash-joined cell identity.
         #[arg(long, required = true)]
         cell: String,
-        /// Branch ref to walk (default: the configured git ref).
+        /// Branch ref to walk (default: the source repo's default branch).
         #[arg(long)]
         branch: Option<String>,
         /// Repository holding the branch history
@@ -433,10 +433,23 @@ fn run_history(eff: &Effective, loaded: &Loaded, action: &HistoryAction) -> ! {
             ..
         } => (branch, source_repo, *max_commits),
     };
-    let branch = branch_arg.clone().unwrap_or_else(|| eff.git_ref.clone());
     let source_repo = source_arg
         .clone()
         .unwrap_or_else(|| eff.source_repo.clone());
+    // The branch default is the SOURCE repository's default
+    // branch, never the ledger's read ref: a pinned commit or a
+    // detached ledger HEAD must not silently change (or break)
+    // which branch history answers about.
+    let branch = match branch_arg.clone() {
+        Some(branch) => branch,
+        None => match history::default_branch_ref(&source_repo) {
+            Ok(branch) => branch,
+            Err(error) => {
+                eprintln!("local-ci-hub: {error}");
+                std::process::exit(2);
+            }
+        },
+    };
     let rows = match loaded.index.all_rows() {
         Ok(rows) => rows,
         Err(error) => {
@@ -487,7 +500,7 @@ fn run_history(eff: &Effective, loaded: &Loaded, action: &HistoryAction) -> ! {
                 );
             } else {
                 println!(
-                    "FIRST-BAD {} cell={} first-bad={} last-good={} between={} mixed={} bisect-probe={} not-evaluated: {}",
+                    "FIRST-BAD {} cell={} first-bad={} last-good={} between={} mixed={} bisect-probe={} tip-recorded={} unrecorded={} persists-across-gap={} matched={} hint={} not-evaluated: {}",
                     report.verdict,
                     report.query,
                     dash(&report.first_bad_sha),
@@ -495,6 +508,11 @@ fn run_history(eff: &Effective, loaded: &Loaded, action: &HistoryAction) -> ! {
                     report.commits_between,
                     report.first_bad_commit_has_mixed_outcomes,
                     dash(&report.bisect_probe),
+                    report.branch_tip_recorded,
+                    report.unrecorded_commits_in_window,
+                    report.blame_assumes_persistence_across_gap,
+                    report.matched_identities.join(","),
+                    report.hint.unwrap_or("-"),
                     report.not_evaluated.join(",")
                 );
             }
@@ -532,9 +550,9 @@ fn read_run_entries(dir: &Path) -> Result<Vec<RunEntry>, String> {
     let mut handles: Vec<RunEntry> = Vec::new();
     let mut unreadable: Vec<RunEntry> = Vec::new();
     // A handle is a few hundred bytes; anything larger, linked,
-    // or not a plain file (a FIFO would hang the listing, a
-    // device would exhaust memory) is reported unreadable
-    // without ever being opened.
+    // or not a plain file is reported unreadable. The open below
+    // is no-follow and nonblocking, so a symlink or FIFO swapped
+    // in after listing can neither escape the dir nor hang us.
     const MAX_RUN_HANDLE_BYTES: u64 = 1_048_576;
     for path in paths {
         let file = path
@@ -543,14 +561,37 @@ fn read_run_entries(dir: &Path) -> Result<Vec<RunEntry>, String> {
             .unwrap_or_default();
         let read_capped = || -> Result<String, String> {
             use std::io::Read;
-            let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            // Open first with no-follow/nonblocking flags, then
+            // check the OPEN HANDLE's metadata: a path checked
+            // before open could be swapped for a FIFO or symlink
+            // in between and hang or escape the directory.
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            }
+            let handle = match options.open(&path) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let linked = std::fs::symlink_metadata(&path)
+                        .map(|metadata| !metadata.file_type().is_file())
+                        .unwrap_or(false);
+                    return Err(if linked {
+                        "not a regular file".to_owned()
+                    } else {
+                        error.to_string()
+                    });
+                }
+            };
+            let metadata = handle.metadata().map_err(|e| e.to_string())?;
             if !metadata.file_type().is_file() {
                 return Err("not a regular file".to_owned());
             }
             if metadata.len() > MAX_RUN_HANDLE_BYTES {
                 return Err(format!("handle file exceeds {MAX_RUN_HANDLE_BYTES} bytes"));
             }
-            let handle = std::fs::File::open(&path).map_err(|e| e.to_string())?;
             let mut bytes = Vec::new();
             handle
                 .take(MAX_RUN_HANDLE_BYTES + 1)
@@ -703,6 +744,11 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             }
             match found.into_iter().next() {
                 Some(entry) => {
+                    let unreadable: Vec<serde_json::Value> = entries
+                        .iter()
+                        .filter(|entry| matches!(entry, RunEntry::Unreadable { .. }))
+                        .map(entry_json)
+                        .collect();
                     if cli.json {
                         println!(
                             "{}",
@@ -710,6 +756,7 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                                 "schema_version": 1,
                                 "found": true,
                                 "run": entry_json(entry),
+                                "unreadable": unreadable,
                                 "not_evaluated": ["process-liveness"],
                             })
                         );
@@ -733,6 +780,11 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                             handle.host_limits_path.as_deref().unwrap_or("-"),
                             file,
                         );
+                        for entry in &entries {
+                            if let RunEntry::Unreadable { file, error } = entry {
+                                eprintln!("local-ci-hub: UNREADABLE {file}: {error}");
+                            }
+                        }
                     }
                     std::process::exit(0);
                 }
