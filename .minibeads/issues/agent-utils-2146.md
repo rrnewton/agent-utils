@@ -54,5 +54,4 @@ record completion, and refuses only at the bound with its finish
 journal and batch seal kept for recover; the grouped path matches
 the serial shape; the seal-retire take waits its own bound; and
 every pre-fence lock take of a remove shares one budget counting
-only blocked time. Part 2 (the audit's lock hold) remains open as
-its own commit.
+only blocked time. Part 2 continues as #2541.
