@@ -8,7 +8,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-11-28T18:56:00-05:00
-updated_at: 2026-11-28T18:56:00-05:00
+updated_at: 2026-11-29T04:34:52-05:00
 ---
 
 # Description
@@ -32,3 +32,5 @@ The window behaviour the test is named for (it grows on landings and halves afte
 # Notes
 
 Filed 2026-11-28 at the lead coordinator's request (number allocated by the coordinator, unassigned). Seen in the #2514 gate (row 1795903679487515391-8eb5b34d).
+
+Updated 2026-11-29 by mu-rustflakes: taken with the Design's deterministic option. The `aimd_run` fake validator now begins with a rendezvous: the first two validations to start wait for each other (arrival files under the fixture root, counted by shell glob so a waiter forks nothing but its sleep), so one pair provably overlaps however the host schedules them; once a pair has met, later validations pass straight through. A validation that never meets a peer proceeds after a generous backstop (480 tries, at least 120 s) and the existing `max_concurrent >= 2` assertion remains the verdict, failing only when the run really did serialise everything. The window growth and halving assertions are unchanged. Reproduced before the fix at CPUQuota 25% (host load1 about 134): `assertion failed: r["max_concurrent"] >= 2` at cli_run.rs:906. The companion donor-test timeout seen on the same heads (`a_mid_run_root_donor_job_records_the_base_it_was_planned_on`, a 60 s condition wait at cli_donor.rs) was reproduced the same way and its three condition waits in that test now carry a 600 s hang backstop. Close this issue when the coordinator accepts the change and the gate evidence shows the test green on a hot head.
