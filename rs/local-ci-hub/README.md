@@ -38,6 +38,27 @@ local-ci-hub receipt show HEAD     # the same verdict, explained
 local-ci-hub ledger verdicts       # one JSON verdict per commit
 ```
 
+## History questions and run handles (read-only)
+
+`history newest-green` answers the newest first-parent commit whose
+folded rows qualify (exit 0; 3 when the window has records but no
+green; 4 when it has no evidence). `history first-bad --cell NAME`
+localizes a gate/cell pass-to-fail transition (exit 0), or reports
+an indeterminate window with a bisect probe (75), a failure with
+no known good (3), or no evidence/transition (4). Both name the
+consumer behaviors they do not evaluate — tree matches,
+gate-schema floors, ledger freshness, an answer cache, and
+admission-floor proofs — in text and JSON output, rather than
+silently narrowing the question. Branch history comes from
+`--source-repo` (default: the project root), independent of the
+ledger repository named by `--repo`; nothing is fetched.
+
+`run list` and `run status <run-id>` read retained
+`local-ci-hub/run/v1` handle JSON files from `--runs-dir`
+(default `<state_dir>/runs`). They are read-only and report
+process liveness as `not-evaluated`; starting or stopping runs
+is a later S5 step and is absent, never stubbed.
+
 ## Project configuration (`local-ci-hub.toml`)
 
 The user-facing configuration is the TOML shape the Python edition

@@ -6,8 +6,9 @@
 //! `ledger digest-rows` / `ledger verdicts` expose the folded history.
 //! Every answer names the read authority and cursor it folded. Exit
 //! codes: 0 qualified, 1 not-qualified or refused, 2 no-result or
-//! cannot-tell, 75 could-not-run. Run, publish, health and landing
-//! verbs arrive in later slices and are absent (never stubbed) here.
+//! cannot-tell, 75 could-not-run. History and read-only run listing
+//! are S5 step 1; starting runs arrives in later S5 steps and is
+//! absent (never stubbed) here.
 
 use clap::{Parser, Subcommand};
 use local_ci_hub::deployment::{
@@ -18,9 +19,11 @@ use local_ci_hub::digest::receipt_digest_with;
 use local_ci_hub::event::{check_events, is_fixture_event, union, Refusal};
 use local_ci_hub::expand::{expand_line_with, ExpandConfig, FileEvidence, NoEvidence};
 use local_ci_hub::fold::terminal_row;
+use local_ci_hub::history;
 use local_ci_hub::index::{Cursor, Index};
 use local_ci_hub::project_config::ProjectConfig;
 use local_ci_hub::pyjson::{dumps_sorted, PyValue};
+use local_ci_hub::run_handle::RunHandle;
 use local_ci_hub::store::{GitStore, ReadLimits, Role, Store};
 use local_ci_hub::verdict::{
     assess, is_qualified_measurement, qualified_sort_key, Policy, Verdict,
@@ -109,6 +112,16 @@ enum Command {
     Ledger {
         #[command(subcommand)]
         action: LedgerAction,
+    },
+    /// Branch-history questions (read-only).
+    History {
+        #[command(subcommand)]
+        action: HistoryAction,
+    },
+    /// Run handles (read-only in this slice; starting runs is absent).
+    Run {
+        #[command(subcommand)]
+        action: RunAction,
     },
 }
 
@@ -216,6 +229,60 @@ enum LedgerAction {
     },
 }
 
+#[derive(Subcommand)]
+enum HistoryAction {
+    /// Newest first-parent fully-qualified commit on a branch.
+    /// Exit 0 found, 3 recorded but none green, 4 no evidence.
+    NewestGreen {
+        /// Branch ref to walk (default: the configured git ref).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Repository holding the branch history
+        /// (default: the project root, else `.`).
+        #[arg(long)]
+        source_repo: Option<PathBuf>,
+        /// First-parent window cap (0 = no cap).
+        #[arg(long, default_value_t = 500)]
+        max_commits: usize,
+    },
+    /// First bad commit for one named gate or cell. Exit 0
+    /// localized, 75 indeterminate window, 3 failure without a
+    /// known good, 4 no evidence or no transition.
+    FirstBad {
+        /// Gate name, cell test/name, or slash-joined cell identity.
+        #[arg(long, required = true)]
+        cell: String,
+        /// Branch ref to walk (default: the configured git ref).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Repository holding the branch history
+        /// (default: the project root, else `.`).
+        #[arg(long)]
+        source_repo: Option<PathBuf>,
+        /// First-parent window cap (0 = no cap).
+        #[arg(long, default_value_t = 500)]
+        max_commits: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum RunAction {
+    /// List retained run handles (read-only; liveness is not evaluated).
+    List {
+        /// Run-handles directory (default: `<state_dir>/runs`).
+        #[arg(long)]
+        runs_dir: Option<PathBuf>,
+    },
+    /// Show one run handle by exact run id (read-only).
+    Status {
+        /// Exact run id to show.
+        run_id: String,
+        /// Run-handles directory (default: `<state_dir>/runs`).
+        #[arg(long)]
+        runs_dir: Option<PathBuf>,
+    },
+}
+
 struct Loaded {
     index: Index,
     cursor: Cursor,
@@ -226,6 +293,7 @@ struct Loaded {
 /// deployment config, then project config, then built-in default.
 struct Effective {
     repo: PathBuf,
+    source_repo: PathBuf,
     git_ref: String,
     evidence_root: Option<PathBuf>,
     binding_tree_field: String,
@@ -288,6 +356,13 @@ fn effective(cli: &Cli) -> Result<Effective, String> {
         .or_else(|| config.repo.map(PathBuf::from))
         .or(project_repo)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_REPO));
+    // Branch history lives in the source repository, which is
+    // the project root when a project config was loaded; the
+    // ledger location may be a different checkout entirely.
+    let source_repo = project
+        .as_ref()
+        .map(|project| project.root.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
     let git_ref = cli
         .git_ref
         .clone()
@@ -328,6 +403,7 @@ fn effective(cli: &Cli) -> Result<Effective, String> {
         .or_else(|| config.index.map(PathBuf::from));
     Ok(Effective {
         repo,
+        source_repo,
         git_ref,
         evidence_root,
         binding_tree_field,
@@ -338,6 +414,293 @@ fn effective(cli: &Cli) -> Result<Effective, String> {
         counted_repos,
         json: cli.json,
     })
+}
+
+fn run_history(eff: &Effective, loaded: &Loaded, action: &HistoryAction) -> ! {
+    let (branch_arg, source_arg, max_commits) = match action {
+        HistoryAction::NewestGreen {
+            branch,
+            source_repo,
+            max_commits,
+        }
+        | HistoryAction::FirstBad {
+            branch,
+            source_repo,
+            max_commits,
+            ..
+        } => (branch, source_repo, *max_commits),
+    };
+    let branch = branch_arg.clone().unwrap_or_else(|| eff.git_ref.clone());
+    let source_repo = source_arg
+        .clone()
+        .unwrap_or_else(|| eff.source_repo.clone());
+    let rows = match loaded.index.all_rows() {
+        Ok(rows) => rows,
+        Err(error) => {
+            eprintln!("local-ci-hub: {error}");
+            std::process::exit(2);
+        }
+    };
+    let commits = match history::first_parent_history(&source_repo, &branch, max_commits) {
+        Ok(commits) => commits,
+        Err(error) => {
+            eprintln!("local-ci-hub: {error}");
+            std::process::exit(2);
+        }
+    };
+    fn dash(value: &Option<String>) -> &str {
+        value.as_deref().unwrap_or("-")
+    }
+    match action {
+        HistoryAction::NewestGreen { .. } => {
+            let report = history::newest_green(&rows, &commits, &branch, &policy(eff));
+            if eff.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).expect("report serializes")
+                );
+            } else {
+                println!(
+                    "NEWEST-GREEN {} branch={} tip={} green={} commits-after={} recorded={} full-green={} failed={} not-evaluated: {}",
+                    report.verdict,
+                    report.branch,
+                    dash(&report.branch_tip),
+                    dash(&report.green_sha),
+                    report.commits_after_green.map_or("-".to_owned(), |n| n.to_string()),
+                    report.recorded_commits_in_range,
+                    report.full_green_commits_in_range,
+                    report.failed_commits_in_range,
+                    report.not_evaluated.join(",")
+                );
+            }
+            std::process::exit(report.exit_code());
+        }
+        HistoryAction::FirstBad { cell, .. } => {
+            let report = history::first_bad(&rows, &commits, &branch, cell);
+            if eff.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).expect("report serializes")
+                );
+            } else {
+                println!(
+                    "FIRST-BAD {} cell={} first-bad={} last-good={} between={} mixed={} bisect-probe={} not-evaluated: {}",
+                    report.verdict,
+                    report.query,
+                    dash(&report.first_bad_sha),
+                    dash(&report.last_good_sha),
+                    report.commits_between,
+                    report.first_bad_commit_has_mixed_outcomes,
+                    dash(&report.bisect_probe),
+                    report.not_evaluated.join(",")
+                );
+            }
+            std::process::exit(report.exit_code());
+        }
+    }
+}
+
+enum RunEntry {
+    Handle {
+        file: String,
+        handle: Box<RunHandle>,
+    },
+    Unreadable {
+        file: String,
+        error: String,
+    },
+}
+
+fn read_run_entries(dir: &Path) -> Result<Vec<RunEntry>, String> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let read_dir = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read run-handles directory {}: {e}", dir.display()))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in read_dir {
+        let entry = entry.map_err(|e| format!("cannot list run handles: {e}"))?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut handles: Vec<RunEntry> = Vec::new();
+    let mut unreadable: Vec<RunEntry> = Vec::new();
+    for path in paths {
+        let file = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| {
+                let value: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                if value.get("schema").and_then(serde_json::Value::as_str)
+                    != Some("local-ci-hub/run/v1")
+                {
+                    return Err("unexpected schema (want local-ci-hub/run/v1)".to_owned());
+                }
+                serde_json::from_value::<RunHandle>(value).map_err(|e| e.to_string())
+            });
+        match parsed {
+            Ok(handle) => handles.push(RunEntry::Handle {
+                file,
+                handle: Box::new(handle),
+            }),
+            Err(error) => unreadable.push(RunEntry::Unreadable { file, error }),
+        }
+    }
+    handles.sort_by(|a, b| {
+        let key = |entry: &RunEntry| match entry {
+            RunEntry::Handle { handle, .. } => (handle.started_at.clone(), handle.run_id.clone()),
+            RunEntry::Unreadable { .. } => (None, String::new()),
+        };
+        key(b).cmp(&key(a))
+    });
+    handles.extend(unreadable);
+    Ok(handles)
+}
+
+fn run_run(cli: &Cli, action: &RunAction) -> ! {
+    let explicit = match action {
+        RunAction::List { runs_dir } | RunAction::Status { runs_dir, .. } => runs_dir.clone(),
+    };
+    let runs_dir = match explicit {
+        Some(dir) => dir,
+        None => match load_configs(cli) {
+            Ok((_deployment, project)) => project
+                .unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")))
+                .state_dir
+                .join("runs"),
+            Err(error) => {
+                eprintln!("local-ci-hub: {error}");
+                std::process::exit(2);
+            }
+        },
+    };
+    let entries = match read_run_entries(&runs_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("local-ci-hub: {error}");
+            std::process::exit(2);
+        }
+    };
+    let entry_json = |entry: &RunEntry| match entry {
+        RunEntry::Handle { file, handle } => serde_json::json!({
+            "file": file,
+            "handle": handle,
+            "liveness": "not-evaluated",
+        }),
+        RunEntry::Unreadable { file, error } => serde_json::json!({
+            "file": file,
+            "error": error,
+        }),
+    };
+    match action {
+        RunAction::List { .. } => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema_version": 1,
+                        "runs_dir": runs_dir.display().to_string(),
+                        "runs": entries.iter().map(entry_json).collect::<Vec<_>>(),
+                        "not_evaluated": ["process-liveness"],
+                    })
+                );
+            } else {
+                for entry in &entries {
+                    match entry {
+                        RunEntry::Handle { handle, .. } => println!(
+                            "{} state={} commit={} cell={} started={} outcome={} exit={} cleanup={} liveness=not-evaluated",
+                            handle.run_id,
+                            serde_json::to_value(handle.state)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .unwrap_or_default(),
+                            handle.commit,
+                            if handle.cell.is_empty() { "-" } else { &handle.cell },
+                            handle.started_at.as_deref().unwrap_or("-"),
+                            handle.outcome.as_deref().unwrap_or("-"),
+                            handle.exit_code.map_or("-".to_owned(), |n| n.to_string()),
+                            serde_json::to_value(handle.cleanup)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .unwrap_or_default(),
+                        ),
+                        RunEntry::Unreadable { file, error } => {
+                            println!("UNREADABLE {file}: {error}")
+                        }
+                    }
+                }
+            }
+            std::process::exit(0);
+        }
+        RunAction::Status { run_id, .. } => {
+            let found = entries.iter().find(|entry| {
+                matches!(entry, RunEntry::Handle { handle, .. } if handle.run_id == *run_id)
+            });
+            match found {
+                Some(entry) => {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "schema_version": 1,
+                                "found": true,
+                                "run": entry_json(entry),
+                                "not_evaluated": ["process-liveness"],
+                            })
+                        );
+                    } else if let RunEntry::Handle { file, handle } = entry {
+                        println!(
+                            "{} state={} commit={} cell={} started={} outcome={} exit={} cleanup={} host-limits={} file={} liveness=not-evaluated",
+                            handle.run_id,
+                            serde_json::to_value(handle.state)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .unwrap_or_default(),
+                            handle.commit,
+                            if handle.cell.is_empty() { "-" } else { &handle.cell },
+                            handle.started_at.as_deref().unwrap_or("-"),
+                            handle.outcome.as_deref().unwrap_or("-"),
+                            handle.exit_code.map_or("-".to_owned(), |n| n.to_string()),
+                            serde_json::to_value(handle.cleanup)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .unwrap_or_default(),
+                            handle.host_limits_path.as_deref().unwrap_or("-"),
+                            file,
+                        );
+                    }
+                    std::process::exit(0);
+                }
+                None => {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "schema_version": 1,
+                                "found": false,
+                                "run_id": run_id,
+                                "runs_dir": runs_dir.display().to_string(),
+                                "not_evaluated": ["process-liveness"],
+                            })
+                        );
+                    } else {
+                        eprintln!(
+                            "local-ci-hub: no run handle {run_id} in {}",
+                            runs_dir.display()
+                        );
+                    }
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
 }
 
 fn refusal_exit(refusal: &Refusal) -> ! {
@@ -1055,6 +1418,9 @@ fn main() {
         println!("{QUICKSTART}");
         return;
     }
+    if let Command::Run { action } = command {
+        run_run(&cli, action);
+    }
     let eff = match effective(&cli) {
         Ok(eff) => eff,
         Err(error) => {
@@ -1277,5 +1643,7 @@ fn main() {
         Command::Ledger {
             action: LedgerAction::Publish,
         } => run_publish(&cli),
+        Command::History { action } => run_history(&eff, &loaded, action),
+        Command::Run { action } => run_run(&cli, action),
     }
 }

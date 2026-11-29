@@ -1,0 +1,313 @@
+//! Read-only history and run-handle CLI end to end: exit codes,
+//! the explicit not-evaluated contract, and byte-for-byte proof
+//! that step 1 writes nothing.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn temp_base(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "local-ci-hub-history-{tag}-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn commit_all(dir: &Path, message: &str) -> String {
+    git(dir, &["add", "-A"]);
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+fn event_line(id: &str, commit: &str, result: &str, gates: &[(&str, &str)]) -> String {
+    let gates_json = gates
+        .iter()
+        .map(|(name, outcome)| format!("{{\"name\":\"{name}\",\"result\":\"{outcome}\"}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let passed = if result == "pass" { 10 } else { 9 };
+    let failures = if result == "pass" { 0 } else { 1 };
+    format!(
+        "{{\"event_id\":\"{id}\",\"event_type\":\"run.result\",\"schema\":\"validate-ledger/v1\",\
+\"emitted_at\":\"2026-11-01T00:00:00Z\",\"team\":\"team-a\",\"host\":\"host-1\",\"run_id\":\"run-{id}\",\
+\"producer\":{{\"source\":\"observed\",\"tool\":\"fixture\",\"tool_version\":\"1\"}},\
+\"commit\":\"{commit}\",\"outcome\":\"{result}\",\
+\"legacy_row\":{{\"host\":\"host-1\",\"run_id\":\"run-{id}\",\"commit\":\"{commit}\",\"commit_anchored\":true,\
+\"tree_dirty\":false,\"profile\":\"full\",\"selection_mode\":\"full\",\"result\":\"{result}\",\
+\"failures\":{failures},\"executed_tests\":10,\"passed_tests\":{passed},\"filtered_tests\":0,\"schema_version\":5,\
+\"gates_run\":5,\"gates_expected\":5,\"finished_at\":\"2026-11-01T00:00:00Z\",\
+\"base_sha\":\"{}\",\"base_tree\":\"{}\",\
+\"coverage\":{{\"planned_test_nodes\":10,\"executed_test_nodes\":10,\"zero_executed_nodes\":[],\"absent_nodes\":[]}},\
+\"gates\":[{gates_json}]}}}}",
+        "b".repeat(40),
+        "c".repeat(40)
+    )
+}
+
+fn hub(repo: &Path, extra: &[&str]) -> std::process::Output {
+    let mut args = vec![
+        "--repo".to_owned(),
+        repo.to_string_lossy().into_owned(),
+        "--git-ref".to_owned(),
+        "HEAD".to_owned(),
+    ];
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    // Run from inside the source repository: the default source
+    // for branch history is the project root / cwd, while --repo
+    // still names the ledger read authority explicitly.
+    Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("hub runs")
+}
+
+fn hub_json(repo: &Path, extra: &[&str]) -> std::process::Output {
+    let mut args = vec![
+        "--json".to_owned(),
+        "--repo".to_owned(),
+        repo.to_string_lossy().into_owned(),
+        "--git-ref".to_owned(),
+        "HEAD".to_owned(),
+    ];
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("hub runs")
+}
+
+fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(rel, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    if root.exists() {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
+#[test]
+fn history_and_run_verbs_are_read_only_with_named_exits() {
+    let base = temp_base("e2e");
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main", "."]);
+    let mut commits = Vec::new();
+    for n in 1..=4 {
+        std::fs::write(repo.join("code.txt"), format!("v{n}\n")).unwrap();
+        commits.push(commit_all(&repo, &format!("code {n}")));
+    }
+    let shard_dir = repo.join("ledger/team-a/host-1");
+    std::fs::create_dir_all(&shard_dir).unwrap();
+    let lines = [
+        event_line(
+            "e1",
+            &commits[0],
+            "pass",
+            &[("cell-a", "pass"), ("cell-b", "pass")],
+        ),
+        event_line("e2", &commits[1], "fail", &[("cell-a", "fail")]),
+        event_line(
+            "e3",
+            &commits[2],
+            "pass",
+            &[("cell-a", "pass"), ("cell-b", "fail"), ("cell-c", "fail")],
+        ),
+    ];
+    std::fs::write(
+        shard_dir.join("2026-11.jsonl"),
+        format!("{}\n", lines.join("\n")),
+    )
+    .unwrap();
+    commit_all(&repo, "ledger rows");
+
+    let runs_dir = base.join("runs");
+    std::fs::create_dir_all(&runs_dir).unwrap();
+    std::fs::write(
+        runs_dir.join("run-old.json"),
+        r#"{"schema":"local-ci-hub/run/v1","run_id":"run-old","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cell":"","state":"passed","cleanup":"done","outcome":"pass","exit_code":0,"started_at":"2026-11-01T00:00:00Z","host_limits_path":null}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        runs_dir.join("run-new.json"),
+        r#"{"schema":"local-ci-hub/run/v1","run_id":"run-new","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cell":"full","state":"running","cleanup":"none","outcome":null,"exit_code":null,"started_at":"2026-11-02T00:00:00Z","host_limits_path":"/fixture/host-limits.toml"}"#,
+    )
+    .unwrap();
+    std::fs::write(runs_dir.join("broken.json"), "not json").unwrap();
+
+    let before = snapshot(&base);
+
+    // newest-green: code commit 3, with the ledger commit and
+    // unrecorded commit 4 above it.
+    let out = hub(&repo, &["history", "newest-green", "--branch", "main"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("NEWEST-GREEN GREEN"), "{text}");
+    assert!(text.contains(&commits[2]), "{text}");
+    for name in [
+        "tree-match",
+        "gate-schema-floors",
+        "ledger-freshness",
+        "answer-cache",
+    ] {
+        assert!(text.contains(name), "human output names {name}: {text}");
+    }
+    let out = hub_json(&repo, &["history", "newest-green", "--branch", "main"]);
+    assert_eq!(out.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json report");
+    assert_eq!(parsed["not_evaluated"].as_array().unwrap().len(), 5);
+    assert!(
+        parsed["not_evaluated"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "tree-match"),
+        "json names not-evaluated items: {parsed}"
+    );
+
+    // A window too small to reach any row is NOT-VALIDATED (4),
+    // never a green.
+    let out = hub(
+        &repo,
+        &[
+            "history",
+            "newest-green",
+            "--branch",
+            "main",
+            "--max-commits",
+            "1",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // first-bad: adjacent localization, wide window, missing good,
+    // and no evidence keep their distinct exits.
+    let out = hub(&repo, &["history", "first-bad", "--cell", "cell-a"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("FIRST-BAD FIRST-BAD"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = hub(&repo, &["history", "first-bad", "--cell", "cell-b"]);
+    assert_eq!(
+        out.status.code(),
+        Some(75),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("INDETERMINATE"));
+    let out = hub(&repo, &["history", "first-bad", "--cell", "cell-c"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = hub(&repo, &["history", "first-bad", "--cell", "cell-none"]);
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // run list/status: newest first, unreadable kept visible,
+    // liveness explicitly not evaluated.
+    let runs = runs_dir.to_string_lossy().into_owned();
+    let out = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
+        .args(["run", "list", "--runs-dir", &runs])
+        .output()
+        .expect("hub runs");
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let new_at = text.find("run-new").expect("lists new run");
+    let old_at = text.find("run-old").expect("lists old run");
+    assert!(new_at < old_at, "newest first: {text}");
+    assert!(text.contains("UNREADABLE broken.json"), "{text}");
+    assert!(text.contains("liveness=not-evaluated"), "{text}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
+        .args(["--json", "run", "status", "run-new", "--runs-dir", &runs])
+        .output()
+        .expect("hub runs");
+    assert_eq!(out.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json status");
+    assert_eq!(parsed["found"], true);
+    assert_eq!(parsed["run"]["handle"]["run_id"], "run-new");
+    let out = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
+        .args(["run", "status", "run-missing", "--runs-dir", &runs])
+        .output()
+        .expect("hub runs");
+    assert_eq!(out.status.code(), Some(2));
+
+    // The whole surface is read-only: every byte of the fixture
+    // (repo including .git, and the runs directory) is unchanged.
+    assert_eq!(snapshot(&base), before, "history/run verbs wrote nothing");
+    let _ = std::fs::remove_dir_all(&base);
+}

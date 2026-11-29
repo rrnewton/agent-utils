@@ -17,6 +17,7 @@ pub mod expand;
 pub mod fold;
 pub mod full_cover;
 pub mod green_hours;
+pub mod history;
 pub mod index;
 pub mod project_config;
 pub mod publish;
