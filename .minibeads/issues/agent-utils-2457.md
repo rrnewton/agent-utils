@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-failed-hook-journal-blocks-all-slots: a create whose post-provision hook failed leaves a journal that refuses every mutation of every other slot until recover'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: unassigned
@@ -43,3 +43,11 @@ Code on main (ab345c7c): `_assert_no_journal` in `py/wrkslots/cli.py` refuses wh
 # Notes
 
 Workaround until fixed: `wrkslots recover --coordinator-pid PID --slot SLOT --abort-create`, run under the creating coordinator. #1431 already forgives a failed submodule-init hook on abort. Related: #2145 (heartbeats of other slots refused by a create journal), #2332 (removals blocked by a failed create that created nothing), #1361 (create runs fetch, worktree adds and hooks inside its locked commit), #1700 (dead finish journals scoped to another slot are stepped past), #2017 (per-slot-type hooks). Allocated 2026-11-28 6:43 AM ET by the lead coordinator in its reply to the relay.
+
+## Resolution
+
+Landed on main as 508095c3 (gate on 60140784e green apart from one
+unrelated browser flake, green on its solo rerun). A failed create is
+now slot-scoped in both editions: other slots proceed with a note,
+the failed slot refuses as operator with the abort-create cleanup,
+and status/doctor list it as FAILED-CREATE. No persisted field added.
