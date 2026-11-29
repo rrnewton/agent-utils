@@ -1,12 +1,13 @@
 ---
 title: 'wrkslots-remove-refuses-undeclared-self-contained-nested-repo: remove and retire-pending delete undeclared nested linked worktrees'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-11-28T22:17:18-05:00
-updated_at: 2026-11-28T22:17:18-05:00
+updated_at: 2026-11-29T17:45:10-05:00
+closed_at: 2026-11-29T17:45:10-05:00
 ---
 
 # Description
@@ -36,3 +37,7 @@ The refusal must name the undeclared worktree and the adopt-checkout remedy, mat
 # Notes
 
 Probe evidence (scratch projects at de25c8a5, since deleted): A refused by both commands with the cross-registration message; B and D were removed by both commands (return code 0, slot and linked worktree gone, outside repository left with a stale worktree registration); C was retained on the first attempt with "changed after salvage" and deletes on rerun. This widens the originally reported self-contained case (C) to outside-repository worktrees (B and D), which are deleted on the first attempt.
+
+## Resolution
+
+Landed as f2e428ec on 2026-11-29 (gate 1795984701869352670-246e845a on ee68002b1 plus its exclusive rerun 1795988189882021614-91c968b0; the gate's only reds were untouched known-red/load steps, rerun green). Re-proved on current main before fixing: B and D deleted on both commands; C looped on "changed after salvage" without ever naming the worktree. The fix scans the target slot for linked worktrees (a .git file whose gitdir lives under a worktrees directory), exempting declared checkouts, tolerated paths, submodule-owned gitdirs under modules, and anything inside a configured cache directory, and refuses the first undeclared one by name with case A's adopt-checkout remedy (StateError, refusal class operator). The Rust edition refuses the same shapes explicitly. Deterministic tests cover A-D on remove and retire-pending, a declared nested worktree, and B/C/D in the remove differential. No persisted fields were added.
