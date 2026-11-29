@@ -115,6 +115,11 @@ fn publish_lock_wait_parses_and_zero_refuses() {
     )
     .expect_err("zero lock wait must refuse");
     assert!(zero.contains("publish.lock_wait_seconds"), "{zero}");
+    let huge = DeploymentConfig::from_json(
+        r#"{"publish":{"checkout":"x","identity_name":"bot","identity_email":"bot@example.com","lock_wait_seconds":86401}}"#,
+    )
+    .expect_err("a lock wait past the deployment bound must refuse");
+    assert!(huge.contains("publish.lock_wait_seconds"), "{huge}");
 }
 
 #[test]

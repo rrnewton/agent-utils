@@ -478,7 +478,11 @@ fn checkout_lock(repo: &Path, lock_wait: std::time::Duration) -> PublishResult<C
     // a publisher may legitimately run is a deployment choice;
     // hot-host tests pass a large one rather than production
     // silently inheriting a test-driven default.
-    let deadline = std::time::Instant::now() + lock_wait;
+    let Some(deadline) = std::time::Instant::now().checked_add(lock_wait) else {
+        return Err(refused(
+            "publisher checkout lock wait is too large; spool retained",
+        ));
+    };
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(CheckoutLock { _file: file }),

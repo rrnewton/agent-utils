@@ -52,7 +52,9 @@ pub struct PublishSettings {
     /// Publish attempts (default 5).
     pub attempts: Option<u32>,
     /// Seconds to wait for the publisher checkout flock
-    /// (default 60).
+    /// (default 60, maximum 86400). Older binaries refuse a
+    /// config naming this field at all (unknown fields are
+    /// denied), so omit it in configs shared with them.
     pub lock_wait_seconds: Option<u64>,
     /// Committer/author name (explicit, never inherited).
     pub identity_name: String,
@@ -219,6 +221,11 @@ impl DeploymentConfig {
             if publish.lock_wait_seconds == Some(0) {
                 return Err(
                     "deployment config publish.lock_wait_seconds must be at least 1".to_owned(),
+                );
+            }
+            if publish.lock_wait_seconds.is_some_and(|s| s > 86_400) {
+                return Err(
+                    "deployment config publish.lock_wait_seconds must be at most 86400".to_owned(),
                 );
             }
         }

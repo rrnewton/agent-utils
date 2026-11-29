@@ -1291,3 +1291,23 @@ fn kill_between_push_and_proof_recovers_without_duplicates() {
     assert!(spooled(&spool_dir).expect("spool reads").is_empty());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn huge_lock_wait_refuses_by_name() {
+    let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // A programmatic lock wait that would overflow the deadline
+    // refuses by name (never a panic) and keeps the spool.
+    let (base, _remote, _seed, _checkout, spool_dir, mut config) = publisher_fixture("lockhuge");
+    config.lock_wait = std::time::Duration::MAX;
+    spool_one(&spool_dir, "e1", &"a".repeat(40));
+    let refused = publish(&config).expect_err("overflowing lock wait must refuse");
+    assert!(
+        refused.to_string().contains("lock wait is too large"),
+        "named refusal: {refused}"
+    );
+    assert!(
+        !spooled(&spool_dir).expect("spool reads").is_empty(),
+        "batch stays spooled"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -1775,18 +1775,20 @@ impl WireStore {
             'lines: loop {
                 let mut buf: Vec<u8> = Vec::new();
                 loop {
-                    // Load the cap per chunk, not per line: the
-                    // negotiated value lands while the reader is
-                    // already parked in fill_buf for the first
-                    // post-hello line, and that line must be read
-                    // under the negotiated cap too.
-                    let max_wire_line = reader_cap.load(std::sync::atomic::Ordering::Relaxed);
-                    let cap = usize::try_from(max_wire_line).unwrap_or(usize::MAX);
                     match stdout.fill_buf() {
                         // EOF: deliver any unterminated final line
                         // below; the empty next pass ends the loop.
                         Ok([]) => break,
                         Ok(chunk) => {
+                            // Load the cap here, after fill_buf
+                            // returns: the negotiated value lands
+                            // while the reader is parked in that
+                            // fill_buf for the first post-hello
+                            // chunk, and even that chunk must be
+                            // bounded by the negotiated cap.
+                            let max_wire_line =
+                                reader_cap.load(std::sync::atomic::Ordering::Relaxed);
+                            let cap = usize::try_from(max_wire_line).unwrap_or(usize::MAX);
                             let room = cap.saturating_add(2).saturating_sub(buf.len());
                             match chunk.iter().position(|b| *b == b'\n') {
                                 Some(pos) => {
@@ -2430,7 +2432,10 @@ impl WireStore {
         // No-progress cap: each read_line has its own deadline,
         // so a plugin streaming empty chunks just inside it could
         // otherwise keep this fetch alive forever without ever
-        // delivering a byte.
+        // delivering a byte. A progressing one-byte trickle is
+        // still bounded only by declared_len lines times that
+        // deadline; an overall bound needs a minimum-throughput
+        // term in the wire contract first (#2560).
         const MAX_CONSECUTIVE_EMPTY_FETCH_CHUNKS: usize = 3;
         let mut empty_chunks = 0_usize;
         loop {

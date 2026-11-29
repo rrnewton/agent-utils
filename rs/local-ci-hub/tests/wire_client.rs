@@ -5,6 +5,7 @@
 use local_ci_hub::index::Cursor;
 use local_ci_hub::store::{AckStatus, BatchLine, RefusalClass, Role, Store, WireStore};
 use std::path::PathBuf;
+use std::process::Command;
 
 const PLUGIN: &str = r#"
 import sys, json, hashlib, base64
@@ -160,8 +161,13 @@ if mode == "sleeperpid":
     # cannot, which is exactly what the Drop test proves.
     req = json.loads(sys.stdin.buffer.readline())
     if os.fork() == 0:
-        with open(sys.argv[2], "w") as fh:
+        # Write to a temp name and rename: the pid file must
+        # never be visible empty (the parent below only waits
+        # for existence before answering hello).
+        tmp = f"{sys.argv[2]}.tmp{os.getpid()}"
+        with open(tmp, "w") as fh:
             fh.write(str(os.getpid()))
+        os.rename(tmp, sys.argv[2])
         signal.pause()
         os._exit(0)
     while not os.path.exists(sys.argv[2]):
@@ -289,6 +295,25 @@ fn misbehave_store_arg(mode: &str, extra: Option<&std::path::Path>) -> WireStore
     store
 }
 
+/// Best-effort cleanup for the sleeperpid grandchild if the
+/// Drop test fails: a paused grandchild must never outlive the
+/// test just because the assertion it exists to prove went red.
+struct GrandchildGuard(PathBuf);
+
+impl Drop for GrandchildGuard {
+    fn drop(&mut self) {
+        if let Ok(text) = std::fs::read_to_string(&self.0) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                if pid > 1 {
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status();
+                }
+            }
+        }
+    }
+}
+
 fn assert_poisoned(store: &WireStore) {
     let again = store.wire_head().expect_err("poisoned session refuses");
     assert!(again.message.contains("poisoned"), "{again}");
@@ -397,6 +422,7 @@ fn wire_drop_kills_the_child() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let pid_path = dir.join("pid");
+    let _grandchild_guard = GrandchildGuard(pid_path.clone());
     let store = misbehave_store_arg("sleeperpid", Some(&pid_path));
     let pid: u32 = std::fs::read_to_string(&pid_path)
         .expect("plugin wrote its pid")
@@ -406,7 +432,7 @@ fn wire_drop_kills_the_child() {
     let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
     assert!(
         proc_dir.is_dir(),
-        "grandchild alive while the store lives (pid {pid})"
+        "grandchild pid {pid} must still be alive before Drop"
     );
     let drop_started = std::time::Instant::now();
     drop(store);
@@ -419,7 +445,7 @@ fn wire_drop_kills_the_child() {
     // with the group kill removed this test goes red here.
     assert!(
         drop_started.elapsed() < std::time::Duration::from_secs(60),
-        "Drop returned without waiting out the plugin sleep"
+        "Drop must return without waiting out the plugin sleep"
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while proc_dir.is_dir() && std::time::Instant::now() < deadline {
@@ -427,7 +453,7 @@ fn wire_drop_kills_the_child() {
     }
     assert!(
         !proc_dir.is_dir(),
-        "grandchild killed by Drop's process-group kill"
+        "grandchild pid {pid} still exists after Drop: the process-group kill did not reach it"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
