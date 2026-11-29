@@ -40,16 +40,20 @@ export interface IslandViewDependencies {
   /** Whether a search is open (nothing is let go of while one is: its results are read from what is held). */
   searchOpen(): boolean;
   /**
-   * `#2426` R4: whether the search bar stands over the list. Its filter hides the rows a fill would
-   * bring and shortens the list so every seam is "near": seams do not fill by reaching while it
-   * stands (a tap still fills).
+   * `#2426` R4: whether the search bar stands over the list. Its filter shortens the list so every seam is
+   * "near": seams do not fill by reaching while it stands. A tap still fills: the seam stands during the
+   * search, and `redraw` runs the search's pass on the rows a fill brings, so its filter hides what it hides
+   * (`#2551 search-fill-unfiltered`).
    */
   filtering?(): boolean;
   /** How much one view keeps, or null for no islands (the Threads list, a thread). */
   budget(): IslandBudget | null;
   /** Hold the row being read across `change` with the one scroll owner (`preservingScroll`). */
   holding(change: () => void): void;
-  /** Draw the current view again from the store, patching in place (the seams are put back after it). */
+  /**
+   * Draw the current view again from the store, patching in place (the seams are put back after it), and, where
+   * a search's filter chooses rows, run its pass over what was drawn (`#2551`).
+   */
   redraw(): void;
   /** One id-based read of the current view (`around`), or null when it failed. */
   readAround(id: string, below: number, above: number): Promise<TimelineResponse | null>;

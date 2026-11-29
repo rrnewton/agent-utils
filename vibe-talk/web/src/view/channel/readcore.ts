@@ -565,7 +565,13 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
       return islandBudget((el("scroll-area").clientWidth || 0) < 600);
     },
     holding: (change) => preservingScroll(change),
-    redraw: () => islandRedraw(),
+    // `#2551 search-fill-unfiltered`: a fill (or a break-off) redraws inside `holding`; where a filter chooses rows,
+    // the search's pass over what it brought runs in the same anchored mutation (as `#262` for a step back), so
+    // the rows the filter hides never stand, and `#2502`'s lines and collapse are drawn again.
+    redraw: () => {
+      islandRedraw();
+      if (readRunsSuspended()) applySearch();
+    },
     readAround: async (id, below, above) => {
       const path = `${timelineReader.timelinePath(null, null, "older")}&around=${encodeURIComponent(id)}&below=${below}&above=${above}`;
       try {
