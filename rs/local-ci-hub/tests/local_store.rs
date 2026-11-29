@@ -103,6 +103,11 @@ fn unroutable_events_refuse_by_name() {
         event("e11", "team-a", ".", "2026-11-01T00:00:00Z"),
         event("e12", "team-a", "host-1", "ééééT00:00:00Z"),
         event("e13", "team-a", "host-1", "2026-1x-01T00:00:00Z"),
+        // The batch-name ambiguity and traversal shapes, through
+        // the LocalStore route_of path (not publish route_key).
+        event("e14", "a_", "h", "2026-11-01T00:00:00Z"),
+        event("e15", "a", "_h", "2026-11-01T00:00:00Z"),
+        event("e16", "../escape", "host-1", "2026-11-01T00:00:00Z"),
     ];
     let acks = store.append(&cases).unwrap();
     for ack in &acks {

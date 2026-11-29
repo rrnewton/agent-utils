@@ -153,9 +153,11 @@ limits = {"max_events_per_append": 1000, "max_append_bytes": 67108864,
   "max_object_bytes": 50331648}
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
-if mode == "stopreading":
+if mode in ("stopreading", "sleeperpid"):
     # Answer hello, then never read again: the client's next big
-    # write fills the pipe and must hit its write deadline.
+    # write fills the pipe and must hit its write deadline; for
+    # sleeperpid this also means only a kill (not stdin EOF on
+    # store drop) can end the process.
     req = json.loads(sys.stdin.buffer.readline())
     send({"id": req["id"], "ok": True, "protocol": "ci-hub-store-wire/v1",
           "role": req["role"], "connector": "fixture/1", "limits": limits})
@@ -168,6 +170,45 @@ for raw in sys.stdin:
         use = dict(limits, max_line_bytes=2048) if mode == "bigline" else limits
         send({"id": rid, "ok": True, "protocol": "ci-hub-store-wire/v1",
               "role": req["role"], "connector": "fixture/1", "limits": use})
+    elif mode == "ackmissing" and op == "append":
+        send({"id": rid, "ok": True})
+    elif mode == "ackcount" and op == "append":
+        send({"id": rid, "ok": True, "acks": []})
+    elif mode == "ackid" and op == "append":
+        send({"id": rid, "ok": True, "acks": [
+            {"event_id": "nope", "status": "stored"}]})
+    elif mode == "pagefield" and op == "read_from":
+        send({"id": rid, "ok": True, "events": [
+            {"shard": "ledger/t/h/2026-11.jsonl", "offset": 0}],
+            "next_cursor": {"authority": "wire-1", "head": "h1", "shards": {}}, "more": False})
+    elif mode == "pagemore" and op == "read_from":
+        send({"id": rid, "ok": True, "events": [],
+            "next_cursor": {"authority": "wire-1", "head": "h1", "shards": {}}})
+    elif mode == "nocursor":
+        send({"id": rid, "ok": True})
+    elif mode == "badcursor":
+        send({"id": rid, "ok": True, "cursor": {"authority": "wire-1"}})
+    elif mode == "badutf8":
+        sys.stdout.buffer.write(b"\xff\xfe\n"); sys.stdout.buffer.flush()
+    elif mode.startswith("fetch") and op == "fetch":
+        sha = req["sha256"]
+        if mode == "fetchdeclaredmissing":
+            send({"id": rid, "ok": True, "phase": "begin", "sha256": sha})
+        elif mode == "fetchbadbegin":
+            send({"id": rid, "ok": True, "phase": "chunk", "declared_len": 4, "sha256": sha})
+        elif mode == "fetchdeclaredbig":
+            send({"id": rid, "ok": True, "phase": "begin", "declared_len": 999999, "sha256": sha})
+        elif mode == "fetchphase":
+            send({"id": rid, "ok": True, "phase": "begin", "declared_len": 4, "sha256": sha})
+            send({"id": rid, "phase": "mystery"})
+        elif mode == "fetchmissingdata":
+            send({"id": rid, "ok": True, "phase": "begin", "declared_len": 4, "sha256": sha})
+            send({"id": rid, "phase": "chunk"})
+        elif mode == "fetchempty":
+            send({"id": rid, "ok": True, "phase": "begin", "declared_len": 4, "sha256": sha})
+            for _ in range(10):
+                send({"id": rid, "phase": "chunk", "data_b64": ""})
+            send({"id": rid, "phase": "end", "bytes": 0})
     elif mode == "silent":
         time.sleep(120)
     elif mode == "bigline":
@@ -212,7 +253,16 @@ fn misbehave_store_arg(mode: &str, extra: Option<&std::path::Path>) -> WireStore
     if let Some(extra) = extra {
         argv.push(extra.to_string_lossy().into_owned());
     }
-    WireStore::spawn("wire-1", Role::Record, &argv).expect("hello negotiates")
+    let store = WireStore::spawn("wire-1", Role::Record, &argv).expect("hello negotiates");
+    // The interpreter has the script in memory by now; do not
+    // leak one temp dir per spawned store.
+    let _ = std::fs::remove_dir_all(&dir);
+    store
+}
+
+fn assert_poisoned(store: &WireStore) {
+    let again = store.wire_head().expect_err("poisoned session refuses");
+    assert!(again.message.contains("poisoned"), "{again}");
 }
 
 #[test]
@@ -318,7 +368,7 @@ fn wire_drop_kills_the_child() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let pid_path = dir.join("pid");
-    let store = misbehave_store_arg("okpid", Some(&pid_path));
+    let store = misbehave_store_arg("sleeperpid", Some(&pid_path));
     let pid: u32 = std::fs::read_to_string(&pid_path)
         .expect("plugin wrote its pid")
         .trim()
@@ -327,15 +377,15 @@ fn wire_drop_kills_the_child() {
     let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
     assert!(proc_dir.is_dir(), "plugin alive while the store lives");
     drop(store);
-    let mut gone = false;
-    for _ in 0..100 {
-        if !proc_dir.is_dir() {
-            gone = true;
-            break;
-        }
+    // Condition wait: the plugin sleeps and ignores stdin, so
+    // only Drop's kill can make /proc/<pid> disappear. The
+    // generous deadline is a wedged-process backstop, not a
+    // progress budget for a hot host.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while proc_dir.is_dir() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(gone, "plugin killed on Drop");
+    assert!(!proc_dir.is_dir(), "plugin killed on Drop");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -370,6 +420,28 @@ for raw in sys.stdin:
         send({"id": rid, "ok": True,
               "cursor": {"authority": "wire-1", "head": "h1", "shards": {}}})
 "#;
+
+fn strict_store(bound: usize) -> WireStore {
+    let dir = std::env::temp_dir().join(format!(
+        "local-ci-hub-wire-strict-{}",
+        std::process::id()
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(0))
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("plugin.py");
+    std::fs::write(&path, PLUGIN_STRICT).unwrap();
+    let argv = vec![
+        "python3".to_owned(),
+        path.to_string_lossy().into_owned(),
+        bound.to_string(),
+    ];
+    let store = WireStore::spawn("wire-1", Role::Record, &argv).expect("hello negotiates");
+    let _ = std::fs::remove_dir_all(&dir);
+    store
+}
 
 #[test]
 fn wire_split_counts_the_event_id_and_wrapper() {
@@ -425,23 +497,7 @@ fn wire_split_counts_the_event_id_and_wrapper() {
         "precondition: a two-event chunk fits"
     );
 
-    let dir = std::env::temp_dir().join(format!(
-        "local-ci-hub-wire-strict-{}",
-        std::process::id()
-            ^ (std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u32)
-                .unwrap_or(0))
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("plugin.py");
-    std::fs::write(&path, PLUGIN_STRICT).unwrap();
-    let argv = vec![
-        "python3".to_owned(),
-        path.to_string_lossy().into_owned(),
-        bound.to_string(),
-    ];
-    let mut store = WireStore::spawn("wire-1", Role::Record, &argv).expect("hello negotiates");
+    let mut store = strict_store(bound);
     assert_eq!(store.limits().max_append_bytes, bound as u64);
     let acks = store
         .append(&batch)
@@ -450,5 +506,104 @@ fn wire_split_counts_the_event_id_and_wrapper() {
         acks.iter().all(|a| a.status == AckStatus::Stored),
         "all stored: {acks:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wire_one_oversized_event_refuses_locally_and_the_rest_send() {
+    // A single event that cannot fit once wrapped (id + request
+    // envelope) refuses by name before anything is sent; the
+    // small event in the same batch is still stored, and no
+    // earlier ack is silently dropped by a mid-batch abort.
+    let mut store = strict_store(500);
+    let batch = vec![
+        BatchLine {
+            event_id: "big".to_owned(),
+            line: format!("{{\"event_id\":\"big\",\"pad\":\"{}\"}}", "x".repeat(600)),
+        },
+        BatchLine {
+            event_id: "small".to_owned(),
+            line: "{\"event_id\":\"small\"}".to_owned(),
+        },
+    ];
+    let acks = store
+        .append(&batch)
+        .expect("batch acks, not a wholesale abort");
+    match &acks[0].status {
+        AckStatus::Refused { class, message } => {
+            assert_eq!(*class, RefusalClass::BadRequest);
+            assert!(
+                message.contains("once wrapped") && message.contains("big"),
+                "named refusal: {message}"
+            );
+        }
+        other => panic!("big event must refuse locally, got {other:?}"),
+    }
+    assert_eq!(acks[1].status, AckStatus::Stored, "rest of the batch sends");
+    // The session is healthy afterwards, not poisoned.
+    assert_eq!(store.wire_head().expect("still usable").head, "h1");
+}
+
+#[test]
+fn wire_protocol_errors_poison_the_session() {
+    for mode in ["ackmissing", "ackcount", "ackid"] {
+        let mut store = misbehave_store(mode);
+        let error = store
+            .append(&lines(&["e1"]))
+            .expect_err("malformed acks must refuse");
+        assert!(error.message.contains("ack"), "{mode}: {error}");
+        assert_poisoned(&store);
+    }
+    let store = misbehave_store("pagefield");
+    let error = store
+        .read_page(
+            &Cursor::new("wire-1", ""),
+            local_ci_hub::store::ReadLimits::default(),
+        )
+        .expect_err("a page event without line must refuse");
+    assert!(error.message.contains("event line missing"), "{error}");
+    assert_poisoned(&store);
+
+    let store = misbehave_store("pagemore");
+    let error = store
+        .read_page(
+            &Cursor::new("wire-1", ""),
+            local_ci_hub::store::ReadLimits::default(),
+        )
+        .expect_err("a page without more must refuse");
+    assert!(error.message.contains("more missing"), "{error}");
+    assert_poisoned(&store);
+
+    let store = misbehave_store("nocursor");
+    let error = store.wire_head().expect_err("missing cursor must refuse");
+    assert!(error.message.contains("cursor missing"), "{error}");
+    assert_poisoned(&store);
+
+    let store = misbehave_store("badcursor");
+    let error = store.wire_head().expect_err("malformed cursor must refuse");
+    assert!(error.message.contains("cursor is malformed"), "{error}");
+    assert_poisoned(&store);
+
+    let store = misbehave_store("badutf8");
+    let error = store.wire_head().expect_err("non-UTF-8 must refuse");
+    assert!(error.message.contains("not UTF-8"), "{error}");
+    assert_poisoned(&store);
+}
+
+#[test]
+fn wire_fetch_protocol_errors_poison_the_session() {
+    for (mode, needle) in [
+        ("fetchdeclaredmissing", "declared_len"),
+        ("fetchdeclaredbig", "declared length"),
+        ("fetchbadbegin", "begin phase"),
+        ("fetchphase", "phase missing or unknown"),
+        ("fetchmissingdata", "data_b64"),
+        ("fetchempty", "no progress"),
+    ] {
+        let store = misbehave_store(mode);
+        let error = store
+            .fetch(&"0".repeat(64), 1024)
+            .expect_err("malformed fetch must refuse");
+        assert!(error.message.contains(needle), "{mode}: {error}");
+        assert_poisoned(&store);
+    }
 }

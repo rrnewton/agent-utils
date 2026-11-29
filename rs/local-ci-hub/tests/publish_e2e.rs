@@ -768,8 +768,14 @@ fn staged_blob_mismatch_refuses_and_unwedges_the_checkout() {
 #[test]
 fn git_env_cannot_redirect_the_publish() {
     let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    // With GIT_DIR pointed elsewhere, the publish must still land
-    // in its own checkout: publish children clear the GIT_* family.
+    // Neither GIT_DIR nor config injection may redirect the
+    // publish: the decoy is a seeded clone of the real remote,
+    // so an inherited url.insteadOf rewrite (via GIT_CONFIG_GLOBAL
+    // or the numbered GIT_CONFIG pairs) would fetch, push, AND
+    // prove ancestry against the decoy while the real remote
+    // stayed empty — a false publication. Publish children clear
+    // the whole GIT_* location/config family, so the push must
+    // land on the real remote and the decoy must gain nothing.
     let base = temp_base("gitenv");
     let _ = std::fs::remove_dir_all(&base);
     let (remote, _seed, producer) = seeded_remote(&base);
@@ -790,14 +796,23 @@ fn git_env_cannot_redirect_the_publish() {
     git(
         &base,
         &[
-            "init",
+            "clone",
             "-q",
             "--bare",
-            "-b",
-            "main",
+            remote.to_str().unwrap(),
             decoy.to_str().unwrap(),
         ],
     );
+    let injected = base.join("injected.gitconfig");
+    std::fs::write(
+        &injected,
+        format!(
+            "[url \"{}\"]\n\tinsteadOf = {}\n",
+            decoy.display(),
+            remote.display()
+        ),
+    )
+    .unwrap();
     let config = PublishConfig {
         repo: checkout.clone(),
         spool_dir: spool_dir.clone(),
@@ -806,26 +821,49 @@ fn git_env_cannot_redirect_the_publish() {
         identity_email: "bot@example.com".into(),
         ..Default::default()
     };
-    // SAFETY: test-process env only, restored immediately after.
-    unsafe {
-        std::env::set_var("GIT_DIR", decoy.to_string_lossy().into_owned());
+    let injections: Vec<(&str, String)> = vec![
+        ("GIT_DIR", decoy.to_string_lossy().into_owned()),
+        ("GIT_CONFIG_GLOBAL", injected.to_string_lossy().into_owned()),
+        ("GIT_CONFIG_SYSTEM", injected.to_string_lossy().into_owned()),
+        ("GIT_CONFIG_COUNT", "1".to_owned()),
+        (
+            "GIT_CONFIG_KEY_0",
+            format!("url.{}.insteadOf", decoy.display()),
+        ),
+        ("GIT_CONFIG_VALUE_0", remote.to_string_lossy().into_owned()),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            format!("'url.{}.insteadOf={}'", decoy.display(), remote.display()),
+        ),
+        ("GIT_SSH_COMMAND", "/bin/false".to_owned()),
+    ];
+    let saved: Vec<(&str, Option<String>)> = injections
+        .iter()
+        .map(|(name, _)| (*name, std::env::var(name).ok()))
+        .collect();
+    // SAFETY: test-process env only, serialized by FIXTURE_LOCK,
+    // every value restored immediately after the publish.
+    for (name, value) in &injections {
+        unsafe { std::env::set_var(name, value) };
     }
     let report = publish(&config);
-    unsafe {
-        std::env::remove_var("GIT_DIR");
+    for (name, old) in &saved {
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        };
     }
-    let report = report.expect("publishes to its own checkout despite GIT_DIR");
+    let report = report.expect("publishes to its own remote despite injected git env");
     assert_eq!(report.published, 1);
-    let decoy_log = Command::new("git")
-        .arg("-C")
-        .arg(&decoy)
-        .args(["log", "--oneline"])
-        .output()
-        .expect("git runs");
+    let (ok, shown) = remote_shard(&remote);
     assert!(
-        !decoy_log.status.success() || decoy_log.stdout.is_empty(),
-        "nothing landed in the decoy"
+        ok && shown.lines().count() == 1,
+        "the event landed on the real remote: {shown}"
     );
+    let (decoy_has, _) = git_once(&decoy, &["show", "main:ledger/team-a/host-1/2026-11.jsonl"]);
+    assert!(!decoy_has, "nothing landed in the decoy");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1023,13 +1061,19 @@ fn spawn_publish_cli(config_path: &Path, shim_dir: Option<&Path>) -> std::proces
 }
 
 fn wait_for_marker(path: &Path, what: &str) {
-    for _ in 0..600 {
-        if path.is_file() {
-            return;
-        }
+    // Wait on the condition (the shim proves the publish reached
+    // the step), not on a progress budget: on a hot host the CLI
+    // and its git children can take minutes to get there. The
+    // generous deadline only distinguishes wedged from slow.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while !path.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what} at {}",
+            path.display()
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    panic!("timed out waiting for {what} at {}", path.display());
 }
 
 fn kill_process_group(child: &mut std::process::Child) {

@@ -74,18 +74,37 @@ pub fn event_id_key(event: &RawEvent) -> PublishResult<String> {
     }
 }
 
+/// Whether one path component (team/host) is usable for shard
+/// routing and spool batch names. A leading or trailing `_` is
+/// refused as well as `__`: batch names join components with
+/// `__`, so `a_` + `h` would write `a___h__...`, which a reader
+/// splitting on `__` mis-parses as team `a`, host `_h` — the
+/// wrong shard. Refusing edge underscores makes the encoding
+/// unambiguous.
+pub(crate) fn valid_route_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains(['/', '\\'])
+        && !value.contains("__")
+        && !value.starts_with('_')
+        && !value.ends_with('_')
+        && value != ".."
+        && value != "."
+}
+
+/// Whether `value` is exactly a `YYYY-MM` month.
+pub(crate) fn valid_month(value: &str) -> bool {
+    value.len() == 7
+        && value.as_bytes()[4] == b'-'
+        && value
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 4 || b.is_ascii_digit())
+}
+
 /// Validate one path component (team/host) for shard routing.
 fn route_component(event: &RawEvent, key: &str) -> PublishResult<String> {
     match event.get_str(key) {
-        Some(value)
-            if !value.is_empty()
-                && !value.contains(['/', '\\'])
-                && !value.contains("__")
-                && value != ".."
-                && value != "." =>
-        {
-            Ok(value.to_owned())
-        }
+        Some(value) if valid_route_component(value) => Ok(value.to_owned()),
         _ => Err(refused(format!(
             "event has no usable {key} for shard routing; spool retained"
         ))),
@@ -99,13 +118,7 @@ pub fn route_key(event: &RawEvent) -> PublishResult<GroupKey> {
     let team = route_component(event, "team")?;
     let host = route_component(event, "host")?;
     let emitted = event.get_str("emitted_at").unwrap_or("");
-    let month = emitted.get(..7).filter(|m| {
-        m.len() == 7
-            && m.as_bytes()[4] == b'-'
-            && m.bytes()
-                .enumerate()
-                .all(|(i, b)| i == 4 || b.is_ascii_digit())
-    });
+    let month = emitted.get(..7).filter(|m| valid_month(m));
     match month {
         Some(month) => Ok((team, host, month.to_owned())),
         None => Err(refused(
@@ -203,7 +216,17 @@ fn snapshot_dir(dir: &Path) -> PublishResult<SpoolSnapshot> {
             .unwrap_or_default();
         let stem = name.strip_suffix(".jsonl").unwrap_or(&name);
         let parts: Vec<&str> = stem.split("__").collect();
-        if parts.len() != 4 && parts.len() != 3 {
+        // Validate the parsed key with the same rules spool()
+        // writes under: a name whose components could only have
+        // come from an ambiguous join (for example `a___h__...`,
+        // which splits to team `a`, host `_h`) refuses here
+        // instead of routing its events to the wrong shard.
+        if (parts.len() != 4 && parts.len() != 3)
+            || !valid_route_component(parts[0])
+            || !valid_route_component(parts[1])
+            || !valid_month(parts[2])
+            || (parts.len() == 4 && (parts[3].is_empty() || parts[3].contains(['/', '\\'])))
+        {
             return Err(refused(format!("unrecognised spool batch name: {name}")));
         }
         let key = (
@@ -449,7 +472,12 @@ fn checkout_lock(repo: &Path) -> PublishResult<CheckoutLock> {
         .truncate(false)
         .open(&path)
         .map_err(|e| unavailable(format!("publisher lock unusable: {e}")))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // Backstop only, not a progress budget: a live holder is
+    // doing real publish work (a dead holder's flock is released
+    // by the kernel), and on a hot host that work can take
+    // minutes. Ten minutes distinguishes wedged from merely slow
+    // without flaking same-checkout publishers under load.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(CheckoutLock { _file: file }),
@@ -1202,6 +1230,20 @@ fn reap_retained(
 mod tests {
     use super::*;
 
+    // process::id() alone collides across the PID namespaces of
+    // concurrent gate boxes sharing /tmp; add nanosecond entropy
+    // like the integration fixtures do.
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "local-ci-hub-{tag}-{}",
+            std::process::id()
+                ^ (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u32)
+                    .unwrap_or(0))
+        ))
+    }
+
     fn event(id: &str, emitted: &str) -> RawEvent {
         let line = format!(
             "{{\"event_id\":\"{id}\",\"event_type\":\"run.result\",\"schema\":\"validate-ledger/v1\",\
@@ -1224,8 +1266,7 @@ mod tests {
 
     #[test]
     fn non_string_event_id_refuses_before_any_write() {
-        let dir =
-            std::env::temp_dir().join(format!("local-ci-hub-spool-id-{}", std::process::id()));
+        let dir = temp_dir("spool-id");
         let _ = std::fs::remove_dir_all(&dir);
         // Build the numeric-id event by mutation so the refusal
         // under test is spool's, whatever the envelope parser does
@@ -1279,7 +1320,7 @@ mod tests {
 
     #[test]
     fn route_refuses_traversal_and_missing_month() {
-        let dir = std::env::temp_dir().join(format!("local-ci-hub-route-{}", std::process::id()));
+        let dir = temp_dir("route");
         let _ = std::fs::remove_dir_all(&dir);
         let mut traversal = event("e1", "2026-11-01T00:00:00Z");
         if let crate::pyjson::PyValue::Object(pairs) = &mut traversal.value {
@@ -1307,12 +1348,60 @@ mod tests {
             }
         }
         assert!(route_key(&underscored).is_err());
+        // Edge underscores are ambiguous in the __-joined batch
+        // name even without a literal "__": team "a_" + host "h"
+        // writes "a___h__...", which splits back as team "a",
+        // host "_h". Every edge placement refuses.
+        let with_field = |key: &str, value: &str| {
+            let mut ev = event("e4", "2026-11-01T00:00:00Z");
+            if let crate::pyjson::PyValue::Object(pairs) = &mut ev.value {
+                for (k, v) in pairs.iter_mut() {
+                    if k == key {
+                        *v = crate::pyjson::PyValue::Str(value.into());
+                    }
+                }
+            }
+            ev
+        };
+        for (key, value) in [
+            ("team", "a_"),
+            ("team", "_a"),
+            ("host", "_h"),
+            ("host", "h_"),
+        ] {
+            assert!(
+                route_key(&with_field(key, value)).is_err(),
+                "{key}={value:?} must refuse"
+            );
+        }
+        assert!(!dir.exists(), "nothing was written for any refused route");
+    }
+
+    #[test]
+    fn snapshot_refuses_an_ambiguous_batch_name() {
+        // A pre-existing batch literally named for team "a_",
+        // host "h" must refuse by name instead of being read back
+        // as team "a", host "_h" and routed to the wrong shard.
+        let dir = temp_dir("ambig");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stored = event("e1", "2026-11-01T00:00:00Z");
+        std::fs::write(
+            dir.join("a___h__2026-11__batch.jsonl"),
+            format!("{}\n", canonical_line_text(&stored.value)),
+        )
+        .unwrap();
+        let refused = spooled(&dir).expect_err("ambiguous batch name must refuse");
+        assert!(
+            refused.message.contains("unrecognised spool batch name"),
+            "{refused}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn spool_mixed_groups_split_per_event() {
-        let dir =
-            std::env::temp_dir().join(format!("local-ci-hub-spool-mixed-{}", std::process::id()));
+        let dir = temp_dir("spool-mixed");
         let _ = std::fs::remove_dir_all(&dir);
         let november = event("e1", "2026-11-01T00:00:00Z");
         let december = event("e2", "2026-12-01T00:00:00Z");
@@ -1325,7 +1414,7 @@ mod tests {
 
     #[test]
     fn spool_round_trips_and_groups() {
-        let dir = std::env::temp_dir().join(format!("local-ci-hub-spool-{}", std::process::id()));
+        let dir = temp_dir("spool");
         let _ = std::fs::remove_dir_all(&dir);
         let events = vec![
             event("e1", "2026-11-01T00:00:00Z"),
