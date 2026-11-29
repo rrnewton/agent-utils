@@ -74,6 +74,18 @@ case "$TOY_MODE" in
     printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
     sleep 6
     exit 0 ;;
+  block)
+    printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
+    while [ ! -f "$TOY_RELEASE" ]; do sleep 0.05; done
+    exit 0 ;;
+  grandchild)
+    sh -c 'echo $$ > "$1"; sleep 60' sh "$TOY_GPID" &
+    sleep 60
+    exit 0 ;;
+  noresult)
+    exit 0 ;;
+  selfkill)
+    kill -KILL $$ ;;
   *)
     printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
     exit 0 ;;
@@ -133,12 +145,25 @@ fn fixture(tag: &str) -> Fixture {
 }
 
 fn write_config(path: &Path, ledger: &Path, state: &Path, slots: u32, disk_floor: u64) {
+    write_config_full(path, ledger, state, slots, disk_floor, 0, "main");
+}
+
+fn write_config_full(
+    path: &Path,
+    ledger: &Path,
+    state: &Path,
+    slots: u32,
+    disk_floor: u64,
+    deadline: u64,
+    branch: &str,
+) {
     std::fs::write(
         path,
         format!(
             "[project]\nname = \"toy\"\nrepo = \"toy\"\n\
              [validate]\ncommand = [\"sh\", \"validate.sh\"]\nadmission_slots = {slots}\n\
-             branch = \"main\"\nfetch_floor = false\ndisk_floor_bytes = {disk_floor}\n\
+             branch = \"{branch}\"\nfetch_floor = false\ndisk_floor_bytes = {disk_floor}\n\
+             child_deadline_seconds = {deadline}\n\
              [ledger]\nteam = \"team-a\"\nproducer = \"toy-producer\"\n\
              [ledger.location]\npath = \"{}\"\n\
              [land]\nstate_dir = \"{}\"\n",
@@ -150,10 +175,17 @@ fn write_config(path: &Path, ledger: &Path, state: &Path, slots: u32, disk_floor
 }
 
 fn hub(fx: &Fixture, mode: &str, extra: &[&str]) -> Output {
+    hub_env(fx, mode, &[], extra)
+}
+
+fn hub_env(fx: &Fixture, mode: &str, env: &[(&str, &str)], extra: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
     local_ci_hub::store::clear_git_env(&mut command);
+    command.env("TOY_MODE", mode);
+    for (key, value) in env {
+        command.env(key, value);
+    }
     command
-        .env("TOY_MODE", mode)
         .arg("--config")
         .arg(&fx.config)
         .arg("--repo")
@@ -416,6 +448,10 @@ fn dirty_and_drifted_checkouts_never_qualify() {
 fn slot_cap_refuses_a_second_concurrent_start() {
     let fx = fixture("slots");
     write_config(&fx.config, &fx.ledger, &fx.state, 1, 0);
+    // The first validator blocks on a release file this test
+    // controls, never on a fixed sleep (rule 346).
+    let release = fx.base.join("release");
+    let release_arg = release.to_string_lossy().into_owned();
     let src_arg = fx.src.to_string_lossy().into_owned();
     let ledger_arg = fx.ledger.to_string_lossy().into_owned();
     let config_arg = fx.config.to_string_lossy().into_owned();
@@ -424,7 +460,8 @@ fn slot_cap_refuses_a_second_concurrent_start() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
         local_ci_hub::store::clear_git_env(&mut command);
         command
-            .env("TOY_MODE", "sleep")
+            .env("TOY_MODE", "block")
+            .env("TOY_RELEASE", &release_arg)
             .args([
                 "--config",
                 &config_arg,
@@ -444,8 +481,8 @@ fn slot_cap_refuses_a_second_concurrent_start() {
     });
     // Condition wait: the first run's journaled sidecar proves it
     // was admitted and holds its slot (generous backstop only).
-    let sidecar = fx.state.join("runs/run-first.engine.json");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let sidecar = fx.state.join("runs-engine/run-first.json");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
     while !sidecar.exists() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -474,6 +511,27 @@ fn slot_cap_refuses_a_second_concurrent_start() {
         stdout(&second)
     );
     assert!(handle_text(&fx, "run-second").contains("\"state\": \"refused\""));
+    // Reusing the LIVE run's id refuses without touching it.
+    let dupe = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-first",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(dupe.status.code(), Some(2), "{}", stdout(&dupe));
+    assert!(
+        handle_text(&fx, "run-first").contains("\"state\": \"running\""),
+        "live handle untouched"
+    );
+    std::fs::write(&release, "go\n").expect("release file");
     let first_out = first.join().expect("first thread");
     assert_eq!(first_out.status.code(), Some(0), "{}", stdout(&first_out));
     assert_eq!(
@@ -481,5 +539,187 @@ fn slot_cap_refuses_a_second_concurrent_start() {
         1,
         "only the admitted run wrote a row"
     );
+    // Reuse after finish also refuses, first handle intact.
+    let again = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-first",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(again.status.code(), Some(2), "{}", stdout(&again));
+    assert!(handle_text(&fx, "run-first").contains("\"state\": \"passed\""));
+    assert_eq!(shard_lines(&fx).len(), 1, "reuse wrote no second row");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn validator_without_result_file_inherits_no_counts() {
+    let fx = fixture("noresult");
+    // A stale result file left under this run id must be deleted
+    // before spawning, never inherited as this run's counts.
+    let stale_dir = fx.state.join("run-results");
+    std::fs::create_dir_all(&stale_dir).expect("results dir");
+    std::fs::write(
+        stale_dir.join("run-noresult.result.json"),
+        r#"{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}"#,
+    )
+    .expect("stale result file");
+    let out = hub(
+        &fx,
+        "noresult",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-noresult",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let lines = shard_lines(&fx);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        !lines[0].contains("executed_tests"),
+        "counts never invented or inherited: {}",
+        lines[0]
+    );
+    commit_all(&fx.ledger, "rows");
+    let verify = hub(&fx, "pass", &["receipt", "verify", &fx.c2]);
+    assert_eq!(verify.status.code(), Some(1), "{}", stdout(&verify));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn deadline_kills_the_whole_group_and_signaled_is_could_not_run() {
+    let fx = fixture("deadline");
+    write_config_full(&fx.config, &fx.ledger, &fx.state, 2, 0, 1, "main");
+    let gpid_file = fx.base.join("gpid");
+    let run_started = std::time::Instant::now();
+    let out = hub_env(
+        &fx,
+        "grandchild",
+        &[("TOY_GPID", gpid_file.to_str().expect("utf8"))],
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-deadline",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    // The validator and its grandchild both sleep 60 s; the hub
+    // returning far inside that proves the deadline KILLED the
+    // group rather than outwaiting it (a no-kill build returns
+    // only after ~60 s and fails here, however loaded the host).
+    assert!(
+        run_started.elapsed() < std::time::Duration::from_secs(45),
+        "hub took {:?}: deadline did not kill the group",
+        run_started.elapsed()
+    );
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("validator-deadline-exceeded"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(shard_lines(&fx).is_empty(), "deadline writes no row");
+    assert!(
+        !fx.state.join("run-checkouts/run-deadline").exists(),
+        "checkout retired after the kill"
+    );
+    // The grandchild is really dead (condition + backstop). If
+    // it survived, kill the orphan ourselves so a red run
+    // leaves nothing behind.
+    let gpid: i32 = std::fs::read_to_string(&gpid_file)
+        .expect("grandchild announced itself")
+        .trim()
+        .parse()
+        .expect("numeric grandchild pid");
+    let proc = PathBuf::from(format!("/proc/{gpid}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while proc.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if proc.exists() {
+        unsafe { libc::kill(gpid, libc::SIGKILL) };
+        panic!("grandchild {gpid} survived the deadline kill");
+    }
+    // A validator killed by a signal is could-not-run, no row.
+    write_config_full(&fx.config, &fx.ledger, &fx.state, 2, 0, 0, "main");
+    let out = hub(
+        &fx,
+        "selfkill",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-signaled",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("validator-signaled"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(shard_lines(&fx).is_empty(), "signaled writes no row");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn rev_syntax_branch_and_dotted_run_id_refuse() {
+    let fx = fixture("badbranch");
+    write_config_full(&fx.config, &fx.ledger, &fx.state, 2, 0, 0, "main~5");
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-tilde",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(shard_lines(&fx).is_empty());
+    write_config(&fx.config, &fx.ledger, &fx.state, 2, 0);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run.engine",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(shard_lines(&fx).is_empty());
     let _ = std::fs::remove_dir_all(&fx.base);
 }

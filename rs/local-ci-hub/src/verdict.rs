@@ -636,17 +636,32 @@ pub fn admission_floor_refusal(row: &PyValue) -> Option<String> {
         if hex40("target_sha")? != str_of(row, "commit").unwrap_or("") {
             return Err("admission-floor-target-sha-unbound".to_owned());
         }
-        hex40("target_tree")?;
+        // The evidence must agree with the row's own tree and base
+        // fields whenever the row carries them as strings: an
+        // evidence block pasted onto a foreign row refuses.
+        let target_tree = hex40("target_tree")?;
+        if matches!(str_of(row, "tree"), Some(tree) if tree != target_tree) {
+            return Err("admission-floor-target-tree-unbound".to_owned());
+        }
         let floor_sha = hex40("floor_sha")?;
-        hex40("floor_tree")?;
+        if matches!(str_of(row, "base_sha"), Some(base) if base != floor_sha) {
+            return Err("admission-floor-floor-sha-unbound".to_owned());
+        }
+        let floor_tree = hex40("floor_tree")?;
+        if matches!(str_of(row, "base_tree"), Some(base) if base != floor_tree) {
+            return Err("admission-floor-floor-tree-unbound".to_owned());
+        }
         if hex40("observed_main_sha")? != floor_sha {
             return Err("admission-floor-observed-main-sha-unbound".to_owned());
         }
         if !crate::event::is_rfc3339_utc(field("observed_at")?) {
             return Err("admission-floor-observed-at-invalid".to_owned());
         }
-        if field("run_id")? != str_of(row, "run_id").unwrap_or("") {
-            return Err("admission-floor-run-id-unbound".to_owned());
+        // An empty evidence run_id must not "match" a row that
+        // carries no run_id at all: the binding needs a real one.
+        match str_of(row, "run_id") {
+            Some(run_id) if !run_id.is_empty() && run_id == field("run_id")? => {}
+            _ => return Err("admission-floor-run-id-unbound".to_owned()),
         }
         Ok(())
     })();
@@ -1495,6 +1510,40 @@ mod tests {
             admission_floor_refusal(&row).as_deref(),
             Some("admission-floor-run-id-unbound")
         );
+        // An empty evidence run_id must not match a row with none.
+        let row = remove(&row_with_floor(mutated("run_id", s(""))), "run_id");
+        assert_eq!(
+            admission_floor_refusal(&row).as_deref(),
+            Some("admission-floor-run-id-unbound")
+        );
+        // Evidence pasted onto a foreign row refuses on its tree
+        // and base fields whenever the row carries them.
+        let row = set(&row_with_floor(valid_floor_evidence()), "tree", hex40("f"));
+        assert_eq!(
+            admission_floor_refusal(&row).as_deref(),
+            Some("admission-floor-target-tree-unbound")
+        );
+        let row = set(
+            &row_with_floor(valid_floor_evidence()),
+            "base_sha",
+            hex40("f"),
+        );
+        assert_eq!(
+            admission_floor_refusal(&row).as_deref(),
+            Some("admission-floor-floor-sha-unbound")
+        );
+        let row = set(
+            &row_with_floor(valid_floor_evidence()),
+            "base_tree",
+            hex40("f"),
+        );
+        assert_eq!(
+            admission_floor_refusal(&row).as_deref(),
+            Some("admission-floor-floor-tree-unbound")
+        );
+        // A row whose own tree agrees with the evidence qualifies.
+        let row = set(&row_with_floor(valid_floor_evidence()), "tree", hex40("a"));
+        assert_eq!(admission_floor_refusal(&row), None);
     }
 
     #[test]

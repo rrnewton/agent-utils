@@ -126,6 +126,7 @@ fn git(repo: &Path, args: &[&str], lazy_fetch: bool) -> Result<String, String> {
         .arg(repo)
         .arg("--no-replace-objects")
         .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     if !lazy_fetch {
         command.env("GIT_NO_LAZY_FETCH", "1");
@@ -153,6 +154,7 @@ fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
         .arg("--no-replace-objects")
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -173,21 +175,37 @@ fn free_bytes(path: &Path) -> u64 {
     (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64)
 }
 
-/// Directory layout under the configured state root.
+/// Directory layout under the configured state root: handles in
+/// `runs/`, engine-private per-run files in `runs-engine/`,
+/// validator result files in `run-results/` (every growing
+/// per-run collection in its own directory, never beside the
+/// fixed admission lock at the root).
 struct Layout {
     runs: PathBuf,
+    engine: PathBuf,
     checkouts: PathBuf,
     logs: PathBuf,
+    results: PathBuf,
+    admission_lock: PathBuf,
 }
 
 impl Layout {
     fn open(state_dir: &Path) -> Result<Layout, String> {
         let layout = Layout {
             runs: state_dir.join("runs"),
+            engine: state_dir.join("runs-engine"),
             checkouts: state_dir.join("run-checkouts"),
             logs: state_dir.join("run-logs"),
+            results: state_dir.join("run-results"),
+            admission_lock: state_dir.join("admission.lock"),
         };
-        for dir in [&layout.runs, &layout.checkouts, &layout.logs] {
+        for dir in [
+            &layout.runs,
+            &layout.engine,
+            &layout.checkouts,
+            &layout.logs,
+            &layout.results,
+        ] {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
@@ -196,8 +214,10 @@ impl Layout {
 }
 
 /// Write `text` durably at `path` (temp file, fsync, rename).
+/// The temp name carries the writer's pid so two processes can
+/// never share one temp file.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     {
         let mut file =
             File::create(&tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
@@ -214,10 +234,10 @@ fn write_handle(layout: &Layout, handle: &RunHandle) -> Result<(), String> {
     write_atomic(&layout.runs.join(format!("{}.json", handle.run_id)), &text)
 }
 
-/// Persist one engine sidecar under `runs/<run_id>.engine.json`.
+/// Persist one engine sidecar under `runs-engine/<run_id>.json`.
 fn write_sidecar(layout: &Layout, run_id: &str, sidecar: &serde_json::Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(sidecar).map_err(|e| format!("sidecar: {e}"))?;
-    write_atomic(&layout.runs.join(format!("{run_id}.engine.json")), &text)
+    write_atomic(&layout.engine.join(format!("{run_id}.json")), &text)
 }
 
 /// Whether a file lock is held (liveness is lock ownership, never
@@ -245,9 +265,7 @@ fn count_runs(layout: &Layout) -> (u32, u32) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json")
-            || path.to_string_lossy().ends_with(".engine.json")
-        {
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -267,7 +285,7 @@ fn count_runs(layout: &Layout) -> (u32, u32) {
                 | RunState::Extracting
                 | RunState::Recording
         );
-        if non_terminal && lock_held(&layout.runs.join(format!("{}.lock", handle.run_id))) {
+        if non_terminal && lock_held(&layout.engine.join(format!("{}.lock", handle.run_id))) {
             live += 1;
         }
     }
@@ -334,12 +352,68 @@ pub fn adapt_result(raw: &PyValue) -> Vec<(String, PyValue)> {
     out
 }
 
+/// Deepest bracket nesting in a JSON text (strings and escapes
+/// honoured), so a hostile result file cannot drive the
+/// recursive parser past its stack before we ever call it.
+fn json_bracket_depth(text: &str) -> usize {
+    let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for byte in text.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
 /// Adapt a validator-written result file, or no fields when the
 /// file is absent or unreadable (counts unknown, never invented).
+/// The file is validator-controlled, so the read is defensive:
+/// no-follow, regular file only, a 16 MiB cap, and a bracket
+/// depth ceiling checked before the recursive parser runs.
 fn adapt_result_file(path: &Path) -> Vec<(String, PyValue)> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX_RESULT_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_RESULT_DEPTH: usize = 128;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let Ok(file) = options.open(path) else {
         return Vec::new();
     };
+    let Ok(metadata) = file.metadata() else {
+        return Vec::new();
+    };
+    if !metadata.is_file() || metadata.len() > MAX_RESULT_BYTES {
+        return Vec::new();
+    }
+    let mut text = String::new();
+    if file
+        .take(MAX_RESULT_BYTES + 1)
+        .read_to_string(&mut text)
+        .is_err()
+        || text.len() as u64 > MAX_RESULT_BYTES
+        || json_bracket_depth(&text) > MAX_RESULT_DEPTH
+    {
+        return Vec::new();
+    }
     match parse(&text) {
         Ok(value @ PyValue::Object(_)) => adapt_result(&value),
         _ => Vec::new(),
@@ -444,6 +518,11 @@ fn build_event(
             obj_set(&mut row, &key, value);
         }
     }
+    // The cell block's identity is the engine's, never the
+    // validator's: an adapted cell_results cannot rebind the
+    // row to a different run or commit.
+    obj_set(&mut cells, "run_id", s(run_id));
+    obj_set(&mut cells, "commit", s(commit));
     obj_set(&mut row, "cell_results", PyValue::Object(cells));
     let row_value = PyValue::Object(row);
     let scope = |key: &str| {
@@ -487,14 +566,120 @@ fn build_event(
     Ok(raw)
 }
 
-/// Whether a run id is one safe path segment.
+/// Whether a run id is one safe path segment. Dots are refused:
+/// an id like `x.engine` would name a file that handle readers
+/// must not have to distinguish from engine-private files, and
+/// reserved stems would collide with fixed state names.
 fn valid_run_id(text: &str) -> bool {
     !text.is_empty()
-        && !text.starts_with('.')
-        && !text.contains("..")
+        && text != "admission"
         && text
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Mint a run id unique across hosts and pid namespaces:
+/// seconds, sanitized short host, pid, and random hex.
+fn mint_run_id() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let host: String = short_hostname()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    let mut random = [0u8; 6];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut random))
+        .is_ok();
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        random.copy_from_slice(&(nanos as u64 ^ u64::from(std::process::id())).to_le_bytes()[..6]);
+    }
+    let rand_hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    format!("run-{secs}-{host}-{}-{rand_hex}", std::process::id())
+}
+
+/// Process group of the live validator child, for the signal
+/// handler; -1 when no child is running.
+static CHILD_PGID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// On SIGINT/SIGTERM/SIGHUP the engine must not orphan its
+/// validator: kill the child's whole group, then re-raise with
+/// the default disposition so the exit status stays honest.
+extern "C" fn kill_child_group_on_signal(sig: libc::c_int) {
+    let pgid = CHILD_PGID.load(std::sync::atomic::Ordering::SeqCst);
+    if pgid > 0 {
+        // SAFETY: killpg on our own child's group; signal-safe.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
+    // SAFETY: restoring the default handler and re-raising.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// Install the group-kill handler for the stopping signals.
+fn install_signal_guard() {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: plain handler registration for this process.
+        unsafe {
+            libc::signal(
+                sig,
+                kill_child_group_on_signal as extern "C" fn(libc::c_int) as usize
+                    as libc::sighandler_t,
+            )
+        };
+    }
+}
+
+/// Kills the validator's process group on drop, so no exit path
+/// (error, panic unwind, early return) leaves the group running
+/// under a checkout that is about to be removed. A grandchild
+/// that calls `setsid` escapes a process-group kill by design;
+/// only a cgroup would close that, and so would a `SIGKILL` of
+/// the engine itself — both are named limits of this slice.
+struct GroupGuard(libc::pid_t);
+
+impl GroupGuard {
+    fn kill(&self) {
+        // SAFETY: pgid is our own child's group; ESRCH is fine.
+        unsafe { libc::killpg(self.0, libc::SIGKILL) };
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        self.kill();
+        CHILD_PGID.store(-1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Remove a run checkout whose child is known dead.
+fn retire_checkout(repo: &Path, checkout: &Path) -> bool {
+    git(
+        repo,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &checkout.display().to_string(),
+        ],
+        false,
+    )
+    .is_ok()
 }
 
 /// Terminal handle write + report for the no-row outcomes
@@ -558,21 +743,21 @@ pub fn execute(
     let run_id = match &request.run_id {
         Some(id) if valid_run_id(id) => id.clone(),
         Some(id) => return Err(format!("invalid run id {id:?}")),
-        None => format!(
-            "run-{}-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            std::process::id()
-        ),
+        None => mint_run_id(),
     };
     let repo = &request.source_repo;
+    // The branch must be a real branch name, never a rev syntax
+    // trick: "main~5" would silently lower the floor.
+    match git(repo, &["check-ref-format", "--branch", branch], false) {
+        Ok(name) if name == branch => {}
+        _ => return Err(format!("invalid [validate] branch {branch:?}")),
+    }
     let target = git(
         repo,
         &[
             "rev-parse",
             "--verify",
+            "--end-of-options",
             &format!("{}^{{commit}}", request.commit),
         ],
         false,
@@ -600,16 +785,54 @@ pub fn execute(
         started_at: Some(started_at.clone()),
         host_limits_path: None,
     };
-    // Admission: one lock serializes the count, the floor
-    // observation, and the journal write, so two concurrent starts
-    // cannot both pass the cap or observe different floors.
+    // Claim the run id under the admission lock BEFORE writing
+    // anything else: a reused id refuses without touching the
+    // existing run's handle, sidecar, log, or slot accounting
+    // (event_id is the run id, so reuse would also poison the
+    // ledger read path with two bodies under one id).
     let admission_file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(layout.runs.join("admission.lock"))
+        .open(&layout.admission_lock)
         .map_err(|e| format!("admission lock: {e}"))?;
+    admission_file
+        .lock_exclusive()
+        .map_err(|e| format!("admission lock: {e}"))?;
+    if layout.runs.join(format!("{run_id}.json")).exists()
+        || layout.engine.join(format!("{run_id}.json")).exists()
+    {
+        return Err(format!("run id {run_id} is already used"));
+    }
+    write_handle(&layout, &handle)?;
+    let _claim = fs2::FileExt::unlock(&admission_file);
+    // Fetch BEFORE admission proper: a stalled fetch must never
+    // block every other run start behind the global lock. Only
+    // the floor observation and proof need the lock.
+    let fetch = request.fetch_floor.unwrap_or(project.fetch_floor);
+    let observed_ref = match &project.validate_remote {
+        Some(remote) => format!("refs/remotes/{remote}/{branch}"),
+        None => format!("refs/heads/{branch}"),
+    };
+    if fetch {
+        if let Some(remote) = &project.validate_remote {
+            let refspec = format!("+refs/heads/{branch}:{observed_ref}");
+            if git(repo, &["fetch", "--no-tags", remote, &refspec], true).is_err() {
+                return no_row_finish(
+                    &layout,
+                    &mut handle,
+                    RunState::CouldNotRun,
+                    "floor-fetch-failed",
+                    None,
+                    log,
+                );
+            }
+        }
+    }
+    // Admission: one lock serializes the count, the floor
+    // observation, and the journal write, so two concurrent starts
+    // cannot both pass the cap or observe different floors.
     admission_file
         .lock_exclusive()
         .map_err(|e| format!("admission lock: {e}"))?;
@@ -644,28 +867,8 @@ pub fn execute(
             log,
         );
     }
-    // Floor observation, under the lock: fetch first when asked,
-    // then prove the target contains the observed tip.
-    let fetch = request.fetch_floor.unwrap_or(project.fetch_floor);
-    let observed_ref = match &project.validate_remote {
-        Some(remote) => format!("refs/remotes/{remote}/{branch}"),
-        None => format!("refs/heads/{branch}"),
-    };
-    if fetch {
-        if let Some(remote) = &project.validate_remote {
-            let refspec = format!("+refs/heads/{branch}:{observed_ref}");
-            if git(repo, &["fetch", "--no-tags", remote, &refspec], true).is_err() {
-                return no_row_finish(
-                    &layout,
-                    &mut handle,
-                    RunState::CouldNotRun,
-                    "floor-fetch-failed",
-                    None,
-                    log,
-                );
-            }
-        }
-    }
+    // Floor observation, under the lock: prove the target
+    // contains the observed tip.
     let floor_sha = match git(
         repo,
         &[
@@ -718,7 +921,7 @@ pub fn execute(
     // Journal BEFORE the checkout exists: handle (cleanup pending)
     // and sidecar are durable first, so a kill at any later point
     // leaves sweepable debt, never silent litter.
-    let result_file = project.state_dir.join(format!("{run_id}.result.json"));
+    let result_file = layout.results.join(format!("{run_id}.result.json"));
     handle.state = RunState::Materializing;
     handle.cleanup = CleanupState::Pending;
     write_handle(&layout, &handle)?;
@@ -753,21 +956,46 @@ pub fn execute(
         .write(true)
         .create(true)
         .truncate(false)
-        .open(layout.runs.join(format!("{run_id}.lock")))
+        .open(layout.engine.join(format!("{run_id}.lock")))
         .map_err(|e| format!("run life lock: {e}"))?;
     if life_file.try_lock_exclusive().is_err() {
         return Err(format!("run {run_id} is already executing"));
     }
+    // The validator inherits the life-lock fd (CLOEXEC cleared),
+    // so slot liveness follows the whole process group, not just
+    // this supervisor: the flock frees only when the last holder
+    // in the group exits.
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: clearing FD_CLOEXEC on our own open file.
+        unsafe { libc::fcntl(life_file.as_raw_fd(), libc::F_SETFD, 0) };
+    }
     let _admission = fs2::FileExt::unlock(&admission_file);
-    // Materialize the exact commit and prove it.
+    // Materialize the exact commit and prove it. From here on
+    // the run is journaled: every engine error is a terminal
+    // could-not-run (75), never a usage error, and a checkout
+    // whose child is known dead is removed at once.
     let checkout_text = checkout.display().to_string();
     if git(
         repo,
-        &["worktree", "add", "--detach", &checkout_text, &target],
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            &checkout_text,
+            &target,
+        ],
         false,
     )
     .is_err()
     {
+        handle.cleanup = if retire_checkout(repo, &checkout) {
+            CleanupState::Done
+        } else {
+            CleanupState::Pending
+        };
         return no_row_finish(
             &layout,
             &mut handle,
@@ -777,6 +1005,10 @@ pub fn execute(
             log,
         );
     }
+    // A sparse checkout inherited from the source would present a
+    // partial tree as clean; restore the full tree (a no-op error
+    // when sparse was never enabled) before proving exactness.
+    let _ = git(&checkout, &["sparse-checkout", "disable"], false);
     let head = git(&checkout, &["rev-parse", "HEAD^{commit}"], false).unwrap_or_default();
     let status = git(
         &checkout,
@@ -785,6 +1017,11 @@ pub fn execute(
     )
     .unwrap_or_else(|_| "?".to_owned());
     if head != target || !status.is_empty() {
+        handle.cleanup = if retire_checkout(repo, &checkout) {
+            CleanupState::Done
+        } else {
+            CleanupState::Pending
+        };
         return no_row_finish(
             &layout,
             &mut handle,
@@ -795,13 +1032,44 @@ pub fn execute(
         );
     }
     handle.state = RunState::Running;
-    write_handle(&layout, &handle)?;
+    if write_handle(&layout, &handle).is_err() {
+        handle.cleanup = if retire_checkout(repo, &checkout) {
+            CleanupState::Done
+        } else {
+            CleanupState::Pending
+        };
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "handle-write-failed",
+            Some(checkout),
+            log,
+        );
+    }
     // Supervise: own process group, streamed log, sanitized env.
-    let log_file =
-        File::create(&log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
-    let log_err = log_file
-        .try_clone()
-        .map_err(|e| format!("log clone: {e}"))?;
+    // A stale result file under this id can never be inherited:
+    // the validator starts from absence.
+    let _ = std::fs::remove_file(&result_file);
+    install_signal_guard();
+    let (log_file, log_err) = match File::create(&log).and_then(|f| f.try_clone().map(|c| (f, c))) {
+        Ok(pair) => pair,
+        Err(_) => {
+            handle.cleanup = if retire_checkout(repo, &checkout) {
+                CleanupState::Done
+            } else {
+                CleanupState::Pending
+            };
+            return no_row_finish(
+                &layout,
+                &mut handle,
+                RunState::CouldNotRun,
+                "log-create-failed",
+                Some(checkout),
+                log,
+            );
+        }
+    };
     let mut command = Command::new(&project.validate_command[0]);
     clear_git_env(&mut command);
     command
@@ -816,6 +1084,11 @@ pub fn execute(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
+            handle.cleanup = if retire_checkout(repo, &checkout) {
+                CleanupState::Done
+            } else {
+                CleanupState::Pending
+            };
             return no_row_finish(
                 &layout,
                 &mut handle,
@@ -823,10 +1096,15 @@ pub fn execute(
                 "validator-spawn-failed",
                 Some(checkout),
                 log,
-            )
+            );
         }
     };
     let pgid = child.id() as libc::pid_t;
+    CHILD_PGID.store(pgid, std::sync::atomic::Ordering::SeqCst);
+    // The guard kills the group on every exit path from here
+    // (normal, error, or unwind); nothing removes the checkout
+    // while the group may still live in it.
+    let guard = GroupGuard(pgid);
     let deadline = (project.child_deadline_seconds > 0)
         .then(|| Duration::from_secs(project.child_deadline_seconds));
     let mut expired = false;
@@ -836,8 +1114,7 @@ pub fn execute(
             Ok(None) => {
                 if matches!(deadline, Some(d) if run_started.elapsed() > d) {
                     expired = true;
-                    // SAFETY: pgid is the live child's own group.
-                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                    guard.kill();
                     break child.wait().ok();
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -845,8 +1122,16 @@ pub fn execute(
             Err(_) => break None,
         }
     };
+    // Background grandchildren of an exited validator die too,
+    // before anything touches their checkout.
+    guard.kill();
     let real_seconds = run_started.elapsed().as_secs_f64();
     if expired {
+        handle.cleanup = if retire_checkout(repo, &checkout) {
+            CleanupState::Done
+        } else {
+            CleanupState::Pending
+        };
         return no_row_finish(
             &layout,
             &mut handle,
@@ -857,6 +1142,11 @@ pub fn execute(
         );
     }
     let Some(exit_status) = exit_status else {
+        handle.cleanup = if retire_checkout(repo, &checkout) {
+            CleanupState::Done
+        } else {
+            CleanupState::Pending
+        };
         return no_row_finish(
             &layout,
             &mut handle,
@@ -866,12 +1156,34 @@ pub fn execute(
             log,
         );
     };
+    // A signal-killed validator (OOM, an external kill) produced
+    // no verdict: could-not-run, never a fail row.
+    if exit_status.code().is_none() {
+        handle.cleanup = if retire_checkout(repo, &checkout) {
+            CleanupState::Done
+        } else {
+            CleanupState::Pending
+        };
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "validator-signaled",
+            Some(checkout),
+            log,
+        );
+    }
     let passed = exit_status.success();
     let validator_exit = exit_status.code().unwrap_or(1);
     // A moved checkout can never produce a row; a dirty one writes
     // an honest tree_dirty row that can never qualify.
     let head_after = git(&checkout, &["rev-parse", "HEAD^{commit}"], false).unwrap_or_default();
     if head_after != target {
+        handle.cleanup = if retire_checkout(repo, &checkout) {
+            CleanupState::Done
+        } else {
+            CleanupState::Pending
+        };
         return no_row_finish(
             &layout,
             &mut handle,
@@ -889,10 +1201,24 @@ pub fn execute(
     .unwrap_or_else(|_| "?".to_owned());
     let tree_dirty = !status_after.is_empty();
     handle.state = RunState::Recording;
-    write_handle(&layout, &handle)?;
+    if write_handle(&layout, &handle).is_err() {
+        handle.cleanup = if retire_checkout(repo, &checkout) {
+            CleanupState::Done
+        } else {
+            CleanupState::Pending
+        };
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "handle-write-failed",
+            Some(checkout),
+            log,
+        );
+    }
     let adapted = adapt_result_file(&result_file);
     let finished_at = now_rfc3339();
-    let event = build_event(
+    let event = match build_event(
         project,
         &run_id,
         &target,
@@ -907,17 +1233,30 @@ pub fn execute(
         tree_dirty,
         real_seconds,
         adapted,
-    )?;
+    ) {
+        Ok(event) => event,
+        Err(error) => {
+            eprintln!("local-ci-hub: constructed row refused: {error}");
+            handle.cleanup = if retire_checkout(repo, &checkout) {
+                CleanupState::Done
+            } else {
+                CleanupState::Pending
+            };
+            return no_row_finish(
+                &layout,
+                &mut handle,
+                RunState::CouldNotRun,
+                "row-construction-failed",
+                Some(checkout),
+                log,
+            );
+        }
+    };
     let append_result = append(&event);
-    // Retire the checkout now; failure leaves journaled debt for
-    // sweep and never touches the recorded verdict.
-    handle.cleanup = if git(
-        repo,
-        &["worktree", "remove", "--force", &checkout_text],
-        false,
-    )
-    .is_ok()
-    {
+    // Retire the checkout now (the group is already killed);
+    // failure leaves journaled debt for sweep and never touches
+    // the recorded verdict.
+    handle.cleanup = if retire_checkout(repo, &checkout) {
         CleanupState::Done
     } else {
         CleanupState::Pending
@@ -929,7 +1268,17 @@ pub fn execute(
     };
     handle.outcome = Some(if passed { "pass" } else { "fail" }.to_owned());
     handle.exit_code = Some(i64::from(validator_exit));
-    write_handle(&layout, &handle)?;
+    if write_handle(&layout, &handle).is_err() {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "handle-write-failed",
+            Some(checkout),
+            log,
+        );
+    }
+    drop(guard);
     drop(life_file);
     match append_result {
         Ok(()) => Ok(RunReport {
@@ -1076,11 +1425,21 @@ mod tests {
     }
 
     #[test]
-    fn run_id_validation_rejects_path_escapes() {
-        assert!(valid_run_id("run-1_ok.x"));
+    fn run_id_validation_rejects_path_escapes_and_dots() {
+        assert!(valid_run_id("run-1_ok"));
+        assert!(!valid_run_id("run-1.engine"));
+        assert!(!valid_run_id("admission"));
         assert!(!valid_run_id("../x"));
         assert!(!valid_run_id("a/b"));
         assert!(!valid_run_id(".hidden"));
         assert!(!valid_run_id(""));
+        assert!(valid_run_id(&mint_run_id()));
+    }
+
+    #[test]
+    fn bracket_depth_ignores_strings() {
+        assert_eq!(json_bracket_depth(r#"{"a": ["[[[", {"b": 1}]}"#), 3);
+        assert_eq!(json_bracket_depth("[[[[x"), 4);
+        assert_eq!(json_bracket_depth(r#""\"[[""#), 0);
     }
 }

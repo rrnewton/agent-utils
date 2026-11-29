@@ -114,6 +114,18 @@ verifies that contract's own digests and bindings. `run
 verify-floor --file ROW.json --source-repo DIR` re-proves a
 row's evidence with git (ancestry and both trees) at the CLI
 layer; `receipt verify` itself does no I/O beyond the ledger.
+Rows that carry no evidence at all keep the legacy behaviour
+(judged by the other clauses) — accepted policy while pre-floor
+ledgers exist. Two trust limits are named, not hidden: the
+validator runs inside a linked worktree of the source
+repository, so it must be trusted code (it could move the
+source's refs and lower later floors; isolating it from the
+source's ref store is future work), and child containment is
+process-group based — a grandchild that calls `setsid`, or a
+`SIGKILL` of the engine itself, escapes the group kill (only a
+cgroup would close that). Without a configured remote the
+floor is the local branch tip as found; configure
+`[validate] remote` when the floor must be the fetched one.
 
 ## Project configuration (`local-ci-hub.toml`)
 
