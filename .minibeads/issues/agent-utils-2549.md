@@ -1,6 +1,6 @@
 ---
 title: 'older-step-discarded-by-read: a timeline read that starts while an Older messages step is loading discards that step, so the press draws nothing'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -8,7 +8,8 @@ labels:
 - page
 - hot-host
 created_at: 2026-11-28T23:21:00-05:00
-updated_at: 2026-11-28T23:21:00-05:00
+updated_at: 2026-11-29T10:56:00-05:00
+closed_at: 2026-11-29T10:56:00-05:00
 ---
 
 # Description
@@ -52,3 +53,11 @@ Direction only, not implemented here:
 # Notes
 
 Filed by `cl-rule346` at the lead coordinator's request (2026-11-28; number allocated by the coordinator), from the #2546 probe. Related: #2546 mention-jump-paging-wait (the walk whose paging stage is quarantined as a stopgap; this issue's fix is its lift condition), #2264 (the older-load control states), #1224 (mention-jump-in-view).
+
+## Resolution
+
+Landed on `main` as 8845cf941 + b616f5bed (tip b616f5be), live in the release bundle 2026-11-29 (deploy-history 10:34:45 AM ET, 15-minute watch clean). Owner fast track; gated in owner gate ticket 1795957174702470061 on c5b6c91a7 (its one red step, `vibe-talk.check.keyboard-browser`, passed its exclusive rerun; that walk defect is filed separately as #2562).
+
+- 8845cf941: `loadOlderTimeline` and `loadOlderPage` (and the timeline catch path) re-validate by channel/context and the cursor (or around seed) the step was sent from, instead of the global read generation that every mutation/delta/poll read moves. A mutation read starting mid-flight no longer discards the step. A genuinely stale answer (the cursor moved meanwhile) is never drawn; the step is retaken once from the cursor now held, and a second stale answer sets `failedAt`, so the control shows the existing #2264 "Couldn't fetch older messages … Tap to try again" state instead of a silent idle button. The same commit removes `PAGING_QUARANTINE`, `--include-quarantined` and the skip from `vibe-talk/tests/mention_jump_browser.py`, lifting the #2546 stopgap.
+- b616f5be (liaison F1): the four stale-retry returns are awaited, so the enclosing `finally` no longer clears `inFlight` and redraws the control idle while the retry is on the wire (a press then sent a second read from the same cursor).
+- Deterministic evidence: held-read tests at module level (`vibe-talk/tests/js/view/readcore.test.mjs`) and page level (`vibe-talk/tests/js/page/scrolling.mjs`, both routes, exact row ids, no duplicates, reader's row within 0.5 px) fail on main before the fix and pass after it. Full JS glob 3535/3535, typecheck and strict mypy green. Browser: the de-quarantined mention-jump walk passes 5/5 unloaded and 5/5 at `CPUQuota=25%` (phone and desk); on main under the same quota it fails with the probe's signature (rows stuck at 61, control idle).
