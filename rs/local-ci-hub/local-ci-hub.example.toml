@@ -12,9 +12,23 @@
 name = "example"
 
 [validate]
-# The command the run engine executes per exact commit (later slice).
+# The command the run engine executes per exact commit
+# (`run start --wait`), as argv, never a shell string. It runs in
+# the materialized checkout and reports totals through the JSON
+# file named by LOCAL_CI_HUB_RESULT_FILE.
 command = ["make", "validate"]
 admission_slots = 2
+# Landing branch whose observed tip is the admission floor; the
+# engine refuses to write a qualifying row unless the target
+# contains that tip.
+branch = "main"
+# Optional: observe the floor from this remote's tracking ref,
+# fetched under the admission lock unless fetch_floor = false.
+# remote = "origin"
+# fetch_floor = true
+# disk_floor_bytes = 0
+# cleanup_pending_max = 8
+# child_deadline_seconds = 0
 
 [ledger]
 team = "team"

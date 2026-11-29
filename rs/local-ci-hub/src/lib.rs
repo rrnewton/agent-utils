@@ -22,6 +22,7 @@ pub mod index;
 pub mod project_config;
 pub mod publish;
 pub mod pyjson;
+pub mod run_engine;
 pub mod run_handle;
 pub mod store;
 pub mod verdict;

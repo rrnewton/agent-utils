@@ -8,9 +8,10 @@
 //! codes: 0 qualified, 1 not-qualified or refused, 2 no-result or
 //! cannot-tell, 75 could-not-run — reused by `history first-bad`
 //! to mean indeterminate or flaky evidence: rerun to localize; it
-//! is neither a pass nor a failure verdict. History and read-only run listing
-//! are S5 step 1; starting runs arrives in later S5 steps and is
-//! absent (never stubbed) here.
+//! is neither a pass nor a failure verdict. History and read-only
+//! run listing are S5 step 1; synchronous `run start --wait` is
+//! S5 step 2 (detached start, stop, and sweep arrive in step 3
+//! and refuse by name until then, never stubbed).
 
 use clap::{Parser, Subcommand};
 use local_ci_hub::deployment::{
@@ -120,7 +121,8 @@ enum Command {
         #[command(subcommand)]
         action: HistoryAction,
     },
-    /// Run handles (read-only in this slice; starting runs is absent).
+    /// Run lifecycle: synchronous start, handle list/status, and
+    /// admission-floor re-proof.
     Run {
         #[command(subcommand)]
         action: RunAction,
@@ -272,6 +274,46 @@ enum HistoryAction {
 
 #[derive(Subcommand)]
 enum RunAction {
+    /// Start one synchronous validation run at an exact commit:
+    /// admission under the configured limits, a detached checkout
+    /// materialized and verified, the configured validate
+    /// command, and the terminal row spooled and fanned out.
+    /// Exit 0 pass, 1 fail (or an append refusal; the row stays
+    /// spooled), 75 refused or could-not-run (no row), 2 usage.
+    Start {
+        /// Exact commit id (or a rev the source repo resolves).
+        commit: String,
+        /// Wait for the run (required today; detached start is a
+        /// later step and is refused by name, never stubbed).
+        #[arg(long)]
+        wait: bool,
+        /// Run id to mint (default: generated).
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Cell or profile name carried on the handle.
+        #[arg(long)]
+        cell: Option<String>,
+        /// Repository holding the commit and floor branch
+        /// (default: the project root, else `.`).
+        #[arg(long)]
+        source_repo: Option<PathBuf>,
+        /// Observe the existing floor ref without fetching.
+        #[arg(long)]
+        no_fetch: bool,
+    },
+    /// Re-prove one row's admission floor evidence against a
+    /// repository: shape and bindings, then git ancestry and
+    /// tree proofs. The file holds one row object or one
+    /// `run.result` event (its `legacy_row` is judged).
+    /// Exit 0 proven, 1 refused by name, 2 cannot read.
+    VerifyFloor {
+        /// JSON file holding the row or event.
+        #[arg(long)]
+        file: PathBuf,
+        /// Repository holding the commits (default: `.`).
+        #[arg(long)]
+        source_repo: Option<PathBuf>,
+    },
     /// List retained run handles (read-only; liveness is not evaluated).
     List {
         /// Run-handles directory (default: `<state_dir>/runs`).
@@ -558,7 +600,11 @@ fn read_run_entries(dir: &Path) -> Result<Vec<RunEntry>, String> {
     for entry in read_dir {
         let entry = entry.map_err(|e| format!("cannot list run handles: {e}"))?;
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+        // Engine sidecars (`*.engine.json`) are private run-engine
+        // state, not handles; the listing stays handle-only.
+        if path.extension().and_then(|ext| ext.to_str()) == Some("json")
+            && !path.to_string_lossy().ends_with(".engine.json")
+        {
             paths.push(path);
         }
     }
@@ -670,8 +716,21 @@ fn read_run_entries(dir: &Path) -> Result<Vec<RunEntry>, String> {
 }
 
 fn run_run(cli: &Cli, action: &RunAction) -> ! {
+    match action {
+        RunAction::Start {
+            commit,
+            wait,
+            run_id,
+            cell,
+            source_repo,
+            no_fetch,
+        } => run_start(cli, commit, *wait, run_id, cell, source_repo, *no_fetch),
+        RunAction::VerifyFloor { file, source_repo } => run_verify_floor(file, source_repo),
+        RunAction::List { .. } | RunAction::Status { .. } => {}
+    }
     let explicit = match action {
         RunAction::List { runs_dir } | RunAction::Status { runs_dir, .. } => runs_dir.clone(),
+        RunAction::Start { .. } | RunAction::VerifyFloor { .. } => unreachable!(),
     };
     let runs_dir = match explicit {
         Some(dir) => dir,
@@ -744,6 +803,7 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             }
             std::process::exit(0);
         }
+        RunAction::Start { .. } | RunAction::VerifyFloor { .. } => unreachable!(),
         RunAction::Status { run_id, .. } => {
             let found: Vec<&RunEntry> = entries
                 .iter()
@@ -1404,6 +1464,23 @@ fn run_append(cli: &Cli, file: &Option<PathBuf>) -> ! {
         .clone()
         .or_else(|| deployment.repo.clone().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
+    match spool_and_fanout(&deployment, &project, &repo_default, &events) {
+        Ok(any_refused) => std::process::exit(if any_refused { 1 } else { 0 }),
+        Err(error) => fail(error),
+    }
+}
+
+/// Spool first (never lost), then fan out to the configured
+/// writers, printing one ack object per line. Shared by
+/// `ledger append` and the run engine's terminal row, so both
+/// write through exactly one path. `Ok(true)` means a connector
+/// refused something (the batch stays spooled).
+fn spool_and_fanout(
+    deployment: &DeploymentConfig,
+    project: &ProjectConfig,
+    repo_default: &Path,
+    events: &[local_ci_hub::event::RawEvent],
+) -> Result<bool, String> {
     // Spool BEFORE building any writer: a failing or hung plugin
     // must never cost the batch ("spool first, never lost").
     let spool_dir = deployment
@@ -1411,14 +1488,9 @@ fn run_append(cli: &Cli, file: &Option<PathBuf>) -> ! {
         .clone()
         .map(PathBuf::from)
         .unwrap_or_else(|| project.state_dir.join("spool"));
-    let spooled_paths = match local_ci_hub::publish::spool(&spool_dir, &events) {
-        Ok(paths) => paths,
-        Err(error) => fail(format!("{error}")),
-    };
-    let (mut fanout, _spool, _publish) = match build_writers(&deployment, &project, &repo_default) {
-        Ok(built) => built,
-        Err(error) => fail(error),
-    };
+    let spooled_paths =
+        local_ci_hub::publish::spool(&spool_dir, events).map_err(|error| format!("{error}"))?;
+    let (mut fanout, _spool, _publish) = build_writers(deployment, project, repo_default)?;
     let batch: Vec<local_ci_hub::store::BatchLine> = events
         .iter()
         .map(|event| local_ci_hub::store::BatchLine {
@@ -1468,7 +1540,116 @@ fn run_append(cli: &Cli, file: &Option<PathBuf>) -> ! {
     for path in &spooled_paths {
         eprintln!("spooled: {}", path.display());
     }
-    std::process::exit(if any_refused { 1 } else { 0 });
+    Ok(any_refused)
+}
+
+/// `run start --wait`: one synchronous engine run (see
+/// [`local_ci_hub::run_engine`]). Detached start is a later step
+/// and refuses by name rather than pretending.
+fn run_start(
+    cli: &Cli,
+    commit: &str,
+    wait: bool,
+    run_id: &Option<String>,
+    cell: &Option<String>,
+    source_repo: &Option<PathBuf>,
+    no_fetch: bool,
+) -> ! {
+    let fail = |error: String| -> ! {
+        eprintln!("local-ci-hub: {error}");
+        std::process::exit(2);
+    };
+    if !wait {
+        fail("detached start is not implemented yet; pass --wait".to_owned());
+    }
+    let (deployment, project) = match load_configs(cli) {
+        Ok(pair) => pair,
+        Err(error) => fail(error),
+    };
+    let project = project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")));
+    let repo_default = cli
+        .repo
+        .clone()
+        .or_else(|| deployment.repo.clone().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let request = local_ci_hub::run_engine::RunRequest {
+        source_repo: source_repo.clone().unwrap_or_else(|| project.root.clone()),
+        commit: commit.to_owned(),
+        run_id: run_id.clone(),
+        cell: cell.clone().unwrap_or_default(),
+        fetch_floor: if no_fetch { Some(false) } else { None },
+    };
+    let mut append = |event: &local_ci_hub::event::RawEvent| match spool_and_fanout(
+        &deployment,
+        &project,
+        &repo_default,
+        std::slice::from_ref(event),
+    ) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("a connector refused the event (kept in spool)".to_owned()),
+        Err(error) => Err(error),
+    };
+    match local_ci_hub::run_engine::execute(&project, &request, &mut append) {
+        Ok(report) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "run_id": report.run_id,
+                    "state": report.state,
+                    "row_written": report.row_written,
+                    "reason": report.reason,
+                    "checkout": report.checkout.map(|p| p.display().to_string()),
+                    "log": report.log.display().to_string(),
+                    "exit_code": report.exit_code,
+                })
+            );
+            std::process::exit(report.exit_code);
+        }
+        Err(error) => fail(error),
+    }
+}
+
+/// `run verify-floor`: re-prove one row's floor evidence with
+/// git (shape and bindings, ancestry, both trees).
+fn run_verify_floor(file: &Path, source_repo: &Option<PathBuf>) -> ! {
+    let fail2 = |error: String| -> ! {
+        eprintln!("local-ci-hub: {error}");
+        std::process::exit(2);
+    };
+    let text = std::fs::read_to_string(file)
+        .unwrap_or_else(|e| fail2(format!("cannot read {}: {e}", file.display())));
+    let value = local_ci_hub::pyjson::parse(&text)
+        .ok()
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            text.lines()
+                .find(|line| !line.trim().is_empty())
+                .and_then(|line| local_ci_hub::pyjson::parse(line).ok())
+                .filter(|v| v.is_object())
+        })
+        .unwrap_or_else(|| fail2(format!("{} holds no JSON object", file.display())));
+    let row = match value.get("legacy_row").filter(|v| v.is_object()) {
+        Some(row) => row.clone(),
+        None => value,
+    };
+    let source = source_repo.clone().unwrap_or_else(|| PathBuf::from("."));
+    match local_ci_hub::run_engine::reprove_floor(&row, &source) {
+        Ok(()) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "floor": "proven",
+                    "run_id": row.get("run_id").and_then(PyValue::as_str),
+                    "commit": row.get("commit").and_then(PyValue::as_str),
+                })
+            );
+            std::process::exit(0);
+        }
+        Err(reason) => {
+            eprintln!("local-ci-hub: floor refused: {reason}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// `ledger publish`: drain the spool to git, ancestry-proven.

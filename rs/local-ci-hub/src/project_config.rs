@@ -49,6 +49,12 @@ struct ValidateSection {
     journal_root: Option<String>,
     full_dag_path: Option<String>,
     full_label: Option<String>,
+    branch: Option<String>,
+    remote: Option<String>,
+    fetch_floor: Option<bool>,
+    disk_floor_bytes: Option<u64>,
+    cleanup_pending_max: Option<u32>,
+    child_deadline_seconds: Option<u64>,
 }
 
 /// Raw `[ledger.location]` table.
@@ -192,6 +198,25 @@ pub struct ProjectConfig {
     pub cells: Vec<String>,
     /// `[validate] admission_slots`.
     pub admission_slots: u32,
+    /// `[validate] branch`: the landing branch whose observed tip
+    /// is the run engine's admission floor.
+    pub validate_branch: String,
+    /// `[validate] remote`: the remote whose tracking ref names the
+    /// floor, when the floor is not a local branch.
+    pub validate_remote: Option<String>,
+    /// `[validate] fetch_floor`: fetch the floor ref under the
+    /// admission lock before observing it (default true when a
+    /// remote is configured).
+    pub fetch_floor: bool,
+    /// `[validate] disk_floor_bytes`: free bytes the state
+    /// filesystem must hold for a run to be admitted (0 disables).
+    pub disk_floor_bytes: u64,
+    /// `[validate] cleanup_pending_max`: journaled cleanup debt
+    /// beyond which admission refuses (absent means unbounded).
+    pub cleanup_pending_max: Option<u32>,
+    /// `[validate] child_deadline_seconds`: validator deadline whose
+    /// expiry is could-not-run, never a failure (0/absent: none).
+    pub child_deadline_seconds: u64,
     /// Resolved `[ledger.location] path`/`repo_path`: the checkout or
     /// directory holding the ledger shards.
     pub ledger_dir: PathBuf,
@@ -493,6 +518,16 @@ impl ProjectConfig {
                 .validate
                 .admission_slots
                 .unwrap_or(DEFAULT_ADMISSION_SLOTS),
+            validate_branch: raw
+                .validate
+                .branch
+                .clone()
+                .unwrap_or_else(|| "main".to_owned()),
+            validate_remote: raw.validate.remote.clone(),
+            fetch_floor: raw.validate.fetch_floor.unwrap_or(true),
+            disk_floor_bytes: raw.validate.disk_floor_bytes.unwrap_or(0),
+            cleanup_pending_max: raw.validate.cleanup_pending_max,
+            child_deadline_seconds: raw.validate.child_deadline_seconds.unwrap_or(0),
             ledger_dir: resolve(&root, &ledger_raw),
             ledger_dir_explicit,
             team: raw.ledger.team.unwrap_or_else(|| DEFAULT_TEAM.to_owned()),

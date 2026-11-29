@@ -63,8 +63,57 @@ ledger repository named by `--repo`; nothing is fetched.
 `run list` and `run status <run-id>` read retained
 `local-ci-hub/run/v1` handle JSON files from `--runs-dir`
 (default `<state_dir>/runs`). They are read-only and report
-process liveness as `not-evaluated`; starting or stopping runs
-is a later S5 step and is absent, never stubbed.
+process liveness as `not-evaluated`.
+
+## Running validations (`run start`)
+
+`run start --wait COMMIT` executes one synchronous validation:
+admission under `[validate] admission_slots`, the cleanup-debt
+bound, and the disk floor; a detached checkout materialized at
+the exact commit under `<state_dir>/run-checkouts/` (journaled in
+the run handle and the `run-engine/v1` sidecar before it exists);
+the `[validate] command` argv in its own process group with
+output streamed to `<state_dir>/run-logs/`; and the terminal
+row, spooled and fanned out through the same writers as
+`ledger append`, then published with `ledger publish` as usual.
+The validator reports its totals by writing a JSON object to
+`$LOCAL_CI_HUB_RESULT_FILE` (fields `executed_tests`,
+`passed_tests`, `filtered_tests`, `failures`, `gates_run`,
+`gates_expected`, `coverage`, `cell_results`, and friends);
+absent totals stay absent — counts are never invented, so a
+validator that reports nothing cannot produce a qualifying row.
+No submodules are initialized in v1. Exit codes: 0 pass, 1 fail
+(or an append refusal, with the row kept in the spool), 75
+refused or could-not-run, 2 usage. Could-not-run is never a
+failure row: an admission refusal, an unprovable floor, a failed
+materialization, a checkout whose HEAD moved, or a deadline
+expiry writes the terminal handle (`refused` / `could-not-run`)
+and NO ledger row. A validator that dirties tracked files writes
+an honest `tree_dirty` row, which can never qualify. Detached
+start, `run stop`, and `run sweep` are a later step and refuse
+by name until they land.
+
+Every writer-constructed row carries `profile` and
+`selection_mode` at the event top level and inside `legacy_row`,
+so scope filtering never needs to restore the folded row. Each
+row also carries `admission_floor_evidence`: the admission floor
+(the landing-branch tip observed under the admission lock,
+optionally fetched first) that the engine proved is an ancestor
+of the target before creating the checkout. The shape is
+contract `local-ci-hub/admission-floor/v1` with exactly nine
+fields — `contract`, `kind` (`current-main`, the only v1 kind),
+`target_sha`, `target_tree`, `floor_sha`, `floor_tree`,
+`observed_main_sha` (equal to `floor_sha` for `current-main`),
+`observed_at` (RFC 3339 UTC), and `run_id` — every sha/tree 40
+lowercase hex, bound to the row's own `commit` and `run_id`. The
+qualifying predicate and `ledger qualified-rows` evaluate that
+one shape through a single shared validator: malformed or
+unbound evidence fails closed (withheld, never listed), and
+evidence in any other contract also refuses here until a reader
+verifies that contract's own digests and bindings. `run
+verify-floor --file ROW.json --source-repo DIR` re-proves a
+row's evidence with git (ancestry and both trees) at the CLI
+layer; `receipt verify` itself does no I/O beyond the ledger.
 
 ## Project configuration (`local-ci-hub.toml`)
 

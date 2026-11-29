@@ -1,0 +1,1086 @@
+//! The synchronous run engine: admission, exact-commit
+//! materialization, one validator run, and the terminal row.
+//!
+//! Responsibilities stay separate even though they ship in one
+//! binary: admission (slot count, cleanup debt, disk floor, and the
+//! current-main floor observed under the admission lock),
+//! materialization (journal first, then a detached worktree whose
+//! commit and tree are verified), supervision (the validator in
+//! its own process group with output streamed to a durable log),
+//! and finalization (the result adapter, the writer-constructed
+//! `run.result` event, spool-then-fan-out through the caller's
+//! append path).
+//!
+//! Could-not-run is load-bearing: admission refusal, an
+//! unprovable floor, materialization failure, checkout drift, and
+//! deadline expiry write a terminal handle (`refused` or
+//! `could-not-run`, exit 75) and NO ledger row — never a failure
+//! row and never a pass. A run that cannot prove its floor writes
+//! no qualifying row; the non-qualifying verdict it writes instead
+//! is exactly that handle state.
+//!
+//! Engine-private state lives in a `run-engine/v1` sidecar beside
+//! each handle; the public `local-ci-hub/run/v1` handle is not
+//! widened. No submodule initialization happens in v1 (named in
+//! the sidecar); a validator that needs submodules initializes
+//! them itself inside its own checkout.
+
+use crate::event::RawEvent;
+use crate::project_config::ProjectConfig;
+use crate::pyjson::{dumps_sorted, parse, PyValue};
+use crate::run_handle::{CleanupState, RunHandle, RunState, SCHEMA};
+use crate::store::clear_git_env;
+use crate::verdict::ADMISSION_FLOOR_CONTRACT;
+use fs2::FileExt;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Sidecar schema tag for engine-private run state.
+pub const ENGINE_SCHEMA: &str = "local-ci-hub/run-engine/v1";
+
+/// Environment variable naming the validator's result file,
+/// spelled as the Python edition spells it.
+pub const RESULT_FILE_ENV: &str = "LOCAL_CI_HUB_RESULT_FILE";
+
+/// One synchronous run request.
+#[derive(Clone, Debug)]
+pub struct RunRequest {
+    /// Repository holding the target commit and the floor branch.
+    pub source_repo: PathBuf,
+    /// Requested commit (an exact id or a rev the source resolves).
+    pub commit: String,
+    /// Explicit run id; minted when absent.
+    pub run_id: Option<String>,
+    /// Cell or profile name carried on the handle (may be empty).
+    pub cell: String,
+    /// Whether to fetch the floor ref under the admission lock
+    /// (config default when `None`).
+    pub fetch_floor: Option<bool>,
+}
+
+/// What one finished `execute` call decided, for the CLI to print.
+#[derive(Clone, Debug)]
+pub struct RunReport {
+    /// The run's id (its handle file stem).
+    pub run_id: String,
+    /// Terminal handle state, wire spelling (`passed`, `failed`,
+    /// `could-not-run`, `refused`).
+    pub state: String,
+    /// Process exit code the CLI should return: 0 pass, 1 fail or
+    /// an append refusal, 75 could-not-run / refused.
+    pub exit_code: i32,
+    /// Whether a terminal ledger row was spooled and fanned out.
+    pub row_written: bool,
+    /// Stable short reason for the outcome.
+    pub reason: String,
+    /// The materialized checkout, when one was created.
+    pub checkout: Option<PathBuf>,
+    /// The validator log path (retained under `run-logs/`).
+    pub log: PathBuf,
+}
+
+/// Days from civil date (Howard Hinnant's algorithm), for
+/// formatting a UTC timestamp without a date library.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Now as an RFC 3339 UTC string with second precision.
+fn now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+/// Run one git command in `repo` under the sanitized environment,
+/// returning trimmed stdout. `lazy_fetch` is set only for the one
+/// deliberate `fetch` call; every other call must never touch the
+/// network or write through a promisor.
+fn git(repo: &Path, args: &[&str], lazy_fetch: bool) -> Result<String, String> {
+    let mut command = Command::new("git");
+    clear_git_env(&mut command);
+    command
+        .arg("-C")
+        .arg(repo)
+        .arg("--no-replace-objects")
+        .args(args)
+        .stdin(Stdio::null());
+    if !lazy_fetch {
+        command.env("GIT_NO_LAZY_FETCH", "1");
+    }
+    let out = command
+        .output()
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Whether `ancestor` is an ancestor of `descendant` (merge-base).
+fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
+    let mut command = Command::new("git");
+    clear_git_env(&mut command);
+    command
+        .arg("-C")
+        .arg(repo)
+        .arg("--no-replace-objects")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    matches!(command.status(), Ok(status) if status.success())
+}
+
+/// Free bytes on the filesystem holding `path` (statvfs), or 0
+/// when the call fails (admission then refuses a nonzero floor).
+fn free_bytes(path: &Path) -> u64 {
+    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return 0;
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return 0;
+    }
+    (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64)
+}
+
+/// Directory layout under the configured state root.
+struct Layout {
+    runs: PathBuf,
+    checkouts: PathBuf,
+    logs: PathBuf,
+}
+
+impl Layout {
+    fn open(state_dir: &Path) -> Result<Layout, String> {
+        let layout = Layout {
+            runs: state_dir.join("runs"),
+            checkouts: state_dir.join("run-checkouts"),
+            logs: state_dir.join("run-logs"),
+        };
+        for dir in [&layout.runs, &layout.checkouts, &layout.logs] {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        Ok(layout)
+    }
+}
+
+/// Write `text` durably at `path` (temp file, fsync, rename).
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file =
+            File::create(&tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename {}: {e}", tmp.display()))
+}
+
+/// Persist one handle under `runs/<run_id>.json`.
+fn write_handle(layout: &Layout, handle: &RunHandle) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(handle).map_err(|e| format!("handle: {e}"))?;
+    write_atomic(&layout.runs.join(format!("{}.json", handle.run_id)), &text)
+}
+
+/// Persist one engine sidecar under `runs/<run_id>.engine.json`.
+fn write_sidecar(layout: &Layout, run_id: &str, sidecar: &serde_json::Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(sidecar).map_err(|e| format!("sidecar: {e}"))?;
+    write_atomic(&layout.runs.join(format!("{run_id}.engine.json")), &text)
+}
+
+/// Whether a file lock is held (liveness is lock ownership, never
+/// a bare stored pid).
+fn lock_held(path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+        return false;
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            let _ = fs2::FileExt::unlock(&file);
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// (live runs, cleanup-pending runs) over the retained handles.
+/// A non-terminal handle counts as live only while its per-run
+/// life lock is held by the executing process.
+fn count_runs(layout: &Layout) -> (u32, u32) {
+    let (mut live, mut pending) = (0u32, 0u32);
+    let Ok(entries) = std::fs::read_dir(&layout.runs) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json")
+            || path.to_string_lossy().ends_with(".engine.json")
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(handle) = serde_json::from_str::<RunHandle>(&text) else {
+            continue;
+        };
+        if handle.cleanup == CleanupState::Pending {
+            pending += 1;
+        }
+        let non_terminal = matches!(
+            handle.state,
+            RunState::Admitted
+                | RunState::Materializing
+                | RunState::Running
+                | RunState::Extracting
+                | RunState::Recording
+        );
+        if non_terminal && lock_held(&layout.runs.join(format!("{}.lock", handle.run_id))) {
+            live += 1;
+        }
+    }
+    (live, pending)
+}
+
+/// One node count from a validator result value: an integer, or a
+/// list whose length is the count. Mirrors the Python adapter.
+fn adapt_count(value: Option<&PyValue>) -> Option<i64> {
+    match value {
+        Some(PyValue::Int(text)) => text.parse::<i64>().ok(),
+        Some(PyValue::Array(items)) => Some(items.len() as i64),
+        _ => None,
+    }
+}
+
+/// Map one validator result object to receipt record fields.
+/// Unknown or malformed values are dropped, never invented: a
+/// missing total stays missing. Mirrors `result_adapter.adapt`.
+pub fn adapt_result(raw: &PyValue) -> Vec<(String, PyValue)> {
+    let mut out: Vec<(String, PyValue)> = Vec::new();
+    let totals = raw.get("test_results");
+    let nested = totals.and_then(|t| t.get("totals"));
+    for name in [
+        "executed_tests",
+        "passed_tests",
+        "filtered_tests",
+        "failures",
+        "gates_run",
+        "gates_expected",
+        "intentional_skipped_nodes",
+    ] {
+        let mut value = adapt_count(raw.get(name));
+        if value.is_none() || matches!(value, Some(v) if v < 0) {
+            value = adapt_count(nested.and_then(|n| n.get(name)));
+        }
+        if let Some(v) = value.filter(|v| *v >= 0) {
+            out.push((name.to_owned(), PyValue::Int(v.to_string())));
+        }
+    }
+    for name in ["profile", "selection_mode", "release_builder"] {
+        if let Some(PyValue::Str(text)) = raw.get(name) {
+            if !text.is_empty() {
+                out.push((name.to_owned(), PyValue::Str(text.clone())));
+            }
+        }
+    }
+    for name in ["e2e_payload", "coverage", "cell_results"] {
+        if let Some(obj @ PyValue::Object(_)) = raw.get(name) {
+            out.push((name.to_owned(), obj.clone()));
+        }
+    }
+    let gaps = raw
+        .get("known_gaps")
+        .or_else(|| nested.and_then(|n| n.get("known_gaps")));
+    if let Some(PyValue::Array(items)) = gaps {
+        if items.iter().all(|i| matches!(i, PyValue::Str(_))) {
+            out.push(("known_gaps".to_owned(), PyValue::Array(items.clone())));
+        }
+    }
+    if let Some(PyValue::Array(items)) = raw.get("gates") {
+        out.push(("gates".to_owned(), PyValue::Array(items.clone())));
+    }
+    out
+}
+
+/// Adapt a validator-written result file, or no fields when the
+/// file is absent or unreadable (counts unknown, never invented).
+fn adapt_result_file(path: &Path) -> Vec<(String, PyValue)> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    match parse(&text) {
+        Ok(value @ PyValue::Object(_)) => adapt_result(&value),
+        _ => Vec::new(),
+    }
+}
+
+/// Short host name for row and envelope routing (no domain).
+fn short_hostname() -> String {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap_or_else(|_| std::env::var("HOSTNAME").unwrap_or_default());
+    let short = raw.trim().split('.').next().unwrap_or("").to_owned();
+    if short.is_empty() {
+        "unknown".to_owned()
+    } else {
+        short
+    }
+}
+
+/// Set `key` on an object under construction (last write wins).
+fn obj_set(pairs: &mut Vec<(String, PyValue)>, key: &str, value: PyValue) {
+    pairs.retain(|(name, _)| name != key);
+    pairs.push((key.to_owned(), value));
+}
+
+fn s(text: &str) -> PyValue {
+    PyValue::Str(text.to_owned())
+}
+
+/// The writer-constructed terminal `run.result` event: envelope
+/// fields plus the folded row under `legacy_row`, with `profile`
+/// and `selection_mode` always present at BOTH levels so no
+/// reader has to restore the row to filter scope. The floor is
+/// the row's base evidence (`base_sha`/`base_tree`) and is also
+/// bound as evaluated `admission_floor_evidence`.
+#[allow(clippy::too_many_arguments)]
+fn build_event(
+    project: &ProjectConfig,
+    run_id: &str,
+    commit: &str,
+    tree: &str,
+    floor_sha: &str,
+    floor_tree: &str,
+    observed_at: &str,
+    started_at: &str,
+    finished_at: &str,
+    host: &str,
+    passed: bool,
+    tree_dirty: bool,
+    real_seconds: f64,
+    adapted: Vec<(String, PyValue)>,
+) -> Result<RawEvent, String> {
+    let evidence = PyValue::Object(vec![
+        ("contract".to_owned(), s(ADMISSION_FLOOR_CONTRACT)),
+        ("kind".to_owned(), s("current-main")),
+        ("target_sha".to_owned(), s(commit)),
+        ("target_tree".to_owned(), s(tree)),
+        ("floor_sha".to_owned(), s(floor_sha)),
+        ("floor_tree".to_owned(), s(floor_tree)),
+        ("observed_main_sha".to_owned(), s(floor_sha)),
+        ("observed_at".to_owned(), s(observed_at)),
+        ("run_id".to_owned(), s(run_id)),
+    ]);
+    let mut row: Vec<(String, PyValue)> = vec![
+        ("schema_version".to_owned(), PyValue::Int("6".into())),
+        ("producer".to_owned(), s(&project.producer)),
+        ("record_id".to_owned(), s(&format!("rec-{run_id}"))),
+        ("run_id".to_owned(), s(run_id)),
+        ("commit".to_owned(), s(commit)),
+        ("tree".to_owned(), s(tree)),
+        ("base_sha".to_owned(), s(floor_sha)),
+        ("base_tree".to_owned(), s(floor_tree)),
+        ("commit_anchored".to_owned(), PyValue::Bool(true)),
+        ("tree_dirty".to_owned(), PyValue::Bool(tree_dirty)),
+        ("admission".to_owned(), s("host-limits-live")),
+        ("admission_floor_evidence".to_owned(), evidence),
+        ("log_identity".to_owned(), s(&format!("{run_id}.log"))),
+        ("host".to_owned(), s(host)),
+        ("started_at".to_owned(), s(started_at)),
+        ("finished_at".to_owned(), s(finished_at)),
+        ("result".to_owned(), s(if passed { "pass" } else { "fail" })),
+        ("real_seconds".to_owned(), PyValue::Float(real_seconds)),
+        ("profile".to_owned(), s("full")),
+        ("selection_mode".to_owned(), s("full")),
+    ];
+    if let Some(repo) = &project.repo {
+        obj_set(&mut row, "repo", s(repo));
+    }
+    // Adapted fields override the engine defaults, as in the
+    // Python runner; cell_results merges over its identity pair.
+    let mut cells: Vec<(String, PyValue)> = vec![
+        ("run_id".to_owned(), s(run_id)),
+        ("commit".to_owned(), s(commit)),
+    ];
+    for (key, value) in adapted {
+        if key == "cell_results" {
+            if let PyValue::Object(pairs) = value {
+                for (k, v) in pairs {
+                    obj_set(&mut cells, &k, v);
+                }
+            }
+        } else {
+            obj_set(&mut row, &key, value);
+        }
+    }
+    obj_set(&mut row, "cell_results", PyValue::Object(cells));
+    let row_value = PyValue::Object(row);
+    let scope = |key: &str| {
+        row_value
+            .get(key)
+            .and_then(PyValue::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let event = PyValue::Object(vec![
+        ("schema".to_owned(), s(crate::event::SCHEMA)),
+        ("event_id".to_owned(), s(run_id)),
+        ("event_type".to_owned(), s("run.result")),
+        ("emitted_at".to_owned(), s(finished_at)),
+        ("team".to_owned(), s(&project.team)),
+        ("host".to_owned(), s(host)),
+        ("run_id".to_owned(), s(run_id)),
+        (
+            "producer".to_owned(),
+            PyValue::Object(vec![
+                ("source".to_owned(), s("observed")),
+                ("tool".to_owned(), s(&project.producer)),
+                ("tool_version".to_owned(), s(env!("CARGO_PKG_VERSION"))),
+            ]),
+        ),
+        ("commit".to_owned(), s(commit)),
+        (
+            "outcome".to_owned(),
+            s(if passed { "pass" } else { "fail" }),
+        ),
+        ("profile".to_owned(), s(&scope("profile"))),
+        ("selection_mode".to_owned(), s(&scope("selection_mode"))),
+        ("legacy_row".to_owned(), row_value),
+    ]);
+    let line = dumps_sorted(&event);
+    let raw = crate::event::parse_line(&line).map_err(|e| format!("constructed event: {e}"))?;
+    let codes = crate::event::event_codes(&raw);
+    if !codes.is_empty() {
+        return Err(format!("constructed event violates [{}]", codes.join(", ")));
+    }
+    Ok(raw)
+}
+
+/// Whether a run id is one safe path segment.
+fn valid_run_id(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with('.')
+        && !text.contains("..")
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Terminal handle write + report for the no-row outcomes
+/// (refused / could-not-run). Never writes a ledger row.
+#[allow(clippy::too_many_arguments)]
+fn no_row_finish(
+    layout: &Layout,
+    handle: &mut RunHandle,
+    state: RunState,
+    reason: &str,
+    checkout: Option<PathBuf>,
+    log: PathBuf,
+) -> Result<RunReport, String> {
+    handle.state = state;
+    handle.outcome = Some("no_result".to_owned());
+    handle.exit_code = Some(75);
+    write_handle(layout, handle)?;
+    Ok(RunReport {
+        run_id: handle.run_id.clone(),
+        state: if state == RunState::Refused {
+            "refused".to_owned()
+        } else {
+            "could-not-run".to_owned()
+        },
+        exit_code: 75,
+        row_written: false,
+        reason: reason.to_owned(),
+        checkout,
+        log,
+    })
+}
+
+/// Execute one synchronous run. `append` spools and fans out the
+/// terminal event (the caller owns writer construction); its
+/// error names the refusal while the batch stays spooled.
+/// `Err` is the usage/config class (CLI exit 2): an unresolvable
+/// commit, an empty validate command, an invalid branch or run
+/// id, or state that cannot be created.
+pub fn execute(
+    project: &ProjectConfig,
+    request: &RunRequest,
+    append: &mut dyn FnMut(&RawEvent) -> Result<(), String>,
+) -> Result<RunReport, String> {
+    use std::os::unix::process::CommandExt;
+    if project.validate_command.is_empty() {
+        return Err("no validate command configured ([validate] command)".to_owned());
+    }
+    let branch = project.validate_branch.as_str();
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.contains("..")
+        || branch.chars().any(char::is_whitespace)
+    {
+        return Err(format!("invalid [validate] branch {branch:?}"));
+    }
+    if let Some(remote) = &project.validate_remote {
+        if remote.is_empty() || remote.starts_with('-') || remote.contains('/') {
+            return Err(format!("invalid [validate] remote {remote:?}"));
+        }
+    }
+    let run_id = match &request.run_id {
+        Some(id) if valid_run_id(id) => id.clone(),
+        Some(id) => return Err(format!("invalid run id {id:?}")),
+        None => format!(
+            "run-{}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            std::process::id()
+        ),
+    };
+    let repo = &request.source_repo;
+    let target = git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{}^{{commit}}", request.commit),
+        ],
+        false,
+    )?;
+    if !crate::event::is_lower_hex40(&target) {
+        return Err(format!(
+            "commit {:?} did not resolve to an exact id",
+            request.commit
+        ));
+    }
+    let layout = Layout::open(&project.state_dir)?;
+    let host = short_hostname();
+    let started_at = now_rfc3339();
+    let log = layout.logs.join(format!("{run_id}.log"));
+    let checkout = layout.checkouts.join(&run_id);
+    let mut handle = RunHandle {
+        schema: SCHEMA.to_owned(),
+        run_id: run_id.clone(),
+        commit: target.clone(),
+        cell: request.cell.clone(),
+        state: RunState::Admitted,
+        cleanup: CleanupState::Done,
+        outcome: None,
+        exit_code: None,
+        started_at: Some(started_at.clone()),
+        host_limits_path: None,
+    };
+    // Admission: one lock serializes the count, the floor
+    // observation, and the journal write, so two concurrent starts
+    // cannot both pass the cap or observe different floors.
+    let admission_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(layout.runs.join("admission.lock"))
+        .map_err(|e| format!("admission lock: {e}"))?;
+    admission_file
+        .lock_exclusive()
+        .map_err(|e| format!("admission lock: {e}"))?;
+    let (live, pending) = count_runs(&layout);
+    if live >= project.admission_slots {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::Refused,
+            "admission-slots-full",
+            None,
+            log,
+        );
+    }
+    if matches!(project.cleanup_pending_max, Some(max) if pending > max) {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::Refused,
+            "admission-cleanup-debt",
+            None,
+            log,
+        );
+    }
+    if project.disk_floor_bytes > 0 && free_bytes(&project.state_dir) < project.disk_floor_bytes {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::Refused,
+            "admission-disk-floor",
+            None,
+            log,
+        );
+    }
+    // Floor observation, under the lock: fetch first when asked,
+    // then prove the target contains the observed tip.
+    let fetch = request.fetch_floor.unwrap_or(project.fetch_floor);
+    let observed_ref = match &project.validate_remote {
+        Some(remote) => format!("refs/remotes/{remote}/{branch}"),
+        None => format!("refs/heads/{branch}"),
+    };
+    if fetch {
+        if let Some(remote) = &project.validate_remote {
+            let refspec = format!("+refs/heads/{branch}:{observed_ref}");
+            if git(repo, &["fetch", "--no-tags", remote, &refspec], true).is_err() {
+                return no_row_finish(
+                    &layout,
+                    &mut handle,
+                    RunState::CouldNotRun,
+                    "floor-fetch-failed",
+                    None,
+                    log,
+                );
+            }
+        }
+    }
+    let floor_sha = match git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{observed_ref}^{{commit}}"),
+        ],
+        false,
+    ) {
+        Ok(sha) if crate::event::is_lower_hex40(&sha) => sha,
+        _ => {
+            return no_row_finish(
+                &layout,
+                &mut handle,
+                RunState::CouldNotRun,
+                "floor-unobservable",
+                None,
+                log,
+            )
+        }
+    };
+    let (Ok(floor_tree), Ok(target_tree)) = (
+        git(
+            repo,
+            &["rev-parse", &format!("{floor_sha}^{{tree}}")],
+            false,
+        ),
+        git(repo, &["rev-parse", &format!("{target}^{{tree}}")], false),
+    ) else {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "floor-tree-unobservable",
+            None,
+            log,
+        );
+    };
+    if !is_ancestor(repo, &floor_sha, &target) {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "floor-not-ancestor",
+            None,
+            log,
+        );
+    }
+    let observed_at = now_rfc3339();
+    // Journal BEFORE the checkout exists: handle (cleanup pending)
+    // and sidecar are durable first, so a kill at any later point
+    // leaves sweepable debt, never silent litter.
+    let result_file = project.state_dir.join(format!("{run_id}.result.json"));
+    handle.state = RunState::Materializing;
+    handle.cleanup = CleanupState::Pending;
+    write_handle(&layout, &handle)?;
+    write_sidecar(
+        &layout,
+        &run_id,
+        &serde_json::json!({
+            "schema": ENGINE_SCHEMA,
+            "run_id": run_id.as_str(),
+            "commit": target.as_str(),
+            "target_tree": target_tree.as_str(),
+            "checkout": checkout.display().to_string(),
+            "log": format!("{run_id}.log"),
+            "result_file": result_file.display().to_string(),
+            "command": project.validate_command,
+            "floor": {
+                "ref": observed_ref.as_str(),
+                "sha": floor_sha.as_str(),
+                "tree": floor_tree.as_str(),
+                "observed_at": observed_at.as_str(),
+                "fetched": fetch && project.validate_remote.is_some(),
+            },
+            "submodules": "not-initialized",
+            "live_at_admission": live,
+            "cleanup_pending_at_admission": pending,
+        }),
+    )?;
+    // The life lock marks this supervisor as the run's owner for
+    // admission counting; held until the terminal handle lands.
+    let life_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(layout.runs.join(format!("{run_id}.lock")))
+        .map_err(|e| format!("run life lock: {e}"))?;
+    if life_file.try_lock_exclusive().is_err() {
+        return Err(format!("run {run_id} is already executing"));
+    }
+    let _admission = fs2::FileExt::unlock(&admission_file);
+    // Materialize the exact commit and prove it.
+    let checkout_text = checkout.display().to_string();
+    if git(
+        repo,
+        &["worktree", "add", "--detach", &checkout_text, &target],
+        false,
+    )
+    .is_err()
+    {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "materialization-failed",
+            Some(checkout),
+            log,
+        );
+    }
+    let head = git(&checkout, &["rev-parse", "HEAD^{commit}"], false).unwrap_or_default();
+    let status = git(
+        &checkout,
+        &["status", "--porcelain", "--untracked-files=no"],
+        false,
+    )
+    .unwrap_or_else(|_| "?".to_owned());
+    if head != target || !status.is_empty() {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "materialization-unproven",
+            Some(checkout),
+            log,
+        );
+    }
+    handle.state = RunState::Running;
+    write_handle(&layout, &handle)?;
+    // Supervise: own process group, streamed log, sanitized env.
+    let log_file =
+        File::create(&log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("log clone: {e}"))?;
+    let mut command = Command::new(&project.validate_command[0]);
+    clear_git_env(&mut command);
+    command
+        .args(&project.validate_command[1..])
+        .current_dir(&checkout)
+        .env(RESULT_FILE_ENV, &result_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .process_group(0);
+    let run_started = Instant::now();
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            return no_row_finish(
+                &layout,
+                &mut handle,
+                RunState::CouldNotRun,
+                "validator-spawn-failed",
+                Some(checkout),
+                log,
+            )
+        }
+    };
+    let pgid = child.id() as libc::pid_t;
+    let deadline = (project.child_deadline_seconds > 0)
+        .then(|| Duration::from_secs(project.child_deadline_seconds));
+    let mut expired = false;
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if matches!(deadline, Some(d) if run_started.elapsed() > d) {
+                    expired = true;
+                    // SAFETY: pgid is the live child's own group.
+                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break None,
+        }
+    };
+    let real_seconds = run_started.elapsed().as_secs_f64();
+    if expired {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "validator-deadline-exceeded",
+            Some(checkout),
+            log,
+        );
+    }
+    let Some(exit_status) = exit_status else {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "validator-wait-failed",
+            Some(checkout),
+            log,
+        );
+    };
+    let passed = exit_status.success();
+    let validator_exit = exit_status.code().unwrap_or(1);
+    // A moved checkout can never produce a row; a dirty one writes
+    // an honest tree_dirty row that can never qualify.
+    let head_after = git(&checkout, &["rev-parse", "HEAD^{commit}"], false).unwrap_or_default();
+    if head_after != target {
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "checkout-drifted",
+            Some(checkout),
+            log,
+        );
+    }
+    let status_after = git(
+        &checkout,
+        &["status", "--porcelain", "--untracked-files=no"],
+        false,
+    )
+    .unwrap_or_else(|_| "?".to_owned());
+    let tree_dirty = !status_after.is_empty();
+    handle.state = RunState::Recording;
+    write_handle(&layout, &handle)?;
+    let adapted = adapt_result_file(&result_file);
+    let finished_at = now_rfc3339();
+    let event = build_event(
+        project,
+        &run_id,
+        &target,
+        &target_tree,
+        &floor_sha,
+        &floor_tree,
+        &observed_at,
+        &started_at,
+        &finished_at,
+        &host,
+        passed,
+        tree_dirty,
+        real_seconds,
+        adapted,
+    )?;
+    let append_result = append(&event);
+    // Retire the checkout now; failure leaves journaled debt for
+    // sweep and never touches the recorded verdict.
+    handle.cleanup = if git(
+        repo,
+        &["worktree", "remove", "--force", &checkout_text],
+        false,
+    )
+    .is_ok()
+    {
+        CleanupState::Done
+    } else {
+        CleanupState::Pending
+    };
+    handle.state = if passed {
+        RunState::Passed
+    } else {
+        RunState::Failed
+    };
+    handle.outcome = Some(if passed { "pass" } else { "fail" }.to_owned());
+    handle.exit_code = Some(i64::from(validator_exit));
+    write_handle(&layout, &handle)?;
+    drop(life_file);
+    match append_result {
+        Ok(()) => Ok(RunReport {
+            run_id,
+            state: if passed { "passed" } else { "failed" }.to_owned(),
+            exit_code: if passed { 0 } else { 1 },
+            row_written: true,
+            reason: if passed {
+                "validator-passed"
+            } else {
+                "validator-failed"
+            }
+            .to_owned(),
+            checkout: Some(checkout),
+            log,
+        }),
+        Err(reason) => Ok(RunReport {
+            run_id,
+            state: if passed { "passed" } else { "failed" }.to_owned(),
+            exit_code: 1,
+            row_written: false,
+            reason: format!("append-refused: {reason}"),
+            checkout: Some(checkout),
+            log,
+        }),
+    }
+}
+
+/// Re-prove one row's floor evidence against a repository: the
+/// shared shape/binding validator, then git proofs (floor is an
+/// ancestor of target; both recorded trees match). This is the
+/// CLI-layer verification command's core; `assess` never does I/O.
+pub fn reprove_floor(row: &PyValue, source_repo: &Path) -> Result<(), String> {
+    if let Some(reason) = crate::verdict::admission_floor_refusal(row) {
+        return Err(reason);
+    }
+    let Some(evidence) = row.get("admission_floor_evidence") else {
+        return Err("admission-floor-absent".to_owned());
+    };
+    let get = |key: &str| evidence.get(key).and_then(PyValue::as_str).unwrap_or("");
+    let (target, floor) = (get("target_sha"), get("floor_sha"));
+    if !is_ancestor(source_repo, floor, target) {
+        return Err("floor-not-ancestor".to_owned());
+    }
+    for (sha, tree, name) in [
+        (target, get("target_tree"), "target-tree-mismatch"),
+        (floor, get("floor_tree"), "floor-tree-mismatch"),
+    ] {
+        match git(
+            source_repo,
+            &["rev-parse", &format!("{sha}^{{tree}}")],
+            false,
+        ) {
+            Ok(actual) if actual == tree => {}
+            _ => return Err(name.to_owned()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project() -> ProjectConfig {
+        let mut project = ProjectConfig::defaults(&PathBuf::from("."));
+        project.repo = Some("toy".to_owned());
+        project.team = "team".to_owned();
+        project.producer = "toy-producer".to_owned();
+        project
+    }
+
+    #[test]
+    fn adapt_result_mirrors_the_python_adapter() {
+        let raw = parse(
+            r#"{"executed_tests": 10, "passed_tests": -1,
+                "test_results": {"totals": {"passed_tests": 10, "filtered_tests": 0}},
+                "failures": ["a", "b"], "profile": "full", "selection_mode": "",
+                "coverage": {"x": 1}, "known_gaps": ["g1"], "junk": true}"#,
+        )
+        .expect("parses");
+        let adapted: std::collections::BTreeMap<String, PyValue> =
+            adapt_result(&raw).into_iter().collect();
+        assert_eq!(adapted["executed_tests"], PyValue::Int("10".into()));
+        // Negative top-level value falls back to the nested totals.
+        assert_eq!(adapted["passed_tests"], PyValue::Int("10".into()));
+        assert_eq!(adapted["filtered_tests"], PyValue::Int("0".into()));
+        // A list counts by length; an empty string is dropped.
+        assert_eq!(adapted["failures"], PyValue::Int("2".into()));
+        assert_eq!(adapted["profile"], s("full"));
+        assert!(!adapted.contains_key("selection_mode"));
+        assert!(!adapted.contains_key("junk"));
+        assert_eq!(adapted["known_gaps"], PyValue::Array(vec![s("g1")]));
+    }
+
+    #[test]
+    fn constructed_event_carries_top_level_scope_and_valid_evidence() {
+        let sha = "a".repeat(40);
+        let floor = "b".repeat(40);
+        let event = build_event(
+            &project(),
+            "run-1",
+            &sha,
+            &"c".repeat(40),
+            &floor,
+            &"d".repeat(40),
+            "2030-01-01T00:00:00Z",
+            "2030-01-01T00:00:00Z",
+            "2030-01-01T00:01:00Z",
+            "host1",
+            true,
+            false,
+            60.0,
+            vec![
+                ("executed_tests".to_owned(), PyValue::Int("10".into())),
+                ("passed_tests".to_owned(), PyValue::Int("10".into())),
+                ("filtered_tests".to_owned(), PyValue::Int("0".into())),
+                ("gates_run".to_owned(), PyValue::Int("5".into())),
+                ("gates_expected".to_owned(), PyValue::Int("5".into())),
+                (
+                    "coverage".to_owned(),
+                    PyValue::Object(vec![
+                        ("planned_test_nodes".to_owned(), PyValue::Int("10".into())),
+                        ("executed_test_nodes".to_owned(), PyValue::Int("10".into())),
+                        ("zero_executed_nodes".to_owned(), PyValue::Array(vec![])),
+                        ("absent_nodes".to_owned(), PyValue::Array(vec![])),
+                    ]),
+                ),
+            ],
+        )
+        .expect("event builds");
+        assert_eq!(event.get_str("profile"), Some("full"));
+        assert_eq!(event.get_str("selection_mode"), Some("full"));
+        let row = event.get("legacy_row").expect("legacy_row");
+        assert_eq!(row.get("profile").and_then(PyValue::as_str), Some("full"));
+        assert_eq!(
+            row.get("selection_mode").and_then(PyValue::as_str),
+            Some("full")
+        );
+        assert_eq!(crate::verdict::admission_floor_refusal(row), None);
+        let (ok, reason) =
+            crate::verdict::row_qualifies(row, &sha, &crate::verdict::Policy::default());
+        assert!(ok, "writer-constructed row qualifies: {reason}");
+    }
+
+    #[test]
+    fn run_id_validation_rejects_path_escapes() {
+        assert!(valid_run_id("run-1_ok.x"));
+        assert!(!valid_run_id("../x"));
+        assert!(!valid_run_id("a/b"));
+        assert!(!valid_run_id(".hidden"));
+        assert!(!valid_run_id(""));
+    }
+}
