@@ -1,12 +1,12 @@
 ---
 title: 'wrkslots-eden-transfer-owner-vcs: ownership commands use the recorded VCS for Eden checkouts'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-11-28T17:56:22-05:00
-updated_at: 2026-11-28T17:56:22-05:00
+updated_at: 2026-11-29T05:26:15-05:00
 ---
 
 # Description
@@ -29,3 +29,7 @@ Ownership commands must dispatch checkout checks by the slot record's recorded `
 # Notes
 
 Consumer-blocking: no new Eden slot ownership transfer can complete for the affected validate-slot shape while this assumes a Git-backed checkout. The owner has a hold in place meanwhile, so no live work is at risk while the fix is prepared.
+
+## Resolution
+
+[watermelon-full-preview] Landed on `github/main` as 9253a88f. Ownership checks now dispatch by the recorded VCS in both editions: an Eden checkout is judged by its daemon and Sapling cleanliness, never by Git against its backing store; a Git checkout keeps the existing worktree proof. `supersede-handoff` counts use of an Eden mount as slot use, and the storage censuses skip Eden repositories as the Python census already did. Hermetic differential tests with fake Eden and Sapling binaries and a Git trap prove clean transfers and dirty refusals match across editions. No persisted field or configuration key was added.
