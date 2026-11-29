@@ -630,9 +630,11 @@ def press_seam_line(page: Page, label: str, touch: bool, where: str) -> str:
     """`#2502` (liaison 1247, (a)): a line a seam carries is pressable, and a press opens its stretch. The first seam-carried
     line is brought wholly into view (as `to_middle` does: the list put there, then a scroll of the reader's own) and
     tapped where the reader sees it; the rows it said are shown, the other lines keep their counts, and the invariant
-    holds after it. How far the press moves what stood just above the stretch is reported, not asserted: the press
-    holds the page's reading row, not the line pressed (`#2552`; liaison 1250: whichever of the two lands second
-    asserts it). Answers a note."""
+    holds after it. What stood just above the stretch holds its place through the press, within 0.5 px (rule 370):
+    `#2552` made the press hold the pressed line's place, and liaison 1250 asks whichever of the two lands second to
+    assert it. The line is read and the place measured only on a still list (`#2544`: a fling still running at a
+    measure reads as the page's move). Answers a note."""
+    stand_still(page, f"{label}: {where}: the list never stood still for five frames before the line press")
     spots = page.evaluate(LINE_SPOTS_JS)
     check(bool(spots["lines"]), f"{label}: {where}: no seam carries an unmatched line (a hidden stretch beside a far card's seam)")
     pick = next((one for one in spots["lines"] if one["inView"]), None)
@@ -654,6 +656,7 @@ def press_seam_line(page: Page, label: str, touch: bool, where: str) -> str:
             page.mouse.wheel(0, -120)
         frames(page, 3)
         quiet(page)
+        stand_still(page, f"{label}: {where}: the list never stood still for five frames after bringing the line into view")
         spots = page.evaluate(LINE_SPOTS_JS)
         pick = next((one for one in spots["lines"] if one["at"] == first["at"]), None)
     check(pick is not None and pick["inView"] and pick["tappable"],
@@ -668,7 +671,9 @@ def press_seam_line(page: Page, label: str, touch: bool, where: str) -> str:
     above = page.evaluate_handle("""([at, below]) => { const host = document.getElementById('discord-log').children[at]; if (below) return host;
       let one = host.previousElementSibling; while (one && !one.getClientRects().length) one = one.previousElementSibling; return one; }""",
                                  [pick["at"], pick["below"]]).as_element()
-    above_box = above.bounding_box() if above else None
+    check(above is not None, f"{label}: {where}: nothing stands just above the stretch of the line on seam {pick['seam']}")
+    assert above is not None
+    above_box = above.bounding_box()
     tap_at(page, (float(pick["x"]), float(pick["y"])), touch)
     settle(page)
     frames(page, 4)
@@ -677,13 +682,19 @@ def press_seam_line(page: Page, label: str, touch: bool, where: str) -> str:
           f"{label}: {where}: pressing the line that said {pick['said']} on seam {pick['seam']} showed "
           f"{after['shown'] - before['shown']} held messages and left the lines saying {after['said']} (they said {before['said']})")
     check_counts(page, label, f"{where}, after pressing the line on seam {pick['seam']}")
-    after_box = above.bounding_box() if above else None
-    shift = abs(after_box["y"] - above_box["y"]) if above_box and after_box else float("nan")
+    after_box = above.bounding_box()
+    check(above_box is not None and after_box is not None,
+          f"{label}: {where}: what stood just above the stretch of the line on seam {pick['seam']} has no box (before {above_box}, "
+          f"after {after_box})")
+    assert above_box is not None and after_box is not None
+    shift = abs(after_box["y"] - above_box["y"])
     room_after = page.evaluate(room)
+    check(rule_370(shift), f"{label}: {where}: pressing the line that said {pick['said']} on seam {pick['seam']} moved what stood "
+          f"just above its stretch {shift:.2f} px (rule 370: at most 0.5; the list's position {room_before[0]:.0f} of "
+          f"{room_before[1]:.0f} before, {room_after[0]:.0f} of {room_after[1]:.0f} after)")
     return (f"pressed the unmatched line on seam {pick['seam']} ({'brought into view first' if moved_list else 'in view'}): "
             f"its {pick['said']} messages shown, the lines then said {after['said']}; what stood just above the stretch moved "
-            f"{shift:.2f} px, reported, not asserted: the press holds the page's reading row, tracked by #2552 (the list's "
-            f"position {room_before[0]:.0f} of {room_before[1]:.0f} before, {room_after[0]:.0f} of {room_after[1]:.0f} after)")
+            f"{shift:.2f} px (rule 370, #2552)")
 
 
 # `#2551 search-fill-unfiltered`: every island gap seam in the list: whether it stands (shown, not merged into the seam
