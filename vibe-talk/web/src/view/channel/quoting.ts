@@ -481,10 +481,43 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     // `#2220` strip rule (owner 339: stay placed UNDER the selection): BELOW for touch and mouse alike,
     // clear of the handles after a touch (#819); ABOVE only where there is no room below.
     const aboveGap = touch ? SELECTION_BAR_ROOM_PX : SELECTION_CHIP_GAP_PX;
-    let top = Math.max(SELECTION_CHIP_EDGE_PX,
+    const belowTop = Math.max(SELECTION_CHIP_EDGE_PX,
       Math.min(box.bottom + selectionChipGap, viewHeight - SELECTION_CHIP_EDGE_PX - height));
+    let top = belowTop;
     if (top < box.bottom + selectionChipGap) {
       top = Math.max(SELECTION_CHIP_EDGE_PX, box.top - aboveGap - height);
+    }
+    // `#2495 vibe-talk-chip-strip-short-card-straddle`. The rule above only keeps the strip inside
+    // the window: below words at a short card's foot it stands over the NEXT card's header, and a
+    // tap meant for that card's Reply lands on this strip's chips instead. So a place that would
+    // stand over any control of any other card is refused: above the words instead, and where
+    // above would cover the previous card too, inside the selected card over its own words.
+    // Covering another card's plain text is allowed; covering its controls is not.
+    const stripCoversOtherCard = (candidateTop: number): boolean => {
+      const selected = quoteHeld ? quoteHeld.row : null;
+      const list = selected && selected.parentNode ? selected.parentNode : null;
+      if (!list || !(width > 0) || !(height > 0)) return false;
+      for (const card of list.children) {
+        if (card === selected) continue;
+        if (typeof card.querySelectorAll !== "function") continue;
+        for (const el of card.querySelectorAll("button, a")) {
+          if ((el as HTMLElement).hidden) continue;
+          const rect = el.getBoundingClientRect();
+          if (!(rect.width > 0) || !(rect.height > 0)) continue;
+          if (rect.left < left + width && left < rect.right &&
+            rect.top < candidateTop + height && candidateTop < rect.bottom) return true;
+        }
+      }
+      return false;
+    };
+    if (stripCoversOtherCard(top)) {
+      const aboveTop = Math.max(SELECTION_CHIP_EDGE_PX, box.top - aboveGap - height);
+      const cardRect = quoteHeld && quoteHeld.row ? quoteHeld.row.getBoundingClientRect() : null;
+      const insideTop = cardRect && height > 0
+        ? Math.max(SELECTION_CHIP_EDGE_PX,
+          Math.min(Math.max(top, cardRect.top), Math.max(cardRect.top, cardRect.bottom - height)))
+        : top;
+      top = [aboveTop, belowTop, insideTop].find((candidate) => !stripCoversOtherCard(candidate)) ?? insideTop;
     }
     selectionChipGap = top - box.bottom;
     // `#2220`. ONE position write, on the container. Chips never move individually.

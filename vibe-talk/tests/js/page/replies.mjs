@@ -4021,6 +4021,103 @@ test("`#2220 vibe-talk-selection-chip-rigid-row`: the strip stands under the wor
   assert.equal(chipAt(page)?.top, Math.max(edge, words.top - gap - height), "the strip did not go above the words");
 });
 
+test("`#2495 vibe-talk-chip-strip-short-card-straddle`: the strip never stands over another card's controls", async () => {
+  const gap = sourceConstant("SELECTION_CHIP_GAP_PX");
+  // The strip's vertical span as placed, and every OTHER card's control whose centre falls in it:
+  // the fixture lays cards full-width, so the centre hit test is vertical there; the 2-D
+  // elementFromPoint form runs in the browser evidence. A covered centre is a tap stolen.
+  const coveredControls = (page, selected) => {
+    const at = chipAt(page);
+    if (!at) return [];
+    const height = page.el("selection-chip-row").getBoundingClientRect().height;
+    const covered = [];
+    for (const card of page.el("discord-log").children) {
+      if (card === selected || !card.querySelectorAll) continue;
+      const cardBox = card.getBoundingClientRect();
+      for (const el of card.querySelectorAll("button, a")) {
+        if (el.hidden) continue;
+        const r = el.getBoundingClientRect();
+        if (!(r.height > 0)) continue;
+        const cy = (r.top + r.bottom) / 2;
+        // A browser keeps a card's controls inside its box; the fixture's stacked rects can
+        // spill past it, and those spills are not tap targets over another card.
+        if (cy < cardBox.top || cy > cardBox.bottom) continue;
+        if (cy >= at.top && cy <= at.top + height) {
+          covered.push(`${card.getAttribute("data-id")}:${el.className || el.tagName}`);
+        }
+      }
+    }
+    return covered;
+  };
+  // The fixture lays the strip flat (no CSS size), so give it the size the browser gives it and
+  // the cards a phone's width: the placement reads those boxes, as it reads the real ones.
+  const modelStrip = (p) => {
+    const strip = p.el("selection-chip-row");
+    strip.style.height = "52px";
+    strip.clientWidth = 188;
+    for (const li of p.el("discord-log").children) {
+      for (const el of [li, ...li.descendants()]) el.clientWidth = 360;
+    }
+  };
+  // Short card mid-list, words at its foot: below would stand over the next card's header.
+  const page = await quotePage();
+  modelStrip(page);
+  const first = rowWithId(page, "1000000000000000001");
+  const topsBefore = page.el("discord-log").children.map((li) => li.getBoundingClientRect().top);
+  await page.documentEvent("pointerdown", { pointerType: "mouse", target: wordsIn(first) });
+  await page.selectText(wordsIn(first), null, "about the runner");
+  assert.deepStrictEqual(coveredControls(page, first), [], "the strip covers another card's controls");
+  assert.ok(chipAt(page).top < wordsIn(first).getBoundingClientRect().top,
+    "below covered the next card, so the strip did not flip above the words");
+  assert.deepStrictEqual(page.el("discord-log").children.map((li) => li.getBoundingClientRect().top),
+    topsBefore, "showing the strip moved the list");
+  // The strip's own chip still works from its flipped place.
+  await page.el("selection-chip").click();
+  await page.settle();
+  assert.equal(page.el("quick-reply-quote").textContent, "about the runner", "the flipped chip quoted nothing");
+  await page.el("quick-reply-cancel").click();
+  await page.settle();
+  // Last card: no card below, so below the words stands as before.
+  const last = rowWithId(page, "1000000000000000003");
+  await page.selectText(wordsIn(last), null, "the second");
+  assert.equal(chipAt(page)?.top, wordsIn(last).getBoundingClientRect().bottom + gap,
+    "with no card below, the strip left its place under the words");
+  assert.deepStrictEqual(coveredControls(page, last), [], "the last card's strip covers a control");
+  // Tall card between short ones: above the words is inside the tall card, clear of both neighbours.
+  const tall = newPage(new Map(), SCRIPT);
+  await signIn(tall);
+  await showDiscord(tall, [
+    message({ id: "1000000000000000011", content: "a short note before" }),
+    message({ id: "1000000000000000012", content: Array(6).fill("the tall one says a full line here.").join(" ") }),
+    message({ id: "1000000000000000013", content: "a short note after" }),
+  ]);
+  modelStrip(tall);
+  const tallRow = rowWithId(tall, "1000000000000000012");
+  await tall.documentEvent("pointerdown", { pointerType: "mouse", target: wordsIn(tallRow) });
+  await tall.selectText(wordsIn(tallRow), null, "the tall one");
+  assert.deepStrictEqual(coveredControls(tall, tallRow), [], "the tall card's strip covers a neighbour's controls");
+  // Sandwiched short card: the previous card shrunk so above reaches its controls too; the strip
+  // then stands inside the selected card, over its own words, and over no control at all.
+  const mid = rowWithId(page, "1000000000000000002");
+  rowWithId(page, "1000000000000000001").style.height = "20px";
+  page.el("selection-chip-row").style.height = "120px";
+  await page.selectText(wordsIn(mid), null, "the deploy");
+  assert.deepStrictEqual(coveredControls(page, mid), [], "the sandwiched strip covers another card's controls");
+  const card = mid.getBoundingClientRect();
+  const height = page.el("selection-chip-row").getBoundingClientRect().height;
+  assert.ok(chipAt(page).top >= card.top && chipAt(page).top + height <= card.bottom,
+    "with both sides covered, the strip did not stand inside its own card");
+  // THE CONTROL: with the other-card check removed, the mid-list strip covers the next card again.
+  const control = await quotePage(null, await brokenModule([{ file: "src/view/channel/quoting.ts",
+    find: "stripCoversOtherCard(top)", replace: "false" }]));
+  modelStrip(control);
+  const theirs = rowWithId(control, "1000000000000000001");
+  await control.documentEvent("pointerdown", { pointerType: "mouse", target: wordsIn(theirs) });
+  await control.selectText(wordsIn(theirs), null, "about the runner");
+  assert.notDeepStrictEqual(coveredControls(control, theirs), [],
+    "without the check the strip covered nothing, so this test cannot see the hazard");
+});
+
 // --- `#2231 vibe-talk-selection-strip-atomic`: the strip and every chip in it paint in ONE frame -----
 
 /** The strip's parts, left to right: WTF?, Quoted reply, the dismiss X. */
