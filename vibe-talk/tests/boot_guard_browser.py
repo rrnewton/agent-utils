@@ -9,6 +9,8 @@ in light and dark:
 - the sign-in screen still comes up;
 - the page's error panel, in its flow above the screens and never over the sign-in, says once
   "Couldn't start the control bar; the rest of the page works.";
+- past the panel's 12 s self-clear time the sentence still stands and the sign-in field has not moved (0.5 px),
+  and x takes it away (a boot failure stays until the reader dismisses it, the liaison's 1286);
 - the failure is logged once to the console, and nothing escapes as an uncaught page error;
 - the rest of the page works: signing in reaches the main screen.
 
@@ -92,6 +94,18 @@ def walk(chromium: BrowserType, label: str, width: int, height: int, touch: bool
                   f"{case}: the error panel stands over the sign-in screen: {boxes}")
             if shots is not None:
                 page.screenshot(path=str(shots / f"{case}-start-failed.png"))
+            # The liaison's 1286: a boot failure stays until x, so the sign-in field never moves on its own while a
+            # token is typed. Past the panel's 12 s self-clear by the page's own clock: a timer armed now, after the
+            # panel's, can fire only after it.
+            field_top = float(page.evaluate("() => document.getElementById('api-token').getBoundingClientRect().top"))
+            page.evaluate("() => new Promise((done) => setTimeout(done, 12_500))")
+            later = page.evaluate("() => ({ shown: !document.getElementById('error-wrap').hidden,"
+                                  " field: document.getElementById('api-token').getBoundingClientRect().top })")
+            check(bool(later["shown"]), f"{case}: the boot failure's sentence took itself away after the panel's self-clear time")
+            moved = abs(float(later["field"]) - field_top)
+            check(moved <= 0.5, f"{case}: the sign-in field moved {moved:.3f} px while the sentence stood (limit 0.5)")
+            page.click("#dismiss-error")
+            browser_waits.wait_until(page, "() => document.getElementById('error-wrap').hidden", f"{case}: x taking the sentence away")
             once = [line for line in logged if "couldn't start the control bar" in line]
             check(len(once) == 1, f"{case}: the failure was logged {len(once)} times, not once: {logged}")
             check(not errors, f"{case}: a start act's throw escaped as a page error: {errors}")
@@ -108,7 +122,8 @@ def walk(chromium: BrowserType, label: str, width: int, height: int, touch: bool
             context.close()
             return (f"{case} {width}x{height}: sign-in up after the throw; the panel said {SENTENCE!r} above the sign-in "
                     f"(panel foot {boxes['panel']['bottom']:.0f} px, screen top {boxes['screen']['top']:.0f} px); "
-                    "logged once; signed in to the main screen")
+                    f"logged once; after the self-clear time the sentence stood and the field moved {moved:.3f} px; "
+                    "x took it away; signed in to the main screen")
     finally:
         api.stopping.set()
         server.shutdown()

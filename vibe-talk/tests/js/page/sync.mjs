@@ -7542,6 +7542,13 @@ test("`#2569 walk-boot-signin-stall`: two start acts that throw still leave the 
   assert.deepStrictEqual(shown, ["Couldn't start the sign-in note and the control bar; the rest of the page works."],
     "the failures were not said once, in one plain sentence naming both");
   assert.equal(page.el("error-wrap").hidden, false, "the sentence was not shown in the error panel");
+  // The liaison's 1286: a boot failure stays until the reader takes it away, so the sign-in form never
+  // moves on its own while a token is typed. The panel's other failures clear themselves after 12 s.
+  page.expireTimers(12_000);
+  assert.equal(page.el("error-wrap").hidden, false, "a boot failure's sentence took itself away after 12 s");
+  await page.el("dismiss-error").click();
+  await page.settle();
+  assert.equal(page.el("error-wrap").hidden, true, "× did not take the boot failure's sentence away");
 });
 
 test("`#2569 walk-boot-signin-stall`: the act that picks the opening screen throwing partway still ends on the sign-in screen", async () => {
