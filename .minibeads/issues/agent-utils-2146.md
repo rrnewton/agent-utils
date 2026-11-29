@@ -1,12 +1,12 @@
 ---
 title: 'wrkslots-fenced-finish-strands-seal-on-busy-state-lock: a fenced validate finish refuses on a busy state lock and strands the batch seal'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-11-23T05:45:00-05:00
-updated_at: 2026-11-23T05:45:00-05:00
+updated_at: 2026-11-28T21:12:20-05:00
 ---
 
 # Description
@@ -44,3 +44,15 @@ identically on clean main, so it is the wall-bound census family
 The Rust edition's ordinary completion still waits `--wait-lock`
 and it has no shared remove budget; that divergence is recorded
 here for the edition cutover.
+
+## Resolution
+
+Commit 1 landed on main as 3aa4349b..82be50d2 (tip 82be50d2):
+after the path fence, a validate finish waits a bounded 600 s for
+the state lock (holding writer intent) to revalidate, roll back or
+record completion, and refuses only at the bound with its finish
+journal and batch seal kept for recover; the grouped path matches
+the serial shape; the seal-retire take waits its own bound; and
+every pre-fence lock take of a remove shares one budget counting
+only blocked time. Part 2 (the audit's lock hold) remains open as
+its own commit.
