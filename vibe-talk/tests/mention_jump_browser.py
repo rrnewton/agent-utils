@@ -258,6 +258,13 @@ BOX_JS = """(id) => {
           rows: document.querySelectorAll('#discord-log > li').length};
 }"""
 
+# `#2546`: what a paging wait that reached the backstop saw: the Older messages control and the rows.
+OLDER_STATE_JS = """() => {
+  const c = document.getElementById('load-older');
+  return {rows: document.querySelectorAll('#discord-log > li').length,
+          control: c ? {hidden: c.hidden, disabled: c.disabled, label: c.textContent} : null};
+}"""
+
 
 def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -313,12 +320,12 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             page.fill("#api-token", TOKEN)
             page.click("#save-token")
             try:
-                page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
+                page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=browser_waits.HANG_BACKSTOP_MS)
                 if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
                     page.click("#welcome-start")
             except Exception:
                 pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-            page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+            page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
 
             # The mention: one mention, so the tap jumps straight to its message.
             reader.tap("#documents-list .doc-card .doc-mentions-link", phone)
@@ -383,8 +390,11 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 "() => { const c = document.getElementById('load-older');"
                 " if (!c || c.hidden) return false; c.click(); return true; }")
             check(bool(pressed), f"{label}: no Load older control offered above the landing")
+            # `#2546 mention-jump-paging-wait`: the step is done when its rows are drawn. The page
+            # applies a step's rows in the same task that ends its read, so the row count growing
+            # is the completion itself; only the hang backstop bounds it (owner rule 346).
             reader.wait(f"() => document.querySelectorAll('#discord-log > li').length > {rows_now}",
-                        "the older page never drew")
+                        f"the older page never drew above {rows_now} rows", state=OLDER_STATE_JS)
             reader.still(landed, "an older page above it")
             notes.append("older page above held it")
 
@@ -393,7 +403,8 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             before_asked = api.summaries_asked
             reader.click("#action-menu-open")
             reader.click("#summarise")
-            deadline = time.monotonic() + 10
+            # `#2546`: a condition wait; the clock is only the hang backstop.
+            deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
             while api.summaries_asked <= before_asked and time.monotonic() < deadline:
                 page.wait_for_timeout(25)
             check(api.summaries_asked > before_asked, f"{label}: Summaries on asked for no summary")
@@ -433,8 +444,19 @@ class Reader:
     def click(self, selector: str) -> None:
         self.page.click(selector)
 
-    def wait(self, condition: str, why: str, seconds: float = 20) -> None:
-        self.page.wait_for_function(condition, timeout=int(seconds * 1000))
+    def wait(self, condition: str, why: str, *, state: str | None = None) -> None:
+        """Wait for a page-side condition; the clock is only the hang backstop (`#2546`, owner rule
+        346). Reaching it raises `why`, with the page's `state` where one is given, so a wedged
+        page reads as state, never as a bare timeout."""
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        try:
+            self.page.wait_for_function(condition, timeout=browser_waits.HANG_BACKSTOP_MS)
+        except PlaywrightTimeoutError:
+            seen = json.dumps(self.page.evaluate(state)) if state else "not recorded"
+            raise AssertionError(
+                f"{self.label}: {why}: the condition was still false at the hang backstop "
+                f"({browser_waits.HANG_BACKSTOP_MS / 1000:g}s); page state: {seen}") from None
 
     def box(self) -> LandedBox:
         found = self.page.evaluate(BOX_JS, TARGET)
@@ -452,7 +474,8 @@ class Reader:
         """Wait until the automatic paging above the landing stops adding rows."""
         last = -1
         stable = 0
-        deadline = time.monotonic() + 20
+        # `#2546`: the hang backstop, not a budget: paging that is still adding rows is not a fault.
+        deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
         while time.monotonic() < deadline:
             rows = self.box()["rows"]
             if rows == last:
