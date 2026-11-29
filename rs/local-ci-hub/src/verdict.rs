@@ -14,9 +14,16 @@
 //! ("looser" accepts what the authority can refuse, "stricter" refuses
 //! what the authority can accept):
 //!
-//! - Admission verdict, admission floor-evidence validation, and the
-//!   disjoint-main / queue-base proofs (git and subprocess I/O, plus
-//!   deployment policy strings): skipped, looser.
+//! - Admission verdict and the disjoint-main / queue-base proofs
+//!   (git and subprocess I/O, plus deployment policy strings):
+//!   skipped, looser. Admission floor evidence IS evaluated when
+//!   present, for the generic `local-ci-hub/admission-floor/v1`
+//!   contract only (see [`admission_floor_refusal`]): shape and
+//!   bindings fail closed, while ancestry itself is proven by the
+//!   writing engine and re-provable at the CLI layer, never in this
+//!   pure predicate. Evidence in any other contract refuses as
+//!   malformed here until a reader verifies that contract's own
+//!   artifact digests and bindings.
 //! - Release payload-table identity and the pairless-builder cutoff,
 //!   schema, and repository rules: approximated by checking a string
 //!   builder field (and build-mode data) against
@@ -555,20 +562,110 @@ pub fn event_time_micros(row: &PyValue) -> Option<i64> {
     parse_event_time(str_of(row, "finished_at")?)
 }
 
+/// Contract tag of the one evaluated admission-floor shape.
+pub const ADMISSION_FLOOR_CONTRACT: &str = "local-ci-hub/admission-floor/v1";
+
+/// Validate a row's `admission_floor_evidence` for exact shape and
+/// bindings, returning a stable refusal reason, or `None` when the
+/// evidence is absent (null included: legacy rows keep today's
+/// behaviour) or valid. This is the ONE validator both the receipt
+/// path ([`row_qualifies`]) and the qualified-rows view
+/// ([`is_qualified_measurement`]) share.
+///
+/// The evaluated shape is deliberately small: exactly the nine keys
+/// `contract`, `kind`, `target_sha`, `target_tree`, `floor_sha`,
+/// `floor_tree`, `observed_main_sha`, `observed_at`, `run_id`;
+/// contract [`ADMISSION_FLOOR_CONTRACT`]; kind `current-main` (the
+/// only v1 kind: the floor is the observed landing-branch tip and
+/// the target contains it); every sha/tree 40 lowercase hex;
+/// `target_sha` bound to the row's `commit` and `run_id` to the
+/// row's `run_id`; `observed_main_sha == floor_sha`; `observed_at`
+/// RFC 3339 UTC. Unknown or duplicate keys refuse. Ancestry (floor
+/// is an ancestor of target) is NOT re-proven here: the writing
+/// engine proves it under its admission lock, and the CLI layer can
+/// re-prove it with git; this pure predicate judges shape and
+/// bindings only. Evidence in any other contract refuses as
+/// malformed, never accepted on shape alone.
+pub fn admission_floor_refusal(row: &PyValue) -> Option<String> {
+    let evidence = present(row, "admission_floor_evidence")?;
+    let PyValue::Object(pairs) = evidence else {
+        return Some("admission-floor-not-object".to_owned());
+    };
+    const KEYS: [&str; 9] = [
+        "contract",
+        "kind",
+        "target_sha",
+        "target_tree",
+        "floor_sha",
+        "floor_tree",
+        "observed_main_sha",
+        "observed_at",
+        "run_id",
+    ];
+    let mut seen: Vec<&str> = Vec::new();
+    for (key, _) in pairs {
+        if !KEYS.contains(&key.as_str()) {
+            return Some("admission-floor-unknown-key".to_owned());
+        }
+        if seen.contains(&key.as_str()) {
+            return Some("admission-floor-duplicate-key".to_owned());
+        }
+        seen.push(key.as_str());
+    }
+    let field = |key: &str| -> Result<&str, String> {
+        match evidence.get(key).and_then(PyValue::as_str) {
+            Some(text) => Ok(text),
+            None => Err(format!("admission-floor-missing-{key}")),
+        }
+    };
+    let hex40 = |key: &str| -> Result<&str, String> {
+        let text = field(key)?;
+        if is_lower_hex40(text) {
+            Ok(text)
+        } else {
+            Err(format!("admission-floor-{key}-invalid"))
+        }
+    };
+    let check = (|| -> Result<(), String> {
+        if field("contract")? != ADMISSION_FLOOR_CONTRACT {
+            return Err("admission-floor-contract-mismatch".to_owned());
+        }
+        if field("kind")? != "current-main" {
+            return Err("admission-floor-kind-unsupported".to_owned());
+        }
+        if hex40("target_sha")? != str_of(row, "commit").unwrap_or("") {
+            return Err("admission-floor-target-sha-unbound".to_owned());
+        }
+        hex40("target_tree")?;
+        let floor_sha = hex40("floor_sha")?;
+        hex40("floor_tree")?;
+        if hex40("observed_main_sha")? != floor_sha {
+            return Err("admission-floor-observed-main-sha-unbound".to_owned());
+        }
+        if !crate::event::is_rfc3339_utc(field("observed_at")?) {
+            return Err("admission-floor-observed-at-invalid".to_owned());
+        }
+        if field("run_id")? != str_of(row, "run_id").unwrap_or("") {
+            return Err("admission-floor-run-id-unbound".to_owned());
+        }
+        Ok(())
+    })();
+    check.err()
+}
+
 /// Whether `row` is a qualified measurement for the qualified-rows
 /// view: a HARD green (derived class, label never trusted), built by
 /// the policy builder, `result == "pass"`, a positive executed test
 /// count, complete gate accounting, and a parseable event time.
 /// This is a measurement population, not a landing verdict.
 ///
-/// Admission floor evidence is the one clause this view cannot
-/// evaluate yet (the admission family is still a documented skip):
-/// a row carrying it is refused by name
-/// (`admission-floor-evidence-unevaluated`) and never listed,
-/// failing closed until the admission clauses land — a gating view
-/// must never list a row the authority's check would refuse.
+/// Carried admission floor evidence is evaluated by
+/// [`admission_floor_refusal`]: valid generic evidence is listable,
+/// malformed or unbound evidence is never listed, failing closed —
+/// a gating view must never list a row the authority's check would
+/// refuse.
 pub fn is_qualified_measurement(row: &PyValue, policy: &Policy) -> bool {
-    if present(row, "admission_floor_evidence").is_some() {
+    if admission_floor_refusal(row).is_some() {
         return false;
     }
     derive_green_class(row).as_deref() == Some("hard")
@@ -610,6 +707,9 @@ pub fn row_qualifies(row: &PyValue, sha: &str, policy: &Policy) -> (bool, String
     }
     if !matches!(row.get("tree_dirty"), Some(PyValue::Bool(false))) {
         return refuse("tree-dirty");
+    }
+    if let Some(reason) = admission_floor_refusal(row) {
+        return (false, reason);
     }
     if str_of(row, "profile") != Some("full") {
         return refuse("profile-not-full");
@@ -857,6 +957,16 @@ pub fn disposition(row: &PyValue, sha: &str, policy: &Policy) -> Disposition {
         } else {
             Disposition::Ignored
         };
+    }
+    // A purported pass whose carried floor evidence is malformed or
+    // unbound is withheld evidence, never a qualifying green and
+    // never silently ignored. A failure row's latch is unaffected:
+    // the evidence clause only ever blocks a green.
+    if result == Some("pass")
+        && str_of(row, "commit") == Some(sha)
+        && admission_floor_refusal(row).is_some()
+    {
+        return Disposition::Withheld;
     }
     if row_qualifies(row, sha, policy).0 {
         return Disposition::Qualifying;
@@ -1243,10 +1353,154 @@ mod tests {
         assert_eq!(outcome.verdict, Verdict::NotQualified);
     }
 
+    /// One valid generic floor-evidence object bound to `happy()`
+    /// (floor sha/tree are its base sha/tree) plus its `run_id`.
+    fn valid_floor_evidence() -> PyValue {
+        PyValue::Object(vec![
+            ("contract".to_owned(), s(ADMISSION_FLOOR_CONTRACT)),
+            ("kind".to_owned(), s("current-main")),
+            ("target_sha".to_owned(), s(SHA)),
+            ("target_tree".to_owned(), hex40("a")),
+            ("floor_sha".to_owned(), hex40("b")),
+            ("floor_tree".to_owned(), hex40("c")),
+            ("observed_main_sha".to_owned(), hex40("b")),
+            ("observed_at".to_owned(), s("2030-01-01T00:00:00Z")),
+            ("run_id".to_owned(), s("run-1")),
+        ])
+    }
+
+    fn row_with_floor(evidence: PyValue) -> PyValue {
+        let row = set(&happy(), "run_id", s("run-1"));
+        set(&row, "admission_floor_evidence", evidence)
+    }
+
+    #[test]
+    fn valid_floor_evidence_qualifies_through_both_paths() {
+        let row = row_with_floor(valid_floor_evidence());
+        assert_eq!(admission_floor_refusal(&row), None);
+        let (ok, reason) = row_qualifies(&row, SHA, &Policy::default());
+        assert!(ok, "reason: {reason}");
+        assert_eq!(
+            disposition(&row, SHA, &Policy::default()),
+            Disposition::Qualifying
+        );
+        assert!(is_qualified_measurement(&row, &Policy::default()));
+        let outcome = assess(std::slice::from_ref(&row), SHA, &Policy::default());
+        assert_eq!(outcome.verdict, Verdict::Qualified);
+    }
+
+    #[test]
+    fn malformed_floor_evidence_refuses_each_field_in_turn() {
+        fn mutated(key: &str, value: PyValue) -> PyValue {
+            let PyValue::Object(mut pairs) = valid_floor_evidence() else {
+                unreachable!()
+            };
+            pairs.retain(|(name, _)| name != key);
+            pairs.push((key.to_owned(), value));
+            PyValue::Object(pairs)
+        }
+        fn dropped(key: &str) -> PyValue {
+            let PyValue::Object(mut pairs) = valid_floor_evidence() else {
+                unreachable!()
+            };
+            pairs.retain(|(name, _)| name != key);
+            PyValue::Object(pairs)
+        }
+        let mut with_extra = match valid_floor_evidence() {
+            PyValue::Object(mut pairs) => {
+                pairs.push(("extra".to_owned(), s("x")));
+                PyValue::Object(pairs)
+            }
+            _ => unreachable!(),
+        };
+        let cases: Vec<(PyValue, &str)> = vec![
+            (s("not-an-object"), "admission-floor-not-object"),
+            (
+                std::mem::replace(&mut with_extra, PyValue::Null),
+                "admission-floor-unknown-key",
+            ),
+            (dropped("contract"), "admission-floor-missing-contract"),
+            (
+                mutated("contract", s("other/v9")),
+                "admission-floor-contract-mismatch",
+            ),
+            (dropped("kind"), "admission-floor-missing-kind"),
+            (
+                mutated("kind", s("none")),
+                "admission-floor-kind-unsupported",
+            ),
+            (dropped("target_sha"), "admission-floor-missing-target_sha"),
+            (
+                mutated("target_sha", s("ABC")),
+                "admission-floor-target_sha-invalid",
+            ),
+            (
+                mutated("target_sha", hex40("d")),
+                "admission-floor-target-sha-unbound",
+            ),
+            (
+                mutated("target_tree", s("zz")),
+                "admission-floor-target_tree-invalid",
+            ),
+            (
+                mutated("floor_sha", s("B".repeat(40).as_str())),
+                "admission-floor-floor_sha-invalid",
+            ),
+            (dropped("floor_tree"), "admission-floor-missing-floor_tree"),
+            (
+                mutated("floor_tree", int(7)),
+                "admission-floor-missing-floor_tree",
+            ),
+            (
+                mutated("observed_main_sha", hex40("e")),
+                "admission-floor-observed-main-sha-unbound",
+            ),
+            (
+                mutated("observed_at", s("2030-01-01 00:00:00")),
+                "admission-floor-observed-at-invalid",
+            ),
+            (
+                mutated("run_id", s("run-2")),
+                "admission-floor-run-id-unbound",
+            ),
+        ];
+        for (evidence, want) in cases {
+            let row = row_with_floor(evidence);
+            assert_eq!(
+                admission_floor_refusal(&row).as_deref(),
+                Some(want),
+                "want {want}"
+            );
+            let (ok, reason) = row_qualifies(&row, SHA, &Policy::default());
+            assert!(!ok && reason == want, "want {want}, got {reason}");
+            assert_eq!(
+                disposition(&row, SHA, &Policy::default()),
+                Disposition::Withheld,
+                "want {want} withheld"
+            );
+            assert!(
+                !is_qualified_measurement(&row, &Policy::default()),
+                "want {want} unlisted"
+            );
+        }
+        // The consumer-style unevaluated shape still fails closed.
+        let row = row_with_floor(PyValue::Object(vec![("floor_kind".to_owned(), s("none"))]));
+        assert_eq!(
+            admission_floor_refusal(&row).as_deref(),
+            Some("admission-floor-unknown-key")
+        );
+        // A row without the binding run_id refuses valid evidence.
+        let row = remove(&row_with_floor(valid_floor_evidence()), "run_id");
+        assert_eq!(
+            admission_floor_refusal(&row).as_deref(),
+            Some("admission-floor-run-id-unbound")
+        );
+    }
+
     #[test]
     fn admission_floor_evidence_unevaluated_refuses() {
-        // A row the authority's admission clause would judge is
-        // refused by name here until that clause lands: never listed.
+        // A row whose carried evidence is not the evaluated generic
+        // shape is refused by name and never listed.
         let row = set(
             &happy(),
             "admission_floor_evidence",
