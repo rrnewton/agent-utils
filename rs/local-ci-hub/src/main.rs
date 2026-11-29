@@ -760,6 +760,10 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             }
         },
     };
+    // Hold the admission lock across the whole listing so a
+    // liveness probe cannot land between a start creating a
+    // claim/life lock file and locking it.
+    let probe = local_ci_hub::run_engine::lock_liveness_probe(&runs_dir);
     let entries = match read_run_entries(&runs_dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -771,7 +775,11 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
         RunEntry::Handle { file, handle } => serde_json::json!({
             "file": file,
             "handle": handle,
-            "liveness": local_ci_hub::run_engine::liveness(&runs_dir, handle),
+            "liveness": if Path::new(file).file_stem().and_then(|n| n.to_str()) == Some(handle.run_id.as_str()) {
+                local_ci_hub::run_engine::liveness(&runs_dir, handle, &probe)
+            } else {
+                "invalid"
+            },
         }),
         RunEntry::Unreadable { file, error } => serde_json::json!({
             "file": file,
@@ -808,7 +816,7 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                                 .ok()
                                 .and_then(|v| v.as_str().map(str::to_owned))
                                 .unwrap_or_default(),
-                            local_ci_hub::run_engine::liveness(&runs_dir, handle),
+                            local_ci_hub::run_engine::liveness(&runs_dir, handle, &probe),
                         ),
                         RunEntry::Unreadable { file, error } => {
                             println!("UNREADABLE {file}: {error}")
@@ -892,7 +900,7 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                                 .unwrap_or_default(),
                             handle.host_limits_path.as_deref().unwrap_or("-"),
                             file,
-                            local_ci_hub::run_engine::liveness(&runs_dir, handle),
+                            local_ci_hub::run_engine::liveness(&runs_dir, handle, &probe),
                         );
                         for entry in &entries {
                             if let RunEntry::Unreadable { file, error } = entry {
@@ -1631,12 +1639,17 @@ fn run_sweep(cli: &Cli, dry_run: bool) -> ! {
         eprintln!("local-ci-hub: {error}");
         std::process::exit(2);
     };
-    let (_deployment, project) = match load_configs(cli) {
+    let (deployment, project) = match load_configs(cli) {
         Ok(pair) => pair,
         Err(error) => fail(error),
     };
     let project = project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")));
-    match local_ci_hub::run_engine::sweep(&project, dry_run) {
+    let spool_dir = deployment
+        .spool_dir
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| project.state_dir.join("spool"));
+    match local_ci_hub::run_engine::sweep(&project, &spool_dir, dry_run) {
         Ok(report) => {
             if cli.json {
                 println!(

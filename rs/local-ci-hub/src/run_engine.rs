@@ -279,12 +279,23 @@ fn set_sidecar_field(
     write_sidecar(layout, run_id, sidecar)
 }
 
-/// Whether a file lock is held (liveness is lock ownership, never
-/// a bare stored pid).
+/// Whether a regular lock file is held (liveness is lock
+/// ownership, never a bare stored pid). The nonblocking open
+/// means a FIFO or other special file planted at a lock path is
+/// reported unheld instead of hanging the probe.
 fn lock_held(path: &Path) -> bool {
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let Ok(file) = options.open(path) else {
         return false;
     };
+    if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+        return false;
+    }
     match file.try_lock_exclusive() {
         Ok(()) => {
             let _ = fs2::FileExt::unlock(&file);
@@ -332,11 +343,44 @@ fn ownership_lock_held(layout: &Layout, run_id: &str) -> bool {
         || lock_held(&life_lock_path(&layout.engine, run_id))
 }
 
+/// Admission-lock guard for external liveness probes. Holding
+/// it closes the race where a probe's own try-lock lands
+/// between a start creating a claim/life lock file and locking
+/// it: starts create those files only under this same lock.
+pub struct LivenessProbe {
+    _admission: Option<File>,
+}
+
+/// Lock the admission file beside a handles directory, when it
+/// already exists, for a consistent liveness snapshot. A
+/// missing lock file is not created: listing stays read-only.
+pub fn lock_liveness_probe(runs_dir: &Path) -> LivenessProbe {
+    let state_dir = if runs_dir.file_name().and_then(|name| name.to_str()) == Some("runs") {
+        runs_dir.parent().unwrap_or(runs_dir)
+    } else {
+        runs_dir
+    };
+    let admission = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(state_dir.join("admission.lock"))
+        .ok()
+        .and_then(|file| file.lock_exclusive().ok().map(|()| file));
+    LivenessProbe {
+        _admission: admission,
+    }
+}
+
 /// Lock-ownership liveness for one handle: `terminal` for a
 /// terminal verdict, `live` while a claim or life lock is held,
-/// and `orphaned` for a non-terminal run nobody owns. This
-/// reads only the two recorded lock paths; it never scans /proc.
-pub fn liveness(runs_dir: &Path, handle: &RunHandle) -> &'static str {
+/// `orphaned` for a non-terminal run nobody owns, and `invalid`
+/// for a run id that cannot name engine files. The caller holds
+/// a [`LivenessProbe`] for the whole listing. This reads only
+/// the two recorded lock paths; it never scans /proc.
+pub fn liveness(runs_dir: &Path, handle: &RunHandle, _probe: &LivenessProbe) -> &'static str {
+    if !valid_run_id(&handle.run_id) {
+        return "invalid";
+    }
     if is_terminal(handle.state) {
         return "terminal";
     }
@@ -355,8 +399,10 @@ pub fn liveness(runs_dir: &Path, handle: &RunHandle) -> &'static str {
 /// life lock is held by the executing process. The run being
 /// admitted excludes itself by id: it already holds its claim
 /// lock when admission counts, and must not consume its own
-/// slot (probing its own lock from this process would also be
-/// at the mercy of same-process flock conversion semantics).
+/// slot. Separate opens conflict even inside one process, and
+/// filesystems that emulate flock (NFS) make probing our own
+/// lock unreliable in the other direction, so identity is the
+/// only sound self-test.
 fn count_runs(layout: &Layout, exclude_run_id: Option<&str>) -> (u32, u32) {
     let (mut live, mut pending) = (0u32, 0u32);
     let Ok(entries) = std::fs::read_dir(&layout.runs) else {
@@ -373,6 +419,12 @@ fn count_runs(layout: &Layout, exclude_run_id: Option<&str>) -> (u32, u32) {
         let Ok(handle) = serde_json::from_str::<RunHandle>(&text) else {
             continue;
         };
+        // Never let JSON content name lock paths: the id must be
+        // a valid run id and the very file it was read from.
+        let stem = path.file_stem().and_then(|name| name.to_str());
+        if !valid_run_id(&handle.run_id) || stem != Some(handle.run_id.as_str()) {
+            continue;
+        }
         if exclude_run_id == Some(handle.run_id.as_str()) {
             continue;
         }
@@ -963,25 +1015,116 @@ enum RetireOutcome {
     Kept(String),
 }
 
+/// Remove a tree without following symlinks and without
+/// crossing a filesystem boundary: symlinks are unlinked as
+/// themselves, and a directory on another device stops the
+/// walk. Used only for gitless leftovers of an interrupted
+/// removal, never as a general recursive delete.
+fn remove_tree_no_follow(root: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    fn walk(path: &Path, root_dev: u64) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return std::fs::remove_file(path)
+                .map_err(|e| format!("cannot remove {}: {e}", path.display()));
+        }
+        if meta.dev() != root_dev {
+            return Err(format!("{} crosses a filesystem boundary", path.display()));
+        }
+        for entry in
+            std::fs::read_dir(path).map_err(|e| format!("cannot list {}: {e}", path.display()))?
+        {
+            let entry = entry.map_err(|e| format!("cannot list {}: {e}", path.display()))?;
+            walk(&entry.path(), root_dev)?;
+        }
+        std::fs::remove_dir(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
+    }
+    let meta = std::fs::symlink_metadata(root)
+        .map_err(|e| format!("cannot stat {}: {e}", root.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("{} is not a plain directory", root.display()));
+    }
+    walk(root, meta.dev())
+}
+
+/// The admin directory a linked worktree's `.git` file names,
+/// resolved lexically when relative.
+fn linked_worktree_admin(checkout: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(checkout.join(".git")).ok()?;
+    let target = text.trim().strip_prefix("gitdir:")?.trim();
+    let target = PathBuf::from(target);
+    Some(if target.is_absolute() {
+        target
+    } else {
+        checkout.join(target)
+    })
+}
+
+/// Source repository that owns a linked-worktree admin dir of
+/// the form `<source>/.git/worktrees/<name>`.
+fn source_from_admin(admin: &Path) -> Option<PathBuf> {
+    let worktrees = admin.parent()?;
+    if worktrees.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
+        return None;
+    }
+    let dotgit = worktrees.parent()?;
+    if dotgit.file_name().and_then(|n| n.to_str()) != Some(".git") {
+        return None;
+    }
+    dotgit.parent().map(Path::to_path_buf)
+}
+
 /// Retire one journaled checkout for sweep, only after identity
-/// proofs: the path is the canonical journaled one, its HEAD is
-/// the handle's exact commit, and the recorded validator (when
-/// the sidecar carries one) is provably dead by recorded-pid
-/// identity. Legacy linked worktrees retire through their
-/// source repository; clones retire by directory removal.
+/// proofs: the run id is valid, the checkout is exactly the
+/// canonical `<state>/run-checkouts/<id>` (so a hostile id or a
+/// symlinked path can never name the state directory itself),
+/// a git-backed checkout's own top level is itself (a HEAD read
+/// that walks up to a parent repository is no identity at all)
+/// and equals the handle's exact commit, and the recorded
+/// validator (when the sidecar carries one) is provably dead
+/// by recorded-pid identity. Only linked worktrees retire in
+/// this slice; any other materialization kind is kept pending
+/// until the slice that writes it teaches sweep to retire it.
+/// A half-removed checkout whose git linkage is already gone
+/// is retirable debt, removed with a no-follow walk.
 fn retire_journaled_checkout(
     layout: &Layout,
     handle: &RunHandle,
     sidecar: Option<&serde_json::Value>,
     dry_run: bool,
 ) -> RetireOutcome {
+    if !valid_run_id(&handle.run_id) {
+        return RetireOutcome::Kept("run-id-invalid".to_owned());
+    }
     let checkout = layout.checkouts.join(&handle.run_id);
-    if !checkout.exists() {
+    let Ok(meta) = std::fs::symlink_metadata(&checkout) else {
         return RetireOutcome::Absent;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return RetireOutcome::Kept("checkout-not-a-directory".to_owned());
+    }
+    let (Ok(root), Ok(actual)) = (layout.checkouts.canonicalize(), checkout.canonicalize()) else {
+        return RetireOutcome::Kept("checkout-path-unproven".to_owned());
+    };
+    if actual != root.join(&handle.run_id) {
+        return RetireOutcome::Kept("checkout-path-mismatch".to_owned());
+    }
+    let kind = sidecar
+        .and_then(|s| s.get("materialization"))
+        .and_then(|m| m.get("kind"))
+        .and_then(|k| k.as_str())
+        .unwrap_or("linked-worktree");
+    if kind != "linked-worktree" {
+        return RetireOutcome::Kept("checkout-kind-unknown".to_owned());
     }
     if let Some(sidecar) = sidecar {
         if let Some(recorded) = sidecar.get("checkout").and_then(|v| v.as_str()) {
-            if Path::new(recorded) != checkout {
+            let recorded_ok = match Path::new(recorded).canonicalize() {
+                Ok(canonical) => canonical == actual,
+                Err(_) => Path::new(recorded) == checkout,
+            };
+            if !recorded_ok {
                 return RetireOutcome::Kept("checkout-path-mismatch".to_owned());
             }
         }
@@ -993,30 +1136,12 @@ fn retire_journaled_checkout(
             }
         }
     }
-    match git(&checkout, &["rev-parse", "HEAD^{commit}"], false) {
-        Ok(head) if head == handle.commit => {}
-        _ => return RetireOutcome::Kept("checkout-commit-mismatch".to_owned()),
-    }
-    let kind = sidecar
-        .and_then(|s| s.get("materialization"))
-        .and_then(|m| m.get("kind"))
-        .and_then(|k| k.as_str())
-        .unwrap_or("linked-worktree");
-    if kind == "clone-shared" {
-        if dry_run {
-            return RetireOutcome::Retired;
-        }
-        return if std::fs::remove_dir_all(&checkout).is_ok() {
-            RetireOutcome::Retired
-        } else {
-            RetireOutcome::Kept("checkout-remove-failed".to_owned())
-        };
-    }
     let source = sidecar
         .and_then(|s| s.get("materialization"))
         .and_then(|m| m.get("source_repo"))
         .and_then(|v| v.as_str())
         .map(PathBuf::from)
+        .or_else(|| linked_worktree_admin(&checkout).and_then(|a| source_from_admin(&a)))
         .or_else(|| {
             let common = git(
                 &checkout,
@@ -1028,11 +1153,56 @@ fn retire_journaled_checkout(
             (common.file_name().and_then(|n| n.to_str()) == Some(".git"))
                 .then(|| common.parent().map(Path::to_path_buf))?
         });
-    match source {
-        Some(_) if dry_run => RetireOutcome::Retired,
-        Some(source) if retire_checkout(&source, &checkout) => RetireOutcome::Retired,
-        Some(_) => RetireOutcome::Kept("checkout-remove-failed".to_owned()),
-        None => RetireOutcome::Kept("checkout-source-unknown".to_owned()),
+    // A gitless leftover is what an interrupted `worktree
+    // remove` leaves behind: no .git entry at all, or a .git
+    // file whose admin dir (or its backlink) is already gone.
+    // Its HEAD cannot be proven by git — a parent repository's
+    // HEAD would answer instead — so the canonical journaled
+    // path proven above is its identity.
+    let marker = checkout.join(".git");
+    let gitless = match std::fs::symlink_metadata(&marker) {
+        Err(_) => true,
+        Ok(meta) if meta.is_file() => match linked_worktree_admin(&checkout) {
+            Some(admin) => !admin.join("gitdir").exists(),
+            None => return RetireOutcome::Kept("checkout-git-marker-unproven".to_owned()),
+        },
+        Ok(_) => false,
+    };
+    if !gitless {
+        let top = git(
+            &checkout,
+            &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+            false,
+        )
+        .ok()
+        .and_then(|top| PathBuf::from(top).canonicalize().ok());
+        if top.as_deref() != Some(actual.as_path()) {
+            return RetireOutcome::Kept("checkout-toplevel-mismatch".to_owned());
+        }
+        match git(&checkout, &["rev-parse", "HEAD^{commit}"], false) {
+            Ok(head) if head == handle.commit => {}
+            _ => return RetireOutcome::Kept("checkout-commit-mismatch".to_owned()),
+        }
+        return match source {
+            Some(_) if dry_run => RetireOutcome::Retired,
+            Some(source) if retire_checkout(&source, &checkout) => RetireOutcome::Retired,
+            Some(_) => RetireOutcome::Kept("checkout-remove-failed".to_owned()),
+            None => RetireOutcome::Kept("checkout-source-unknown".to_owned()),
+        };
+    }
+    if dry_run {
+        return RetireOutcome::Retired;
+    }
+    // Give git first chance to clean its own registration; the
+    // no-follow walk is only for what git can no longer see.
+    if let Some(source) = &source {
+        if retire_checkout(source, &checkout) && !checkout.exists() {
+            return RetireOutcome::Retired;
+        }
+    }
+    match remove_tree_no_follow(&actual) {
+        Ok(()) => RetireOutcome::Retired,
+        Err(_) => RetireOutcome::Kept("checkout-remove-failed".to_owned()),
     }
 }
 
@@ -1069,16 +1239,108 @@ fn state_wire(state: RunState) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKnowledge {
+    NotAppended,
+    Appended,
+    Appending,
+}
+
+struct SweepWork {
+    run_id: String,
+    handle: RunHandle,
+    sidecar: Option<serde_json::Value>,
+    // Held only for its flock; dropped after writeback.
+    _claim: Option<File>,
+    terminal: bool,
+    row: RowKnowledge,
+    row_found: bool,
+    retire: Option<RetireOutcome>,
+    prune_locks_only: bool,
+}
+
+/// Whether any spool or ledger JSONL line names this run's
+/// appended event, by its recorded event id or by run id at the
+/// top level / inside `legacy_row`. Read-only; `.git` internals
+/// are never entered.
+fn find_appended_row(
+    spool_dir: &Path,
+    ledger_dir: &Path,
+    sidecar: Option<&serde_json::Value>,
+    run_id: &str,
+) -> bool {
+    let event_id = sidecar
+        .and_then(|s| s.get("event_id"))
+        .and_then(|v| v.as_str());
+    let mut stack = vec![spool_dir.to_path_buf(), ledger_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some(".git") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in text.lines() {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                let by_event = event_id.is_some()
+                    && value.get("event_id").and_then(|v| v.as_str()) == event_id;
+                let by_run = value.get("run_id").and_then(|v| v.as_str()) == Some(run_id)
+                    || value
+                        .get("legacy_row")
+                        .and_then(|row| row.get("run_id"))
+                        .and_then(|v| v.as_str())
+                        == Some(run_id);
+                if by_event || by_run {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Remove a terminal run's claim and life lock files. Only the
+/// caller (sweep, under the admission lock, after proving the
+/// run terminal with cleanup done) may prune: the files are
+/// the liveness evidence while a run is live.
+fn prune_lock_files(layout: &Layout, run_id: &str) {
+    let _ = std::fs::remove_file(claim_lock_path(&layout.engine, run_id));
+    let _ = std::fs::remove_file(life_lock_path(&layout.engine, run_id));
+}
+
 /// One sweep pass over the retained handles: terminalize runs
 /// nobody owns and retire their journaled checkouts, oldest
 /// debt first. Idempotent (a second pass finds only terminal
-/// handles with cleanup done) and serialized by the admission
-/// lock, so two concurrent sweeps — or a sweep racing a start —
-/// cannot both act on one run; claim/life lock ownership is
-/// what "live" means, never a stored pid. Sweep never deletes
-/// handles, logs, or results. Dry-run reports the same entries
-/// as `would-…` and writes nothing.
-pub fn sweep(project: &ProjectConfig, dry_run: bool) -> Result<SweepReport, String> {
+/// handles with cleanup done) and safe to run concurrently
+/// with itself: decisions are made under the admission lock,
+/// each acted-on run is then claimed with its per-run claim
+/// lock while the (slow) retirement happens outside the
+/// admission lock, and verdicts are written back under the
+/// lock again. Claim/life lock ownership is what "live" means,
+/// never a stored pid. Sweep never deletes handles, logs, or
+/// results. Dry-run reports the same entries as `would-…` and
+/// writes nothing.
+pub fn sweep(
+    project: &ProjectConfig,
+    spool_dir: &Path,
+    dry_run: bool,
+) -> Result<SweepReport, String> {
     let mut report = SweepReport {
         dry_run,
         ..SweepReport::default()
@@ -1091,12 +1353,10 @@ pub fn sweep(project: &ProjectConfig, dry_run: bool) -> Result<SweepReport, Stri
     } else {
         Layout::open(&project.state_dir)?
     };
-    // Serialize against starts and other sweeps. A dry run does
-    // not create the lock file, but still locks it when present
-    // so its snapshot is consistent.
-    let _admission = if dry_run && !layout.admission_lock.exists() {
-        None
-    } else {
+    let lock_admission = |layout: &Layout| -> Result<Option<File>, String> {
+        if dry_run && !layout.admission_lock.exists() {
+            return Ok(None);
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1106,235 +1366,426 @@ pub fn sweep(project: &ProjectConfig, dry_run: bool) -> Result<SweepReport, Stri
             .map_err(|e| format!("admission lock: {e}"))?;
         file.lock_exclusive()
             .map_err(|e| format!("admission lock: {e}"))?;
-        Some(file)
+        Ok(Some(file))
     };
-    let mut handles: Vec<(String, RunHandle)> = Vec::new();
-    let entries = match std::fs::read_dir(&layout.runs) {
-        Ok(entries) => entries,
-        Err(_) if dry_run => return Ok(report),
-        Err(e) => return Err(format!("cannot list run handles: {e}")),
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let stem = path
-            .file_stem()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        report.scanned += 1;
-        let parsed = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<RunHandle>(&text).ok());
-        match parsed {
-            Some(handle) if handle.run_id == stem => handles.push((stem, handle)),
-            Some(_) => {
+    let mut work: Vec<SweepWork> = Vec::new();
+    // Phase A — decide under the admission lock.
+    {
+        let _admission = lock_admission(&layout)?;
+        let mut handles: Vec<(String, RunHandle)> = Vec::new();
+        let entries = match std::fs::read_dir(&layout.runs) {
+            Ok(entries) => entries,
+            Err(_) if dry_run => return Ok(report),
+            Err(e) => return Err(format!("cannot list run handles: {e}")),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            report.scanned += 1;
+            if !valid_run_id(&stem) {
                 report.skipped += 1;
                 report.entries.push(SweepEntry {
                     run_id: stem,
                     action: "skipped".to_owned(),
-                    reason: "run-id-mismatch".to_owned(),
+                    reason: "run-id-invalid".to_owned(),
                 });
+                continue;
             }
-            None => {
-                report.skipped += 1;
-                report.entries.push(SweepEntry {
-                    run_id: stem,
-                    action: "skipped".to_owned(),
-                    reason: "handle-unreadable".to_owned(),
-                });
-            }
-        }
-    }
-    // Oldest journaled debt first.
-    handles.sort_by(|a, b| {
-        a.1.started_at
-            .cmp(&b.1.started_at)
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    let would = |action: &str| -> String {
-        if dry_run {
-            format!("would-{action}")
-        } else {
-            action.to_owned()
-        }
-    };
-    for (run_id, mut handle) in handles {
-        let sidecar_path = layout.engine.join(format!("{run_id}.json"));
-        let sidecar = if sidecar_path.exists() {
-            match read_sidecar(&layout, &run_id) {
-                Some(value) => Some(value),
+            let parsed = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<RunHandle>(&text).ok());
+            match parsed {
+                Some(handle) if handle.run_id == stem => handles.push((stem, handle)),
+                Some(_) => {
+                    report.skipped += 1;
+                    report.entries.push(SweepEntry {
+                        run_id: stem,
+                        action: "skipped".to_owned(),
+                        reason: "run-id-mismatch".to_owned(),
+                    });
+                }
                 None => {
                     report.skipped += 1;
                     report.entries.push(SweepEntry {
-                        run_id,
+                        run_id: stem,
                         action: "skipped".to_owned(),
-                        reason: "sidecar-unreadable".to_owned(),
+                        reason: "handle-unreadable".to_owned(),
                     });
+                }
+            }
+        }
+        handles.sort_by(|a, b| {
+            a.1.started_at
+                .cmp(&b.1.started_at)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (run_id, handle) in handles {
+            let sidecar_path = layout.engine.join(format!("{run_id}.json"));
+            let sidecar = if sidecar_path.exists() {
+                match read_sidecar(&layout, &run_id) {
+                    Some(value) => {
+                        let named = value.get("run_id").and_then(|v| v.as_str());
+                        if named.is_some() && named != Some(run_id.as_str()) {
+                            report.skipped += 1;
+                            report.entries.push(SweepEntry {
+                                run_id,
+                                action: "skipped".to_owned(),
+                                reason: "sidecar-run-id-mismatch".to_owned(),
+                            });
+                            continue;
+                        }
+                        Some(value)
+                    }
+                    None => {
+                        report.skipped += 1;
+                        report.entries.push(SweepEntry {
+                            run_id,
+                            action: "skipped".to_owned(),
+                            reason: "sidecar-unreadable".to_owned(),
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            if ownership_lock_held(&layout, &run_id) {
+                report.live += 1;
+                report.entries.push(SweepEntry {
+                    run_id,
+                    action: "live".to_owned(),
+                    reason: "ownership-lock-held".to_owned(),
+                });
+                continue;
+            }
+            if sidecar
+                .as_ref()
+                .and_then(recorded_validator_alive)
+                .unwrap_or(false)
+            {
+                report.live += 1;
+                report.entries.push(SweepEntry {
+                    run_id,
+                    action: "live".to_owned(),
+                    reason: "validator-alive".to_owned(),
+                });
+                continue;
+            }
+            if sidecar
+                .as_ref()
+                .is_some_and(|s| s.get("validator").is_some())
+                && recorded_validator_alive(sidecar.as_ref().expect("sidecar present")).is_none()
+            {
+                if handle.cleanup == CleanupState::Pending || !is_terminal(handle.state) {
+                    report.kept_pending += 1;
+                }
+                report.entries.push(SweepEntry {
+                    run_id,
+                    action: "kept-pending".to_owned(),
+                    reason: "validator-identity-unproven".to_owned(),
+                });
+                continue;
+            }
+            let terminal = is_terminal(handle.state);
+            let checkout = layout.checkouts.join(&run_id);
+            if terminal && handle.cleanup != CleanupState::Pending && !checkout.exists() {
+                work.push(SweepWork {
+                    run_id,
+                    handle,
+                    sidecar,
+                    _claim: None,
+                    terminal,
+                    row: RowKnowledge::NotAppended,
+                    row_found: false,
+                    retire: None,
+                    prune_locks_only: true,
+                });
+                continue;
+            }
+            // Claim the run before releasing the admission lock,
+            // so a concurrent sweep cannot also act on it.
+            let claim = if dry_run {
+                None
+            } else {
+                let file = match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(claim_lock_path(&layout.engine, &run_id))
+                {
+                    Ok(file) => file,
+                    Err(_) => {
+                        report.kept_pending += 1;
+                        report.entries.push(SweepEntry {
+                            run_id,
+                            action: "kept-pending".to_owned(),
+                            reason: "claim-lock-failed".to_owned(),
+                        });
+                        continue;
+                    }
+                };
+                match file.try_lock_exclusive() {
+                    Ok(()) => Some(file),
+                    Err(error) if error.raw_os_error() == Some(libc::EWOULDBLOCK) => {
+                        report.live += 1;
+                        report.entries.push(SweepEntry {
+                            run_id,
+                            action: "live".to_owned(),
+                            reason: "claim-lock-held".to_owned(),
+                        });
+                        continue;
+                    }
+                    Err(_) => {
+                        report.kept_pending += 1;
+                        report.entries.push(SweepEntry {
+                            run_id,
+                            action: "kept-pending".to_owned(),
+                            reason: "claim-lock-failed".to_owned(),
+                        });
+                        continue;
+                    }
+                }
+            };
+            let row = match sidecar
+                .as_ref()
+                .and_then(|s| s.get("phase"))
+                .and_then(|p| p.as_str())
+            {
+                Some("row-appended") => RowKnowledge::Appended,
+                Some("row-appending") => RowKnowledge::Appending,
+                _ => RowKnowledge::NotAppended,
+            };
+            work.push(SweepWork {
+                run_id,
+                handle,
+                sidecar,
+                _claim: claim,
+                terminal,
+                row,
+                row_found: false,
+                retire: None,
+                prune_locks_only: false,
+            });
+        }
+    }
+    // Phase B — slow work outside the admission lock, each run
+    // held by its claim lock: row searches and checkout
+    // retirement never block a start's admission.
+    for item in &mut work {
+        if item.prune_locks_only {
+            continue;
+        }
+        if item.row == RowKnowledge::Appending {
+            item.row_found = find_appended_row(
+                spool_dir,
+                &project.ledger_dir,
+                item.sidecar.as_ref(),
+                &item.run_id,
+            );
+            if !item.row_found {
+                continue;
+            }
+            item.row = RowKnowledge::Appended;
+        }
+        item.retire = Some(retire_journaled_checkout(
+            &layout,
+            &item.handle,
+            item.sidecar.as_ref(),
+            dry_run,
+        ));
+    }
+    // Phase C — write verdicts back under the admission lock.
+    {
+        let _admission = if dry_run {
+            None
+        } else {
+            lock_admission(&layout)?
+        };
+        let would = |action: &str| -> String {
+            if dry_run {
+                format!("would-{action}")
+            } else {
+                action.to_owned()
+            }
+        };
+        for mut item in work {
+            let run_id = item.run_id.clone();
+            if item.prune_locks_only {
+                report.entries.push(SweepEntry {
+                    run_id,
+                    action: "terminal".to_owned(),
+                    reason: "already-terminal".to_owned(),
+                });
+                if !dry_run && !ownership_lock_held(&layout, &item.run_id) {
+                    prune_lock_files(&layout, &item.run_id);
+                }
+                continue;
+            }
+            if item.row == RowKnowledge::Appending {
+                // The verdict is genuinely unknown: a crash may
+                // have landed between the row-appending journal
+                // and the spool write, or the row may surface on
+                // a later publish. Neither terminalize nor retire.
+                report.kept_pending += 1;
+                report.entries.push(SweepEntry {
+                    run_id,
+                    action: would("kept-pending"),
+                    reason: "row-append-unknown".to_owned(),
+                });
+                continue;
+            }
+            let (new_state, action, reason) = if item.terminal {
+                (
+                    item.handle.state,
+                    "retired-checkout",
+                    "cleanup-pending".to_owned(),
+                )
+            } else if item.row == RowKnowledge::Appended {
+                let passed = item
+                    .sidecar
+                    .as_ref()
+                    .and_then(|s| s.get("passed"))
+                    .and_then(|p| p.as_bool())
+                    .unwrap_or_else(|| {
+                        item.sidecar
+                            .as_ref()
+                            .and_then(|s| s.get("validator_exit_code"))
+                            .and_then(|v| v.as_i64())
+                            == Some(0)
+                    });
+                (
+                    if passed {
+                        RunState::Passed
+                    } else {
+                        RunState::Failed
+                    },
+                    "preserved-row-appended",
+                    "orphaned-after-row-appended".to_owned(),
+                )
+            } else {
+                (
+                    RunState::CouldNotRun,
+                    "terminalized-orphan",
+                    format!("orphaned-{}", state_wire(item.handle.state)),
+                )
+            };
+            let (cleanup, retired_here, kept_reason) =
+                match item.retire.take().expect("phase B retire decision") {
+                    RetireOutcome::Retired => (CleanupState::Done, true, None),
+                    RetireOutcome::Absent => (CleanupState::Done, false, None),
+                    RetireOutcome::Kept(why) => (CleanupState::Pending, false, Some(why)),
+                };
+            if retired_here {
+                report.retired += 1;
+            }
+            let mut counted_kept = false;
+            if let Some(why) = kept_reason {
+                report.kept_pending += 1;
+                counted_kept = true;
+                report.entries.push(SweepEntry {
+                    run_id: run_id.clone(),
+                    action: would("kept-pending"),
+                    reason: why,
+                });
+                if item.terminal {
                     continue;
                 }
             }
-        } else {
-            None
-        };
-        if ownership_lock_held(&layout, &run_id) {
-            report.live += 1;
-            report.entries.push(SweepEntry {
-                run_id,
-                action: "live".to_owned(),
-                reason: "ownership-lock-held".to_owned(),
-            });
-            continue;
-        }
-        // A recorded validator still alive without its life lock
-        // (it closed the inherited fd) is live work, not debt.
-        if sidecar
-            .as_ref()
-            .and_then(recorded_validator_alive)
-            .unwrap_or(false)
-        {
-            report.live += 1;
-            report.entries.push(SweepEntry {
-                run_id,
-                action: "live".to_owned(),
-                reason: "validator-alive".to_owned(),
-            });
-            continue;
-        }
-        let terminal = is_terminal(handle.state);
-        let checkout = layout.checkouts.join(&run_id);
-        if terminal && handle.cleanup != CleanupState::Pending && !checkout.exists() {
-            report.entries.push(SweepEntry {
-                run_id,
-                action: "terminal".to_owned(),
-                reason: "already-terminal".to_owned(),
-            });
-            continue;
-        }
-        // Decide the terminal verdict for an orphan BEFORE
-        // retiring, so one handle write carries verdict+cleanup.
-        let row_appended = sidecar
-            .as_ref()
-            .and_then(|s| s.get("phase"))
-            .and_then(|p| p.as_str())
-            == Some("row-appended");
-        let (new_state, action, reason) = if terminal {
-            (
-                handle.state,
-                "retired-checkout",
-                "cleanup-pending".to_owned(),
-            )
-        } else if row_appended {
-            let passed = sidecar
-                .as_ref()
-                .and_then(|s| s.get("passed"))
-                .and_then(|p| p.as_bool())
-                .unwrap_or_else(|| {
-                    sidecar
-                        .as_ref()
-                        .and_then(|s| s.get("validator_exit_code"))
-                        .and_then(|v| v.as_i64())
-                        == Some(0)
-                });
-            (
-                if passed {
-                    RunState::Passed
-                } else {
-                    RunState::Failed
-                },
-                "preserved-row-appended",
-                "orphaned-after-row-appended".to_owned(),
-            )
-        } else {
-            (
-                RunState::CouldNotRun,
-                "terminalized-orphan",
-                format!("orphaned-{}", state_wire(handle.state)),
-            )
-        };
-        // Identity proofs are read-only and run in dry-run too;
-        // only the removal itself is skipped there.
-        let retire = retire_journaled_checkout(&layout, &handle, sidecar.as_ref(), dry_run);
-        let (cleanup, retired_here, kept_reason) = match retire {
-            RetireOutcome::Retired => (CleanupState::Done, true, None),
-            RetireOutcome::Absent => (CleanupState::Done, false, None),
-            RetireOutcome::Kept(why) => (CleanupState::Pending, false, Some(why)),
-        };
-        if retired_here {
-            report.retired += 1;
-        }
-        let mut counted_kept = false;
-        if let Some(why) = kept_reason {
-            report.kept_pending += 1;
-            counted_kept = true;
+            if !item.terminal {
+                report.terminalized += 1;
+            }
+            if cleanup == CleanupState::Pending && !counted_kept {
+                report.kept_pending += 1;
+                counted_kept = true;
+            }
             report.entries.push(SweepEntry {
                 run_id: run_id.clone(),
-                action: would("kept-pending"),
-                reason: why,
+                action: would(action),
+                reason: reason.clone(),
             });
-            if terminal {
+            if dry_run {
                 continue;
             }
-            // An orphan whose checkout cannot be retired is
-            // still terminalized, with the debt kept pending.
-        }
-        if !terminal {
-            report.terminalized += 1;
-        }
-        if cleanup == CleanupState::Pending && !counted_kept {
-            report.kept_pending += 1;
-            counted_kept = true;
-        }
-        report.entries.push(SweepEntry {
-            run_id: run_id.clone(),
-            action: would(action),
-            reason: reason.to_owned(),
-        });
-        if dry_run {
-            continue;
-        }
-        handle.state = new_state;
-        if new_state == RunState::CouldNotRun {
-            handle.outcome = Some("no_result".to_owned());
-            handle.exit_code = Some(75);
-        } else if !terminal {
-            // Preserved row-appended verdict from the sidecar.
-            let passed = new_state == RunState::Passed;
-            handle.outcome = Some(if passed { "pass" } else { "fail" }.to_owned());
-            handle.exit_code = sidecar
-                .as_ref()
-                .and_then(|s| s.get("validator_exit_code"))
-                .and_then(|v| v.as_i64())
-                .or(Some(if passed { 0 } else { 1 }));
-        }
-        handle.cleanup = cleanup;
-        if write_handle(&layout, &handle).is_err() {
-            if !counted_kept {
-                report.kept_pending += 1;
+            // Re-read under the lock: act only on the run we
+            // decided on. Anything changed underneath us (the
+            // claim lock makes this ours alone, so a change is
+            // external tampering) is left for the next pass.
+            let current = std::fs::read_to_string(layout.runs.join(format!("{run_id}.json")))
+                .ok()
+                .and_then(|text| serde_json::from_str::<RunHandle>(&text).ok());
+            let unchanged = matches!(
+                &current,
+                Some(current)
+                    if current.run_id == item.handle.run_id
+                        && current.state == item.handle.state
+                        && current.commit == item.handle.commit
+                        && current.started_at == item.handle.started_at
+                        && current.cleanup == item.handle.cleanup
+            );
+            if !unchanged {
+                if !counted_kept {
+                    report.kept_pending += 1;
+                }
+                report.entries.push(SweepEntry {
+                    run_id,
+                    action: "kept-pending".to_owned(),
+                    reason: "handle-changed-under-sweep".to_owned(),
+                });
+                continue;
             }
-            report.entries.push(SweepEntry {
-                run_id,
-                action: "kept-pending".to_owned(),
-                reason: "handle-write-failed".to_owned(),
+            item.handle.state = new_state;
+            if new_state == RunState::CouldNotRun {
+                item.handle.outcome = Some("no_result".to_owned());
+                item.handle.exit_code = Some(75);
+            } else if !item.terminal {
+                let passed = new_state == RunState::Passed;
+                item.handle.outcome = Some(if passed { "pass" } else { "fail" }.to_owned());
+                item.handle.exit_code = item
+                    .sidecar
+                    .as_ref()
+                    .and_then(|s| s.get("validator_exit_code"))
+                    .and_then(|v| v.as_i64())
+                    .or(Some(if passed { 0 } else { 1 }));
+            }
+            item.handle.cleanup = cleanup;
+            if write_handle(&layout, &item.handle).is_err() {
+                if !counted_kept {
+                    report.kept_pending += 1;
+                }
+                report.entries.push(SweepEntry {
+                    run_id,
+                    action: "kept-pending".to_owned(),
+                    reason: "handle-write-failed".to_owned(),
+                });
+                continue;
+            }
+            let mut sidecar = item.sidecar.take().unwrap_or_else(|| {
+                serde_json::json!({
+                    "schema": ENGINE_SCHEMA,
+                    "run_id": run_id.as_str(),
+                })
             });
-            continue;
+            let _ = set_sidecar_field(
+                &layout,
+                &run_id,
+                &mut sidecar,
+                "sweep",
+                serde_json::json!({"action": action, "reason": reason, "at": now_rfc3339()}),
+            );
+            if cleanup == CleanupState::Done {
+                // Our claim lock is still held (its File drops
+                // with the work item); unlinking the paths now
+                // cannot resurrect them for this terminal run.
+                prune_lock_files(&layout, &run_id);
+            }
         }
-        // Durable sweep note beside the handle (best-effort):
-        // the public handle has no reason field.
-        let mut sidecar = sidecar.unwrap_or_else(|| {
-            serde_json::json!({
-                "schema": ENGINE_SCHEMA,
-                "run_id": run_id.as_str(),
-            })
-        });
-        let _ = set_sidecar_field(
-            &layout,
-            &run_id,
-            &mut sidecar,
-            "sweep",
-            serde_json::json!({"action": action, "reason": reason, "at": now_rfc3339()}),
-        );
     }
     Ok(report)
 }
@@ -2129,6 +2580,33 @@ pub fn execute(
             );
         }
     };
+    // Journal row-appending (with the event id) BEFORE the
+    // append: a crash in between leaves the verdict genuinely
+    // unknown, and sweep must search the spool/ledger for this
+    // event instead of inventing could-not-run over a real row.
+    if let Some(event_id) = event.get_str("event_id") {
+        let _ = set_sidecar_field(
+            &layout,
+            &run_id,
+            &mut sidecar,
+            "event_id",
+            serde_json::json!(event_id),
+        );
+    }
+    let _ = set_sidecar_field(
+        &layout,
+        &run_id,
+        &mut sidecar,
+        "passed",
+        serde_json::json!(passed),
+    );
+    let _ = set_sidecar_field(
+        &layout,
+        &run_id,
+        &mut sidecar,
+        "phase",
+        serde_json::json!("row-appending"),
+    );
     let append_result = append(&event);
     if append_result.is_ok() {
         let _ = set_sidecar_field(

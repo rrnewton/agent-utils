@@ -1056,8 +1056,221 @@ fn sweep_concurrent_with_itself_terminalizes_once() {
     let theirs = other.join().expect("concurrent sweep thread");
     assert_eq!(mine.status.code(), Some(0), "{}", stdout(&mine));
     assert_eq!(theirs.status.code(), Some(0), "{}", stdout(&theirs));
+    // Exactly one of the two passes did the terminalization.
+    let terminalized = |out: &Output| -> u32 {
+        stdout(out)
+            .split("terminalized=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .expect("sweep summary names terminalized count")
+    };
+    assert_eq!(terminalized(&mine) + terminalized(&theirs), 1);
     assert!(handle_text(&fx, "run-orphan").contains("\"could-not-run\""));
     let out = hub(&fx, "pass", &["run", "sweep"]);
     assert!(stdout(&out).contains("terminalized=0"), "{}", stdout(&out));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn sweep_refuses_hostile_dotdot_handle_and_retires_gitless_debt() {
+    let fx = fixture("sweephostile");
+    // The hostile fixture from the cold review, exactly: a
+    // handle whose run id is ".." (file "...json"), a sidecar
+    // claiming clone-shared materialization with no checkout
+    // key, and a commit equal to the HEAD git finds by walking
+    // up from the state dir. Sweep must skip it by name and
+    // touch nothing outside the one journaled checkout path.
+    std::fs::create_dir_all(&fx.state).expect("state dir");
+    std::fs::write(fx.state.join("sentinel.txt"), "keep me\n").expect("sentinel");
+    let enclosing_head = git(&fx.state, &["rev-parse", "HEAD"]);
+    let runs = fx.state.join("runs");
+    std::fs::create_dir_all(&runs).expect("runs dir");
+    std::fs::write(
+        runs.join("...json"),
+        format!(
+            "{{\"schema\":\"local-ci-hub/run/v1\",\"run_id\":\"..\",\"commit\":\"{enclosing_head}\",\"cell\":\"\",\"state\":\"materializing\",\"cleanup\":\"pending\",\"outcome\":null,\"exit_code\":null,\"started_at\":\"2026-11-01T00:00:00Z\",\"host_limits_path\":null}}"
+        ),
+    )
+    .expect("hostile handle");
+    let engine = fx.state.join("runs-engine");
+    std::fs::create_dir_all(&engine).expect("engine dir");
+    std::fs::write(
+        engine.join("...json"),
+        "{\"schema\":\"local-ci-hub/run-engine/v1\",\"run_id\":\"..\",\"phase\":\"materializing\",\"materialization\":{\"kind\":\"clone-shared\"}}",
+    )
+    .expect("hostile sidecar");
+    // A gitless leftover: an interrupted removal already took
+    // the .git linkage; only files remain under the canonical
+    // checkout path.
+    write_handle_file(&fx, "run-gitless", "materializing", "pending");
+    write_sidecar_file(&fx, "run-gitless", "materializing", "");
+    let gitless = fx.state.join("run-checkouts/run-gitless");
+    std::fs::create_dir_all(&gitless).expect("gitless checkout");
+    std::fs::write(gitless.join("leftover.txt"), "debt\n").expect("leftover");
+
+    let out = hub(&fx, "pass", &["run", "sweep"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stdout(&out).contains("run-id-invalid"), "{}", stdout(&out));
+    assert!(fx.state.join("sentinel.txt").exists(), "state dir intact");
+    assert!(
+        fx.state.join("runs/...json").exists(),
+        "hostile handle kept"
+    );
+    assert!(!gitless.exists(), "gitless debt retired");
+    assert!(handle_text(&fx, "run-gitless").contains("\"could-not-run\""));
+    assert!(handle_text(&fx, "run-gitless").contains("\"done\""));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn sweep_row_appending_preserves_found_and_keeps_unknown() {
+    let fx = fixture("sweepappending");
+    // Crash after the row-appending journal, row in the spool:
+    // the verdict is preserved, never rewritten could-not-run.
+    write_handle_file(&fx, "run-appending-found", "recording", "pending");
+    write_sidecar_file(
+        &fx,
+        "run-appending-found",
+        "row-appending",
+        ",\"passed\":true,\"validator_exit_code\":0,\"event_id\":\"evt-found@host\"",
+    );
+    make_checkout(&fx, "run-appending-found");
+    let spool = fx.state.join("spool");
+    std::fs::create_dir_all(&spool).expect("spool dir");
+    std::fs::write(
+        spool.join("batch.jsonl"),
+        "{\"event_id\":\"evt-found@host\",\"run_id\":\"run-appending-found\"}\n",
+    )
+    .expect("spool line");
+    // Crash in the same window, no row anywhere: genuinely
+    // unknown — sweep neither terminalizes nor retires.
+    write_handle_file(&fx, "run-appending-unknown", "recording", "pending");
+    write_sidecar_file(
+        &fx,
+        "run-appending-unknown",
+        "row-appending",
+        ",\"passed\":true,\"validator_exit_code\":0,\"event_id\":\"evt-missing@host\"",
+    );
+    make_checkout(&fx, "run-appending-unknown");
+
+    let out = hub(&fx, "pass", &["run", "sweep"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("row-append-unknown"),
+        "{}",
+        stdout(&out)
+    );
+    let found = handle_text(&fx, "run-appending-found");
+    assert!(found.contains("\"passed\""), "{found}");
+    assert!(!fx.state.join("run-checkouts/run-appending-found").exists());
+    let unknown = handle_text(&fx, "run-appending-unknown");
+    assert!(unknown.contains("\"recording\""), "{unknown}");
+    assert!(fx
+        .state
+        .join("run-checkouts/run-appending-unknown")
+        .exists());
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn sweep_leaves_recorded_live_validator_and_real_start_alone() {
+    use std::os::unix::process::CommandExt;
+    let fx = fixture("sweeplive");
+    // A validator that closed its inherited life-lock fd: no
+    // lock is held, but the recorded identity is still live.
+    let mut sleeper = Command::new("sleep")
+        .arg("3600")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("sleeper spawns");
+    let pgid = sleeper.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pgid}/stat")).expect("sleeper stat");
+    let ticks: u64 = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+        .and_then(|value| value.parse().ok())
+        .expect("start ticks");
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
+    write_handle_file(&fx, "run-validator-live", "running", "pending");
+    write_sidecar_file(
+        &fx,
+        "run-validator-live",
+        "validator-running",
+        &format!(
+            ",\"validator\":{{\"pgid\":{},\"start_ticks\":{},\"boot_id\":\"{}\"}}",
+            pgid,
+            ticks,
+            boot.trim()
+        ),
+    );
+    make_checkout(&fx, "run-validator-live");
+    let out = hub(&fx, "pass", &["run", "sweep"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(handle_text(&fx, "run-validator-live").contains("\"running\""));
+    assert!(fx.state.join("run-checkouts/run-validator-live").exists());
+    // SAFETY: signalling our own spawned sleeper's group.
+    unsafe { libc::killpg(pgid as libc::pid_t, libc::SIGKILL) };
+    let _ = sleeper.wait();
+
+    // A real blocked start racing a sweep: sweep must leave it
+    // running, and it completes passed once released.
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release-live");
+    let _guard = ReleaseOnDrop(release.clone());
+    let release_arg = release.to_string_lossy().into_owned();
+    let src_arg = fx.src.to_string_lossy().into_owned();
+    let ledger_arg = fx.ledger.to_string_lossy().into_owned();
+    let config_arg = fx.config.to_string_lossy().into_owned();
+    let c2 = fx.c2.clone();
+    let first = std::thread::spawn(move || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
+        local_ci_hub::store::clear_git_env(&mut command);
+        command
+            .env("TOY_MODE", "block")
+            .env("TOY_RELEASE", &release_arg)
+            .args([
+                "--config",
+                &config_arg,
+                "--repo",
+                &ledger_arg,
+                "run",
+                "start",
+                "--wait",
+                &c2,
+                "--run-id",
+                "run-real-live",
+                "--source-repo",
+                &src_arg,
+            ])
+            .output()
+            .expect("real start runs")
+    });
+    let running_deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while !std::fs::read_to_string(fx.state.join("runs/run-real-live.json"))
+        .unwrap_or_default()
+        .contains("\"state\": \"running\"")
+    {
+        assert!(
+            std::time::Instant::now() < running_deadline,
+            "real start never reached running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let out = hub(&fx, "pass", &["run", "sweep"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(handle_text(&fx, "run-real-live").contains("\"running\""));
+    std::fs::write(&release, "go\n").expect("release file");
+    let first_out = first.join().expect("real start thread");
+    assert_eq!(first_out.status.code(), Some(0), "{}", stdout(&first_out));
+    assert!(handle_text(&fx, "run-real-live").contains("\"passed\""));
     let _ = std::fs::remove_dir_all(&fx.base);
 }

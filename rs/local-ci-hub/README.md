@@ -109,7 +109,13 @@ the recorded pid's own `/proc/<pid>/stat` and the boot id;
 `/proc` is never scanned or enumerated). Sweep is idempotent,
 safe to run concurrently with itself, never deletes handles,
 logs, or results, and `--dry-run` reports the same entries as
-`would-…` while writing nothing.
+`would-…` while writing nothing. Sweep's lock and recorded-pid
+proofs are only meaningful on the same host, in the same pid
+namespace, on a local filesystem with working flock: run it
+where the runs ran. A grandchild that closed the inherited
+life-lock fd and outlives its leader is not tracked by the
+leader identity check, and its checkout can retire under it —
+the named process-group containment limit below.
 
 Every writer-constructed row carries `profile` and
 `selection_mode` at the event top level and inside `legacy_row`,
