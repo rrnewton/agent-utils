@@ -661,20 +661,39 @@ fn deadline_kills_the_whole_group_and_signaled_is_could_not_run() {
         !fx.state.join("run-checkouts/run-deadline").exists(),
         "checkout retired after the kill"
     );
-    // The grandchild is really dead (condition + backstop). If
-    // it survived, kill the orphan ourselves so a red run
-    // leaves nothing behind.
-    let gpid: i32 = std::fs::read_to_string(&gpid_file)
-        .expect("grandchild announced itself")
-        .trim()
-        .parse()
-        .expect("numeric grandchild pid");
+    // The grandchild is really dead (condition + backstop). The
+    // toy writes its pid file before any sleep, and the test
+    // still condition-waits for a parseable pid rather than
+    // assuming the write landed before the deadline kill. If it
+    // survived, verify it is the toy sleeper, then kill the
+    // orphan ourselves so a red run leaves nothing behind.
+    let announce_deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let gpid: i32 = loop {
+        let parsed = std::fs::read_to_string(&gpid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok());
+        if let Some(pid) = parsed {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < announce_deadline,
+            "grandchild never announced its pid"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     let proc = PathBuf::from(format!("/proc/{gpid}"));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while proc.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     if proc.exists() {
+        let cmdline = std::fs::read_to_string(proc.join("cmdline"))
+            .unwrap_or_default()
+            .replace('\0', " ");
+        assert!(
+            cmdline.contains("sleep") && cmdline.contains("3600"),
+            "refusing to kill non-toy pid {gpid}: {cmdline:?}"
+        );
         unsafe { libc::kill(gpid, libc::SIGKILL) };
         panic!("grandchild {gpid} survived the deadline kill");
     }
@@ -765,6 +784,36 @@ fn inherited_sigign_stays_ignored_for_the_validator_group() {
     std::fs::write(&release, "go\n").expect("release file");
     let out = child.wait_with_output().expect("hub finishes");
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(shard_lines(&fx).len(), 1);
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn inherited_sigchld_ignore_still_completes_a_pass_run() {
+    // With SIGCHLD inherited as SIG_IGN, the kernel auto-reaps
+    // children: a waitid peek that ignored errors would spin
+    // forever (or, with error handling alone, misreport the
+    // completed validator as a wait failure). The engine
+    // resets SIGCHLD at start, so the run completes as a pass.
+    let fx = fixture("sigchld");
+    let mut command = Command::new("sh");
+    local_ci_hub::store::clear_git_env(&mut command);
+    let out = command
+        .env("TOY_MODE", "pass")
+        .arg("-c")
+        .arg(format!(
+            "trap '' CHLD; exec {} --config {} --repo {} run start --wait {} --run-id run-sigchld --source-repo {}",
+            env!("CARGO_BIN_EXE_local-ci-hub"),
+            fx.config.display(),
+            fx.ledger.display(),
+            fx.c2,
+            fx.src.display()
+        ))
+        .current_dir(&fx.src)
+        .output()
+        .expect("hub under sh");
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(handle_text(&fx, "run-sigchld").contains("\"state\": \"passed\""));
     assert_eq!(shard_lines(&fx).len(), 1);
     let _ = std::fs::remove_dir_all(&fx.base);
 }

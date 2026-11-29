@@ -680,42 +680,93 @@ fn stopping_signal_set() -> libc::sigset_t {
     }
 }
 
-/// Whether `pid` has exited, WITHOUT reaping it: waitid with
-/// WNOWAIT peeks at the zombie, so its pid (and process group)
-/// cannot be recycled before the group kill that follows.
-fn peek_exited(pid: libc::pid_t) -> bool {
+/// What a non-reaping peek at the validator leader found.
+enum Peek {
+    /// Still running (or the peek was interrupted; retry).
+    Running,
+    /// Exited and still a zombie: safe to kill the group, then reap.
+    Exited,
+    /// waitid itself failed for a reason other than interruption
+    /// (e.g. ECHILD after an inherited SIGCHLD SIG_IGN auto-reaped
+    /// the child — execute() resets that disposition, so this is
+    /// a belt-and-suspenders wait failure, never a spin).
+    Failed,
+}
+
+/// Peek at `pid` WITHOUT reaping it: waitid with WNOWAIT leaves
+/// the zombie in place, so its pid (and process group) cannot be
+/// recycled before the group kill that follows.
+fn peek_exited(pid: libc::pid_t) -> Peek {
     // SAFETY: waitid on our own child with a zeroed siginfo.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
-        libc::waitid(
+        if libc::waitid(
             libc::P_PID,
             pid as libc::id_t,
             &mut info,
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         ) == 0
-            && info.si_signo == libc::SIGCHLD
+        {
+            if info.si_signo == libc::SIGCHLD {
+                Peek::Exited
+            } else {
+                Peek::Running
+            }
+        } else if *libc::__errno_location() == libc::EINTR {
+            Peek::Running
+        } else {
+            Peek::Failed
+        }
     }
 }
 
-/// Kills the validator's process group on drop, so no exit path
-/// (error, panic unwind, early return) leaves the group running
-/// under a checkout that is about to be removed. A grandchild
-/// that calls `setsid` escapes a process-group kill by design;
-/// only a cgroup would close that, and so would a `SIGKILL` of
-/// the engine itself — both are named limits of this slice.
-struct GroupGuard(libc::pid_t);
+/// Kills the validator's process group while armed, so no exit
+/// path (error, panic unwind, early return) leaves the group
+/// running under a checkout that is about to be removed. The
+/// guard is armed only until the leader is reaped: once reaped,
+/// its pgid may be recycled by an unrelated process, and a late
+/// killpg would hit that stranger — so the wait loop kills once
+/// (leader still an un-reaped zombie), disarms, and only then
+/// reaps. A grandchild that calls `setsid` escapes a
+/// process-group kill by design; only a cgroup would close
+/// that, and so would a `SIGKILL` of the engine itself — both
+/// are named limits of this slice.
+struct GroupGuard {
+    pgid: libc::pid_t,
+    armed: bool,
+}
 
 impl GroupGuard {
-    fn kill(&self) {
-        // SAFETY: pgid is our own child's group; ESRCH is fine.
-        unsafe { libc::killpg(self.0, libc::SIGKILL) };
+    fn new(pgid: libc::pid_t) -> Self {
+        GroupGuard { pgid, armed: true }
+    }
+
+    /// Stand down without killing: the pgid stops naming our
+    /// group for the signal handler, and Drop becomes a no-op.
+    fn disarm(&mut self) {
+        CHILD_PGID.store(-1, std::sync::atomic::Ordering::SeqCst);
+        self.armed = false;
+    }
+
+    /// Kill the group once and disarm: after this the leader may
+    /// be reaped, and neither Drop nor the signal handler (via
+    /// CHILD_PGID) can ever signal this pgid again.
+    fn kill_and_disarm(&mut self) {
+        if self.armed {
+            // SAFETY: pgid is our own child's not-yet-reaped
+            // group; ESRCH is fine.
+            unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+            self.disarm();
+        }
     }
 }
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        self.kill();
-        CHILD_PGID.store(-1, std::sync::atomic::Ordering::SeqCst);
+        // Only an armed guard kills: its leader was never reaped
+        // through the wait loop (error or unwind path), so the
+        // pgid still names our own group.
+        self.kill_and_disarm();
     }
 }
 
@@ -748,7 +799,15 @@ fn no_row_finish(
     handle.state = state;
     handle.outcome = Some("no_result".to_owned());
     handle.exit_code = Some(75);
-    write_handle(layout, handle)?;
+    // A failed terminal-handle write (a full disk is exactly when
+    // could-not-run happens) must not turn this outcome into a
+    // usage error: report 75 and name the stale handle, exactly
+    // as the appended-row path does.
+    let reason = if write_handle(layout, handle).is_ok() {
+        reason.to_owned()
+    } else {
+        format!("{reason}; terminal-handle-write-failed")
+    };
     Ok(RunReport {
         run_id: handle.run_id.clone(),
         state: if state == RunState::Refused {
@@ -758,7 +817,7 @@ fn no_row_finish(
         },
         exit_code: 75,
         row_written: false,
-        reason: reason.to_owned(),
+        reason,
         checkout,
         log,
     })
@@ -776,6 +835,14 @@ pub fn execute(
     append: &mut dyn FnMut(&RawEvent) -> Result<(), String>,
 ) -> Result<RunReport, String> {
     use std::os::unix::process::CommandExt;
+    // The wait loop below peeks at the validator with waitid
+    // WNOWAIT and reaps it itself; an inherited SIGCHLD SIG_IGN
+    // would auto-reap children under it (ECHILD forever, and the
+    // pgid recyclable before the kill). Reset it for this
+    // process; peek_exited still treats any residual waitid
+    // failure as a wait failure rather than spinning.
+    // SAFETY: plain disposition reset for this process.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     if project.validate_command.is_empty() {
         return Err("no validate command configured ([validate] command)".to_owned());
     }
@@ -840,8 +907,9 @@ pub fn execute(
     // Claim the run id under the admission lock BEFORE writing
     // anything else: a reused id refuses without touching the
     // existing run's handle, sidecar, log, or slot accounting
-    // (event_id is the run id, so reuse would also poison the
-    // ledger read path with two bodies under one id).
+    // (the event_id is this host's namespaced run id, so reuse
+    // here would also poison the ledger read path with two
+    // bodies under one id).
     let admission_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1104,19 +1172,68 @@ pub fn execute(
     }
     // A sparse checkout inherited from the source would present a
     // partial tree as clean; restore the full tree before proving
-    // exactness. Only when sparse is actually on: `sparse-checkout
-    // disable` otherwise still writes extensions.worktreeConfig
-    // into the SOURCE repository's shared config (git 2.53.1,
-    // reproduced), and an engine run must never mutate its source.
-    if git(
+    // exactness. Only when sparse is actually on AND set in this
+    // worktree's own config: `sparse-checkout disable` otherwise —
+    // including for a legacy sparseCheckout=true in the shared
+    // config — writes extensions.worktreeConfig into the SOURCE
+    // repository's shared config (git 2.53.1, reproduced), and an
+    // engine run must never mutate its source. The shared-config
+    // case refuses instead.
+    let sparse_on = git(
         &checkout,
-        &["config", "--get", "core.sparseCheckout"],
+        &[
+            "config",
+            "--get",
+            "--type=bool",
+            "--show-origin",
+            "core.sparseCheckout",
+        ],
         false,
     )
-    .map(|value| value == "true")
-    .unwrap_or(false)
-    {
-        let _ = git(&checkout, &["sparse-checkout", "disable"], false);
+    .ok()
+    .and_then(|value| {
+        let (origin, setting) = value.split_once('\t')?;
+        (setting == "true").then(|| origin.to_owned())
+    });
+    if let Some(origin) = sparse_on {
+        if origin.ends_with("config.worktree") {
+            let _ = git(&checkout, &["sparse-checkout", "disable"], false);
+        } else {
+            handle.cleanup = if retire_checkout(repo, &checkout) {
+                CleanupState::Done
+            } else {
+                CleanupState::Pending
+            };
+            return no_row_finish(
+                &layout,
+                &mut handle,
+                RunState::CouldNotRun,
+                "materialization-sparse-shared-config",
+                Some(checkout),
+                log,
+            );
+        }
+    }
+    // Whatever the config spelling, any skip-worktree entry means
+    // the materialized tree is partial: refuse it as unproven
+    // rather than run in it.
+    let has_skip_worktree = git(&checkout, &["ls-files", "-v"], false)
+        .map(|listing| listing.lines().any(|line| line.starts_with('S')))
+        .unwrap_or(true);
+    if has_skip_worktree {
+        handle.cleanup = if retire_checkout(repo, &checkout) {
+            CleanupState::Done
+        } else {
+            CleanupState::Pending
+        };
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "materialization-sparse",
+            Some(checkout),
+            log,
+        );
     }
     let head = git(&checkout, &["rev-parse", "HEAD^{commit}"], false).unwrap_or_default();
     let status = git(
@@ -1212,6 +1329,8 @@ pub fn execute(
     // a signal in that window cannot orphan the validator (the
     // child's own mask is reset by Rust's spawn).
     let signal_set = stopping_signal_set();
+    // SAFETY: zeroed is a valid empty sigset placeholder;
+    // pthread_sigmask overwrites it with the previous mask.
     let mut previous_set: libc::sigset_t = unsafe { std::mem::zeroed() };
     // SAFETY: plain mask manipulation in this thread.
     unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signal_set, &mut previous_set) };
@@ -1220,6 +1339,13 @@ pub fn execute(
     let mut child = match spawn_result {
         Ok(child) => child,
         Err(_) => {
+            // Restore the mask before retiring/reporting, or the
+            // rest of this path runs with stopping signals blocked
+            // and a caller's Ctrl-C is silently lost.
+            // SAFETY: restoring the caller's signal mask.
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &previous_set, std::ptr::null_mut())
+            };
             handle.cleanup = if retire_checkout(repo, &checkout) {
                 CleanupState::Done
             } else {
@@ -1240,25 +1366,31 @@ pub fn execute(
     // The guard kills the group on every exit path from here
     // (normal, error, or unwind); nothing removes the checkout
     // while the group may still live in it.
-    let guard = GroupGuard(pgid);
+    let mut guard = GroupGuard::new(pgid);
     // SAFETY: restoring the caller's signal mask after publish.
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &previous_set, std::ptr::null_mut()) };
     let deadline = (project.child_deadline_seconds > 0)
         .then(|| Duration::from_secs(project.child_deadline_seconds));
     let mut expired = false;
     // Wait WITHOUT reaping first (WNOWAIT peek): the un-reaped
-    // zombie pins its pid/pgid, so the group kill below can
-    // never hit a recycled pgid. Kill first, then reap.
+    // zombie pins its pid/pgid, so the group kill can never hit
+    // a recycled pgid. Kill (and disarm) first, then reap; after
+    // the reap the guard can never signal this pgid again. A
+    // waitid failure is a wait failure, never a spin: with the
+    // leader possibly auto-reaped, killing the group is still
+    // the safer side (no orphaned grandchildren), and the reap
+    // attempt yields no status, landing in validator-wait-failed.
     let exit_status = loop {
-        if peek_exited(pgid) {
-            guard.kill();
-            CHILD_PGID.store(-1, std::sync::atomic::Ordering::SeqCst);
-            break child.wait().ok();
+        match peek_exited(pgid) {
+            Peek::Exited | Peek::Failed => {
+                guard.kill_and_disarm();
+                break child.wait().ok();
+            }
+            Peek::Running => {}
         }
         if matches!(deadline, Some(d) if run_started.elapsed() > d) {
             expired = true;
-            guard.kill();
-            CHILD_PGID.store(-1, std::sync::atomic::Ordering::SeqCst);
+            guard.kill_and_disarm();
             break child.wait().ok();
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -1583,5 +1715,126 @@ mod tests {
         assert_eq!(json_bracket_depth(r#"{"a": ["[[[", {"b": 1}]}"#), 3);
         assert_eq!(json_bracket_depth("[[[[x"), 4);
         assert_eq!(json_bracket_depth(r#""\"[[""#), 0);
+    }
+
+    #[test]
+    fn group_guard_kills_on_drop_only_while_armed() {
+        use std::os::unix::process::CommandExt;
+        fn spawn_sleeper() -> std::process::Child {
+            Command::new("sleep")
+                .arg("3600")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .expect("sleep spawns")
+        }
+        // Armed drop kills the group leader.
+        let mut child = spawn_sleeper();
+        {
+            let _guard = GroupGuard::new(child.id() as libc::pid_t);
+        }
+        let status = child.wait().expect("reap killed sleeper");
+        assert!(status.code().is_none(), "armed drop must kill: {status}");
+        // Disarmed drop leaves it running; kill it by hand.
+        // Liveness is proven by a heartbeat file the child keeps
+        // rewriting (a condition, with a backstop): an immediate
+        // try_wait or /proc check cannot distinguish "alive" from
+        // "SIGKILL sent but not yet delivered / zombie".
+        let heartbeat = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("guard-heartbeat-{}", std::process::id()));
+        let _ = std::fs::remove_file(&heartbeat);
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("while :; do date +%s%N > \"$1\"; sleep 0.05; done")
+            .arg("sh")
+            .arg(&heartbeat)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("heartbeat spawns");
+        let pid = child.id() as libc::pid_t;
+        {
+            let mut guard = GroupGuard::new(pid);
+            guard.disarm();
+        }
+        // Two successive heartbeat changes after the drop can
+        // only happen if the child is still alive.
+        let read_beat = || std::fs::read_to_string(&heartbeat).unwrap_or_default();
+        let backstop = Instant::now() + Duration::from_secs(120);
+        let mut last = read_beat();
+        let mut changes = 0;
+        while changes < 2 {
+            assert!(
+                Instant::now() < backstop,
+                "disarmed drop killed the child (heartbeat froze at {last:?})"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+            let now = read_beat();
+            if !now.is_empty() && now != last {
+                changes += 1;
+                last = now;
+            }
+        }
+        let _ = std::fs::remove_file(&heartbeat);
+        // SAFETY: signalling our own spawned sleeper.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn no_row_finish_reports_could_not_run_when_handle_write_fails() {
+        // Point every layout dir under a regular file so the
+        // terminal handle write cannot succeed (ENOTDIR), as a
+        // full disk would: the outcome is an honest 75 report
+        // naming the stale handle, never a usage-class Err.
+        let blocker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/test-tmp");
+        std::fs::create_dir_all(&blocker_dir).expect("test tmp dir");
+        let blocker = blocker_dir.join(format!(
+            "local-ci-hub-engine-blocker-{}",
+            std::process::id()
+        ));
+        std::fs::write(&blocker, "not a dir\n").expect("blocker file");
+        let layout = Layout {
+            runs: blocker.join("runs"),
+            engine: blocker.join("runs-engine"),
+            checkouts: blocker.join("run-checkouts"),
+            logs: blocker.join("run-logs"),
+            results: blocker.join("run-results"),
+            admission_lock: blocker.join("admission.lock"),
+        };
+        let mut handle = RunHandle {
+            schema: SCHEMA.to_owned(),
+            run_id: "run-probe".to_owned(),
+            commit: "a".repeat(40),
+            cell: String::new(),
+            state: RunState::Running,
+            cleanup: CleanupState::Done,
+            outcome: None,
+            exit_code: None,
+            started_at: None,
+            host_limits_path: None,
+        };
+        let report = no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "probe-reason",
+            None,
+            blocker.join("run.log"),
+        )
+        .expect("could-not-run report, not a usage error");
+        assert_eq!(report.exit_code, 75);
+        assert_eq!(report.state, "could-not-run");
+        assert!(
+            report.reason.contains("terminal-handle-write-failed"),
+            "{}",
+            report.reason
+        );
+        let _ = std::fs::remove_file(&blocker);
     }
 }
