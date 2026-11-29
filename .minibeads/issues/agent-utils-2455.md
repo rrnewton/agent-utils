@@ -8,7 +8,7 @@ labels:
 - agentctl
 - chat
 created_at: 2026-11-28T06:07:00-05:00
-updated_at: 2026-11-29T00:20:00-05:00
+updated_at: 2026-11-29T10:30:00-05:00
 ---
 
 # Description
@@ -39,3 +39,7 @@ Retirement removing the request record and its replies is by design (#2338: a cl
 Reported 2026-11-28 by the consumer's coordinator, relayed through the consumer's lead; acknowledged by the lead coordinator as part of #2454-#2456. Low priority: a message change, not data loss (the text is still in the chat provider's thread).
 
 Related: #2338 (reply windows and retirement, landed 2026-11-27), #2454 (chat history fails on every request), #2456 (closure notice names IDs the bridge does not know).
+
+- Update 2026-11-29: the named refusal landed as d913763b on main. `chat thread` and `chat sent` for a retired request now print "this request was retired on <date>; its record is no longer held by this bridge, so read the thread in the chat provider for its text" and exit 69 (documented in both commands' help). The date comes from the request's tombstone (`tombstones/key-<key>.json`), which retirement already keeps; nonce-form reply IDs (`<nonce>_<ordinal>`, see #2456) also resolve through tombstones so they reach the same refusal instead of being reported unknown. An ID the bridge never gave is still reported as unknown, not retired. What remains open: the fuller closure record from the Design above (the request's first line and thread link in the message, from a bounded closure archive pruned by age). The closure outbox cannot serve as that archive: batches are removed once told. This issue stays open for that remainder.
+
+[watermelon-full-preview] mu-chathist, partial landing note.
