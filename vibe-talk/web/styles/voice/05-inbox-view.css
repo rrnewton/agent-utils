@@ -2293,8 +2293,10 @@ body .side-card-row[data-linked="true"] {
   outline: none;
 }
 
+/* R10 (docs/ui-rules.md): the phone's 16 px side margins, the panel's edges with the page's column (`#2569`). The
+   desktop regime centres it in the reading width instead (20-desktop-regime.css). */
 #error-wrap {
-  margin: 0.5rem 0.75rem;
+  margin: 0.5rem 1rem;
 }
 
 /* `#209 voice-socket-open`. Beside the dismiss control, never squeezed by the sentence. */
