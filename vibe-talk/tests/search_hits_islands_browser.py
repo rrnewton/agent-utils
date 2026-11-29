@@ -1351,7 +1351,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     fills = 0
                     for _ in range(2):
                         seam = page.locator("#discord-log > li.island-gap button").first
-                        if seam.count() == 0:
+                        if seam.count() == 0 or not seam.is_visible():
                             break
                         around_before = api.count("around")
                         seam.click()
@@ -1359,11 +1359,13 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         if api.count("around") > around_before:
                             fills += 1
                     older_before = api.count("before")
-                    grown_cards = (mine_ids - {target}) | theirs_ids
                     filter_step(page, label, "#author-filter", "data-author", "theirs", theirs_ids,
                                 f"{len(theirs_ids)} ", "Theirs")
-                    filter_step(page, label, "#author-filter", "data-author", "everyone", grown_cards,
-                                f"{len(HIT_INDEXES)} ", "Everyone")
+                    # Hits the island now holds as rows (the grown hit, and any hit its reads brought)
+                    # stand as rows under Everyone, not as cards.
+                    held_hits = set(page.evaluate(HELD_IDS_JS)) & (mine_ids | theirs_ids)
+                    filter_step(page, label, "#author-filter", "data-author", "everyone",
+                                (mine_ids | theirs_ids) - held_hits, f"{len(HIT_INDEXES)} ", "Everyone")
                     check(api.count("before") == older_before,
                           f"{label}: the filter walk read {api.count('before') - older_before} plain older pages while far cards stood")
                     order = [int(one) for one in page.evaluate(ORDER_JS)]
