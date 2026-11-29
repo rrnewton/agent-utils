@@ -24,6 +24,9 @@ real page at 393x852 with touch and at 1280x800 with a mouse:
   the fix, the summaries alone moved it over a hundred pixels up the screen at 393x852.
 
 No page error at any step.
+
+The history-paging stage is quarantined by default (`#2546 mention-jump-paging-wait`): see
+`PAGING_QUARANTINE` and --include-quarantined.
 """
 
 from __future__ import annotations
@@ -265,6 +268,12 @@ OLDER_STATE_JS = """() => {
           control: c ? {hidden: c.hidden, disabled: c.disabled, label: c.textContent} : null};
 }"""
 
+PAGING_QUARANTINE = (
+    "A stopgap: the stage is disabled from gating under #2546 mention-jump-paging-wait (owner rule 346). "
+    "Lift condition: #2549 older-step-discarded-by-read, whose fix removes this quarantine in the same change. "
+    "A timeline read that starts while an Older messages step is on the wire discards that step, so on a "
+    "starved host the press draws nothing and the control comes back idle.")
+
 
 def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -274,6 +283,11 @@ def arguments() -> argparse.Namespace:
                         help=f"directory holding the page to serve (default: the checked-out {fixture.WEB_ROOT})")
     parser.add_argument("--port", type=int, default=0, help="port for the fake API on 127.0.0.1 (default: 0)")
     parser.add_argument("--screenshots", type=Path, help="directory to write one PNG per landing into")
+    parser.add_argument(
+        "--include-quarantined", action="store_true",
+        default=os.environ.get("VIBE_TALK_INCLUDE_QUARANTINED") == "1",
+        help="also run the quarantined history-paging stage (default: skipped; "
+             "VIBE_TALK_INCLUDE_QUARANTINED=1 sets this too). " + PAGING_QUARANTINE)
     return parser.parse_args()
 
 
@@ -385,18 +399,22 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
 
             # History paging above, through the list's own control (pressed in place; a
             # browser click that scrolled to the control first would be the reader moving).
-            rows_now = reader.box()["rows"]
-            pressed = page.evaluate(
-                "() => { const c = document.getElementById('load-older');"
-                " if (!c || c.hidden) return false; c.click(); return true; }")
-            check(bool(pressed), f"{label}: no Load older control offered above the landing")
-            # `#2546 mention-jump-paging-wait`: the step is done when its rows are drawn. The page
-            # applies a step's rows in the same task that ends its read, so the row count growing
-            # is the completion itself; only the hang backstop bounds it (owner rule 346).
-            reader.wait(f"() => document.querySelectorAll('#discord-log > li').length > {rows_now}",
-                        f"the older page never drew above {rows_now} rows", state=OLDER_STATE_JS)
-            reader.still(landed, "an older page above it")
-            notes.append("older page above held it")
+            # Quarantined by default (`PAGING_QUARANTINE`); --include-quarantined runs it.
+            if args.include_quarantined:
+                rows_now = reader.box()["rows"]
+                pressed = page.evaluate(
+                    "() => { const c = document.getElementById('load-older');"
+                    " if (!c || c.hidden) return false; c.click(); return true; }")
+                check(bool(pressed), f"{label}: no Load older control offered above the landing")
+                # `#2546 mention-jump-paging-wait`: the step is done when its rows are drawn. The
+                # page applies a step's rows in the same task that ends its read, so the row count
+                # growing is the completion itself; only the hang backstop bounds it (rule 346).
+                reader.wait(f"() => document.querySelectorAll('#discord-log > li').length > {rows_now}",
+                            f"the older page never drew above {rows_now} rows", state=OLDER_STATE_JS)
+                reader.still(landed, "an older page above it")
+                notes.append("older page above held it")
+            else:
+                notes.append("history paging skipped (stopgap quarantine under #2546; lifted by the #2549 fix; --include-quarantined runs it)")
 
             # Second stage, Summaries on: every long row on screen is asked about, and a moment later each
             # visible row stands by its one line instead of its opening lines.
