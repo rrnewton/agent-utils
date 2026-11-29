@@ -1,6 +1,6 @@
 ---
 title: 'scrollkeep-own-write-window: the scroll keeper counts a scroll event more than 1000 ms after its own write as reader input, a wall-clock rule deciding reader from page; attribute by the reader''s hand instead'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: cl-flaketriage
@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - hot-host
 created_at: 2026-11-28T22:30:00-05:00
-updated_at: 2026-11-29T10:15:00-05:00
+updated_at: 2026-11-29T10:37:00-05:00
 ---
 
 # Description
@@ -62,3 +62,19 @@ Named cause of that one red, accepted by the liaison (review 1268): a boot stall
 - every run served the page and its script, with no page error, failed request, crash or console error;
 - the sign-in field showed at 3.8-5.1 s on the head and 3.7-5.1 s on main, and sign-in finished at 5.4-7.2 s on both;
 - the whole walk, 3 runs on each tree plus 1 each at CPUQuota 25%: 8 of 8 green, every sign-in in 0.3-2.1 s.
+
+## Resolution
+
+Landed on main as 0200272c (six commits on fd1ea8dc), and live: deployed 2026-11-29 at 10:16:40 AM ET, with a clean 15-minute watch and the fix's strings in the release bundle.
+
+The scroll keeper now tells the reader's scroll from the page's by the reader's hand, not by a 1000 ms window after its own write:
+- a wheel, a touch drag, a press on the scrollbar, or a scroll key (heard on the document, with focus on the list or the body);
+- until the gesture's scrollend, or three still rendering frames where nothing else ends it (no scrollend before Safari 26.2, or a gesture that scrolled nothing);
+- the keeper's own write's echo is never the reader's;
+- a scroll key from outside the list counts only on the column it scrolls.
+
+The acceptance criteria:
+- No wall-clock threshold decides reader from page in scrollkeep.ts.
+- The late-echo unit test (`#2545 scrollkeep-own-write-window`) and the hand tests (hand signals, no-scrollend fling and pause, keys-on-body, two-columns, key-then-write, rearm-listeners) fail on the old keeper and pass.
+- The R4 walk's closed-moved scene at CPUQuota 25% (desk2): red on the old keeper in 2 of 3 runs, then 1 of 4 in an alternating round. The fix passed it in every run that reached it, 6 of 6, then 4 of 4. The walk with `#2544`'s clear-fold check passed every scene at CPUQuota 25% on phone and desk2 on each final tree (2 of 2 on b8117b62, 1 of 1 on 118d3088). `#2544` itself stays open.
+- The existing checks of the reader's own scroll: all 192 enabled page walks passed on b8117b62, and the whole node suite passed (3537 of 3537 on 118d3088). The owner gate passed 256 of 257 steps; the one red, desktop-layout, passed its solo rerun, with the named cause above.
