@@ -741,6 +741,26 @@ pub fn et_date(unix_secs: f64) -> String {
     format!("{yy:04}-{mm:02}-{dd:02}")
 }
 
+/// The ET date and wall-clock time of a Unix time as `Fri 11-27 9:14 AM ET`:
+/// the form a chat summary names a days-old message with (#2555).
+#[must_use]
+pub fn et_stamp(unix_secs: f64) -> String {
+    let local = unix_secs + et_offset_secs(unix_secs);
+    let days = local.div_euclid(86_400.0) as i64;
+    let (_, month, day) = civil_from_days(days);
+    // 1970-01-01 was a Thursday.
+    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
+    let seconds = local.rem_euclid(86_400.0) as u64;
+    let (hour, minute) = (seconds / 3600, seconds / 60 % 60);
+    let (hour12, meridiem) = match hour {
+        0 => (12, "AM"),
+        1..=11 => (hour, "AM"),
+        12 => (12, "PM"),
+        _ => (hour - 12, "PM"),
+    };
+    format!("{weekday} {month:02}-{day:02} {hour12}:{minute:02} {meridiem} ET")
+}
+
 /// The ET wall-clock time of a Unix time as `HH:MM ET`, with the DST rule of [`et_date`].
 #[must_use]
 pub fn et_clock(unix_secs: f64) -> String {

@@ -329,6 +329,27 @@ fn classify(
     }
 }
 
+/// One closed request's first line as the summary quotes it: one line, cut
+/// at 80 characters with an ellipsis when longer (#2555).
+fn summary_snippet(first_line: &str) -> String {
+    let flat: String = first_line
+        .chars()
+        .map(|character| {
+            if character == '\n' || character == '\r' {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    if flat.chars().count() > 80 {
+        let cut: String = flat.chars().take(80).collect();
+        format!("{cut}…")
+    } else {
+        flat
+    }
+}
+
 /// The summary for the bridge's agent listing the requests `batch` closed
 /// whose replies the bridge cannot account for. It claims only what the
 /// records prove: a request with a recorded publish into its thread is
@@ -388,8 +409,12 @@ pub(crate) fn agent_notice(
             ));
         }
     }
+    let bridge_tag = state.config().channel_ids.first().map_or_else(
+        || "[chat-bridge]".to_owned(),
+        |channel| format!("[chat-bridge #{channel}]"),
+    );
     lines.push(format!(
-        "[chat-bridge] {} chat request(s) {why}; their reply IDs take no more replies. The \
+        "{bridge_tag} {} chat request(s) {why}; their reply IDs take no more replies. The \
          bridge cannot show whether they were answered outside reply capture (an inline reply \
          in the thread, or one from before reply capture), so the owner was not told they went \
          unreplied:",
@@ -399,17 +424,18 @@ pub(crate) fn agent_notice(
         let thread = state
             .closure_thread_link(&request.channel_id, &request.thread_id)
             .unwrap_or_else(|| request.thread_id.clone());
+        let sender = if request.from_owner {
+            "the owner".to_owned()
+        } else {
+            request.sender_id.clone()
+        };
         lines.push(format!(
-            "- reply ID {} (sent {}{}): \"{}\" — thread {} — unknown: no captured reply, and no \
-             publish into its thread in the bridge's records",
+            "- reply ID {} (sent {}, from {}): \"{}\" — thread {} — unknown: no captured reply, \
+             and no publish into its thread in the bridge's records",
             request.reply_id,
-            crate::chat_trace::et_clock((request.admitted_at_millis / 1_000) as f64),
-            if request.from_owner {
-                ", from the owner"
-            } else {
-                ""
-            },
-            request.first_line,
+            crate::chat_trace::et_stamp((request.admitted_at_millis / 1_000) as f64),
+            sender,
+            summary_snippet(&request.first_line),
             thread
         ));
     }

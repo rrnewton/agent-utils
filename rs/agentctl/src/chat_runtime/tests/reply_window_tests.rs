@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::chat_runtime::reply_windows::{
-    listed_keys, ClosedRequest, ClosureCause, ReplyWindowSettings, WindowSweep,
+    listed_keys, ClosedRequest, ClosureBatch, ClosureCause, ReplyWindowSettings, WindowSweep,
 };
 use crate::chat_service::owner_alarm::{Notice, OwnerAlarm, DEFAULT_AFTER};
 use crate::chat_service::reply_windows::{agent_notice, capacity_alarm, sweep, tell_closures};
@@ -1241,5 +1241,68 @@ fn the_agent_summary_is_bounded_and_counts_the_rest() {
         50,
         "{body}"
     );
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn the_summary_names_the_bridge_the_sender_and_the_date_and_cuts_snippets() {
+    // #2555 wording (liaison 1294): first line names the bridge's own first
+    // configured channel, every line names its sender the same way, sent
+    // times carry the date, and quoted snippets cut at 80 chars with an
+    // ellipsis on one line.
+    assert_eq!(
+        crate::chat_trace::et_stamp(1_795_824_121.0),
+        "Fri 11-27 7:02 PM ET"
+    );
+    let (state, _key, root) = delivered_request("window-summary-wording");
+    let long = "x".repeat(120);
+    let request = |key: &str, from_owner: bool, first_line: &str| ClosedRequest {
+        key: key.to_owned(),
+        reply_id: format!("{}_1", &key[..6]),
+        channel_id: "Cfixture001".to_owned(),
+        thread_id: "Tfixture001".to_owned(),
+        message_number: None,
+        first_line: first_line.to_owned(),
+        sender_id: if from_owner {
+            "Ufixture001".to_owned()
+        } else {
+            "Ufixture002".to_owned()
+        },
+        from_owner,
+        admitted_at_millis: 1_795_824_121_000,
+        unknown: crate::forward_compat::KeptKeys::default(),
+    };
+    let batch = ClosureBatch {
+        id: "batch-wording".to_owned(),
+        cause: ClosureCause::Age,
+        closed_at_millis: 1_796_000_000_000,
+        answered_closed: 0,
+        requests: vec![
+            request(&"a".repeat(64), true, &long),
+            request(&"b".repeat(64), false, "short"),
+        ],
+        logged: false,
+        agent_notified: false,
+        owner_notified: false,
+        unknown: crate::forward_compat::KeptKeys::default(),
+    };
+    let body = agent_notice(&batch, &state, 48 * HOUR, None);
+    assert!(
+        body.starts_with("[chat-bridge #spaces/example]"),
+        "{}",
+        body.lines().next().unwrap_or_default()
+    );
+    assert!(
+        body.contains("sent Fri 11-27 7:02 PM ET, from the owner"),
+        "{body}"
+    );
+    assert!(
+        body.contains("sent Fri 11-27 7:02 PM ET, from Ufixture002"),
+        "{body}"
+    );
+    let cut = format!("\"{}…\"", "x".repeat(80));
+    assert!(body.contains(&cut), "{body}");
+    assert!(!body.contains(&"x".repeat(81)), "{body}");
+    assert!(body.lines().all(|line| !line.contains('\r')), "{body}");
     fs::remove_dir_all(root).expect("cleanup");
 }
