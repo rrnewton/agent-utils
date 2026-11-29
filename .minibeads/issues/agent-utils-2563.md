@@ -1,0 +1,40 @@
+---
+title: 'agentctl-chat-service-owner-loop-load-flakes: two chat_service tests fail under load'
+status: open
+priority: 2
+issue_type: bug
+labels:
+- agentctl
+- tests
+- flake-triage
+created_at: 2026-11-29T10:03:38-05:00
+updated_at: 2026-11-29T10:03:38-05:00
+---
+
+# Description
+
+[mu-rustflakes] Owner rule 346: no gating check may depend on wall-clock timing; every gating check must pass on a hot machine with no wall-clock budgets. Two `chat_service` library tests in `rs/agentctl` fail under host load while passing at once in isolation:
+
+- `chat_service::tests::the_owner_loop_queues_a_headless_coordinators_requests_without_herdr` panics with `chat delivery was cancelled before queue drain` (reported at chat_service.rs:17112; the test begins at line 17049). A delivery that a loaded host merely slows is being cancelled before its queue drain completes, and the test takes the cancellation as its verdict.
+- `chat_service::tests::a_headless_reply_block_is_captured_by_the_owner_loop_from_its_event_log` fails an equality of 0 against 1 (reported at chat_service.rs:18748; the test begins at line 18684): the owner loop had captured no reply block at the moment the test looked.
+
+Measured evidence, 2026-11-29: one full `chat_service` library run finished 852 passed and 2 failed in 851.95 s with host load1 about 207 (load averages 207/227/241 of 316 hardware threads, below the 237 hot threshold); the same two tests rerun in isolation both passed in 1.58 s. That gap is the signature of a timing assumption — a fixed timeout expiring, a cancellation racing a drain, or an assertion that an asynchronous capture has already happened — not of the behaviours the tests are named for.
+
+Unassigned.
+
+# Design
+
+- Find each test's timing assumption: a sleep, a fixed timeout or cancellation deadline, or an assertion read before the owner loop's asynchronous work (queue drain, event-log capture) has observably completed.
+- Wait on the condition itself with a generous hang backstop: the queue reaching its drained state, the captured reply block being present. The backstop only reports a hang; it never decides the verdict.
+- If a cancellation deadline is part of the product behaviour under test, drive it with the test's own clock or an explicit signal rather than host wall time, as neighbouring chat_service tests do with bounded runtimes and condition waits.
+- If either test cannot be made condition-based promptly, disable only that test with `#[ignore]` naming this issue and the condition-based replacement, and keep this issue open for its return.
+
+# Acceptance Criteria
+
+- Both tests pass repeatedly (5x unloaded and 5x under CPUQuota 25%, and on a hot host at load1 >= 237 where available) with load1 recorded per run in Notes.
+- No verdict in either test is decided by a fixed wall-clock timeout, a racing cancellation, or an unsynchronised read of asynchronous capture; remaining durations are hang backstops only.
+- The behaviours the tests are named for (owner loop queues a headless coordinator's requests without a terminal backend; a headless reply block is captured from its event log) stay asserted.
+
+# Notes
+
+Filed 2026-11-29 at the lead coordinator's request. Related: #2550 (the same rule applied to the tmux lifecycle and lock-rank tests), #1765.
