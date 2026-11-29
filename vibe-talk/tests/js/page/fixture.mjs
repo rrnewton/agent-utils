@@ -5435,6 +5435,13 @@ const TUNING_BANDS = {
     "reported; longer keeps a reader who stopped writing from being landed where a " +
     "thread entry or refresh would put them"],
   FOLLOW_REST_PX: [4, 20, "px above the rows' foot that still counts as resting on it for follow"],
+  // `#2545 scrollkeep-own-write-window`. Still frames after which the reader's hand ends where the
+  // browser fires no scrollend (Safari before 26.2), or where the hand scrolled nothing.
+  QUIET_FRAMES: [2, 8,
+    "rendering frames with no scroll before a reader's gesture with no scrollend counts as over: one frame " +
+    "ends a starved fling between two of its own scroll events, so the rest of the reader's fling counts as " +
+    "the page's; many more keeps the hand open after the reader stopped, so a page-caused scroll soon after " +
+    "counts as the reader's"],
   KEYBOARD_MIN_PX: [100, 220,
     "the least height an on-screen keyboard takes from the viewport before the page hides both bars for it: " +
     "lower takes a browser's toolbar sliding away, or a hardware keyboard's accessory strip, for a keyboard " +

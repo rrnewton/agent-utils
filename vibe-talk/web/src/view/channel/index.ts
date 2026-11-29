@@ -91,7 +91,7 @@ export { ANCHOR_DEBUG_KEY, createAnchorDebug } from "./anchordebug.ts";
 export type { AnchorDebug, AnchorDebugDependencies, AnchorViolation } from "./anchordebug.ts";
 export { ANCHOR_TOLERANCE_PX, anchorDeltaPx, anchorInvariantHolds, shrinkCase } from "./anchorpolicy.ts";
 export type { AnchorCheck, AnchorKind, ShrinkCase } from "./anchorpolicy.ts";
-export { createScrollKeeping, rowsBelowReadingPosition } from "./scrollkeep.ts";
+export { createScrollKeeping, isReaderScrollKey, rowsBelowReadingPosition } from "./scrollkeep.ts";
 export type { ScrollKeeping, ScrollKeepingDependencies, ScrollMark } from "./scrollkeep.ts";
 export { createCardFlight } from "./cardflight.ts";
 export type { CardFlight, CardFlightDependencies } from "./cardflight.ts";

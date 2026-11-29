@@ -302,6 +302,29 @@ export interface ScrollKeeping {
 }
 
 /** Keeping the reader in the page's lists. */
+/** The keys that scroll the list from the keyboard; the same set the read's start watch uses
+ * (`SCROLL_KEYS` in view/voice/followscroll.ts, `#2527`). */
+const READER_SCROLL_KEYS: ReadonlySet<string> = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+
+/** `#2545`: rendering frames the list stands still before a reader's gesture with nothing else to end it is over. */
+const QUIET_FRAMES = 3;
+
+/**
+ * `#2545`: whether the key `event` (heard anywhere in the document) is the reader scrolling `area`: a
+ * scroll key, not typed into a field, with focus on the list, inside it, or on the page itself (the
+ * body, where a click on blank page or a header leaves it, and whose keys scroll the list). Focus on
+ * another control (a header button: Space presses it) is not. One key path for every watch of the
+ * reader's hand (`#2553`: the read's start watch is to share it).
+ */
+export function isReaderScrollKey(event: Event, area: HTMLElement): boolean {
+  if (!READER_SCROLL_KEYS.has((event as KeyboardEvent).key)) return false;
+  const target = event.target as HTMLElement | null;
+  if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ""))) return false;
+  const doc = area.ownerDocument;
+  return !target || target === area || (typeof area.contains === "function" && area.contains(target))
+    || (!!doc && (target === (doc.body as unknown) || target === (doc.documentElement as unknown)));
+}
+
 export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeeping {
   const el = deps.el;
   /** Owner holds currently being applied; a redraw inside one is held by the outer hold. */
@@ -353,18 +376,82 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
   let floorBox: HTMLElement | null = null;
   let floorMin = "";
   let floorPx = 0;
-  /** When this owner last wrote the list's place, in `Date.now` terms. */
-  let ownWriteAt = Number.NEGATIVE_INFINITY;
   /** How many times this owner has written the place (`#2091`): a settle loop
    * tells its own writes from another owner's by the count. */
   let ownWriteCount = 0;
   /** The port the input watch stands on; re-armed when the column swaps its area. */
   let inputPort: HTMLElement | null = null;
 
-  /** This owner is about to write the list's place: the scroll it causes is not the reader's. */
+  /** `#2545`: whether the reader's hand is on the list: a wheel, a touch drag, a press on its
+   * scrollbar or a scroll key, until that gesture has settled (`scrollend`, or `QUIET_FRAMES` frames
+   * standing still where nothing else ends it: `watchQuiet`). Only a scroll while it stands is the reader's. */
+  let readerHand = false;
+  /** Whether the reader's open gesture has scrolled the list yet (a fling under way). */
+  let handScrolled = false;
+  /** Where this owner's last direct write put the list's place, until the next scroll event: that
+   * event, standing there within a pixel, is the write's own echo, never the reader's, even with the
+   * reader's hand still on the list (a starved device can report the fling's end long after it). */
+  let echoTop: number | null = null;
+  /** Rendering frames since the reader's open gesture last scrolled (or opened), and whether a frame
+   * loop is counting them (`watchQuiet`). */
+  let quietFrames = 0;
+  let quietWatching = false;
+  /** The document listeners of the current port, taken off when the watch moves to another area. */
+  let portDocListeners: (() => void) | null = null;
+
+  /** This owner is about to write the list's place: the scroll it causes is not the reader's. A hand
+   * whose gesture moved nothing (a wheel at the list's end) gives way to this write; one still
+   * scrolling (a fling's momentum) holds until its scroll settles, where the browser reports that,
+   * and only the momentum counts: the write's own echo does not (`noteWritten`). */
   function noteOwnWrite(): void {
-    ownWriteAt = Date.now();
     ownWriteCount += 1;
+    if (!handScrolled) endHand();
+  }
+
+  /** The reader's gesture is over: no scroll is theirs until their hand comes back. */
+  function endHand(): void {
+    readerHand = false;
+    handScrolled = false;
+  }
+
+  /**
+   * End the reader's gesture once the list has stood still for `QUIET_FRAMES` rendering frames, where
+   * nothing else ends it: a gesture that scrolled nothing (no scroll, so no `scrollend`), and any
+   * gesture where the browser has no `scrollend` (Safari before 26.2). Frames, not a clock: a starved
+   * device renders fewer of them, and a list still moving scrolls in every frame it renders. Where the
+   * browser reports `scrollend`, a gesture that scrolled waits for it (a held scrollbar rests without
+   * scrolling).
+   */
+  function watchQuiet(): void {
+    quietFrames = 0;
+    if (quietWatching || typeof requestAnimationFrame !== "function") return;
+    quietWatching = true;
+    const step = (): void => {
+      if (!readerHand || (handScrolled && scrollEndSupported())) { quietWatching = false; return; }
+      quietFrames += 1;
+      if (quietFrames >= QUIET_FRAMES) { endHand(); quietWatching = false; return; }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  /** This owner has just set `area`'s place directly: its scroll event will stand where the place is now. */
+  function noteWritten(area: HTMLElement): void {
+    echoTop = area.scrollTop;
+  }
+
+  /** This owner hands the list's place to the browser to move (a smooth scroll, a scroll into view):
+   * the page takes the scroll over, so the reader's gesture ends here and none of that scroll is theirs. */
+  function noteOwnGlide(): void {
+    noteOwnWrite();
+    readerHand = false;
+    handScrolled = false;
+    echoTop = null;
+  }
+
+  /** Whether the browser reports a scroll settling (`scrollend`), which ends a reader's gesture. */
+  function scrollEndSupported(): boolean {
+    return typeof window !== "undefined" && "onscrollend" in window;
   }
 
   /**
@@ -483,6 +570,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     clearHeadRoom();
     noteOwnWrite();
     area.scrollTop = top - px;
+    noteWritten(area);
   }
 
   /** The scroller's own child that holds `row` (the pane its list and composer stand in), else null. */
@@ -572,6 +660,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     if (area.scrollTop !== 0) {
       noteOwnWrite();
       area.scrollTop = 0;
+      noteWritten(area);
     }
   }
 
@@ -590,6 +679,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     if (wanted > max) addFootRoom(anchor, wanted - max);
     noteOwnWrite();
     area.scrollTop = wanted;
+    noteWritten(area);
   }
 
   /**
@@ -605,6 +695,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     if (Math.abs(delta) <= 0.5) return false;
     noteOwnWrite();
     area.scrollTop += delta;
+    noteWritten(area);
     return true;
   }
 
@@ -615,23 +706,62 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     if (Math.abs(area.scrollTop - clamped) <= 0.5) return false;
     noteOwnWrite();
     area.scrollTop = top;
+    noteWritten(area);
     return true;
   }
 
-  /** Stand the input watch on `area`, once a port. */
+  /**
+   * Stand the input watch on `area`, once a port. `#2545 scrollkeep-own-write-window`: whose scroll
+   * it was is decided by the reader's hand, never by the clock. A scroll while the reader's hand is
+   * on the list (a wheel, a touch, a press on the scrollbar, a scroll key outside a text field, until
+   * that gesture has settled) is the reader's; any other scroll is the page's, however late its event
+   * arrives. It replaced "a scroll more than 1000 ms after this owner's own write is the reader's",
+   * which a busy device broke: the late echo of a page write read as the reader moving, and a
+   * search clear folded the list after only the page had moved it.
+   */
   function watchInput(area: HTMLElement): void {
     if (inputPort === area || typeof area.addEventListener !== "function") return;
     inputPort = area;
-    area.addEventListener("wheel", () => { userInputAt = Date.now(); readerInputAt = userInputAt; }, { passive: true });
-    area.addEventListener("touchstart", () => { userInputAt = Date.now(); readerInputAt = userInputAt; }, { passive: true });
+    const stamp = () => { userInputAt = Date.now(); readerInputAt = userInputAt; };
+    // A hand already on the list keeps what it has scrolled (a drag's next move, a wheel's next notch).
+    const hand = () => { if (!readerHand) handScrolled = false; readerHand = true; stamp(); watchQuiet(); };
+    area.addEventListener("wheel", hand, { passive: true });
+    // A touch is the reader's input (`#2091`), but only a drag scrolls: a tap opens no hand, so the
+    // page's next write is never credited to the reader who tapped a card.
+    area.addEventListener("touchstart", stamp, { passive: true });
+    area.addEventListener("touchmove", hand, { passive: true });
+    // The scrollbar is the port itself under the pointer; a row, a button or a chip is not.
+    area.addEventListener("pointerdown", (event: Event) => { if (event.target === area) hand(); }, { passive: true });
+    // Keys and the gesture's end are heard on the document, in its capture phase, and taken off when
+    // the watch moves to another area. A scroll key reaches the list with focus on the body too (a click
+    // on blank page or a header leaves it there): `isReaderScrollKey`. `scrollend` does not bubble, but
+    // every ancestor sees it on the way down, so the list itself carries no `scrollend` listener of
+    // this owner's: the keyboard counts those, as the scroll ends a page key waits for.
+    if (portDocListeners) portDocListeners();
+    portDocListeners = null;
+    const doc = area.ownerDocument;
+    if (doc && typeof doc.addEventListener === "function") {
+      const keys = (event: Event): void => { if (isReaderScrollKey(event, area)) hand(); };
+      const ended = (event: Event): void => { if (event.target === area) endHand(); };
+      doc.addEventListener("keydown", keys, { capture: true });
+      doc.addEventListener("scrollend", ended, { capture: true, passive: true });
+      portDocListeners = () => {
+        if (typeof doc.removeEventListener !== "function") return;
+        doc.removeEventListener("keydown", keys, { capture: true });
+        doc.removeEventListener("scrollend", ended, { capture: true });
+      };
+    }
     area.addEventListener("scroll", () => {
+      // This owner's own write's echo stands where the write put the place; a fling's momentum moves on from it.
+      const echo = echoTop !== null && Math.abs(area.scrollTop - echoTop) <= 1;
+      echoTop = null;
       // Room above the rows scrolled wholly off the top goes unseen, and the floor under a
       // held place keeps only what the place shown needs (`#2285`).
       reclaimHeadRoom(area);
       trimFloor(area);
-      // The reader's own scroll (not this owner's write) reclaims the held room
-      // past the foot (`#2076`): the place is theirs again, room included.
-      if (Date.now() - ownWriteAt > 1000) { userInputAt = Date.now(); clearFootRoom(); }
+      // The reader's own scroll (not a page write) reclaims the held room past the foot
+      // (`#2076`): the place is theirs again, room included.
+      if (readerHand && !echo) { handScrolled = true; quietFrames = 0; userInputAt = Date.now(); clearFootRoom(); }
     }, { passive: true });
   }
 
@@ -912,19 +1042,19 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
   }
 
   function wheelBy(area: HTMLElement, px: number): void {
-    noteOwnWrite();
+    noteOwnGlide();
     if (typeof area.scrollBy === "function") area.scrollBy({ top: px, behavior: "smooth" });
     else area.scrollTop += px;
   }
 
   function glideTo(area: HTMLElement, top: number, behavior: string): void {
-    noteOwnWrite();
+    noteOwnGlide();
     if (typeof area.scrollTo === "function") area.scrollTo({ top, behavior: behavior as ScrollBehavior });
     else area.scrollTop = top;
   }
 
   function intoView(element: Element, block: string, inline?: string): void {
-    noteOwnWrite();
+    noteOwnGlide();
     if (typeof element.scrollIntoView !== "function") return;
     if (inline === undefined) element.scrollIntoView({ block: block as ScrollLogicalPosition });
     else element.scrollIntoView({ block: block as ScrollLogicalPosition, inline: inline as ScrollLogicalPosition });
