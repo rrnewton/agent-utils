@@ -61,49 +61,108 @@ fn new_batch_id() -> String {
     format!("{:x}{:x}", std::process::id(), nanos)
 }
 
-fn month_of(event: &RawEvent) -> String {
-    event
-        .get_str("emitted_at")
-        .filter(|v| v.len() >= 7)
-        .map(|v| v[..7].to_owned())
-        .unwrap_or_default()
+/// The one canonical event-id key: the id must be a JSON string.
+/// Anything else (a number, an object, an absent id) refuses by
+/// name — two different non-string ids must never collapse onto
+/// one key and hide each other.
+pub fn event_id_key(event: &RawEvent) -> PublishResult<String> {
+    match event.get("event_id") {
+        Some(crate::pyjson::PyValue::Str(id)) if !id.is_empty() => Ok(id.clone()),
+        _ => Err(refused(
+            "event_id must be a non-empty string; spool retained",
+        )),
+    }
 }
 
-/// Durably record events in the spool before any git work. One call
-/// builds one uniquely named immutable batch (written as `.tmp`,
-/// renamed into view atomically); the team/host/month come from the
-/// first event, as the authority's spool does. Returns the batch path.
-pub fn spool(spool_dir: &Path, events: &[RawEvent]) -> PublishResult<PathBuf> {
+/// Validate one path component (team/host) for shard routing.
+fn route_component(event: &RawEvent, key: &str) -> PublishResult<String> {
+    match event.get_str(key) {
+        Some(value)
+            if !value.is_empty()
+                && !value.contains(['/', '\\'])
+                && value != ".."
+                && value != "." =>
+        {
+            Ok(value.to_owned())
+        }
+        _ => Err(refused(format!(
+            "event has no usable {key} for shard routing; spool retained"
+        ))),
+    }
+}
+
+/// (team, host, month) routing for one event, fully validated:
+/// path components are single safe segments and the month is the
+/// `YYYY-MM` prefix of a well-formed `emitted_at`.
+pub fn route_key(event: &RawEvent) -> PublishResult<GroupKey> {
+    let team = route_component(event, "team")?;
+    let host = route_component(event, "host")?;
+    let emitted = event.get_str("emitted_at").unwrap_or("");
+    let month = emitted.get(..7).filter(|m| {
+        m.len() == 7
+            && m.as_bytes()[4] == b'-'
+            && m.bytes()
+                .enumerate()
+                .all(|(i, b)| i == 4 || b.is_ascii_digit())
+    });
+    match month {
+        Some(month) => Ok((team, host, month.to_owned())),
+        None => Err(refused(
+            "event has no usable emitted_at month for shard routing; spool retained",
+        )),
+    }
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(file) = std::fs::File::open(dir) {
+        let _ = file.sync_all();
+    }
+}
+
+/// Durably record events in the spool before any git work, grouped
+/// by validated (team, host, month): one immutable batch per group
+/// (written as `.tmp`, fsynced, renamed into view, directory
+/// fsynced). A bad envelope, a non-string event id, or an unusable
+/// routing field refuses the whole call before anything is written.
+/// Returns the batch paths in key order.
+pub fn spool(spool_dir: &Path, events: &[RawEvent]) -> PublishResult<Vec<PathBuf>> {
     if events.is_empty() {
         return Err(refused("refusing to spool an empty batch"));
     }
-    let first = &events[0];
-    let team = first.get_str("team").unwrap_or("");
-    let host = first.get_str("host").unwrap_or("");
-    let month = month_of(first);
+    let mut groups: BTreeMap<GroupKey, Vec<&RawEvent>> = BTreeMap::new();
+    for event in events {
+        crate::event::parse_line(&event.line).map_err(|r| refused(format!("{r}")))?;
+        event_id_key(event)?;
+        groups.entry(route_key(event)?).or_default().push(event);
+    }
     std::fs::create_dir_all(spool_dir)
         .map_err(|e| unavailable(format!("spool dir {} unusable: {e}", spool_dir.display())))?;
-    let target = spool_dir.join(spool_file_name(team, host, &month, &new_batch_id()));
-    let temporary = target.with_extension("tmp");
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|e| unavailable(format!("spool write failed: {e}")))?;
-        for event in events {
-            let line = canonical_line_text(&event.value);
-            file.write_all(line.as_bytes())
-                .and_then(|()| file.write_all(b"\n"))
+    let mut written: Vec<PathBuf> = Vec::new();
+    for ((team, host, month), group) in &groups {
+        let target = spool_dir.join(spool_file_name(team, host, month, &new_batch_id()));
+        let temporary = target.with_extension("tmp");
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
                 .map_err(|e| unavailable(format!("spool write failed: {e}")))?;
+            for event in group {
+                let line = canonical_line_text(&event.value);
+                file.write_all(line.as_bytes())
+                    .and_then(|()| file.write_all(b"\n"))
+                    .map_err(|e| unavailable(format!("spool write failed: {e}")))?;
+            }
+            file.sync_all()
+                .map_err(|e| unavailable(format!("spool sync failed: {e}")))?;
         }
-        file.sync_all()
-            .map_err(|e| unavailable(format!("spool sync failed: {e}")))?;
+        std::fs::rename(&temporary, &target)
+            .map_err(|e| unavailable(format!("spool rename failed: {e}")))?;
+        written.push(target);
     }
-    std::fs::rename(&temporary, &target)
-        .map_err(|e| unavailable(format!("spool rename failed: {e}")))?;
-    Ok(target)
+    sync_dir(spool_dir);
+    Ok(written)
 }
 
 /// Retained (published, awaiting producer durability) batch dir.
@@ -112,6 +171,12 @@ pub fn retained_dir(spool_dir: &Path) -> PathBuf {
 }
 
 type GroupKey = (String, String, String);
+
+/// Byte lines of one shard (terminators kept).
+type ByteLines = Vec<Vec<u8>>;
+
+/// One planned part write: (path, published bytes, merged bytes).
+type PlannedPart = (String, Vec<u8>, Vec<u8>);
 
 /// One spool snapshot: pending events by shard key, batch files.
 type SpoolSnapshot = (BTreeMap<GroupKey, Vec<RawEvent>>, Vec<PathBuf>);
@@ -177,21 +242,28 @@ pub fn retained(spool_dir: &Path) -> PublishResult<BTreeMap<GroupKey, Vec<RawEve
 
 /// Append-only check: violations as codes; empty means `new_text`
 /// is `old_text`'s lines untouched followed by new ones.
-pub fn verify_append_only(old_text: &str, new_text: &str) -> Vec<&'static str> {
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
+pub fn verify_append_only(old: &[u8], new: &[u8]) -> Vec<&'static str> {
+    fn lines(bytes: &[u8]) -> Vec<&[u8]> {
+        let mut out: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+        if out.last().is_some_and(|last| last.is_empty()) {
+            out.pop();
+        }
+        out
+    }
+    let old_lines = lines(old);
+    let new_lines = lines(new);
     let mut codes: Vec<&'static str> = Vec::new();
     if new_lines.len() < old_lines.len() {
         codes.push("deleted-line");
     }
-    for (index, old) in old_lines.iter().enumerate() {
+    for (index, old_line) in old_lines.iter().enumerate() {
         if index >= new_lines.len() {
             if !codes.contains(&"deleted-line") {
                 codes.push("deleted-line");
             }
             break;
         }
-        if new_lines[index] != *old {
+        if new_lines[index] != *old_line {
             codes.push("rewritten-line");
             break;
         }
@@ -199,48 +271,59 @@ pub fn verify_append_only(old_text: &str, new_text: &str) -> Vec<&'static str> {
     codes
 }
 
+fn split_keep(bytes: &[u8]) -> Vec<&[u8]> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0_usize;
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'\n' {
+            out.push(&bytes[start..=i]);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push(&bytes[start..]);
+    }
+    out
+}
+
+fn line_body(bytes: &[u8]) -> &[u8] {
+    bytes.strip_suffix(b"\n").unwrap_or(bytes)
+}
+
 /// Append-aware merge: published lines stay put, new events go
 /// after them. An event already present (same canonical body) is
 /// not re-appended; the same id with a different body refuses.
 /// Returns (published lines, new lines).
-pub fn merge_lines(
-    remote_text: &str,
-    events: &[RawEvent],
-) -> PublishResult<(Vec<String>, Vec<String>)> {
-    if !remote_text.is_empty() && !remote_text.ends_with('\n') {
+pub fn merge_lines(remote: &[u8], events: &[RawEvent]) -> PublishResult<(ByteLines, ByteLines)> {
+    if !remote.is_empty() && !remote.ends_with(b"\n") {
         return Err(refused(
             "remote shard's final line is truncated; refusing to append",
         ));
     }
-    let remote_lines: Vec<String> = remote_text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(str::to_owned)
+    let remote_lines: Vec<Vec<u8>> = split_keep(remote)
+        .into_iter()
+        .filter(|l| !line_body(l).iter().all(|b| b.is_ascii_whitespace()))
+        .map(<[u8]>::to_vec)
         .collect();
-    let mut have: std::collections::BTreeSet<String> = remote_lines.iter().cloned().collect();
+    let mut have: std::collections::BTreeSet<Vec<u8>> =
+        remote_lines.iter().map(|l| line_body(l).to_vec()).collect();
     let mut have_by_id: BTreeMap<String, String> = BTreeMap::new();
     for line in &remote_lines {
-        let parsed = crate::expand::expand_line(line, &crate::expand::NoEvidence)
-            .map_err(|r| refused(format!("{r}")))?;
-        have_by_id.insert(parsed.identity(), dumps_sorted(&parsed.value));
-        // Keyed by event_id below; identity map above is only a
-        // pre-pass so a stored folded line compares by event.
-        let _ = &parsed;
-    }
-    // Re-key by event_id with canonical bodies.
-    have_by_id.clear();
-    for line in &remote_lines {
-        let parsed = crate::expand::expand_line(line, &crate::expand::NoEvidence)
+        let text = String::from_utf8_lossy(line_body(line));
+        let parsed = crate::expand::expand_line(&text, &crate::expand::NoEvidence)
             .map_err(|r| refused(format!("{r}")))?;
         have_by_id.insert(
             parsed.get_str("event_id").unwrap_or("").to_owned(),
             dumps_sorted(&parsed.value),
         );
     }
-    let mut additions: Vec<String> = Vec::new();
+    let mut additions: Vec<Vec<u8>> = Vec::new();
     for event in events {
         let canonical = dumps_sorted(&event.value);
-        let event_id = event.get_str("event_id").unwrap_or("").to_owned();
+        let event_id = event_id_key(event)?;
         if let Some(prior) = have_by_id.get(&event_id) {
             if *prior != canonical {
                 return Err(refused(format!(
@@ -249,25 +332,26 @@ pub fn merge_lines(
             }
             continue;
         }
-        let line = canonical_line_text(&event.value);
+        let mut line = canonical_line_text(&event.value).into_bytes();
         if have.contains(&line) {
             continue;
         }
         have.insert(line.clone());
         have_by_id.insert(event_id, canonical);
+        line.push(b'\n');
         additions.push(line);
     }
     Ok((remote_lines, additions))
 }
 
-/// Full merged shard text for `events` over `remote_text`.
-pub fn merge_shard(remote_text: &str, events: &[RawEvent]) -> PublishResult<String> {
-    let (remote_lines, additions) = merge_lines(remote_text, events)?;
-    Ok(remote_lines
-        .iter()
-        .chain(additions.iter())
-        .map(|l| format!("{l}\n"))
-        .collect())
+/// Full merged shard bytes for `events` over `remote`.
+pub fn merge_shard(remote: &[u8], events: &[RawEvent]) -> PublishResult<Vec<u8>> {
+    let (remote_lines, additions) = merge_lines(remote, events)?;
+    let mut out: Vec<u8> = Vec::new();
+    for line in remote_lines.iter().chain(additions.iter()) {
+        out.extend_from_slice(line);
+    }
+    Ok(out)
 }
 
 struct GitOut {
@@ -284,6 +368,15 @@ fn git(
 ) -> PublishResult<GitOut> {
     use std::io::Write;
     let mut command = Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(var);
+    }
     command
         .arg("-C")
         .arg(repo)
@@ -396,6 +489,20 @@ fn require_source_repository(
     let source_root = source_root
         .canonicalize()
         .map_err(|e| unavailable(format!("source root unusable: {e}")))?;
+    let top_of = |dir: &Path| -> Option<PathBuf> {
+        git(dir, &["rev-parse", "--show-toplevel"], &[], None)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(o.stdout.trim()))
+            .and_then(|p| p.canonicalize().ok())
+    };
+    if let (Some(repo_top), Some(source_top)) = (top_of(repo), top_of(&source_root)) {
+        if repo_top == source_top || repo_top.starts_with(&source_top) {
+            return Err(refused(
+                "publisher checkout is the shared producer parent; use a dedicated clone or slot",
+            ));
+        }
+    }
     if repo == source_root {
         return Err(refused(
             "publisher checkout is the shared producer parent; use a dedicated clone or slot",
@@ -489,27 +596,26 @@ pub struct PublishReport {
     pub left_spooled: Vec<String>,
 }
 
-fn read_remote_shard(repo: &Path, ref_: &str, rel: &str) -> PublishResult<String> {
+fn read_remote_shard(repo: &Path, ref_: &str, rel: &str) -> PublishResult<Vec<u8>> {
     let out = git(repo, &["show", &format!("{ref_}:{rel}")], &[], None)?;
     if out.status.success() {
-        Ok(out.stdout)
+        return Ok(out.stdout.into_bytes());
+    }
+    // A missing path at the ref is an empty shard; a present path
+    // whose read failed refuses.
+    let probe = git(
+        repo,
+        &["cat-file", "-e", &format!("{ref_}:{rel}")],
+        &[],
+        None,
+    )?;
+    if !probe.status.success() {
+        Ok(Vec::new())
     } else {
-        // A missing path at the ref is an empty shard; a present
-        // path whose read failed refuses.
-        let probe = git(
-            repo,
-            &["cat-file", "-e", &format!("{ref_}:{rel}")],
-            &[],
-            None,
-        )?;
-        if !probe.status.success() {
-            Ok(String::new())
-        } else {
-            Err(unavailable(format!(
-                "{rel}: cannot read the published shard at {ref_}: {}",
-                out.stderr.trim()
-            )))
-        }
+        Err(unavailable(format!(
+            "{rel}: cannot read the published shard at {ref_}: {}",
+            out.stderr.trim()
+        )))
     }
 }
 
@@ -550,8 +656,8 @@ fn month_parts_at(
     Ok(files)
 }
 
-/// Plan one month: returns `(path, published text, merged text)` per
-/// touched part, rolling at the ceiling.
+/// Plan one month: returns `(path, published bytes, merged bytes)`
+/// per touched part, rolling at the ceiling.
 fn plan_month(
     repo: &Path,
     ref_: &str,
@@ -559,47 +665,41 @@ fn plan_month(
     host: &str,
     month: &str,
     events: &[RawEvent],
-) -> PublishResult<Vec<(String, String, String)>> {
+) -> PublishResult<Vec<PlannedPart>> {
     let month_files = month_parts_at(repo, ref_, team, host, month)?;
     let mut part = month_files
         .iter()
         .filter_map(|f| parse_shard_part_path(f).map(|(_, _, _, p)| p))
         .max()
         .unwrap_or(0);
-    // Events already published in ANY part of the month (by id+body)
-    // are not re-appended; a different body anywhere refuses.
-    let mut published_text = String::new();
+    let mut published: Vec<u8> = Vec::new();
     let mut skip_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let want: BTreeMap<String, String> = events
-        .iter()
-        .map(|e| {
-            (
-                e.get_str("event_id").unwrap_or("").to_owned(),
-                dumps_sorted(&e.value),
-            )
-        })
-        .collect();
+    let mut want: BTreeMap<String, String> = BTreeMap::new();
+    for e in events {
+        want.insert(event_id_key(e)?, dumps_sorted(&e.value));
+    }
     for name in &month_files {
-        let text = read_remote_shard(repo, ref_, name)?;
+        let bytes = read_remote_shard(repo, ref_, name)?;
         let parsed_part = parse_shard_part_path(name)
             .map(|(_, _, _, p)| p)
             .unwrap_or(0);
         if parsed_part == part {
-            published_text = text.clone();
+            published = bytes.clone();
         }
-        if text.is_empty() {
+        if bytes.is_empty() {
             continue;
         }
-        if !text.ends_with('\n') {
+        if !bytes.ends_with(b"\n") {
             return Err(refused(format!(
                 "{name}: final line is truncated; spool retained"
             )));
         }
-        for line in text.lines() {
-            if line.trim().is_empty() {
+        for raw in bytes.split(|b| *b == b'\n') {
+            if raw.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
-            let event = crate::expand::expand_line(line, &crate::expand::NoEvidence)
+            let line = String::from_utf8_lossy(raw);
+            let event = crate::expand::expand_line(&line, &crate::expand::NoEvidence)
                 .map_err(|r| refused(format!("{r}")))?;
             let event_id = event.get_str("event_id").unwrap_or("").to_owned();
             if let Some(body) = want.get(&event_id) {
@@ -613,26 +713,26 @@ fn plan_month(
             }
         }
     }
-    let fresh: Vec<&RawEvent> = events
+    let fresh_owned: Vec<RawEvent> = events
         .iter()
         .filter(|e| !skip_ids.contains(e.get_str("event_id").unwrap_or("")))
+        .cloned()
         .collect();
-    let fresh_owned: Vec<RawEvent> = fresh.into_iter().cloned().collect();
-    let (remote_lines, additions) = merge_lines(&published_text, &fresh_owned)?;
+    let (remote_lines, additions) = merge_lines(&published, &fresh_owned)?;
     let mut path = shard_part_path(team, host, month, part);
-    let mut size: u64 = remote_lines.iter().map(|l| l.len() as u64 + 1).sum();
-    let mut planned: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut size: u64 = remote_lines.iter().map(|l| l.len() as u64).sum();
+    let mut planned: Vec<(String, Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
     let mut lines = remote_lines;
-    let mut current_text = published_text;
+    let mut current = published;
     for line in additions {
-        let width = line.len() as u64 + 1;
+        let width = line.len() as u64;
         if width > SHARD_CEILING_BYTES {
             return Err(refused(format!(
                 "{path}: one row is {width} bytes, over the shard ceiling; spool retained"
             )));
         }
         if size + width > SHARD_CEILING_BYTES {
-            planned.push((path, current_text, std::mem::take(&mut lines)));
+            planned.push((path, current, std::mem::take(&mut lines)));
             part += 1;
             if part > 9999 {
                 return Err(refused(
@@ -640,22 +740,22 @@ fn plan_month(
                 ));
             }
             path = shard_part_path(team, host, month, part);
-            current_text = String::new();
+            current = Vec::new();
             lines = Vec::new();
             size = 0;
         }
         lines.push(line);
         size += width;
     }
-    planned.push((path, current_text, lines));
+    planned.push((path, current, lines));
     Ok(planned
         .into_iter()
         .map(|(path, old, body)| {
-            (
-                path,
-                old,
-                body.iter().map(|l| format!("{l}\n")).collect::<String>(),
-            )
+            let mut merged: Vec<u8> = Vec::new();
+            for line in &body {
+                merged.extend_from_slice(line);
+            }
+            (path, old, merged)
         })
         .collect())
 }
@@ -727,7 +827,7 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
             crate::event::parse_line(&event.line).map_err(|r| refused(format!("{r}")))?;
         }
     }
-    let branch_ref = format!("{}/{}", config.remote, config.branch);
+    let branch_ref = format!("refs/remotes/{}/{}", config.remote, config.branch);
     let mut last_error = String::new();
     for attempt in 1..=config.attempts.max(1) {
         git_ok(
@@ -761,7 +861,8 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
             );
             e
         })?;
-        let mut writes: Vec<(String, String)> = Vec::new();
+        let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut planned_all: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::new();
         let mut primary_count = 0_usize;
         for ((team, host, month), events) in &pending {
             primary_count += events.len();
@@ -781,6 +882,7 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
                     )));
                 }
                 if merged != remote_text {
+                    planned_all.push((rel.clone(), remote_text, merged.clone()));
                     writes.push((rel, merged));
                 }
             }
@@ -819,6 +921,23 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
             &identity_env,
             Some(&pathspec),
         )?;
+        // Verify the STAGED blobs (git show :path), not in-memory
+        // text: eol attributes or clean filters must not sneak a
+        // rewrite past the append-only check.
+        for (rel, remote_bytes, merged) in &planned_all {
+            let staged = git(&repo, &["show", &format!(":{rel}")], &[], None)?;
+            let staged_ref: &[u8] = if staged.status.success() {
+                staged.stdout.as_bytes()
+            } else {
+                merged.as_slice()
+            };
+            let violations = verify_append_only(remote_bytes, staged_ref);
+            if !violations.is_empty() || staged_ref != merged.as_slice() {
+                return Err(refused(format!(
+                    "{rel}: staged blob would violate append-only {violations:?}"
+                )));
+            }
+        }
         let subject = format!("ledger: append {primary_count} event(s)");
         let message = match &config.attribution {
             Some(line) => format!("{subject}\n\n{line}"),
@@ -984,7 +1103,8 @@ fn reap_retained(
             .lines()
             .filter(|l| crate::store::is_shard_path(l))
         {
-            if let Ok(text) = read_remote_shard(repo, &branch_ref, rel) {
+            if let Ok(bytes) = read_remote_shard(repo, &branch_ref, rel) {
+                let text = String::from_utf8_lossy(&bytes);
                 for line in text.lines() {
                     if let Some(id) = crate::store::event_id_of_line(line) {
                         published_ids.insert(id);
@@ -1034,12 +1154,44 @@ mod tests {
 
     #[test]
     fn verify_append_only_is_pure_prefix() {
-        assert!(verify_append_only("a\nb\n", "a\nb\nc\n").is_empty());
-        assert_eq!(verify_append_only("a\nb\n", "a\n"), vec!["deleted-line"]);
+        assert!(verify_append_only(b"a\nb\n", b"a\nb\nc\n").is_empty());
+        assert_eq!(verify_append_only(b"a\nb\n", b"a\n"), vec!["deleted-line"]);
         assert_eq!(
-            verify_append_only("a\nb\n", "a\nx\nb\n"),
+            verify_append_only(b"a\nb\n", b"a\nx\nb\n"),
             vec!["rewritten-line"]
         );
+    }
+
+    #[test]
+    fn non_string_event_id_refuses_before_any_write() {
+        let dir =
+            std::env::temp_dir().join(format!("local-ci-hub-spool-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let line =
+            "{\"event_id\":123,\"event_type\":\"run.result\",\"schema\":\"validate-ledger/v1\",\
+             \"emitted_at\":\"2026-11-01T00:00:00Z\",\"team\":\"team-a\",\"host\":\"host-1\"}";
+        let Ok(bad) = crate::event::parse_line(line) else {
+            return; // envelope layer already refuses it: also correct
+        };
+        assert!(spool(&dir, std::slice::from_ref(&bad)).is_err());
+        assert!(!dir.exists(), "nothing was written");
+    }
+
+    #[test]
+    fn crlf_shard_bytes_survive_and_rewrite_detects() {
+        // A CRLF authority line is preserved byte-for-byte, and
+        // normalising it to LF reads as a rewrite, never an append.
+        assert!(verify_append_only(b"a\r\nb\r\n", b"a\r\nb\r\nc\n").is_empty());
+        assert_eq!(
+            verify_append_only(b"a\r\nb\r\n", b"a\nb\nc\n"),
+            vec!["rewritten-line"]
+        );
+        let stored = event("e1", "2026-11-01T00:00:00Z");
+        let mut remote = canonical_line_text(&stored.value).into_bytes();
+        remote.extend_from_slice(b"\r\n");
+        let (lines, additions) = merge_lines(&remote, &[]).unwrap();
+        assert_eq!(lines, vec![remote]);
+        assert!(additions.is_empty());
     }
 
     #[test]
@@ -1051,7 +1203,8 @@ mod tests {
             event("e2", "2026-11-02T00:00:00Z"),
         ];
         let path = spool(&dir, &events).expect("spools");
-        assert!(path.is_file());
+        assert_eq!(path.len(), 1);
+        assert!(path[0].is_file());
         let pending = spooled(&dir).expect("reads");
         let key = (
             "team-a".to_owned(),
@@ -1069,7 +1222,8 @@ mod tests {
     fn merge_refuses_conflict_and_skips_duplicates() {
         let stored = event("e1", "2026-11-01T00:00:00Z");
         let remote = format!("{}\n", canonical_line_text(&stored.value));
-        let (lines, additions) = merge_lines(&remote, std::slice::from_ref(&stored)).unwrap();
+        let (lines, additions) =
+            merge_lines(remote.as_bytes(), std::slice::from_ref(&stored)).unwrap();
         assert_eq!(lines.len(), 1);
         assert!(additions.is_empty());
         let mut conflict = stored.clone();
@@ -1083,7 +1237,7 @@ mod tests {
             }
             v
         };
-        assert!(merge_lines(&remote, &[conflict]).is_err());
-        assert!(merge_lines("truncated-without-newline", &[]).is_err());
+        assert!(merge_lines(remote.as_bytes(), &[conflict]).is_err());
+        assert!(merge_lines(b"truncated-without-newline", &[]).is_err());
     }
 }

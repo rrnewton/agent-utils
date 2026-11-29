@@ -773,10 +773,21 @@ fn build_writers(
         .read_authority
         .clone()
         .unwrap_or_else(|| stores[0].connector_id().to_owned());
-    let publish = deployment.publish.as_ref().map(|p| {
+    let publish = publish_settings(deployment, &spool_dir, repo_default);
+    Ok((FanOut::new(stores, authority), spool_dir, publish))
+}
+
+/// Publish settings alone (no store construction, no plugin spawn):
+/// publishing must never need the plugins.
+fn publish_settings(
+    deployment: &DeploymentConfig,
+    spool_dir: &Path,
+    repo_default: &Path,
+) -> Option<local_ci_hub::publish::PublishConfig> {
+    deployment.publish.as_ref().map(|p| {
         let mut config = local_ci_hub::publish::PublishConfig {
             repo: PathBuf::from(&p.checkout),
-            spool_dir: spool_dir.clone(),
+            spool_dir: spool_dir.to_path_buf(),
             source_root: Some(repo_default.to_path_buf()),
             identity_name: p.identity_name.clone(),
             identity_email: p.identity_email.clone(),
@@ -796,8 +807,22 @@ fn build_writers(
             config.transport = local_ci_hub::publish::Transport::SerializedWriter(writer.clone());
         }
         config
-    });
-    Ok((FanOut::new(stores, authority), spool_dir, publish))
+    })
+}
+
+/// Spool dir + publish settings without building any store.
+fn build_publish_only(
+    deployment: &DeploymentConfig,
+    project: &ProjectConfig,
+    repo_default: &Path,
+) -> Result<(PathBuf, Option<local_ci_hub::publish::PublishConfig>), String> {
+    let spool_dir = deployment
+        .spool_dir
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| project.state_dir.join("spool"));
+    let publish = publish_settings(deployment, &spool_dir, repo_default);
+    Ok((spool_dir, publish))
 }
 
 /// `ledger append`: spool first (never lost), then fan out.
@@ -841,14 +866,20 @@ fn run_append(cli: &Cli, file: &Option<PathBuf>) -> ! {
         .clone()
         .or_else(|| deployment.repo.clone().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
-    let (mut fanout, spool_dir, _publish) =
-        match build_writers(&deployment, &project, &repo_default) {
-            Ok(built) => built,
-            Err(error) => fail(error),
-        };
-    let spooled_path = match local_ci_hub::publish::spool(&spool_dir, &events) {
-        Ok(path) => path,
+    // Spool BEFORE building any writer: a failing or hung plugin
+    // must never cost the batch ("spool first, never lost").
+    let spool_dir = deployment
+        .spool_dir
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| project.state_dir.join("spool"));
+    let spooled_paths = match local_ci_hub::publish::spool(&spool_dir, &events) {
+        Ok(paths) => paths,
         Err(error) => fail(format!("{error}")),
+    };
+    let (mut fanout, _spool, _publish) = match build_writers(&deployment, &project, &repo_default) {
+        Ok(built) => built,
+        Err(error) => fail(error),
     };
     let batch: Vec<local_ci_hub::store::BatchLine> = events
         .iter()
@@ -896,7 +927,9 @@ fn run_append(cli: &Cli, file: &Option<PathBuf>) -> ! {
             }
         }
     }
-    eprintln!("spooled: {}", spooled_path.display());
+    for path in &spooled_paths {
+        eprintln!("spooled: {}", path.display());
+    }
     std::process::exit(if any_refused { 1 } else { 0 });
 }
 
@@ -916,7 +949,8 @@ fn run_publish(cli: &Cli) -> ! {
         .clone()
         .or_else(|| deployment.repo.clone().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
-    let (_fanout, _spool, publish) = match build_writers(&deployment, &project, &repo_default) {
+    // Publishing needs no store plugins: build only its settings.
+    let (_spool, publish) = match build_publish_only(&deployment, &project, &repo_default) {
         Ok(built) => built,
         Err(error) => fail(error),
     };
