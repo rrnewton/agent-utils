@@ -5793,3 +5793,51 @@ test("`#2545 rearm-listeners`: when the watch moves to another list (a column sw
     assert.equal((documentListeners.scrollend || []).length, 1, "a column swap left the old scrollend listener on the document");
   });
 });
+
+test("`#2564 read-start-follow-half-pixel-margin`: a hold at the list's foot lands within half a pixel, though scrollHeight rounds a fractional height, and its room goes at the reader's next scroll", () => {
+  // Chromium reports scrollHeight as the content's height rounded to a whole pixel, rounds a scrollTop write to
+  // the nearest pixel and stops it at scrollHeight - clientHeight. The 0.8 px the read start walk caught on a
+  // starved desk: the reader at the foot (718), the read's row opening 40.8125 px above theirs while the list as a
+  // whole had grown only 40.0625 px (what changes below it not yet laid out). Room sized from the rounded height
+  // (0.8125 px) left the foot at 758, and the reader's row 0.8125 px off.
+  const { createScrollKeeping } = CHANNEL_VIEW;
+  const clientHeight = 750;
+  let content = 1467.5;
+  let shift = 0;
+  let top = 718;
+  const listeners = {};
+  const log = { id: "discord-log", style: { paddingBottom: "" }, children: [] };
+  const height = () => content + (parseFloat(log.style.paddingBottom) || 0);
+  const area = { getBoundingClientRect: () => ({ top: 0 }), clientHeight, contains: (el) => el === log,
+    addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); } };
+  Object.defineProperty(area, "scrollHeight", { get: () => Math.round(height()) });
+  Object.defineProperty(area, "scrollTop", {
+    get: () => top,
+    set: (value) => { top = Math.min(Math.max(Math.round(value), 0), Math.round(height()) - clientHeight); },
+  });
+  const row = (id, at) => ({ id, parentNode: log, getAttribute: () => null,
+    getBoundingClientRect: () => { const y = at + shift - (top - 718); return { top: y, bottom: y + 40 }; } });
+  log.children.push(row("a", -80), row("b", -40), row("c", 0), row("d", 40));
+  const reading = log.children[2];
+  const chip = { hidden: true, getBoundingClientRect: () => ({ top: 0 }) };
+  const els = { "discord-log": log, "pinned-log": { id: "pinned-log", children: [] }, "scroll-area": area, "load-older": chip, transcript: { children: [] } };
+  const keep = createScrollKeeping({
+    el: (id) => els[id], onMain: () => true, currentView: () => "discord", channelView: () => "main", pinnedOnly: () => false,
+    heldFilterRow: () => null, searchWalk: () => null, atBottom: () => false,
+    scrollToNewest: () => {}, renderJumpNewest: () => {}, setJumpNewest: () => {},
+  });
+  keep.captureScroll();
+  assert.equal(area.scrollTop, area.scrollHeight - clientHeight, "the reader is not at the foot to begin with");
+  keep.holdingRows(() => { shift = 40.8125; content += 40.0625; });
+  const off = reading.getBoundingClientRect().top;
+  assert.ok(Math.abs(off) <= 0.5, `a hold at the foot left the reader's row ${off.toFixed(4)} px off (limit 0.5): its room was sized from the rounded scrollHeight`);
+  const room = keep.footRoom(area);
+  assert.ok(room > 0 && room <= 2, `the hold's room past the foot is ${room} px, not a pixel or two`);
+  // `#2076`: the reader's own next scroll takes the room back; `#2285`: and no floor stays behind.
+  for (const fn of listeners.wheel || []) fn({ type: "wheel", target: area });
+  area.scrollTop -= 100;
+  for (const fn of listeners.scroll || []) fn({ type: "scroll", target: area });
+  assert.equal(keep.footRoom(area), 0, "the reader's next scroll left the hold's room past the foot");
+  assert.equal(log.style.paddingBottom, "", "the list kept the hold's padding after the reader's scroll");
+  assert.equal(keep.holdsRoom(area), false, "a room or floor stayed under the list after the reader's scroll");
+});
