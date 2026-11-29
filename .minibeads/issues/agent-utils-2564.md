@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - hot-host
 created_at: 2026-11-29T10:17:00-05:00
-updated_at: 2026-11-29T10:17:00-05:00
+updated_at: 2026-11-29T10:43:00-05:00
 ---
 
 # Description
@@ -48,3 +48,19 @@ The two gate reds were on heads 63c7ef3d1 (8:53 AM ET, frame f21) and 6931b0878 
 `#2495` (the selection chip strip, 26eb1b25) is cleared: main and its parent agree run for run.
 
 Related: `#2527` (the read's start watch), rule 370.
+
+The cause, measured 2026-11-29 on main d7085dc4 with the walk's frame trace extended (each frame's scrollTop, the list box, the log's offset, the row's place in the content, and the heights above it):
+- Phone, 15 of 15 runs identical. When the finished read archives its row (row 500, above the reader's row), the row's Done button becomes Unarchive: 49.2 -> 78.1 px. Its controls box (Reply 51.0 + more 29.8 + Done or Unarchive, 8 px gaps) needs 174.9 px instead of 146.0 px. On the 301.2 px header line at 390 px, beside the author (52.7 px) and the time (83.2 px), it no longer fits and wraps to a second line: the header grows 20.484 px.
+- The keeper takes that back by scrolling a whole 20 px; at devicePixelRatio 1 the scroll position is a whole number. Every run: row +0.484 = scroll -20.000 + content above +20.484, with the list box and the log's offset unmoved. The walk printed it as "0.5".
+- A first reading blamed the reading mark leaving the author name. That was wrong: "reading" (47.6 px) to the name (52.7 px) alone still fits; the Done -> Unarchive label tips it.
+- Desk: when a slow start lands inside the window (at CPUQuota 25%, 11 of 26 walks; unloaded 0 of 10), the read row's clamped body opens (61.219 -> 102.031 px, +40.812), the keeper scrolls +41, and 0.188 px is left. The liaison counts it legitimate.
+- One whole-pixel compensation leaves the change's distance to a whole pixel, at most 0.5 px (round to nearest, as observed: 20.484 -> 20, 40.812 -> 41). `#2527` had already accepted the phone's fixed 0.5 px sub-pixel offset.
+
+The liaison's decision (review 1273): no change to the header. The rewrap is an ordinary content change on archive that the keeper compensates within the single-compensation bound, deterministic and not a flake risk. The walk now prints the row move to three decimals, with the 0.5 px limit unchanged, so 0.484 px is not misread as "at the limit".
+
+If the owner ever asks about the header growing on archive, the options measured were:
+- (a1) the Done/Unarchive control keeps the wider label's width in both states, so the header never rewraps on archive; a phone header that fits one line only with Done would then be two lines from the start;
+- (a2) a narrow-screen Unarchive label no wider than Done (wording, or an icon with its accessible label kept);
+- (a3) the author's name gives way (flex-basis 0, with a minimum width) before the controls wrap, so the name ellipsizes a little more once archived.
+
+Still open: the desk walk's 0.8 px gate reds, above the single-compensation bound. That means either two compensations in one window, which would bring a restated limit with numbers, or a compensation against a stale height, which would be a keeper bug to fix red-then-green. Not reproduced in 36 desk walks on main so far.
