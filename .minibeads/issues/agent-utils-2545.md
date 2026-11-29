@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - hot-host
 created_at: 2026-11-28T22:30:00-05:00
-updated_at: 2026-11-28T22:30:00-05:00
+updated_at: 2026-11-29T05:53:00-05:00
 ---
 
 # Description
@@ -47,3 +47,8 @@ Attribute by the reader's hand, not by time: the pattern `#2527` shipped in `cre
 Filed by cl-loading at coordb's request, 2026-11-28 ~10:35 PM ET; the number is coordb's. cl-flaketriage implements it after `#2534`.
 
 Related: `#2527` (`createStartScrollWatch`), `#2544`, `#2538`, `#2507`, `#2076`, `#1880`.
+
+Accepted limits of the hand rule (the liaison's review 1251, nit n2). Two scrolls the browser makes for the reader, with no hand signal the page can hear, count as the page's:
+- middle-click autoscroll (Linux and Windows desktops);
+- the jump of the browser's find-in-page.
+Neither is worth a listener. The page then treats the move as its own, as it treated any scroll inside 1000 ms of its own write before. A scroll key with focus on another control (Space on a focused button presses it) is not the reader's scroll either.
