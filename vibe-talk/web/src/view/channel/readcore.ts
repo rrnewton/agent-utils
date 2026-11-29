@@ -1697,7 +1697,9 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     if (seed ? olderPages().aroundSeed !== seed : olderPages().cursor !== sent) {
       if (!retried && olderPages().moreAbove) {
         olderPages().inFlight = false;
-        return loadOlderTimeline(signal, true);
+        // Awaited: this step's `finally` clears `inFlight` and redraws the control, and it
+        // must not run until the retry has settled — the step is in flight throughout.
+        return await loadOlderTimeline(signal, true);
       }
       olderPages().failedAt = olderPages().cursor;
       return;
@@ -1760,7 +1762,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     if (seed ? olderPages().aroundSeed !== seed : olderPages().cursor !== sent) {
       if (!retried && olderPages().moreAbove) {
         olderPages().inFlight = false;
-        return loadOlderTimeline(signal, true);
+        return await loadOlderTimeline(signal, true);
       }
       olderPages().failedAt = olderPages().cursor;
       return;
@@ -1902,7 +1904,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
       if (channel === selectedChannelId() && olderPages().cursor !== sent) {
         if (!retried && olderPages().moreAbove) {
           olderPages().inFlight = false;
-          return loadOlderPage(signal, true);
+          return await loadOlderPage(signal, true);
         }
         olderPages().failedAt = olderPages().cursor;
         return;
@@ -1916,7 +1918,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
     if (olderPages().cursor !== sent) {
       if (!retried && olderPages().moreAbove) {
         olderPages().inFlight = false;
-        return loadOlderPage(signal, true);
+        return await loadOlderPage(signal, true);
       }
       olderPages().failedAt = olderPages().cursor;
       return;

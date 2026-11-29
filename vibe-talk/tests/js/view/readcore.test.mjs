@@ -234,6 +234,12 @@ test("`#2549`: an older answer for a cursor the walk no longer holds is not draw
   // The retry goes out from the cursor now held; let it land before awaiting the step.
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepStrictEqual(h.readPaths, ["/timeline?before=c1", "/timeline?before=c2"], "the stale step was not retried from the held cursor");
+  // While the retry is on the wire the step is still in flight: the control's busy state is
+  // derived from exactly this (`olderwalks`' render: inFlight -> "Loading older messages…",
+  // disabled), and a press meanwhile starts no second read from the same cursor.
+  assert.equal(h.olderRec.inFlight, true, "the step reports itself done while its retry is on the wire");
+  await h.view.loadOlderTimeline();
+  assert.equal(h.readPaths.length, 2, "a press while the retry was on the wire sent another read");
   h.answer({ messages: [], has_more: true, next_before: "c1b" });
   await step;
   assert.equal(h.olderRec.cursor, "c1b", "the retried step's page never landed");
