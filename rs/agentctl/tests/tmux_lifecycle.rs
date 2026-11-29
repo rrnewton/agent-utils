@@ -279,6 +279,49 @@ impl Fixture {
         }
         panic!("timed out waiting for {what}");
     }
+
+    /// Create a detached session `name` in `work` and return its pane id.
+    /// A single `new-session` can fail transiently on a loaded host (a
+    /// contended server, a fork refused) while the server itself is fine
+    /// (#2550), so retry until the session exists; only a generous
+    /// backstop gives up, naming the last tmux error. A create whose
+    /// reply was lost still counts once the session answers to its name.
+    fn new_session_pane(&self, name: &str, work: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut last_error: String;
+        loop {
+            let created = self.tmux(&[
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-s",
+                name,
+                "-c",
+                work,
+            ]);
+            if created.status.success() {
+                return String::from_utf8_lossy(&created.stdout).trim().to_owned();
+            }
+            last_error = String::from_utf8_lossy(&created.stderr).trim().to_owned();
+            // Name every retry, so a real fault shows its tmux error in
+            // the test log instead of hiding behind the backstop.
+            eprintln!("new-session for {name} failed, retrying: {last_error}");
+            let listed = self.tmux(&["list-panes", "-t", name, "-F", "#{pane_id}"]);
+            if listed.status.success() {
+                let pane = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
+                if !pane.is_empty() {
+                    return pane;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "new-session for {name} kept failing: {last_error}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
 }
 
 /// The socket file tmux creates for a `-L` name: `$TMUX_TMPDIR` or
@@ -318,8 +361,7 @@ fn tmux_server_dies_with_its_fixture_even_on_panic() {
         return;
     };
     let work = fixture.work.display().to_string();
-    let created = fixture.tmux(&["new-session", "-d", "-s", "guard-probe", "-c", &work]);
-    assert!(created.status.success(), "new-session failed");
+    fixture.new_session_pane("guard-probe", &work);
     assert!(
         fixture.tmux(&["list-sessions"]).status.success(),
         "server running before the panic"
@@ -428,19 +470,7 @@ fn tmux_backend_runs_the_full_agent_lifecycle() {
     // Adopt: a harness started by hand in a plain tmux session registers
     // as tmux-foreign, takes sends, and stop unregisters without closing
     // its pane.
-    let created = fixture.tmux(&[
-        "new-session",
-        "-d",
-        "-P",
-        "-F",
-        "#{pane_id}",
-        "-s",
-        "manual",
-        "-c",
-        &work,
-    ]);
-    assert!(created.status.success());
-    let manual_pane = String::from_utf8_lossy(&created.stdout).trim().to_owned();
+    let manual_pane = fixture.new_session_pane("manual", &work);
     let launch = format!(
         "{} --session-id 11111111-2222-3333-4444-555555555555",
         fixture.fake.display()
@@ -686,19 +716,7 @@ fn tmux_unknown_harness_pins_actual_foreground_program() {
     fs::write(&other_tui, FAKE_CLAUDE).unwrap();
     fs::set_permissions(&other_tui, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let created = fixture.tmux(&[
-        "new-session",
-        "-d",
-        "-P",
-        "-F",
-        "#{pane_id}",
-        "-s",
-        "unknown-manual",
-        "-c",
-        &work,
-    ]);
-    assert!(created.status.success());
-    let pane = String::from_utf8_lossy(&created.stdout).trim().to_owned();
+    let pane = fixture.new_session_pane("unknown-manual", &work);
     let launch = fake_tui.display().to_string();
     assert!(fixture
         .tmux(&["send-keys", "-t", &pane, "-l", "--", &launch])
@@ -788,7 +806,12 @@ fn tmux_unknown_harness_pins_actual_foreground_program() {
         .status()
         .unwrap()
         .success());
-    let pane_command = |fixture: &Fixture| {
+    // A failed probe yields no command, never a match: under load an
+    // empty `list-panes` reply used to satisfy `!= "bash"` before the
+    // replacement had even exec'd, and the status below was then read
+    // against the wrong program (#2550). Waits name the exact program
+    // they mean: the shell, or the replacement's interpreter.
+    let pane_command = |fixture: &Fixture| -> Option<String> {
         let output = fixture.tmux(&[
             "list-panes",
             "-t",
@@ -796,12 +819,16 @@ fn tmux_unknown_harness_pins_actual_foreground_program() {
             "-F",
             "#{pane_current_command}",
         ]);
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        if !output.status.success() {
+            return None;
+        }
+        let command = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (!command.is_empty()).then_some(command)
     };
     fixture.wait_for(
         "pane shell after fake-tui death",
         Duration::from_secs(30),
-        || pane_command(&fixture) == "bash",
+        || pane_command(&fixture).as_deref() == Some("bash"),
     );
     let launch_other = other_tui.display().to_string();
     assert!(fixture
@@ -815,15 +842,29 @@ fn tmux_unknown_harness_pins_actual_foreground_program() {
     fixture.wait_for(
         "replacement program running",
         Duration::from_secs(30),
-        || pane_command(&fixture) != "bash",
+        || pane_command(&fixture).as_deref() == Some("python3"),
     );
-    let status = fixture.agentctl_without_unknown_bin(&["status", "unknown-agent"]);
-    if status.status.success() {
+    // Wait until status reflects the replacement (anything but idle,
+    // or a refused read, as before): one status read under load can
+    // still be looking at the pane the adopted program left behind,
+    // so a single read decided this on the host's schedule (#2550).
+    // Only a status that calls the replacement idle for the whole
+    // generous backstop fails.
+    let status_deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let status = fixture.agentctl_without_unknown_bin(&["status", "unknown-agent"]);
+        if !status.status.success() {
+            break;
+        }
         let status_json: Value = serde_json::from_slice(&status.stdout).unwrap();
-        assert_ne!(
-            status_json["agent_status"], "idle",
+        if status_json["agent_status"] != "idle" {
+            break;
+        }
+        assert!(
+            Instant::now() < status_deadline,
             "replacement program counted as the adopted agent: {status_json:#}"
         );
+        std::thread::sleep(Duration::from_secs(2));
     }
     let sent = fixture.agentctl_without_unknown_bin(&[
         "send",
@@ -851,7 +892,7 @@ fn tmux_unknown_harness_pins_actual_foreground_program() {
     fixture.wait_for(
         "pane shell after replacement exit",
         Duration::from_secs(30),
-        || pane_command(&fixture) == "bash",
+        || pane_command(&fixture).as_deref() == Some("bash"),
     );
     let stopped = fixture.agentctl_without_unknown_bin(&["stop", "unknown-agent"]);
     assert!(

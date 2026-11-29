@@ -384,8 +384,11 @@ fn a_mid_run_root_donor_job_records_the_base_it_was_planned_on() {
     let marker = fx.root.join("donor-saw-env");
     let gates = fx.root.join("gates");
     std::fs::create_dir_all(&gates).unwrap();
+    // The gate wait polls in 0.5 s sleeps (360 tries, a ~180 s give-up):
+    // coarser polling forks far fewer sleep processes on a starved host
+    // than 1200 x 0.05 s did, for the same bound.
     let run_cmd = format!(
-        "set=$(ls tests | tr '\\n' _); echo \"base=$MQ_BASE parent=$MQ_PARENT\" >> {}; i=0; while [ ! -e '{}/'$set ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; exit 0",
+        "set=$(ls tests | tr '\\n' _); echo \"base=$MQ_BASE parent=$MQ_PARENT\" >> {}; i=0; while [ ! -e '{}/'$set ] && [ $i -lt 360 ]; do sleep 0.5; i=$((i+1)); done; exit 0",
         marker.display(),
         gates.display()
     );
@@ -444,22 +447,32 @@ fn a_mid_run_root_donor_job_records_the_base_it_was_planned_on() {
     }
     let _donor_daemon = KillOnDrop(donor_daemon);
     let run = spawn_run(&fx, &["--depth", "3"]);
+    // Each wait below is on a condition (a landing, a marker line, a
+    // published job); the 600 s is only a hang backstop, never the verdict
+    // (at 60 s this test timed out under CPUQuota on a loaded host while
+    // every step was still making progress).
     wait_for(
         "change 1 to land on a donor receipt",
-        Duration::from_secs(60),
+        Duration::from_secs(600),
         || item_status(&fx, 1) == "landed",
     );
     let new_base = fx.remote_main();
     assert_ne!(new_base, base_start);
     // Change 2's stale root is rebuilt on the new base and claimed
-    // again (its validation writes the third marker line); only then
-    // is every later job on the new base change 3's.
+    // again; only then is every later job on the new base change 3's.
+    // The rebuilt validation is the marker line naming the new base
+    // as both base and parent: counting lines raced the schedule,
+    // because the stale validation can be cancelled before it writes
+    // its line, leaving the rebuilt line second of two, not third.
     wait_for(
         "change 2 to rebuild on the new base",
-        Duration::from_secs(60),
+        Duration::from_secs(600),
         || {
             std::fs::read_to_string(&marker)
-                .map(|seen| seen.lines().count() >= 3)
+                .map(|seen| {
+                    seen.lines()
+                        .any(|line| line == format!("base={new_base} parent={new_base}"))
+                })
                 .unwrap_or(false)
         },
     );
@@ -475,7 +488,7 @@ fn a_mid_run_root_donor_job_records_the_base_it_was_planned_on() {
     fx.mq_ok(&["submit", "3", "--head", "c"]);
     wait_for(
         "the mid-run root job to be published",
-        Duration::from_secs(60),
+        Duration::from_secs(600),
         || {
             jobs(&fx).iter().any(|job| {
                 job["parent"] == new_base.as_str()

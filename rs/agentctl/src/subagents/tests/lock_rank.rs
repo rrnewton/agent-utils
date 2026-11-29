@@ -42,6 +42,27 @@ fn a_priority_manager_takes_a_contended_lifecycle_lock_first_and_waiters_are_vis
 
     let order = StdMutex::new(Vec::new());
     std::thread::scope(|scope| {
+        // The priority sender registers first (#2550): once it holds its
+        // shared rank gate, every ordinary sender defers from its very
+        // first rank check, so the order below is decided by rank alone.
+        // Spawning it last left one schedule open: an ordinary sender
+        // already between its rank check and its lock attempt when the
+        // holder let go could take the lock first, and on a loaded host
+        // that check-then-act window is exactly where threads stall.
+        let (bridge_fixture, bridge_order) = (&fixture, &order);
+        scope.spawn(move || {
+            let slow = Paced {
+                every: Duration::from_millis(50),
+            };
+            let _lock = bridge_fixture
+                .manager()
+                .with_lock_priority()
+                .lock_with_runtime("worker", &slow)
+                .unwrap();
+            bridge_order.lock().unwrap().push("bridge");
+            std::thread::sleep(Duration::from_millis(30));
+        });
+        waiters_reach(&registry, 1);
         for name in ["agent-a", "agent-b", "agent-c"] {
             let (fixture, order) = (&fixture, &order);
             scope.spawn(move || {
@@ -56,21 +77,7 @@ fn a_priority_manager_takes_a_contended_lifecycle_lock_first_and_waiters_are_vis
                 std::thread::sleep(Duration::from_millis(30));
             });
         }
-        // Wait until every ordinary sender is visibly waiting, however loaded the host is.
-        waiters_reach(&registry, 3);
-        let (fixture, order) = (&fixture, &order);
-        scope.spawn(move || {
-            let slow = Paced {
-                every: Duration::from_millis(50),
-            };
-            let _lock = fixture
-                .manager()
-                .with_lock_priority()
-                .lock_with_runtime("worker", &slow)
-                .unwrap();
-            order.lock().unwrap().push("bridge");
-            std::thread::sleep(Duration::from_millis(30));
-        });
+        // Wait until every sender is visibly waiting, however loaded the host is.
         waiters_reach(&registry, 4);
 
         let report = crate::lock_wait::contention(&registry, "worker");

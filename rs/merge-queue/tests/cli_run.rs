@@ -866,13 +866,50 @@ fn shadow_and_dry_runs_change_nothing() {
     assert!(fx.mq_ok(&["run", "--shadow"]).contains("Landed"));
 }
 
+/// `RUNNER` behind a rendezvous (#2524): the first two validations to start
+/// wait for each other, so one pair provably overlaps however the host
+/// schedules them. Once a pair has met, later validations pass straight
+/// through. A validation that never meets a peer proceeds after a generous
+/// backstop (480 tries, at least 120 s) and the `max_concurrent` assertion
+/// is then the verdict: it fails only when the run really did serialise
+/// everything. The count is a shell-glob expansion, so a waiting validation
+/// forks nothing but its sleep.
+fn aimd_runner(barrier: &std::path::Path) -> String {
+    let barrier = barrier.display();
+    format!(
+        "mkdir -p '{barrier}'; touch '{barrier}/arrived-$$'\n\
+         if [ ! -e '{barrier}/paired' ]; then i=0; \
+         while [ $i -lt 480 ]; do \
+         set -- '{barrier}'/arrived-*; \
+         if [ $# -ge 2 ] || [ -e '{barrier}/paired' ]; \
+         then touch '{barrier}/paired'; break; fi; \
+         sleep 0.25; i=$((i+1)); done; fi\n{RUNNER}"
+    )
+}
+
 /// Seven changes, one at a time, the fifth red with `failure` in its test file; the report and
 /// the window each time a batch started.
 fn aimd_run(tag: &str, failure: &str) -> (Value, Vec<u64>) {
-    let fx = setup(
-        tag,
-        &["--max-batch", "1", "--depth", "2", "--max-depth", "4"],
-    );
+    let fx = Fixture::new(tag);
+    fx.write("tests/t0", "ok\n");
+    fx.commit_all("seed tests");
+    git(&fx.dev(), &["push", "-q", "origin", "HEAD:main"]);
+    let runner = aimd_runner(&fx.root.join("aimd-rendezvous"));
+    let mut args = vec![
+        "init",
+        "--remote",
+        "origin",
+        "--validator",
+        "command",
+        "--validator-run",
+        &runner,
+        "--select",
+        SELECT,
+        "--policy",
+        "path-routing",
+    ];
+    args.extend_from_slice(&["--max-batch", "1", "--depth", "2", "--max-depth", "4"]);
+    fx.mq_ok(&args);
     let names = ["a", "b", "c", "d", "e", "f", "g"];
     for (i, name) in names.iter().enumerate() {
         let body = if *name == "e" { failure } else { "ok\n" };
