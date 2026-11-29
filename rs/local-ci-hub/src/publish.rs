@@ -80,6 +80,7 @@ fn route_component(event: &RawEvent, key: &str) -> PublishResult<String> {
         Some(value)
             if !value.is_empty()
                 && !value.contains(['/', '\\'])
+                && !value.contains("__")
                 && value != ".."
                 && value != "." =>
         {
@@ -113,10 +114,11 @@ pub fn route_key(event: &RawEvent) -> PublishResult<GroupKey> {
     }
 }
 
-fn sync_dir(dir: &Path) {
-    if let Ok(file) = std::fs::File::open(dir) {
-        let _ = file.sync_all();
-    }
+fn sync_dir(dir: &Path) -> PublishResult<()> {
+    let file =
+        std::fs::File::open(dir).map_err(|e| unavailable(format!("spool dir sync failed: {e}")))?;
+    file.sync_all()
+        .map_err(|e| unavailable(format!("spool dir sync failed: {e}")))
 }
 
 /// Durably record events in the spool before any git work, grouped
@@ -161,7 +163,7 @@ pub fn spool(spool_dir: &Path, events: &[RawEvent]) -> PublishResult<Vec<PathBuf
             .map_err(|e| unavailable(format!("spool rename failed: {e}")))?;
         written.push(target);
     }
-    sync_dir(spool_dir);
+    sync_dir(spool_dir)?;
     Ok(written)
 }
 
@@ -356,8 +358,16 @@ pub fn merge_shard(remote: &[u8], events: &[RawEvent]) -> PublishResult<Vec<u8>>
 
 struct GitOut {
     status: std::process::ExitStatus,
-    stdout: String,
+    /// Raw stdout bytes: shard contents must never pass through a
+    /// lossy text decode before byte comparison or merge.
+    stdout: Vec<u8>,
     stderr: String,
+}
+
+impl GitOut {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
 }
 
 fn git(
@@ -374,6 +384,8 @@ fn git(
         "GIT_INDEX_FILE",
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
     ] {
         command.env_remove(var);
     }
@@ -404,7 +416,7 @@ fn git(
         .map_err(|e| unavailable(format!("git failed: {e}")))?;
     Ok(GitOut {
         status: output.status,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stdout: output.stdout,
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
 }
@@ -418,9 +430,9 @@ fn git_ok(
     let out = git(repo, args, env, input)?;
     if !out.status.success() {
         let detail = if !out.stderr.trim().is_empty() {
-            out.stderr.trim()
+            out.stderr.trim().to_owned()
         } else {
-            out.stdout.trim()
+            out.text().trim().to_owned()
         };
         return Err(unavailable(format!(
             "git {} failed: {detail}",
@@ -438,7 +450,7 @@ struct CheckoutLock {
 
 fn checkout_lock(repo: &Path) -> PublishResult<CheckoutLock> {
     let git_dir_out = git_ok(repo, &["rev-parse", "--absolute-git-dir"], &[], None)?;
-    let git_dir = PathBuf::from(git_dir_out.stdout.trim());
+    let git_dir = PathBuf::from(git_dir_out.text().trim().to_owned());
     let path = git_dir.join("ci-hub-ledger-publisher.lock");
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -469,8 +481,8 @@ fn checkout_lock(repo: &Path) -> PublishResult<CheckoutLock> {
 fn root_commits(repo: &Path, refs: &[String]) -> std::collections::BTreeSet<String> {
     for reference in refs {
         if let Ok(out) = git(repo, &["rev-list", "--max-parents=0", reference], &[], None) {
-            if out.status.success() && !out.stdout.trim().is_empty() {
-                return out.stdout.split_whitespace().map(str::to_owned).collect();
+            if out.status.success() && !out.text().trim().to_owned().is_empty() {
+                return out.text().split_whitespace().map(str::to_owned).collect();
             }
         }
     }
@@ -493,7 +505,7 @@ fn require_source_repository(
         git(dir, &["rev-parse", "--show-toplevel"], &[], None)
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| PathBuf::from(o.stdout.trim()))
+            .map(|o| PathBuf::from(o.text().trim().to_owned()))
             .and_then(|p| p.canonicalize().ok())
     };
     if let (Some(repo_top), Some(source_top)) = (top_of(repo), top_of(&source_root)) {
@@ -508,7 +520,7 @@ fn require_source_repository(
             "publisher checkout is the shared producer parent; use a dedicated clone or slot",
         ));
     }
-    let branch_ref = format!("{remote}/{branch}");
+    let branch_ref = format!("refs/remotes/{remote}/{branch}");
     let theirs = root_commits(repo, &[branch_ref.clone(), "HEAD".into()]);
     let ours = root_commits(&source_root, &["HEAD".into(), branch_ref]);
     if ours.is_empty() || theirs.is_empty() || ours.is_disjoint(&theirs) {
@@ -599,7 +611,7 @@ pub struct PublishReport {
 fn read_remote_shard(repo: &Path, ref_: &str, rel: &str) -> PublishResult<Vec<u8>> {
     let out = git(repo, &["show", &format!("{ref_}:{rel}")], &[], None)?;
     if out.status.success() {
-        return Ok(out.stdout.into_bytes());
+        return Ok(out.stdout);
     }
     // A missing path at the ref is an empty shard; a present path
     // whose read failed refuses.
@@ -643,7 +655,7 @@ fn month_parts_at(
         None,
     )?;
     let mut files: Vec<String> = out
-        .stdout
+        .text()
         .split('\0')
         .filter(|name| !name.is_empty())
         .filter(|name| {
@@ -800,7 +812,7 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
         &config.branch,
     )?;
     let status = git_ok(&repo, &["status", "--porcelain"], &[], None)?;
-    if !status.stdout.trim().is_empty() {
+    if !status.text().trim().to_owned().is_empty() {
         return Err(refused("publisher checkout is not clean"));
     }
     let reaped = reap_retained(&spool_dir, &repo, &config.remote, &config.branch).unwrap_or(0);
@@ -926,11 +938,12 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
         // rewrite past the append-only check.
         for (rel, remote_bytes, merged) in &planned_all {
             let staged = git(&repo, &["show", &format!(":{rel}")], &[], None)?;
-            let staged_ref: &[u8] = if staged.status.success() {
-                staged.stdout.as_bytes()
-            } else {
-                merged.as_slice()
-            };
+            if !staged.status.success() {
+                return Err(refused(format!(
+                    "{rel}: cannot read the staged blob to verify it; spool retained"
+                )));
+            }
+            let staged_ref: &[u8] = staged.stdout.as_slice();
             let violations = verify_append_only(remote_bytes, staged_ref);
             if !violations.is_empty() || staged_ref != merged.as_slice() {
                 return Err(refused(format!(
@@ -957,9 +970,25 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
             Some(&pathspec),
         )?;
         let commit = git_ok(&repo, &["rev-parse", "HEAD"], &[], None)?
-            .stdout
+            .text()
             .trim()
             .to_owned();
+        // Verify the COMMITTED blobs, not only the index: commit
+        // hooks/filters could still rewrite bytes after staging.
+        for (rel, remote_bytes, merged) in &planned_all {
+            let committed = git(&repo, &["show", &format!("HEAD:{rel}")], &[], None)?;
+            if !committed.status.success() {
+                return Err(refused(format!(
+                    "{rel}: cannot read the committed blob to verify it; spool retained"
+                )));
+            }
+            let violations = verify_append_only(remote_bytes, &committed.stdout);
+            if !violations.is_empty() || committed.stdout != *merged {
+                return Err(refused(format!(
+                    "{rel}: committed blob would violate append-only {violations:?}; spool retained"
+                )));
+            }
+        }
         let pushed = match &config.transport {
             Transport::Direct => git(
                 &repo,
@@ -984,7 +1013,7 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
                     .map_err(|e| unavailable(format!("serialized writer unavailable: {e}")))?;
                 GitOut {
                     status: output.status,
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    stdout: output.stdout,
                     stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
                 }
             }
@@ -1028,7 +1057,7 @@ pub fn publish(config: &PublishConfig) -> PublishResult<PublishReport> {
         last_error = {
             let detail = pushed.stderr.trim();
             if detail.is_empty() {
-                pushed.stdout.trim().to_owned()
+                pushed.text().trim().to_owned().to_owned()
             } else {
                 detail.to_owned()
             }
@@ -1089,7 +1118,7 @@ fn reap_retained(
     if !dir.is_dir() {
         return Ok(0);
     }
-    let branch_ref = format!("{remote}/{branch}");
+    let branch_ref = format!("refs/remotes/{remote}/{branch}");
     let mut published_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let out = git(
         repo,
@@ -1099,7 +1128,7 @@ fn reap_retained(
     )?;
     if out.status.success() {
         for rel in out
-            .stdout
+            .text()
             .lines()
             .filter(|l| crate::store::is_shard_path(l))
         {

@@ -1616,7 +1616,7 @@ const WIRE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 struct WireSession {
     child: std::process::Child,
-    stdin: std::process::ChildStdin,
+    stdin: std::sync::Arc<std::sync::Mutex<std::process::ChildStdin>>,
     lines: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
     next_id: u64,
     poisoned: bool,
@@ -1655,10 +1655,19 @@ impl WireStore {
         let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout piped"));
         let (tx, lines) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
         std::thread::spawn(move || {
-            use std::io::BufRead;
+            use std::io::{BufRead, Read};
+            // Hard ceiling per line (the largest negotiable bound):
+            // a plugin that never sends a newline cannot grow this
+            // buffer without bound; an over-long line still arrives
+            // and the session refuses it by name.
+            const MAX_WIRE_LINE: u64 = 67_108_864;
             loop {
                 let mut buf: Vec<u8> = Vec::new();
-                match stdout.read_until(b'\n', &mut buf) {
+                match stdout
+                    .by_ref()
+                    .take(MAX_WIRE_LINE + 2)
+                    .read_until(b'\n', &mut buf)
+                {
                     Ok(0) => break,
                     Ok(_) => {
                         if tx.send(Ok(buf)).is_err() {
@@ -1677,7 +1686,7 @@ impl WireStore {
             role,
             session: std::cell::RefCell::new(WireSession {
                 child,
-                stdin,
+                stdin: std::sync::Arc::new(std::sync::Mutex::new(stdin)),
                 lines,
                 next_id: 0,
                 poisoned: false,
@@ -1736,15 +1745,43 @@ impl WireStore {
                 "wire request line exceeds the negotiated max_line_bytes",
             ));
         }
-        let mut session = self.session.borrow_mut();
-        session
-            .stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| session.stdin.write_all(b"\n"))
-            .and_then(|()| session.stdin.flush())
-            .map_err(|e| {
-                StoreRefusal::new(RefusalClass::Unavailable, format!("wire write failed: {e}"))
-            })
+        // The write runs on a helper thread: a plugin that stops
+        // reading fills the pipe (~64 KiB) and would block a direct
+        // write forever; the deadline turns that into a refusal and
+        // the child is killed, so the blocked writer dies with it.
+        let stdin = self.session.borrow().stdin.clone();
+        let mut payload = line.as_bytes().to_vec();
+        payload.push(b'\n');
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+        std::thread::spawn(move || {
+            let result = match stdin.lock() {
+                Ok(mut guard) => guard.write_all(&payload).and_then(|()| guard.flush()),
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "wire stdin lock poisoned",
+                )),
+            };
+            let _ = done_tx.send(result);
+        });
+        match done_rx.recv_timeout(WIRE_REQUEST_TIMEOUT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.session.borrow_mut().poisoned = true;
+                Err(StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    format!("wire write failed: {e}"),
+                ))
+            }
+            Err(_) => {
+                let mut session = self.session.borrow_mut();
+                session.poisoned = true;
+                let _ = session.child.kill();
+                Err(StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    "wire write timed out; connector killed",
+                ))
+            }
+        }
     }
 
     fn read_line(&self) -> Result<String> {
@@ -1822,13 +1859,18 @@ impl WireStore {
         })?;
         self.send_line(&line)?;
         let raw = self.read_line()?;
-        let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            StoreRefusal::new(
-                RefusalClass::Unavailable,
-                format!("wire response is not JSON: {e}"),
-            )
-        })?;
+        let value: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(e) => {
+                self.session.borrow_mut().poisoned = true;
+                return Err(StoreRefusal::new(
+                    RefusalClass::Unavailable,
+                    format!("wire response is not JSON: {e}"),
+                ));
+            }
+        };
         if value.get("id").and_then(|v| v.as_str()) != Some(id.as_str()) {
+            self.session.borrow_mut().poisoned = true;
             return Err(StoreRefusal::new(
                 RefusalClass::Unavailable,
                 "wire response id mismatch; connection is unusable",
@@ -2070,6 +2112,7 @@ impl WireStore {
             )
         })?;
         if begin.get("id").and_then(|v| v.as_str()) != Some(id.as_str()) {
+            self.session.borrow_mut().poisoned = true;
             return Err(StoreRefusal::new(
                 RefusalClass::Unavailable,
                 "wire response id mismatch; connection is unusable",
@@ -2100,6 +2143,7 @@ impl WireStore {
                     )
                 })?;
             if line.get("id").and_then(|v| v.as_str()) != Some(id.as_str()) {
+                self.session.borrow_mut().poisoned = true;
                 return Err(StoreRefusal::new(
                     RefusalClass::Unavailable,
                     "wire response id mismatch; connection is unusable",
