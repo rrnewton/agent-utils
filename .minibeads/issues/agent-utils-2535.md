@@ -1,0 +1,40 @@
+---
+title: 'screenshots-agent-replies-jump-timeout: the screenshot walk sometimes times out walking into state 82-agent-replies-jump'
+status: open
+priority: 2
+issue_type: bug
+labels:
+- vibe-talk
+- screenshots
+- flake-triage
+- known-red
+created_at: 2026-11-28T20:44:00-05:00
+updated_at: 2026-11-28T20:44:00-05:00
+---
+
+# Description
+
+The screenshot harness steps (`vibe-talk.shots.screenshots-desks`, and the phones step in the same family) sometimes fail because one state's walk does not complete. The exact failure text is:
+
+    screenshots.py: state '82-agent-replies-jump' was NOT reached: the walk into it did not complete (TimeoutError). Nothing was captured for '82-agent-replies-jump' — an approximate picture under that name would be a false record of what the page does.
+
+- **Seen on:** 2026-11-28 in the full gates of two unrelated heads, df0102ff and 823f73ed, in `vibe-talk.shots.screenshots-desks`. The kept evidence is in gate runs 1795910664364977185-1116be9b and 1795912536338300603-44b6d165.
+- **Reruns:** green on both heads.
+- **Main control:** #2483's A/B on the same step: head 5 of 5 and main 5 of 5. The failure is not caused by the changes it appeared on.
+- **Family:** the same browser-load family as #2175 (screenshots under host contention).
+
+**Signature for the known-red list:** `state '82-agent-replies-jump' was NOT reached: the walk into it did not complete \(TimeoutError\)`. It is matched against the step's failure text, so another failure in the same step is not covered by this entry.
+
+# Design
+
+- Find why the walk into `82-agent-replies-jump` times out under load. The walk waits on something that a busy host delays past the walk's limit, so it should wait on an event or condition with a generous bound, not a fixed time (owner rule 346).
+- Until it is fixed, list it as a known-red signature (step plus signature regex, this issue, the main control above, `expires = "2026-12-12"`), so a gate red only on this signature is waived and any other failure in the step is not.
+
+# Acceptance Criteria
+
+- The screenshot walk reaches `82-agent-replies-jump` repeatedly on a host above 75% CPU, in both the desks and the phones profiles that have the state.
+- The known-red entry for this signature is removed when the fix lands, or by 2026-12-12 at the latest.
+
+# Notes
+
+Filed 2026-11-28 at the lead coordinator's request (number allocated by the coordinator). It becomes a known-red signature once filed (liaison 1229). Related: #2175 (browser-load family), #2483 (the A/B used as the main control), #2536 (known-red entries by signature).
