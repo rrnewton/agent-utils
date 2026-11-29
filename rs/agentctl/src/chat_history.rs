@@ -1,14 +1,18 @@
 //! Rust edition of `agentctl chat history` (#545 rust-primary-agentctl-chat-readers).
 //!
 //! Reads every retained reply body for one request from the durable bridge
-//! state the polling bridge writes (`reply_storage` 2 artifacts under
-//! `replies/items/`). This is a pure reader: it takes the same shared lock on
-//! `.bridge.lock`, validates the request summary and every reply artifact the
-//! way the existing reader does, and prints the same JSON document. The other
-//! edition remains the writer until the launch slice moves; this reader must
-//! therefore treat its on-disk format as a foreign, versioned format — the
-//! reply item identity is a UUIDv5 derivation, implemented here (with the
-//! SHA-1 it needs) rather than hand-maintained a second time in the other edition's terms.
+//! state, in either of the two layouts a bridge can hold: the polling
+//! bridge's `reply_storage` 2 artifacts under `replies/items/`, and the
+//! current runtime's flat `replies/<key>-NNNNNN.json` records beside a
+//! request that counts its replies in `reply_count` (#2454
+//! chat-history-config-space). This is a pure reader: it takes the same
+//! shared state lock, validates the request summary and every reply artifact
+//! the way the existing reader does, and prints the same JSON document. For
+//! the `reply_storage` 2 layout the other edition remains the writer until
+//! the launch slice moves; this reader must therefore treat its on-disk
+//! format as a foreign, versioned format — the reply item identity is a
+//! UUIDv5 derivation, implemented here (with the SHA-1 it needs) rather than
+//! hand-maintained a second time in the other edition's terms.
 
 use std::path::{Path, PathBuf};
 
@@ -646,7 +650,12 @@ fn get_text<'a>(item: &'a Ordered, field: &str, label: &str) -> Result<&'a str> 
         .ok_or_else(|| invalid(format!("{label} {field} must be a string")))
 }
 
-fn validate_reply_item(record: &Value, item: &Ordered, index: i64, space: &str) -> Result<()> {
+fn validate_reply_item(
+    record: &Value,
+    item: &Ordered,
+    index: i64,
+    space: Option<&str>,
+) -> Result<()> {
     let fields = match item {
         Ordered::Object(fields) => fields,
         _ => return Err(invalid("reply item must be an object")),
@@ -716,6 +725,11 @@ fn validate_reply_item(record: &Value, item: &Ordered, index: i64, space: &str) 
             let identifier = identifier
                 .as_text()
                 .ok_or_else(|| invalid("reply artifact provider ID must be a string"))?;
+            let Some(space) = space else {
+                return Err(invalid(
+                    "reply artifact provider ID cannot be checked: neither the saved config nor the saved request names a chat space",
+                ));
+            };
             let prefix = format!("{space}/messages/");
             let valid = identifier.starts_with(&prefix)
                 && identifier[prefix.len()..]
@@ -752,57 +766,55 @@ fn validate_reply_item(record: &Value, item: &Ordered, index: i64, space: &str) 
     Ok(())
 }
 
-/// Read every retained reply body for one request; returns the JSON document
-/// the other edition's `chat history` prints (without the trailing newline).
-pub fn read_reply_history(state: &Path, key: &str) -> Result<String> {
-    let bridge = read_json_value(&state.join("bridge.json"))?;
-    let space = bridge
-        .get("config")
+/// The chat space a `reply_storage` 2 reply artifact's provider ID must
+/// belong to: the saved config's `space` when it has one (the older
+/// single-space format), else the space the saved request's own message
+/// names, else a `spaces/...` entry of the current `channel_ids` config
+/// (#2454). `None` when nothing names a space; artifacts without a provider
+/// ID then still read, and one with an ID is refused by name.
+fn configured_space(config: Option<&Value>, record: &Value) -> Option<String> {
+    if let Some(space) = config
         .and_then(|config| config.get("space"))
         .and_then(Value::as_str)
-        .ok_or_else(|| invalid("saved config space must be a string"))?
-        .to_owned();
-    let lock_path = state.join(".bridge.lock");
-    let lock_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|error| invalid(format!("cannot open chat bridge lock: {error}")))?;
-    FileExt::lock_shared(&lock_file)
-        .map_err(|error| invalid(format!("cannot lock chat bridge lock: {error}")))?;
-    let path = request_path(state, key)?;
-    let record_text = std::fs::read_to_string(&path)
-        .map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?;
-    let record: Value = serde_json::from_str(&record_text)
-        .map_err(|error| invalid(format!("cannot parse {}: {error}", path.display())))?;
-    if record.get("reply_storage").and_then(Value::as_i64) != Some(2) {
-        return Err(invalid(
-            "reply history requires chat tick/run migration first",
-        ));
+    {
+        return Some(space.to_owned());
     }
-    let (count, sent, total_bytes, pending_bytes) = reply_summary(&record)?;
-    let record_key = record
-        .get("key")
+    if let Some(id) = record
+        .get("message")
+        .and_then(|message| message.get("id"))
         .and_then(Value::as_str)
-        .ok_or_else(|| invalid("request key must be a string"))?;
-    let mut items = Vec::new();
-    for index in 0..count {
-        let item_path = reply_item_path(state, record_key, index, index < sent);
-        let item_text = std::fs::read_to_string(&item_path)
-            .map_err(|error| invalid(format!("cannot read {}: {error}", item_path.display())))?;
-        let item = Parser::parse(&item_text)?;
-        validate_reply_item(&record, &item, index, &space)?;
-        items.push(item);
+    {
+        if let Some((head, _)) = id.split_once("/messages/") {
+            if head.starts_with("spaces/") && head.len() > "spaces/".len() {
+                return Some(head.to_owned());
+            }
+        }
     }
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default()
-        .to_owned();
+    config
+        .and_then(|config| config.get("channel_ids"))
+        .and_then(Value::as_array)
+        .and_then(|channels| {
+            channels.iter().filter_map(Value::as_str).find(|channel| {
+                channel.starts_with("spaces/")
+                    && channel.len() > "spaces/".len()
+                    && channel["spaces/".len()..]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+        })
+        .map(str::to_owned)
+}
+
+fn history_document(
+    stem: &str,
+    count: i64,
+    sent: i64,
+    total_bytes: i64,
+    pending_bytes: i64,
+    items: Vec<Ordered>,
+) -> String {
     let document = Ordered::Object(vec![
-        ("request".to_owned(), Ordered::Text(stem)),
+        ("request".to_owned(), Ordered::Text(stem.to_owned())),
         ("count".to_owned(), Ordered::Int(count)),
         ("sent".to_owned(), Ordered::Int(sent)),
         ("total_bytes".to_owned(), Ordered::Int(total_bytes)),
@@ -811,7 +823,210 @@ pub fn read_reply_history(state: &Path, key: &str) -> Result<String> {
     ]);
     let mut out = String::new();
     document.dump(0, &mut out);
-    Ok(out)
+    out
+}
+
+/// Every retained reply of a current-runtime request: flat
+/// `replies/<key>-NNNNNN.json` records counted by the request's
+/// `reply_count`, checked against the saved config's `channel_ids` through
+/// the channel the saved request's own message names (#2454).
+fn read_current_reply_history(
+    state: &Path,
+    config: Option<&Value>,
+    record: &Value,
+    record_key: &str,
+    stem: &str,
+) -> Result<String> {
+    let channel = record
+        .get("message")
+        .and_then(|message| message.get("channel_id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("saved source message channel_id must be a string"))?;
+    match config.and_then(|config| config.get("channel_ids")) {
+        Some(channels) => {
+            let channels = channels
+                .as_array()
+                .ok_or_else(|| invalid("saved config channel_ids must be an array of strings"))?;
+            if channels.iter().any(|entry| !entry.is_string()) {
+                return Err(invalid(
+                    "saved config channel_ids must be an array of strings",
+                ));
+            }
+            if !channels.iter().any(|entry| entry.as_str() == Some(channel)) {
+                return Err(invalid(
+                    "saved request belongs to a different configured channel",
+                ));
+            }
+        }
+        None => {
+            return Err(invalid(
+                "saved config names no channel_ids; cannot check the saved request's channel",
+            ))
+        }
+    }
+    let count = summary_count(record, "reply_count")?;
+    let mut items = Vec::new();
+    let mut sent: i64 = 0;
+    let mut total_bytes: i64 = 0;
+    let mut pending_bytes: i64 = 0;
+    for ordinal in 1..=count {
+        let item_path = state
+            .join("replies")
+            .join(format!("{record_key}-{ordinal:06}.json"));
+        let item = read_json_value(&item_path)?;
+        if item.get("request_key").and_then(Value::as_str) != Some(record_key) {
+            return Err(invalid(
+                "reply artifact request key does not match its request",
+            ));
+        }
+        if item.get("ordinal").and_then(Value::as_i64) != Some(ordinal) {
+            return Err(invalid(
+                "reply artifact ordinal does not match its sequence path",
+            ));
+        }
+        let text = item
+            .get("body")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("reply item text must be a string"))?;
+        if text.trim().is_empty() || text.len() > MAX_REPLY_BYTES as usize {
+            return Err(invalid(
+                "reply artifact text must contain 1-30000 UTF-8 bytes",
+            ));
+        }
+        let phase = item
+            .get("phase")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("reply item phase must be a string"))?;
+        if !matches!(phase, "pending" | "sending" | "sent" | "failed") {
+            return Err(invalid(
+                "reply artifact phase must be pending, sending, sent, or failed",
+            ));
+        }
+        let reserved = item
+            .get("reserved_bytes")
+            .and_then(Value::as_i64)
+            .filter(|bytes| *bytes >= 0)
+            .unwrap_or(text.len() as i64);
+        total_bytes += reserved;
+        if phase == "sent" {
+            sent += 1;
+        } else {
+            pending_bytes += reserved;
+        }
+        let provider = match item.get("provider_message_id") {
+            Some(Value::String(id)) => Ordered::Text(id.clone()),
+            _ => Ordered::Null,
+        };
+        let sent_at = match item.get("sent_at_millis") {
+            Some(Value::Number(number)) if number.as_i64().is_some() => {
+                Ordered::Int(number.as_i64().unwrap_or_default())
+            }
+            _ => Ordered::Null,
+        };
+        let captured = match item.get("captured_at_millis") {
+            Some(Value::Number(number)) if number.as_i64().is_some() => {
+                Ordered::Int(number.as_i64().unwrap_or_default())
+            }
+            _ => Ordered::Null,
+        };
+        items.push(Ordered::Object(vec![
+            ("reply_key".to_owned(), Ordered::Text(ordinal.to_string())),
+            (
+                "request_key".to_owned(),
+                Ordered::Text(record_key.to_owned()),
+            ),
+            ("ordinal".to_owned(), Ordered::Int(ordinal)),
+            ("text".to_owned(), Ordered::Text(text.to_owned())),
+            ("phase".to_owned(), Ordered::Text(phase.to_owned())),
+            ("provider_message_id".to_owned(), provider),
+            ("captured_at_millis".to_owned(), captured),
+            ("sent_at_millis".to_owned(), sent_at),
+        ]));
+    }
+    if let Some(recorded) = record.get("reply_bytes").and_then(Value::as_i64) {
+        if recorded >= 0 {
+            total_bytes = recorded;
+        }
+    }
+    Ok(history_document(
+        stem,
+        count,
+        sent,
+        total_bytes,
+        pending_bytes,
+        items,
+    ))
+}
+
+/// Read every retained reply body for one request; returns the JSON document
+/// the other edition's `chat history` prints (without the trailing newline).
+pub fn read_reply_history(state: &Path, key: &str) -> Result<String> {
+    let bridge = read_json_value(&state.join("bridge.json"))?;
+    let config = bridge.get("config").cloned();
+    // The current runtime locks its state with `.state.lock`; the polling
+    // bridge used `.bridge.lock`. Take the shared side of the one that is
+    // there, creating the polling bridge's lock as before when neither is.
+    let state_lock = state.join(".state.lock");
+    let lock_file = if state_lock.exists() {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&state_lock)
+            .map_err(|error| invalid(format!("cannot open chat bridge lock: {error}")))?
+    } else {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state.join(".bridge.lock"))
+            .map_err(|error| invalid(format!("cannot open chat bridge lock: {error}")))?
+    };
+    FileExt::lock_shared(&lock_file)
+        .map_err(|error| invalid(format!("cannot lock chat bridge lock: {error}")))?;
+    let path = request_path(state, key)?;
+    let record_text = std::fs::read_to_string(&path)
+        .map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?;
+    let record: Value = serde_json::from_str(&record_text)
+        .map_err(|error| invalid(format!("cannot parse {}: {error}", path.display())))?;
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let record_key = record
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("request key must be a string"))?
+        .to_owned();
+    if record.get("reply_storage").and_then(Value::as_i64) == Some(2) {
+        let space = configured_space(config.as_ref(), &record);
+        let (count, sent, total_bytes, pending_bytes) = reply_summary(&record)?;
+        let mut items = Vec::new();
+        for index in 0..count {
+            let item_path = reply_item_path(state, &record_key, index, index < sent);
+            let item_text = std::fs::read_to_string(&item_path).map_err(|error| {
+                invalid(format!("cannot read {}: {error}", item_path.display()))
+            })?;
+            let item = Parser::parse(&item_text)?;
+            validate_reply_item(&record, &item, index, space.as_deref())?;
+            items.push(item);
+        }
+        return Ok(history_document(
+            &stem,
+            count,
+            sent,
+            total_bytes,
+            pending_bytes,
+            items,
+        ));
+    }
+    if record.get("reply_count").is_some() {
+        return read_current_reply_history(state, config.as_ref(), &record, &record_key, &stem);
+    }
+    Err(invalid(
+        "reply history requires chat tick/run migration first",
+    ))
 }
 
 #[cfg(test)]
@@ -884,9 +1099,97 @@ mod tests {
         assert!(bad.is_err());
     }
 
+    #[test]
+    fn history_reads_current_runtime_layout_state() {
+        let directory = tempfile_dir();
+        let state = directory.join("state");
+        let key = "b".repeat(64);
+        std::fs::create_dir_all(state.join("requests")).expect("requests");
+        std::fs::create_dir_all(state.join("replies")).expect("replies");
+        std::fs::write(
+            state.join("bridge.json"),
+            r#"{"version": 1, "config": {"channel_ids": ["Cfixture001", "Cfixture002"]}}"#,
+        )
+        .expect("bridge");
+        std::fs::write(state.join(".state.lock"), "").expect("lock");
+        std::fs::write(
+            state.join("requests").join(format!("{key}.json")),
+            serde_json::json!({
+                "key": key,
+                "version": 1,
+                "message": {"channel_id": "Cfixture001", "message_id": "m-fixture",
+                            "thread_id": "t-fixture", "sender_id": "Ufixture001",
+                            "text": "fixture request", "created_at": "2026-01-02T00:00:00Z",
+                            "thread_reply": false},
+                "reply_count": 1,
+                "reply_bytes": 15
+            })
+            .to_string(),
+        )
+        .expect("request");
+        std::fs::write(
+            state.join("replies").join(format!("{key}-000001.json")),
+            serde_json::json!({
+                "version": 1,
+                "request_key": key,
+                "ordinal": 1,
+                "body": "fixture reply",
+                "send_request_id": "00000000-0000-4000-8000-000000000001",
+                "reserved_bytes": 15,
+                "phase": "sent",
+                "provider_message_id": "p-fixture",
+                "captured_at_millis": 1000,
+                "sent_at_millis": 2000,
+                "send_attempts": 1
+            })
+            .to_string(),
+        )
+        .expect("reply");
+        let output = read_reply_history(&state, &key[..12]).expect("history");
+        assert!(output.contains("\"text\": \"fixture reply\""), "{output}");
+        assert!(output.contains("\"count\": 1"), "{output}");
+        assert!(output.contains("\"sent\": 1"), "{output}");
+    }
+
+    #[test]
+    fn history_refuses_a_request_outside_the_configured_channels_by_name() {
+        let directory = tempfile_dir();
+        let state = directory.join("state");
+        let key = "c".repeat(64);
+        std::fs::create_dir_all(state.join("requests")).expect("requests");
+        std::fs::create_dir_all(state.join("replies")).expect("replies");
+        std::fs::write(
+            state.join("bridge.json"),
+            r#"{"version": 1, "config": {"channel_ids": ["Cfixture001"]}}"#,
+        )
+        .expect("bridge");
+        std::fs::write(state.join(".state.lock"), "").expect("lock");
+        std::fs::write(
+            state.join("requests").join(format!("{key}.json")),
+            serde_json::json!({
+                "key": key,
+                "version": 1,
+                "message": {"channel_id": "Cother001", "message_id": "m-fixture",
+                            "thread_id": "t-fixture", "sender_id": "Ufixture001",
+                            "text": "fixture request", "created_at": "2026-01-02T00:00:00Z",
+                            "thread_reply": false},
+                "reply_count": 0,
+                "reply_bytes": 0
+            })
+            .to_string(),
+        )
+        .expect("request");
+        let error = read_reply_history(&state, &key[..12]).expect_err("refusal");
+        assert!(error.contains("different configured channel"), "{error}");
+    }
+
     fn tempfile_dir() -> PathBuf {
-        let directory =
-            std::env::temp_dir().join(format!("agentctl-chat-history-test-{}", std::process::id()));
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "agentctl-chat-history-test-{}-{unique}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("tempdir");
         directory

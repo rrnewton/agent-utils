@@ -169,6 +169,16 @@ fn instant(value: &str) -> Result<(i64, i64)> {
     ))
 }
 
+/// The exact `spaces/ID` a message resource names, when it is one.
+fn source_space(source_id: &str) -> Option<String> {
+    let (head, tail) = source_id.split_once("/messages/")?;
+    if exact_space(head) && !tail.is_empty() && tail.bytes().all(is_id_char) {
+        Some(head.to_owned())
+    } else {
+        None
+    }
+}
+
 fn get_text<'a>(value: &'a Value, field: &str, label: &str) -> Result<&'a str> {
     value
         .get(field)
@@ -352,7 +362,20 @@ pub fn read_context(
         .get("config")
         .cloned()
         .ok_or_else(|| invalid("saved config must be an object"))?;
-    let config_space = get_text(&config, "space", "chat config")?.to_owned();
+    // The configured spaces: the older single-space config's `space`, plus
+    // any `spaces/...` entry of the current `channel_ids` config (#2454).
+    // A present-but-non-string `space` is still refused by name.
+    let mut configured_spaces: Vec<String> = Vec::new();
+    if config.get("space").is_some() {
+        configured_spaces.push(get_text(&config, "space", "chat config")?.to_owned());
+    }
+    if let Some(channels) = config.get("channel_ids").and_then(Value::as_array) {
+        for channel in channels.iter().filter_map(Value::as_str) {
+            if exact_space(channel) {
+                configured_spaces.push(channel.to_owned());
+            }
+        }
+    }
     let path = request_path(state, request)?;
     let record = read_json_value(&path)?;
     let stem = path
@@ -370,7 +393,34 @@ pub fn read_context(
     if !source.is_object() {
         return Err(invalid("saved source message must be an object"));
     }
-    let source_id = get_text(&source, "id", "saved source message")?.to_owned();
+    let source_id = match source.get("id").and_then(Value::as_str) {
+        Some(id) => id.to_owned(),
+        None => {
+            return Err(invalid(
+                "saved source message names no chat space message (its id is not a spaces/ID/messages/ID resource); chat context reads a Google Chat thread through a configured adapter",
+            ))
+        }
+    };
+    // The request's own message names its space; the saved config only
+    // confirms it. Neither naming one is a named refusal, not a guess.
+    let config_space = match source_space(&source_id) {
+        Some(space) => {
+            if !configured_spaces.is_empty() && !configured_spaces.contains(&space) {
+                return Err(invalid(
+                    "saved request belongs to a different configured space",
+                ));
+            }
+            space
+        }
+        None => match configured_spaces.first() {
+            Some(space) => space.clone(),
+            None => {
+                return Err(invalid(
+                    "saved config names no chat space (no space and no spaces/ entry in channel_ids), and the saved request does not name one; chat context needs a Google Chat space bridge",
+                ))
+            }
+        },
+    };
     if !source_id.starts_with(&format!("{config_space}/messages/")) {
         return Err(invalid(
             "saved request belongs to a different configured space",
@@ -602,6 +652,37 @@ mod tests {
         let shifted = instant("2026-01-02T01:00:00+01:00").expect("offset");
         assert_eq!(shifted.0, instant("2026-01-02T00:00:00Z").expect("utc").0);
         assert!(instant("2026-01-02 00:00:00Z").is_err());
+    }
+
+    #[test]
+    fn context_refuses_a_current_layout_bridge_by_name() {
+        // A current bridge (channel_ids, no space) holding a provider-shaped
+        // request: the refusal names the missing Google Chat space instead
+        // of the old "chat config space must be a string" (#2454).
+        let directory =
+            std::env::temp_dir().join(format!("agentctl-chat-context-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let state = directory.join("state");
+        std::fs::create_dir_all(state.join("requests")).expect("requests");
+        let key = "d".repeat(64);
+        std::fs::write(
+            state.join("bridge.json"),
+            r#"{"version": 1, "config": {"channel_ids": ["Cfixture001"]}}"#,
+        )
+        .expect("bridge");
+        std::fs::write(
+            state.join("requests").join(format!("{key}.json")),
+            serde_json::json!({
+                "key": key,
+                "message": {"channel_id": "Cfixture001", "message_id": "m-fixture",
+                            "thread_id": "t-fixture"}
+            })
+            .to_string(),
+        )
+        .expect("request");
+        let error = read_context(&state, &key[..12], 10, None).expect_err("refusal");
+        assert!(error.contains("names no chat space"), "{error}");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
