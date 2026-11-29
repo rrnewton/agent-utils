@@ -9281,7 +9281,9 @@ const application = createApplication({
     const parts = failures.map((failure) => failure.name || "a part of the page");
     const named = parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
     try {
-      showError(`Couldn't start ${named}; the rest of the page works.`);
+      // The liaison's 1286: it stays until x. The panel's other failures clear after 12 s, and the sign-in
+      // form below would then jump up while a token is typed.
+      showError(`Couldn't start ${named}; the rest of the page works.`, { stay: true });
     } catch {
       // The log below still says it.
     }
