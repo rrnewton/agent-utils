@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - hot-host
 created_at: 2026-11-29T12:30:00-05:00
-updated_at: 2026-11-29T12:30:00-05:00
+updated_at: 2026-11-29T14:18:00-05:00
 ---
 
 # Description
@@ -37,3 +37,11 @@ Filed by cl-flaketriage at coordb's request, 2026-11-29. Owner: cl-flaketriage o
 A probe that runs a walk unchanged and adds the fake server's request log and the page's events, as they happen, was used for `#2545`'s two-column runs. It is a starting point for the report wanted above.
 
 Related: `#2545`, `#2564`, `#2175` (the browser-load family), rule 346.
+
+The boot, found on 2026-11-29 while chasing the stall. The page script is a classic script at the end of the body, and its boot is synchronous: main.js ends by running every start act in a plain loop. With no token stored, the act that shows the sign-in screen runs during that first run, before the page's load event. A page still blank after load therefore never finished its boot: the script failed to load, or a start act threw and skipped every act after it, the sign-in screen's included. The walks' setup threw away the evidence (page errors collected but checked only after a walk), so the gate could not name it.
+
+The guard, the liaison's review 1284 (an owner fast track, done before the setup helper):
+- application.start() runs each start act guarded and hands the failures, once, to the page;
+- the page makes sure a screen is up, says once in its existing in-flow error panel "Couldn't start <part>; the rest of the page works.", and logs each failure with its stack to the console.
+
+Follow-up, not in this change: the console is the only client log the failures reach. Reporting them to the server's log would need a new report kind on the freeze report route (a server and contract change), raised again if the owner or the liaison wants it.
