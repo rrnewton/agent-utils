@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-tmux-lifecycle-load-flakes: tmux fixture and lock-rank tests fail under gate load'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -8,7 +8,8 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-11-29T04:34:52-05:00
-updated_at: 2026-11-29T04:34:52-05:00
+updated_at: 2026-11-29T14:19:36-05:00
+closed_at: 2026-11-29T14:19:36-05:00
 ---
 
 # Description
@@ -37,3 +38,7 @@ Related context: #1765 (the already-ignored full-lifecycle tmux test) and #923 (
 # Notes
 
 Survey and reproduction (mu-rustflakes, 2026-11-29): kept evidence counts are in the survey sent to the coordinator before fixing. The tmux and lock-rank failures did not reproduce in 15+ solo runs at CPUQuota 10-25% (host load1 124-160, below the 237 hot threshold); they are fixed from the kept gate evidence plus the timing assumptions in the code. The merge-queue half of the same flake pair is #2524.
+
+## Resolution
+
+Landed on main as ec36c9875 (gated as 0e95c7288; gate verdict pass 2026-11-29 1:43 PM ET, no failed or incomplete steps; the `rust.agentctl.test` step took 1074 s wall on the gated head against 1084 s on a recent main row). As designed, all three tests were fixed test-side and none was quarantined: session creation retries transient `new-session` failures and logs each retry's tmux stderr behind a 120 s backstop; pane waits name the exact foreground program (shell or replacement interpreter) and a failed tmux probe matches nothing; the unknown-harness test polls status until it reflects the replacement (180 s backstop); the lock-rank test registers its priority sender first so ordinary senders defer from their first rank check. Verification before the gate: each of the three tests passed 5x unloaded and 5x at CPUQuota 25% with load1 recorded per run (host load1 120-268 across runs, at or above the 237 hot threshold for several), the full tmux_lifecycle binary and lock_rank module passed unloaded, and `cargo fmt --check` and `cargo clippy --all-targets -D warnings` were clean.
