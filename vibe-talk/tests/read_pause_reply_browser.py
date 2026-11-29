@@ -88,7 +88,7 @@ import page_sources
 import browser_waits
 
 if TYPE_CHECKING:
-    from playwright.sync_api import Browser, BrowserContext, Page
+    from playwright.sync_api import Browser, BrowserContext, Page, Position
 
 MESSAGE = "209"
 LIST = "discord-log"
@@ -168,6 +168,58 @@ ANDROID_VOICE = """(() => {
 SPOKEN_JS = "() => window.deviceSpeech.map(({text, started, ended, silenced}) => ({text, started, ended, silenced}))"
 
 
+
+# `#2526 read-pause-tap-before-start-follow`. A press of Read starts a read at once, from the first
+# message on screen (`#2003`), and when that read's first block starts, its row is brought into the
+# band (`#1588`), moving the list. Under load that start came after a walk had centred its own row,
+# waited two frames and measured it, so the walk tapped where the row had been and its read never
+# began ("the read never reached its second block"; a 25 % CPU quota showed the row 1,670 px off
+# screen at the tap). So every walk that taps a row: centres it; waits for the list and the row to
+# stand still (consecutive equal samples, `#1512`, never two frames a loaded host can outrun); taps
+# the row's body through Playwright, which measures at the tap and checks the point hits it; and
+# requires that row's read to have started (or been asked for), naming a missed tap as one. The
+# press's own read is left as it is, still being fetched or already playing: the tap takes over
+# from either, as it did before.
+def stand_still(desk: Desk, who: str, row: str | None = None) -> None:
+    """The list (and `row`, if named) reads the same over consecutive frame-separated samples."""
+    page = desk.page
+    snap = ("(selector) => { const a = document.getElementById('scroll-area'); "
+            "const r = selector ? document.querySelector(selector) : null; "
+            "return JSON.stringify([a.scrollTop, a.scrollHeight, a.clientHeight, "
+            "r ? Math.round(r.getBoundingClientRect().top) : null]); }")
+    deadline = time.monotonic() + max(STATE_S, browser_waits.HANG_BACKSTOP_MS / 1000)
+    last, stable = None, 0
+    while True:
+        page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+        now = str(page.evaluate(snap, row))
+        stable = stable + 1 if now == last else 0
+        last = now
+        if stable >= 2:
+            return
+        check(time.monotonic() < deadline, f"{who}: the list never stood still; last {now}")
+        page.wait_for_timeout(POLL_MS)
+
+
+def tap_row_body(desk: Desk, row: str, touch: bool, who: str) -> None:
+    """Centre `row`, let the list stand still, tap its body near its top-left, and see its read start."""
+    page = desk.page
+    page.evaluate("(selector) => document.querySelector(selector).scrollIntoView({block: 'center'})", row)
+    stand_still(desk, who, row)
+    body = page.locator(f"{row} .body").first
+    box = body.bounding_box()
+    check(box is not None, f"{who}: the row's body is not drawn to tap")
+    assert box is not None
+    position: Position = {"x": 12.0, "y": min(10.0, box["height"] / 2)}
+    if touch:
+        body.tap(position=position)
+    else:
+        body.click(position=position)
+    desk.wait_for(
+        f"() => {{ const r = document.querySelector({json.dumps(row)}); return Boolean(r) "
+        "&& (r.getAttribute('data-reading') === 'true' || r.getAttribute('data-pending') === 'true'); }",
+        f"{who}: the tap on the row did not start its read", STATE_S)
+
+
 class PauseDesk(Desk):
     """A Desk whose state waits use the hang backstop unless a longer bound is named.
 
@@ -239,11 +291,7 @@ def walk(desk: Desk, api: VoicesApi, voice: str, args: argparse.Namespace) -> No
     desk.wait_for("() => document.getElementById('read-aloud').getAttribute('data-active') === 'true'",
                   f"{voice}: Read did not turn on", STATE_S)
     row = f"#{LIST} > li[data-id='{MESSAGE}']"
-    page.evaluate("(selector) => document.querySelector(selector).scrollIntoView({block: 'center'})", row)
-    desk.settled()
-    body = page.locator(f"{row} .body").first.bounding_box()
-    assert body is not None
-    page.touchscreen.tap(body["x"] + 12, body["y"] + min(10, body["height"] / 2))
+    tap_row_body(desk, row, True, voice)
 
     # Into the message: its second sentence being said, or its second block heard. The waits themselves
     # pin that position (started utterances for the device, the steer count for the agent), and
@@ -417,14 +465,7 @@ def start_reading(desk: Desk, voice: str, touch: bool) -> None:
     desk.wait_for("() => document.getElementById('read-aloud').getAttribute('data-active') === 'true'",
                   "composer-pause: Read did not turn on", STATE_S)
     row = f"#{LIST} > li[data-id='{MESSAGE}']"
-    page.evaluate("(selector) => document.querySelector(selector).scrollIntoView({block: 'center'})", row)
-    desk.settled()
-    body = page.locator(f"{row} .body").first.bounding_box()
-    assert body is not None
-    if touch:
-        page.touchscreen.tap(body["x"] + 12, body["y"] + min(10, body["height"] / 2))
-    else:
-        page.mouse.click(body["x"] + 12, body["y"] + min(10, body["height"] / 2))
+    tap_row_body(desk, row, touch, "composer-pause")
     if voice == "device":
         wait_until(page, "() => window.deviceSpeech.filter((one) => one.started !== null).length >= 2",
                    "composer-pause, device: the read never reached its second sentence")
@@ -735,15 +776,7 @@ def quote_walk(desk: Desk, api: VoicesApi, touch: bool) -> None:
     desk.wait_for("() => document.getElementById('read-aloud').getAttribute('data-active') === 'true'",
                   "quote: Read did not turn on", STATE_S)
     row = f"#{LIST} > li[data-id='{MESSAGE}']"
-    page.evaluate("(selector) => document.querySelector(selector).scrollIntoView({block: 'center'})", row)
-    desk.settled()
-    body = page.locator(f"{row} .body").first.bounding_box()
-    assert body is not None
-    press_at = (body["x"] + 12, body["y"] + min(10, body["height"] / 2))
-    if touch:
-        page.touchscreen.tap(*press_at)
-    else:
-        page.mouse.click(*press_at)
+    tap_row_body(desk, row, touch, "quote")
     desk.wait_for(SECOND_BLOCK_JS, "quote: the read never reached its second block", STATE_S)
     # Playing, the strip steers only: Quote reply waits for the read to be held.
     page.evaluate(SELECT_JS, [LIST, MESSAGE, 2, 22])
@@ -1021,14 +1054,7 @@ def react_walk(desk: Desk, api: VoicesApi, voice: str, touch: bool, recognition:
     desk.wait_for("() => document.getElementById('read-aloud').getAttribute('data-active') === 'true'",
                   "react: Read did not turn on")
     row = f"#{LIST} > li[data-id='{MESSAGE}']"
-    page.evaluate("(selector) => document.querySelector(selector).scrollIntoView({block: 'center'})", row)
-    desk.settled()
-    body = page.locator(f"{row} .body").first.bounding_box()
-    assert body is not None
-    if touch:
-        page.touchscreen.tap(body["x"] + 12, body["y"] + min(10, body["height"] / 2))
-    else:
-        page.mouse.click(body["x"] + 12, body["y"] + min(10, body["height"] / 2))
+    tap_row_body(desk, row, touch, "react")
     if voice == "device":
         wait_until(page, "() => window.deviceSpeech.filter((one) => one.started !== null).length >= 2",
                    "react, device: the read never reached its second sentence")
