@@ -1,6 +1,6 @@
 ---
 title: 'local-ci-hub-time-green: main green hours and the green-time integral, as configuration-driven metrics'
-status: open
+status: closed
 priority: 1
 issue_type: task
 assignee: mu-rustport
@@ -8,7 +8,8 @@ labels:
 - local-ci-hub
 - rust-primary
 created_at: 2026-11-28T12:02:00-05:00
-updated_at: 2026-11-28T12:02:00-05:00
+updated_at: 2026-11-28T20:45:00-05:00
+closed_at: 2026-11-28T20:45:00-05:00
 ---
 
 # Description
@@ -35,3 +36,7 @@ Both metrics exist today only in a consumer's Python implementation. This slice 
 # Notes
 
 Slice S3 of the #1365 campaign; number pre-assigned by the coordinator (2026-11-28). Depends on #2480's predicate portion landing first. The deviation quantification against the consumer's pinned corpus happens in the S8 shadow downstream; this issue's fixtures are synthetic and generic.
+
+## Resolution
+
+Both forms landed on main 2026-11-28, ahead of the Dec 9-11 milestone: form A (main green hours) as ee0a9619 and form B (the green-time integral) as 0a2c2b104, behind `metrics green-hours` and `metrics green-time` on the S1 binary. Known difference 8 (parity plan §6): form B's ledger corroboration folds through this crate's refusing reader, so `green_ledger_unknown` stays 0 where the authority's reader could fault individual rows into an unknown bucket; the headline percentage is unaffected. The sparse-signal timeline library folded into the authority's form-A file is deliberately unported (parity plan §6 point 9; it ports with history queries if a caller ever needs it). Their other history views (run summaries, CPU budgets, timeouts, kill taxonomy) remain the S7 slice by plan.
