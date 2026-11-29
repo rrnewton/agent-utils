@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-cpu-time-budgets: remove and cache-census work budgets count CPU time, with a generous wall backstop'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -8,7 +8,8 @@ labels:
 - test-robustness
 - hot-machine
 created_at: 2026-11-24T13:54:00-05:00
-updated_at: 2026-11-24T13:54:00-05:00
+updated_at: 2026-11-28T23:03:23-05:00
+closed_at: 2026-11-28T23:03:23-05:00
 ---
 
 # Description
@@ -37,6 +38,10 @@ The owner's hot-machine rule (2026-11-21) says normal work must be designed to r
 # Notes
 
 Related: #1765 (load-sensitive gate tests, step 1 quarantine). Raised by a consumer team's lead on 2026-11-24, who pointed at the hot-machine rule.
+
+## Resolution
+
+Remove and cache-census work budgets now count CPU time (own CPU plus live-sampled and reaped children) at the same nominal limits, with a separate wall-clock hang backstop of 10x, at least 300 seconds. Refusals name the tripped limit (CPU work budget or wall-clock hang backstop) with measured CPU/wall values, in the strings sent to lead-014; no persisted field was added or renamed. Landed on github/main as 8f3816958b84db9d79e1850fb6dc71d59ebabcaf (gated head 860ead61, replay base d85452ab; full gate green on every wrkslots step, exclusive rerun green on the three unrelated steps).
 
 Resolution audit (converted = CPU work budget at the same nominal limit plus a wall hang backstop of 10x, at least 300 seconds; refusals name the tripped limit with measured CPU/wall values; no persisted field added or renamed):
 
