@@ -1,6 +1,6 @@
 ---
 title: 'closure-no-reply-false-warning: the reply-window closure notice claims "got no reply" for requests the owner was already answered, because it trusts reply_count alone'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: unassigned
@@ -8,7 +8,8 @@ labels:
 - agentctl
 - chat
 created_at: 2026-11-29T06:55:00-05:00
-updated_at: 2026-11-29T11:00:00-05:00
+updated_at: 2026-11-29T16:40:00-05:00
+closed_at: 2026-11-29T16:40:00-05:00
 ---
 
 # Description
@@ -46,3 +47,9 @@ Reported 2026-11-29 by the liaison, relayed by the lead coordinator. Related: #2
 - Update 2026-11-29 (design consequence, recorded before the fix lands): with local evidence alone the bridge can prove "answered" (a captured reply, a reply stored with `chat reply --file`, or a publish into the thread recorded in its publish ledger) but never "unanswered", because an inline provider reply is invisible to it. The owner closure notice will therefore in practice stop posting, and every request the bridge cannot verify goes to the target agent's summary instead, with its thread link or id, admitted time, and why it is unknown, in a bounded list. The provider read that could prove some of those answered is #2568 thread-replies-helper-action. The startup-backlog rule (summarise, never batch-post) is part of the same change.
 
 [watermelon-full-preview] mu-chathist, design consequence note.
+
+## Resolution
+
+Closed 2026-11-29: landed a295d6fd on main (gated 3f2ad749c, full --all gate plus a solo rerun of cross.herdr-run.differential), with the liaison's summary wording (dated sent times, sender on every line, the bridge named by its configured channel, snippets cut at 80 characters) following as 7b3fce2b. The closure drain no longer posts an owner notice: from its own records the bridge can prove a request was answered (a captured reply, a reply stored with `chat reply --file`, or a publish into the thread in its publish ledger) but never that it was not, so closed requests are summarised to the target agent instead — per request its thread link or id, admitted time, and why it is unknown, bounded at 50 named plus a count — with publish-answered requests named as answered and the startup backlog marked. The new `channel_id`/`thread_id` fields on closure batch rows are serde-defaulted both ways (the previous build keeps them through its forward-compatibility map, verified against that build). `chat publish` remains the way to answer a request whose window closed. Live since the 2026-11-30 1:44 PM ET bridge refresh: snapshot f2e390415e8f contains a295d6fd and 7b3fce2b (ancestry checked by the lead coordinator). #2568 thread-replies-helper-action remains open for the provider read.
+
+[watermelon-full-preview] closed by mu-chathist.
