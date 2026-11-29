@@ -1,0 +1,39 @@
+---
+title: 'walk-boot-signin-stall: page boot and sign-in under heavy load stall the walks (rule 346)'
+status: open
+priority: 2
+issue_type: bug
+assignee: unassigned
+labels:
+- vibe-talk
+- hot-host
+created_at: 2026-11-29T12:30:00-05:00
+updated_at: 2026-11-29T12:30:00-05:00
+---
+
+# Description
+
+Rule 346: a gating check passes on a host above 75% CPU and waits on events or conditions, not clocks. Two browser walks have stalled at page boot or sign-in under heavy load, before testing anything:
+
+- The sign-in setup times out. `vibe-talk/tests/read_start_follow_browser.py`'s `sign_in` waits for the channel's last row with `page.wait_for_selector(..., timeout=follow.STATE_S * 1000)`. That is a fixed 30 s, under the walks' 120 s hang backstop (`browser_waits.HANG_BACKSTOP_MS`). On 2026-11-29 it timed out before any read in focused runs at CPUQuota 10%: once on main's page (load1 218-225) and once on another tree's (load1 261-247).
+- The page boot stalls. In `#2545`'s owner gate (run f9a3f85c, 2026-11-29, 9:09 AM ET, three gates running), vibe-talk.check.desktop-layout-browser's two-column run (ColumnsApi, desk-1920) never showed the sign-in field `#api-token` in 120 s. The step used 17.8 s of CPU in 133 s and started no test: it was waiting, not starved.
+- The stall did not reproduce in 21 runs of that two-column walk (10 on each of two trees at CPUQuota 25%, plus one unloaded). In every run the page HTML and script were served, there were no page errors, and the sign-in field showed within 5.1 s. A solo rerun of the step passed.
+
+# Design
+
+- Walks wait on events with generous backstops, not short clocks. The page is ready, the sign-in has rendered, the channel's rows are drawn: each is a condition, under the hang backstop. A setup step uses no fixed timeout shorter than `HANG_BACKSTOP_MS`.
+- Find why boot stalls under load: what the page is waiting on when the sign-in never renders (a fetch, the fake server's thread, a font, a worker). On a stall, a walk should report the fake server's request log and the page's events (document and script responses, domcontentloaded, load, page errors), not only a timeout.
+
+# Acceptance Criteria
+
+- No walk's setup (boot, sign-in, first rows) waits on a fixed clock shorter than the hang backstop; each waits on its condition.
+- read_start_follow and desktop_layout pass N of N at CPUQuota 10% (load1 at least 237, recorded) with no setup timeout.
+- The boot stall is either reproduced with its request log and named, or bounded with that evidence.
+
+# Notes
+
+Filed by cl-flaketriage at coordb's request, 2026-11-29. Owner: cl-flaketriage or mu-typingstays when free; unassigned for now.
+
+A probe that runs a walk unchanged and adds the fake server's request log and the page's events, as they happen, was used for `#2545`'s two-column runs. It is a starting point for the report wanted above.
+
+Related: `#2545`, `#2564`, `#2175` (the browser-load family), rule 346.
