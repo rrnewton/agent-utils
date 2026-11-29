@@ -1,6 +1,6 @@
 ---
 title: 'search-bucket-walk-races-server-answer: the search bucket walk expects the loaded-only counts, but the page''s server search can answer mid-walk, adding older hits and shifting the list'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -9,7 +9,8 @@ labels:
 - tests
 - hot-host
 created_at: 2026-11-28T19:17:00-05:00
-updated_at: 2026-11-28T19:17:00-05:00
+updated_at: 2026-11-28T21:41:00-05:00
+closed_at: 2026-11-28T21:41:00-05:00
 ---
 
 # Description
@@ -48,3 +49,15 @@ Filed by `cl-flaketriage` at the coordinator's request (2026-11-28; number pre-a
 Related:
 - #2357: the fake server's answer gate.
 - #2525, #2526: the other test-side page races found the same day.
+
+## Resolution
+
+Fixed in 794b8244 (`vibe-talk/tests/search_bucket_pinned_browser.py`, test-only), gated as 7500f47c: gate 1795917289002750373-b71ef3b4 (full selection), where `vibe-talk.check.search-bucket-pinned-browser` passed.
+- What changed:
+  - The walk waits for the union, 2 in main and 5 in threads, once the page's 400 ms-rested server ask has answered, and judges that.
+  - It waits for a still list before the geometry check, which is now a condition wait.
+  - Every until's bound is the hang backstop.
+  - The docstring's counts follow the fixture.
+- Evidence on main 86b0ebb5's page:
+  - Under a CPU quota of 20 per cent of a CPU: fixed 6/6 passed; main's walk failed 2/2 (16/18 in the classification runs).
+  - Unstarved: 16/16.

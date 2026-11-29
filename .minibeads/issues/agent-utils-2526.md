@@ -1,6 +1,6 @@
 ---
 title: 'read-pause-tap-before-start-follow: the read-pause walks measure the row to tap before the fresh read has started and followed, so a late start moves the row and the tap misses it'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -9,7 +9,8 @@ labels:
 - tests
 - hot-host
 created_at: 2026-11-28T18:37:00-05:00
-updated_at: 2026-11-28T18:37:00-05:00
+updated_at: 2026-11-28T21:41:00-05:00
+closed_at: 2026-11-28T21:41:00-05:00
 ---
 
 # Description
@@ -43,3 +44,12 @@ Filed by `cl-flaketriage` at the coordinator's request (2026-11-28; number pre-a
 Related:
 - #2527: the design question this exposed, routed to the liaison and the owner. A reader who scrolls after pressing Read but before the first sound is pulled back by the start-follow.
 - #2525: screenshot scene 43's landing light; the same gate run.
+
+## Resolution
+
+Fixed in a179109f (`vibe-talk/tests/read_pause_reply_browser.py`, test-only), gated as 7500f47c: gate 1795917289002750373-b71ef3b4 (full selection), where `vibe-talk.check.read-pause-reply-browser` passed (no #2534 signature in that run).
+- What changed: the plain, composer-pause, quote and React walks share `tap_row_body`. It centres the row, waits for the list and the row to stand still (consecutive equal samples, #1512), and taps the body through Playwright, which measures at the tap and checks the point hits it. It then requires the row's read to start (`data-reading`/`data-pending`). The press's own read is left as it was.
+- A first draft that waited for the press's read to start made every run jump from that read to the target, and one normal run then failed the device voice's resume check. It was dropped.
+- Evidence on main 86b0ebb5's page:
+  - Under CPU quotas: fixed 4/4 at 25 per cent and 2/2 at 50 per cent passed; main's walk failed 5 of 7 starved runs with this family, the gate's exact pause-quote-1280 text among them.
+  - Unstarved: 12/12.
