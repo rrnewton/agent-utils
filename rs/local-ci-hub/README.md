@@ -63,7 +63,10 @@ ledger repository named by `--repo`; nothing is fetched.
 `run list` and `run status <run-id>` read retained
 `local-ci-hub/run/v1` handle JSON files from `--runs-dir`
 (default `<state_dir>/runs`). They are read-only and report
-process liveness as `not-evaluated`.
+liveness from lock ownership — `live` while a run's claim or
+life lock is held, `orphaned` for a non-terminal run nobody
+owns, `terminal` for a finished verdict — never from a stored
+pid.
 
 ## Running validations (`run start`)
 
@@ -90,11 +93,23 @@ materialization, a checkout whose HEAD moved, or a deadline
 expiry writes the terminal handle (`refused` / `could-not-run`)
 and NO ledger row. A validator that dirties tracked files writes
 an honest `tree_dirty` row, which can never qualify. Detached
-start, `run stop`, and `run sweep` are a later step and refuse
-by name until they land; until sweep exists, a crash between
-admission and materialization can leave an `admitted` handle
-that nothing counts or retires — step 3's sweep reconciles
-exactly those.
+start and `run stop` are a later step and refuse by name until
+they land.
+
+`run sweep` reconciles retained state after crashes: it
+terminalizes runs nobody owns (a crash between admission and
+materialization leaves exactly such an `admitted` handle) and
+retires their journaled checkouts, oldest debt first. A run
+whose sidecar proves its row was already appended keeps that
+verdict; every other orphan becomes `could-not-run` with no
+ledger row. Checkouts retire only after identity proofs (the
+canonical journaled path, the handle's exact commit, and a
+recorded validator provably dead — identity checks read only
+the recorded pid's own `/proc/<pid>/stat` and the boot id;
+`/proc` is never scanned or enumerated). Sweep is idempotent,
+safe to run concurrently with itself, never deletes handles,
+logs, or results, and `--dry-run` reports the same entries as
+`would-…` while writing nothing.
 
 Every writer-constructed row carries `profile` and
 `selection_mode` at the event top level and inside `legacy_row`,

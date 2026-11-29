@@ -10,7 +10,9 @@
 //! to mean indeterminate or flaky evidence: rerun to localize; it
 //! is neither a pass nor a failure verdict. History and read-only
 //! run listing are S5 step 1; synchronous `run start --wait` is
-//! S5 step 2 (detached start, stop, and sweep arrive in step 3
+//! S5 step 2; `run sweep` (orphan reconciliation and checkout
+//! retirement, with lock-ownership liveness in list/status) is
+//! S5 step 3a (detached start and stop arrive later in step 3
 //! and refuse by name until then, never stubbed).
 
 use clap::{Parser, Subcommand};
@@ -327,6 +329,16 @@ enum RunAction {
         /// Run-handles directory (default: `<state_dir>/runs`).
         #[arg(long)]
         runs_dir: Option<PathBuf>,
+    },
+    /// Sweep retained runs: terminalize orphans nobody owns and
+    /// retire their journaled checkouts, oldest debt first.
+    /// Idempotent and safe to run concurrently with itself;
+    /// never deletes handles, logs, or results. Exit 0 swept,
+    /// 2 usage or cannot read state.
+    Sweep {
+        /// Report what would happen, writing nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -726,11 +738,14 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             no_fetch,
         } => run_start(cli, commit, *wait, run_id, cell, source_repo, *no_fetch),
         RunAction::VerifyFloor { file, source_repo } => run_verify_floor(file, source_repo),
+        RunAction::Sweep { dry_run } => run_sweep(cli, *dry_run),
         RunAction::List { .. } | RunAction::Status { .. } => {}
     }
     let explicit = match action {
         RunAction::List { runs_dir } | RunAction::Status { runs_dir, .. } => runs_dir.clone(),
-        RunAction::Start { .. } | RunAction::VerifyFloor { .. } => unreachable!(),
+        RunAction::Start { .. } | RunAction::VerifyFloor { .. } | RunAction::Sweep { .. } => {
+            unreachable!()
+        }
     };
     let runs_dir = match explicit {
         Some(dir) => dir,
@@ -756,7 +771,7 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
         RunEntry::Handle { file, handle } => serde_json::json!({
             "file": file,
             "handle": handle,
-            "liveness": "not-evaluated",
+            "liveness": local_ci_hub::run_engine::liveness(&runs_dir, handle),
         }),
         RunEntry::Unreadable { file, error } => serde_json::json!({
             "file": file,
@@ -772,14 +787,13 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                         "schema_version": 1,
                         "runs_dir": runs_dir.display().to_string(),
                         "runs": entries.iter().map(entry_json).collect::<Vec<_>>(),
-                        "not_evaluated": ["process-liveness"],
                     })
                 );
             } else {
                 for entry in &entries {
                     match entry {
                         RunEntry::Handle { handle, .. } => println!(
-                            "{} state={} commit={} cell={} started={} outcome={} exit={} cleanup={} liveness=not-evaluated",
+                            "{} state={} commit={} cell={} started={} outcome={} exit={} cleanup={} liveness={}",
                             handle.run_id,
                             serde_json::to_value(handle.state)
                                 .ok()
@@ -794,6 +808,7 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                                 .ok()
                                 .and_then(|v| v.as_str().map(str::to_owned))
                                 .unwrap_or_default(),
+                            local_ci_hub::run_engine::liveness(&runs_dir, handle),
                         ),
                         RunEntry::Unreadable { file, error } => {
                             println!("UNREADABLE {file}: {error}")
@@ -803,7 +818,9 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             }
             std::process::exit(0);
         }
-        RunAction::Start { .. } | RunAction::VerifyFloor { .. } => unreachable!(),
+        RunAction::Start { .. } | RunAction::VerifyFloor { .. } | RunAction::Sweep { .. } => {
+            unreachable!()
+        }
         RunAction::Status { run_id, .. } => {
             let found: Vec<&RunEntry> = entries
                 .iter()
@@ -823,12 +840,11 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                     println!(
                         "{}",
                         serde_json::json!({
-                            "schema_version": 1,
-                            "found": false,
-                            "run_id": run_id,
-                            "duplicate_files": files,
-                            "runs_dir": runs_dir.display().to_string(),
-                            "not_evaluated": ["process-liveness"],
+                        "schema_version": 1,
+                        "found": false,
+                        "run_id": run_id,
+                        "duplicate_files": files,
+                        "runs_dir": runs_dir.display().to_string(),
                         })
                     );
                 } else {
@@ -851,16 +867,15 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                         println!(
                             "{}",
                             serde_json::json!({
-                                "schema_version": 1,
-                                "found": true,
-                                "run": entry_json(entry),
-                                "unreadable": unreadable,
-                                "not_evaluated": ["process-liveness"],
-                            })
+                            "schema_version": 1,
+                            "found": true,
+                            "run": entry_json(entry),
+                            "unreadable": unreadable,
+                                })
                         );
                     } else if let RunEntry::Handle { file, handle } = entry {
                         println!(
-                            "{} state={} commit={} cell={} started={} outcome={} exit={} cleanup={} host-limits={} file={} liveness=not-evaluated",
+                            "{} state={} commit={} cell={} started={} outcome={} exit={} cleanup={} host-limits={} file={} liveness={}",
                             handle.run_id,
                             serde_json::to_value(handle.state)
                                 .ok()
@@ -877,6 +892,7 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                                 .unwrap_or_default(),
                             handle.host_limits_path.as_deref().unwrap_or("-"),
                             file,
+                            local_ci_hub::run_engine::liveness(&runs_dir, handle),
                         );
                         for entry in &entries {
                             if let RunEntry::Unreadable { file, error } = entry {
@@ -896,13 +912,12 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                         println!(
                             "{}",
                             serde_json::json!({
-                                "schema_version": 1,
-                                "found": false,
-                                "run_id": run_id,
-                                "runs_dir": runs_dir.display().to_string(),
-                                "unreadable": unreadable,
-                                "not_evaluated": ["process-liveness"],
-                            })
+                            "schema_version": 1,
+                            "found": false,
+                            "run_id": run_id,
+                            "runs_dir": runs_dir.display().to_string(),
+                            "unreadable": unreadable,
+                                })
                         );
                     } else {
                         eprintln!(
@@ -1604,6 +1619,59 @@ fn run_start(
                 })
             );
             std::process::exit(report.exit_code);
+        }
+        Err(error) => fail(error),
+    }
+}
+
+/// `run sweep`: terminalize orphans and retire journaled
+/// checkout debt (see [`local_ci_hub::run_engine::sweep`]).
+fn run_sweep(cli: &Cli, dry_run: bool) -> ! {
+    let fail = |error: String| -> ! {
+        eprintln!("local-ci-hub: {error}");
+        std::process::exit(2);
+    };
+    let (_deployment, project) = match load_configs(cli) {
+        Ok(pair) => pair,
+        Err(error) => fail(error),
+    };
+    let project = project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")));
+    match local_ci_hub::run_engine::sweep(&project, dry_run) {
+        Ok(report) => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema_version": 1,
+                        "dry_run": report.dry_run,
+                        "scanned": report.scanned,
+                        "live": report.live,
+                        "terminalized": report.terminalized,
+                        "retired": report.retired,
+                        "kept_pending": report.kept_pending,
+                        "skipped": report.skipped,
+                        "entries": report.entries,
+                    })
+                );
+            } else {
+                for entry in &report.entries {
+                    println!(
+                        "{} sweep={} reason={}",
+                        entry.run_id, entry.action, entry.reason
+                    );
+                }
+                println!(
+                    "sweep dry-run={} scanned={} live={} terminalized={} retired={} kept-pending={} skipped={}",
+                    report.dry_run,
+                    report.scanned,
+                    report.live,
+                    report.terminalized,
+                    report.retired,
+                    report.kept_pending,
+                    report.skipped,
+                );
+            }
+            std::process::exit(0);
         }
         Err(error) => fail(error),
     }

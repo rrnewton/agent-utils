@@ -387,7 +387,8 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
     );
 
     // run list/status: newest first, unreadable kept visible,
-    // liveness explicitly not evaluated.
+    // liveness from lock ownership (running with no lock held
+    // is orphaned; a passed handle is terminal).
     let runs = runs_dir.to_string_lossy().into_owned();
     let out = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
         .args(["run", "list", "--runs-dir", &runs])
@@ -409,7 +410,8 @@ fn history_and_run_verbs_are_read_only_with_named_exits() {
         text.contains("UNREADABLE fifo.json: not a regular file"),
         "{text}"
     );
-    assert!(text.contains("liveness=not-evaluated"), "{text}");
+    assert!(text.contains("liveness=orphaned"), "{text}");
+    assert!(text.contains("liveness=terminal"), "{text}");
 
     let out = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"))
         .args(["--json", "run", "status", "run-new", "--runs-dir", &runs])

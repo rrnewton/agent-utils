@@ -857,3 +857,207 @@ fn rev_syntax_branch_and_dotted_run_id_refuse() {
     assert!(shard_lines(&fx).is_empty());
     let _ = std::fs::remove_dir_all(&fx.base);
 }
+
+/// Write one retained handle file directly (a crash fixture:
+/// state as a killed engine would have left it).
+fn write_handle_file(fx: &Fixture, run_id: &str, state: &str, cleanup: &str) {
+    let runs = fx.state.join("runs");
+    std::fs::create_dir_all(&runs).expect("runs dir");
+    std::fs::write(
+        runs.join(format!("{run_id}.json")),
+        format!(
+            "{{\"schema\":\"local-ci-hub/run/v1\",\"run_id\":\"{run_id}\",\"commit\":\"{}\",\"cell\":\"\",\"state\":\"{state}\",\"cleanup\":\"{cleanup}\",\"outcome\":null,\"exit_code\":null,\"started_at\":\"2026-11-01T00:00:00Z\",\"host_limits_path\":null}}",
+            fx.c2
+        ),
+    )
+    .expect("handle file");
+}
+
+fn write_sidecar_file(fx: &Fixture, run_id: &str, phase: &str, extra: &str) {
+    let engine = fx.state.join("runs-engine");
+    std::fs::create_dir_all(&engine).expect("engine dir");
+    let checkout = fx.state.join("run-checkouts").join(run_id);
+    std::fs::write(
+        engine.join(format!("{run_id}.json")),
+        format!(
+            "{{\"schema\":\"local-ci-hub/run-engine/v1\",\"run_id\":\"{run_id}\",\"phase\":\"{phase}\",\"commit\":\"{}\",\"checkout\":\"{}\",\"materialization\":{{\"kind\":\"linked-worktree\",\"source_repo\":\"{}\"}}{extra}}}",
+            fx.c2,
+            checkout.display(),
+            fx.src.display()
+        ),
+    )
+    .expect("sidecar file");
+}
+
+fn make_checkout(fx: &Fixture, run_id: &str) {
+    let checkout = fx.state.join("run-checkouts").join(run_id);
+    std::fs::create_dir_all(fx.state.join("run-checkouts")).expect("checkouts dir");
+    git(
+        &fx.src,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            checkout.to_str().expect("utf8"),
+            &fx.c2,
+        ],
+    );
+}
+
+#[test]
+fn sweep_reconciles_crash_fixtures_and_is_idempotent() {
+    use fs2::FileExt;
+    let fx = fixture("sweep");
+    // Crash fixtures, oldest first: admitted-only, materializing
+    // with a checkout, running whose validator exited unrecorded,
+    // recording after its row was appended, terminal with debt.
+    write_handle_file(&fx, "run-orphan-admitted", "admitted", "done");
+    write_handle_file(&fx, "run-orphan-materializing", "materializing", "pending");
+    write_sidecar_file(&fx, "run-orphan-materializing", "materializing", "");
+    make_checkout(&fx, "run-orphan-materializing");
+    write_handle_file(&fx, "run-orphan-running", "running", "pending");
+    write_sidecar_file(&fx, "run-orphan-running", "validator-exited", "");
+    make_checkout(&fx, "run-orphan-running");
+    write_handle_file(&fx, "run-orphan-recording", "recording", "pending");
+    write_sidecar_file(
+        &fx,
+        "run-orphan-recording",
+        "row-appended",
+        ",\"passed\":true,\"validator_exit_code\":0",
+    );
+    make_checkout(&fx, "run-orphan-recording");
+    write_handle_file(&fx, "run-terminal-debt", "passed", "pending");
+    write_sidecar_file(&fx, "run-terminal-debt", "row-appended", "");
+    make_checkout(&fx, "run-terminal-debt");
+    // Live runs sweep must never touch: one owned by its life
+    // lock, one still in the claim window before any life lock.
+    write_handle_file(&fx, "run-live", "running", "pending");
+    write_sidecar_file(&fx, "run-live", "validator-running", "");
+    make_checkout(&fx, "run-live");
+    let engine = fx.state.join("runs-engine");
+    let life = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(engine.join("run-live.lock"))
+        .expect("life lock file");
+    life.lock_exclusive().expect("hold life lock");
+    write_handle_file(&fx, "run-claimed", "admitted", "done");
+    let claim = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(engine.join("run-claimed.claim.lock"))
+        .expect("claim lock file");
+    claim.lock_exclusive().expect("hold claim lock");
+
+    // Status evaluates liveness from lock ownership.
+    let out = hub(&fx, "pass", &["run", "status", "run-live"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stdout(&out).contains("liveness=live"), "{}", stdout(&out));
+    let out = hub(&fx, "pass", &["run", "status", "run-orphan-admitted"]);
+    assert!(
+        stdout(&out).contains("liveness=orphaned"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Dry run writes nothing.
+    let before = handle_text(&fx, "run-orphan-admitted");
+    let out = hub(&fx, "pass", &["run", "sweep", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("would-terminalized-orphan"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(handle_text(&fx, "run-orphan-admitted"), before);
+    assert!(fx
+        .state
+        .join("run-checkouts/run-orphan-materializing")
+        .exists());
+
+    // The real pass.
+    let out = hub(&fx, "pass", &["run", "sweep"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(handle_text(&fx, "run-orphan-admitted").contains("\"could-not-run\""));
+    assert!(handle_text(&fx, "run-orphan-materializing").contains("\"could-not-run\""));
+    assert!(handle_text(&fx, "run-orphan-running").contains("\"could-not-run\""));
+    let recording = handle_text(&fx, "run-orphan-recording");
+    assert!(recording.contains("\"passed\""), "{recording}");
+    assert!(recording.contains("\"pass\""), "{recording}");
+    assert!(handle_text(&fx, "run-live").contains("\"running\""));
+    assert!(handle_text(&fx, "run-claimed").contains("\"admitted\""));
+    for retired in [
+        "run-orphan-materializing",
+        "run-orphan-running",
+        "run-orphan-recording",
+        "run-terminal-debt",
+    ] {
+        assert!(
+            !fx.state.join("run-checkouts").join(retired).exists(),
+            "{retired} checkout retired"
+        );
+        assert!(
+            handle_text(&fx, retired).contains("\"done\""),
+            "{retired} cleanup done"
+        );
+    }
+    assert!(fx.state.join("run-checkouts/run-live").exists());
+    // Handles, sidecars, and results are never deleted.
+    for kept in [
+        "run-orphan-admitted",
+        "run-orphan-materializing",
+        "run-live",
+        "run-claimed",
+    ] {
+        assert!(fx.state.join("runs").join(format!("{kept}.json")).exists());
+    }
+
+    // Idempotent: a second pass terminalizes nothing new.
+    let out = hub(&fx, "pass", &["run", "sweep"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stdout(&out).contains("terminalized=0"), "{}", stdout(&out));
+    drop(life);
+    drop(claim);
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn sweep_concurrent_with_itself_terminalizes_once() {
+    let fx = fixture("sweepconc");
+    write_handle_file(&fx, "run-orphan", "admitted", "done");
+    let run_one = |fx: &Fixture| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
+        local_ci_hub::store::clear_git_env(&mut command);
+        command
+            .arg("--config")
+            .arg(&fx.config)
+            .arg("--repo")
+            .arg(&fx.ledger)
+            .args(["run", "sweep"])
+            .current_dir(&fx.src)
+            .output()
+            .expect("sweep runs")
+    };
+    let fx2 = Fixture {
+        base: fx.base.clone(),
+        src: fx.src.clone(),
+        ledger: fx.ledger.clone(),
+        state: fx.state.clone(),
+        config: fx.config.clone(),
+        c1: fx.c1.clone(),
+        c2: fx.c2.clone(),
+    };
+    let other = std::thread::spawn(move || run_one(&fx2));
+    let mine = run_one(&fx);
+    let theirs = other.join().expect("concurrent sweep thread");
+    assert_eq!(mine.status.code(), Some(0), "{}", stdout(&mine));
+    assert_eq!(theirs.status.code(), Some(0), "{}", stdout(&theirs));
+    assert!(handle_text(&fx, "run-orphan").contains("\"could-not-run\""));
+    let out = hub(&fx, "pass", &["run", "sweep"]);
+    assert!(stdout(&out).contains("terminalized=0"), "{}", stdout(&out));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
