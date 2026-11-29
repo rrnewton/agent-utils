@@ -7,7 +7,8 @@ page script is served with the control bar's start act rewritten to throw. At 39
 in light and dark:
 
 - the sign-in screen still comes up;
-- the page's error panel, in its flow above the screens and never over the sign-in, says once
+- the page's error panel, in its flow above the screens and never over the sign-in, and on a phone 16 px from
+  each side (R10), says once
   "Couldn't start the control bar; the rest of the page works.";
 - past the panel's 12 s self-clear time the sentence still stands and the sign-in field has not moved (0.5 px),
   and x takes it away (a boot failure stays until the reader dismisses it, the liaison's 1286);
@@ -94,6 +95,13 @@ def walk(chromium: BrowserType, label: str, width: int, height: int, touch: bool
                   f"{case}: the error panel stands over the sign-in screen: {boxes}")
             if shots is not None:
                 page.screenshot(path=str(shots / f"{case}-start-failed.png"))
+            if touch:
+                # R10 (docs/ui-rules.md): the phone's 16 px side margins, the panel's edges with the page's column.
+                edges = page.evaluate("() => { const r = document.getElementById('error-wrap').getBoundingClientRect();"
+                                      " return { left: r.left, right: window.innerWidth - r.right }; }")
+                check(abs(float(edges["left"]) - 16) <= 0.5 and abs(float(edges["right"]) - 16) <= 0.5,
+                      f"{case}: the error panel stands {edges['left']:.1f} px and {edges['right']:.1f} px from the screen's "
+                      "sides, not the phone's 16 px margin (R10)")
             # The liaison's 1286: a boot failure stays until x, so the sign-in field never moves on its own while a
             # token is typed. Past the panel's 12 s self-clear by the page's own clock: a timer armed now, after the
             # panel's, can fire only after it.
