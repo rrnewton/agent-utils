@@ -1,0 +1,19 @@
+steps:
+  # `#2576 settings-sync-stale-echo`: a setting moved back while its push is on the wire stands against that push's
+  # answer and its stream frame. Two levers in the page make the order certain (the settings pass every 100 ms; the
+  # push of the OFF held until the reader turns the cloud voice back on); the real server, a local fake upstream.
+  - group: check
+    job: settings-echo-browser
+    desc: the audio source turned off and on again while the push of the off is on the wire stays on, against that push's answer and its stream frame (the latest local choice wins over an older echo), on the real server at a desk and a phone in current Chromium (#2576)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/settings_echo_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 30
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1879048192

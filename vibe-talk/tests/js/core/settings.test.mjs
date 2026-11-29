@@ -467,3 +467,358 @@ test("`#2155 vibe-talk-theme-settings-pane`: groups cover every token once, Extr
   assert.equal(themeConfigOf("not json").mode, "default");
   assert.equal(themeConfigOf(null).mode, "default");
 });
+
+test("`#2576 settings-sync-stale-echo`: a choice moved back while its push is in flight stands against that push's answer and its late frame: the latest local choice wins over an older echo", async () => {
+  // The Discuss walk's "the cloud read prepared []" (#2175): the reader turned the cloud voice off, a sync pass pushed
+  // "device", the reader turned it back on, and the push's answer arrived after: local "agent" equalled the value agreed
+  // before the push, so it read as nothing pending, and the stale "device" was applied over the reader's newer choice.
+  const KEY = "vibe-talk.voice.read-audio-source";
+  const kept = new Map([[KEY, "agent"]]);
+  const storage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
+  let held = [{ key: KEY, value: "agent", updated_ms: 7 }];
+  let stamp = 7;
+  let holdNext = false;
+  let release = null;
+  const puts = [];
+  const applied = [];
+  const sync = SETTINGS.createSettingsSync({
+    storage,
+    clock: { setTimeout: () => {}, clearTimeout: () => {} },
+    decoded: async (type, path, options) => {
+      if (options?.method === "PUT") {
+        puts.push(options.body.set.map((entry) => entry.value));
+        for (const entry of [...options.body.seed, ...options.body.set]) {
+          stamp += 1;
+          held = held.filter((h) => h.key !== entry.key).concat([{ ...entry, updated_ms: stamp }]);
+        }
+        const answer = { settings: held.map((h) => ({ ...h })) };
+        if (holdNext) {
+          holdNext = false;
+          await new Promise((done) => { release = done; });
+        }
+        return answer;
+      }
+      return { settings: held.map((h) => ({ ...h })) };
+    },
+    token: () => "tok",
+    tokenScope: () => "write",
+    apply: (key) => applied.push([key, kept.get(key) ?? null]),
+    status: () => {},
+    landed: () => {},
+  });
+  sync.forget();
+  sync.start();
+  sync.setSupported(true);
+  await sync.syncOnce();
+  assert.deepStrictEqual(sync.agreed(KEY), { value: "agent", updatedMs: 7 }, "the first read did not agree the server's value");
+  // The reader turns the cloud voice off; the pass pushes "device", and its answer is held.
+  kept.set(KEY, "device");
+  holdNext = true;
+  const pass = sync.syncOnce();
+  for (let i = 0; i < 20 && release === null; i += 1) await Promise.resolve();
+  assert.notEqual(release, null, "the push of the reader's choice never went out");
+  assert.deepStrictEqual(puts.at(-1), ["device"]);
+  // ...and turns it back on while that push is in flight. Then its answer lands, and its frame after it.
+  kept.set(KEY, "agent");
+  release();
+  await pass;
+  assert.equal(kept.get(KEY), "agent", "the answer to an older push overwrote the reader's newer choice");
+  sync.onFrame({ data: JSON.stringify({ settings: [{ key: KEY, value: "device", updated_ms: stamp }] }) });
+  assert.equal(kept.get(KEY), "agent", "the older push's late frame overwrote the reader's newer choice");
+  assert.deepStrictEqual(applied.filter(([key]) => key === KEY), [], "the stale value was applied to the page");
+  // The newer choice is pushed on the next pass, and the server ends on it.
+  await sync.syncOnce();
+  assert.deepStrictEqual(puts.at(-1), ["agent"], "the reader's newer choice was not pushed after the stale answer");
+  assert.equal(held.find((h) => h.key === KEY).value, "agent");
+});
+
+/**
+ * `#2576 settings-sync-stale-echo`: a server that stamps writes in arrival order and streams every change to every
+ * tab, and tabs on it, each with its own replica. A PUT is taken by the server when sent; its answer (the whole
+ * document as the write left it) can be held, and each tab's frames wait until the test delivers them, so a case
+ * can put the answers and frames in any order the wire allows.
+ */
+function settingsWorld() {
+  const server = new Map();
+  let stamp = 100;
+  const tabs = [];
+  const flush = () => new Promise((done) => setImmediate(done));
+  const doc = () => ({ settings: [...server].map(([key, held]) => ({ key, value: held.value, updated_ms: held.updated_ms })) });
+  function write(key, value) {
+    stamp += 1;
+    server.set(key, { value, updated_ms: stamp });
+    return { key, value, updated_ms: stamp };
+  }
+  function tab(name, initial) {
+    const kept = new Map(initial);
+    const storage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
+    const answers = [];
+    const frames = [];
+    const puts = [];
+    const applied = [];
+    let holdNext = false;
+    const sync = SETTINGS.createSettingsSync({
+      storage,
+      clock: { setTimeout: () => {}, clearTimeout: () => {} },
+      decoded: async (type, path, options) => {
+        if (options?.method !== "PUT") return doc();
+        puts.push(options.body.set.map((entry) => [entry.key, entry.value]));
+        const changed = [];
+        for (const entry of options.body.seed) if (!server.has(entry.key)) changed.push(write(entry.key, entry.value));
+        for (const entry of options.body.set) changed.push(write(entry.key, entry.value));
+        const answer = doc();
+        if (changed.length > 0) for (const other of tabs) other.frames.push({ data: JSON.stringify({ settings: changed }) });
+        if (!holdNext) return answer;
+        holdNext = false;
+        return new Promise((done) => answers.push(() => done(answer)));
+      },
+      token: () => "tok",
+      tokenScope: () => "write",
+      apply: (key) => applied.push([key, kept.get(key) ?? null]),
+      status: () => {},
+      landed: () => {},
+    });
+    const self = {
+      name, kept, sync, puts, applied, frames,
+      /** Begin a pass; with `held`, its PUT's answer waits for `answer()`. Resolves once the pass has gone as far as it can. */
+      async pass(held = false) {
+        holdNext = held;
+        const running = sync.syncOnce();
+        await flush();
+        return running;
+      },
+      async answer() {
+        assert.ok(answers.length > 0, `${name}: no answer is held`);
+        answers.shift()();
+        await flush();
+      },
+      deliver(count = frames.length) {
+        for (let i = 0; i < count; i += 1) sync.onFrame(frames.shift());
+      },
+    };
+    tabs.push(self);
+    return self;
+  }
+  return { server, write, tab, flush, tabs };
+}
+
+/** The cases of `#2576`'s table, each run once per synced key: `(world, key, A, B, C)`; each returns what must stand. */
+const STALE_ECHO_CASES = {
+  async "A -> B -> A with B in flight, its answer before its frame"(world, key, A, B) {
+    const [tab] = world.tabs;
+    tab.kept.set(key, B);
+    const pass = tab.pass(true);
+    await world.flush();
+    tab.kept.set(key, A);
+    await tab.answer();
+    await pass;
+    assert.equal(tab.kept.get(key), A, "the answer to the older push overwrote the newer choice");
+    tab.deliver();
+    assert.equal(tab.kept.get(key), A, "the older push's frame overwrote the newer choice");
+    return A;
+  },
+  async "A -> B -> A with B in flight, its frame before its answer"(world, key, A, B) {
+    const [tab] = world.tabs;
+    tab.kept.set(key, B);
+    const pass = tab.pass(true);
+    await world.flush();
+    tab.kept.set(key, A);
+    tab.deliver();
+    assert.equal(tab.kept.get(key), A, "the older push's frame overwrote the newer choice");
+    await tab.answer();
+    await pass;
+    assert.equal(tab.kept.get(key), A, "the answer to the older push overwrote the newer choice");
+    return A;
+  },
+  async "A -> B -> C with B in flight, answered in order"(world, key, A, B, C) {
+    const [tab] = world.tabs;
+    tab.kept.set(key, B);
+    const pass = tab.pass(true);
+    await world.flush();
+    tab.kept.set(key, C);
+    await tab.answer();
+    await pass;
+    tab.deliver();
+    assert.equal(tab.kept.get(key), C, "B's answer or frame overwrote the newer C");
+    await tab.pass();
+    tab.deliver();
+    assert.equal(tab.kept.get(key), C, "C's own answer or frame moved it");
+    return C;
+  },
+  async "A -> B -> C with B in flight, C answered before B's late frame"(world, key, A, B, C) {
+    const [tab] = world.tabs;
+    tab.kept.set(key, B);
+    const pass = tab.pass(true);
+    await world.flush();
+    tab.kept.set(key, C);
+    await tab.answer();
+    await pass;
+    await tab.pass();
+    assert.deepStrictEqual(tab.puts.at(-1), [[key, C]], "the next pass did not push C");
+    assert.equal(tab.kept.get(key), C, "C's answer moved it");
+    tab.deliver();
+    assert.equal(tab.kept.get(key), C, "B's late frame, after C's answer, overwrote C");
+    return C;
+  },
+  async "a frame carrying the value agreed before the push, met during the push"(world, key, A, B) {
+    const [tab] = world.tabs;
+    const before = tab.sync.agreed(key);
+    tab.kept.set(key, B);
+    const pass = tab.pass(true);
+    await world.flush();
+    tab.frames.unshift({ data: JSON.stringify({ settings: [{ key, value: before.value, updated_ms: before.updatedMs }] }) });
+    tab.deliver(1);
+    assert.equal(tab.kept.get(key), B, "a frame of the old value overwrote the change on its way");
+    await tab.answer();
+    await pass;
+    tab.deliver();
+    assert.equal(tab.kept.get(key), B, "the push's own answer or frame moved it");
+    return B;
+  },
+  async "two tabs: the other tab's newer change, met in a frame after our own echo during our push, wins at once"(world, key, A, B, C) {
+    const [mine, other] = world.tabs;
+    mine.kept.set(key, B);
+    const pass = mine.pass(true);
+    await world.flush();
+    other.deliver();
+    other.kept.set(key, C);
+    await other.pass();
+    mine.deliver();
+    assert.equal(mine.kept.get(key), C, "the newer change after our echo was held back");
+    await mine.answer();
+    await pass;
+    assert.equal(mine.kept.get(key), C, "our older answer overwrote the other tab's newer change");
+    return C;
+  },
+  async "two tabs: the other tab's newer change, met in a frame during our push with our echo missed, wins once our push is answered"(world, key, A, B, C) {
+    // A stream that subscribed after our write, or lagged past it, carries the other tab's change and not our echo.
+    const [mine, other] = world.tabs;
+    mine.kept.set(key, B);
+    const pass = mine.pass(true);
+    await world.flush();
+    other.deliver();
+    other.kept.set(key, C);
+    await other.pass();
+    mine.frames.shift();
+    mine.deliver();
+    assert.equal(mine.kept.get(key), B, "a frame applied over our push before its answer said where it stood");
+    await mine.answer();
+    await pass;
+    assert.equal(mine.kept.get(key), C, "our answer did not let the other tab's newer change in");
+    return C;
+  },
+  async "two tabs: the other tab's newer change, met on one stream before our echo on the other, wins once our push is answered"(world, key, A, B, C) {
+    // Both live streams carry settings frames, each in order, but nothing orders one stream against the other.
+    const [mine, other] = world.tabs;
+    mine.kept.set(key, B);
+    const pass = mine.pass(true);
+    await world.flush();
+    other.deliver();
+    other.kept.set(key, C);
+    await other.pass();
+    mine.frames.reverse();
+    mine.deliver();
+    assert.equal(mine.kept.get(key), B, "a frame applied over our push before its answer said where it stood");
+    await mine.answer();
+    await pass;
+    assert.equal(mine.kept.get(key), C, "our answer did not let the other tab's newer change in");
+    return C;
+  },
+  async "two tabs: the other tab's change, taken before our push, loses to it"(world, key, A, B, C) {
+    const [mine, other] = world.tabs;
+    other.kept.set(key, C);
+    await other.pass();
+    mine.kept.set(key, B);
+    const pass = mine.pass(true);
+    await world.flush();
+    mine.deliver();
+    assert.equal(mine.kept.get(key), B, "the older change from the other tab overwrote ours on its way");
+    await mine.answer();
+    await pass;
+    assert.equal(mine.kept.get(key), B, "the answer gave our value up to an older one");
+    return B;
+  },
+  async "two tabs: the other tab's newer change, met after our push is answered, wins"(world, key, A, B, C) {
+    const [mine, other] = world.tabs;
+    mine.kept.set(key, B);
+    const pass = mine.pass(true);
+    await world.flush();
+    other.deliver();
+    other.kept.set(key, C);
+    await other.pass();
+    await mine.answer();
+    await pass;
+    mine.deliver();
+    assert.equal(mine.kept.get(key), C, "the other tab's newer change was not applied");
+    return C;
+  },
+};
+
+test("`#2576 settings-sync-stale-echo`: for every synced key, the latest choice wins over an older echo, whatever the order of answers and frames, and nothing is left pending", async (t) => {
+  for (const [name, run] of Object.entries(STALE_ECHO_CASES)) {
+    await t.test(name, async () => {
+      const failed = [];
+      for (const key of SETTINGS.SYNCED_SETTING_KEYS) {
+        const [A, B, C] = ["a", "b", "c"].map((letter) => `${letter}:${key}`);
+        try {
+          const world = settingsWorld();
+          world.write(key, A);
+          const tabs = [world.tab("mine", [[key, A]]), world.tab("other", [[key, A]])];
+          for (const tab of tabs) {
+            tab.sync.forget();
+            tab.sync.start();
+            tab.sync.setSupported(true);
+            await tab.pass();
+            assert.deepStrictEqual(tab.puts, [], `${tab.name}: the first read pushed`);
+            assert.equal(tab.sync.agreed(key)?.value, A, `${tab.name}: the first read did not agree`);
+          }
+          const wins = await run(world, key, A, B, C);
+          // Quiet the wire: every tab passes and takes its frames until no pass pushes anything.
+          for (let round = 0; round < 4; round += 1) for (const tab of tabs) { await tab.pass(); tab.deliver(); }
+          const held = world.server.get(key)?.value;
+          assert.equal(held, wins, `the server ends at ${held}, not ${wins}`);
+          for (const tab of tabs) {
+            // No stuck pending: the replica, the archive and the server agree, and a pass has nothing to push.
+            assert.equal(tab.kept.get(key), held, `${tab.name}: ends at ${tab.kept.get(key)}, the server at ${held}`);
+            assert.equal(tab.sync.agreed(key)?.value, held, `${tab.name}: the archive ends at ${tab.sync.agreed(key)?.value}`);
+            const pushes = tab.puts.length;
+            await tab.pass();
+            assert.equal(tab.puts.length, pushes, `${tab.name}: a quiet pass still pushed ${JSON.stringify(tab.puts.at(-1))}`);
+            assert.ok(tab.applied.every(([k, value]) => k !== key || value !== null), `${tab.name}: a value was dropped`);
+          }
+        } catch (error) {
+          failed.push(`${key}: ${error.message.split("\n")[0]}`);
+        }
+      }
+      assert.deepStrictEqual(failed, [], `${failed.length} of ${SETTINGS.SYNCED_SETTING_KEYS.length} keys:\n${failed.slice(0, 3).join("\n")}`);
+    });
+  }
+});
+
+test("`#2576 settings-sync-stale-echo`: for every synced key, a seed another device beat this one to replaces the local copy it outraced, and is not pushed over", async () => {
+  const failed = [];
+  for (const key of SETTINGS.SYNCED_SETTING_KEYS) {
+    const [A, C] = ["a", "c"].map((letter) => `${letter}:${key}`);
+    try {
+      const world = settingsWorld();
+      const mine = world.tab("mine", [[key, A]]);
+      mine.sync.forget();
+      mine.sync.start();
+      mine.sync.setSupported(true);
+      // The first read finds nothing held; another device's choice lands before this one's seed does.
+      const read = mine.sync.syncOnce();
+      world.write(key, C);
+      await read;
+      await world.flush();
+      assert.equal(world.server.get(key)?.value, C, "the seed moved the other device's choice");
+      assert.equal(mine.kept.get(key), C, `the local copy ${mine.kept.get(key)} stood against the other device's choice`);
+      const pushes = mine.puts.length;
+      await mine.pass();
+      assert.equal(mine.puts.length, pushes, `the next pass pushed ${JSON.stringify(mine.puts.at(-1))} over it`);
+      assert.equal(world.server.get(key)?.value, C, "the other device's choice was overwritten");
+    } catch (error) {
+      failed.push(`${key}: ${error.message.split("\n")[0]}`);
+    }
+  }
+  assert.deepStrictEqual(failed, [], `${failed.length} of ${SETTINGS.SYNCED_SETTING_KEYS.length} keys:\n${failed.slice(0, 3).join("\n")}`);
+});
