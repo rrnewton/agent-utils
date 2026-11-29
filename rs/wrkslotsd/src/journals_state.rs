@@ -609,6 +609,18 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// Epoch seconds for a `YYYY-MM-DDTHH:MM:SSZ` journal timestamp.
+fn parse_journal_timestamp(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 || bytes[10] != b'T' {
+        return None;
+    }
+    let number =
+        |start: usize, len: usize| -> Option<i64> { value.get(start..start + len)?.parse().ok() };
+    let days = days_from_civil(number(0, 4)?, number(5, 2)? as u32, number(8, 2)? as u32);
+    Some(days * 86_400 + number(11, 2)? * 3600 + number(14, 2)? * 60 + number(17, 2)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{failed_create_cleanup_command, verified_failed_create_slot};
@@ -650,16 +662,4 @@ mod tests {
             "wrkslots recover --coordinator-pid PID --slot badslot --abort-create"
         );
     }
-}
-
-/// Epoch seconds for a `YYYY-MM-DDTHH:MM:SSZ` journal timestamp.
-fn parse_journal_timestamp(value: &str) -> Option<i64> {
-    let bytes = value.as_bytes();
-    if bytes.len() < 20 || bytes[10] != b'T' {
-        return None;
-    }
-    let number =
-        |start: usize, len: usize| -> Option<i64> { value.get(start..start + len)?.parse().ok() };
-    let days = days_from_civil(number(0, 4)?, number(5, 2)? as u32, number(8, 2)? as u32);
-    Some(days * 86_400 + number(11, 2)? * 3600 + number(14, 2)? * 60 + number(17, 2)?)
 }
