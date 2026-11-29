@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-chip-strip-short-card-straddle: on desktop the selection chip strip of a short non-folded card straddles its bottom border and covers the next card header'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: unassigned
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-28T14:48:00-05:00
-updated_at: 2026-11-29T00:21:00-05:00
+updated_at: 2026-11-29T08:29:00-05:00
+closed_at: 2026-11-29T08:29:00-05:00
 ---
 
 # Description
@@ -40,3 +41,5 @@ Not known yet: whether this happens only for a short card (one whose height leav
 # Notes
 
 Owner-UI candidate (owner rule 286 fast-track if the owner takes it). Found in the post-#2187 scene-92 re-shoot by the #2203 lane on 2026-11-28; that lane did not reopen #2187 (closed) and left filing to the lead coordinator. Related: #2187 (one-row chip bar clear of the handles), #2203 (folded card preview clamp), #2220 (rigid chip-group container), #2195 (WTF? chip lifecycle).
+
+Closed: the wrong-recipient tap hazard is fixed and landed as 26eb1b25 on main (drawSelectionChip in vibe-talk/web/src/view/channel/quoting.ts refuses any place that would stand over a control of another card: above the words, or inside the selected card where above would cover the previous card; hit-test #2495 in vibe-talk/tests/js/page/replies.mjs, elementFromPoint probe 0 covered in 36 desk/phone cases against 20 on main). Deployed 26eb1b25 on 11-29 (deploy-history 8:13 AM ET, 15-minute watch clean, fix strings present in the release bundle).
