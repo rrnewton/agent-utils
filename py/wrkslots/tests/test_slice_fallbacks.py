@@ -142,6 +142,10 @@ def test_teardown_empty_slice_does_not_excuse_a_live_holder(
 
 
 @pytest.mark.ordinary_environment(reason="teardown falls back to a root-owned sudo and host scopes (#2065)")
+@pytest.mark.load_quarantine(
+    issue="#2499",
+    reason="#2499: disabled from gating under rule 346 until it is condition-based; the read-only census refuses at its 120 s operation-wide wall-clock bound under host load",
+)
 def test_sealed_remove_completes_through_the_teardown_closure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

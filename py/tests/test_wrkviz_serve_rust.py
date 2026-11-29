@@ -236,6 +236,10 @@ def _serve(command: list[str], archive_dir: Path) -> tuple[str, list[Observed], 
     return banner, observed, log
 
 
+@pytest.mark.load_quarantine(
+    issue="#1252",
+    reason="#1252: disabled from gating under rule 346 until it is condition-based; the 15 s server-banner wall-clock budget runs out under host load",
+)
 def test_serve_matches_python(archive: Path, rust_wrkviz: Path) -> None:
     py_banner, py_observed, py_log = _serve(
         [sys.executable, str(PYTHON_WRKVIZ)], archive)
@@ -339,6 +343,10 @@ def _raw_serve(command: list[str], archive_dir: Path) -> list[bytes]:
     ]
 
 
+@pytest.mark.load_quarantine(
+    issue="#1252",
+    reason="#1252: disabled from gating under rule 346 until it is condition-based; the 15 s server-banner wall-clock budget runs out under host load",
+)
 def test_serve_raw_requests_match_python(archive: Path, rust_wrkviz: Path) -> None:
     oracle = _raw_serve([sys.executable, str(PYTHON_WRKVIZ)], archive)
     result = _raw_serve([str(rust_wrkviz)], archive)

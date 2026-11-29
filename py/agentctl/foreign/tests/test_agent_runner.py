@@ -935,6 +935,10 @@ def test_harness_that_left_its_session_is_refused(fake_runner_state: Path) -> No
         stranger.wait(timeout=5)
 
 
+@pytest.mark.load_quarantine(
+    issue="#2539",
+    reason="#2539: disabled from gating under rule 346 until it is condition-based; a fixed 5 s communicate() after the finish marker timed out under host load",
+)
 def test_stop_marker_preserves_active_turn_grace_period(fake_runner_state: Path) -> None:
     rec = _install_agy_agent(fake_runner_state, "grace")
     with lib.registry_lock() as agents:

@@ -8,7 +8,7 @@ labels:
 - wrkviz
 - test-robustness
 created_at: 2026-11-10T22:46:59+00:00
-updated_at: 2026-11-10T22:46:59+00:00
+updated_at: 2026-11-29T02:47:00+00:00
 ---
 
 # Description
@@ -35,3 +35,9 @@ updated_at: 2026-11-10T22:46:59+00:00
 
 Filed by the test-robustness audit lane (mu-testaudit). Related: #1250 vibe-talk-timing-robust (same disable mechanism), #1249 cross-differentials-robust.
 - Audit candidate (coordb): `python.wrkviz` shard-0 `test_serve_matches_python` / `test_serve_raw_requests_match_python` fail under load with "server banner did not arrive within 15.0s", a wall-clock startup budget (ac-mqclose gates). Make it wait on readiness with a generous timeout, or quarantine with an issue.
+
+## Serve differentials disabled from gating, 2026-11-28 (cl-rule346)
+
+`py/tests/test_wrkviz_serve_rust.py::test_serve_matches_python` and `::test_serve_raw_requests_match_python` failed in the nightly main-tip gate on main 0dbaf822 (gate run 1795917684887229014-fc661bfe, steps `python.wrkviz.shard-2` and `python.wrkviz.shard-0`). Both failed with "AssertionError: server banner did not arrive within 15.0s; stderr so far: ''", while starting the Python oracle server. Under owner rule 346 both functions are now disabled from gating with `@pytest.mark.load_quarantine(issue="#1252", ...)`, the two functions only, not the file or the shards, until they are condition-based. They still run with `AGENTCTL_INCLUDE_QUARANTINED=1` or `-m load_quarantine`.
+
+The condition-based replacement, needed before the markers come off: `_RunningServer._read_banner` waits on the condition, which is the banner line arriving on stdout or the child exiting (report its exit status and stderr). The wait has only a generous hang backstop (minutes, not `_BANNER_TIMEOUT_S = 15.0`) and no fixed wall budget. `test_serve_banner_timeout_kills_child` keeps proving that the backstop kills the child, with its own short `timeout_s`. The markers are removed in the same change, and both cases must pass in their shards at load1 >= 237.
