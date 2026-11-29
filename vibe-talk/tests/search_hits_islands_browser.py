@@ -55,6 +55,9 @@ directly on a shown held row. Then:
     read mid-thread; the seams still stand (the view's own oldest row decides what is far, not the
     channel store's); a click chooses a far card on the left and the clear keeps it; every row of the
     thread on screen mid-thread before the search stands where it stood after the clear;
+  * filterwalk (`#2557 filter-walk-past-far-cards`): grow a far hit under Mine, press the island's
+    seam line twice, then Theirs, then Everyone: no plain older page is read while far cards stand,
+    the list stays in time order, and every found message keeps a card or a row;
   * in every scene nothing sends a read-state write (server-side count of the read-state routes).
 
 Negative control: on main's page the far cards have no seams (the first check fails). Counts and
@@ -94,6 +97,10 @@ MINE_HITS = frozenset(HIT_INDEXES[1::2])
 # The routes that change read state (as the owner, on the live page): never asked by a search.
 READ_WRITES = ("/upstream-read", "/dismiss", "/own-read", "/voice-heard", "/restore", "/read")
 ROWS_JS = "() => document.querySelectorAll('#discord-log > li[data-id]:not([data-server-hit])').length"
+# `#2557`: the shown rows and cards in list order, and every message standing as a card or a row.
+ORDER_JS = """() => [...document.querySelectorAll('#discord-log > li[data-id]')]
+  .filter((li) => !li.classList.contains('search-hidden')).map((li) => li.getAttribute('data-id'))"""
+PRESENT_JS = "() => [...document.querySelectorAll('#discord-log > li[data-id]')].map((li) => li.getAttribute('data-id'))"
 # Far cards standing directly on a held row (the nearest shown sibling before or after is a held row):
 # a seam must stand between, so no card sits on the rows as if the stretch between were loaded.
 TOUCHING_JS = """() => { const shown = (li) => li && !li.classList.contains('search-hidden') && li.getClientRects().length > 0;
@@ -983,7 +990,7 @@ def clear_on_card(page: Page, api: SearchIslandApi, label: str, two: bool, touch
 PROFILES = {"phone": ("phone-412", 412, 915, True, False), "desk": ("desk-1280", 1280, 800, False, False),
             "desk2": ("desk2-1920", 1920, 1080, False, True)}
 SCENES = ("grow", "interrupt-scroll", "interrupt-page", "interrupt-close", "links", "author", "clear", "note", "closed",
-          "closed-moved", "label", "panel-taps", "late-fill", "open-thread")
+          "closed-moved", "label", "panel-taps", "late-fill", "open-thread", "filterwalk")
 
 
 def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int, height: int, touch: bool,
@@ -993,7 +1000,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
     scenes = [one for one in SCENES if one in wanted and (two or one != "open-thread")]
     for scene in scenes:
         held_hits = NOTE_HELD_HITS if scene in ("grow", "note") else ()
-        linked, mine = scene == "links", scene in ("author", "late-fill")
+        linked, mine = scene == "links", scene in ("author", "late-fill", "filterwalk")
         api: SearchIslandApi = (SearchThreadIslandApi(held_hits, old_thread=scene == "open-thread", linked=linked, mine=mine)
                                 if two else SearchIslandApi(held_hits, linked=linked, mine=mine))
         server = ThreadingHTTPServer(("127.0.0.1", 0), island_handler(api))
@@ -1314,6 +1321,58 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                                  f"{moved:.2f} px of its card; the cards and the chip followed the filter both ways")
                 elif scene == "late-fill":
                     notes.append(late_fill(page, api, label, touch))
+                elif scene == "filterwalk":
+                    # `#2557 filter-walk-past-far-cards`: today's failing sequence, as far as the page can
+                    # reach it: grow a far hit under Mine, press the island's seam line twice (the fills
+                    # `#2551` runs the search pass over), then Theirs, then Everyone. While far cards stand
+                    # the filter walk must never read the plain older page (`before:` reads); the list stays
+                    # in time order and every found message keeps a card or a row.
+                    mine_ids = {str(api.messages[i]["id"]) for i in MINE_HITS}
+                    theirs_ids = {str(api.messages[i]["id"]) for i in HIT_INDEXES} - mine_ids
+                    page.click("#author-filter")
+                    browser_waits.wait_until(page, "() => document.getElementById('author-filter').getAttribute('data-author') === 'mine'",
+                                             f"{label}: the author filter did not turn to Mine")
+                    browser_waits.wait_until(page, "() => document.getElementById('author-filter-chip').hidden",
+                                             f"{label}: the author chip did not go")
+                    api.hold.set()
+                    settle(page)
+                    api.hold.clear()
+                    to_middle(page, touch)
+                    target = tappable_card(page)
+                    check(target is not None and target in mine_ids, f"{label}: no owner far card stood on screen to grow ({target})")
+                    assert target is not None
+                    asked = api.count("grow")
+                    tap_still(page, target, touch, label)
+                    wait_asked(page, api, "grow", asked)
+                    check(api.count("grow") == asked + 1, f"{label}: the seam tap asked {api.count('grow') - asked} growth reads, not one")
+                    api.hold.set()
+                    wait_grown(page, target, label)
+                    settle(page)
+                    fills = 0
+                    for _ in range(2):
+                        seam = page.locator("#discord-log > li.island-gap button").first
+                        if seam.count() == 0:
+                            break
+                        around_before = api.count("around")
+                        seam.click()
+                        settle(page)
+                        if api.count("around") > around_before:
+                            fills += 1
+                    older_before = api.count("before")
+                    grown_cards = (mine_ids - {target}) | theirs_ids
+                    filter_step(page, label, "#author-filter", "data-author", "theirs", theirs_ids,
+                                f"{len(theirs_ids)} ", "Theirs")
+                    filter_step(page, label, "#author-filter", "data-author", "everyone", grown_cards,
+                                f"{len(HIT_INDEXES)} ", "Everyone")
+                    check(api.count("before") == older_before,
+                          f"{label}: the filter walk read {api.count('before') - older_before} plain older pages while far cards stood")
+                    order = [int(one) for one in page.evaluate(ORDER_JS)]
+                    check(order == sorted(order), f"{label}: after Everyone the list is out of time order: {order[:12]}")
+                    present = set(page.evaluate(PRESENT_JS))
+                    missing = sorted({str(api.messages[i]["id"]) for i in HIT_INDEXES} - present)
+                    check(not missing, f"{label}: after Everyone found messages stand as neither card nor row: {missing[:6]}")
+                    notes.append(f"filterwalk: grew {target} under Mine, {fills} island fills, then Theirs and Everyone: "
+                                 f"no plain older read, the list in time order, every hit a card or a row")
                 elif scene == "panel-taps":
                     # `#2547` (liaison 1237): the bucket chip panel floats over the head of the list, opaque. A tap on its
                     # own background lands on the panel and acts on nothing: never on a row it hides (here, a far card's
