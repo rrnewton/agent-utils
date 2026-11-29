@@ -3722,6 +3722,64 @@ test("`#2262 vibe-talk-search-head-room-two-columns`: a reader at the head of a 
   }
 });
 
+test("`#2557 filter-walk-past-far-cards`: while a far search card stands, a filter change never reads the plain older page", async () => {
+  const { createFilterPlace, freshFilterState } = CHANNEL_VIEW;
+  const run = async (farCard) => {
+    const record = freshFilterState();
+    const calls = [];
+    const area = { scrollTop: 100 };
+    const mkRow = (id, top, { card = false, hidden = false } = {}) => ({
+      parentNode: null, className: "", hidden,
+      getAttribute: (name) => (name === "data-search" ? "" : name === "data-ids" ? id : card && name === "data-server-hit" ? "card" : null),
+      hasAttribute: (name) => card && name === "data-server-hit",
+      getBoundingClientRect: () => ({ top, bottom: top + 50 }),
+    });
+    const keptCard = mkRow("720", 140, { card: true, hidden: true });
+    const shownCard = mkRow("730", 200, { card: true });
+    const loadedRow = mkRow("800", 260);
+    const list = { children: farCard ? [keptCard, shownCard, loadedRow] : [loadedRow] };
+    for (const row of list.children) row.parentNode = list;
+    const pane = { marks: new Map(), context: () => "main", head: () => 0, foot: () => 800 };
+    const owner = createFilterPlace({
+      el: (id) => (id === "discord-log" ? list : area),
+      activeFilter: () => record, activeColumn: () => "main", columnSide: () => false,
+      mainColumn: () => "main", sideColumn: () => "side",
+      inColumn: (_c, act) => act(), eachColumn: (act) => act(),
+      screen: () => "main", view: () => "discord",
+      renderOlderControl: () => {}, dismissStatus: () => {},
+      filterPlace: () => "main", pinsView: () => ({ only: false }),
+      visibleList: () => list, listEmptied: () => false,
+      atBottom: () => false, quickReplyHolds: () => false, endSearchWalks: () => {},
+      scrollToNewest: () => calls.push("newest"),
+      nudge: (target, delta) => { target.scrollTop += delta; }, toPosition: (target, top) => { target.scrollTop = top; },
+      renderJumpNewest: () => {}, guardQuietly: (fn) => fn,
+      setStatus: (text) => calls.push(text),
+      sidePane: () => pane, channelPane: () => pane,
+      markOf: () => null, markedRow: () => null, rowInView: () => false,
+      takeRow: () => {}, rowOf: (_p, r) => r, paneRows: () => [], releaseRow: () => {},
+      rowTimeTabStop: () => {}, drawSelection: () => {},
+      hidingRead: () => false, threading: () => true,
+      timelineRows: () => ({ messages: [{ id: "800", timestamp: 8000 }] }),
+      olderPages: () => ({ moreAbove: true, cursor: "c:550" }),
+      loadOlder: () => { calls.push("older"); return Promise.resolve(); },
+      walkCursorOwed: () => false, channelContextKey: () => "ctx", scrollAnchor: () => null,
+      listPlaceTop: () => 100, floatingClearance: () => 0,
+      messageTop: (row) => row.getBoundingClientRect().top,
+      rowMessages: (row) => [{ id: row.getAttribute("data-ids"), timestamp: Number(row.getAttribute("data-ids")) * 10 }],
+      clearEntryLanding: () => {}, sideShowing: () => false,
+    });
+    const anchor = { newest: false, row: keptCard, ids: ["720"], selected: "720", drawn: false, focused: false, time: 7200, offset: 40, alternate: null };
+    owner.placeFilterAnchor(anchor);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { calls, hold: record.hold };
+  };
+  const withCard = await run(true);
+  assert.ok(!withCard.calls.includes("older"), `while a far card stands the filter walk read the plain older page: ${withCard.calls}`);
+  assert.ok(withCard.hold && withCard.hold.ids.includes("730"), "the reader was not placed on the nearest shown far card");
+  const withoutCard = await run(false);
+  assert.ok(withoutCard.calls.includes("older"), "without far cards the filter walk no longer reads older pages");
+});
+
 test("`#624 voice-page-modularity`: the relay mode is read, drawn and switched from the module alone", () => {
   const { createLiveState } = CHANNEL_VIEW;
   const stored = new Map();

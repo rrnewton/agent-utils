@@ -9,7 +9,7 @@
 
 import { createFilterChanges } from "./filterchanges.ts";
 import type { FilterChanges } from "./filterchanges.ts";
-import { idsOf, isMessageRow, standingRow } from "./rows.ts";
+import { idsOf, isMessageRow, isPlacedHit, standingRow } from "./rows.ts";
 import { nodeWithin } from "../dom/index.ts";
 import { timeOf } from "../../core/channels/index.ts";
 
@@ -149,6 +149,11 @@ export interface FilterPlaceDependencies {
    * it, folded into the list as an island. Optional for doubles: absent, no card is kept.
    */
   keepsFoundCard?(row: HTMLElement): boolean;
+  /**
+   * `#2557 filter-walk-past-far-cards`: whether a far search card stands in the list on screen.
+   * Optional for doubles: absent, the list itself is looked at for a placed hit.
+   */
+  farCardsStanding?(): boolean;
 }
 
 /** The filter-kept place, as the page calls it. */
@@ -681,7 +686,9 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
       offset = anchor.alternate.offset;
       id = anchor.alternate.ids.length ? (anchor.alternate.ids[0] as string) : null;
     }
-    if (!row && !walked && olderThanLoaded(anchor)) {
+    // `#2557`: while a far search card stands, never walk back through the plain older step;
+    // fall through to the substitute below (the far card, or the nearest shown card or row).
+    if (!row && !walked && !farCardsStanding() && olderThanLoaded(anchor)) {
       filterState().hold = null;
       deps.guardQuietly(walkToFilterAnchor)(anchor);
       return;
@@ -785,6 +792,19 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     return "Not in this view — nearest is here.";
   }
 
+  /**
+   * `#2557 filter-walk-past-far-cards`: whether a far search card stands in the list on screen.
+   * While one stands, the plain older page must never be read for a filter anchor: that page is
+   * drawn at the list's head, above every far card and out of time order, and the hits it loads
+   * then lose both their card and their row. The card is already in the list, so the reader is
+   * placed on it, or on the nearest shown card or row, instead.
+   */
+  function farCardsStanding(): boolean {
+    if (deps.farCardsStanding) return deps.farCardsStanding();
+    return [...deps.visibleList().children].some((row) =>
+      typeof (row as HTMLElement).getAttribute === "function" && isPlacedHit(row as HTMLElement));
+  }
+
   /** Whether the anchor's message is older than everything the channel's list has loaded, with more above it. */
   function olderThanLoaded(anchor: FilterAnchor): boolean {
     if (deps.columnSide() || deps.view() !== "discord" || deps.pinsView().only || deps.olderPages().moreAbove !== true ||
@@ -802,6 +822,12 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
    * scrolling while a page is read, ends the walk where it is: it never pulls them back.
    */
   async function walkToFilterAnchor(anchor: FilterAnchor): Promise<void> {
+    // `#2557`: a far card standing since the walk was asked for ends it before any plain
+    // older page is read; the reader is placed on the substitute instead.
+    if (farCardsStanding()) {
+      placeFilterAnchor(anchor, false, true);
+      return;
+    }
     // `#262 search-load-older`. A walk for the search gives way to this one.
     deps.endSearchWalks();
     const walk = filterChanges.startWalk(deps.channelContextKey());
@@ -815,7 +841,7 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     let pages = 0;
     let scrolled = false;
     try {
-      while (pages < FILTER_WALK_PAGES && current() && olderThanLoaded(anchor) &&
+      while (pages < FILTER_WALK_PAGES && current() && !farCardsStanding() && olderThanLoaded(anchor) &&
           (deps.olderPages().cursor || deps.walkCursorOwed())) {
         pages += 1;
         // The row the walk left the reader on, at the head of the list. A step keeps the row the reader

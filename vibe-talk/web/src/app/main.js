@@ -2302,6 +2302,9 @@ const filterPlaceOwner = createFilterPlace({
   // `#2426` R4: a far search card a clear folds as an island is the found message even in a list the
   // search emptied (olderWalks is mounted below; this is only asked once a filter changes).
   keepsFoundCard: (row) => olderWalks.foldsOnClear(row),
+  // `#2557 filter-walk-past-far-cards`: a far search card standing in the list blocks the
+  // filter walk's plain older read; the reader is placed on a card or row already in the list.
+  farCardsStanding: () => [...visibleList().children].some((row) => row.getAttribute("data-server-hit") !== null),
 });
 const { filterChanges, filterKey, filterState, endFilterWalk, anchorAt, anchorHolder, anchorRow, nearestShownRow, currentFilterHold, heldFilterRow, readerActed, followsNewest, keepFilterHold, filterAnchor, keepingFilterPlace, placeFilterAnchor, settlePendingFilterPlace, holdFilterRow, holdFastPassRow } = filterPlaceOwner;
 
