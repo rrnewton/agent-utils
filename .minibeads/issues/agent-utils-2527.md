@@ -1,6 +1,6 @@
 ---
 title: 'read-start-follow-after-reader-scroll: a reader who scrolls between pressing Read and the first sound is pulled back to the read''s row when it starts'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: cl-filternote
@@ -9,7 +9,8 @@ labels:
 - read-aloud
 - owner-ui
 created_at: 2026-11-28T18:37:00-05:00
-updated_at: 2026-11-28T18:37:00-05:00
+updated_at: 2026-11-28T21:00:00-05:00
+closed_at: 2026-11-28T21:00:00-05:00
 ---
 
 # Description
@@ -36,3 +37,13 @@ Decided by the liaison under the standing rules (1220): the reader's latest act 
 # Notes
 
 - Filed at the coordinator's request (number pre-assigned) after the liaison's decision (1220). Related: `#1587` autoplay-follow-scroll, `#1588` (the start-follow), `#2526` (cl-flaketriage: the starved-start repro; it changes the read-pause-reply walk around the same start-follow window, so changes to that walk go through the coordinator).
+
+## Resolution
+
+Fixed in 0dbaf822 (landed 2026-11-28 8:58 PM ET; gated as 8a1bd1e2, owner priority, full pass). A reader's own scroll between pressing Read and the read's start keeps where they scrolled: the start-follow stands down and following is paused for that read (back when the light is in the band again, at the next read, or with the jump-to-reading chip); the read still starts and plays; a page-made move in that window still gets the start-follow.
+
+- `followscroll.ts`: `createStartScrollWatch()` (opened at the press; the reader's hand on the list: a wheel, a touch drag, a press on the scrollbar, a scroll key outside a text field; then the scroll it makes; closed at the start), `SCROLL_KEYS`, and `FollowPause.pause(id)` / `isPausedFor(id)`. `read-aloud.ts` decides the cancellation BEFORE the start's redraw.
+- Root cause of a second, smaller jump the strict walk found (the reader's rows moving 40.8 px toward the read row in 2 runs of 5 on the first cut, 100a1f3b): scrollkeep's `holdingRows` stands down while Read is following (`#1856`, the follow puts the reader back) and asked `readFollowing()`, which ignored the `#1587` follow pause. The start's redraw opens the row being read from collapsed (+40.8 px, above the reader); left unheld for a follow that never came, it moved the reader. Fixed in read-aloud (`readFollowing()` is false while following is paused for the current read); scrollkeep is not edited.
+- Also fixed by the same change (no separate issue, coordinator 2026-11-28): the play-time case. Once a reader's scroll had paused following (`#1587`), every redraw of that read was left unheld, so growth above the reader (a row opening, a part arriving) moved them.
+- Walk `tests/read_start_follow_browser.py` (dag step `vibe-talk.check.read-start-follow-browser`; every speech prepare held until the walk releases it, so nothing depends on timing): reader by wheel (desk), touch drag (phone) or PageDown (desk): 0 px pull-back on every frame, the row the reader was looking at within 0.5 px, the read plays and the jump-to-reading chip shows while it does; a page-made move still gets the start-follow. Main fails every reader case (613-732 px); the first cut fails 2 of 5 (40.8 px); the fix passes 10 of 10, and 10 of 10 starved (CPUQuota=25%, desk and phone; the phone's reader row at a fixed 0.5 px sub-pixel offset, accepted by the liaison).
+- The other read walks (local_read_aloud, read_aloud, read_aloud_blocks, read_aloud_views, read_pause_reply, discuss_readjump) pass with the `readFollowing` change; `thread_reader_follow` (`#1856`'s walk) is disabled in code (`#1903`) and was no evidence either way. Evidence accepted by the liaison (1224, 1230).
