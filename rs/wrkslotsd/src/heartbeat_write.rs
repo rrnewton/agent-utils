@@ -384,6 +384,33 @@ pub(crate) fn heartbeat(
     validate_name(agent, "agent")?;
     let supplied = read_process_identity(owner_pid)?;
     assert_caller(&supplied, "owner")?;
+    // A failed create has no ACTIVE row to keep alive (#2457): its own
+    // heartbeat refuses by name with the cleanup command.
+    if let Ok(journals) = parse_journals(root) {
+        if let Some(names) = journals.get("journals").and_then(Value::as_array) {
+            for name in names.iter().filter_map(Value::as_str) {
+                let path = cfg.control.join(name);
+                let Ok(contents) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(raw) = serde_json::from_str::<Value>(&contents) else {
+                    continue;
+                };
+                let Some(raw) = raw.as_object() else {
+                    continue;
+                };
+                if crate::journals_state::verified_failed_create_slot(raw, name).as_deref()
+                    == Some(slot)
+                {
+                    return Err(format!(
+                        "slot '{slot}' is a failed create (its \
+                         post-provision hook failed); clean it up with '{}'",
+                        crate::journals_state::failed_create_cleanup_command(slot)
+                    ));
+                }
+            }
+        }
+    }
     // Lock-free prepare (#1808-A, following the Python edition): the
     // partial-state refusal first (keeping its old precedence), then the
     // fleet validation, the storage scan and the event-log load, holding

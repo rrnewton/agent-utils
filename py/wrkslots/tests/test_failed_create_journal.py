@@ -84,6 +84,40 @@ def test_status_lists_failed_create_and_cleanup_clears_it(
     assert not list(config.control.glob("CREATE.*.journal"))
 
 
+def test_failed_create_step_past_matches_rust(tmp_path: Path) -> None:
+    """Differential (#2457): Rust heartbeat steps past the same journal."""
+
+    import os
+    import subprocess
+
+    from wrkslots.tests.rust_binary import rust_wrkslotsd
+
+    project = _project_with_failed_create(tmp_path)
+    made = create(project, slot="goodslot", agent="agent-good", branch="codex/good")
+    assert made.returncode == 0, made.stderr
+    env = dict(os.environ, WRKSLOTSD_FIXTURE_WRITER="1")
+    good = subprocess.run(
+        [
+            str(rust_wrkslotsd()), "heartbeat", "goodslot",
+            "--agent", "agent-good", "--owner-pid", str(os.getpid()),
+            "--expected-generation", "1", "--root", str(project),
+        ],
+        capture_output=True, text=True, check=False, timeout=300, env=env,
+    )
+    assert good.returncode == 0, good.stderr
+    bad = subprocess.run(
+        [
+            str(rust_wrkslotsd()), "heartbeat", "badslot",
+            "--agent", "agent-bad", "--owner-pid", str(os.getpid()),
+            "--expected-generation", "1", "--root", str(project),
+        ],
+        capture_output=True, text=True, check=False, timeout=300, env=env,
+    )
+    assert bad.returncode != 0
+    assert "failed create" in bad.stderr
+    assert "--abort-create" in bad.stderr
+
+
 def test_live_create_still_blocks_other_writers(tmp_path: Path) -> None:
     """A running (not failed) create journal keeps busy behaviour."""
 
