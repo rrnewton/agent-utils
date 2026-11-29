@@ -681,7 +681,12 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     if (Math.abs(delta) <= 0.5) return;
     const wanted = area.scrollTop + delta;
     const max = area.scrollHeight - (area.clientHeight || 0);
-    if (wanted > max) addFootRoom(anchor, wanted - max);
+    // `#2564`: scrollHeight is the content's height rounded to a whole pixel, and the browser lands the write on the
+    // nearest whole pixel no further than scrollHeight - clientHeight. Room sized from the rounded height can fall
+    // short by up to a pixel, and the reader's row is then left up to a pixel off instead of at most half: room
+    // for the pixel the write lands on, and one more for the rounding of the height itself.
+    const landing = Math.round(wanted);
+    if (landing > max) addFootRoom(anchor, landing - max + 1);
     noteOwnWrite();
     area.scrollTop = wanted;
     noteWritten(area);
