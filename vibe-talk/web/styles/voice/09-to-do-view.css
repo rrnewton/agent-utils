@@ -1761,6 +1761,14 @@ li[data-labels-below] > .meta > .label-chips {
   pointer-events: auto;
 }
 
+/* `#2547 search-chip-panel-taps-through` (liaison 1237): once a chip stands, the row wears the search
+   panel's opaque ground, edge and shadow (11-message-text.css), so a tap on its background lands on
+   the panel and acts on nothing, never on a row it hides (a floating control may cover a row, never
+   pass a tap to it). The bare row, with no chip standing, is not drawn (`#1899`) and takes no taps. */
+#search-bucket-row:not([hidden]):has(> .search-bucket-chip:not([hidden])) {
+  pointer-events: auto;
+}
+
 /* The two-row phone bar is taller: the chips stand under its foot. */
 @media (max-width: 480px) {
   #screen-main[data-searching][data-labels] #search-bucket-row:not([hidden]) {

@@ -509,6 +509,31 @@ BELOW_JS = """(id) => { const card = document.querySelector(`#discord-log > li[d
   return null; }"""
 
 
+# `#2547`: the bucket chip panel's box, its chips' boxes, and points on its own background (inset 8 px, clear of every
+# chip): the corners and the middles of its two sides. Null while the panel is down.
+PANEL_JS = """() => { const row = document.getElementById('search-bucket-row'); if (!row || row.hidden || row.getClientRects().length === 0) return null;
+  const r = row.getBoundingClientRect(); const chips = [...row.querySelectorAll('.search-bucket-chip')].filter((c) => !c.hidden && c.getClientRects().length > 0)
+    .map((c) => { const b = c.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; });
+  const mid = (r.top + r.bottom) / 2; const xs = [r.left + 8, r.right - 8]; const ys = [r.top + 8, mid, r.bottom - 8];
+  const points = []; for (const x of xs) for (const y of ys) {
+    if (!chips.some(([l, t, rr, b]) => x >= l - 2 && x <= rr + 2 && y >= t - 2 && y <= b + 2)) points.push([x, y]); }
+  return { box: [r.left, r.top, r.right, r.bottom], mid, chips: chips.length, points }; }"""
+# `#2547`: what a tap at each point lands on: "panel" (the chip panel's own box, not a chip), "chip", or the element hit.
+PANEL_HITS_JS = """(points) => { const row = document.getElementById('search-bucket-row');
+  return points.map(([x, y]) => { const hit = document.elementFromPoint(x, y); if (!hit) return 'nothing';
+    if (hit.closest('.search-bucket-chip')) return 'chip'; if (row.contains(hit)) return 'panel';
+    const li = hit.closest('#discord-log > li'); return `${hit.tagName}.${String(hit.className).slice(0, 30)}${li ? ` in ${li.getAttribute('data-id') || 'seam ' + (li.getAttribute('data-hit-seam') || '')}` : ''}`; }); }"""
+# `#2547`: the far card standing whose seam is lowest on screen, and the move that puts its seam's button at `y`.
+COVER_PICK_JS = """(y) => { const seams = [...document.querySelectorAll('#discord-log > li[data-hit-seam]')]
+    .filter((one) => !one.classList.contains('search-hidden') && one.getClientRects().length > 0 && one.querySelector('button'))
+    .map((one) => { const b = one.querySelector('button').getBoundingClientRect(); return [one.getAttribute('data-hit-seam'), (b.top + b.bottom) / 2]; })
+    .filter(([, at]) => at > y); if (!seams.length) return null; seams.sort((a, b) => a[1] - b[1]);
+  const [id, at] = seams[Math.min(1, seams.length - 1)]; return [id, at - y]; }"""
+# `#2547`: the seam button of far card `id`, as [left, top, right, bottom], or null.
+SEAM_BOX_JS = """(id) => { const b = document.querySelector(`#discord-log > li[data-hit-seam='${id}'] button`); if (!b) return null;
+  const r = b.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; }"""
+
+
 def bucket_chip(page: Page) -> str:
     """The Main bucket chip's words ("25 in main"), or "" while no chip stands (with no result anywhere the chip
     row stays down, `#1899`, its chips keeping their last words unseen)."""
@@ -776,7 +801,7 @@ def clear_on_card(page: Page, api: SearchIslandApi, label: str, two: bool, touch
 PROFILES = {"phone": ("phone-412", 412, 915, True, False), "desk": ("desk-1280", 1280, 800, False, False),
             "desk2": ("desk2-1920", 1920, 1080, False, True)}
 SCENES = ("grow", "interrupt-scroll", "interrupt-page", "interrupt-close", "links", "author", "clear", "note", "closed",
-          "closed-moved", "label", "open-thread")
+          "closed-moved", "label", "panel-taps", "open-thread")
 
 
 def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int, height: int, touch: bool,
@@ -1105,6 +1130,69 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                                  f"{f', the count line {said_count!r}' if said_count else ''}; the "
                                  f"growth of {target} {grown_where} held its hit within "
                                  f"{moved:.2f} px of its card; the cards and the chip followed the filter both ways")
+                elif scene == "panel-taps":
+                    # `#2547` (liaison 1237): the bucket chip panel floats over the head of the list, opaque. A tap on its
+                    # own background lands on the panel and acts on nothing: never on a row it hides (here, a far card's
+                    # seam, whose growth the reader could not see). The chips keep their own taps.
+                    api.hold.set()
+                    settle(page)
+                    api.hold.clear()
+                    to_middle(page, touch)
+                    panel = page.evaluate(PANEL_JS)
+                    check(isinstance(panel, dict) and panel["points"], f"{label}: the chip panel did not stand over the list ({panel})")
+                    assert isinstance(panel, dict)
+                    covered = ""
+                    for _ in range(4):
+                        pick = page.evaluate(COVER_PICK_JS, float(panel["mid"]))
+                        check(isinstance(pick, list), f"{label}: no far card's seam stood below the chip panel to put under it")
+                        covered = str(pick[0])
+                        page.evaluate(OWNER_MOVE_JS, float(pick[1]))
+                        frames(page, 3)
+                        quiet(page)
+                        panel = page.evaluate(PANEL_JS)
+                        seam_box = page.evaluate(SEAM_BOX_JS, covered)
+                        if isinstance(panel, dict) and isinstance(seam_box, list) and seam_box[1] < panel["mid"] < seam_box[3]:
+                            break
+                    assert isinstance(panel, dict)
+                    seam_box = page.evaluate(SEAM_BOX_JS, covered)
+                    check(isinstance(seam_box, list) and seam_box[1] < panel["mid"] < seam_box[3],
+                          f"{label}: far card {covered}'s seam {seam_box} could not be put under the chip panel {panel['box']}")
+                    assert isinstance(seam_box, list)
+                    points = [(float(x), float(y)) for x, y in panel["points"]]
+                    hits = page.evaluate(PANEL_HITS_JS, [list(one) for one in points])
+                    through = [(one, hit) for one, hit in zip(points, hits) if hit != "panel"]
+                    check(not through, f"{label}: a tap on the chip panel's background lands below it: "
+                          f"{[(f'{x:.0f},{y:.0f}', hit) for (x, y), hit in through]}")
+                    over = [one for one in points if seam_box[0] <= one[0] <= seam_box[2] and seam_box[1] <= one[1] <= seam_box[3]]
+                    check(bool(over), f"{label}: no point of the panel's background stood over far card {covered}'s seam {seam_box}")
+                    # The tap itself, over the hidden seam: no read, no scroll write, no selection, the card still a card.
+                    page.evaluate(WRITERS_JS)
+                    written = int(page.evaluate("() => window.__writersTotal || 0"))
+                    grows, before_top, chosen = api.count("grow"), float(page.evaluate("() => document.getElementById('scroll-area').scrollTop")), page.evaluate(SELECTED_JS)
+                    tap_at(page, over[0], touch)
+                    frames(page, 8)
+                    settle(page)
+                    wrote = int(page.evaluate("() => window.__writersTotal || 0")) - written
+                    after_top = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
+                    check(api.count("grow") == grows, f"{label}: a tap on the chip panel over far card {covered}'s seam asked "
+                          f"{api.count('grow') - grows} growth reads (the hidden seam took it)")
+                    check(wrote == 0 and abs(after_top - before_top) <= 1,
+                          f"{label}: a tap on the chip panel moved the list {after_top - before_top:.1f} px ({wrote} writes)")
+                    check(page.evaluate(SELECTED_JS) == chosen, f"{label}: a tap on the chip panel chose {page.evaluate(SELECTED_JS)}, not {chosen}")
+                    check(bool(page.evaluate(STILL_CARD_JS, covered)), f"{label}: far card {covered} is no longer a card after a tap on the chip panel")
+                    # The chips keep their own taps: the Threads chip turns off and back on.
+                    chip_spot = page.evaluate("""() => { const c = document.getElementById('search-bucket-threads'); if (!c || c.hidden) return null;
+                        const r = c.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2, c.getAttribute('aria-pressed')]; }""")
+                    check(isinstance(chip_spot, list), f"{label}: the Threads chip did not stand to tap")
+                    assert isinstance(chip_spot, list)
+                    pressed = str(chip_spot[2])
+                    for want in ("false" if pressed == "true" else "true", pressed):
+                        tap_at(page, (float(chip_spot[0]), float(chip_spot[1])), touch)
+                        browser_waits.wait_until(page, f"() => document.getElementById('search-bucket-threads').getAttribute('aria-pressed') === '{want}'",
+                                                 f"{label}: a tap on the Threads chip did not turn it {want}")
+                    notes.append(f"panel-taps: with far card {covered}'s seam under the chip panel, {len(points)} points of the panel's background "
+                                 f"took the tap themselves (none passed below), a tap there over the seam asked nothing, moved nothing and "
+                                 f"chose nothing; the Threads chip still turned off and on")
                 elif scene == "closed":
                     # Review 2c99 T6: every loaded row hidden, and the reader does not scroll: the clear keeps today's
                     # close (the emptied list's own place, the newest), and nothing is folded.
