@@ -18282,6 +18282,7 @@ def _assert_target_record_storage_consistent(
     before_any_change: bool = False,
     tolerate_absent_slot_directory: bool = False,
     tolerate_foreign_registrations: tuple[dict[str, str], ...] = (),
+    refuse_undeclared_nested_linked: bool = False,
 ) -> bool:
     """Refuse physical or Git drift attributable to one requested record.
 
@@ -18357,8 +18358,104 @@ def _assert_target_record_storage_consistent(
         tolerated_paths={
             (config.root / path).absolute() for path in foreign_paths
         },
+        refuse_undeclared_nested_linked=refuse_undeclared_nested_linked,
     )
     return absent_tolerated
+
+
+def _undeclared_nested_linked_worktree(
+    target_slot: Path,
+    expected_common_by_path: Mapping[Path, Path],
+    tolerated_paths: AbstractSet[Path],
+) -> tuple[Path, Path, Path] | None:
+    """First undeclared linked worktree inside ``target_slot`` (#2309).
+
+    A linked worktree is recognised by its ``.git`` file: the gitdir it
+    names lives under a ``worktrees`` directory of the owning
+    repository's common directory.  Submodule pointers name a gitdir
+    under ``modules`` instead and are judged by the nested-repository
+    rules, not here.  Declared checkouts (``expected_common_by_path``)
+    and explicitly tolerated paths are exempt.  Returns
+    ``(path, repository, common)`` in deterministic path order, or
+    ``None``.  An unreadable gitfile inside the slot fails closed by
+    the caller: its repository cannot be proven declared.
+    """
+
+    candidates: list[tuple[Path, Path, Path]] = []
+    unreadable: list[Path] = []
+    visited = 0
+    for dirpath, dirnames, _filenames in os.walk(target_slot):
+        visited += 1
+        if visited % 256 == 0:
+            # Inside a remove-agent-batch item this spends that item's
+            # #2219 CPU work budget and raises its named ``moment``
+            # refusal when spent (fail closed, nothing deleted); with
+            # no item deadline it returns None and the scan continues.
+            _item_seconds_left(
+                "undeclared nested linked worktree scan in target slot"
+            )
+        dirnames[:] = sorted(name for name in dirnames if name != ".git")
+        marker = Path(dirpath) / ".git"
+        try:
+            mode = os.lstat(marker).st_mode
+        except OSError:
+            continue
+        if stat.S_ISDIR(mode):
+            continue
+        candidate = Path(dirpath).absolute()
+        if candidate in expected_common_by_path or candidate in tolerated_paths:
+            continue
+        gitdir: Path | None = None
+        try:
+            for line in marker.read_text(
+                errors="surrogateescape"
+            ).splitlines():
+                if line.startswith("gitdir:"):
+                    raw = line[len("gitdir:") :].strip()
+                    if raw:
+                        named = Path(raw)
+                        gitdir = Path(
+                            os.path.normpath(
+                                named
+                                if named.is_absolute()
+                                else candidate / named
+                            )
+                        )
+                    break
+        except OSError:
+            gitdir = None
+        if gitdir is None:
+            unreadable.append(candidate)
+            continue
+        if gitdir.parent.name != "worktrees":
+            continue
+        common = gitdir.parent.parent
+        commondir = gitdir / "commondir"
+        try:
+            named_common = commondir.read_text(
+                errors="surrogateescape"
+            ).strip()
+        except OSError:
+            named_common = ""
+        if named_common:
+            named_path = Path(named_common)
+            common = Path(
+                os.path.normpath(
+                    named_path
+                    if named_path.is_absolute()
+                    else gitdir / named_path
+                )
+            )
+        if expected_common_by_path.get(candidate) == common:
+            continue
+        repository = common.parent if common.name == ".git" else common
+        candidates.append((candidate, repository, common))
+    if candidates:
+        return sorted(candidates, key=lambda item: str(item[0]))[0]
+    if unreadable:
+        first = sorted(unreadable, key=str)[0]
+        return (first, first, first)
+    return None
 
 
 def _assert_no_cross_repository_target_registrations(
@@ -18368,6 +18465,7 @@ def _assert_no_cross_repository_target_registrations(
     *,
     before_any_change: bool = False,
     tolerated_paths: AbstractSet[Path] = frozenset(),
+    refuse_undeclared_nested_linked: bool = False,
 ) -> None:
     """Reject any available repository registration entering the target slot."""
 
@@ -18418,6 +18516,30 @@ def _assert_no_cross_repository_target_registrations(
                 f"source repository {repository} (Git common directory {common}) "
                 f"registers unexpected path {registered} inside target slot "
                 f"{record.slot}",
+                "declare the worktree with 'wrkslots adopt-checkout SLOT "
+                "--repo <name>=<path> --coordinator-pid PID "
+                "--expected-generation N' or move it out of the slot with "
+                "'git worktree move' before retrying removal",
+                record,
+                before_any_change=before_any_change,
+            )
+    if refuse_undeclared_nested_linked:
+        # #2309: a linked worktree whose repository no active record
+        # declares is invisible to the registration loop above, wherever
+        # that repository lives (outside the slot, or created inside it:
+        # gitdir location alone proves nothing disposable).  Removal
+        # refuses it by name, with case A's remedy; the refusal is a
+        # StateError, whose #2104 refusal class is ``operator`` (it
+        # clears when the operator declares or moves the worktree).
+        undeclared = _undeclared_nested_linked_worktree(
+            target_slot, expected_common_by_path, tolerated_paths
+        )
+        if undeclared is not None:
+            nested_path, nested_repository, nested_common = undeclared
+            raise _target_storage_refusal(
+                f"source repository {nested_repository} (Git common "
+                f"directory {nested_common}) registers unexpected path "
+                f"{nested_path} inside target slot {record.slot}",
                 "declare the worktree with 'wrkslots adopt-checkout SLOT "
                 "--repo <name>=<path> --coordinator-pid PID "
                 "--expected-generation N' or move it out of the slot with "
@@ -73526,7 +73648,11 @@ def _prepare_retirement_removal(
                 )
                 _interrupt_for_test("after-retirement-attempt")
         _assert_target_record_storage_consistent(
-            config, states, record, before_any_change=True
+            config,
+            states,
+            record,
+            before_any_change=True,
+            refuse_undeclared_nested_linked=True,
         )
         _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
         if salvage_archive_root is not None and record.slot_type != "agent":
@@ -74726,7 +74852,11 @@ def _cmd_remove_in_scope(
                     private_cleanup.target.identity,
                 )
             _assert_target_record_storage_consistent(
-                config, states, record, before_any_change=True
+                config,
+                states,
+                record,
+                before_any_change=True,
+                refuse_undeclared_nested_linked=True,
             )
             _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
             if args.validate_complete and record.slot_type != "validate":
@@ -74853,7 +74983,10 @@ def _cmd_remove_in_scope(
                         f"slot {record.slot} changed while interrupted creates were classified"
                     )
                 _assert_target_record_storage_consistent(
-                    config, boundary_states, boundary_record
+                    config,
+                    boundary_states,
+                    boundary_record,
+                    refuse_undeclared_nested_linked=True,
                 )
                 _recheck_disjoint_create_journals_for_record(
                     config,
@@ -75551,7 +75684,10 @@ def _seal_validate_batch_targets(
                     "fence was established"
                 )
             _assert_target_record_storage_consistent(
-                config, boundary_states, boundary_record
+                config,
+                boundary_states,
+                boundary_record,
+                refuse_undeclared_nested_linked=True,
             )
             _recheck_disjoint_create_journals_for_record(
                 config,

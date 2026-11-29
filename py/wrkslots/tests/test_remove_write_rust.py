@@ -563,6 +563,53 @@ def test_remove_cache_nested_repo_refuses(tmp_path: Path) -> None:
     assert (rust_root / "worktrees" / "slot-a").exists()
 
 
+def _add_undeclared_nested(root: Path, case: str) -> Path:
+    """One #2309 shape inside slot-a's declared checkout (repo)."""
+
+    checkout = root / "worktrees" / "slot-a" / "repo"
+    if case == "C":
+        inner = checkout / "deep" / "inner"
+        _repo(inner)
+        target = checkout / "deep" / "inner-wt"
+        _git(inner, "worktree", "add", "-q", "--detach", str(target), "HEAD")
+        return target
+    outside = root.parent / f"outside-{case.lower()}"
+    _repo(outside)
+    if case == "B":
+        target = checkout / "deep" / "nested" / "wt-b"
+        target.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        target = checkout / "wt-d"
+    _git(outside, "worktree", "add", "-q", "--detach", str(target), "HEAD")
+    return target
+
+
+@pytest.mark.parametrize("case", ["B", "C", "D"])
+def test_remove_undeclared_nested_linked_worktree_refuses_in_both_editions(
+    case: str, tmp_path: Path
+) -> None:
+    """#2309: neither edition deletes an undeclared nested linked worktree."""
+
+    rust_root = _fixture(tmp_path / "rust")
+    rust_target = _add_undeclared_nested(rust_root, case)
+    result = _rust_remove(rust_root)
+    assert result.returncode == 1, result.stderr
+    assert rust_target.name in result.stderr
+    assert "adopt-checkout" in result.stderr
+    assert (rust_root / "worktrees" / "slot-a").exists()
+    assert rust_target.exists()
+
+    oracle_root = _fixture(tmp_path / "oracle")
+    oracle_target = _add_undeclared_nested(oracle_root, case)
+    with pytest.raises(Exception) as caught:
+        _python_remove(oracle_root)
+    message = str(caught.value) + str(getattr(caught.value, "remedy", ""))
+    assert oracle_target.name in message
+    assert "adopt-checkout" in message
+    assert (oracle_root / "worktrees" / "slot-a").exists()
+    assert oracle_target.exists()
+
+
 def test_remove_dirty_checkout_refuses_salvage_scope(tmp_path: Path) -> None:
     rust_root = _fixture(tmp_path / "rust")
     (rust_root / "worktrees" / "slot-a" / "repo" / "notes.txt").write_text("wip\n")

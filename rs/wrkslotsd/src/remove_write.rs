@@ -16,7 +16,9 @@
 //! environment), validate slots, owner consent and attestation,
 //! salvage needing a push or local bundle (dirty, unpublished, or
 //! drifted work), nested Git repositories inside configured cache
-//! directories (their judging and salvage evidence), legacy
+//! directories (their judging and salvage evidence), undeclared
+//! nested linked worktrees (their budgeted Python scan; this edition
+//! refuses them explicitly by name, #2309), legacy
 //! HANDOFF.md quarantine, and slot images. Fixture registries only
 //! until the edition cutover (see `ensure_states::require_fixture`).
 
@@ -4842,6 +4844,124 @@ struct PreparedRemove {
 /// here, before the mutation locks are taken. The locked commit only
 /// re-checks that this slot's record is unchanged (#1857).
 #[allow(clippy::too_many_arguments)]
+/// Refuse an undeclared nested linked worktree inside the slot (#2309).
+///
+/// A linked worktree is recognised by its `.git` file: the gitdir it
+/// names lives under a `worktrees` directory of the owning repository's
+/// common directory. Submodule pointers name a gitdir under `modules`
+/// instead and keep their existing judging. Declared checkout paths
+/// are exempt. The full Python scan (with its item CPU budget) stays
+/// with the Python edition for now; this edition refuses explicitly
+/// with the same case-A wording so it never deletes cases B, C or D.
+fn refuse_undeclared_nested_linked_worktree(
+    cfg: &Cfg,
+    record: &Value,
+    slot: &str,
+    slot_type: &str,
+) -> Result<()> {
+    let slot_dir = slot_directory(cfg, slot, slot_type)?;
+    let mut declared: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(checkouts) = record.get("checkouts").and_then(Value::as_array) {
+        for checkout in checkouts {
+            if let Some(path) = checkout.get("path").and_then(Value::as_str) {
+                declared.insert(cfg.root.join(path));
+            }
+        }
+    }
+    let mut candidates: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let mut unreadable: Vec<PathBuf> = Vec::new();
+    let mut pending: Vec<PathBuf> = vec![slot_dir.clone()];
+    while let Some(directory) = pending.pop() {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        let mut names: Vec<(String, PathBuf, bool)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            names.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                path,
+                is_dir,
+            ));
+        }
+        names.sort();
+        for (name, path, is_dir) in names {
+            if is_dir && name != ".git" {
+                pending.push(path);
+            }
+        }
+        if declared.contains(&directory) {
+            continue;
+        }
+        let marker = directory.join(".git");
+        let metadata = match std::fs::symlink_metadata(&marker) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if metadata.is_dir() {
+            continue;
+        }
+        let gitdir = std::fs::read_to_string(&marker).ok().and_then(|text| {
+            text.lines().find_map(|line| {
+                line.strip_prefix("gitdir:").map(|raw| {
+                    let named = PathBuf::from(raw.trim());
+                    if named.is_absolute() {
+                        named
+                    } else {
+                        directory.join(named)
+                    }
+                })
+            })
+        });
+        let Some(gitdir) = gitdir else {
+            unreadable.push(directory.clone());
+            continue;
+        };
+        if gitdir.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new("worktrees")) {
+            continue;
+        }
+        let mut common = gitdir
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        if let Ok(named_common) = std::fs::read_to_string(gitdir.join("commondir")) {
+            let named = PathBuf::from(named_common.trim());
+            if !named.as_os_str().is_empty() {
+                common = if named.is_absolute() {
+                    named
+                } else {
+                    gitdir.join(named)
+                };
+            }
+        }
+        let repository = if common.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            common.parent().map(Path::to_path_buf).unwrap_or_default()
+        } else {
+            common.clone()
+        };
+        candidates.push((directory, repository, common));
+    }
+    candidates.sort();
+    let found = candidates.into_iter().next().or_else(|| {
+        unreadable
+            .into_iter()
+            .min()
+            .map(|path| (path.clone(), path.clone(), path))
+    });
+    if let Some((path, repository, common)) = found {
+        return Err(format!(
+            "source repository {} (Git common directory {}) registers unexpected path {} inside target slot {slot}; declare the worktree with 'wrkslots adopt-checkout SLOT --repo <name>=<path> --coordinator-pid PID --expected-generation N' or move it out of the slot with 'git worktree move' before retrying removal; undeclared nested linked worktree removal stays with the Python edition for now",
+            repository.display(),
+            common.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_remove(
     root: Option<&Path>,
     cfg: &Cfg,
@@ -4889,6 +5009,7 @@ fn prepare_remove(
     }
     crate::reclaim_state::prepare_reclaim(&cfg.control, &slot_type, slot)?;
     refuse_target_storage(root, slot)?;
+    refuse_undeclared_nested_linked_worktree(cfg, &record, slot, &slot_type)?;
     let events = load_event_chain(&cfg.control.join(format!("EVENTS.{selected}")), selected)?;
     {
         let hold = current_hold(root, cfg, selected, slot)?;

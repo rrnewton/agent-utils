@@ -42377,10 +42377,17 @@ def test_remove_rechecks_exact_target_extra_registration_at_delete_boundary(
         record: wrkslots.ActiveRecord,
         *,
         before_any_change: bool = False,
+        refuse_undeclared_nested_linked: bool = False,
     ) -> None:
         nonlocal calls
         calls += 1
-        original_check(config, states, record, before_any_change=before_any_change)
+        original_check(
+            config,
+            states,
+            record,
+            before_any_change=before_any_change,
+            refuse_undeclared_nested_linked=refuse_undeclared_nested_linked,
+        )
         if calls == 1:
             git(repository, "worktree", "add", "-b", "extra/boundary", str(extra), "main")
             shutil.rmtree(extra)
@@ -42416,6 +42423,175 @@ def test_remove_rechecks_exact_target_extra_registration_at_delete_boundary(
         isinstance(row, dict) and row.get("slot") == "target"
         for row in active_slots(project)
     )
+
+
+def _undeclared_nested_shape(
+    case: str, tmp_path: Path, project: Path, repository: Path, remote: Path
+) -> Path:
+    """Build one #2309 shape inside slot01's declared checkout."""
+
+    slot_checkout = checkout(project)
+    if case == "A":
+        target = slot_checkout / "deep" / "nested" / "wt-a"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        git(repository, "worktree", "add", "--detach", str(target), "HEAD")
+        return target
+    if case in {"B", "D"}:
+        outside = tmp_path / "outside-clone"
+        subprocess.run(
+            ["git", "clone", str(remote), str(outside)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        git(outside, "config", "user.name", "Wrkslots Test")
+        git(outside, "config", "user.email", "wrkslots@example.invalid")
+        if case == "B":
+            target = slot_checkout / "deep" / "nested" / "wt-b"
+            target.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            target = slot_checkout / "wt-d"
+        git(outside, "worktree", "add", "--detach", str(target), "HEAD")
+        return target
+    inner = slot_checkout / "deep" / "inner"
+    inner.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(inner)], check=True, capture_output=True)
+    git(inner, "config", "user.name", "Wrkslots Test")
+    git(inner, "config", "user.email", "wrkslots@example.invalid")
+    (inner / "own.txt").write_text("unique unpushed work\n", encoding="utf-8")
+    git(inner, "add", "own.txt")
+    git(inner, "commit", "-m", "unique local commit")
+    target = slot_checkout / "deep" / "inner-wt"
+    git(inner, "worktree", "add", "--detach", str(target), "HEAD")
+    return target
+
+
+@pytest.mark.parametrize("case", ["A", "B", "C", "D"])
+def test_remove_refuses_undeclared_nested_linked_worktree(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2309: remove refuses every undeclared nested linked worktree."""
+
+    project, repository, remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    target = _undeclared_nested_shape(case, tmp_path, project, repository, remote)
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+    monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
+
+    refused = remove(project)
+
+    assert refused.returncode == 3, refused.stderr
+    assert target.name in refused.stderr
+    assert "adopt-checkout" in refused.stderr
+    assert checkout(project).is_dir()
+    assert target.is_dir()
+
+
+@pytest.mark.parametrize("case", ["A", "B", "C", "D"])
+def test_retire_pending_refuses_undeclared_nested_linked_worktree(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#2309: retire-pending retains every undeclared nested shape."""
+
+    project, repository, remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    commit_task(repository, checkout(project), "codex/task")
+    source = tmp_path / "handoff-input.md"
+    source.write_text("retire safely\n", encoding="utf-8")
+    written = raw_command(
+        project,
+        "write-handoff",
+        "slot01",
+        "--agent",
+        "codex-1",
+        "--owner-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        "--from-file",
+        str(source),
+    )
+    assert written.returncode == 0, written.stderr
+    assert finish(project).returncode == 0
+    read = raw_command(
+        project, "read-handoff", "slot01", "--coordinator-pid", str(os.getpid())
+    )
+    assert read.returncode == 0, read.stderr
+    target = _undeclared_nested_shape(case, tmp_path, project, repository, remote)
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+    monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
+
+    code = wrkslots.main(
+        [
+            "--project-root",
+            str(project),
+            "retire-pending",
+            "--limit",
+            "1",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--format",
+            "json",
+        ]
+    )
+
+    # Retire surfaces a before-any-change storage drift as
+    # could-not-determine (case A's existing retire surface), not as a
+    # removal: the slot is unchanged and the reason names the remedy.
+    assert code == 3
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["removed"] == []
+    assert payload["retained"] == []
+    (blocked,) = payload["could_not_determine"]
+    assert blocked["slot"] == "slot01"
+    assert target.name in blocked["reason"]
+    assert "adopt-checkout" in blocked["reason"]
+    assert checkout(project).is_dir()
+    assert target.is_dir()
+
+
+def test_remove_declared_nested_worktree_still_removes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2309: a declared (adopt-checkout) nested worktree removes cleanly."""
+
+    project, repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    nested = checkout(project, "slot01").parent / "candnested"
+    git(
+        repository,
+        "worktree",
+        "add",
+        "-b",
+        "codex/nested-adopt",
+        str(nested),
+        "origin/main",
+    )
+    adopted = command(
+        project,
+        "adopt-checkout",
+        "slot01",
+        "--repo",
+        f"candnested={nested.relative_to(project).as_posix()}",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+    )
+    assert adopted.returncode == 0, adopted.stderr
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+    monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
+
+    removed = remove(project)
+
+    assert removed.returncode == 0, removed.stderr
+    assert not checkout(project).exists()
 
 
 def test_remove_refuses_cross_repository_target_registration_at_selection(
@@ -42467,10 +42643,17 @@ def test_remove_rechecks_cross_repository_registration_at_delete_boundary(
         record: wrkslots.ActiveRecord,
         *,
         before_any_change: bool = False,
+        refuse_undeclared_nested_linked: bool = False,
     ) -> None:
         nonlocal calls
         calls += 1
-        original_check(config, states, record, before_any_change=before_any_change)
+        original_check(
+            config,
+            states,
+            record,
+            before_any_change=before_any_change,
+            refuse_undeclared_nested_linked=refuse_undeclared_nested_linked,
+        )
         if calls == 1:
             git(
                 other,
