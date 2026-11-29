@@ -1,6 +1,6 @@
 ---
 title: 'read-pause-held-sentence-moves: the read-pause check''s agent walk sometimes finds the lit sentence moved while the read is held, after the reply is sent'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -9,7 +9,8 @@ labels:
 - tests
 - hot-host
 created_at: 2026-11-28T20:32:00-05:00
-updated_at: 2026-11-28T21:51:00-05:00
+updated_at: 2026-11-28T23:44:00-05:00
+closed_at: 2026-11-28T23:44:00-05:00
 ---
 
 # Description
@@ -70,3 +71,15 @@ Fix proposal (for the coordinator to assign):
 
 Related:
 - #2526: the read-pause walks' tap measured before a fresh read's start-follow (a different signature in the same check).
+
+## Resolution
+
+Fixed in 5c39c854, two commits, gated as d619dea2. The gate was an owner fast-track (path-selected, owner priority): gate 1795925779625552232-7d554e8a, 245 of 245 steps passed, `vibe-talk.check.read-pause-reply-browser` among them. The liaison reviewed the evidence first.
+- 431781a6, the walk: the read-pause agent walk pauses in message 209's lit third block on every run (2 s blocks) and requires a held light. It no longer skips the check when the pause lands in an unlit block. Against main's page it failed 3 of 3, with the gates' exact text.
+- 5c39c854, the page: while a read is held, a MutationObserver (started at the hold, ending itself once nothing is held) lights the held sentence again where the light's Range has collapsed or left the document. It finds the same words in the row as drawn now (`litRowsFor`, shared with `showReadingSentence`), never moves to a sentence further on, and never scrolls.
+- Evidence, load1 about 150-460 throughout:
+  - The walk: 10/10 with the fix; 5/5 at a CPU quota of 25 per cent.
+  - Each re-render trigger, at phone and desk in light and dark: reply box open, Send and the next poll each re-attach the held row. Main lost the light at each (4/4); the fix kept it (4/4). Under the 25 per cent quota, reply and Send kept it in 5/5 desk and 5/5 phone runs.
+  - Discuss open and a label filter change could not be exercised in the read-pause fixture (no summariser, no labels).
+  - The held row moved identically on main and with the fix for every trigger, so the re-light moves it 0 px (#2527's strict rule).
+  - read_start_follow and the six read walks passed; the node suite passed 3523/3523; scripts-check and typecheck passed.
