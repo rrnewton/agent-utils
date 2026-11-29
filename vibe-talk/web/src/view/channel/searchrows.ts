@@ -600,8 +600,6 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
         // `#2200`: server-placed rows follow their bucket even on the fast
         // pass, so an edited query never leaves a toggled-off bucket's rows
         // standing while the full pass is still to come.
-        // `#2502`: an island's gap seam is no message: it stands while the search does (it is how the stretch fills).
-        if (row.hasAttribute("data-island-gap")) continue;
         // `#2426` R4: a far result's seam (`data-hit-seam`) stands with its card's bucket, as the card does.
         if (row.hasAttribute("data-server-hit") || row.hasAttribute("data-hit-seam")) {
           const bucket = row.getAttribute("data-bucket");
@@ -783,12 +781,6 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
         // exempt from the filter: it stands exactly when its bucket stands,
         // so a stale placed row of an edited query or a toggled-off bucket
         // never lingers in the timeline.
-        // `#2502`: an island's gap seam is no message and is never judged: it stands while the search does, the
-        // control that fills the stretch it stands for (R2), so a run of taps can fill it whole.
-        if (row.hasAttribute("data-island-gap")) {
-          setSearchHidden(row as SearchRow, false);
-          continue;
-        }
         // `#2426` R4: and a far result's seam with its card's bucket, never judged by the words.
         if (row.hasAttribute("data-server-hit") || row.hasAttribute("data-hit-seam")) {
           const bucket = row.getAttribute("data-bucket");
@@ -1337,7 +1329,8 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
    * gap seam) with nothing loaded between them stand for one unloaded stretch. The first stays; each next one is
    * marked merged, hidden by the stylesheet but kept by the module that owns it, and every pass draws it again, so a
    * filter change or a load that puts something between them shows it once more. The one that stays is a live tap:
-   * a far card's seam grows its card, an island's gap seam fills toward the reader (R2).
+   * a far card's seam grows its card. (An island's gap seam stands hidden while a search is typed, as before; `#2551`
+   * lets it stand once a fill during a search runs the search pass on what it brings.)
    */
   function collapseSeams(list: HTMLElement): void {
     if (list.id !== "discord-log") return;
