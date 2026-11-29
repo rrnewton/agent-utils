@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-29T01:52:00-05:00
-updated_at: 2026-11-29T01:52:00-05:00
+updated_at: 2026-11-29T13:30:00-05:00
 ---
 
 # Description
@@ -44,4 +44,18 @@ It is unreachable on live today: a typed search's full pass hides island gap sea
 
 Filed by cl-loading at coordb's request, 2026-11-29 ~1:55 AM ET; the number is coordb's (reserved for this if the liaison chose option (B) for `#2502`, which it did, 1248). Owner fast track, cl-loading's next after `#2502`.
 
-Related: `#2502`, `#2426` (R2, R4), `#2507`.
+Split (liaison 1261), by cl-loading, 2026-11-29: part a, a fill landing during a search lands filtered, shipped on its own from main. Part b, island seams standing in a search plus the tap-until-filled walk, stays open here.
+
+Part a landed as 47a05777 (gated head 8d676667) and has been live since 1:01 PM ET (deploy b616f5be -> 47a05777; the 15-min watch clean).
+- The fix: readcore's island `redraw` dep runs the search's pass where a filter chooses rows (`readRunsSuspended`), inside the same anchored mutation (as `#262` does for a step back). islandview's `filtering` and `redraw` comments now say what is true.
+- On main a fill could land during a search only late: the reader reaches an island seam with no search standing (its fill is asked), types the words and chooses Mine, then the read answers. Every row it brought stood.
+- The R4 walk's new scene, late-fill, checks it. On main's page it failed on phone, desk and desk2 ("brought 50 rows, and 50 that Mine hides stand"; desk2 49 of 50). On the fix, 0 rows outside Mine stand, and the reader's row moves 0.00 px.
+- Gate: the owner gate on 8d676667 was red only on search-typing-stays-browser, `#2463`'s recorded case (big-mid-slow, frame 9, row 258). Its solo rerun was green, and pwa-installability was rerun on 8d676667's own binary, green. The liaison accepted the evidence (1278).
+- Post-deploy guard, on a local server at 47a05777 with fixtures only, 1:20-1:30 PM ET: late-fill on phone, desk and desk2, the full R4 walk, islands, link-island, and islands-server on the deployed binary. All rc 0. late-fill: 50 rows brought, 50 hidden by Mine (desk2: 49 hidden, the owner's 880 shown); the reader's row moved 0.00 px.
+
+Part b waits:
+- It is stacked on `#2502` (branch cl-loading/2551-fill-search) and lands after `#2502`.
+- It waits for `#2557 filter-walk-past-far-cards`'s fix (mu-filterwalk), and does not deploy before that fix is on main: its seams standing in a search make `#2557` easier to reach.
+- When it rebases, it drops the readcore hunk that part a landed.
+
+Related: `#2502`, `#2426` (R2, R4), `#2507`, `#2557`, `#2463`, `#262`.
