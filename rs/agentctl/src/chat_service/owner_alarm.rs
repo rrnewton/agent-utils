@@ -55,7 +55,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::chat_runtime::reply_windows::{ClosureBatch, ClosureCause};
 use crate::chat_runtime::{DeliveryEntry, RequestCapacityHold, RequestPhase};
 use crate::forward_compat::KeptKeys;
 
@@ -78,9 +77,6 @@ const WARNING: &str = "[chat-bridge WARNING] ";
 const REASON_CHARS: usize = 600;
 /// How often the warning about a full request population repeats while it stays full (#2338).
 pub(crate) const CAPACITY_REPEAT: Duration = Duration::from_secs(60 * 60);
-/// Closed requests one closure notice lists by name; it counts the rest.
-const MAX_LISTED_CLOSURES: usize = 20;
-
 /// Where a notice is posted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Place {
@@ -313,64 +309,6 @@ fn hint(agent: &str, reason: &str) -> String {
     } else {
         String::new()
     }
-}
-
-/// The one notice telling the owner which of their messages a reply window closed unanswered
-/// (#2338), or `None` when `batch` closed none of theirs. One notice per batch, never one per
-/// request.
-pub(crate) fn closure_notice(
-    batch: &ClosureBatch,
-    agent: &str,
-    unanswered_max_age_millis: u64,
-) -> Option<Notice> {
-    let owned: Vec<_> = batch
-        .requests
-        .iter()
-        .filter(|request| request.from_owner)
-        .collect();
-    if owned.is_empty() {
-        return None;
-    }
-    let listed = owned
-        .iter()
-        .take(MAX_LISTED_CLOSURES)
-        .map(|request| {
-            format!(
-                "reply ID {} (sent {}): \"{}\"",
-                request.reply_id,
-                crate::chat_trace::et_clock((request.admitted_at_millis / 1_000) as f64),
-                request.first_line
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    let more = owned.len().saturating_sub(MAX_LISTED_CLOSURES);
-    let more = if more > 0 {
-        format!("; and {more} more")
-    } else {
-        String::new()
-    };
-    let (count, verb) = if owned.len() == 1 {
-        ("1 of your messages".to_owned(), "has")
-    } else {
-        (format!("{} of your messages", owned.len()), "have")
-    };
-    let why = match batch.cause {
-        ClosureCause::Age => format!(
-            "got no reply for {} h, so the bridge closed their reply windows",
-            unanswered_max_age_millis / 3_600_000
-        ),
-        ClosureCause::Capacity => "got no reply, and the bridge closed their reply windows early \
-             to make room for new messages (its request store was full)"
-            .to_owned(),
-    };
-    Some(Notice {
-        text: format!(
-            "{WARNING}{count} to {agent} {verb} {why}: {listed}{more}. {agent} was told. Send a \
-             message again if you still need an answer."
-        ),
-        place: Place::TopLevel,
-    })
 }
 
 /// The one notice telling the owner the chat provider lost events in a gap that the bridge kept

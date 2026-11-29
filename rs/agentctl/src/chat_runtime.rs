@@ -12891,6 +12891,14 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
     /// (#658). `None` when no workspace is configured or the ids are not
     /// Slack-shaped: then the thread is named by number alone, never by a
     /// guessed link.
+    /// The provider permalink of a closed request's thread, for the agent
+    /// summary that outlives the request record (#2555). `None` when no
+    /// workspace is configured or the ids are not provider-shaped.
+    pub(crate) fn closure_thread_link(&self, channel_id: &str, thread_id: &str) -> Option<String> {
+        let workspace = self.config.slack_workspace_url.as_deref()?;
+        crate::chat_links::slack_thread_permalink(workspace, channel_id, thread_id)
+    }
+
     fn message_thread_permalink(&self, message: &SavedMessage) -> Option<String> {
         let workspace = self.config.slack_workspace_url.as_deref()?;
         // A thread reply's root is its `thread_id`; a top-level message is its
@@ -14004,6 +14012,21 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Whether this bridge recorded a publish into `thread_id` at or after
+    /// `after_millis` (#2555): local proof a request in that thread was
+    /// answered outside reply capture. The ledger keeps only its duplicate
+    /// window, so a miss proves nothing; callers must treat it as unknown.
+    pub(crate) fn published_in_thread(&self, thread_id: &str, after_millis: u64) -> bool {
+        if thread_id.is_empty() {
+            return false;
+        }
+        self.read_publish_ledger().is_ok_and(|ledger| {
+            ledger.posts.iter().any(|post| {
+                post.thread_id.as_deref() == Some(thread_id) && post.at_millis >= after_millis
+            })
+        })
     }
 
     /// The recorded publish with caller request id `request_id`, if any (#1239): a retry with

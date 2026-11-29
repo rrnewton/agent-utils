@@ -9,7 +9,7 @@ use crate::chat_runtime::reply_windows::{
     listed_keys, ClosedRequest, ClosureCause, ReplyWindowSettings, WindowSweep,
 };
 use crate::chat_service::owner_alarm::{Notice, OwnerAlarm, DEFAULT_AFTER};
-use crate::chat_service::reply_windows::{capacity_alarm, sweep, tell_closures};
+use crate::chat_service::reply_windows::{agent_notice, capacity_alarm, sweep, tell_closures};
 
 const HOUR: u64 = 3_600_000;
 
@@ -190,20 +190,17 @@ fn an_unanswered_owner_request_closed_by_the_sweep_is_listed_exactly_once() {
     assert_eq!(state.closure_batches().expect("outbox").0.len(), 1);
     assert_eq!(logged.len(), 1, "{logged:?}");
 
-    let mut alarm = OwnerAlarm::new(DEFAULT_AFTER);
     let mut agent_notices: Vec<(String, String)> = Vec::new();
-    let mut owner_notices: Vec<Notice> = Vec::new();
     let mut lines = Vec::new();
     for _ in 0..2 {
         tell_closures(
             &state,
-            Some(&mut alarm),
             &mut |body, id| {
                 agent_notices.push((body.to_owned(), id.to_owned()));
                 Ok(())
             },
-            &mut |_, notices| owner_notices.extend(notices),
             &mut |line| lines.push(line),
+            None,
         );
     }
     let listings: Vec<_> = lines
@@ -220,16 +217,14 @@ fn an_unanswered_owner_request_closed_by_the_sweep_is_listed_exactly_once() {
         "{body}"
     );
     assert!(body.contains("from the owner"), "{body}");
-    assert_eq!(owner_notices.len(), 1, "{owner_notices:?}");
-    let text = &owner_notices[0].text;
+    // #2555: nothing is posted to the owner — the bridge cannot verify the
+    // request went unreplied — and the agent summary says why it is unknown.
     assert!(
-        text.starts_with("[chat-bridge WARNING] 1 of your messages"),
-        "{text}"
+        body.contains("the owner was not told they went unreplied"),
+        "{body}"
     );
-    assert!(
-        text.contains("no reply for 48 h") && text.contains("\"request 1\""),
-        "{text}"
-    );
+    assert!(body.contains("unknown: no captured reply"), "{body}");
+    assert!(body.contains("thread "), "{body}");
     // Every step is done, so the outbox is gone.
     assert!(state.closure_batches().expect("outbox").0.is_empty());
     assert!(!root.join(reply_windows::CLOSURE_OUTBOX_FILE).exists());
@@ -237,7 +232,7 @@ fn an_unanswered_owner_request_closed_by_the_sweep_is_listed_exactly_once() {
 }
 
 #[test]
-fn a_failed_agent_notice_is_tried_again_and_the_log_and_owner_notice_are_not_repeated() {
+fn a_failed_agent_notice_is_tried_again_and_the_log_is_not_repeated() {
     let (state, key, root) = delivered_request("window-notice-retry");
     let admitted = state
         .read_request(&key)
@@ -246,14 +241,11 @@ fn a_failed_agent_notice_is_tried_again_and_the_log_and_owner_notice_are_not_rep
     state
         .close_settled_replies(admitted + 48 * HOUR)
         .expect("sweep");
-    let mut alarm = OwnerAlarm::new(DEFAULT_AFTER);
     let mut attempts = 0;
-    let mut owner = 0;
     let mut listings = 0;
     for _ in 0..3 {
         tell_closures(
             &state,
-            Some(&mut alarm),
             &mut |_, _| {
                 attempts += 1;
                 if attempts == 1 {
@@ -262,11 +254,11 @@ fn a_failed_agent_notice_is_tried_again_and_the_log_and_owner_notice_are_not_rep
                     Ok(())
                 }
             },
-            &mut |_, notices| owner += notices.len(),
             &mut |line| listings += usize::from(line.contains("closed UNANSWERED")),
+            None,
         );
     }
-    assert_eq!((attempts, owner, listings), (2, 1, 1));
+    assert_eq!((attempts, listings), (2, 1));
     assert!(state.closure_batches().expect("outbox").0.is_empty());
     fs::remove_dir_all(root).expect("cleanup");
 }
@@ -452,6 +444,8 @@ fn a_closed_owner_request_awaiting_a_reply_gets_an_alarm_line_naming_its_key() {
     let request = |key: &str, from_owner: bool| ClosedRequest {
         key: key.to_owned(),
         reply_id: format!("{}_1", &key[..6]),
+        channel_id: "Cfixture001".to_owned(),
+        thread_id: "Tfixture001".to_owned(),
         message_number: None,
         first_line: "please review".to_owned(),
         sender_id: if from_owner { "U0OWNER" } else { "U0OTHER" }.to_owned(),
@@ -472,7 +466,13 @@ fn a_closed_owner_request_awaiting_a_reply_gets_an_alarm_line_naming_its_key() {
         owner_notified: false,
         unknown: Default::default(),
     };
-    let owner = agent_notice(&batch(vec![request(&owner_key, true)]), 48 * HOUR);
+    let (state, _key, root) = delivered_request("window-alarm-line");
+    let owner = agent_notice(
+        &batch(vec![request(&owner_key, true)]),
+        &state,
+        48 * HOUR,
+        None,
+    );
     let first = owner.lines().next().expect("first line");
     assert!(
         first.starts_with(&format!(
@@ -481,21 +481,29 @@ fn a_closed_owner_request_awaiting_a_reply_gets_an_alarm_line_naming_its_key() {
         "{first}"
     );
     assert!(first.contains("`agentctl chat publish`"), "{first}");
-    let other = agent_notice(&batch(vec![request(&other_key, false)]), 48 * HOUR);
+    let other = agent_notice(
+        &batch(vec![request(&other_key, false)]),
+        &state,
+        48 * HOUR,
+        None,
+    );
     assert!(!other.contains("[chat-bridge ALARM]"), "{other}");
     assert!(
-        other.starts_with("[chat-bridge] 1 chat request(s) got no reply"),
+        other.contains("1 chat request(s) had no captured reply"),
         "{other}"
     );
     // Both in one batch: one alarm line, for the owner's.
     let both = agent_notice(
         &batch(vec![request(&other_key, false), request(&owner_key, true)]),
+        &state,
         48 * HOUR,
+        None,
     );
     assert_eq!(both.matches("[chat-bridge ALARM]").count(), 1, "{both}");
     assert!(
         both.contains(&owner_key) && !both.lines().next().unwrap_or_default().contains(&other_key)
     );
+    fs::remove_dir_all(root).expect("cleanup");
 }
 
 #[test]
@@ -1041,6 +1049,8 @@ fn the_closure_outbox_merges_batches_past_its_bound_and_never_drops_one() {
     let request = |n: u64| ClosedRequest {
         key: format!("bound-key-{n}"),
         reply_id: format!("{n}"),
+        channel_id: "Cfixture001".to_owned(),
+        thread_id: "Tfixture001".to_owned(),
         message_number: None,
         first_line: format!("request {n}"),
         sender_id: "U0OWNER0001".to_owned(),
@@ -1079,4 +1089,157 @@ fn the_closure_outbox_merges_batches_past_its_bound_and_never_drops_one() {
         "a merged batch has a new ID"
     );
     assert!(!oldest.agent_notified && !oldest.owner_notified && !oldest.logged);
+}
+
+#[test]
+fn a_publish_into_the_thread_counts_as_answered_in_the_agent_summary() {
+    // #2555 (i): the request was answered by `chat publish` into its thread,
+    // not by reply capture, so reply_count stayed 0 — the summary must not
+    // list it as unanswered, and nothing goes to the owner.
+    let (state, key, root) = delivered_request("window-publish-answered");
+    let record = state.read_request(&key).expect("request");
+    state
+        .record_publish(crate::chat_runtime::PublishLedgerPost {
+            request_id: "publish-fixture".to_owned(),
+            channel_id: record.message.channel_id.clone(),
+            thread_id: Some(record.message.thread_id.clone()),
+            body: "answered by publish".to_owned(),
+            message_id: "m-publish-fixture".to_owned(),
+            at_millis: record.admitted_at_millis + 60_000,
+        })
+        .expect("record publish");
+    let admitted = record.admitted_at_millis;
+    state
+        .close_settled_replies(admitted + 48 * HOUR)
+        .expect("sweep");
+    let mut notices: Vec<String> = Vec::new();
+    tell_closures(
+        &state,
+        &mut |body, _id| {
+            notices.push(body.to_owned());
+            Ok(())
+        },
+        &mut |_| {},
+        None,
+    );
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("answered by a publish into their thread"),
+        "{}",
+        notices[0]
+    );
+    assert!(
+        !notices[0].contains("unknown: no captured reply"),
+        "{}",
+        notices[0]
+    );
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn a_file_reply_counts_as_answered_exactly_like_a_captured_one() {
+    // #2555, liaison addition: `chat reply --file` stores through
+    // submit_reply, the same record a captured reply ends in; once sent,
+    // the sweep must class the request answered and list nothing.
+    let (state, key, root) = delivered_request("window-file-reply");
+    let route = state
+        .next_reply_route(&key)
+        .expect("route")
+        .expect("open route");
+    state
+        .submit_reply(&key, &route.identifier, "answer from a file")
+        .expect("submit file reply");
+    let mut transport = PermanentReplyTransport::default();
+    state
+        .publish_one(&key, &mut transport)
+        .expect("publish")
+        .expect("provider receipt");
+    let ordinal = state.read_request(&key).expect("request").reply_count;
+    let sent = state
+        .read_reply(&key, ordinal)
+        .expect("reply")
+        .sent_at_millis
+        .expect("sent time");
+    let swept = state
+        .close_settled_replies(sent + 24 * HOUR)
+        .expect("sweep");
+    assert_eq!((swept.answered, swept.unanswered), (1, 0), "{swept:?}");
+    assert!(state.closure_batches().expect("outbox").0.is_empty());
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn a_startup_backlog_is_summarised_once_and_never_retold_after_a_restart() {
+    // #2555 (2): the first drain of a run summarises the backlog to the
+    // agent; the outbox marks persist, so a restarted run (a fresh
+    // tell_closures with a new start time) tells nothing again.
+    let (state, key, root) = delivered_request("window-startup-backlog");
+    let admitted = state
+        .read_request(&key)
+        .expect("request")
+        .admitted_at_millis;
+    state
+        .close_settled_replies(admitted + 48 * HOUR)
+        .expect("sweep");
+    let run_start = admitted + 49 * HOUR;
+    let mut notices: Vec<String> = Vec::new();
+    tell_closures(
+        &state,
+        &mut |body, _id| {
+            notices.push(body.to_owned());
+            Ok(())
+        },
+        &mut |_| {},
+        Some(run_start),
+    );
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("closed in the backlog this bridge found at startup"),
+        "{}",
+        notices[0]
+    );
+    // A restart: even with a later start time, nothing is re-summarised.
+    let mut again: Vec<String> = Vec::new();
+    tell_closures(
+        &state,
+        &mut |body, _id| {
+            again.push(body.to_owned());
+            Ok(())
+        },
+        &mut |_| {},
+        Some(run_start + HOUR),
+    );
+    assert!(again.is_empty(), "{again:?}");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn the_agent_summary_is_bounded_and_counts_the_rest() {
+    // #2555: at most MAX_LISTED requests are named; the rest are counted.
+    let (state, _key, root) = delivered_request("window-summary-bound");
+    let request = |n: u64| ClosedRequest {
+        key: format!("bound-key-{n}"),
+        reply_id: format!("{n}"),
+        channel_id: "Cfixture001".to_owned(),
+        thread_id: "Tfixture001".to_owned(),
+        message_number: None,
+        first_line: format!("request {n}"),
+        sender_id: "Ufixture001".to_owned(),
+        from_owner: true,
+        admitted_at_millis: 1_790_000_000_000 + n,
+        unknown: crate::forward_compat::KeptKeys::default(),
+    };
+    let requests: Vec<ClosedRequest> = (0..60).map(request).collect();
+    state
+        .append_closure_batch_locked(ClosureCause::Age, 1_790_000_100_000, 0, requests)
+        .expect("append");
+    let (batches, _) = state.closure_batches().expect("outbox");
+    let body = agent_notice(&batches[0], &state, 48 * HOUR, None);
+    assert!(body.contains("- and 10 more"), "{body}");
+    assert_eq!(
+        body.matches("unknown: no captured reply").count(),
+        50,
+        "{body}"
+    );
+    fs::remove_dir_all(root).expect("cleanup");
 }

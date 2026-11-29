@@ -5,14 +5,16 @@
 //! Each pass of the owner loop, TUI or headless, calls [`ReplyWindowWatch::step`]. Every
 //! [`SWEEP_INTERVAL`] it sweeps ([`BridgeState::close_settled_replies`]); every
 //! [`CHECK_INTERVAL`] it drains the closure outbox, where the sweep and admission's forced closes
-//! list each unanswered request before they close it: each request is logged, one notice listing
-//! them is queued to the bridge's agent, and one owner-alarm notice lists the owner's own. Each
+//! list each unanswered request before they close it: each request is logged and one summary
+//! listing them is queued to the bridge's agent. The owner is not told the requests went
+//! unreplied: the bridge can prove a request was answered (a captured reply, or a publish into
+//! its thread) but never that it was not, so an unverified claim is not posted (#2555). Each
 //! step is recorded in the outbox once done, so a restart neither repeats nor skips one. It also
 //! asks the owner alarm whether the full-population warning or its all-clear is due.
 
 use std::time::{Duration, Instant};
 
-use super::owner_alarm::{self, Notice, OwnerAlarm};
+use super::owner_alarm::{Notice, OwnerAlarm};
 use super::{post_alarm_notices, reborrow, save_owner_alarm, service_log, RootMessageTransport};
 use crate::agent::DrainOptions;
 use crate::chat_runtime::reply_windows::{
@@ -38,6 +40,11 @@ pub(crate) struct ReplyWindowWatch {
     high_water: HighWater,
     /// The capacity hold whose alarm the agent was given, by when it began (#2440).
     hold_told: Option<u64>,
+    /// When this run started, in Unix milliseconds: requests admitted before
+    /// it that the first drain closes are the startup backlog (#2555).
+    started_millis: u64,
+    /// Whether this run's first closure drain has happened.
+    first_drain_done: bool,
 }
 
 impl Default for ReplyWindowWatch {
@@ -47,6 +54,8 @@ impl Default for ReplyWindowWatch {
             next_check: Instant::now(),
             high_water: HighWater::default(),
             hold_told: None,
+            started_millis: chat_runtime::unix_millis(),
+            first_drain_done: false,
         }
     }
 }
@@ -215,15 +224,18 @@ impl ReplyWindowWatch {
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         };
+        let run_started = if self.first_drain_done {
+            None
+        } else {
+            Some(self.started_millis)
+        };
         tell_closures(
             state,
-            alarm.as_deref_mut(),
             &mut notify,
-            &mut |alarm, notices| {
-                post_alarm_notices(alarm, notices, state, reborrow(&mut transport));
-            },
             &mut |line| service_log(line),
+            run_started,
         );
+        self.first_drain_done = true;
         match state.request_population() {
             Ok((count, _)) => high_water_step(
                 &mut self.high_water,
@@ -293,23 +305,77 @@ pub(crate) fn sweep(state: &BridgeState, now_millis: u64, log: &mut dyn FnMut(St
     }
 }
 
-/// The notice for the bridge's agent listing the unanswered requests `batch` closed.
-pub(crate) fn agent_notice(batch: &ClosureBatch, unanswered_max_age_millis: u64) -> String {
+/// What the bridge's own records prove about one closed request (#2555).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClosureEvidence {
+    /// A publish into the request's thread is in the bridge's publish
+    /// ledger: it was answered outside reply capture.
+    Publish,
+    /// Neither a captured reply nor a recorded publish: it may still have
+    /// been answered inline in the provider thread, which the bridge
+    /// cannot see (#2568). Never claimable as unanswered.
+    Unknown,
+}
+
+/// Classify one closed request from the bridge's own records.
+fn classify(
+    state: &BridgeState,
+    request: &crate::chat_runtime::reply_windows::ClosedRequest,
+) -> ClosureEvidence {
+    if state.published_in_thread(&request.thread_id, request.admitted_at_millis) {
+        ClosureEvidence::Publish
+    } else {
+        ClosureEvidence::Unknown
+    }
+}
+
+/// The summary for the bridge's agent listing the requests `batch` closed
+/// whose replies the bridge cannot account for. It claims only what the
+/// records prove: a request with a recorded publish into its thread is
+/// listed as answered elsewhere, and the rest are unknown — the bridge
+/// cannot show they went unreplied, so the owner is not told they did
+/// (#2555). Bounded to [`MAX_LISTED`] named requests plus a count.
+pub(crate) fn agent_notice(
+    batch: &ClosureBatch,
+    state: &BridgeState,
+    unanswered_max_age_millis: u64,
+    run_started_millis: Option<u64>,
+) -> String {
     let why = match batch.cause {
         ClosureCause::Age => format!(
-            "got no reply for {} h, so the chat bridge closed their reply windows",
+            "had no captured reply for {} h, so the chat bridge closed their reply windows",
             unanswered_max_age_millis / 3_600_000
         ),
-        ClosureCause::Capacity => "got no reply, and the chat bridge closed their reply windows \
-             early to make room for new messages (its request store was full)"
+        ClosureCause::Capacity => "had no captured reply, and the chat bridge closed their \
+             reply windows early to make room for new messages (its request store was full)"
             .to_owned(),
     };
+    let classified: Vec<(
+        &crate::chat_runtime::reply_windows::ClosedRequest,
+        ClosureEvidence,
+    )> = batch
+        .requests
+        .iter()
+        .map(|request| (request, classify(state, request)))
+        .collect();
+    let unknowns: Vec<_> = classified
+        .iter()
+        .filter(|(_, evidence)| *evidence == ClosureEvidence::Unknown)
+        .map(|(request, _)| *request)
+        .collect();
+    let published = classified.len() - unknowns.len();
+    let backlog = run_started_millis.map_or(0, |started| {
+        unknowns
+            .iter()
+            .filter(|request| request.admitted_at_millis < started)
+            .count()
+    });
     let mut lines = Vec::new();
-    // An owner's request closed to make room while it still awaited the agent's reply: an alarm
-    // line each, naming its key, so the agent answers it by publish at once (#2440, lead-014).
+    // An owner's request closed to make room while the bridge holds no
+    // answer for it: an alarm line each, naming its key, so the agent
+    // answers it by publish at once (#2440, lead-014).
     if batch.cause == ClosureCause::Capacity {
-        for request in batch
-            .requests
+        for request in unknowns
             .iter()
             .filter(|request| request.from_owner)
             .take(MAX_LISTED)
@@ -323,13 +389,19 @@ pub(crate) fn agent_notice(batch: &ClosureBatch, unanswered_max_age_millis: u64)
         }
     }
     lines.push(format!(
-        "[chat-bridge] {} chat request(s) {why}; their reply IDs take no more replies, and the \
-         owner was told about their own:",
+        "[chat-bridge] {} chat request(s) {why}; their reply IDs take no more replies. The \
+         bridge cannot show whether they were answered outside reply capture (an inline reply \
+         in the thread, or one from before reply capture), so the owner was not told they went \
+         unreplied:",
         batch.requests.len()
     ));
-    for request in batch.requests.iter().take(MAX_LISTED) {
+    for request in unknowns.iter().take(MAX_LISTED) {
+        let thread = state
+            .closure_thread_link(&request.channel_id, &request.thread_id)
+            .unwrap_or_else(|| request.thread_id.clone());
         lines.push(format!(
-            "- reply ID {} (sent {}{}): \"{}\"",
+            "- reply ID {} (sent {}{}): \"{}\" — thread {} — unknown: no captured reply, and no \
+             publish into its thread in the bridge's records",
             request.reply_id,
             crate::chat_trace::et_clock((request.admitted_at_millis / 1_000) as f64),
             if request.from_owner {
@@ -337,12 +409,24 @@ pub(crate) fn agent_notice(batch: &ClosureBatch, unanswered_max_age_millis: u64)
             } else {
                 ""
             },
-            request.first_line
+            request.first_line,
+            thread
         ));
     }
-    let more = batch.requests.len().saturating_sub(MAX_LISTED);
+    let more = unknowns.len().saturating_sub(MAX_LISTED);
     if more > 0 {
         lines.push(format!("- and {more} more"));
+    }
+    if published > 0 {
+        lines.push(format!(
+            "- {published} closed request(s) were answered by a publish into their thread \
+             (recorded by the bridge) and are not listed as unanswered."
+        ));
+    }
+    if backlog > 0 {
+        lines.push(format!(
+            "- {backlog} of these were closed in the backlog this bridge found at startup."
+        ));
     }
     lines.push(
         "If one still needs an answer, answer it in its thread with `agentctl chat publish`."
@@ -351,15 +435,20 @@ pub(crate) fn agent_notice(batch: &ClosureBatch, unanswered_max_age_millis: u64)
     lines.join("\n")
 }
 
-/// Tell about every closure batch in the outbox: log each request, queue one notice to the agent
-/// through `notify(body, message_id)`, and hand one owner-alarm notice to `post`. A step that
-/// fails is tried again at the next check; one that succeeded is recorded and never repeated.
+/// Tell about every closure batch in the outbox: log each request, and queue
+/// one summary to the agent through `notify(body, message_id)`. The owner
+/// step of a batch is recorded done without posting: the bridge cannot
+/// verify a request went unreplied from its own records, so it claims
+/// nothing to the owner (#2555). `run_started_millis` is `Some` only on a
+/// run's first drain, marking requests admitted before the run as the
+/// startup backlog. A step that fails is tried again at the next check;
+/// one that succeeded is recorded and never repeated — across restarts too,
+/// because the marks live in the outbox.
 pub(crate) fn tell_closures(
     state: &BridgeState,
-    mut alarm: Option<&mut OwnerAlarm>,
     notify: &mut dyn FnMut(&str, &str) -> Result<(), String>,
-    post: &mut dyn FnMut(&mut OwnerAlarm, Vec<Notice>),
     log: &mut dyn FnMut(String),
+    run_started_millis: Option<u64>,
 ) {
     let (batches, dropped) = match state.closure_batches() {
         Ok(found) => found,
@@ -378,7 +467,6 @@ pub(crate) fn tell_closures(
              untold because the closure list was full"
         ));
     }
-    let agent_label = state.config().agent_label.clone();
     for batch in batches {
         let mut mark = |step: ClosureStep, log: &mut dyn FnMut(String)| {
             if let Err(error) = state.mark_closure_batch(&batch.id, step, clear_dropped) {
@@ -416,7 +504,12 @@ pub(crate) fn tell_closures(
             mark(ClosureStep::Logged, log);
         }
         if !batch.agent_notified {
-            let body = agent_notice(&batch, rules.unanswered_max_age_millis);
+            let body = agent_notice(
+                &batch,
+                state,
+                rules.unanswered_max_age_millis,
+                run_started_millis,
+            );
             let message_id = format!("chat-window-closed-{}", batch.id);
             match notify(&body, &message_id) {
                 Ok(()) => mark(ClosureStep::AgentNotified, log),
@@ -428,16 +521,14 @@ pub(crate) fn tell_closures(
             }
         }
         if !batch.owner_notified {
-            let notice =
-                owner_alarm::closure_notice(&batch, &agent_label, rules.unanswered_max_age_millis);
-            match (notice, alarm.as_deref_mut()) {
-                (Some(notice), Some(alarm)) => post(alarm, vec![notice]),
-                (Some(notice), None) => log(format!(
-                    "agentctl: chat reply windows: owner alarm off; not posted: {}",
-                    notice.text
-                )),
-                (None, _) => {}
-            }
+            // Recorded done without posting (#2555): from its own records
+            // the bridge can prove a request was answered, never that it
+            // was not, so the owner is told nothing about these closures.
+            log(
+                "agentctl: chat reply windows: the owner was not told these requests went \
+                 unreplied: the bridge cannot verify that from its own records"
+                    .to_owned(),
+            );
             mark(ClosureStep::OwnerNotified, log);
         }
     }

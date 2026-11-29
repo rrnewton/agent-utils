@@ -207,6 +207,13 @@ pub(crate) struct ClosedRequest {
     pub(crate) key: String,
     /// The reply ID its prompt gave.
     pub(crate) reply_id: String,
+    /// The request's channel and thread, so the agent summary can name the
+    /// thread after the record itself is gone (#2555). Absent in batches
+    /// written before these were recorded.
+    #[serde(default)]
+    pub(crate) channel_id: String,
+    #[serde(default)]
+    pub(crate) thread_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) message_number: Option<u64>,
     /// The first line of the message, cut to [`FIRST_LINE_CHARS`].
@@ -384,6 +391,8 @@ impl BridgeState {
         ClosedRequest {
             key: record.key.clone(),
             reply_id: current_reply_id(record, alias),
+            channel_id: record.message.channel_id.clone(),
+            thread_id: record.message.thread_id.clone(),
             message_number: record.message_number,
             first_line: first_line(&record.message.text),
             sender_id: record.message.sender_id.clone(),
