@@ -100,12 +100,16 @@ row also carries `admission_floor_evidence`: the admission floor
 (the landing-branch tip observed under the admission lock,
 optionally fetched first) that the engine proved is an ancestor
 of the target before creating the checkout. The shape is
-contract `local-ci-hub/admission-floor/v1` with exactly nine
+contract `local-ci-hub/admission-floor/v1` with exactly ten
 fields — `contract`, `kind` (`current-main`, the only v1 kind),
 `target_sha`, `target_tree`, `floor_sha`, `floor_tree`,
 `observed_main_sha` (equal to `floor_sha` for `current-main`),
-`observed_at` (RFC 3339 UTC), and `run_id` — every sha/tree 40
-lowercase hex, bound to the row's own `commit` and `run_id`. The
+`observed_at` (RFC 3339 UTC), `run_id`, and `fetched` (a
+required boolean: true when the floor ref was fetched from its
+remote before observation, false when it is the local tip as
+found — every row says honestly which kind of floor it
+carries) — every sha/tree 40 lowercase hex, bound to the row's
+own `commit` and `run_id`. The
 qualifying predicate and `ledger qualified-rows` evaluate that
 one shape through a single shared validator: malformed or
 unbound evidence fails closed (withheld, never listed), and

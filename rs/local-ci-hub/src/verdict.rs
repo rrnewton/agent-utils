@@ -572,15 +572,19 @@ pub const ADMISSION_FLOOR_CONTRACT: &str = "local-ci-hub/admission-floor/v1";
 /// path ([`row_qualifies`]) and the qualified-rows view
 /// ([`is_qualified_measurement`]) share.
 ///
-/// The evaluated shape is deliberately small: exactly the nine keys
+/// The evaluated shape is deliberately small: exactly the ten keys
 /// `contract`, `kind`, `target_sha`, `target_tree`, `floor_sha`,
-/// `floor_tree`, `observed_main_sha`, `observed_at`, `run_id`;
-/// contract [`ADMISSION_FLOOR_CONTRACT`]; kind `current-main` (the
-/// only v1 kind: the floor is the observed landing-branch tip and
-/// the target contains it); every sha/tree 40 lowercase hex;
-/// `target_sha` bound to the row's `commit` and `run_id` to the
-/// row's `run_id`; `observed_main_sha == floor_sha`; `observed_at`
-/// RFC 3339 UTC. Unknown or duplicate keys refuse. Ancestry (floor
+/// `floor_tree`, `observed_main_sha`, `observed_at`, `run_id`,
+/// `fetched`; contract [`ADMISSION_FLOOR_CONTRACT`]; kind
+/// `current-main` (the only v1 kind: the floor is the observed
+/// landing-branch tip and the target contains it); every sha/tree
+/// 40 lowercase hex; `target_sha` bound to the row's `commit` and
+/// `run_id` to the row's `run_id`; `observed_main_sha ==
+/// floor_sha`; `observed_at` RFC 3339 UTC; `fetched` a required
+/// boolean saying whether the floor ref was fetched from its
+/// remote before observation (the predicate requires the honest
+/// declaration but does not otherwise judge it in v1). Unknown or
+/// duplicate keys refuse. Ancestry (floor
 /// is an ancestor of target) is NOT re-proven here: the writing
 /// engine proves it under its admission lock, and the CLI layer can
 /// re-prove it with git; this pure predicate judges shape and
@@ -591,7 +595,7 @@ pub fn admission_floor_refusal(row: &PyValue) -> Option<String> {
     let PyValue::Object(pairs) = evidence else {
         return Some("admission-floor-not-object".to_owned());
     };
-    const KEYS: [&str; 9] = [
+    const KEYS: [&str; 10] = [
         "contract",
         "kind",
         "target_sha",
@@ -601,6 +605,7 @@ pub fn admission_floor_refusal(row: &PyValue) -> Option<String> {
         "observed_main_sha",
         "observed_at",
         "run_id",
+        "fetched",
     ];
     let mut seen: Vec<&str> = Vec::new();
     for (key, _) in pairs {
@@ -662,6 +667,11 @@ pub fn admission_floor_refusal(row: &PyValue) -> Option<String> {
         match str_of(row, "run_id") {
             Some(run_id) if !run_id.is_empty() && run_id == field("run_id")? => {}
             _ => return Err("admission-floor-run-id-unbound".to_owned()),
+        }
+        match evidence.get("fetched") {
+            Some(PyValue::Bool(_)) => {}
+            None | Some(PyValue::Null) => return Err("admission-floor-missing-fetched".to_owned()),
+            Some(_) => return Err("admission-floor-fetched-invalid".to_owned()),
         }
         Ok(())
     })();
@@ -1381,6 +1391,7 @@ mod tests {
             ("observed_main_sha".to_owned(), hex40("b")),
             ("observed_at".to_owned(), s("2030-01-01T00:00:00Z")),
             ("run_id".to_owned(), s("run-1")),
+            ("fetched".to_owned(), PyValue::Bool(true)),
         ])
     }
 
@@ -1477,6 +1488,19 @@ mod tests {
             (
                 mutated("run_id", s("run-2")),
                 "admission-floor-run-id-unbound",
+            ),
+            (dropped("fetched"), "admission-floor-missing-fetched"),
+            (
+                mutated("fetched", PyValue::Null),
+                "admission-floor-missing-fetched",
+            ),
+            (
+                mutated("fetched", s("yes")),
+                "admission-floor-fetched-invalid",
+            ),
+            (
+                mutated("fetched", int(1)),
+                "admission-floor-fetched-invalid",
             ),
         ];
         for (evidence, want) in cases {

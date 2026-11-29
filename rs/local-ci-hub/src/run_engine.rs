@@ -457,6 +457,7 @@ fn build_event(
     floor_sha: &str,
     floor_tree: &str,
     observed_at: &str,
+    fetched: bool,
     started_at: &str,
     finished_at: &str,
     host: &str,
@@ -475,6 +476,7 @@ fn build_event(
         ("observed_main_sha".to_owned(), s(floor_sha)),
         ("observed_at".to_owned(), s(observed_at)),
         ("run_id".to_owned(), s(run_id)),
+        ("fetched".to_owned(), PyValue::Bool(fetched)),
     ]);
     let mut row: Vec<(String, PyValue)> = vec![
         ("schema_version".to_owned(), PyValue::Int("6".into())),
@@ -1226,6 +1228,7 @@ pub fn execute(
         &floor_sha,
         &floor_tree,
         &observed_at,
+        fetch && project.validate_remote.is_some(),
         &started_at,
         &finished_at,
         &host,
@@ -1386,6 +1389,7 @@ mod tests {
             &floor,
             &"d".repeat(40),
             "2030-01-01T00:00:00Z",
+            false,
             "2030-01-01T00:00:00Z",
             "2030-01-01T00:01:00Z",
             "host1",
