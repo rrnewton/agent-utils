@@ -7669,6 +7669,8 @@ _FENCED_FINISH_LOCK_WAIT_SECONDS = 600.0
 class _FencedFinishBusy(Refusal):
     """The fenced finish's bounded state-lock wait expired (#2146)."""
 
+    refusal_class = "busy"
+
 
 @contextlib.contextmanager
 def _fenced_finish_locks(
@@ -75696,7 +75698,8 @@ def _remove_validate_batch_grouped(
                     ):
                         raise Refusal(
                             "private cleanup fence identity changed after its "
-                            f"grouped census: {_recheck_fenced_path}"
+                            f"grouped census: {_recheck_fenced_path}",
+                            refusal_class="moment",
                         )
                     _grouped_current, _grouped_finish = (
                         _revalidate_prepared_private_finish(
