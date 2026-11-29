@@ -1,6 +1,6 @@
 ---
 title: 'local-ci-hub-s2-predicate-completion: one full-validation predicate, targeted-only answers, qualified-rows view'
-status: open
+status: closed
 priority: 1
 issue_type: task
 assignee: mu-rustport
@@ -8,7 +8,8 @@ labels:
 - local-ci-hub
 - rust-primary
 created_at: 2026-11-28T12:02:00-05:00
-updated_at: 2026-11-28T16:43:00-05:00
+updated_at: 2026-11-28T20:45:00-05:00
+closed_at: 2026-11-28T20:45:00-05:00
 ---
 
 # Description
@@ -40,3 +41,9 @@ The consumer has since defined ONE full-validation predicate as the single seat 
 Slice S2 of the #1365 campaign; number pre-assigned by the coordinator (2026-11-28). The predicate portion is sequenced first inside the slice because #2469 (time-green form A) depends on it.
 
 Known difference (2026-11-28): `ledger qualified-rows` cannot yet evaluate the authority's admission floor-evidence clause (the admission clause family is a documented skip in the verdict module). Per the consumer lead's direction the view fails closed meanwhile: a row carrying `admission_floor_evidence` is refused by name (`admission-floor-evidence-unevaluated`) and never listed, so the view never names a row the authority's check would refuse. The difference closes when the admission clause family lands later in this slice's predicate completion.
+
+Receipt profile clause, settled with the consumer lead (2026-11-28): qualifying receipts keep the authority's exact clauses (profile == "full" with an absent profile refusing, exact selection_mode equality, no label cover) — they gate landing and stay fail-closed. Only the metrics path uses the shared full-validation predicate. If receipts ever move onto the shared predicate, the consumer team will say so and the port follows then.
+
+## Resolution
+
+Landed on main 2026-11-28: f057e999 (the `full_cover` module mirroring the authority's single full-validation predicate for the metrics path), then b1fd833f (commit-verdict labels + qualified-rows view) and 981f2ec9 (qualified-rows refuses admission-floor rows by name). The receipt qualifying predicate is unchanged throughout, per the settled clause decision above. The remaining skipped clause families (admission, disjoint-main, cell-results) continue as the rest of this slice's predicate completion on follow-up issues as the coordinator numbers them.
