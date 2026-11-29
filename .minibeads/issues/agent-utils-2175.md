@@ -42,3 +42,9 @@ Desk screenshot walk on #2258's head (tip) against unmodified main, alternating,
 - Scene 82-agent-replies-jump alone (`run.sh --screenshots --only 82-agent-replies-jump`, desk profiles): tip 5/5, main 5/5 (load1 194-228).
 - Full desk walk (the step's own arguments): tip 5/5, main 5/5 (load1 134-214), scene 82 ok in all 10.
 - Tip total under the bar: scene 82 passed 13 of 14 walks; the one red (load1 193-233) was the walk's `state '82-agent-replies-jump' was NOT reached ... (TimeoutError)` (a 45 s wait). Main: 10 of 10 here plus cl-flaketriage's 6 of 6 above. The tip's only page change is inside the search's thread-view parking, which scene 82 never reaches (it never opens the search), so this reads as a low-rate scene-82 timeout (about 1 in 14 walks, plus one owner-gate red on the same head), not a regression; which of scene 82's waits expires is not yet known.
+
+## New Discuss failure form, 2026-11-29 (mu-gappress)
+
+A second form of the Discuss cloud-prepare race: `vibe-talk.check.discuss-browser` failing with "the cloud read prepared [], not the Discuss key" — no speech prepare was recorded when the walk counted them. First seen on an owner gate (log kept with that gate's evidence), on a head whose change does not reach Discuss read preparation. A solo rerun of the step on that head passed, and a main control (four runs of the walk against main's page, alternating with the head's page) was green in all four, with the head's page also green in three of four (its one failure the close/reopen prepare-count form above).
+
+SIGNATURE vibe-talk.check.discuss-browser "the cloud read prepared \[\], not the Discuss key" #2175; main control: 4/4 green on main as above; EXPIRES 2026-12-13
