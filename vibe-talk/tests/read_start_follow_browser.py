@@ -207,7 +207,9 @@ def walk(context: "BrowserContext", page: "Page", api: HeldApi, url: str, label:
         moves = [f"f{i}: top {float(frame['top']):.1f}, row {float(frame['anchor']):.1f}, playing {frame['playing']}"
                  for i, frame in enumerate(trace) if i > 0 and frame["anchor"] is not None and trace[i - 1]["anchor"] is not None
                  and abs(float(frame["anchor"]) - float(trace[i - 1]["anchor"])) > 0.25]
-        check(drift <= 0.5, f"{label}: the row the reader was looking at ({trace[0]['anchorId']}) moved {drift:.1f} px "
+        # `#2564`: the move is printed to three decimals, so a 0.484 px compensation residual (a whole-pixel scroll
+        # taking back a fractional layout change above the row) is not read as "0.5", at the limit.
+        check(drift <= 0.5, f"{label}: the row the reader was looking at ({trace[0]['anchorId']}) moved {drift:.3f} px "
                             f"after the start (limit 0.5); frames where it moved: {moves[:8]}")
         # The way back: while the read plays with its row off screen, the jump-to-reading chip shows.
         playing = [frame for frame in trace if frame["playing"]]
@@ -220,7 +222,7 @@ def walk(context: "BrowserContext", page: "Page", api: HeldApi, url: str, label:
             played = target in api.reads
         check(played, f"{label}: the read of {target} did not play after the start (audio fetched: {api.reads})")
         return (f"{label}-{move}: scrolled to {away:.0f} px in the window; pull-back {pull_back:.1f} px over {len(tops)} frames; "
-                f"the reader's row moved {drift:.1f} px; the read played ({len(playing)} frames), the Reading chip shown")
+                f"the reader's row moved {drift:.3f} px; the read played ({len(playing)} frames), the Reading chip shown")
     # The start-follow ran: the list came back toward the row (into the band, or as far as the
     # list's head allows for the first message) and the row stands in the port.
     check(pull_back > 50 and (any(frame["inBand"] for frame in trace) or bool(trace[-1]["seen"])),
