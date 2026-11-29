@@ -105,6 +105,9 @@ export interface SearchRowsDependencies {
   setSearched(count: SearchCount): void;
   searchWalkHeld(): boolean;
   preservingScroll(fn: () => void, cause?: ScrollCause): void;
+  /** `#2552`: hold `anchor` at its present top across `fn`, through the scroll owner.
+   * Optional for doubles, which fall back to `preservingScroll`. */
+  preservingScrollAt?(anchor: Element, fn: () => void): void;
   /** `#2257`: move the list by `delta` through the scroll owner (its own write). Optional for doubles. */
   nudge?(area: HTMLElement, delta: number): void;
   /** `#2257`: the viewport y the floating search panel covers down to (the filter keeper's head). */
@@ -1264,7 +1267,13 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
         // floating chip panel, never under it with only its last line
         // showing. (Before: the row was only refocused, preventScroll, so
         // an opened run's first row could sit under the panel.)
-        if (deps.intoView) deps.intoView(first, "start");
+        // `#2552` (liaison 1262): not for a search gap. There the press holds the
+        // pressed line's place and the opened rows grow below it in place; the
+        // reader scrolls to them. Landing the first opened row at the head
+        // would move what stands above the stretch — the very jump the press
+        // must not make. Card and unpack gaps keep the landing as they are.
+        const searchGap = !lineEl.gapUnpack && !lineEl.gapCards;
+        if (!searchGap && deps.intoView) deps.intoView(first, "start");
         if (focused) {
           first.setAttribute("tabindex", "-1");
           first.focus({ preventScroll: true });
@@ -1299,8 +1308,21 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
       for (let next = at - 1; next >= 0 && !rowShown(rows[next] as HTMLElement); next -= 1) take(rows[next] as HTMLElement);
     }
     if (first === null) return null;
-    if (deps.screen() === "main" && deps.view() === "discord") deps.preservingScroll(applySearch, "other");
-    else applySearch();
+    if (deps.screen() === "main" && deps.view() === "discord") {
+      // `#2552 search-gap-press-moves-reader` (owner rule 370): a press holds the
+      // pressed line's place — what stands just above the opened stretch. For a line
+      // below its row that is the row itself; for a line above its row it is the drawn
+      // thing standing before that row. The page's reading row is not the anchor here:
+      // the reader's hand just named the place. The opened rows grow below it.
+      let anchor: Element = row;
+      if (!below) {
+        let before = row.previousElementSibling;
+        while (before && before.getClientRects().length === 0) before = before.previousElementSibling;
+        if (before) anchor = before;
+      }
+      if (deps.preservingScrollAt) deps.preservingScrollAt(anchor, applySearch);
+      else deps.preservingScroll(applySearch, "other");
+    } else applySearch();
     return first;
   }
 

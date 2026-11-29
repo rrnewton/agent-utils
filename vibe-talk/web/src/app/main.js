@@ -3327,6 +3327,7 @@ const searchRows = createSearchRows({
   setSearched: (count) => { columnWork.active().searched = count; },
   searchWalkHeld: () => Boolean(columnWork.active().searchWalk),
   preservingScroll,
+  preservingScrollAt: (anchor, mutate) => scrollKeeping.preservingScrollAt(el("scroll-area"), anchor, anchor.getBoundingClientRect().top, mutate),
   intoView: (element, block) => scrollKeeping.intoView(element, block),
   applyReadRuns: () => applyReadRuns(),
   threading: () => providerFacts.threading(),

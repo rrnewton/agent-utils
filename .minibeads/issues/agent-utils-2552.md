@@ -3,7 +3,7 @@ title: 'search-gap-press-moves-reader: pressing an "N unmatched messages" line m
 status: open
 priority: 1
 issue_type: bug
-assignee: cl-loading
+assignee: mu-gappress
 labels:
 - vibe-talk
 - owner-ui
@@ -54,3 +54,5 @@ The other `preservingScroll(…, "other")` callers keep their anchors. This is a
 Filed by cl-loading at coordb's request, 2026-11-29 ~5:05 AM ET. The number is coordb's, and the liaison ranks it (rule 370, owner-visible). Found while building `#2502`'s press step.
 
 Related: `#2502`, `#439`, `#2426` (R4), `#2545` (scroll keeper reader attribution).
+
+Fixed by mu-gappress: a search gap's press now holds what stands just above the opened stretch through the scroll owner, and the `#2200` seam landing (`intoView` of the first opened row) no longer runs for a search gap (liaison 1262: the opened rows appear below the pressed line, in place, and the reader scrolls to them). Card and unpack gaps keep that landing as they are; they may want the same review later, but that is not in this change.

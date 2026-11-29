@@ -178,6 +178,10 @@ export interface ScrollKeeping {
   /** Run a mutation and leave the reader looking at the same thing afterwards; `cause` "other"
    * holds a reader at the foot by their row instead of following its growth (`#2354`). */
   preservingScroll(mutate: () => void, cause?: ScrollCause): void;
+  /** Hold `anchor` at `targetTop` in `area` across `mutate`, the selection kept as in
+   * `preservingScroll` (`#2552`: a search gap's press holds the pressed line's place,
+   * not the page's reading row). */
+  preservingScrollAt(area: HTMLElement, anchor: Element, targetTop: number, mutate: () => void): void;
   /**
    * Collapse or expand `row` in `area` under the per-act anchor choice (`#1251
    * scroll-single-owner`, `#1215 collapse-anchor-below`, `#2076
@@ -1565,6 +1569,6 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     return onScreen;
   }
 
-  return { visibleList, shownChannelList, scrollAnchor, preservingScroll, preservingCollapse, preservingShrink, preservingShrinkAsync, shrinkSettling: () => shrinkActive, shrinkActSettled: () => shrinkActDoneGen === shrinkGen, holdingRows, toFoot, nudge, toPosition, wheelBy, glideTo, intoView, holdingReader, captureScroll, restoreScroll, followIfPinned, rowsOnScreen, userMovedSince, inputStamp: () => userInputAt, userChangeActive, beginUserChange: openUserHold, footRoom, holdsRoom, holdRowAt, clearTapRooms, headRoom,
+  return { visibleList, shownChannelList, scrollAnchor, preservingScroll, preservingScrollAt, preservingCollapse, preservingShrink, preservingShrinkAsync, shrinkSettling: () => shrinkActive, shrinkActSettled: () => shrinkActDoneGen === shrinkGen, holdingRows, toFoot, nudge, toPosition, wheelBy, glideTo, intoView, holdingReader, captureScroll, restoreScroll, followIfPinned, rowsOnScreen, userMovedSince, inputStamp: () => userInputAt, userChangeActive, beginUserChange: openUserHold, footRoom, holdsRoom, holdRowAt, clearTapRooms, headRoom,
     heldComposerTop: composerBefore, keepComposer: (area: HTMLElement, beforeTop: number) => keepComposerInView(area, beforeTop) };
 }
