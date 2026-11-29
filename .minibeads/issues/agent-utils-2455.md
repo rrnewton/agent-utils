@@ -1,0 +1,41 @@
+---
+title: 'chat-retired-request-message: after a bridge retires a request, chat thread fails with os error 2 and chat sent says it holds nothing; say the request was retired and point at the chat thread instead'
+status: open
+priority: 3
+issue_type: bug
+assignee: unassigned
+labels:
+- agentctl
+- chat
+created_at: 2026-11-28T06:07:00-05:00
+updated_at: 2026-11-29T00:20:00-05:00
+---
+
+# Description
+
+The consumer's coordinator reported on 2026-11-28 (bridge on services build 4a26c00c): once the bridge retires a request (here, closed after 48 h with no reply, the #2338 reply-window rule), the request's reply ID no longer works with the chat commands:
+
+- `agentctl chat thread <REPLY_ID>` fails with `No such file or directory (os error 2)`;
+- `agentctl chat sent <REPLY_ID>` says it holds no replies.
+
+So a coordinator cannot recover the owner's text of the requests the bridge just closed (58 in that report) through agentctl, and the raw OS error does not say why. The reporter asked, if the retirement itself is intended, for a short message such as "retired; read the Slack thread" instead of os error 2.
+
+Retirement removing the request record and its replies is by design (#2338: a closed request's replies are removed, then the request). What is missing is the explanation at the point of use. Which file `chat thread <REPLY_ID>` fails to open for a retired request was not traced; on main, the thread-history reader already skips reply files that are missing for a closed request, so the error probably comes from the request lookup itself.
+
+# Design
+
+- When a reply ID or request key does not resolve to a held request, look it up in what the bridge keeps about closures (per #2338, `reply-window-closures.json` lists at least the unanswered closes; extend the record to answered ones if it does not, bounded and pruned by age) and print one line: the request was retired on DATE by the reply-window rule, its first line, and the chat thread link when one builds. Exit with a distinct, documented status, not a raw OS error.
+- `chat sent` for a retired request says the same instead of "holds no replies".
+- A reply ID the bridge has never seen gets its own message ("unknown to this bridge"), so the two cases can be told apart (see #2456).
+
+# Acceptance Criteria
+
+- Test: after a request retires, `chat thread` and `chat sent` with its reply ID print the retired message (date, first line, link when available) and exit with the documented status; no `os error 2` reaches the user.
+- Test: an ID that was never admitted prints the unknown-ID message, distinct from the retired one.
+- Any growth of the closure record is bounded and pruned; a test covers the pruning.
+
+# Notes
+
+Reported 2026-11-28 by the consumer's coordinator, relayed through the consumer's lead; acknowledged by the lead coordinator as part of #2454-#2456. Low priority: a message change, not data loss (the text is still in the chat provider's thread).
+
+Related: #2338 (reply windows and retirement, landed 2026-11-27), #2454 (chat history fails on every request), #2456 (closure notice names IDs the bridge does not know).
