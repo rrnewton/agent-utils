@@ -380,13 +380,62 @@ STILL_CARD_JS = """(id) => !!document.querySelector(`#discord-log > li[data-id="
 OWNER_MOVE_JS = """(dy) => { const a = document.getElementById('scroll-area'); scrollKeeping.toPosition(a, a.scrollTop + dy); return a.scrollTop; }"""
 
 
-def tap_seam(page: Page, target: str, touch: bool) -> None:
-    """The reader taps a far card's seam: by touch on the phone (touch events, review 2c99 T5), a click at a desk."""
-    seam = page.locator(f"#discord-log > li[data-hit-seam='{target}'] button").first
-    if touch:
-        seam.tap()
+# `#2538`: where the far card `target`'s seam button stands, and whether the reader can see and tap all of it: wholly
+# below the bar's foot (the lowest box of the search bar and its bucket chips, which overflow it), above the list's
+# foot, and the button itself at its centre. The bar floats over the list, so a seam can be in the list's view and
+# still under the bar.
+SEAM_SPOT_JS = """(target) => { const button = document.querySelector(`#discord-log > li[data-hit-seam='${target}'] button`);
+  if (!button || button.getClientRects().length === 0) return null; const r = button.getBoundingClientRect();
+  const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect(); const foot = b.top + a.clientHeight;
+  let bar = b.top; for (const one of document.querySelectorAll('#search-float, #search-float *, #search-bucket-row, #search-bucket-row *')) {
+    if (one.getClientRects().length === 0) continue; const box = one.getBoundingClientRect();
+    if (box.bottom > bar && box.top < b.top + a.clientHeight / 2) bar = box.bottom; }
+  const x = r.left + r.width / 2; const y = r.top + r.height / 2; const hit = document.elementFromPoint(x, y);
+  return { x, y, top: r.top, bottom: r.bottom, bar, foot, tappable: !!hit && button.contains(hit) }; }"""
+# `#2538`: resolves once the list's scroll position and `target`'s seam have stood still for `still` frames running (a
+# fling's momentum and a late layout settled), or false after `limit` frames: a condition, no clock.
+STILL_JS = """([target, still, limit]) => new Promise((done) => { const a = document.getElementById('scroll-area');
+  const at = () => { const b = document.querySelector(`#discord-log > li[data-hit-seam='${target}'] button`);
+    return `${a.scrollTop}|${b ? Math.round(b.getBoundingClientRect().top * 10) : 'none'}`; };
+  let last = at(); let run = 0; let seen = 0;
+  const step = () => { const now = at(); run = now === last ? run + 1 : 0; last = now; seen += 1;
+    if (run >= still) done(true); else if (seen >= limit) done(false); else requestAnimationFrame(step); };
+  requestAnimationFrame(step); })"""
+
+
+def seam_spot(page: Page, target: str, label: str) -> tuple[float, float]:
+    """`#2538`: where to tap `target`'s seam, once the list stands still and the seam stands wholly in the reader's view.
+
+    The tap goes to these coordinates, never through a locator: Playwright's tap first scrolls its element into view by
+    itself, through the browser and not through `scrollTop` (so the walk's write log never sees it), whenever it judges
+    the element not wholly in view. On a starved host that moved the list 124 px under a seam the walk had placed on
+    screen, while the fling of the walk's own swipe was still settling (`#2538`, nightly main gate 2026-11-28)."""
+    for _ in range(40):
+        if page.evaluate(STILL_JS, [target, 5, 600]):
+            break
     else:
-        seam.click()
+        check(False, f"{label}: the list never stood still for five frames before the tap on {target}'s seam")
+    spot = page.evaluate(SEAM_SPOT_JS, target)
+    check(isinstance(spot, dict), f"{label}: far card {target}'s seam has no button drawn to tap")
+    assert isinstance(spot, dict)
+    check(spot["top"] >= spot["bar"] and spot["bottom"] <= spot["foot"] and spot["tappable"],
+          f"{label}: far card {target}'s seam does not stand wholly in view below the bar before its tap (button "
+          f"{spot['top']:.1f}..{spot['bottom']:.1f}, the bar's foot {spot['bar']:.1f}, the list's foot {spot['foot']:.1f}, "
+          f"tappable {spot['tappable']})")
+    return float(spot["x"]), float(spot["y"])
+
+
+def tap_at(page: Page, spot: tuple[float, float], touch: bool) -> None:
+    """A tap where the reader sees the seam: by touch on the phone (touch events, review 2c99 T5), a click at a desk."""
+    if touch:
+        page.touchscreen.tap(spot[0], spot[1])
+    else:
+        page.mouse.click(spot[0], spot[1])
+
+
+def tap_seam(page: Page, target: str, touch: bool, label: str) -> None:
+    """The reader taps a far card's seam where it stands (`#2538`: no scroll into view first)."""
+    tap_at(page, seam_spot(page, target, label), touch)
 
 
 def wait_grown(page: Page, target: str, label: str) -> None:
@@ -440,8 +489,10 @@ def tap_still(page: Page, target: str, touch: bool, label: str) -> None:
     """Tap `target`'s seam, checking the tap scrolled nothing (no input stamp from a scroll into view)."""
     page.evaluate(WRITERS_JS)
     written = int(page.evaluate("() => window.__writersTotal || 0"))
+    # `#2538`: "before" is read once the list stands still with the seam wholly in view, and the tap goes straight to it.
+    spot = seam_spot(page, target, label)
     before = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
-    tap_seam(page, target, touch)
+    tap_at(page, spot, touch)
     after = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
     check(abs(after - before) <= 1, f"{label}: tapping {target}'s seam scrolled the list {after - before:.1f} px "
           f"(writes since: {page.evaluate('(n) => (window.__writers || []).slice(-Math.max(1, (window.__writersTotal || 0) - n))', written)})")
@@ -651,7 +702,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     top = float(page.evaluate(TOP_JS, target))
                     asked = api.count("around")
                     page.evaluate(ARM_JS, target)
-                    tap_seam(page, target, touch)
+                    tap_seam(page, target, touch, label)
                     wait_asked(page, api, "around", asked)
                     check(api.count("around") == asked + 1, f"{label}: the seam tap asked {api.count('around') - asked} around reads, not one")
                     api.hold.set()
