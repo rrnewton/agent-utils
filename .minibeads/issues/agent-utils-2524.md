@@ -1,6 +1,6 @@
 ---
 title: 'merge-queue-adaptive-window-overlap-assertion: a merge-queue test requires two fake validations to have overlapped in time'
-status: open
+status: closed
 priority: 3
 issue_type: bug
 labels:
@@ -8,7 +8,8 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-11-28T18:56:00-05:00
-updated_at: 2026-11-29T14:19:36-05:00
+updated_at: 2026-11-29T18:02:38-05:00
+closed_at: 2026-11-29T18:02:38-05:00
 ---
 
 # Description
@@ -40,3 +41,7 @@ Updated 2026-11-29 by mu-rustflakes: taken with the Design's deterministic optio
 Landed on main as ec36c9875 (gated as 0e95c7288; gate verdict pass 2026-11-29 1:43 PM ET, no failed or incomplete steps). Verification before the gate: the test passed 5x unloaded and 5x at CPUQuota 25% with load1 recorded per run (host load1 120-268 across runs); the sibling aimd test passed 5x unloaded; `cargo fmt --check` and `cargo clippy --all-targets -D warnings` clean. The companion donor test (`a_mid_run_root_donor_job_records_the_base_it_was_planned_on`) landed in the same commit: its rebuild wait now names the marker line with base and parent both equal to the new base (a line count raced whether the stale validation was cancelled before writing), its condition waits carry a 600 s hang backstop, and it passed 5x unloaded and 5x at CPUQuota 25% in 57-75 s per quota run.
 
 This issue stays open for the wall cost: the `rust.merge-queue.test` gate step took 1220 s wall on the gated head against 814 s on a recent main row (a growth of about 407 s), because the rendezvous holds the first validation until its pair starts while candidate preparation is slow under load (CPU time stays low while waiting). Bring the step back to within about +2 min of 814 s without reintroducing a wall-clock budget: either keep the rendezvous and make the two aimd tests cheap (a smaller candidate/preparation fixture, or one shared prepared repo), or take the Design's other option (drop the observed `max_concurrent >= 2`) and record what concurrency coverage that loses and where else it is covered. Measure both routes (unloaded and CPUQuota 25%) before choosing.
+
+## Resolution
+
+The wall cost was a bug in the rendezvous itself, landed fixed on main as 012cd5f4e (gated as e735a57f0; gate verdict pass 2026-11-29 5:42 PM ET). The arrival file was touched with the pid inside single quotes, so every validation wrote the same literal `arrived-$$` file, the pair never met, and the first validation of each aimd test burned the whole 480-try backstop (about 450 s; barrier snapshots during a solo run show the single literal file standing for 450+ s). With only the directory quoted, the pid expands per validation and the pair meets at once: the adaptive test went from 495 s to 10.4 s unloaded, the cli_run binary (32 tests) from 493 s to 41.4 s unloaded and 749 s at CPUQuota 25%, and the `rust.merge-queue.test` gate step on the fixing head took 707 s wall, under the 814 s main baseline and the +2 min line (about 934 s). Route (b) was measured for comparison (binary 23.9 s unloaded, 645 s at CPUQuota 25%) and not taken: `max_concurrent >= 2` is the only assertion that validations actually overlapped in execution, and the rendezvous now proves it cheaply. No wall-clock budget was introduced; the assertion and hang backstop are unchanged.
