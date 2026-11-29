@@ -9196,36 +9196,36 @@ const application = createApplication({
     // below it do not: `forgetToken` and an empty Save are causes the owner just supplied
     // themselves, and blaming the rename for either would be a wrong explanation of something
     // they already know.
-    () => setTokenState(token() ? "token saved in this browser" : noTokenSentence()),
+    { name: "the sign-in note", act: () => setTokenState(token() ? "token saved in this browser" : noTokenSentence()) },
     // With no token there is nothing to report YET, and firing a toast at page load to say so
     // would put a message over a screen whose entire subject is the thing it is asking for. The
     // sign-in screen says it in its own body; see `setTokenState`. `#63 status-line-placement`.
-    () => {
+    { name: "the token check", act: () => {
       if (token() && devicePairing.code() === null) {
         setStatus("Checking your token…");
       }
-    },
+    } },
     // Before the first screen is shown, so the bar is in its home from the first frame rather
     // than visibly jumping out of the header once script catches up. `#58 control-bar`.
-    () => barPlacement.set(barPlacement.stored()),
+    { name: "the control bar", act: () => barPlacement.set(barPlacement.stored()) },
     // The read mode as the reader left it, before the first row is drawn or read. `#189
     // restore-ui-state`, and `#221 read-modes`: a record an older page kept says only Hide read
     // or not.
-    () => {
+    { name: "the read mode", act: () => {
       if (uiState.saved()) {
         readModes.set(savedReadMode(uiState.saved()));
         // As in `setReadMode`: the record just read is the restore either way.
         readModes.keep();
       }
-    },
-    () => {
+    } },
+    { name: "the channel view", act: () => {
       // `#1781 vibe-talk-first-run-welcome-channel-default`. The Channel is the default view:
       // only a saved record that says Voice opens there, so a returning Voice reader sees no
       // flash of the other pane and no change. Deep links still win later (`applyDeepLink`).
       showView(uiState.saved() && uiState.saved().view === "voice" ? "voice" : "discord");
       renderEmptyState();
       voiceCall().renderControls();
-    },
+    } },
     // No token means no interface to show yet: the sign-in screen is the whole page until there
     // is one. With a token, prove it before showing the main screen — unless this device saved
     // the channel for that same token, in which case the application is up in this task, with
@@ -9235,7 +9235,7 @@ const application = createApplication({
     // ...and up where the reader left it: on the channel, in their view, at their message. The
     // view's one read waits for the proof, and for the live stream it starts (`payReopenRead`).
     // `#189 restore-ui-state`.
-    () => {
+    { name: "the opening screen", act: () => {
       if (devicePairing.code() !== null) {
         // `#369 pairing-link`. The person decides, with one tap: sign in with the link, or not now.
         devicePairing.offer();
@@ -9254,13 +9254,45 @@ const application = createApplication({
       } else {
         showScreen("signin");
       }
-    },
+    } },
     // `#304 back-gesture-in-app`. Last, with every part of the page defined: the history kept in
     // step with what is open, from the screen the page opened on.
-    () => startBackStack(),
+    { name: "the Back button", act: () => startBackStack() },
     // `#462 webapp-deep-links`. Open where a link says, once sign-in gives it a channel to open.
-    () => guardQuietly(applyDeepLink)(),
+    { name: "the opening link", act: () => guardQuietly(applyDeepLink)() },
   ],
+  // `#2569 walk-boot-signin-stall`. A start act that threw no longer leaves a page with no screen:
+  // every act after it ran (web/src/app/application.ts). This makes sure a screen is up (sign-in
+  // with no token, else the main screen), says once in the page's own error panel, in its flow and
+  // never over text, which part did not start, and logs each failure with its stack. Each piece is
+  // guarded on its own, so even a failing fallback still ends on the sign-in screen.
+  startFailed: (failures) => {
+    const screenUp = () => ["signin", "main", "settings", "help", "welcome"].some((name) => !el(`screen-${name}`).hidden);
+    try {
+      if (!screenUp()) showScreen(token() ? "main" : "signin");
+    } catch {
+      // The next guard shows the sign-in screen by hand.
+    }
+    try {
+      if (!screenUp()) el("screen-signin").hidden = false;
+    } catch {
+      // Nothing is left to show a screen with.
+    }
+    const parts = failures.map((failure) => failure.name || "a part of the page");
+    const named = parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+    try {
+      showError(`Couldn't start ${named}; the rest of the page works.`);
+    } catch {
+      // The log below still says it.
+    }
+    for (const failure of failures) {
+      try {
+        console.error(`vibe-talk: couldn't start ${failure.name || "a part of the page"}`, failure.error);
+      } catch {
+        // A console that cannot log: the panel has said it.
+      }
+    }
+  },
 });
 
 // `#616 composer-no-autofill`. The token field starts EMPTY, even with a token saved, and is emptied again

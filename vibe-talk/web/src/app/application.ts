@@ -26,12 +26,30 @@ export type MountThunk = () => Mounted;
  */
 export type StartAct = () => unknown;
 
+/** A start act with the part of the page it starts, in the reader's words, for a failure to name (`#2569`). */
+export interface NamedStartAct {
+  readonly name: string;
+  readonly act: StartAct;
+}
+
+/** A start act that threw: the part it starts (empty for an unnamed act) and what it threw. */
+export interface StartFailure {
+  readonly name: string;
+  readonly error: unknown;
+}
+
 /** What a boot is given: the mounts and the start acts, each already in the page's order. */
 export interface ApplicationPorts {
   /** Mounted by `mount()`, in array order. Snapshotted when the application is created. */
   readonly mounts: readonly MountThunk[];
   /** Run by `start()`, in array order. Snapshotted when the application is created. */
-  readonly starts: readonly StartAct[];
+  readonly starts: readonly (StartAct | NamedStartAct)[];
+  /**
+   * Told, once, after every start act has run, of each act that threw (`#2569 walk-boot-signin-stall`):
+   * the caller makes sure a screen is up and says which part did not start. Without it, the first
+   * failure is thrown after every act has run, so no failure is ever silent.
+   */
+  readonly startFailed?: (failures: readonly StartFailure[]) => void;
 }
 
 /** One boot of the page. Production mounts and starts it once; `dispose()` is for tests. */
@@ -55,7 +73,10 @@ export interface Application {
   /**
    * Run the start acts, in the ports' order. Must follow `mount()`: calling it first throws,
    * because today's sequence reads what the mounts wired. A second call runs nothing again,
-   * and a call after `dispose()` runs nothing.
+   * and a call after `dispose()` runs nothing. Each act runs guarded (`#2569`): one that throws
+   * stops none after it, so the act that shows the first screen always runs; the failures go to
+   * `startFailed` once, after the last act (a handler that throws is not let out), or, with no
+   * handler, the first is thrown after every act has run.
    */
   start(): void;
   /**
@@ -123,7 +144,24 @@ export function createApplication(ports: ApplicationPorts): Application {
       if (disposed || started) return;
       if (!mounted) throw new Error("the application must be mounted before it is started");
       started = true;
-      for (const act of starts) act();
+      const failures: StartFailure[] = [];
+      for (const entry of starts) {
+        const named = typeof entry === "function" ? { name: "", act: entry } : entry;
+        try {
+          named.act();
+        } catch (error) {
+          failures.push({ name: named.name, error });
+        }
+      }
+      const first = failures[0];
+      if (first === undefined) return;
+      const handler = ports.startFailed;
+      if (!handler) throw first.error;
+      try {
+        handler(failures);
+      } catch {
+        // The handler's own failure: the acts have all run, and nothing here can say more.
+      }
     },
     dispose(): void {
       if (disposed || !mounted) return;
