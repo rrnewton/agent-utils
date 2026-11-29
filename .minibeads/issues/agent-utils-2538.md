@@ -1,6 +1,6 @@
 ---
 title: 'search-hit-seam-tap-moves-list: on main 0dbaf822 a tap on a far search card''s seam moved the list 124 px at 412x915 by touch, with no write from the page (nightly main gate)'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 assignee: cl-loading
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-28T21:44:00-05:00
-updated_at: 2026-11-28T21:44:00-05:00
+updated_at: 2026-11-28T23:25:00-05:00
+closed_at: 2026-11-28T23:25:00-05:00
 ---
 
 # Description
@@ -44,3 +45,20 @@ The nightly gate on main 0dbaf822 (run 1795917684887229014-fc661bfe, 2026-11-28)
 Filed by cl-loading at coordb's request, 2026-11-28 ~9:45 PM ET; the number is coordb's. It holds `#2507`'s gate until the cause is known, because `#2507`'s R4 re-run on 0dbaf822 has to be read against this baseline.
 
 Related: `#2426` (R4), `#2489`, `#2490`, `#2527`, `#2507`.
+
+## Resolution
+
+A walk artifact, not a page regression. Landed as 563d99a8 (gate 1795923916326900694-1c802be7 on 7ae6e1d1, owner priority: 245 steps, none red). It is a test-only change, so no deploy.
+- The A/B at 412x915 by touch, main's walk on both pages, alternating:
+  - with no quota: 39df6cec 10 of 10 pass, 0dbaf822 10 of 10 pass (load1 143-233);
+  - under CPUQuota 50%: 1 of 10 red on each (load1 214-450), neither in this form;
+  - so 0dbaf822 does not fail where 39df6cec passes, and no bisect was needed.
+- An instrumented copy of the walk caught this failure on main's page (CPUQuota 50%, load1 459): "tapping 720's seam scrolled the list 125.0 px". A scroll of +171 px landed 1.4 ms before the tap's pointerdown. No page scrollIntoView, focus, scrollTo, scrollBy or scrollTop write came with it: it was Playwright's own scroll into view, which its tap does through the browser. Before that, the walk's own swipe was still settling (-46 px over about 100 ms, also with no page call).
+- The list's computed overflow-anchor is none, so browser scroll anchoring is ruled out.
+- The fix, in the walk:
+  - every seam tap waits until the list and the seam stand still for five frames (a condition, no clock);
+  - it asserts the seam's button stands wholly below the bar's foot and above the list's foot, and is the element at its centre;
+  - it taps those coordinates, never through a locator;
+  - tap_still reads "before" after that wait.
+- A forced negative placed the seam across the list's foot. The old walk failed in this form ("scrolled the list 304.0 px", no page write); the new one refuses before any tap, naming the seam and the bar's foot.
+- Found alongside it and filed apart: `#2544` (a clear moved the folded message 66 px, with page writes), `#2545` (scrollkeep's 1000 ms own-write window) and `#2547` (the phone's chip panel passes taps to rows it hides). `#2507`'s walk takes the same check.
