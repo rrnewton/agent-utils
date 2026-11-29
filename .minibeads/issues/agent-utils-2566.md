@@ -1,0 +1,39 @@
+---
+title: 'agent-teams-escape-visible: rendered team messages silently alter body lines that look like headers'
+status: open
+priority: 1
+issue_type: bug
+labels:
+- agent-teams
+- transport
+created_at: 2026-11-29T10:40:00-05:00
+updated_at: 2026-11-29T10:40:00-05:00
+---
+
+# Description
+
+When a received team message is rendered for its reader, every body line whose trimmed start is a bracket, or that opens a reply block, is indented by two spaces. The indent is deliberate: a body must not be able to forge a sender header, a team-message header, or a reply header for the receiving agent. The defect is that the alteration is silent: nothing in the rendered message says lines were changed, how many, or how, and the reader has no byte-exact way back to the body as sent.
+
+A byte-exact relay of many hash-tagged parts arrived with over a hundred altered lines and had to be repaired by hand at the receiver. The governing rule is that transport never silently drops, holds, or alters a message: warn and deliver. An anti-forgery escape that the reader cannot see or undo violates that rule even though the escape itself is wanted.
+
+The same indent rule is implemented in more than one rendering path, so the paths can drift: the direct render, the relay and mirror renders, and the raw unverified-post render each decide for themselves which lines to indent.
+
+# Design
+
+- Keep the anti-forgery property: in every rendered form, no body line may be mistakable for a sender header, a team-message header, or a reply block header.
+- Make the escape visible: whenever a body is rendered with escaped lines, the rendered message states how many lines were escaped and how, adjacent to the message header, so a reader knows the shown text is not byte-exact and knows the exact undo.
+- Make the escape reversible: the receiver can obtain the stored body byte-for-byte, for example with a dedicated read command naming the message identifier that prints the stored body or writes it to a file, and that refuses by name when the stored body is gone. Rendering the body inside a delimiter that a header cannot escape is an acceptable alternative only if it is equally byte-exact for arbitrary bodies.
+- Use one shared escape function on every path that renders a team body (direct, relay, and mirror), so the rule, the count, and the wording cannot drift between paths.
+- The visible relay preview may stay a preview only where the authoritative full body travels with it unchanged; any path without such an unchanged copy follows the same visible-and-reversible rule.
+
+# Acceptance Criteria
+
+- A body containing lines that begin with a bracket, lines that open each reply-block form, and ordinary lines round-trips byte-for-byte through the raw read: its hash after retrieval equals its hash as sent.
+- The rendered form of such a body still cannot forge a header: no rendered body line is mistakable for a sender, team-message, or reply header, and the existing forged-header delivery tests stay green.
+- The rendered form states the number of escaped lines and the escape used whenever at least one line was escaped, and states nothing extra when none was.
+- Every rendering path (direct, relay, mirror, and the raw unverified-post render) uses the one shared escape function and the same visible notice.
+- The raw read refuses by name when the stored body for the named identifier is gone, rather than printing an altered or empty body.
+
+# Notes
+
+Reported 2026-11-29. Related: the warn-and-deliver rule for relay checks, under which a body that differs from its signed hash is delivered as received with a warning and never held.
