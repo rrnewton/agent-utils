@@ -1363,9 +1363,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                                 f"{len(theirs_ids)} ", "Theirs")
                     # Hits the island now holds as rows (the grown hit, and any hit its reads brought)
                     # stand as rows under Everyone, not as cards.
-                    held_hits = set(page.evaluate(HELD_IDS_JS)) & (mine_ids | theirs_ids)
+                    held_hit_ids = set(page.evaluate(HELD_IDS_JS)) & (mine_ids | theirs_ids)
                     filter_step(page, label, "#author-filter", "data-author", "everyone",
-                                (mine_ids | theirs_ids) - held_hits, f"{len(HIT_INDEXES)} ", "Everyone")
+                                (mine_ids | theirs_ids) - held_hit_ids, f"{len(HIT_INDEXES)} ", "Everyone")
                     check(api.count("before") == older_before,
                           f"{label}: the filter walk read {api.count('before') - older_before} plain older pages while far cards stood")
                     order = [int(one) for one in page.evaluate(ORDER_JS)]
@@ -1373,6 +1373,12 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     present = set(page.evaluate(PRESENT_JS))
                     missing = sorted({str(api.messages[i]["id"]) for i in HIT_INDEXES} - present)
                     check(not missing, f"{label}: after Everyone found messages stand as neither card nor row: {missing[:6]}")
+                    if args.screenshots:
+                        page.screenshot(path=str(args.screenshots / f"{label}-filterwalk-everyone.png"))
+                        page.emulate_media(color_scheme="light")
+                        frames(page, 3)
+                        page.screenshot(path=str(args.screenshots / f"{label}-filterwalk-everyone-light.png"))
+                        page.emulate_media(color_scheme="dark")
                     notes.append(f"filterwalk: grew {target} under Mine, {fills} island fills, then Theirs and Everyone: "
                                  f"no plain older read, the list in time order, every hit a card or a row")
                 elif scene == "panel-taps":
