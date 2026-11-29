@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-29T06:59:00-05:00
-updated_at: 2026-11-29T06:59:00-05:00
+updated_at: 2026-11-29T08:02:00-05:00
 ---
 
 # Description
@@ -63,5 +63,17 @@ If a walk is still wanted under far cards (a kept message that is neither held n
 Filed by cl-loading at coordb's request, 2026-11-29 ~7:00 AM ET. The number is coordb's, and the liaison ranks it (owner-visible: rows out of order, found messages vanishing).
 
 `#2551`'s walk runs its fills after the filter steps until this lands, and names this issue.
+
+Reachability, measured by cl-loading 2026-11-29, 7:00-8:00 AM ET (liaison 1260; load1 124-241; probe `p2551/probe/reach2557.py` and a copy of the walk with its fills before the filter steps, logs in `p2551/probe/batch*/`):
+- On main's page (vibe-talk as at e860b782), not reproduced: 0 of 9.
+  - 7 runs with a fill landing during the search, the only way one lands there: the reader reaches an island's seam with no search standing (its fill is asked), then types the words and chooses Mine, then the read answers; 4 on desk, 3 on phone.
+  - 2 runs with no growth or fill, the reader's top row one of the owner's far cards, on desk and phone.
+  - The late fill itself is `#2551`'s live bug: 7 of 7 showed all 50 of its rows unfiltered under Mine. That is fixed separately as `#2551`'s part a.
+- On `#2551`'s page (island seams stand in a search, fills tapped in it):
+  - The walk's author sequence (grow under Mine, press a seam-carried line, two island fills, Theirs, Everyone): desk 8 of 8, each "Everyone: 41 far cards stand, not 44 (missing ['700', '720', '740'])" with the `before=c:550` read on Theirs; phone 0 of 4.
+  - The same fills without the line press: desk 0 of 4, phone 0 of 3.
+  - The late fill as on main: desk 0 of 3, phone 0 of 3.
+- So `#2551`'s in-search fills make this reachable (with the reader state the line press leaves), and main has not shown it. Liaison 1261: `#2551`'s part b (seams standing in a search) waits for this fix. Its part a (the late fill lands filtered, seams still hidden in a search) does not.
+- Owner: a fresh lane, mu-filterwalk (liaison 1261), based on main. It reads these logs in cl-loading's scratch, `r4c/p2551/`.
 
 Related: `#2551`, `#2502`, `#2426` (R2, R4), `#243`, `#262`.
