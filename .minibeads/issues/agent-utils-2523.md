@@ -1,6 +1,6 @@
 ---
 title: 'watch-api-error-ended-turn: watch-agents misses an agent whose last turn ended on an upstream API error and left it idle with no verdict'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: cl-redlogs
@@ -9,7 +9,7 @@ labels:
 - watch
 - harness
 created_at: 2026-11-28T19:05:00-05:00
-updated_at: 2026-11-28T19:05:00-05:00
+updated_at: 2026-11-28T20:35:00-05:00
 ---
 
 # Description
@@ -46,3 +46,18 @@ What each harness's transcript records:
 
 Filed 2026-11-28 at the lead coordinator's request (number pre-assigned).
 Related: `stuck::classify` (screen recognizers for rate limit and capacity), the retry-banner check, #2510 (the watch units should be on current builds when this lands).
+
+## Resolution
+
+Landed as 2b2f4478. Gated on 534706b4 as 1795912056669620624-09b14e28, with solo rerun 1795914853327476941-46726779.
+- The transcript reader records a turn that ended on a model-provider error (`turn_error` in `Activity`: when, the status, the harness's error kind, whether it was transient, its first line). Any later output or prompt clears it.
+  - Claude Code: the `isApiErrorMessage` entry, which no longer counts as model output.
+  - Muse: the run's `terminal` event with `terminal: "failed"` and its reason.
+  - Codex: not detectable from its transcript. Its rollouts record no API error (a turn ends `task_complete` or `turn_aborted` with reason `interrupted`; checked on 605 local rollouts), so the screen recognizers remain its only source.
+- `watch-agents` raises an idle agent with that record and no error left on screen as the new `api-error` episode after the idle threshold: "API error (429 rate_limit) ended the turn N min ago; idle since: ...". An error still on screen stays the screen's `Stuck` cause.
+- The optional resume nudge was not added. The existing transient recovery re-reads the error on screen before it types anything, so it would refuse a transcript-only error and mark its receipt uncertain. A separately guarded nudge is #2532.
+- The harness support matrix has the row "Turn ended on an API error" and its note.
+- Persisted values: a new episode kind `api-error` in the watch state, and an optional `turn_error` in report rows. A watcher downgraded to a build without it falls back to empty state and re-notifies its open episodes once; the consuming team was told before landing.
+- Off-path reds in the gate:
+  - `python-lifecycle.namespace.shard-2`: a reader-thread IndexError, now #2533. It passed 5 of 5 alone on head and base, and on the solo rerun.
+  - `vibe-talk.check.read-pause-reply-browser`: known-red #2526, in an untouched component.
