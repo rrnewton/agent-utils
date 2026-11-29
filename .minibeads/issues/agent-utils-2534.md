@@ -9,7 +9,7 @@ labels:
 - tests
 - hot-host
 created_at: 2026-11-28T20:32:00-05:00
-updated_at: 2026-11-28T20:32:00-05:00
+updated_at: 2026-11-28T21:51:00-05:00
 ---
 
 # Description
@@ -51,6 +51,22 @@ First cause hypothesis (page-side, not yet shown):
 # Notes
 
 Filed by `cl-flaketriage` at the coordinator's request (2026-11-28; number pre-assigned).
+
+Cause, shown 2026-11-28 on main 794b8244's page (cl-flaketriage). It is a page defect, not load timing and not the walk's wait:
+- The walk checks the light only when the pause lands in a block that draws one. It usually pauses in block 2 of 3, which draws none, so `held_lit` is None and the check is skipped. A slow run pauses in block 3, which lights a sentence: that is why it shows under load.
+- A scratch copy of the walk that always pauses in block 3 fails 2 of 2 runs UNLOADED (load1 about 150), with the gates' exact held sentence. That makes it a deterministic repro.
+- Its probe, taken from the pause:
+  - after Send, the lit text is "", and the highlight's Range is the same object, now collapsed;
+  - the held row and its body are the same elements as at the pause, but the row was removed from the list and put back: 64 ms and about 200 ms after the pause (opening the reply and sending), and again at about 41 s and 86 s.
+- Removing a node collapses a live Range inside it (DOM range rules), and putting the node back does not restore it.
+- During a hold nothing lights the sentence again. `holdReadingSentence` clears the sentence timer, and the only path that sets the highlight (`showReadingSentence`) runs again only on Resume or at a block start; its "a row the poll drew again is lit again" works only while the timer runs.
+- So a held light is lost for good as soon as any render re-attaches the held row. The owner would see it: pause in a block with sentence lights, reply, and the held sentence goes dark.
+- The first hypothesis (the length growing while the block streams) is not needed to explain it: the timer that would recompute is stopped during a hold.
+
+Fix proposal (for the coordinator to assign):
+- Page: while a read is held, every channel render pass, or a check after it, lights the held sentence again where its range has collapsed or left the document. It finds the held sentence (`heldSentence`) in the row as drawn now, and never advances it.
+- Walk: pause in a block that draws a light on every run, so the check runs every time instead of only when the host is slow. The scratch repro waits for "3 of 3".
+- No wall-clock waits (owner rule 346).
 
 Related:
 - #2526: the read-pause walks' tap measured before a fresh read's start-follow (a different signature in the same check).
