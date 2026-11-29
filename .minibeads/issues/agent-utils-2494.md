@@ -1,6 +1,6 @@
 ---
 title: 'python-wrapper-post-fork-hang: on hosts where python3 is a launcher that runs the interpreter as its child, the launcher can hang after the child exits, at zero CPU with SIGTERM blocked, holding a gate step until its wall timeout'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: cl-flaketriage
@@ -9,7 +9,8 @@ labels:
 - gate
 - hot-host
 created_at: 2026-11-28T14:14:00-05:00
-updated_at: 2026-11-28T16:45:00-05:00
+updated_at: 2026-11-28T19:26:00-05:00
+closed_at: 2026-11-28T19:26:00-05:00
 ---
 
 # Description
@@ -90,3 +91,19 @@ Found by the first gate on this change (2026-11-28) and fixed with it. Starting 
 Related:
 - #2383: the private temp root that `with-private-tmp` sets up.
 - #2472: a stopped gate leaves its dagrun scope running (a separate defect in the stop path).
+
+## Resolution
+
+Landed as 9daff6f6 (four commits: fe38bb6e, the direct interpreter for gate and validate children; 9453f815 and 93edac29, the two tests the first gate showed depended on the launcher; 9daff6f6, herdr-run's children start with no signal blocked in both editions). Gated as 3c75921d:
+- Gate 1795905931500938120-3b106c8b (full selection): 364 of 366 passed.
+  - The in-gate launcher test passed inside the gate. `python.repository-infrastructure.test` showed 414 passed, 0 skipped (the 409 baseline plus this change's 5 tests).
+  - Both reds were page steps, not caused by this change: each fails the same way without the direct interpreter. `vibe-talk.check.search-bucket-pinned-browser` is the walk racing the page's server search (#2531); `vibe-talk.shots.screenshots-phones` scene 154 is a one-off (#2065 notes).
+- Exclusive rerun 1795911406681764296-4d6d6428 of exactly those two steps on the unchanged commit: 6 of 6 passed.
+- The first gate on db4ceb4e (1795897571672309957-0f81dc60) was red on four steps. Three were caused and fixed in this change: the seal-ownership pids, the wrkviz parent pid, and the herdr-run mask. The fourth, `rust.dagrun.test`, was not caused.
+
+From this landing on, gates launched from worktrees based on main run their steps with the direct interpreter.
+
+Harness-only observation (no change needed, the coordinator's call):
+- With the direct interpreter AND SIGINT, SIGTERM and SIGCHLD blocked for the whole herdr-run differential harness, `output/sigint/userguide` times out in both editions alike (rc 124 each), instead of dying on SIGINT. The harness starts that case's editions without a preexec, so they inherit its blocked SIGINT, and its SIGINT never arrives.
+- Gate steps run with no signal blocked: of the processes read live in running gate steps, all but bash, which blocks SIGCHLD, and the PID-namespace shard init showed SigBlk 0. So a gate does not meet this.
+- The differential agreed on all 1873 paired checks with and without the direct interpreter.
