@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-refusal-class-json: type each recover-absent-validate-rows refusal with refusal_class and retryable'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
@@ -32,3 +32,12 @@ owner); the JSON emitter raises rather than print an unclassed refusal.
 #2088's pre-lock checks call the same raise sites, so their refusals class
 identically; its cli.py hunks adjoin this lane's handler edits and rebase
 cleanly in either order.
+
+## Resolution
+
+Landed on main as 515e3ab3 (gate on 2434e24f3 green apart from one
+unrelated agentctl flake, green on its solo rerun). Every refused
+rows[] outcome and whole-command abort now carries refusal_class and
+retryable in both editions; later refusals from #2146 and #2219 on
+these paths are classed in the same scheme. Output only; no persisted
+field was added, so no consumer notice is owed.
