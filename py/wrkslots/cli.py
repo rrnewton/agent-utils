@@ -51839,6 +51839,13 @@ def _assert_clean_tree_for_rebind(
         if not path.exists():
             continue
         _relative, repository = _stored_repository_path(config, checkout.repository)
+        if checkout.vcs == "eden":
+            # Recorded VCS dispatch (#2520): an Eden backing is a
+            # Sapling store, never a Git repository, so the clean
+            # proof is the Eden one (daemon answers, Sapling status
+            # clean), exactly as finish judges an Eden checkout.
+            _assert_eden_checkout_safe(config, checkout)
+            continue
         vcs.verify_existing_worktree(repository, path)
         branch = vcs.branch(path)
         if branch != checkout.branch:
@@ -52765,10 +52772,26 @@ def _cmd_supersede_handoff(args: argparse.Namespace) -> int:
                 "there is no handoff-read entry to supersede"
             )
         slot_dir = _slot_directory(config, record.slot, record.slot_type)
+        # An Eden checkout lives at its mount, outside the slot
+        # directory (#2520): use of the mount is use of the slot.
+        use_roots = [slot_dir] + [
+            _stored_path(config, checkout.path, "checkout path")
+            for checkout in record.checkouts
+            if checkout.vcs == "eden"
+        ]
         use: str | None = None
         exit_wait = _CensusExitWait()
         for pid in _descendant_pids(successor.pid):
-            found = _process_uses_slot(Path("/proc") / str(pid), slot_dir, exit_wait=exit_wait)
+            found = next(
+                (
+                    hit
+                    for root in use_roots
+                    if (hit := _process_uses_slot(
+                        Path("/proc") / str(pid), root, exit_wait=exit_wait
+                    ))
+                ),
+                None,
+            )
             if found:
                 use = f"pid {pid}: {found[0]}"
                 break

@@ -320,6 +320,156 @@ def test_transfer_unowned_matches_python(tmp_path: Path) -> None:
     assert _events(rust_root) == _events(oracle_root)
 
 
+def _eden_fixture(base: Path, owner: dict[str, object] | None) -> Path:
+    """An Eden-shaped slot: Sapling backing, external mount (#2520)."""
+    import hashlib
+
+    root = base / "project"
+    slot_dir = root / "worktrees" / "slot-a"
+    (slot_dir / ".eden-state").mkdir(parents=True)
+    (root / "live.py").write_text("# probe\n")
+    backing = base / "backing-repo"
+    backing.mkdir()
+    mount = base / "eden-mounts" / "agent" / "slot-a"
+    mount.mkdir(parents=True)
+    (root / ".wrkslots.yml").write_text(
+        "schema: 2\n"
+        "machine: node-a\n"
+        "worktrees_dir: worktrees\n"
+        "default_remote: origin\n"
+        "default_landed_ref: refs/remotes/origin/main\n"
+        "heartbeat_ttl_seconds: 60\n"
+        "liveness_command: live.py\n"
+        f"eden_mount_root: {base / 'eden-mounts'}\n"
+    )
+    head = "a" * 40
+    record = _record(head, owner)
+    record["checkouts"] = [
+        {
+            "name": "main",
+            "path": str(mount),
+            "repository": "../backing-repo",
+            "branch": "eden",
+            "start_point": head,
+            "remote": "eden",
+            "remote_url_sha256": hashlib.sha256(
+                b"../backing-repo"
+            ).hexdigest(),
+            "landed_ref": "refs/remotes/eden/main",
+            "head": head,
+            "containing_remote_refs": [],
+            "vcs": "eden",
+        }
+    ]
+    record["coordinator_lease"] = _live_identity(os.getpid())
+    (root / "worktrees" / "ACTIVE.node-a.json").write_text(
+        json.dumps({"schema": 2, "machine": "node-a", "revision": 7, "slots": [record]})
+    )
+    (root / "worktrees" / "ARCHIVED.node-a.json").write_text(
+        json.dumps({"schema": 2, "machine": "node-a", "revision": 3, "records": []})
+    )
+    return root
+
+
+def _fake_vcs_bin(base: Path) -> Path:
+    """Fake eden/sl binaries plus a git trap that fails on the backing."""
+    import shutil
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    bin_dir = base / "fake-bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "eden").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "print(json.dumps({'mount': sys.argv[-1], 'state_dir': '/state',"
+        " 'backing_repo': 'x', 'checked_out_revision': 'a' * 40}))\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "sl").write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "mount = Path(sys.argv[sys.argv.index('-R') + 1])\n"
+        "print('M dirty.txt' if (mount / 'DIRTY').exists() else '', end='')\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "git").write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "log = os.environ.get('GIT_TRAP_LOG', '')\n"
+        "if log:\n"
+        "    open(log, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "if 'backing-repo' in ' '.join(sys.argv[1:]):\n"
+        "    sys.stderr.write('git trap: Eden backing judged by Git\\n')\n"
+        "    raise SystemExit(42)\n"
+        f"os.execv({real_git!r}, [{real_git!r}] + sys.argv[1:])\n",
+        encoding="utf-8",
+    )
+    for name in ("eden", "sl", "git"):
+        (bin_dir / name).chmod(0o755)
+    return bin_dir
+
+
+def test_transfer_rename_eden_uses_sapling_in_both_editions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2520: a rename judges an Eden checkout with Sapling, never Git."""
+    bin_dir = _fake_vcs_bin(tmp_path)
+    monkeypatch.setenv(
+        "PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+    )
+    rust_root = _eden_fixture(tmp_path / "rust", _dead_identity())
+    oracle_root = _eden_fixture(tmp_path / "oracle", _dead_identity())
+    for label, root in (("rust", rust_root), ("oracle", oracle_root)):
+        trap = tmp_path / f"trap-{label}.log"
+        monkeypatch.setenv("GIT_TRAP_LOG", str(trap))
+        if label == "oracle":
+            assert _python(oracle_root, os.getpid(), to_agent="agent-new") == 0
+        else:
+            result = _rust(rust_root, os.getpid(), to_agent="agent-new")
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout)["agent"] == "agent-new"
+        logged = trap.read_text(encoding="utf-8") if trap.exists() else ""
+        assert "backing-repo" not in logged
+
+    def normalized(value: object, root: Path) -> object:
+        data = json.loads(
+            json.dumps(value).replace(str(root.parent), "<BASE>")
+        )
+
+        def scrub(item: object) -> object:
+            if isinstance(item, dict):
+                return {
+                    key: 0 if key == "pid" else scrub(item_value)
+                    for key, item_value in item.items()
+                }
+            if isinstance(item, list):
+                return [scrub(entry) for entry in item]
+            return item
+
+        return scrub(data)
+
+    assert normalized(_active(rust_root), rust_root) == normalized(
+        _active(oracle_root), oracle_root
+    )
+    assert normalized(_events(rust_root), rust_root) == normalized(
+        _events(oracle_root), oracle_root
+    )
+
+    # Dirty Sapling work refuses the rename in both editions.
+    rust_root2 = _eden_fixture(tmp_path / "rust2", _dead_identity())
+    oracle_root2 = _eden_fixture(tmp_path / "oracle2", _dead_identity())
+    for root in (rust_root2, oracle_root2):
+        (root.parent / "eden-mounts" / "agent" / "slot-a" / "DIRTY").write_text("x")
+    with pytest.raises(Exception) as caught:
+        _python(oracle_root2, os.getpid(), to_agent="agent-new")
+    assert "uncommitted Sapling changes" in str(caught.value)
+    result = _rust(rust_root2, os.getpid(), to_agent="agent-new")
+    assert result.returncode == 1, result.stderr
+    assert "uncommitted Sapling changes" in result.stderr
+
+
 def test_transfer_repeat_is_already_transferred(tmp_path: Path) -> None:
     rust_root, oracle_root = _pair(tmp_path, _dead_identity())
     assert _python(oracle_root, os.getpid()) == 0

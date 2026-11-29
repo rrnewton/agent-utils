@@ -1237,17 +1237,25 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
             .and_then(Value::as_str)
             .unwrap_or(&cfg.layout);
         if layout == "nested" {
-            let wanted: BTreeSet<String> = stored
+            let checkouts_value = stored
                 .get("checkouts")
                 .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.get("name").and_then(Value::as_str))
-                        .map(str::to_string)
-                        .collect()
-                })
+                .cloned()
                 .unwrap_or_default();
+            let has_eden = checkouts_value
+                .iter()
+                .any(|item| item.get("vcs").and_then(Value::as_str) == Some("eden"));
+            let wanted: BTreeSet<String> = checkouts_value
+                .iter()
+                .filter_map(|item| {
+                    // An outside Eden mount (#1730) leaves no
+                    // checkout entry in the slot directory.
+                    if item.get("vcs").and_then(Value::as_str) == Some("eden") {
+                        return None;
+                    }
+                    item.get("name").and_then(Value::as_str).map(str::to_string)
+                })
+                .collect();
             match std::fs::read_dir(&slot_path) {
                 Err(error) => findings.push(note(
                     "slot-unreadable",
@@ -1289,6 +1297,15 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
                     let mut allowed = wanted.clone();
                     if slot_type == "agent" {
                         allowed.insert("HANDOFF.md".to_string());
+                    }
+                    if has_eden {
+                        allowed.insert(".eden-state".to_string());
+                        allowed.extend(
+                            actual
+                                .iter()
+                                .filter(|name| name.ends_with("-target"))
+                                .cloned(),
+                        );
                     }
                     for name in wanted.difference(&actual) {
                         findings.push(note(

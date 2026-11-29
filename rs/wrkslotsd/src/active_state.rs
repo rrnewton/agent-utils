@@ -1089,7 +1089,7 @@ pub(crate) fn eden_mount_path(cfg: &Cfg, slot: &str, slot_type: &str) -> PathBuf
     eden_mount_root(cfg).join(slot_type).join(slot)
 }
 
-fn stored_path_reference(cfg: &Cfg, raw: &str, label: &str) -> Result<PathBuf> {
+pub(crate) fn stored_path_reference(cfg: &Cfg, raw: &str, label: &str) -> Result<PathBuf> {
     if raw.starts_with('/') {
         // An Eden mount outside the project (#1730): the only stored
         // checkout path allowed to be absolute, under the mount root.

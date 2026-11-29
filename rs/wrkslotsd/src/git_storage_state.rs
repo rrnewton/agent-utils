@@ -319,6 +319,12 @@ fn parse_storage_git_inner(root: Option<&Path>, tolerate_unavailable: bool) -> R
             .cloned()
             .unwrap_or_default();
         for checkout in &checkouts {
+            if checkout.get("vcs").and_then(Value::as_str) == Some("eden") {
+                // Eden backing repos live outside the project by
+                // design and have no Git worktree registration to
+                // compare (#2520); the Eden paths judge them.
+                continue;
+            }
             let name = checkout
                 .get("name")
                 .and_then(Value::as_str)

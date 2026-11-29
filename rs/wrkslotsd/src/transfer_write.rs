@@ -16,7 +16,7 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
-use crate::active_state::load_cfg;
+use crate::active_state::{eden_mount_path, load_cfg, slot_directory};
 use crate::adopt_write::validate_agent_name;
 use sha2::{Digest, Sha256};
 
@@ -213,6 +213,83 @@ fn git_text_scrubbed(
     Ok(output.stdout)
 }
 
+/// The Eden clean proof for a rename (#2520), mirroring the Python
+/// `_assert_eden_checkout_safe`: the daemon answers for the mount
+/// and Sapling reports a clean working copy. An Eden backing is a
+/// Sapling store, never a Git repository, so no Git call runs here.
+fn assert_eden_clean_for_rebind(
+    cfg: &crate::active_state::Cfg,
+    record: &Value,
+    name: &str,
+    path: &Path,
+) -> Result<()> {
+    let slot = record
+        .get("slot")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let slot_type = record
+        .get("slot_type")
+        .and_then(Value::as_str)
+        .unwrap_or("agent");
+    let slot_path = if path == eden_mount_path(cfg, slot, slot_type) {
+        slot_directory(cfg, slot, slot_type)?
+    } else {
+        path.parent().map(Path::to_path_buf).ok_or_else(|| {
+            format!(
+                "checkout {name} Eden mount has no parent: {}",
+                path.display()
+            )
+        })?
+    };
+    let config_dir = slot_path.join(".eden-state");
+    let info = run_checked(
+        "eden",
+        &os_args(&[
+            "--config-dir",
+            &config_dir.to_string_lossy(),
+            "info",
+            &path.to_string_lossy(),
+        ]),
+        &format!("checkout {name} Eden daemon does not answer"),
+    )?;
+    let parsed: Value = serde_json::from_str(&info)
+        .map_err(|error| format!("eden info returned invalid JSON: {error}"))?;
+    let revision = parsed
+        .get("checked_out_revision")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if revision.is_empty() {
+        return Err("eden info is missing checked_out_revision".to_string());
+    }
+    let status = run_checked(
+        "sl",
+        &os_args(&["-R", &path.to_string_lossy(), "status"]),
+        &format!("checkout {name} Sapling status failed"),
+    )?;
+    if let Some(first) = status.lines().next().filter(|line| !line.is_empty()) {
+        return Err(format!(
+            "checkout {name} has uncommitted Sapling changes ({first}); preserve them (salvage bundle) before finishing"
+        ));
+    }
+    Ok(())
+}
+
+fn run_checked(program: &str, args: &[std::ffi::OsString], failure: &str) -> Result<String> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|error| format!("cannot execute {program}: {error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            failure.to_string()
+        } else {
+            format!("{failure}: {detail}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn os_args(parts: &[&str]) -> Vec<std::ffi::OsString> {
     parts.iter().map(std::ffi::OsString::from).collect()
 }
@@ -367,7 +444,12 @@ fn assert_checkouts_clean_for_rebind(
             .get("path")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let path = stored_path(cfg, raw_path, "checkout path")?;
+        let is_eden = checkout.get("vcs").and_then(Value::as_str) == Some("eden");
+        let path = if is_eden {
+            crate::active_state::stored_path_reference(cfg, raw_path, "checkout path")?
+        } else {
+            stored_path(cfg, raw_path, "checkout path")?
+        };
         if !path.exists() {
             continue;
         }
@@ -376,6 +458,12 @@ fn assert_checkouts_clean_for_rebind(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let (_relative, repository) = stored_repository_path(cfg, raw_repository)?;
+        if is_eden {
+            // Recorded VCS dispatch (#2520): never Git in an Eden
+            // backing store.
+            assert_eden_clean_for_rebind(cfg, record, &name, &path)?;
+            continue;
+        }
         verify_existing_worktree(&repository, &path)?;
         let branch = git_text(&path, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
             .trim()

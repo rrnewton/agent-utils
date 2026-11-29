@@ -596,7 +596,9 @@ def test_released_generation_rebinds_only_with_coordinator_authorization(
 
 
 @pytest.mark.ordinary_environment
-def test_rename_rebind_accepts_an_in_image_eden_backing(tmp_path: Path) -> None:
+def test_rename_rebind_accepts_an_in_image_eden_backing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """#2102: the rename gate accepts the configured in-image backing.
 
     A rename (``--to-agent``) runs the clean-tree rebind check, which
@@ -636,12 +638,25 @@ def test_rename_rebind_accepts_an_in_image_eden_backing(tmp_path: Path) -> None:
     target = project / "worktrees" / "slot01" / "eden-wt"
     git(backing, "worktree", "add", "-b", "eden/work", str(target), "main")
 
+    def clean_eden(argv: object) -> tuple[int, str, str]:
+        args = [str(item) for item in argv]  # type: ignore[attr-defined]
+        if args[0] == "eden":
+            return (0, json.dumps({
+                "mount": args[-1], "state_dir": "/state",
+                "backing_repo": str(backing),
+                "checked_out_revision": "a" * 40,
+            }), "")
+        return (0, "", "")
+
+    monkeypatch.setattr(cli, "_eden_runner", clean_eden)
     record = cli._load_active(config).slots[0]
     eden_checkout = replace(
         record.checkouts[0],
         path="worktrees/slot01/eden-wt",
         repository=str(backing),
-        branch="eden/work",
+        branch="eden",
+        remote="eden",
+        landed_ref="refs/remotes/eden/main",
         vcs="eden",
     )
     eden_record = replace(record, checkouts=(eden_checkout,))
@@ -654,6 +669,62 @@ def test_rename_rebind_accepts_an_in_image_eden_backing(tmp_path: Path) -> None:
         cli._assert_clean_tree_for_rebind(
             config, replace(record, checkouts=(external,))
         )
+
+
+@pytest.mark.ordinary_environment
+def test_rename_rebind_uses_sapling_for_an_eden_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2520: a Sapling backing is never judged by Git.
+
+    The backing directory is a plain Sapling-shaped store with no
+    Git repository in it, so the old Git verification dies exactly
+    as the consumer report does. The recorded-VCS check asks
+    Sapling instead: clean passes, dirty refuses, and no Git
+    worktree or branch probe runs for the Eden checkout.
+    """
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    config = cli._load_config(str(project), "testhost")
+    backing = tmp_path / "backing-repo"
+    backing.mkdir()
+    (backing / "store").mkdir()
+    mount = project / "worktrees" / "slot01" / "eden-wt"
+    mount.mkdir(parents=True)
+    record = cli._load_active(config).slots[0]
+    eden_checkout = replace(
+        record.checkouts[0],
+        path="worktrees/slot01/eden-wt",
+        repository="../backing-repo",
+        branch="eden",
+        remote="eden",
+        landed_ref="refs/remotes/eden/main",
+        vcs="eden",
+    )
+    eden_record = replace(record, checkouts=(eden_checkout,))
+    sapling_status = [""]
+
+    def fake_eden(argv: object) -> tuple[int, str, str]:
+        args = [str(item) for item in argv]  # type: ignore[attr-defined]
+        if args[0] == "eden":
+            return (0, json.dumps({
+                "mount": args[-1], "state_dir": "/state",
+                "backing_repo": str(backing),
+                "checked_out_revision": "a" * 40,
+            }), "")
+        assert args[0] == "sl" and "status" in args
+        return (0, sapling_status[0], "")
+
+    def no_git(*args: object, **kwargs: object) -> object:
+        raise AssertionError(f"Git used for an Eden checkout: {args!r}")
+
+    monkeypatch.setattr(cli, "_eden_runner", fake_eden)
+    monkeypatch.setattr(cli._GitVcs, "verify_existing_worktree", no_git)
+    monkeypatch.setattr(cli._GitVcs, "branch", no_git)
+    assert cli._assert_clean_tree_for_rebind(config, eden_record) == ()
+    sapling_status[0] = "M dirty.txt\n"
+    with pytest.raises(cli.Refusal, match="uncommitted Sapling changes"):
+        cli._assert_clean_tree_for_rebind(config, eden_record)
 
 
 @pytest.mark.ordinary_environment
