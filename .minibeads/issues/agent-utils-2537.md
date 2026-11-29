@@ -8,7 +8,7 @@ labels:
 - local-ci-hub
 - rust-primary
 created_at: 2026-11-28T20:48:00-05:00
-updated_at: 2026-11-28T20:48:00-05:00
+updated_at: 2026-11-29T10:07:26-05:00
 ---
 
 # Description
@@ -37,3 +37,15 @@ This slice makes the Rust edition a writer under the same authority rules the re
 # Notes
 
 Slice S4 of the #1365 campaign; number pre-assigned by the coordinator (2026-11-28). Sequenced after #2469 per the parity plan's re-ordered slices. The producer-side run engine that will use these writers is S5.
+
+## Landed stack (this issue remains open)
+
+Landed on main 2026-11-29 as the seven-commit stack 3389af997 (writers and connectors) through f31708b14 (sixth-review folding), after six cold-review rounds and a full gate whose only reds were three untouched steps, each green on the exclusive solo rerun. The Rust edition now writes: `ledger append` spools first (durable, grouped by validated team/host/month with unambiguous batch names) and fans out; the git publish connector flocks its dedicated checkout, byte-merges append-only, verifies staged and committed blobs, and drains the spool only after a fresh fetch proves ancestry; the local-filesystem connector and the subprocess connector speak wire v1 with negotiated bounds (hard 64 MiB line ceiling), per-event acks verified by id, deadlines on read and write, and poisoning on every protocol error. Crash and race behaviour is fixture-proven end to end: real process kills between commit and push and between push and proof, a genuine non-fast-forward injected between fetch and push, same-checkout flock serialization, and a two-checkout race, all exactly-once. Follow-ups filed, deliberately not in this slice: #2542 (one poison spool group refuses every group), #2543 (per-call git timeouts under the flock), #2560 (an overall wire-fetch deadline needs a minimum-throughput term in the contract first). Named non-mirror point kept from the reviews: none in behaviour — the writers mirror the authority's semantics as gated; the deployment config gained `publish.lock_wait_seconds` (additive; older binaries refuse configs naming it).
+
+Remaining before this issue can close, checked literally against the Acceptance Criteria above on 2026-11-29:
+
+- The 13 frozen wire transcripts are well-formedness-checked (`wire_transcripts_are_well_formed`) and a scripted plugin exercises the client operation-by-operation, but no harness replays the frozen transcripts themselves against the subprocess connector yet.
+- The local and git connectors have overlapping contract tests, not one shared parameterized conformance suite run against both.
+- No S4 writer constructs `run.result` rows from run metadata (that is the S5 run engine), so the top-level `profile` + `selection_mode` writer duty is currently proven only on supplied rows that already carry them, not fixture-pinned on a writer-constructed row.
+
+Everything else in the Acceptance Criteria is landed and gated as above. Close this issue only when those three evidence items land (or the coordinator records them as superseded by the S5 acceptance).
