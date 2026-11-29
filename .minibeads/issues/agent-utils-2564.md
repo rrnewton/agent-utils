@@ -1,6 +1,6 @@
 ---
 title: 'read-start-follow-half-pixel-margin: the read start walk''s phone reader moves the reader''s row exactly 0.5 px, its limit, in every run, and its desk walk went red at 0.8 px twice on gates'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - hot-host
 created_at: 2026-11-29T10:17:00-05:00
-updated_at: 2026-11-29T10:43:00-05:00
+updated_at: 2026-11-29T13:21:00-05:00
 ---
 
 # Description
@@ -64,3 +64,16 @@ If the owner ever asks about the header growing on archive, the options measured
 - (a3) the author's name gives way (flex-basis 0, with a minimum width) before the controls wrap, so the name ellipsizes a little more once archived.
 
 Still open: the desk walk's 0.8 px gate reds, above the single-compensation bound. That means either two compensations in one window, which would bring a restated limit with numbers, or a compensation against a stale height, which would be a keeper bug to fix red-then-green. Not reproduced in 36 desk walks on main so far.
+
+## Resolution
+
+Both moves are named; the one above the single-compensation bound is fixed and live.
+
+- Phone, 0.484 px: the finished read archives its row. Done becomes Unarchive, the header rewraps (+20.484 px above the reader's row), and the keeper scrolls a whole 20 px back at devicePixelRatio 1. The liaison's review 1273 kept it, as deterministic and within the bound. The read start walk now prints the move to three decimals, limit unchanged (094809e9, landed 2377cc5c).
+- Desk, 0.8 px: caught with a write log at CPUQuota 10%. The hold asked the right place (758.8125) at the list's foot, but sized its room past the foot from the rounded scrollHeight, so the browser could reach only 758. On main, every logged hold that landed past the foot came up 0.8125 px short (2 of 46 holds). writeHold now sizes the room for the whole pixel the write lands on, plus one for the rounding (c0052d20, test 6e28c7e9). Live in 47a05777: deployed 2026-11-29 at 1:01:09 PM ET, with a clean 15-minute watch and the fix's strings in the release bundle.
+
+The acceptance criteria:
+- The phone move's cause is named: the frame where the read stops playing (f226-f230), and the archived row's header rewrap.
+- The second criterion is superseded by the liaison's decision (review 1273). The move stays, at 0.484 px, under the unchanged 0.5 px limit, now printed exactly. No header change; options (a1)-(a3) are kept in the Notes.
+- The desk 0.8 px is reproduced and explained. The new unit test fails on the old keeper (0.8125 px off) and passes. The fix's gate was green: 257 steps, none failed or incomplete. The desk key walk at CPUQuota 10%: 39 of 39 completed walks with no 0.8, against about 1 in 38 on main.
+- No waiver line named vibe-talk.check.read-start-follow-browser while this was open.
