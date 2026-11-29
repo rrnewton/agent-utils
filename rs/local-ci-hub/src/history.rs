@@ -353,11 +353,32 @@ fn cell_outcomes_by_identity(
     policy: &Policy,
 ) -> OutcomesByIdentity {
     fn classify(text: &str) -> Option<CellOutcome> {
-        match text.to_ascii_lowercase().as_str() {
+        // Exact vocabulary only, matching gate_is_red's case
+        // sensitivity: "FAIL" or "Error" is non-evidence here.
+        match text {
             "pass" | "passed" | "compared-and-matched" => Some(CellOutcome::Pass),
             "fail" | "failed" | "timeout" | "compared-and-diverged" => Some(CellOutcome::Fail),
             _ => None,
         }
+    }
+    fn typed_outcome(cell: &PyValue) -> Option<CellOutcome> {
+        // The canonical typed shape carries its state inside
+        // cell_verdict; that object, when present, is the only
+        // authority. An unknown or non-comparing state is
+        // non-evidence and never borrows another field.
+        if let Some(verdict) = cell.get("cell_verdict") {
+            return match verdict.get("state").and_then(PyValue::as_str) {
+                Some("compared-and-matched") => Some(CellOutcome::Pass),
+                Some("compared-and-diverged") => Some(CellOutcome::Fail),
+                _ => None,
+            };
+        }
+        for key in ["result", "outcome", "status", "state"] {
+            if let Some(value) = cell.get(key) {
+                return value.as_str().and_then(classify);
+            }
+        }
+        None
     }
     let (kind, query) = parse_cell_query(query);
     let mut by_identity: OutcomesByIdentity = BTreeMap::new();
@@ -420,36 +441,33 @@ fn cell_outcomes_by_identity(
         };
         for cell in cells {
             let field = |key: &str| cell.get(key).and_then(PyValue::as_str).unwrap_or("");
-            let joined = ["lane", "category", "test", "mode", "backend"]
-                .iter()
-                .map(|key| field(key))
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("/");
-            let identity_name = if !joined.is_empty() {
-                joined.as_str()
-            } else {
-                field("name")
-            };
-            if identity_name.is_empty() {
+            // Identity is the JSON tuple of the five identity
+            // fields plus name: injective even when a part
+            // contains '/' or a neighboring part is empty (a
+            // slash join would collide those into one cell).
+            let identity_tuple = serde_json::json!([
+                field("lane"),
+                field("category"),
+                field("test"),
+                field("mode"),
+                field("backend"),
+                field("name"),
+            ])
+            .to_string();
+            if field("test").is_empty() && field("name").is_empty() {
                 continue;
             }
             let matches = match kind {
-                QueryKind::Cell => identity_name == query,
+                QueryKind::Cell => identity_tuple == query,
                 QueryKind::Any => {
-                    field("test") == query || field("name") == query || identity_name == query
+                    field("test") == query || field("name") == query || identity_tuple == query
                 }
                 QueryKind::Gate => false,
             };
             if !matches {
                 continue;
             }
-            for key in ["result", "outcome", "status", "state"] {
-                if let Some(outcome) = cell.get(key).and_then(PyValue::as_str).and_then(classify) {
-                    note(format!("cell:{identity_name}"), Some(outcome));
-                    break;
-                }
-            }
+            note(format!("cell:{identity_tuple}"), typed_outcome(cell));
         }
     }
     by_identity
@@ -805,6 +823,113 @@ mod tests {
         ])
     }
 
+    // A row whose typed cell evidence carries the exact
+    // canonical shape digest.rs accepts (state inside
+    // cell_verdict), so history tests cannot drift from the
+    // real ledger shape. Asserts the digest path chose the
+    // typed serialization, not the raw fallback.
+    fn typed_row(commit: &str, result: &str, cells: &[(&str, &str, &str, &str, &str, &str)]) -> V {
+        fn verdict(state: &str) -> V {
+            V::Object(vec![
+                ("state".to_owned(), s(state)),
+                ("comparison_tier".to_owned(), s("canonical-bitwise")),
+                (
+                    "comparison".to_owned(),
+                    V::Object(vec![
+                        ("strictness".to_owned(), s("canonical")),
+                        ("compare_logs".to_owned(), V::Bool(true)),
+                        ("log_scope".to_owned(), s("info")),
+                        ("strip_lines".to_owned(), V::Bool(false)),
+                        ("canonicalize_addresses".to_owned(), V::Bool(true)),
+                        ("full_trace".to_owned(), V::Bool(false)),
+                        ("exact_remainder".to_owned(), V::Bool(true)),
+                        ("stripped_prefixes".to_owned(), V::Array(vec![])),
+                        ("canonicalizations".to_owned(), V::Array(vec![])),
+                        ("ignore_lines".to_owned(), V::Bool(false)),
+                        ("skip_commit".to_owned(), V::Bool(false)),
+                        ("skip_detlog".to_owned(), V::Bool(false)),
+                    ]),
+                ),
+                (
+                    "bitwise_parity".to_owned(),
+                    V::Bool(state == "compared-and-matched"),
+                ),
+                ("compared_log_messages".to_owned(), V::Null),
+            ])
+        }
+        fn identity(cell: &(&str, &str, &str, &str, &str, &str)) -> V {
+            V::Object(vec![
+                ("lane".to_owned(), s(cell.0)),
+                ("category".to_owned(), s(cell.1)),
+                ("test".to_owned(), s(cell.2)),
+                ("mode".to_owned(), s(cell.3)),
+                ("backend".to_owned(), s(cell.4)),
+            ])
+        }
+        let mut value = row(commit, result);
+        if let V::Object(pairs) = &mut value {
+            for (name, field) in pairs.iter_mut() {
+                if name == "schema_version" {
+                    *field = int(7);
+                }
+            }
+            pairs.push((
+                "cell_results".to_owned(),
+                V::Object(vec![
+                    ("run_id".to_owned(), s("run-typed")),
+                    ("validated_head_sha".to_owned(), s(commit)),
+                    ("source_tree_dirty".to_owned(), V::Bool(false)),
+                    (
+                        "selected_count".to_owned(),
+                        int(i64::try_from(cells.len()).unwrap_or(0)),
+                    ),
+                    (
+                        "recorded_count".to_owned(),
+                        int(i64::try_from(cells.len()).unwrap_or(0)),
+                    ),
+                    ("population_sha256".to_owned(), s(&"d".repeat(64))),
+                    (
+                        "artifact".to_owned(),
+                        V::Object(vec![
+                            ("path".to_owned(), s("cells.jsonl")),
+                            ("sha256".to_owned(), s(&"e".repeat(64))),
+                            (
+                                "row_count".to_owned(),
+                                int(i64::try_from(cells.len()).unwrap_or(0)),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "selected".to_owned(),
+                        V::Array(cells.iter().map(identity).collect()),
+                    ),
+                    (
+                        "cells".to_owned(),
+                        V::Array(
+                            cells
+                                .iter()
+                                .map(|cell| {
+                                    let V::Object(mut pairs) = identity(cell) else {
+                                        unreachable!("identity object")
+                                    };
+                                    pairs.push(("cell_verdict".to_owned(), verdict(cell.5)));
+                                    V::Object(pairs)
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]),
+            ));
+        }
+        let canonical = crate::digest::receipt_canonical_json(&value)
+            .expect("typed fixture row canonicalizes through the digest path");
+        assert!(
+            canonical.contains("\"cell_results\":{\"run_id\":\"run-typed\""),
+            "digest must take the typed path, not the raw fallback: {canonical}"
+        );
+        value
+    }
+
     fn with_gate(mut row: V, name: &str, result: &str) -> V {
         if let V::Object(pairs) = &mut row {
             pairs.push((
@@ -982,34 +1107,14 @@ mod tests {
         // read every later commit as pass+fail (FLAKY); grouped
         // by full identity the bare query is ambiguous instead.
         let two_cells = |commit: &str, result: &str, a: &str, b: &str| {
-            let mut value = row(commit, result);
-            if let V::Object(pairs) = &mut value {
-                pairs.push((
-                    "cell_results".to_owned(),
-                    V::Object(vec![(
-                        "cells".to_owned(),
-                        V::Array(vec![
-                            V::Object(vec![
-                                ("lane".to_owned(), s("lane")),
-                                ("category".to_owned(), s("cat")),
-                                ("test".to_owned(), s("cell-a")),
-                                ("mode".to_owned(), s("mode-a")),
-                                ("backend".to_owned(), s("backend")),
-                                ("state".to_owned(), s(a)),
-                            ]),
-                            V::Object(vec![
-                                ("lane".to_owned(), s("lane")),
-                                ("category".to_owned(), s("cat")),
-                                ("test".to_owned(), s("cell-a")),
-                                ("mode".to_owned(), s("mode-b")),
-                                ("backend".to_owned(), s("backend")),
-                                ("state".to_owned(), s(b)),
-                            ]),
-                        ]),
-                    )]),
-                ));
-            }
-            value
+            typed_row(
+                commit,
+                result,
+                &[
+                    ("lane", "cat", "cell-a", "mode-a", "backend", a),
+                    ("lane", "cat", "cell-a", "mode-b", "backend", b),
+                ],
+            )
         };
         let rows = vec![
             two_cells(
@@ -1035,11 +1140,86 @@ mod tests {
             &rows,
             &history(),
             "main",
-            "cell:lane/cat/cell-a/mode-a/backend",
+            "cell:[\"lane\",\"cat\",\"cell-a\",\"mode-a\",\"backend\",\"\"]",
             &Policy::default(),
         );
         assert_eq!(refined.verdict, "FIRST-BAD");
         assert_eq!(refined.first_bad_sha.as_deref(), Some(sha(2).as_str()));
+    }
+
+    #[test]
+    fn first_bad_identity_encoding_never_collides() {
+        // Pairs whose slash-joined forms are identical must stay
+        // two identities: an empty neighboring part, and a part
+        // containing a slash.
+        for cells in [
+            vec![
+                ("x", "", "t", "m", "b", "compared-and-matched"),
+                ("", "x", "t", "m", "b", "compared-and-matched"),
+            ],
+            vec![
+                ("l", "c", "t", "x/y", "z", "compared-and-matched"),
+                ("l", "c", "t", "x", "y/z", "compared-and-matched"),
+            ],
+        ] {
+            let diverged: Vec<(&str, &str, &str, &str, &str, &str)> = cells
+                .iter()
+                .enumerate()
+                .map(|(index, cell)| {
+                    if index == 0 {
+                        (
+                            cell.0,
+                            cell.1,
+                            cell.2,
+                            cell.3,
+                            cell.4,
+                            "compared-and-diverged",
+                        )
+                    } else {
+                        *cell
+                    }
+                })
+                .collect();
+            let rows = vec![
+                typed_row(&sha(1), "pass", &cells),
+                typed_row(&sha(2), "pass", &diverged),
+            ];
+            let report = first_bad(&rows, &history(), "main", "t", &Policy::default());
+            assert_eq!(report.verdict, "AMBIGUOUS", "{report:?}");
+            assert_eq!(report.matched_identities.len(), 2, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn first_bad_unknown_typed_state_never_borrows_another_key() {
+        let mut mystery = with_gate(row(&sha(2), "pass"), "other", "pass");
+        if let V::Object(pairs) = &mut mystery {
+            pairs.push((
+                "cell_results".to_owned(),
+                V::Object(vec![(
+                    "cells".to_owned(),
+                    V::Array(vec![V::Object(vec![
+                        ("lane".to_owned(), s("lane")),
+                        ("category".to_owned(), s("cat")),
+                        ("test".to_owned(), s("cell-a")),
+                        ("mode".to_owned(), s("m")),
+                        ("backend".to_owned(), s("b")),
+                        ("state".to_owned(), s("pass")),
+                        (
+                            "cell_verdict".to_owned(),
+                            V::Object(vec![("state".to_owned(), s("mystery"))]),
+                        ),
+                    ])]),
+                )]),
+            ));
+        }
+        let rows = vec![with_gate(row(&sha(1), "pass"), "cell-a", "pass"), mystery];
+        let report = first_bad(&rows, &history(), "main", "cell-a", &Policy::default());
+        assert_eq!(report.verdict, "TIP-GREEN");
+        assert_eq!(
+            report.commits_with_cell_record, 1,
+            "unknown verdict state is non-evidence: {report:?}"
+        );
     }
 
     #[test]
