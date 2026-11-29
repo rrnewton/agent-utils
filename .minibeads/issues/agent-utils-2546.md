@@ -1,6 +1,6 @@
 ---
 title: 'mention-jump-paging-wait: the mention-jump walk gives the history-paging step a fixed 20 s to draw, so it goes red under host load'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -8,7 +8,8 @@ labels:
 - test-robustness
 - hot-host
 created_at: 2026-11-28T23:02:00-05:00
-updated_at: 2026-11-28T23:02:00-05:00
+updated_at: 2026-11-29T00:03:00-05:00
+closed_at: 2026-11-29T00:03:00-05:00
 ---
 
 # Description
@@ -46,3 +47,18 @@ The walk's other clocks have the same shape:
 # Notes
 
 Filed by `cl-rule346` at the lead coordinator's request (2026-11-28; number pre-assigned). Related: #1224 (mention-jump-in-view, the walk's origin), #2077 (the hot-host waits in `browser_waits.py`), #2264 (the older-load control states).
+
+## Resolution
+
+Landed 92fd9169 and ba178d3b (test only; the page is untouched), gated green in path-selected gate run 1795926607737274159-5f66007c on 9134a6c2.
+
+- 92fd9169: the paging wait waits on the step's completion condition, the row count growing (the page applies a step's rows in the same task that ends its read). The only clock is `browser_waits.HANG_BACKSTOP_MS` (120 s). Reaching it raises a named failure that prints the Older messages control's state and the row count. `Reader.wait` keeps its `why` text and uses the backstop for every wait. `settle_rows` (20 s), the summary-request wait (10 s), the welcome probe (3 s) and the documents-list wait (20 s) moved to the same backstop.
+- With that change, a probe at `CPUQuota=25%` showed the real cause of the stuck paging: a page defect, filed as #2549 older-step-discarded-by-read. 2 of 5 runs failed with the named failure: after 120 s the control was idle and nothing had been drawn. An instrumented run caught the same failure: the press landed and started its step, then a mutation delta read that started during the step's flight bumped the global read generation, and `loadOlderTimeline` discarded the step without drawing.
+- ba178d3b: so ONLY the walk's history-paging stage is quarantined, as a stopgap. It is skipped by default, with the reason in `PAGING_QUARANTINE` and a report line naming #2546 and #2549. `--include-quarantined` or `VIBE_TALK_INCLUDE_QUARANTINED=1` runs it. Every other stage still gates.
+- **Lift condition: #2549.** Its fix removes `PAGING_QUARANTINE`, `--include-quarantined` and the skip in the same commit (#2549's acceptance criteria). The walk then passes 5 runs at `CPUQuota=25%` with the stage running.
+- Local evidence on 9134a6c2, main's prebuilt page:
+  - 5 runs unloaded: rc=0, 13.0-13.3 s, load1 139-157.
+  - 5 runs at `CPUQuota=25%`: rc=0, 30.9-36.8 s, load1 132-152. The quota is the starvation proxy; host load1 stayed under the 237 hot bar.
+  - 1 opt-in run with the stage on, unloaded: rc=0.
+  - Before the quarantine: 2 of 5 runs at 25% failed with the #2549 signature.
+- Not done (from Design): the fixed 1.5 s and 1 s dwells before the summaries `still` checks remain. Under load they can only miss a late move, never cause a false red.
