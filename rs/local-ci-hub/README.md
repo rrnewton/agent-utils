@@ -48,7 +48,11 @@ localizes the current pass-to-fail transition (exit 0), or
 reports an indeterminate window or flaky evidence (75, rerun to
 localize), a failure with no known good (3), or a tip whose
 newest record passes / no evidence (4). A healed historical
-failure is never blamed. Both name the
+failure is never blamed. A cell query is a bare test/name,
+`gate:<name>`, or a full typed identity in JSON form, for
+example `cell:["lane","category","test","mode","backend"]`
+(quote it for the shell); an unparseable `cell:` query refuses.
+Both name the
 consumer behaviors they do not evaluate — tree matches,
 gate-schema floors, ledger freshness, an answer cache, and
 admission-floor proofs — in text and JSON output, rather than

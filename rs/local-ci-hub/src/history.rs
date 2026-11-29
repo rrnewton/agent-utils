@@ -316,21 +316,58 @@ enum CellOutcome {
 
 type OutcomesByIdentity = BTreeMap<String, (bool, bool)>;
 
-/// Which evidence family a first-bad query selects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QueryKind {
-    Any,
-    Gate,
-    Cell,
+/// Which evidence family a first-bad query selects. A typed
+/// identity is the five identity fields as a JSON array of
+/// strings, compared as a parsed list — never as raw text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedCellQuery {
+    Any(String),
+    Gate(String),
+    Cell(Vec<String>),
 }
 
-fn parse_cell_query(query: &str) -> (QueryKind, &str) {
+/// Validate a first-bad cell query. A `cell:` query must be a
+/// JSON array of exactly five strings
+/// (`cell:["lane","category","test","mode","backend"]`); an
+/// unparseable or wrong-shaped one refuses here instead of
+/// silently matching nothing.
+pub fn validate_cell_query(query: &str) -> Result<(), String> {
+    parse_cell_query(query).map(|_| ())
+}
+
+fn parse_cell_query(query: &str) -> Result<ParsedCellQuery, String> {
     if let Some(name) = query.strip_prefix("gate:") {
-        (QueryKind::Gate, name)
-    } else if let Some(name) = query.strip_prefix("cell:") {
-        (QueryKind::Cell, name)
+        if name.is_empty() {
+            return Err("gate query must name a gate: gate:<name>".to_owned());
+        }
+        Ok(ParsedCellQuery::Gate(name.to_owned()))
+    } else if let Some(payload) = query.strip_prefix("cell:") {
+        let value: serde_json::Value = serde_json::from_str(payload).map_err(|_| {
+            "cell query must be a JSON array: cell:[\"lane\",\"category\",\"test\",\"mode\",\"backend\"]"
+                .to_owned()
+        })?;
+        let Some(parts) = value.as_array() else {
+            return Err(
+                "cell query must be a JSON array: cell:[\"lane\",\"category\",\"test\",\"mode\",\"backend\"]"
+                    .to_owned(),
+            );
+        };
+        if parts.len() != 5 || parts.iter().any(|part| !part.is_string()) {
+            return Err(
+                "cell query must be exactly five strings: cell:[\"lane\",\"category\",\"test\",\"mode\",\"backend\"]"
+                    .to_owned(),
+            );
+        }
+        Ok(ParsedCellQuery::Cell(
+            parts
+                .iter()
+                .map(|part| part.as_str().unwrap_or_default().to_owned())
+                .collect(),
+        ))
+    } else if query.is_empty() {
+        Err("cell query must not be empty".to_owned())
     } else {
-        (QueryKind::Any, query)
+        Ok(ParsedCellQuery::Any(query.to_owned()))
     }
 }
 
@@ -349,7 +386,7 @@ fn parse_cell_query(query: &str) -> (QueryKind, &str) {
 fn cell_outcomes_by_identity(
     rows: &[&PyValue],
     commit: &str,
-    query: &str,
+    query: &ParsedCellQuery,
     policy: &Policy,
 ) -> OutcomesByIdentity {
     fn classify(text: &str) -> Option<CellOutcome> {
@@ -380,7 +417,6 @@ fn cell_outcomes_by_identity(
         }
         None
     }
-    let (kind, query) = parse_cell_query(query);
     let mut by_identity: OutcomesByIdentity = BTreeMap::new();
     let mut note = |identity: String, outcome: Option<CellOutcome>| {
         if let Some(outcome) = outcome {
@@ -400,13 +436,17 @@ fn cell_outcomes_by_identity(
         {
             continue;
         }
-        if kind != QueryKind::Cell {
+        if !matches!(query, ParsedCellQuery::Cell(_)) {
             if let Some(PyValue::Array(gates)) = row.get("gates") {
                 for gate in gates {
                     let Some(name) = gate.get("name").and_then(PyValue::as_str) else {
                         continue;
                     };
-                    if name != query {
+                    let gate_query = match query {
+                        ParsedCellQuery::Any(value) | ParsedCellQuery::Gate(value) => value,
+                        ParsedCellQuery::Cell(_) => "",
+                    };
+                    if name != gate_query {
                         continue;
                     }
                     if matches!(gate.get("aborted"), Some(PyValue::Bool(true))) {
@@ -427,7 +467,7 @@ fn cell_outcomes_by_identity(
                 }
             }
         }
-        if kind == QueryKind::Gate {
+        if matches!(query, ParsedCellQuery::Gate(_)) {
             continue;
         }
         let Some(cells) = row
@@ -440,34 +480,49 @@ fn cell_outcomes_by_identity(
             continue;
         };
         for cell in cells {
-            let field = |key: &str| cell.get(key).and_then(PyValue::as_str).unwrap_or("");
-            // Identity is the JSON tuple of the five identity
-            // fields plus name: injective even when a part
-            // contains '/' or a neighboring part is empty (a
-            // slash join would collide those into one cell).
-            let identity_tuple = serde_json::json!([
-                field("lane"),
-                field("category"),
-                field("test"),
-                field("mode"),
-                field("backend"),
-                field("name"),
-            ])
-            .to_string();
-            if field("test").is_empty() && field("name").is_empty() {
+            // Present-but-non-string identity fields refuse the
+            // cell outright: folding them to "" could collide
+            // two distinct identities into one.
+            let raw_field = |key: &str| -> Result<&str, ()> {
+                match cell.get(key) {
+                    None | Some(PyValue::Null) => Ok(""),
+                    Some(value) => value.as_str().ok_or(()),
+                }
+            };
+            let fields: Result<Vec<String>, ()> = ["lane", "category", "test", "mode", "backend"]
+                .iter()
+                .map(|key| raw_field(key).map(str::to_owned))
+                .collect();
+            let (Ok(mut fields), Ok(name)) = (fields, raw_field("name")) else {
+                continue;
+            };
+            if fields[2].is_empty() {
+                fields[2] = name.to_owned();
+            }
+            if fields[2].is_empty() {
                 continue;
             }
-            let matches = match kind {
-                QueryKind::Cell => identity_tuple == query,
-                QueryKind::Any => {
-                    field("test") == query || field("name") == query || identity_tuple == query
+            // Identity is the JSON encoding of the five-field
+            // tuple: injective even when a part contains '/' or
+            // a neighboring part is empty.
+            let identity_display = serde_json::Value::Array(
+                fields
+                    .iter()
+                    .map(|part| serde_json::Value::String(part.clone()))
+                    .collect(),
+            )
+            .to_string();
+            let matches = match query {
+                ParsedCellQuery::Cell(parts) => fields == *parts,
+                ParsedCellQuery::Any(value) => {
+                    fields[2] == *value || name == value || identity_display == *value
                 }
-                QueryKind::Gate => false,
+                ParsedCellQuery::Gate(_) => false,
             };
             if !matches {
                 continue;
             }
-            note(format!("cell:{identity_tuple}"), typed_outcome(cell));
+            note(format!("cell:{identity_display}"), typed_outcome(cell));
         }
     }
     by_identity
@@ -491,7 +546,7 @@ pub struct FirstBadReport {
     /// Cell query as given.
     pub query: String,
     /// Full identities the query matched (`gate:<name>` or
-    /// `cell:<joined identity>`), sorted. More than one is an
+    /// `cell:<JSON five-string tuple>`), sorted. More than one is an
     /// ambiguous query and names no culprit.
     pub matched_identities: Vec<String>,
     /// Whether the branch tip commit itself has a cell record.
@@ -556,6 +611,32 @@ pub fn first_bad(
     query: &str,
     policy: &Policy,
 ) -> FirstBadReport {
+    let parsed_query = match parse_cell_query(query) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return FirstBadReport {
+                schema_version: HISTORY_REPORT_SCHEMA,
+                verdict: "BAD-QUERY",
+                exit_code: 2,
+                branch: branch.to_owned(),
+                query: query.to_owned(),
+                matched_identities: Vec::new(),
+                branch_tip_recorded: false,
+                unrecorded_commits_in_window: history.len(),
+                blame_assumes_persistence_across_gap: false,
+                hint: Some(
+                    "cell query must be a JSON array: cell:[\"lane\",\"category\",\"test\",\"mode\",\"backend\"]",
+                ),
+                first_bad_sha: None,
+                last_good_sha: None,
+                commits_with_cell_record: 0,
+                commits_between: 0,
+                first_bad_commit_has_mixed_outcomes: false,
+                bisect_probe: None,
+                not_evaluated: NEWEST_GREEN_NOT_EVALUATED.to_vec(),
+            };
+        }
+    };
     let grouped = rows_by_commit(rows);
     // Discover every full identity the query matches first:
     // pooling two identities would manufacture flaky commits.
@@ -563,7 +644,7 @@ pub fn first_bad(
     let mut matched: Vec<String> = Vec::new();
     for sha in history.iter().rev() {
         let commit_rows: Vec<&PyValue> = grouped.get(sha.as_str()).cloned().unwrap_or_default();
-        let by_identity = cell_outcomes_by_identity(&commit_rows, sha, query, policy);
+        let by_identity = cell_outcomes_by_identity(&commit_rows, sha, &parsed_query, policy);
         for identity in by_identity.keys() {
             if !matched.contains(identity) {
                 matched.push(identity.clone());
@@ -642,7 +723,9 @@ pub fn first_bad(
             false,
             None,
             false,
-            Some("refine the query to one full identity (gate:<name> or cell:<joined identity>)"),
+            Some(
+                "refine the query to one full identity, e.g. cell:[\"lane\",\"category\",\"test\",\"mode\",\"backend\"]",
+            ),
         );
     }
     if recorded == 0 {
@@ -1140,7 +1223,7 @@ mod tests {
             &rows,
             &history(),
             "main",
-            "cell:[\"lane\",\"cat\",\"cell-a\",\"mode-a\",\"backend\",\"\"]",
+            "cell:[\"lane\",\"cat\",\"cell-a\",\"mode-a\",\"backend\"]",
             &Policy::default(),
         );
         assert_eq!(refined.verdict, "FIRST-BAD");

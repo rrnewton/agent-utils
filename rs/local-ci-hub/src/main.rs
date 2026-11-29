@@ -252,7 +252,9 @@ enum HistoryAction {
     /// indeterminate window or flaky evidence, 3 failure without
     /// a known good, 4 tip-green or no evidence.
     FirstBad {
-        /// Gate name, cell test/name, or slash-joined cell identity.
+        /// Gate name, bare cell test/name, gate:<name>, or a
+        /// JSON cell identity such as
+        /// cell:["lane","category","test","mode","backend"].
         #[arg(long, required = true)]
         cell: String,
         /// Branch ref to walk (default: the source repo's default branch).
@@ -450,6 +452,12 @@ fn run_history(eff: &Effective, loaded: &Loaded, action: &HistoryAction) -> ! {
             }
         },
     };
+    if let HistoryAction::FirstBad { cell, .. } = action {
+        if let Err(error) = history::validate_cell_query(cell) {
+            eprintln!("local-ci-hub: {error}");
+            std::process::exit(2);
+        }
+    }
     let rows = match loaded.index.all_rows() {
         Ok(rows) => rows,
         Err(error) => {
