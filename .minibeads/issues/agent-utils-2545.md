@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - hot-host
 created_at: 2026-11-28T22:30:00-05:00
-updated_at: 2026-11-29T05:53:00-05:00
+updated_at: 2026-11-29T08:22:00-05:00
 ---
 
 # Description
@@ -52,3 +52,5 @@ Accepted limits of the hand rule (the liaison's review 1251, nit n2). Two scroll
 - middle-click autoscroll (Linux and Windows desktops);
 - the jump of the browser's find-in-page.
 Neither is worth a listener. The page then treats the move as its own, as it treated any scroll inside 1000 ms of its own write before. A scroll key with focus on another control (Space on a focused button presses it) is not the reader's scroll either.
+
+Accepted limit (the liaison's review 1266, issue note only): rendering frames stop in a hidden tab, so a hand with nothing else to end it (no scrollend, or no scroll) that opened just before the tab was hidden stays open until the tab is visible again and three frames pass. A scroll the page causes in those first frames back counts as the reader's. No code change.
