@@ -82,6 +82,23 @@ export function isCursorRefusal(error: unknown): boolean {
  * failed to refresh sends `as_of`; a page that took it for a fresh read would claim to be current when
  * it is not. `failed` is whether the server answered from its own copy (`refreshFailed`).
  */
+/**
+ * Why the server says a page's copy is old (`#2582 freshness-pill-blames-provider`): the wire
+ * values of `stale_reason` on a timeline page. Only `provider_timeout` and `provider_refused`
+ * are evidence against the provider; the rest, and the field's absence (an older server, or a
+ * copy dated by a bridge), are said as the plain fact that the copy is old.
+ */
+export type StaleReason = "refreshing" | "provider_timeout" | "provider_rate_limited" | "provider_refused" | "not_scheduled";
+
+const STALE_REASONS: readonly string[] = ["refreshing", "provider_timeout", "provider_rate_limited", "provider_refused", "not_scheduled"];
+
+/** A payload's stated stale reason, or null when it states none the page knows. */
+export function staleReasonOf(payload: unknown): StaleReason | null {
+  const held = payload as { readonly stale_reason?: unknown } | null | undefined;
+  const reason = held && typeof held.stale_reason === "string" ? held.stale_reason : null;
+  return reason !== null && STALE_REASONS.includes(reason) ? (reason as StaleReason) : null;
+}
+
 export function staleAsOf(payload: unknown, failed: boolean, now: () => number): number | null {
   const held = payload as { readonly as_of?: unknown } | null | undefined;
   const asOf = held && typeof held.as_of === "string" ? Date.parse(held.as_of) : NaN;

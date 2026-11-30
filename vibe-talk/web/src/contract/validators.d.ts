@@ -3095,6 +3095,16 @@ export interface SpeechHold {
 }
 
 /**
+ * Why a page's `as_of` is old, when this server knows (`#2582 freshness-pill-blames-provider`).
+ *
+ * The page blames the provider only on `provider_timeout` or `provider_refused`; every other
+ * value, and the field's absence (an older server, or a copy dated by a bridge this server did
+ * not schedule), is said as the plain fact that the copy is old. A value names only what this
+ * channel's own last scheduled refresh did (`crate::cache_first::RefreshSchedule::stale_reason`).
+ */
+export type StaleReason = "refreshing" | "provider_timeout" | "provider_rate_limited" | "provider_refused" | "not_scheduled";
+
+/**
  * One synced setting as the server holds it: the key, its value (`None` in a write
  * means "forget it", the owner's choice returning to the shipped default), and when
  * the server took it, on its own clock — the stamp per-key last-writer-wins compares.
@@ -3657,6 +3667,13 @@ export interface TimelineResponse {
    * nothing. The replication model's rule 4. `#473 replication-c7-server-versions`.
    */
   settled_below_ms?: number | null;
+  /**
+   * Why this page's `as_of` is old, when this server knows (`#2582
+   * freshness-pill-blames-provider`): see [`StaleReason`]. Absent from an older server, and
+   * when the copy was dated by a bridge this server did not schedule a refresh behind; the
+   * page then says the copy is old and blames nobody.
+   */
+  stale_reason?: StaleReason | null;
   /**
    * The selected thread, for the thread view. Outside it, the one thread a channel registered as
    * a single conversation is scoped to: that channel has no child threads (`has_threads` is

@@ -4879,6 +4879,7 @@ messageCache.writeMessageCache = clientDebug.spanned("cache-write", messageCache
  * drawn shows no loading line. `#220 view-switch-instant`.
  **/
 // Kept per column: `loadState().refreshing` (`freshLoadState`, `#624 voice-page-modularity`).
+// Why the server says the rows' copy is old, or null when it does not say. Kept per column: `loadState().staleReason` (`freshLoadState`, `#2582 freshness-pill-blames-provider`).
 // Whether `/client-config` has answered in this page, as opposed to the saved shell standing in, is the server
 // facts' (`ServerFacts.configApplied`).
 
@@ -5488,7 +5489,7 @@ const freshRead = createFreshRead({
   timelineReader, standInRetries, ownPosts,
   loadState: () => loadState(), channelPoll: () => channelPoll,
   scheduleDiscordPoll: (ms) => scheduleDiscordPoll(ms),
-  setChannelFreshness: (state) => setChannelFreshness(/** @type {any} */ (state)),
+  setChannelFreshness: (state, staleReason) => setChannelFreshness(/** @type {any} */ (state), staleReason),
   notePinsRevision: (revision) => notePinsRevision(revision),
   noteBookmark: (payload) => { noteBookmark(payload); postFactoLabelsRef?.noteRead(payload); },
   providerOfChannel: (id) => providerOfChannel(id),

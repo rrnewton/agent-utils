@@ -9,8 +9,8 @@
 
 import type { Message, ThreadSummary, TimelineResponse } from "../../contract/index.ts";
 import type { CancelSignal } from "../../ports/index.ts";
-import { STALE_AS_OF_MS, deltaCursor, staleAsOf as freshnessStaleAsOf } from "./freshness.ts";
-import type { CursorCover } from "./freshness.ts";
+import { STALE_AS_OF_MS, deltaCursor, staleAsOf as freshnessStaleAsOf, staleReasonOf } from "./freshness.ts";
+import type { CursorCover, StaleReason } from "./freshness.ts";
 
 /**
  * When reads were sent, as far as sending one and joining deltas read it: the epoch then, and
@@ -75,7 +75,14 @@ export interface FreshDecision {
   readonly asOf: number | null;
   readonly freshAt: number;
   readonly failed: boolean;
-  readonly freshness: "failed" | "fresh" | "slow";
+  /**
+   * "slow" only on the server's evidence against the provider (`provider_timeout` or
+   * `provider_refused`); a stale copy with any other reason, or none, is "stale" and is said
+   * as a fact (`#2582 freshness-pill-blames-provider`).
+   */
+  readonly freshness: "failed" | "fresh" | "slow" | "stale";
+  /** Why the server says the copy is old, when it says; null for an older server. */
+  readonly staleReason: StaleReason | null;
 }
 
 /** What reading the timeline asks of the page, each asked when it is needed. */
@@ -246,7 +253,14 @@ export function createTimelineReader(deps: TimelineReaderDependencies): Timeline
       const freshAt = asOf === null ? deps.now() : asOf;
       const failed = deps.refreshFailed(payload);
       const old = deps.now() - freshAt > STALE_AS_OF_MS;
-      return { asOf, freshAt, failed, freshness: failed ? (old ? "failed" : "fresh") : asOf === null ? "fresh" : "slow" };
+      const staleReason = staleReasonOf(payload);
+      // `#2582 freshness-pill-blames-provider`: "slow" blames the provider, so it takes the
+      // server's evidence; every other stale copy is "stale" and blames nobody.
+      const blamed = staleReason === "provider_timeout" || staleReason === "provider_refused";
+      return {
+        asOf, freshAt, failed, staleReason,
+        freshness: failed ? (old ? "failed" : "fresh") : asOf === null ? "fresh" : blamed ? "slow" : "stale",
+      };
     },
   };
 }

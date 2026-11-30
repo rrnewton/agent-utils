@@ -9,13 +9,24 @@ import type { ReplyTally } from "../../core/channels/index.ts";
 import { sentenceStart } from "../../foundation/index.ts";
 import { stamp } from "../time/index.ts";
 
+/** How long ago `atMs` is at `nowMs`, in whole minutes under an hour and whole hours from it. */
+function agoWords(atMs: number, nowMs: number): string {
+  const minutes = Math.max(1, Math.floor((nowMs - atMs) / 60000));
+  return minutes < 60 ? `${minutes} min ago` : `${Math.floor(minutes / 60)} h ago`;
+}
+
 /**
  * What a freshness pill says of rows that are not a read that just succeeded, in `state` — saved
  * on this device, kept after a refresh that failed, from a service slow to answer — and last
  * current at `atMs`; "" for rows that are current, which each pill says in its own way. `noun`
- * is what the rows are. `serviceName` names the rows' chat service, asked only for a slow answer.
- * The left column's pill and, since `#231 two-column-polish`, the right column's line, in one
- * set of words.
+ * is what the rows are. `serviceName` names the rows' chat service, asked only where the words
+ * name it. `reason` is why the server says its copy is old (`#2582
+ * freshness-pill-blames-provider`): the provider is blamed only on its evidence
+ * (`provider_timeout`, `provider_refused`, or a read of this page's own that timed out, which
+ * arrives as `slow` with no reason); a stale copy with any other reason, or none — an older
+ * server sends none — is said as the fact that the copy is old. `nowMs` is when the words are
+ * read, for that fact's age. The left column's pill and, since `#231 two-column-polish`, the
+ * right column's line, in one set of words.
  */
 export function staleWords(
   state: string,
@@ -23,6 +34,8 @@ export function staleWords(
   refreshing: boolean,
   noun: string = "messages",
   serviceName: () => string = () => "",
+  reason?: string | null,
+  nowMs: number = Date.now(),
 ): string {
   const at = stamp(atMs);
   if (state === "saved") return refreshing ? `Saved ${at} · refreshing…` : `Showing ${noun} saved ${at}`;
@@ -31,7 +44,13 @@ export function staleWords(
   if (state === "failed") {
     return refreshing ? `Showing ${noun} from ${at} · refreshing…` : `Refresh failed · showing ${noun} from ${at}`;
   }
+  if (state === "stale") {
+    if (reason === "refreshing") return `Showing ${noun} from ${at} · refreshing…`;
+    if (reason === "provider_rate_limited") return `Showing ${noun} from ${at} · server waiting to re-read ${serviceName()}`;
+    return `Showing ${noun} from ${at} · server last read ${serviceName()} ${agoWords(atMs, nowMs)}`;
+  }
   if (state === "slow") {
+    if (reason === "provider_refused") return `${sentenceStart(serviceName())} could not answer · showing ${noun} from ${at}`;
     return `${sentenceStart(serviceName())} is slow to answer · showing ${noun} from ${at}`;
   }
   return "";

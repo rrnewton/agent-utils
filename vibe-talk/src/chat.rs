@@ -2046,6 +2046,8 @@ pub fn newer_than_trimmed(
         observed_ms: page.observed_ms,
         settled_below_ms: None,
         refresh_failed: page.refresh_failed,
+        // Why the newest page's copy is old, when it is (`#2582`).
+        stale_reason: page.stale_reason,
         // A delta is no step back. `#2264`.
         older_pending: false,
         // What the newest page took from the cache, still not read. `#603 server-side-search`.

@@ -20,6 +20,8 @@ export interface FreshnessLoadState {
   freshness: string;
   freshAt: number;
   refreshing: boolean;
+  /** Why the server says the rows' copy is old (`#2582`), or null when it does not say. */
+  staleReason?: string | null;
 }
 
 /** What saying how fresh the rows are asks of the page. */
@@ -32,7 +34,7 @@ export interface FreshnessDependencies {
   stamp(at: number): string;
   liveAttached(): boolean;
   liveDelivery(): string;
-  staleWords(state: string, at: number, refreshing: boolean, what: string, service: () => string): string;
+  staleWords(state: string, at: number, refreshing: boolean, what: string, service: () => string, reason?: string | null): string;
   chatServiceOf(channel: unknown): string;
   selectedChannelId(): unknown;
   view(): string;
@@ -51,7 +53,12 @@ export interface FreshnessDependencies {
 
 /** Setting and drawing how fresh the rows are. */
 export interface Freshness {
-  setChannelFreshness(state: string): void;
+  /**
+   * Set the rows' freshness. `staleReason` is a landed read's stated reason (`#2582`); a
+   * state set without one (a read failure's, say) clears any reason an earlier read left,
+   * so its words never borrow evidence they did not arrive with.
+   */
+  setChannelFreshness(state: string, staleReason?: string | null): void;
   renderChannelFreshness(): void;
   renderSideFreshness(): void;
 }
@@ -67,8 +74,9 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
     freshArmedFor = "";
   }
 
-  function setChannelFreshness(state: string): void {
+  function setChannelFreshness(state: string, staleReason?: string | null): void {
     deps.loadState().freshness = state;
+    deps.loadState().staleReason = staleReason ?? null;
     renderChannelFreshness();
   }
 
@@ -95,7 +103,7 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
       ? `${deps.liveAttached() && deps.liveDelivery() !== "off" ? "Live · updated" : "Updated"} ${at}` +
         (refreshing ? " · refreshing…" : "")
       : "";
-    const text = deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId())) || current;
+    const text = deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()), deps.loadState().staleReason) || current;
     pill.textContent = text;
     pill.setAttribute("data-state", deps.loadState().freshness);
     // It gives way to a pull at the TOP, which draws in the same place (a pull up at the foot leaves
@@ -140,7 +148,7 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
     let text = "";
     if (deps.columnsShown() && deps.sideColumn().mode === "thread") {
       [state, text] = deps.inColumn(deps.sideColumn(), () =>
-        [deps.loadState().freshness, deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, deps.loadState().refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()))]);
+        [deps.loadState().freshness, deps.staleWords(deps.loadState().freshness, deps.loadState().freshAt, deps.loadState().refreshing, "messages", () => deps.chatServiceOf(deps.selectedChannelId()), deps.loadState().staleReason)]);
     } else if (deps.sideColumnUp()) {
       const channel = String(deps.selectedChannelId());
       state = deps.threadListFailure(channel) || "fresh";

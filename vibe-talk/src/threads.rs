@@ -543,6 +543,27 @@ pub fn thread_summary_due(messages: u64, last: Option<u64>, long_root: bool) -> 
     messages >= next
 }
 
+/// Why a page's `as_of` is old, when this server knows (`#2582 freshness-pill-blames-provider`).
+///
+/// The page blames the provider only on `provider_timeout` or `provider_refused`; every other
+/// value, and the field's absence (an older server, or a copy dated by a bridge this server did
+/// not schedule), is said as the plain fact that the copy is old. A value names only what this
+/// channel's own last scheduled refresh did (`crate::cache_first::RefreshSchedule::stale_reason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StaleReason {
+    /// A refresh of the view is under way behind this answer.
+    Refreshing,
+    /// The view's last refresh was sent and did not answer in time.
+    ProviderTimeout,
+    /// The view's last refresh was waited out on the provider's rate limit.
+    ProviderRateLimited,
+    /// The provider answered the view's last refresh with a refusal (a 4xx).
+    ProviderRefused,
+    /// No refresh of the view has been scheduled on this server.
+    NotScheduled,
+}
+
 /// One complete page from a channel view, never a silently truncated discovery result.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct TimelinePage {
@@ -599,6 +620,12 @@ pub struct TimelinePage {
     /// timeline-read-failures`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_failed: Option<String>,
+    /// Why this page's `as_of` is old, when this server knows (`#2582
+    /// freshness-pill-blames-provider`): see [`StaleReason`]. Absent from an older server, and
+    /// when the copy was dated by a bridge this server did not schedule a refresh behind; the
+    /// page then says the copy is old and blames nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<StaleReason>,
     /// On a step back (`before`) only: this server is fetching the rows below the cursor from
     /// the chat service right now, in its one walk of the view, and the page is empty for that
     /// reason, not because nothing is older. The page says so, takes no further step on its own,

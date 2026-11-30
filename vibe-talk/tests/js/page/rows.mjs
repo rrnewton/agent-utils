@@ -4053,7 +4053,7 @@ test("pull-to-refresh on a channel with complete deltas is a delta, and lands on
   assert.match(page.el("status").textContent, /something new had arrived/);
 });
 
-test("the pill says live after a delta, and slow when the server can vouch only for an older moment", async () => {
+test("the pill says live after a delta, and stale without blame when the server can vouch only for an older moment", async () => {
   const { page, server } = await forwardPage();
   await pollOnce(page);
   assert.match(freshness(page).textContent, /^(Live · u|U)pdated \d{2}:\d{2}$/);
@@ -4062,11 +4062,11 @@ test("the pill says live after a delta, and slow when the server can vouch only 
   await pollOnce(page);
   const when = new Date(asOf);
   const at = `${String(when.getHours()).padStart(2, "0")}:${String(when.getMinutes()).padStart(2, "0")}`;
-  assert.equal(freshness(page).getAttribute("data-state"), "slow");
-  assert.match(freshness(page).textContent, new RegExp(`is slow to answer · showing messages from ${at}$`));
+  assert.equal(freshness(page).getAttribute("data-state"), "stale");
+  assert.equal(freshness(page).textContent, `Showing messages from ${at} · server last read Discord 10 min ago`);
   server.asOf = null;
   await pollOnce(page);
-  assert.equal(freshness(page).getAttribute("data-state"), "fresh", "a current answer still said slow");
+  assert.equal(freshness(page).getAttribute("data-state"), "fresh", "a current answer still said stale");
 });
 
 test("a cold start reads in full: no forward cursor is kept on the device", async () => {

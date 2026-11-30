@@ -738,6 +738,7 @@ fn spawn_timeline_refresh(
                             state.refresh_schedule.note_refusal(&view_key);
                         } else {
                             state.refresh_schedule.note_outcome(&view_key, false);
+                            note_refresh_failure(&state, &view_key, &OpError::Chat(error.clone()));
                         }
                         drop(_permit);
                         state.refresh_schedule.wait_until_due(&view_key).await;
@@ -3279,6 +3280,7 @@ fn spawn_behind_cache_first(
                 }
                 Err(error) if stand_in_for(&error).is_none() => {
                     state.refresh_schedule.note_outcome(&view_key, false);
+                    note_refresh_failure(&state, &view_key, &error);
                     // An expired cursor or an access answer: the next read answers with it, as it
                     // would have read it itself, where the page learns to read the newest page or
                     // that the channel is gone. Never hidden behind the cache for good.
@@ -3326,6 +3328,7 @@ fn spawn_behind_cache_first(
                             state.refresh_schedule.note_refusal(&view_key);
                         } else {
                             state.refresh_schedule.note_outcome(&view_key, false);
+                            note_refresh_failure(&state, &view_key, &error);
                         }
                         spawn_behind_refresh_retry(
                             state.clone(),
@@ -3337,6 +3340,7 @@ fn spawn_behind_cache_first(
                         );
                     } else {
                         state.refresh_schedule.note_outcome(&view_key, false);
+                        note_refresh_failure(&state, &view_key, &error);
                     }
                     tracing::info!(
                         consumer = "cache_first",
@@ -3484,6 +3488,7 @@ fn spawn_behind_refresh_retry(
                         // Refused-class, as behind a cache-first answer: kept past
                         // one poll for the next read to answer with, never retried.
                         state.refresh_schedule.note_outcome(&view_key, false);
+                        note_refresh_failure(&state, &view_key, &OpError::Chat(error.clone()));
                         if channel_blocked(&state, &channel, &served).await {
                             for was in served {
                                 state.live.publish_correction(
@@ -3507,6 +3512,7 @@ fn spawn_behind_refresh_retry(
                         state.refresh_schedule.note_refusal(&view_key);
                     } else {
                         state.refresh_schedule.note_outcome(&view_key, false);
+                        note_refresh_failure(&state, &view_key, &OpError::Chat(error.clone()));
                     }
                     spawn_behind_refresh_retry(state, channel, request, key, served, attempt + 1);
                 }
@@ -3590,6 +3596,17 @@ fn stand_in_for(error: &OpError) -> Option<&'static str> {
         | Outcome::CursorExpired
         | Outcome::Abandoned => None,
     }
+}
+
+/// Note how a view's refresh failed, for the stale reason its next dated page carries
+/// (`#2582 freshness-pill-blames-provider`): only a chat failure classifies; anything else
+/// is no blame. Call after `note_outcome` with `false`, which clears the older kind first.
+fn note_refresh_failure(state: &AppState, view_key: &RefreshKey, error: &OpError) {
+    let kind = match error {
+        OpError::Chat(chat) => crate::cache_first::RefreshFailure::of(chat),
+        _ => crate::cache_first::RefreshFailure::Other,
+    };
+    state.refresh_schedule.note_failure(view_key, kind);
 }
 
 /// One line for a read the cache answered in upstream's place: which view, and why. Counts and
@@ -3686,6 +3703,29 @@ async fn stood_in(
         refresh_failed: why,
         ..crate::threads::TimelinePage::default()
     };
+    // `#2582 freshness-pill-blames-provider`: why the copy is old, when the schedule knows —
+    // stamped only on a dated page, which is the only kind the pill ever explains.
+    if page.as_of.is_some() {
+        let view_key = RefreshKey::view(
+            channel.id.clone(),
+            request.view,
+            request.thread_id.as_deref(),
+        );
+        page.stale_reason = state.refresh_schedule.stale_reason(&view_key);
+        if page.stale_reason == Some(crate::threads::StaleReason::NotScheduled)
+            && state
+                .refresh_schedule
+                .should_log_not_scheduled(&view_key, std::time::Instant::now())
+        {
+            tracing::warn!(
+                consumer = "stale_reason",
+                channel = %channel.id,
+                view = ?request.view,
+                "a timeline page was answered from this server's copy for a view no refresh \
+                 has been scheduled for; the page says the copy is old and blames nobody"
+            );
+        }
+    }
     page.next_after = Some(forward::encode(
         &channel.id,
         request.view,
@@ -10993,6 +11033,38 @@ mod tests {
             wire.get("older_pending").is_none(),
             "absent means false: {wire}"
         );
+    }
+
+    #[test]
+    fn a_stale_reason_rides_the_wire_in_snake_case_and_is_absent_when_unsaid() {
+        // `#2582 freshness-pill-blames-provider`: the page reads `stale_reason`; an older
+        // server (or this one with nothing to say) sends nothing, never a blame.
+        let mut page = crate::threads::TimelinePage::default();
+        let wire = serde_json::to_value(&page).expect("serialises");
+        assert!(
+            wire.get("stale_reason").is_none(),
+            "unsaid was sent: {wire}"
+        );
+        for (reason, word) in [
+            (crate::threads::StaleReason::Refreshing, "refreshing"),
+            (
+                crate::threads::StaleReason::ProviderTimeout,
+                "provider_timeout",
+            ),
+            (
+                crate::threads::StaleReason::ProviderRateLimited,
+                "provider_rate_limited",
+            ),
+            (
+                crate::threads::StaleReason::ProviderRefused,
+                "provider_refused",
+            ),
+            (crate::threads::StaleReason::NotScheduled, "not_scheduled"),
+        ] {
+            page.stale_reason = Some(reason);
+            let wire = serde_json::to_value(&page).expect("serialises");
+            assert_eq!(wire["stale_reason"], word);
+        }
     }
 
     #[test]

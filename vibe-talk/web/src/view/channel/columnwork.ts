@@ -202,6 +202,8 @@ export interface LoadState {
   freshness: string;
   freshAt: number;
   refreshing: boolean;
+  /** Why the server says the rows' copy is old (`#2582`), or null when it does not say. */
+  staleReason: string | null;
   generation: number;
 }
 
@@ -225,7 +227,7 @@ export interface ScrollToolsState {
  *
  */
 export function freshLoadState(): LoadState {
-  return { freshness: "fresh", freshAt: 0, refreshing: false, generation: 0 };
+  return { freshness: "fresh", freshAt: 0, refreshing: false, staleReason: null, generation: 0 };
 }
 
 /**

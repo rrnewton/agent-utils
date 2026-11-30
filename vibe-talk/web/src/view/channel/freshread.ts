@@ -7,7 +7,9 @@
 export interface FreshDecisionLike {
   readonly freshAt: number;
   readonly failed: boolean;
-  readonly freshness: "failed" | "fresh" | "slow";
+  readonly freshness: "failed" | "fresh" | "slow" | "stale";
+  /** Why the server says the copy is old (`#2582`), or null when it does not say. */
+  readonly staleReason?: string | null;
 }
 
 /** A landed read, as this owner reads it. */
@@ -21,7 +23,7 @@ export interface FreshReadDependencies {
   loadState(): { freshAt: number };
   channelPoll(): { armed(): boolean; dueAt(): number };
   scheduleDiscordPoll(ms: number): void;
-  setChannelFreshness(state: string): void;
+  setChannelFreshness(state: string, staleReason?: string | null): void;
   notePinsRevision(revision: unknown): void;
   noteBookmark(payload: ReadPayload): void;
   providerOfChannel(id: unknown): { threading_supported?: unknown } | null;
@@ -56,7 +58,7 @@ export function createFreshRead(deps: FreshReadDependencies): FreshRead {
     if (decision.failed && retryWanted && deps.channelPoll().armed()) {
       deps.scheduleDiscordPoll(Math.max(0, deps.channelPoll().dueAt() - Date.now()));
     }
-    deps.setChannelFreshness(decision.freshness);
+    deps.setChannelFreshness(decision.freshness, decision.staleReason);
     // `#206 pin-message`. Every landed read, delta included, says what revision the pins are at.
     deps.notePinsRevision(payload.pins_revision);
     // `#240 reading-bookmark`. ...and where the bookmark is, which another device may have moved.

@@ -10,8 +10,9 @@ export {
   isCursorRefusal,
   isMutationKey,
   staleAsOf,
+  staleReasonOf,
 } from "./freshness.ts";
-export type { CursorCover, CursorFacts } from "./freshness.ts";
+export type { CursorCover, CursorFacts, StaleReason } from "./freshness.ts";
 export { parseEventFrame, readEventStream } from "./events.ts";
 export type { ByteReader, EventFrame, TextChunkDecoder } from "./events.ts";
 export { DISCORD_POLL_MS, createChannelPoll, createStandInRetries } from "./poll.ts";
