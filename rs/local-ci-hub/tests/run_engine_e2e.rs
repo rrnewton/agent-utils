@@ -1063,7 +1063,6 @@ fn sweep_reconciles_crash_fixtures_and_is_idempotent() {
 #[test]
 fn sweep_concurrent_with_itself_terminalizes_once() {
     let fx = fixture("sweepconc");
-    write_handle_file(&fx, "run-orphan", "admitted", "done");
     let run_one = |fx: &Fixture| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
         local_ci_hub::store::clear_git_env(&mut command);
@@ -1082,31 +1081,57 @@ fn sweep_concurrent_with_itself_terminalizes_once() {
             .output()
             .expect("sweep runs")
     };
-    let fx2 = Fixture {
-        base: fx.base.clone(),
-        src: fx.src.clone(),
-        ledger: fx.ledger.clone(),
-        state: fx.state.clone(),
-        config: fx.config.clone(),
-        c1: fx.c1.clone(),
-        c2: fx.c2.clone(),
-    };
-    let other = std::thread::spawn(move || run_one(&fx2));
-    let mine = run_one(&fx);
-    let theirs = other.join().expect("concurrent sweep thread");
-    assert_eq!(mine.status.code(), Some(0), "{}", stdout(&mine));
-    assert_eq!(theirs.status.code(), Some(0), "{}", stdout(&theirs));
-    // Exactly one of the two passes did the terminalization.
-    let terminalized = |out: &Output| -> u32 {
-        stdout(out)
-            .split("terminalized=")
-            .nth(1)
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|n| n.parse().ok())
-            .expect("sweep summary names terminalized count")
-    };
-    assert_eq!(terminalized(&mine) + terminalized(&theirs), 1);
-    assert!(handle_text(&fx, "run-orphan").contains("\"could-not-run\""));
+    // Many rounds on a fresh layout each time: two sweeps
+    // racing to create the layout directories and claim the
+    // same orphan must both exit 0 (one terminalizes, the
+    // other observes it terminal), however they interleave.
+    for round in 0..25 {
+        write_handle_file(&fx, "run-orphan", "admitted", "done");
+        for dir in ["runs-engine", "run-checkouts", "run-logs", "run-results"] {
+            let _ = std::fs::remove_dir_all(fx.state.join(dir));
+        }
+        let fx2 = Fixture {
+            base: fx.base.clone(),
+            src: fx.src.clone(),
+            ledger: fx.ledger.clone(),
+            state: fx.state.clone(),
+            config: fx.config.clone(),
+            c1: fx.c1.clone(),
+            c2: fx.c2.clone(),
+        };
+        let other = std::thread::spawn(move || run_one(&fx2));
+        let mine = run_one(&fx);
+        let theirs = other.join().expect("concurrent sweep thread");
+        assert_eq!(
+            mine.status.code(),
+            Some(0),
+            "round {round}: {} {}",
+            stdout(&mine),
+            String::from_utf8_lossy(&mine.stderr)
+        );
+        assert_eq!(
+            theirs.status.code(),
+            Some(0),
+            "round {round}: {} {}",
+            stdout(&theirs),
+            String::from_utf8_lossy(&theirs.stderr)
+        );
+        // Exactly one of the two passes did the terminalization.
+        let terminalized = |out: &Output| -> u32 {
+            stdout(out)
+                .split("terminalized=")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .expect("sweep summary names terminalized count")
+        };
+        assert_eq!(
+            terminalized(&mine) + terminalized(&theirs),
+            1,
+            "round {round}"
+        );
+        assert!(handle_text(&fx, "run-orphan").contains("\"could-not-run\""));
+    }
     let out = hub(
         &fx,
         "pass",
