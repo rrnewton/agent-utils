@@ -119,7 +119,7 @@ def wire(page: Page, base: str) -> None:
 
 def to_channel(page: Page, base: str) -> None:
     page.goto(base + "/", wait_until="load")
-    page.wait_for_selector("#view-switch", state="visible", timeout=20_000)
+    page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     for _ in range(3):
         if not page.locator("#discord-channel").is_hidden():
             break
@@ -129,8 +129,8 @@ def to_channel(page: Page, base: str) -> None:
             break
         except Exception:
             continue
-    page.wait_for_selector("#discord-channel", state="visible", timeout=20_000)
-    page.wait_for_selector("#discord-log [data-id]", state="visible", timeout=20_000)
+    page.wait_for_selector("#discord-channel", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
+    page.wait_for_selector("#discord-log [data-id]", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
 
 
 def mode(page: Page) -> str:

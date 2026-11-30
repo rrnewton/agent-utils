@@ -338,9 +338,7 @@ class Walk:
 
 def composer_stays_walk(walk: Walk, api: FakeApi, width: int, height: int) -> None:
     page = walk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     walk.wait_for(f"() => !!document.querySelector('#discord-log > li[data-ids~=\"{ANCHOR}\"]')",
                   "the channel did not open")
     page.select_option("#thread-select", "flat")

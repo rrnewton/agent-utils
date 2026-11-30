@@ -156,7 +156,7 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
     page.add_init_script(
         "try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
     page.goto(base + "/", wait_until="load")
-    page.wait_for_selector("#view-switch", state="visible", timeout=20_000)
+    page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     for _ in range(3):
         if not page.locator("#discord-channel").is_hidden():
             break
@@ -166,8 +166,8 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
             break
         except Exception:
             continue
-    page.wait_for_selector("#discord-channel", state="visible", timeout=20_000)
-    page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=20_000)
+    page.wait_for_selector("#discord-channel", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
+    page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     loaded = page.evaluate(
         "() => [...document.querySelectorAll('#discord-log > li[data-id]')]"
         ".map(r => r.getAttribute('data-id'))")

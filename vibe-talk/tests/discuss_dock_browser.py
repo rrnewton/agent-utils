@@ -189,12 +189,7 @@ def start(page: Page, base: str, target: dict[str, str]) -> None:
         f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)}); }} catch (e) {{}}")
     page.goto(base + "/", wait_until="load")
     # `#1781`: a token-seeded first run meets the Welcome; dismiss it onto the Channel.
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass
+    browser_waits.enter_main(page, browser_waits.SetupWatch(page))
     to_channel(page)
     page.wait_for_function(
         "() => document.querySelectorAll('#scroll-area [data-ids]').length >= 20",
