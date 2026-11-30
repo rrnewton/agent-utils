@@ -1,0 +1,21 @@
+steps:
+  # `#2592 vibe-talk-far-jump-read-counts`: on an invented 5,000-row channel, a
+  # far search hit is stood, clicked (the jump), and Newest is taken afterwards,
+  # counting upstream reads and rows held. Pure-count ceilings only (owner rule
+  # 346): the search ask, the jump and Newest stay constant-cost, and the held
+  # rows stay window-sized; every wait is a condition wait, so a hot host
+  # cannot red this step by being slow.
+  - group: check
+    job: far-jump-reads-browser
+    desc: upstream reads and rows held for a far jump and for Newest stay under their count ceilings on a 5,000-row fixture, in current Chromium at 412x915
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/far_jump_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 600
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 45
+      classification: latency-bound
+      rss_baseline_bytes: 1073741824
