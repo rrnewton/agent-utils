@@ -10,7 +10,7 @@ labels:
 - performance
 - scroll
 created_at: 2026-11-27T19:55:00-05:00
-updated_at: 2026-11-30T13:51:00-05:00
+updated_at: 2026-11-30T18:45:00-05:00
 ---
 
 # Description
@@ -115,3 +115,7 @@ Still open:
 - R5c, a skeleton-first cold open: Main and All first, as sequencing.
 - When R5c lands: follow-up issues for Documents, the threads list and Discuss (liaison 1331), with the model kept general.
 - R6 (the dataReachBack rename and the trim) goes alone after R5. Related tests: `#2599`, `#2603`.
+
+## Progress (R5b count, 2026-11-30)
+
+The R5b count landed as 1e3b5074b (gated 7c5aa7d76; the owner gate's one red, read-aloud-blocks-browser, passed its solo rerun on liaison 1360's condition). A gap the page could not count itself now says "N messages not loaded" (or "N+" while the server's copy may not hold the whole history), counted from R5a's layout route, asked once per gap's edges. Main inheriting All's gaps was not walked in the count step; the HEIGHT step's walk covers it.

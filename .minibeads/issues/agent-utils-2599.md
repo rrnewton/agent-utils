@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-glossary-time-budget-test: the glossary query-budget test reads a wall-clock budget, so on a hot host its ten searches stop at eight'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-loading
 labels:
 - vibe-talk
 created_at: 2026-11-30T12:10:00-05:00
-updated_at: 2026-11-30T12:10:00-05:00
+updated_at: 2026-11-30T18:45:00-05:00
+closed_at: 2026-11-30T18:45:00-05:00
 ---
 
 # Description
@@ -47,3 +48,21 @@ Keep `RETRIEVAL_TIME_BUDGET_MS` as product behaviour. Only the test stops depend
 Found by cl-loading during `#2426` R5a's evidence: the R5a change does not touch the glossary code. Allocated by coordb on 2026-11-30 as an issue file only, landed directly on main after R5a's gate. The fix comes later.
 
 Related: `#2232` (the query budget), `#1250` (vibe-talk timing-robust).
+
+## Resolution
+
+Fixed on main as 7ecc38635. It was gated as dc2804446: a path-selected gate whose one red, vibe-talk.shots.screenshots-desks ('82-agent-replies-jump' not reached, `#2535`'s signature), passed its liaison-approved solo rerun. It rides in the next vibe-talk deploy. Behaviour is unchanged: 4 s in every deployment.
+
+The fix:
+- `AppState` gains `glossary_time_budget_ms`, set to `RETRIEVAL_TIME_BUDGET_MS` in `main.rs` and `testing.rs`. The lookup's two stop checks (`src/http/api.rs`) read it instead of the constant.
+- The query-budget test sets it to `u64::MAX`, so the query budget is the only stop it can reach.
+- A new case sets it to 0 and asserts the time budget's stop: no search runs, and the record says `time_budget`.
+- Both are counted; no wall clock decides either (rule 346).
+
+The acceptance criteria:
+- Hot host: in the full parallel integration binary (about 1,500 tests), the old test failed 2 of 2 (load1 178 and 233), and the fixed tests passed 3 of 3 (load1 225, 226 and 271).
+- A CPU-quota scope did not reproduce the old failure (10/10 at 10% and 5%), because one lookup alone is too cheap to outrun 4 s; the fixed tests also passed 10/10 at both quotas.
+- Negatives: expecting `QUERY_BUDGET + 1` fails on the count ("left: 10 right: 11"). The time-budget case with no budget fails ("no search runs past a spent budget").
+- `cargo test --test integration glossary_lookup`: 14/14. clippy and fmt: clean.
+
+Seen in the same full runs, and filed separately as `#2616`: a message_cache_serve walk-back test with the same rule-346 pattern.
