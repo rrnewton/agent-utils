@@ -552,7 +552,11 @@ def _spawn(
         settle = time.monotonic() + wait
         while time.monotonic() < settle and process.poll() is None:
             time.sleep(0.01)
-        if process.poll() is not None and sig == signal.SIGTERM and not always_abandon:
+        if process.poll() is not None:
+            # Reaped: its pid, and so the group id, may be reused from now on,
+            # so no later signal goes to it (#2392 cold review SHOULD6). An
+            # always-abandon helper is still tracked as abandoned below: what
+            # it started may outlive it.
             break
     reaped = process.poll() is not None
     with contextlib.suppress(OSError):

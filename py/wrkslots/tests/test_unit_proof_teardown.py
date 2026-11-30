@@ -1543,6 +1543,41 @@ def test_b6_an_unkillable_child_is_abandoned_by_pid_and_start_and_taints_the_sco
             _reap_literal(helper.pid)
 
 
+def test_b6_a_helper_reaped_after_sigterm_gets_no_further_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2392 cold review SHOULD6: an always-abandon (exec) helper that exits on SIGTERM is
+    reaped, so its pid -- the process group id -- may be reused at once; the supervisor
+    sends no SIGKILL to that group afterwards. It is still reported abandoned (what it
+    started may outlive it)."""
+
+    sent: list[tuple[int, int]] = []
+    real_killpg = os.killpg
+
+    def recording(pgid: int, sig: int) -> None:
+        sent.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", recording)
+    # Load-robust (rule 346): the wait after SIGTERM ends at the reap, so a long
+    # TERM_SECONDS costs nothing and a slow host can never turn it into a SIGKILL.
+    monkeypatch.setattr(supervise, "TERM_SECONDS", 300.0)
+    # The child inherits SIGTERM's default action at every stage of its start-up,
+    # even where the test process runs with SIGTERM ignored.
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with supervise.scope():
+            with pytest.raises(supervise.Abandoned) as caught:
+                supervise.run_command(
+                    [sys.executable, "-c", "import time; time.sleep(600)"],
+                    op="qgroup", timeout=0.5, result="qgroup-timeout",
+                )
+            assert "was killed, but the privileged command" in str(caught.value)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert [sig for _pgid, sig in sent] == [signal.SIGTERM], sent
+
+
 class _Recorder:
     """An in-memory LaunchRecorder: the transitions a journal would record."""
 
