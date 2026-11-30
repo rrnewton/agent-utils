@@ -137,6 +137,20 @@ fn sanitize_preview(body: &str) -> String {
     linked.trim_end().to_string()
 }
 
+/// [`sanitize_preview`] with how many lines it changed (#2566): the
+/// visible relay copy must say when it is not the body as sent, while
+/// the fenced envelope beside it stays the byte-exact carrier.
+fn sanitize_preview_counted(body: &str) -> (String, usize) {
+    let preview = sanitize_preview(body);
+    let changed = body
+        .lines()
+        .zip(preview.lines())
+        .filter(|(raw, shown)| raw != shown)
+        .count()
+        + body.lines().count().abs_diff(preview.lines().count());
+    (preview, changed)
+}
+
 /// Serialize an envelope for the fence with the characters Slack acts
 /// on inside string values JSON-escaped (`.`, `:`, `@`, `<`, `>`, `&`
 /// and `|` become `\uXXXX`). Slack auto-links bare domain-like tokens
@@ -485,8 +499,17 @@ pub fn fence_overhead() -> usize {
 /// touched. Callers skip the route when the envelope alone does not fit.
 pub fn render_post_with_limit(envelope: &Value, max_post_bytes: usize) -> String {
     let raw_body = envelope.get("body").and_then(Value::as_str).unwrap_or("");
-    let body = sanitize_preview(raw_body);
+    let (body, preview_changed) = sanitize_preview_counted(raw_body);
     let body = body.as_str();
+    // #2566: a preview the sanitizer changed says so, with the count;
+    // the envelope fence below remains the byte-exact body.
+    let preview_note = if preview_changed > 0 {
+        format!(
+            "\n[relay copy: visible preview altered {preview_changed} line(s); full text in the envelope below]"
+        )
+    } else {
+        String::new()
+    };
     let tag = team_tag(envelope);
     let fence = envelope_fence(envelope);
     // Tag and visible text are escaped by the publisher; the fence is not.
@@ -495,38 +518,45 @@ pub fn render_post_with_limit(envelope: &Value, max_post_bytes: usize) -> String
     let fits = |visible: &str| {
         escaped_len(&tag) + 1 + escaped_len(visible) + 1 + fence.len() + 2 <= max_post_bytes
     };
-    const NOTE: &str = "\n[relay copy truncated: full text in the envelope below]";
+    // One NOTE line names both a truncation and a sanitized preview (#2566).
+    let altered = if preview_changed > 0 {
+        format!("; visible preview altered {preview_changed} line(s)")
+    } else {
+        String::new()
+    };
+    let note = format!("\n[relay copy truncated{altered}: full text in the envelope below]");
+    let note = note.as_str();
     // The visible copy is only a preview for the owner: the envelope
     // already carries the full body, so a long body shows its first
     // ~500 chars and a post stays ~1x the body, not ~2x.
     const PREVIEW_CHARS: usize = 500;
     if body.chars().count() > PREVIEW_CHARS {
         let preview: String = body.chars().take(PREVIEW_CHARS).collect();
-        let visible = format!("{preview}{NOTE}");
+        let visible = format!("{preview}{note}");
         if fits(&visible) {
             return format!("{tag}\n{visible}\n{fence}");
         }
-    } else if fits(body) {
-        return format!("{tag}\n{body}\n{fence}");
+    } else if fits(&format!("{body}{preview_note}")) {
+        return format!("{tag}\n{body}{preview_note}\n{fence}");
     }
     if !fits("") {
         return format!("{tag}\n\n{fence}");
     }
     let mut kept = String::new();
     'lines: for line in body.split_inclusive('\n') {
-        if fits(&format!("{kept}{line}{NOTE}")) {
+        if fits(&format!("{kept}{line}{note}")) {
             kept.push_str(line);
             continue;
         }
         for ch in line.chars() {
-            if !fits(&format!("{kept}{ch}{NOTE}")) {
+            if !fits(&format!("{kept}{ch}{note}")) {
                 break 'lines;
             }
             kept.push(ch);
         }
         break;
     }
-    format!("{tag}\n{kept}{NOTE}\n{fence}")
+    format!("{tag}\n{kept}{note}\n{fence}")
 }
 
 /// Render one envelope as a chat post at the default cap.
@@ -2563,7 +2593,11 @@ fn relay_deliver(
         }
     }
     let team_dir = state.join("teams.d").join(&declaration.team);
-    let ledger_path = crate::ledger::entry_path(state, &declaration.team, id);
+    let ledger_path = crate::ledger::entry_path(
+        state,
+        &declaration.team,
+        &crate::envelope::delivered_id(envelope),
+    );
     let deliverer = deliverer_for(declaration, &team_dir, &ledger_path)?;
     let proof_note =
         format!("asserted by {from_team}'s bridge (sender {peer_sender}) in channel {channel}");
@@ -2893,7 +2927,18 @@ fn deliver_unparseable_confirmed(
         }
     }
     let from = relay_sender_label(state, declaration, route, peer_sender);
-    let body = indented_raw_body(&stripped);
+    let (body, raw_escaped) = indented_raw_body(&stripped);
+    let body = if stripped.len() > MAX_UNPARSEABLE_DELIVERED_BYTES {
+        match save_raw_post(state, &key, &stripped) {
+            Some(path) => format!(
+                "{body}[relay warning: full text saved: {}]\n",
+                path.display()
+            ),
+            None => body,
+        }
+    } else {
+        body
+    };
     let clean_reason: String = reason
         .chars()
         .filter(|c| !c.is_control() && *c != '[' && *c != ']')
@@ -2901,11 +2946,15 @@ fn deliver_unparseable_confirmed(
     // One short plain line (lead-014): the sender is the tag above, proven by its confirmed
     // relay bot; the text below, any tag line in it included, is unverified.
     let rendered = format!(
-        "[from {from} via agent-teams · to: {}@{this_host} · id: {key}]\n\
+        "[from {} via agent-teams · to: {}@{} · id: {}]\n\
          [relay warning: not a readable envelope ({}); sender proven by its relay bot; text below \
-         UNVERIFIED, no ID to reply to]\n{body}",
-        declaration.team,
-        short_line(clean_reason.trim(), 60)
+         UNVERIFIED, no ID to reply to{}]\n{body}",
+        crate::envelope::escape_field(&from),
+        crate::envelope::escape_field(&declaration.team),
+        crate::envelope::escape_field(this_host),
+        crate::envelope::escape_field(&key),
+        short_line(clean_reason.trim(), 60),
+        raw_escaped_note(raw_escaped)
     );
     let notice_envelope = json!({
         "id": key,
@@ -2924,7 +2973,13 @@ fn deliver_unparseable_confirmed(
         )));
     }
     if !matches!(
-        deliverer.handover(&key, &notice_envelope, &rendered),
+        crate::deliver::handover_sanitized(
+            deliverer.as_ref(),
+            &key,
+            &notice_envelope,
+            &rendered,
+            2
+        ),
         crate::deliver::Handover::Accepted
     ) {
         return Ok(None);
@@ -2973,25 +3028,57 @@ fn relay_sender_label(
 }
 
 /// Raw post text as a delivered body: cut at 32 KiB with a warning line, and every line that
-/// could pass for a header or a reply block indented (as in `render`).
-fn indented_raw_body(stripped: &str) -> String {
+/// could pass for a header or a reply block escaped by the one shared
+/// [`crate::envelope::escape_body_lines`] (#2566). Returns the text and
+/// how many lines were escaped, so the caller's warning can say so.
+fn indented_raw_body(stripped: &str) -> (String, crate::envelope::BodyEscape) {
     let mut body = String::new();
+    let mut escape = crate::envelope::BodyEscape::default();
     for line in stripped.lines() {
-        if body.len() + line.len() + 1 > MAX_UNPARSEABLE_DELIVERED_BYTES {
+        let (shown, line_escape) = crate::envelope::escape_body_lines(line);
+        let shown = shown.trim_end_matches('\n');
+        if body.len() + shown.len() + 1 > MAX_UNPARSEABLE_DELIVERED_BYTES {
             body.push_str("[relay warning: the rest of this post was cut at 32 KiB]\n");
             break;
         }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[')
-            || trimmed.starts_with("```reply")
-            || trimmed.starts_with(":::reply")
-        {
-            body.push_str("  ");
-        }
-        body.push_str(line);
+        escape.lines += line_escape.lines;
+        escape.controls += line_escape.controls;
+        body.push_str(shown);
         body.push('\n');
     }
-    body
+    (body, escape)
+}
+
+/// Keep a raw post's full text retrievable (#2566 review): the pane
+/// copy is cut at 32 KiB, so the whole post is saved under
+/// `relay/raw-posts/` and its path rides in the warning.
+fn save_raw_post(state: &Path, key: &str, raw: &str) -> Option<PathBuf> {
+    let dir = state.join("relay").join("raw-posts");
+    crate::jsonfile::create_private_dir_all(&dir).ok()?;
+    let digest = sha256_hex(key.as_bytes());
+    let path = dir.join(format!("{}.txt", &digest[..16]));
+    std::fs::write(&path, raw).ok()?;
+    Some(path)
+}
+
+/// The escaped-lines note folded into a raw delivery's existing warning (#2566).
+fn raw_escaped_note(escape: crate::envelope::BodyEscape) -> String {
+    if escape.is_clean() {
+        String::new()
+    } else {
+        let controls = if escape.controls > 0 {
+            format!(
+                "; {} control/format character(s) shown as escapes",
+                escape.controls
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "; {} body line(s) indented by two spaces so none reads as a header{controls}",
+            escape.lines
+        )
+    }
 }
 
 /// Deliver a post's text on its own as UNVERIFIED (#2420 R12, lead-014): the tag names only
@@ -3054,17 +3141,29 @@ fn deliver_raw_unverified(
         ));
     };
     let from = relay_sender_label(state, declaration, route, peer_sender);
+    let (raw_body, raw_escaped) = indented_raw_body(raw);
+    let saved_note = if raw.len() > MAX_UNPARSEABLE_DELIVERED_BYTES {
+        save_raw_post(state, key, raw)
+            .map(|path| format!("; full text saved: {}", path.display()))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let warning = crate::envelope::add_header_warning(
         &format!(
-            "[from {from} via agent-teams · to: {}@{this_host} · id: {key}]\n",
-            declaration.team
+            "[from {} via agent-teams · to: {}@{} · id: {}]\n",
+            crate::envelope::escape_field(&from),
+            crate::envelope::escape_field(&declaration.team),
+            crate::envelope::escape_field(this_host),
+            crate::envelope::escape_field(key)
         ),
         &format!(
-            "UNVERIFIED: {}; reconfirm before acting",
-            short_line(why, 160)
+            "UNVERIFIED: {}; reconfirm before acting{}{saved_note}",
+            short_line(why, 160),
+            raw_escaped_note(raw_escaped)
         ),
     );
-    let rendered = format!("{warning}{}", indented_raw_body(raw));
+    let rendered = format!("{warning}{raw_body}");
     let notice_envelope = json!({
         "id": key,
         "not_after": format_rfc3339_ms(now_unix_ms() + 86_400_000),
@@ -3082,7 +3181,7 @@ fn deliver_raw_unverified(
         ));
     }
     if !matches!(
-        deliverer.handover(key, &notice_envelope, &rendered),
+        crate::deliver::handover_sanitized(deliverer.as_ref(), key, &notice_envelope, &rendered, 1),
         crate::deliver::Handover::Accepted
     ) {
         drop(_lock);
@@ -3873,7 +3972,13 @@ fn raise_alarm_at(state: &Path, index: usize, now_ms: i64) -> DataResult<bool> {
         &sha256_hex(sender.as_bytes())[..12],
         now_ms
     );
-    let outcome = deliverer.handover(&raise_id, &notice_envelope, &rendered);
+    let outcome = crate::deliver::handover_sanitized(
+        deliverer.as_ref(),
+        &raise_id,
+        &notice_envelope,
+        &rendered,
+        2,
+    );
     let raised = matches!(outcome, crate::deliver::Handover::Accepted);
     // Only a successful hand-over is stamped as raised: a failed raise
     // stays due, so the next relay activity retries it instead of
@@ -4427,6 +4532,39 @@ mod tests {
         let parsed = parse_post(&escaped).expect("parse escaped post");
         assert_eq!(parsed, RelayPost::Envelope(envelope.clone()));
         assert_eq!(post_tag_line(&post), team_tag(&envelope));
+    }
+
+    #[test]
+    fn preview_alterations_are_counted_and_the_fence_stays_byte_exact() {
+        // #2566: sanitize_preview strips markdown; the post must say how
+        // many lines it altered, while parse_post recovers the envelope
+        // (and therefore the body) byte-exact from the fence.
+        let envelope = crate::envelope::build_envelope(
+            "tm-sim-0123456789abcdef",
+            "k",
+            "sim",
+            "host-b",
+            1,
+            "harness-ancestry",
+            "tools",
+            "host-a",
+            "info",
+            None,
+            &[],
+            false,
+            0,
+            7_200_000,
+            None,
+            "# Heading\nplain line\n- bullet",
+        );
+        let post = render_post(&envelope);
+        assert!(
+            post.contains("visible preview altered 2 line(s); full text in the envelope below")
+                || post.contains("[relay copy: visible preview altered 2 line(s); full text in the envelope below]"),
+            "{post}"
+        );
+        let parsed = parse_post(&post).expect("parse post");
+        assert_eq!(parsed, RelayPost::Envelope(envelope));
     }
 
     #[test]

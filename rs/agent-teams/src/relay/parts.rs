@@ -26,7 +26,7 @@ use super::{
     restore_slack_bullets, result, sign_envelope_parts, strip_provider_notes,
     undo_slack_link_markup, verify_envelope_parts, RelayInResult, NOT_RECORDED,
 };
-use crate::envelope::{render_with_warnings, sha256_hex, valid_message_id};
+use crate::envelope::{sha256_hex, valid_message_id};
 use crate::jsonfile::{write_json_atomic, DataResult};
 use crate::timeutil::{format_rfc3339_ms, now_unix_ms};
 use serde_json::{json, Value};
@@ -146,9 +146,17 @@ fn assembly_dir(state: &Path) -> PathBuf {
     state.join("relay").join("body-parts")
 }
 
-/// `relay/body-parts/<id>.json`; the ID is checked by the caller before any path is built.
+/// `relay/body-parts/<id>.json` for a renderable ID; any other ID is
+/// keyed by its minted form (#2566 review), so a raw peer ID with `/`
+/// or separators can never write outside the state directory.
 fn assembly_path(state: &Path, id: &str) -> PathBuf {
-    assembly_dir(state).join(format!("{id}.json"))
+    if crate::envelope::peer_id_is_renderable(id) {
+        return assembly_dir(state).join(format!("{id}.json"));
+    }
+    // Minted assemblies carry a distinct non-ID prefix (#2566 review),
+    // so they can never collide with a renderable ID's file.
+    let digest = crate::envelope::sha256_hex(id.as_bytes());
+    assembly_dir(state).join(format!("minted-{}.json", &digest[..16]))
 }
 
 fn load_assembly(state: &Path, id: &str) -> Option<Value> {
@@ -861,18 +869,13 @@ fn deliver_rest(
         "late parts {} of {parts} of {id}; {verdict}; reconfirm before acting",
         ranges(late)
     );
-    let mut delivered = doc["delivered_parts"]
+    // Marked delivered only after an Accepted handover below (#2566
+    // review): marking first made a refused late part vanish.
+    let mut delivered_after = doc["delivered_parts"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    delivered.extend(late.iter().map(|index| json!(index)));
-    mark(state, &id, |doc| {
-        doc["delivered_parts"] = json!(delivered);
-        if verified.len() == parts {
-            doc["state"] = json!("complete");
-            clear_texts(doc);
-        }
-    })?;
+    delivered_after.extend(late.iter().map(|index| json!(index)));
     let Some(declaration) = declaration_for_team(state, doc["to_team"].as_str().unwrap_or(""))
     else {
         return Ok(result(
@@ -880,18 +883,17 @@ fn deliver_rest(
             "no local team for this message",
         ));
     };
-    let first_delivered =
-        crate::ledger::read_entry(state, &declaration.team, &id).is_some_and(|entry| {
-            matches!(
-                crate::ledger::entry_state(&entry),
-                "accepted"
-                    | "claimed"
-                    | "typing"
-                    | "presented"
-                    | "delivered"
-                    | "possibly_submitted"
-            )
-        });
+    let first_delivered = crate::ledger::read_entry(
+        state,
+        &declaration.team,
+        &crate::ledger::resolve_local_id(state, &declaration.team, &id),
+    )
+    .is_some_and(|entry| {
+        matches!(
+            crate::ledger::entry_state(&entry),
+            "accepted" | "claimed" | "typing" | "presented" | "delivered" | "possibly_submitted"
+        )
+    });
     let body = joined(&doc, late, false);
     if !first_delivered {
         let why = format!("late parts of {id}, whose first delivery was not accepted");
@@ -906,14 +908,22 @@ fn deliver_rest(
             &why,
         );
     }
-    let key = format!("{id}-rest-{}", late.first().copied().unwrap_or(0));
     let mut rest = doc["envelope"].clone();
     rest["body"] = json!(body);
+    // The reply line and the queue key name the ID this host recorded
+    // (#2566 review): a raw peer ID is refused by queue validation.
+    let delivered = crate::envelope::delivered_id(&rest);
+    let key = format!("{delivered}-rest-{}", late.first().copied().unwrap_or(0));
+    rest["id"] = json!(delivered);
     strip_chunk_fields(&mut rest);
     let team_dir = state.join("teams.d").join(&declaration.team);
-    let ledger_path = crate::ledger::entry_path(state, &declaration.team, &id);
+    let ledger_path = crate::ledger::entry_path(
+        state,
+        &declaration.team,
+        &crate::ledger::resolve_local_id(state, &declaration.team, &id),
+    );
     let deliverer = deliverer_for(&declaration, &team_dir, &ledger_path)?;
-    let rendered = render_with_warnings(
+    let rendered = crate::envelope::render_with_headers(
         &rest,
         &format!("relay:{route}"),
         "parts verified against the sender's signed parts list",
@@ -924,11 +934,34 @@ fn deliver_rest(
         "id": key, "not_after": format_rfc3339_ms(now_unix_ms() + 86_400_000),
         "topic": "late-body-parts",
     });
-    let outcome = deliverer.handover(&key, &notice, &rendered);
+    let outcome = crate::deliver::handover_sanitized(
+        deliverer.as_ref(),
+        &key,
+        &notice,
+        &rendered.text,
+        rendered.header_lines,
+    );
     log_event(
         state,
-        &json!({"event": "relay-in", "outcome": "parts-rest-delivered", "id": id, "late": late, "handover": format!("{outcome:?}")}),
+        &json!({ "event": "relay-in", "outcome": "parts-rest-delivered", "id": id, "late": late, "handover": format!("{outcome:?}") }),
     );
+    if !matches!(outcome, crate::deliver::Handover::Accepted) {
+        // Not marked: the assembly keeps its parts for the next retry.
+        return Ok(result(
+            "deferred",
+            format!(
+                "late parts {} of {parts} of {id} not handed over ({outcome:?}); kept for retry",
+                ranges(late)
+            ),
+        ));
+    }
+    mark(state, &id, |doc| {
+        doc["delivered_parts"] = json!(delivered_after);
+        if verified.len() == parts {
+            doc["state"] = json!("complete");
+            clear_texts(doc);
+        }
+    })?;
     Ok(result(
         "accepted",
         format!("late parts {} of {parts} of {id} delivered", ranges(late)),
@@ -1052,4 +1085,33 @@ pub fn assembly_summary(state: &Path) -> (usize, usize) {
     let all = all_assemblies(state);
     let bytes = all.iter().map(held_bytes).sum();
     (all.len(), bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembly_paths_stay_inside_the_state_dir() {
+        // #2566 review SHOULD 5: a raw peer ID with separators can never
+        // name a file outside relay/body-parts.
+        let state = Path::new("/state");
+        for hostile in [
+            "../escape",
+            "tm-x/../../escape-0123456789abcdef",
+            "/abs/path",
+        ] {
+            let path = assembly_path(state, hostile);
+            assert!(
+                path.starts_with(assembly_dir(state)),
+                "{hostile} -> {path:?}"
+            );
+            assert!(!path.to_string_lossy().contains(".."), "{path:?}");
+        }
+        let normal = assembly_path(state, "tm-sim-0123456789abcdef");
+        assert!(
+            normal.ends_with("tm-sim-0123456789abcdef.json"),
+            "{normal:?}"
+        );
+    }
 }

@@ -4,7 +4,7 @@
 
 use crate::deliver::deliverer_for;
 use crate::jsonfile::DataResult;
-use crate::ledger::{accept, fence, receipt, AcceptContext};
+use crate::ledger::{accept, receipt, AcceptContext};
 use crate::proof::{coordinator_liveness, load_declarations, CoordinatorLiveness};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -28,19 +28,80 @@ pub fn handle_verb(
         "receipt" => {
             let team = payload["team"].as_str().unwrap_or_default();
             let id = payload["id"].as_str().unwrap_or_default();
-            if !crate::model::valid_team_name(team) || !crate::envelope::valid_message_id(id) {
+            if !crate::model::valid_team_name(team) {
                 return json!({"known": false, "id": id, "state": "unknown"});
             }
-            // A receipt answer should reflect typing that finished after
-            // accept, whichever drainer did it; the read itself stays pure.
-            let _ = crate::ledger::reconcile_queue_delivery(state, team, id);
+            // Resolve a raw peer ID to its minted entry first (#2566
+            // review), then reconcile that queue item; the read stays pure.
+            let local = crate::ledger::resolve_local_id(state, team, id);
+            let _ = crate::ledger::reconcile_queue_delivery(state, team, &local);
             receipt(state, team, id)
         }
         "fence" => {
             let team = payload["team"].as_str().unwrap_or_default();
             let id = payload["id"].as_str().unwrap_or_default();
             let not_after = payload["not_after"].as_str().unwrap_or_default();
-            match fence(state, team, id, not_after, payload["body_sha256"].as_str()) {
+            // A peer may fence only IDs in a namespace it speaks for
+            // (#2566 review): a sender this team's declaration accepts,
+            // the team itself or its service form. The map is the
+            // receiving declaration's own accepts list — never the
+            // payload's say-so — so one sender cannot bar another's.
+            let declarations = load_declarations(state).unwrap_or_default();
+            let accepted: Vec<String> = declarations
+                .iter()
+                .find(|(name, _, _)| name == team)
+                .map(|(_, _, declaration)| {
+                    declaration
+                        .accepts_from
+                        .iter()
+                        .map(|rule| rule.sender.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            // The authenticated peer speaks for a namespace only when
+            // this team's declaration accepts that sender; the team's
+            // own namespace belongs to this host, so a remote peer
+            // (peer != this_host) never speaks for it (#2566 review).
+            let speaks_for = |ns: &str| {
+                (peer == this_host && (ns == team || ns == format!("svc.{team}")))
+                    || accepted.iter().any(|sender| {
+                        crate::envelope::sender_namespace(sender) == ns || sender == ns
+                    })
+            };
+            let claimed = id
+                .strip_prefix("tm-")
+                .and_then(|rest| rest.rsplit_once('-').map(|(ns, _)| ns.to_string()));
+            let ns_for_fence = if crate::envelope::peer_id_is_renderable(id) {
+                id[3..id.len() - 17].to_string()
+            } else {
+                claimed.clone().unwrap_or_default()
+            };
+            let ns_ok = if crate::envelope::peer_id_is_renderable(id) {
+                speaks_for(&ns_for_fence)
+            } else {
+                claimed.as_deref().is_some_and(speaks_for)
+                    || crate::ledger::read_entry(
+                        state,
+                        team,
+                        &crate::ledger::resolve_local_id(state, team, id),
+                    )
+                    .is_some_and(|entry| {
+                        speaks_for(&crate::envelope::sender_namespace(
+                            entry["sender"].as_str().unwrap_or_default(),
+                        ))
+                    })
+            };
+            if !ns_ok {
+                return json!({"outcome": "error", "detail": "fence ID namespace does not belong to a team this peer speaks for"});
+            }
+            match crate::ledger::fence_from(
+                state,
+                team,
+                id,
+                not_after,
+                payload["body_sha256"].as_str(),
+                Some(ns_for_fence.as_str()),
+            ) {
                 Ok(value) => value,
                 Err(e) => json!({"outcome": "error", "detail": e.to_string()}),
             }
@@ -63,8 +124,8 @@ fn handle_accept(state: &Path, this_host: &str, peer: &str, envelope: &Value) ->
             "detail": format!("no declaration for team {to_team} on this host"),
         }));
     };
-    let id = envelope["id"].as_str().unwrap_or_default();
-    let ledger_path = crate::ledger::entry_path(state, to_team, id);
+    let ledger_path =
+        crate::ledger::entry_path(state, to_team, &crate::envelope::delivered_id(envelope));
     let team_state_dir = state.join("teams.d").join(to_team);
     let deliverer = deliverer_for(declaration, &team_state_dir, &ledger_path)?;
     let proof = envelope["from"]["proof"].as_str().unwrap_or("asserted");

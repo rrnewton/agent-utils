@@ -197,6 +197,7 @@ explicit rule.
   `reply:<ID>`, so answering twice sends one reply.
 - `retract ID` — cancels a message not yet typed (this host's ledger).
 - `status ID [--json]`, `outbox [--json]` — sender-side views.
+- `body ID [--team TEAM] [--out FILE] [--force]` — the stored body of a message, byte-exact as sent (never the rendered form, whose header-like lines are indented and counted in an `[escaped: ...]` line under the message header). The body comes from the sender outbox, the receiving team's ledger envelope, or an oversize saved body file, and is verified against its stored `body_sha256` before it is printed or written; the command says (on stderr, or in its `--out` line) which copy it printed. If verified copies under different teams disagree, the ID is ambiguous: name `--team`, and nothing is printed. `--out` writes through a temp file plus rename at mode 0600, refuses a symlinked target, and refuses to overwrite without `--force`. Unknown flags, and `--out`/`--team` without a value, are usage errors. When no stored body remains (for example after its ledger entry was pruned), the command refuses by name and prints nothing.
 - `pump [--retry-refused] [--deferred]` — retries deferred and ambiguous messages: asks
   the receiver first, resends the same ID only when the receipt says
   unknown, and never tries a second contact after ambiguity without a

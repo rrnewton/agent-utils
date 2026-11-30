@@ -35,6 +35,19 @@ pub struct HandoverTarget {
     pub inbox_dir: Option<PathBuf>,
 }
 
+/// Hand over through the pane sink (#2566 review): the one call every
+/// delivery path uses, so no rendered text reaches a pane unsanitized.
+pub fn handover_sanitized(
+    deliverer: &dyn Deliverer,
+    id: &str,
+    envelope: &Value,
+    rendered: &str,
+    header_lines: usize,
+) -> Handover {
+    let clean = crate::envelope::sanitize_pane_text_with_headers(rendered, header_lines);
+    deliverer.handover(id, envelope, &clean)
+}
+
 /// A deliverer: the receiving host's final hop for one team.
 pub trait Deliverer {
     /// Deliverer kind name as in the declaration.

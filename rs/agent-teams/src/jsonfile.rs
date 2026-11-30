@@ -203,13 +203,46 @@ pub fn expand_home(path: &str) -> PathBuf {
 /// the final path (a truncated ledger claim would brick its ID).
 pub fn write_new_atomic(path: &Path, contents: &[u8]) -> io::Result<bool> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), contents.len()));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
+    // Unique per call across processes and PID namespaces (#2566
+    // review): create_new with a time-and-counter suffix, retrying on
+    // a clash, so two writers never truncate each other's temp.
+    let mut tmp = PathBuf::new();
+    let mut file = None;
+    for _ in 0..100 {
+        tmp = dir.join(format!(
+            ".tmp-{}-{}-{}-{}",
+            std::process::id(),
+            contents.len(),
+            crate::timeutil::now_unix_ms(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(opened) => {
+                file = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
+    let mut file =
+        file.ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "no free temp name"))?;
+    let written = (|| -> io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    drop(file);
     match fs::hard_link(&tmp, path) {
         Ok(()) => {
             let _ = fs::remove_file(&tmp);

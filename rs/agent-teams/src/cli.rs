@@ -69,6 +69,15 @@ MESSAGING
   reply ID (--file FILE | --text TEXT) [--key KEY] [--json]
   retract ID [--json]
   status ID [--json]                   One message, from the outbox and receipts.
+  body ID [--team TEAM] [--out FILE] [--force]
+                                       The stored body of ID, byte-exact: printed
+                                       exactly as sent (never the rendered,
+                                       escaped form), verified against the
+                                       stored body_sha256 first. --out writes
+                                       FILE with mode 0600 and refuses to
+                                       overwrite it unless --force is given.
+                                       Refuses by name when no stored body
+                                       remains or its hash does not match.
   outbox [--json]                      List the outbox.
   pump [--retry-refused] [--deferred] [--json]
                                        Retry deferred and ambiguous messages;
@@ -260,6 +269,7 @@ fn run_inner(args: &[String]) -> Result<i32, DataError> {
         "reply" => cmd_reply(&globals, cmd_args),
         "retract" => cmd_retract(&globals, cmd_args),
         "status" => cmd_status(&globals, cmd_args),
+        "body" => cmd_body(&globals, cmd_args),
         "outbox" => cmd_outbox(&globals),
         "pump" => cmd_pump(&globals, cmd_args),
         "seen" => cmd_seen(&globals, cmd_args),
@@ -1860,7 +1870,13 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     } else {
         println!("{}", team_tag(&envelope));
         for step in &result.steps {
-            println!("  {} {} {}", step.contact, step.route, step.detail);
+            // Step details come from a remote host: escaped, never raw (#2566 review).
+            println!(
+                "  {} {} {}",
+                crate::envelope::escape_field(&step.contact),
+                crate::envelope::escape_field(&step.route),
+                crate::envelope::escape_field(&step.detail)
+            );
         }
         println!("{id}: {}", result.state);
         if let Some(reason) = outbox_entry["undeliverable"].as_str() {
@@ -1872,8 +1888,13 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
 }
 
 fn find_ledger_entry_any_team(globals: &Globals, id: &str) -> Option<(String, Value)> {
+    // A raw peer ID resolves to its minted entry in each team (#2566 review).
+    let lookup = |team: &str| {
+        let local = crate::ledger::resolve_local_id(&globals.state, team, id);
+        read_entry(&globals.state, team, &local)
+    };
     for (team, _, _) in load_declarations(&globals.state).ok()? {
-        if let Some(entry) = read_entry(&globals.state, &team, id) {
+        if let Some(entry) = lookup(&team) {
             return Some((team, entry));
         }
     }
@@ -1881,7 +1902,7 @@ fn find_ledger_entry_any_team(globals: &Globals, id: &str) -> Option<(String, Va
     let dir = globals.state.join("teams.d");
     for team_dir in std::fs::read_dir(dir).ok()?.flatten() {
         let team = team_dir.file_name().to_string_lossy().into_owned();
-        if let Some(entry) = read_entry(&globals.state, &team, id) {
+        if let Some(entry) = lookup(&team) {
             return Some((team, entry));
         }
     }
@@ -2110,6 +2131,138 @@ fn cmd_status(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             Ok(76)
         }
     }
+}
+
+/// `body ID [--out FILE] [--force]`: the stored body, byte-exact (#2566).
+/// Never the rendered form; verified against the stored hash first.
+fn cmd_body(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+    use std::io::Write as _;
+    // Strict flags (#2566 review): a value flag with no value, a flag
+    // where a value belongs, or an unknown flag is a usage error, never
+    // silently ignored.
+    let mut id: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut team: Option<String> = None;
+    let mut force = false;
+    let mut raw = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--out" | "--team" => {
+                let value = iter
+                    .next()
+                    .filter(|v| !v.starts_with('-'))
+                    .ok_or_else(|| err("usage", format!("body: {arg} needs a value")))?;
+                if arg == "--out" {
+                    out = Some(value.clone());
+                } else {
+                    team = Some(value.clone());
+                }
+            }
+            "--force" => force = true,
+            "--raw" => raw = true,
+            _ if arg.starts_with('-') => {
+                return Err(err("usage", format!("body: unknown flag {arg}")));
+            }
+            _ if id.is_none() => id = Some(arg.clone()),
+            _ => return Err(err("usage", format!("body: unexpected argument {arg}"))),
+        }
+    }
+    let id = id.ok_or_else(|| err("usage", "body needs an ID"))?;
+    if !crate::envelope::valid_message_id(&id) {
+        return Err(err("usage", format!("body: {id:?} is not a message ID")));
+    }
+    let (body, digest, source) = crate::ledger::stored_body(&globals.state, &id, team.as_deref())
+        .map_err(|reason| err("unknown", reason))?;
+    if let Some(out_path) = out {
+        write_body_out(&out_path, &body, force)?;
+        println!(
+            "body {id}: {} bytes written to {out_path} (from {source}, sha256 {digest})",
+            body.len()
+        );
+        return Ok(0);
+    }
+    // Raw controls to a terminal would act on it (#2566 review):
+    // refuse without --out or an explicit --raw.
+    {
+        use std::io::IsTerminal as _;
+        let has_controls = body
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t');
+        if has_controls && !raw && std::io::stdout().is_terminal() {
+            return Err(err(
+                "refused",
+                format!("body {id} contains raw control characters; refusing to print them to a terminal — use --out FILE or --raw to force"),
+            ));
+        }
+    }
+    eprintln!("agent-teams: body {id} from {source} sha256 {digest}");
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(body.as_bytes())?;
+    stdout.flush()?;
+    Ok(0)
+}
+
+/// Write `--out` through a temp file plus rename (#2566 review): the
+/// target always ends mode 0600, a failed write leaves no partial file,
+/// and a symlinked target is refused rather than followed.
+fn write_body_out(out_path: &str, body: &str, force: bool) -> Result<(), DataError> {
+    use std::io::Write as _;
+    let target = std::path::Path::new(out_path);
+    if std::fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(err(
+            "refused",
+            format!("body: {out_path} is a symlink; refusing to write through it"),
+        ));
+    }
+    if target.exists() && !force {
+        return Err(err(
+            "refused",
+            format!("body: {out_path} already exists; give --force to overwrite it"),
+        ));
+    }
+    let dir = target.parent().filter(|p| !p.as_os_str().is_empty());
+    // create_new at 0600 from the first byte, never following a symlink,
+    // retrying on a name clash (#2566 review).
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut attempt = 0u64;
+    let (tmp, mut file) = loop {
+        let tmp_name = format!(
+            ".tmp-agent-teams-body-{}-{}-{attempt}",
+            std::process::id(),
+            crate::timeutil::now_unix_ms()
+        );
+        let tmp = match dir {
+            Some(dir) => dir.join(tmp_name),
+            None => std::path::PathBuf::from(tmp_name),
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+            }
+            Err(error) => {
+                return Err(err("io", format!("body: cannot write {out_path}: {error}")));
+            }
+        }
+    };
+    let write = (|| -> std::io::Result<()> {
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, target)
+    })();
+    if let Err(error) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err("io", format!("body: cannot write {out_path}: {error}")));
+    }
+    Ok(())
 }
 
 fn cmd_outbox(globals: &Globals) -> Result<i32, DataError> {
@@ -2507,8 +2660,13 @@ fn cmd_hook(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             let not_after = item["not_after"].as_str().unwrap_or_default();
             let not_after_ms = parse_rfc3339_ms(not_after);
             if let Some(not_after_ms) = not_after_ms.filter(|ms| *ms <= now_unix_ms()) {
-                let late = crate::ledger::late_warning(not_after, not_after_ms, now_unix_ms());
-                if !text.contains(&late[..late.find(" passed ").unwrap_or(late.len())]) {
+                let late = crate::ledger::late_warning(not_after_ms, now_unix_ms());
+                // Any existing late warning (its age text ages) counts (#2566 review).
+                if !text
+                    .lines()
+                    .next()
+                    .is_some_and(|first| first.contains("late: its not_after"))
+                {
                     text = crate::envelope::add_header_warning(&text, &late);
                 }
             }
@@ -2519,7 +2677,7 @@ fn cmd_hook(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                     &entry,
                 )?;
             }
-            print!("{text}");
+            print!("{}", crate::envelope::sanitize_controls(&text));
             printed_any = true;
         }
     }
@@ -2608,8 +2766,11 @@ fn cmd_accept(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         );
         return Ok(0);
     };
-    let id = envelope["id"].as_str().unwrap_or_default();
-    let ledger_path = crate::ledger::entry_path(&globals.state, &team_name, id);
+    let ledger_path = crate::ledger::entry_path(
+        &globals.state,
+        &team_name,
+        &crate::envelope::delivered_id(&envelope),
+    );
     let deliverer = deliverer_for(
         declaration,
         &globals.state.join("teams.d").join(&team_name),
@@ -2640,9 +2801,11 @@ fn cmd_receipt(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     // Reconcile on read (#2029): a receipt must reflect the real queue
     // outcome, not the hand-over state recorded at accept.
     if let Some(team) = &team {
-        let _ = crate::ledger::reconcile_queue_delivery(&globals.state, team, &id);
+        let local = crate::ledger::resolve_local_id(&globals.state, team, &id);
+        let _ = crate::ledger::reconcile_queue_delivery(&globals.state, team, &local);
     } else if let Some((team, _)) = find_ledger_entry_any_team(globals, &id) {
-        let _ = crate::ledger::reconcile_queue_delivery(&globals.state, &team, &id);
+        let local = crate::ledger::resolve_local_id(&globals.state, &team, &id);
+        let _ = crate::ledger::reconcile_queue_delivery(&globals.state, &team, &local);
     }
     let value = match &team {
         Some(team) => receipt(&globals.state, team, &id),

@@ -3,7 +3,7 @@
 //! and 9.2). One file per ID under `teams.d/<team>/ledger/`.
 
 use crate::deliver::{Deliverer, Handover};
-use crate::envelope::{check_envelope, envelope_sender, render_with_warnings, sha256_hex};
+use crate::envelope::{check_envelope, envelope_sender, sha256_hex};
 use crate::jsonfile::{
     create_private_dir_all, write_json_atomic, write_new, write_new_atomic, DataResult,
 };
@@ -34,7 +34,12 @@ pub fn is_entry_file_name(name: &str) -> bool {
 }
 
 /// Read a ledger entry, if present. A pure read: never recovers (section 9.2).
+/// An ID with path separators never reaches a path join (#2566 review):
+/// callers resolve raw peer IDs to their minted local ID first.
 pub fn read_entry(state: &Path, team: &str, id: &str) -> Option<Value> {
+    if id.contains(['/', '\\']) || id.contains("..") {
+        return None;
+    }
     let text = fs::read_to_string(entry_path(state, team, id)).ok()?;
     serde_json::from_str(&text).ok()
 }
@@ -169,9 +174,11 @@ pub fn superseded_warning(newer_id: &str) -> String {
 }
 
 /// The first-line warning of a message delivered after its `not_after` (#2420 R4).
-pub fn late_warning(not_after: &str, not_after_ms: i64, now_ms: i64) -> String {
+/// Prints the parsed time, never the raw peer string (#2566 review).
+pub fn late_warning(not_after_ms: i64, now_ms: i64) -> String {
     format!(
-        "late: its not_after {not_after} passed {} ago; reconfirm before acting",
+        "late: its not_after {} passed {} ago; reconfirm before acting",
+        format_rfc3339_ms(not_after_ms),
         age_text(now_ms.saturating_sub(not_after_ms))
     )
 }
@@ -205,7 +212,7 @@ impl DeliveryWarnings {
         self.head.iter().chain(self.under.iter()).cloned().collect()
     }
 
-    fn render(&self, ctx: &AcceptContext<'_>, envelope: &Value) -> String {
+    fn render(&self, ctx: &AcceptContext<'_>, envelope: &Value) -> crate::envelope::RenderedText {
         let shown = self.display_body.as_ref().map(|body| {
             let mut copy = envelope.clone();
             copy["body"] = json!(body);
@@ -213,7 +220,7 @@ impl DeliveryWarnings {
         });
         let head = (!self.head.is_empty()).then(|| self.head.join("; "));
         let under = (!self.under.is_empty()).then(|| self.under.join("; "));
-        render_with_warnings(
+        crate::envelope::render_with_headers(
             shown.as_ref().unwrap_or(envelope),
             ctx.via,
             self.proof_note.as_deref().unwrap_or(ctx.proof_note),
@@ -236,7 +243,10 @@ pub fn body_file_path(state: &Path, team: &str, id: &str) -> PathBuf {
 /// holds (#2420, lead-014): written once to the first free name (`<id>.txt`, then
 /// `<id>-2.txt`, ...), so a later delivery of the same message gets its own file and none is ever
 /// overwritten; read-only (0444) inside the team's private (0700) bodies directory; read back
-/// and hashed before its path is delivered. Kept as long as its ledger entry.
+/// and hashed before its path is delivered. Kept as long as its ledger entry
+/// (pruned by [`remove_entry_files`] with it). Ordinary bodies are not
+/// duplicated here (#2566 review): the ledger claim already stores the
+/// full envelope, which is what `agent-teams body` reads.
 fn save_body(state: &Path, team: &str, id: &str, body: &str) -> std::io::Result<(PathBuf, String)> {
     use std::os::unix::fs::PermissionsExt;
     let first = body_file_path(state, team, id);
@@ -258,6 +268,185 @@ fn save_body(state: &Path, team: &str, id: &str, body: &str) -> std::io::Result<
         std::io::ErrorKind::AlreadyExists,
         "99 saved copies of this body already exist",
     ))
+}
+
+/// Read one saved body file without following symlinks and with a size
+/// cap (#2566 review): a FIFO or an unbounded file is never loaded.
+fn read_body_file_capped(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    const CAP: u64 = 8 * 1024 * 1024;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > CAP {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // Bounded read: at most CAP+1, never an unbounded read_to_end (#2566 review).
+    std::io::Read::by_ref(&mut file)
+        .take(CAP + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > CAP {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// The stored byte-exact body for `agent-teams body ID` (#2566),
+/// keyed by `(team, id)` when `team` is given. Sources: the sender
+/// outbox envelope, a receiver ledger envelope, or a saved body file.
+/// Every returned body verifies against its own source's stored
+/// `body_sha256`. When verified copies under different teams disagree
+/// and no team is named, the refusal says the ID is ambiguous and
+/// prints nothing (#2566 review) — never another team's body. Success
+/// returns `(body, sha256, source)` so the caller can say which copy
+/// it printed.
+pub fn stored_body(
+    state: &Path,
+    id: &str,
+    team: Option<&str>,
+) -> Result<(String, String, String), String> {
+    // (team label, body, stored hash, source description)
+    let mut candidates: Vec<(String, String, Option<String>, String)> = Vec::new();
+    if let Some(entry) = crate::sender::read_outbox(state, id) {
+        if let Some(envelope) = entry.get("envelope") {
+            let owner = envelope
+                .get("from")
+                .and_then(|f| f.get("team"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if team.is_none_or(|want| want == owner) {
+                if let Some(body) = envelope.get("body").and_then(Value::as_str) {
+                    candidates.push((
+                        owner,
+                        body.to_string(),
+                        envelope
+                            .get("body_sha256")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        "sender outbox".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    let teams_dir = state.join("teams.d");
+    let mut teams: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&teams_dir) {
+        for entry in entries.flatten() {
+            teams.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    teams.sort();
+    for name in &teams {
+        if !crate::model::valid_team_name(name) {
+            continue;
+        }
+        if team.is_some_and(|want| want != name) {
+            continue;
+        }
+        let mut team_hash: Option<String> = None;
+        if let Some(entry) = read_entry(state, name, id) {
+            team_hash = entry
+                .get("body_sha256")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    entry
+                        .get("envelope")
+                        .and_then(|e| e.get("body_sha256"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_string);
+            if let Some(body) = entry
+                .get("envelope")
+                .and_then(|e| e.get("body"))
+                .and_then(Value::as_str)
+            {
+                candidates.push((
+                    name.clone(),
+                    body.to_string(),
+                    team_hash.clone(),
+                    format!("team {name} ledger"),
+                ));
+            }
+        }
+        let dir = state.join("teams.d").join(name).join("bodies");
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|file| file.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|fname| {
+                            fname == format!("{id}.txt")
+                                || (fname.starts_with(&format!("{id}-")) && fname.ends_with(".txt"))
+                        })
+                })
+                .collect();
+            files.sort();
+            for path in files {
+                if let Some(text) = read_body_file_capped(&path) {
+                    candidates.push((
+                        name.clone(),
+                        text,
+                        team_hash.clone(),
+                        format!("team {name} saved body file"),
+                    ));
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err(format!(
+            "no stored body for {id}: no outbox entry, ledger envelope, or saved body file holds it (it may have been pruned with its ledger entry)"
+        ));
+    }
+    let mut verified: Vec<(String, String, String, String)> = Vec::new();
+    let mut unverifiable = false;
+    for (owner, body, hash, source) in &candidates {
+        let digest = sha256_hex(body.as_bytes());
+        match hash {
+            Some(want) if want == &digest => {
+                verified.push((owner.clone(), body.clone(), digest, source.clone()))
+            }
+            Some(_) => {}
+            None => unverifiable = true,
+        }
+    }
+    if verified.is_empty() {
+        return Err(
+            if unverifiable && candidates.iter().all(|c| c.2.is_none()) {
+                format!("stored body for {id} refused: no stored body_sha256 to verify it against; nothing printed")
+            } else {
+                format!("stored body for {id} refused: its sha256 does not match the stored body_sha256; nothing printed")
+            },
+        );
+    }
+    let digests: std::collections::BTreeSet<&str> = verified.iter().map(|v| v.2.as_str()).collect();
+    if digests.len() > 1 && team.is_none() {
+        let owners: Vec<String> = verified
+            .iter()
+            .map(|v| format!("team {} ({})", v.0, v.3))
+            .collect();
+        return Err(format!(
+            "stored body for {id} is ambiguous: verified copies disagree across {}; name the team with --team; nothing printed",
+            owners.join(", ")
+        ));
+    }
+    let (owner, body, digest, source) = verified.into_iter().next().unwrap();
+    let source = if owner.is_empty() {
+        source
+    } else {
+        format!("{source} of team {owner}")
+    };
+    Ok((body, digest, source))
 }
 
 /// The size check (#2420 R3): a body over max_bytes is delivered with a warning; above
@@ -428,6 +617,23 @@ fn accept_checked_with(
     // refused on not_after below.
     let _ = prune_team(ctx.state, &ctx.declaration.team, now_unix_ms());
     let team = &ctx.declaration.team;
+    // A peer ID outside the renderable character set is never refused
+    // and never rendered (#2566 review, warn-and-deliver): mint a safe
+    // local ID for the record, the tag and the reply trailer, keep the
+    // raw ID only as escaped data in the claim, and warn on delivery.
+    let raw_id = envelope["id"].as_str().unwrap_or_default().to_string();
+    let mut local_envelope: Option<Value> = None;
+    let mut peer_id_warning: Option<String> = None;
+    if !crate::envelope::peer_id_is_renderable(&raw_id) {
+        let local = crate::envelope::local_id_for_peer(&raw_id, &envelope_sender(envelope));
+        let mut copy = envelope.clone();
+        copy["id"] = json!(local.clone());
+        peer_id_warning = Some(format!(
+            "peer id rejected, shown as {local}; 1 unrenderable peer id neutralized"
+        ));
+        local_envelope = Some(copy);
+    }
+    let envelope: &Value = local_envelope.as_ref().unwrap_or(envelope);
     // Route refusals first: no ledger entry, nothing fenced (section 9.4).
     if let Err(reason) = check_envelope(envelope) {
         if !(reason == "body-hash-mismatch" && (body_warning.is_some() || body_may_differ)) {
@@ -475,6 +681,33 @@ fn accept_checked_with(
 
     let dir = ledger_dir(ctx.state, team);
     let lock = lock_ledger(&dir)?;
+    // A fence written before arrival under the sender-unknown mint bars
+    // this copy too (#2566 review): it is found by its raw peer ID.
+    if peer_id_warning.is_some() {
+        let alt = resolve_local_id(ctx.state, team, &raw_id);
+        if alt != id {
+            if let Some(fenced) = read_entry(ctx.state, team, &alt) {
+                // A peer-recorded fence bars only its own sender (#2566 review).
+                let fence_matches =
+                    fenced
+                        .get("sender")
+                        .and_then(Value::as_str)
+                        .is_none_or(|recorded| {
+                            crate::envelope::sender_namespace(recorded)
+                                == crate::envelope::sender_namespace(&envelope_sender(envelope))
+                        });
+                if fence_matches && entry_state(&fenced) == "fenced" {
+                    unlock(lock);
+                    return Ok(AcceptAnswer {
+                        outcome: "refused".to_string(),
+                        state: Some("fenced".to_string()),
+                        detail: "fenced before arrival under its raw peer ID".to_string(),
+                        findings: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
     // Existing entry: same body returns its state; different body conflicts.
     if let Some(existing) = read_entry(ctx.state, team, &id) {
         let same_body = existing.get("body_sha256") == envelope.get("body_sha256");
@@ -516,6 +749,9 @@ fn accept_checked_with(
             // delivered (#2420 R4): it is recovered late, with the late warning first. Its
             // ledger entry exists, so a replay is ruled out whatever the age.
             let mut warnings = DeliveryWarnings::from_body_warning(body_warning);
+            if let Some(warning) = &peer_id_warning {
+                warnings.head.push(warning.clone());
+            }
             warnings.head.extend(head.map(str::to_string));
             check_size(ctx, envelope, &id, &mut warnings);
             let not_after_ms = existing
@@ -525,11 +761,7 @@ fn accept_checked_with(
                 .unwrap_or(0);
             let now_ms = now_unix_ms();
             if not_after_ms > 0 && not_after_ms <= now_ms {
-                warnings.head.push(late_warning(
-                    envelope["not_after"].as_str().unwrap_or("?"),
-                    not_after_ms,
-                    now_ms,
-                ));
+                warnings.head.push(late_warning(not_after_ms, now_ms));
             }
             let recovered = recover_claim(ctx, envelope, deliverer, &existing, &warnings)?;
             return Ok(recovered);
@@ -585,10 +817,17 @@ fn accept_checked_with(
     let sender = envelope_sender(envelope);
     let kind = envelope["kind"].as_str().unwrap_or("info");
     let now_ms = now_unix_ms();
-    let not_after_ms = envelope["not_after"]
-        .as_str()
-        .and_then(parse_rfc3339_ms)
-        .unwrap_or(0);
+    let not_after_raw = envelope["not_after"].as_str().unwrap_or_default();
+    let not_after_parsed = parse_rfc3339_ms(not_after_raw);
+    // A missing, non-string or unparseable not_after gets its own
+    // warning and keeps its proof (#2566 review): it is not an old
+    // message, and never UNVERIFIED for this reason.
+    let not_after_unparseable = not_after_parsed.is_none();
+    let not_after_ms = not_after_parsed.unwrap_or(if not_after_unparseable {
+        now_ms + 86_400_000
+    } else {
+        0
+    });
     let refuse = |state_name: &str, detail: String, lock: fs::File| -> DataResult<AcceptAnswer> {
         write_terminal(ctx.state, team, &id, state_name, envelope, &detail)?;
         unlock(lock);
@@ -630,7 +869,15 @@ fn accept_checked_with(
     // relay-never-lossy, owner decision 2026-11-27: a warning at most, never a lossy
     // transport); each failed check is one short warning on the delivered text.
     let mut warnings = DeliveryWarnings::from_body_warning(body_warning);
+    if let Some(warning) = &peer_id_warning {
+        warnings.head.push(warning.clone());
+    }
     warnings.head.extend(head.map(str::to_string));
+    if not_after_unparseable {
+        warnings.under.push(
+            "not_after unparseable; delivered with its proof, expiry not enforced; a replay after this entry is pruned cannot be ruled out".to_string(),
+        );
+    }
     check_size(ctx, envelope, &id, &mut warnings);
     // A message past its not_after was a terminal `expired` (#2420 R4): it is delivered late,
     // the warning on its first line naming the not_after, so it never reads as a fresh
@@ -644,11 +891,7 @@ fn accept_checked_with(
             warnings.head.push(REPLAY_UNPROVEN_WARNING.to_string());
             warnings.proof_note = Some(REPLAY_UNPROVEN_PROOF.to_string());
         } else {
-            warnings.head.push(late_warning(
-                envelope["not_after"].as_str().unwrap_or("?"),
-                not_after_ms,
-                now_ms,
-            ));
+            warnings.head.push(late_warning(not_after_ms, now_ms));
         }
     }
     let created_ms = envelope["created_at"]
@@ -746,6 +989,12 @@ fn accept_checked_with(
         "envelope": envelope,
     });
     let mut claim = claim;
+    if peer_id_warning.is_some() {
+        // The raw peer ID survives exactly as received (the JSON writer
+        // escapes it), never rendered (#2566 review).
+        claim["peer_id_raw"] = json!(raw_id);
+        claim["peer_id_rejections"] = json!(1);
+    }
     if !warnings.all().is_empty() {
         claim["delivery_warnings"] = json!(warnings.all());
     }
@@ -792,7 +1041,13 @@ fn accept_checked_with(
         );
     }
     let rendered = warnings.render(ctx, envelope);
-    let outcome = deliverer.handover(&id, envelope, &rendered);
+    let outcome = crate::deliver::handover_sanitized(
+        deliverer,
+        &id,
+        envelope,
+        &rendered.text,
+        rendered.header_lines,
+    );
     finish_handover(ctx, &id, outcome)
 }
 
@@ -894,7 +1149,13 @@ fn recover_claim(
         }
         Some(false) => {
             let rendered = warnings.render(ctx, envelope);
-            let outcome = deliverer.handover(id, envelope, &rendered);
+            let outcome = crate::deliver::handover_sanitized(
+                deliverer,
+                id,
+                envelope,
+                &rendered.text,
+                rendered.header_lines,
+            );
             finish_handover(ctx, id, outcome)
         }
         None => {
@@ -1057,6 +1318,34 @@ pub fn write_tombstone(deliverer: &dyn Deliverer, id: &str, reason: &str) {
     }
 }
 
+/// The local ID an ID is recorded under in `team` (#2566 review): the
+/// entry whose `peer_id_raw` matches exactly, else the ID itself when
+/// renderable, else a minted `tm-peer-` ID. Lookups by a raw hostile
+/// ID therefore find the minted message instead of missing forever.
+pub fn resolve_local_id(state: &Path, team: &str, id: &str) -> String {
+    // Renderable IDs are recorded under themselves (#2566 review):
+    // never scan the ledger for them.
+    if crate::envelope::peer_id_is_renderable(id) {
+        return id.to_string();
+    }
+    // Unrenderable: keyed on (sender team, raw ID) (#2566 review):
+    // the entry whose stored sender mints exactly its recorded local
+    // ID from this raw ID. A second sender sharing the raw ID has a
+    // different mint, so neither gets the other's entry; with no such
+    // entry the sender-unknown mint is returned, never another's.
+    let matches: Vec<Value> = list_entries(state, team)
+        .into_iter()
+        .filter(|entry| entry.get("peer_id_raw").and_then(Value::as_str) == Some(id))
+        .collect();
+    if let Some(entry) = matches.iter().find(|entry| {
+        crate::envelope::local_id_for_peer(id, entry["sender"].as_str().unwrap_or_default())
+            == entry["id"].as_str().unwrap_or_default()
+    }) {
+        return entry["id"].as_str().unwrap_or(id).to_string();
+    }
+    crate::envelope::local_id_for_peer(id, "")
+}
+
 /// `fence`: bar an ID before it arrives, or return its recorded state.
 pub fn fence(
     state: &Path,
@@ -1065,17 +1354,37 @@ pub fn fence(
     not_after: &str,
     body_sha256: Option<&str>,
 ) -> DataResult<Value> {
-    if !crate::model::valid_team_name(team) || !crate::envelope::valid_message_id(id) {
+    fence_from(state, team, id, not_after, body_sha256, None)
+}
+
+/// [`fence`] from an authenticated peer: the sender namespace is
+/// recorded on the entry, and accept honours the fence only for that
+/// sender (#2566 review), so one sender's fence never bars another's.
+pub fn fence_from(
+    state: &Path,
+    team: &str,
+    id: &str,
+    not_after: &str,
+    body_sha256: Option<&str>,
+    sender: Option<&str>,
+) -> DataResult<Value> {
+    if !crate::model::valid_team_name(team) {
         return Ok(json!({"outcome": "error", "detail": "bad team or message ID"}));
     }
+    // An unrenderable ID is fenced under its minted local ID, with the
+    // raw ID kept exactly as data (#2566 review), never as a file name.
+    let raw = id;
     let dir = ledger_dir(state, team);
     let lock = lock_ledger(&dir)?;
+    // Resolved under the lock, so the check and the write are one step.
+    let local = resolve_local_id(state, team, id);
+    let id: &str = &local;
     if let Some(existing) = read_entry(state, team, id) {
         let recorded = entry_state(&existing).to_string();
         unlock(lock);
         return Ok(json!({"outcome": "known", "state": recorded}));
     }
-    let entry = json!({
+    let mut entry = json!({
         "id": id,
         "state": "fenced",
         "body_sha256": body_sha256,
@@ -1083,6 +1392,12 @@ pub fn fence(
         "recorded_at": format_rfc3339_ms(now_unix_ms()),
         "detail": "fenced by the sender before trying another contact",
     });
+    if local != raw {
+        entry["peer_id_raw"] = json!(raw);
+    }
+    if let Some(sender) = sender {
+        entry["sender"] = json!(sender);
+    }
     let written = write_new_atomic(
         &entry_path(state, team, id),
         format!("{}\n", serde_json::to_string_pretty(&entry)?).as_bytes(),
@@ -1452,7 +1767,16 @@ fn retention_horizon_ms(entry: &Value) -> Option<i64> {
             .and_then(|envelope| envelope.get("not_after"))
             .and_then(Value::as_str)
     })?;
-    parse_rfc3339_ms(not_after).map(|ms| ms + REPLAY_HORIZON_MS)
+    match parse_rfc3339_ms(not_after) {
+        Some(ms) => Some(ms + REPLAY_HORIZON_MS),
+        // An unparseable not_after still prunes (#2566 review): horizon
+        // from when the entry was recorded.
+        None => entry
+            .get("recorded_at")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_ms)
+            .map(|ms| ms + REPLAY_HORIZON_MS),
+    }
 }
 
 /// Delete one entry file and any atomic-write backups (`<id>.json.<stamp>`)
@@ -1573,6 +1897,8 @@ pub fn prune_outbox(state: &Path, now_ms: i64) -> DataResult<usize> {
 
 /// `receipt`: a pure read of the ledger (never recovers).
 pub fn receipt(state: &Path, team: &str, id: &str) -> Value {
+    let local = resolve_local_id(state, team, id);
+    let id: &str = &local;
     match read_entry(state, team, id) {
         Some(entry) => json!({
             "known": true,
@@ -1590,6 +1916,8 @@ pub fn receipt(state: &Path, team: &str, id: &str) -> Value {
 /// Retract a message that has not been typed yet (section 12.1).
 pub fn retract(state: &Path, team: &str, id: &str, deliverer: &dyn Deliverer) -> DataResult<Value> {
     let lock = lock_ledger(&ledger_dir(state, team))?;
+    let local = resolve_local_id(state, team, id);
+    let id: &str = &local;
     let Some(mut entry) = read_entry(state, team, id) else {
         unlock(lock);
         return Ok(json!({"outcome": "unknown", "id": id}));
@@ -1670,6 +1998,68 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn stored_body_verifies_and_prune_removes_saved_bodies() {
+        // #2566: the raw read refuses by name on a hash mismatch, and a
+        // saved body is pruned together with its ledger entry.
+        let state = scratch("stored-body");
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(&state).unwrap();
+        let team = "tools";
+        let id = "tm-sim-2566000000000001";
+        let body = "[from a@b]\nbyte exact";
+        let (path, digest) = save_body(&state, team, id, body).unwrap();
+        assert_eq!(mode(&path), 0o444);
+        let entry = json!({
+            "id": id, "state": "delivered", "body_sha256": digest,
+            "not_after": "2020-01-01T00:00:00.000Z",
+            "envelope": {"id": id, "body": body, "body_sha256": digest},
+        });
+        write_json_atomic(&entry_path(&state, team, id), &entry).unwrap();
+        let (got, got_digest, source) = stored_body(&state, id, None).unwrap();
+        assert_eq!((got, got_digest), (body.to_string(), digest.clone()));
+        assert!(source.contains("tools"), "{source}");
+        // Same ID under a second team with a different body: ambiguous
+        // without --team, resolved with it (#2566 review).
+        let other_body = "other team's body";
+        let other = json!({
+            "id": id, "state": "delivered",
+            "body_sha256": sha256_hex(other_body.as_bytes()),
+            "not_after": "2020-01-01T00:00:00.000Z",
+            "envelope": {"id": id, "body": other_body, "body_sha256": sha256_hex(other_body.as_bytes())},
+        });
+        write_json_atomic(&entry_path(&state, "sim", id), &other).unwrap();
+        let ambiguous = stored_body(&state, id, None).unwrap_err();
+        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+        assert_eq!(
+            stored_body(&state, id, Some("sim")).unwrap().0,
+            other_body.to_string()
+        );
+        let _ = fs::remove_file(entry_path(&state, "sim", id));
+        // Tamper with the saved copies: every candidate now mismatches.
+        for copy in std::fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+            if copy.file_name().to_string_lossy().starts_with(id) {
+                let _ =
+                    std::fs::set_permissions(copy.path(), std::fs::Permissions::from_mode(0o600));
+                std::fs::write(copy.path(), "tampered").unwrap();
+            }
+        }
+        let mut bad = entry.clone();
+        bad["envelope"]["body"] = json!("tampered");
+        write_json_atomic(&entry_path(&state, team, id), &bad).unwrap();
+        let refusal = stored_body(&state, id, None).unwrap_err();
+        assert!(refusal.contains("does not match"), "{refusal}");
+        // Prune at a horizon past the entry removes entry and body together.
+        let removed = prune_team(&state, team, now_unix_ms()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!entry_path(&state, team, id).exists());
+        assert!(!path.exists(), "saved body pruned with its entry");
+        assert!(stored_body(&state, id, None)
+            .unwrap_err()
+            .contains("no stored body"));
+        let _ = fs::remove_dir_all(&state);
     }
 
     /// #557 agent-teams-cancel-perms: under the usual 022 umask a tombstone once made the

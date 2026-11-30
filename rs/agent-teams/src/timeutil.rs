@@ -79,12 +79,21 @@ pub fn format_rfc3339_ms(unix_ms: i64) -> String {
 
 /// Parse an RFC 3339 UTC timestamp (`...Z`, fractional seconds allowed) to Unix milliseconds.
 pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
-    let text = text.trim();
+    // Input that trim() would change is not a timestamp (#2566 review):
+    // a hidden separator must not be stripped into a valid parse.
+    if text.trim() != text {
+        return None;
+    }
     let bytes = text.as_bytes();
     if bytes.len() < 20 || !text.ends_with('Z') {
         return None;
     }
-    let num = |from: usize, to: usize| -> Option<i64> { text.get(from..to)?.parse().ok() };
+    // Byte 19 is '.' (fraction) or the final 'Z' (#2566 review).
+    match bytes.get(19) {
+        Some(b'Z') if bytes.len() == 20 => {}
+        Some(b'.') => {}
+        _ => return None,
+    }
     if bytes.get(4) != Some(&b'-')
         || bytes.get(7) != Some(&b'-')
         || bytes.get(10) != Some(&b'T')
@@ -93,11 +102,40 @@ pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
     {
         return None;
     }
-    let days = days_from_civil(num(0, 4)?, num(5, 7)?, num(8, 10)?);
-    let secs = days * 86400 + num(11, 13)? * 3600 + num(14, 16)? * 60 + num(17, 19)?;
+    // Numeric fields are digits only, in range (#2566 review): no
+    // signs, no month 13, no hour 99.
+    let field = |from: usize, to: usize| -> Option<i64> {
+        let part = text.get(from..to)?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let (month, day, hour, minute, second) = (
+        field(5, 7)?,
+        field(8, 10)?,
+        field(11, 13)?,
+        field(14, 16)?,
+        field(17, 19)?,
+    );
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let days = days_from_civil(field(0, 4)?, month, day);
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second;
     let mut ms = secs * 1000;
     if bytes.get(19) == Some(&b'.') {
         let frac = text.get(20..text.len() - 1)?;
+        // Every fraction byte must be a digit (#2566 review): anything
+        // else is not a timestamp, never a partial parse.
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let mut digits = String::from(frac);
         while digits.len() < 3 {
             digits.push('0');
