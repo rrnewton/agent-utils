@@ -46159,14 +46159,14 @@ def _journal_scoped_slots(
         slot = raw.get("slot")
         return frozenset({slot}) if isinstance(slot, str) and slot else None
     if kind == "finish":
+        # Only the verified scope counts (#2570 review): a finish
+        # whose slot does not agree with its embedded record and path
+        # is unscoped and blocks, never stepped past on the raw field.
         try:
             scoped = _verified_finish_slot(config, raw, path)
         except (Refusal, StateError, KeyError, TypeError, ValueError):
             scoped = None
-        if scoped is not None:
-            return frozenset({scoped})
-        slot = raw.get("slot")
-        return frozenset({slot}) if isinstance(slot, str) and slot else None
+        return frozenset({scoped}) if scoped is not None else None
     return None
 
 
@@ -102776,9 +102776,11 @@ def _recover_absent_validate_rows(
         _interrupt_for_test("after-absent-validate-active-delete")
     # EVENTS is authoritative.  A crash can occur after either append-only
     # transition and before its compatibility snapshot; rematerialize both
-    # views before declaring the journal complete.
-    _atomic_write_json(_archive_path(config, archive_state.machine), _archive_to_obj(archive_state))
+    # views before declaring the journal complete.  ACTIVE lands first
+    # (#2571 review): a crash between the two snapshot writes can leave
+    # the row in neither snapshot, never in both.
     _atomic_write_json(_active_path(config, active_state.machine), _active_to_obj(active_state))
+    _atomic_write_json(_archive_path(config, archive_state.machine), _archive_to_obj(archive_state))
     # Verification folds the authoritative chain: the recovery
     # evidence it must match (absent_validate_recoveries) exists
     # only in the fold, not in the snapshot files, so a snapshot

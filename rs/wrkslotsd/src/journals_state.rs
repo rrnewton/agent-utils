@@ -453,7 +453,22 @@ pub(crate) fn journal_scoped_slots(
     raw: &serde_json::Map<String, Value>,
 ) -> Option<std::collections::HashSet<String>> {
     match raw.get("kind").and_then(Value::as_str) {
-        Some("finish") | Some("recover-absent-agent-row") => {
+        Some("finish") => {
+            // Only the verified scope counts (#2570 review): the
+            // slot must agree with the embedded record and machine,
+            // as the Python edition's `_verified_finish_slot` proves.
+            let slot = raw.get("slot").and_then(Value::as_str)?;
+            let machine = raw.get("machine").and_then(Value::as_str)?;
+            let record = raw.get("record")?;
+            if slot.is_empty()
+                || record.get("slot").and_then(Value::as_str) != Some(slot)
+                || record.get("machine").and_then(Value::as_str) != Some(machine)
+            {
+                return None;
+            }
+            Some(std::collections::HashSet::from([slot.to_string()]))
+        }
+        Some("recover-absent-agent-row") => {
             let slot = raw.get("slot").and_then(Value::as_str)?;
             if slot.is_empty() {
                 return None;
@@ -496,18 +511,27 @@ pub(crate) fn journal_blocker_message_heartbeat(
             if let Some(raw) = raw.as_object() {
                 if let Some(scoped) = journal_scoped_slots(raw) {
                     if !scoped.contains(target_slot) {
-                        let mut slots: Vec<&String> = scoped.iter().collect();
-                        slots.sort();
-                        let joined = slots
-                            .iter()
-                            .map(|slot| slot.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        eprintln!(
-                            "wrkslots: proceeding beside the '{}' journal in {name} \
-                             (slot(s) {joined}); 'wrkslots recover' will finish it",
-                            raw.get("kind").and_then(Value::as_str).unwrap_or_default()
-                        );
+                        // The absent-validation batch already got its
+                        // own announcement from the heartbeat's
+                        // beside-batch handling; naming it here too
+                        // would print the note three times (#2570
+                        // review).
+                        if raw.get("kind").and_then(Value::as_str)
+                            != Some("recover-absent-validate-rows")
+                        {
+                            let mut slots: Vec<&String> = scoped.iter().collect();
+                            slots.sort();
+                            let joined = slots
+                                .iter()
+                                .map(|slot| slot.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            eprintln!(
+                                "wrkslots: proceeding beside the '{}' journal in {name} \
+                                 (slot(s) {joined}); 'wrkslots recover' will finish it",
+                                raw.get("kind").and_then(Value::as_str).unwrap_or_default()
+                            );
+                        }
                         return None;
                     }
                 }
@@ -741,11 +765,21 @@ mod tests {
     fn scoped_slots_cover_only_the_steppable_kinds() {
         // #2570: a heartbeat steps past journals provably scoped to
         // other slots; unscoped kinds stay strict (None).
-        let finish = json!({"kind": "finish", "slot": "victim"});
+        let finish = json!({
+            "kind": "finish", "slot": "victim", "machine": "node-a",
+            "record": {"slot": "victim", "machine": "node-a"},
+        });
         assert_eq!(
             journal_scoped_slots(finish.as_object().unwrap()),
             Some(std::collections::HashSet::from(["victim".to_string()]))
         );
+        // A finish whose raw slot disagrees with its record is
+        // unscoped and blocks (#2570 review).
+        let mismatched = json!({
+            "kind": "finish", "slot": "victim", "machine": "node-a",
+            "record": {"slot": "caller", "machine": "node-a"},
+        });
+        assert_eq!(journal_scoped_slots(mismatched.as_object().unwrap()), None);
         let batch = json!({
             "kind": "recover-absent-validate-rows",
             "items": [

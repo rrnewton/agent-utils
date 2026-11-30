@@ -200,6 +200,66 @@ def test_heartbeat_records_beside_live_finish_journal(
     assert "'wrkslots recover' will finish it" in captured.err
 
 
+def test_scoped_slots_fail_closed_on_unproven_scope(tmp_path: Path) -> None:
+    """Only a verified scope may be stepped past (#2570 review)."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    path = wrkslots._journal_path(config)
+    # A finish whose raw slot disagrees with its embedded record is
+    # unscoped: the raw field alone never proves scope.
+    mismatched = {
+        "kind": "finish",
+        "machine": "testhost",
+        "slot": "victim",
+        "record": {"slot": "caller", "machine": "testhost"},
+    }
+    assert wrkslots._journal_scoped_slots(config, mismatched, path) is None
+    agent_row = {"kind": "recover-absent-agent-row", "slot": "victim"}
+    assert wrkslots._journal_scoped_slots(config, agent_row, path) == frozenset(
+        {"victim"}
+    )
+    create = {"kind": "create", "slot": "victim"}
+    assert wrkslots._journal_scoped_slots(config, create, path) is None
+
+
+def test_safety_refusal_before_first_append_writes_no_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2571: every check precedes the first append, so a safety
+    refusal leaves the event log exactly as it was."""
+
+    project, repository, _remote = make_project(tmp_path)
+    made = create(
+        project, slot="gone", agent="validate-a", branch=None, slot_type="validate"
+    )
+    assert made.returncode == 0, made.stderr
+    record = mark_recorded_owner_dead(project, "gone")
+    make_validate_row_absent(project, repository, record)
+    config = wrkslots._load_config(str(project), "testhost")
+    input_path = write_absent_validate_input(project, [record])
+    allow_test_host_for_absent_validate_recovery(project, monkeypatch)
+    before = [
+        (event["sequence"], event["kind"]) for event in wrkslots._load_events(config)
+    ]
+
+    def refuse_safety(*_args: object, **_kwargs: object) -> object:
+        raise wrkslots.Refusal("probe safety refusal before any append")
+
+    monkeypatch.setattr(
+        wrkslots, "_assert_absent_validate_rows_safe", refuse_safety
+    )
+    assert run_absent_validate_recovery(project, input_path, apply=True) != 0
+    after = [
+        (event["sequence"], event["kind"]) for event in wrkslots._load_events(config)
+    ]
+    assert after == before
+    active = wrkslots._load_active_snapshot(config, require_repository=False)
+    assert [row.slot for row in active.slots] == ["gone"]
+    archive = wrkslots._load_archive_snapshot(config)
+    assert [entry.get("slot") for entry in archive.records] == []
+
+
 def test_crash_between_appends_recovers_and_heartbeat_records(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

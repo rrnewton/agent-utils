@@ -374,8 +374,11 @@ fn heartbeat_lock_wait(ttl_seconds: f64) -> std::time::Duration {
 /// for the heartbeat's beside-batch tolerance (#2570).
 fn absent_validate_batch(
     cfg: &Cfg,
-) -> (std::collections::HashSet<String>, Option<(String, usize)>) {
-    let mut slots = std::collections::HashSet::new();
+) -> (
+    std::collections::HashMap<String, i64>,
+    Option<(String, usize)>,
+) {
+    let mut slots = std::collections::HashMap::new();
     let mut journal: Option<(String, usize)> = None;
     let Ok(entries) = std::fs::read_dir(&cfg.control) else {
         return (slots, journal);
@@ -397,10 +400,42 @@ fn absent_validate_batch(
         if raw.get("kind").and_then(Value::as_str) != Some("recover-absent-validate-rows") {
             continue;
         }
-        if let Some(scoped) = crate::journals_state::journal_scoped_slots(raw) {
-            let count = scoped.len();
-            slots.extend(scoped);
-            journal = Some((name, count));
+        // Only a well-formed batch of this machine is tolerated
+        // (#2570 review, mirroring `_absent_validate_batch_items`):
+        // anything malformed leaves the strict refusal in place.
+        if raw.get("machine").and_then(Value::as_str) != Some(cfg.machine.as_str()) {
+            continue;
+        }
+        let Some(items) = raw.get("items").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut batch: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        let mut well_formed = !items.is_empty();
+        for item in items {
+            let input = item.get("input");
+            let slot = input
+                .and_then(|input| input.get("slot"))
+                .and_then(Value::as_str);
+            let generation = input
+                .and_then(|input| input.get("generation"))
+                .and_then(Value::as_i64);
+            let valid = slot.is_some_and(|slot| validate_name(slot, "slot").is_ok())
+                && input
+                    .and_then(|input| input.get("machine"))
+                    .and_then(Value::as_str)
+                    == Some(cfg.machine.as_str())
+                && generation.is_some_and(|generation| generation >= 1)
+                && item.get("record").is_some_and(Value::is_object)
+                && item.get("archive_entry").is_some_and(Value::is_object);
+            if !valid {
+                well_formed = false;
+                break;
+            }
+            batch.insert(slot.unwrap().to_string(), generation.unwrap());
+        }
+        if well_formed {
+            journal = Some((name, batch.len()));
+            slots.extend(batch);
         }
     }
     (slots, journal)
@@ -494,7 +529,7 @@ pub(crate) fn heartbeat(
     // Python edition's shared beside-batch helper tolerates it, and
     // this slot belonging to that batch still refuses by name.
     let (batch_slots, batch_journal) = absent_validate_batch(&cfg);
-    if batch_slots.contains(slot) {
+    if batch_slots.contains_key(slot) {
         return Err(format!(
             "slot '{slot}' belongs to the interrupted absent-validation-row batch; \
              replay it with 'wrkslots recover' first"

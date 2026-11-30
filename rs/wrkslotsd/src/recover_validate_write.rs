@@ -1334,13 +1334,16 @@ fn execute_recovery(
             "schema": 2, "machine": selected,
             "revision": active_revision, "slots": active_slots,
         });
-        atomic_write_json(
-            &cfg.control.join(format!("ARCHIVED.{selected}.json")),
-            &archive_doc,
-        )?;
+        // ACTIVE lands first (#2571 review): a crash between the
+        // two snapshot writes can leave the row in neither snapshot,
+        // never in both.
         atomic_write_json(
             &cfg.control.join(format!("ACTIVE.{selected}.json")),
             &active_doc,
+        )?;
+        atomic_write_json(
+            &cfg.control.join(format!("ARCHIVED.{selected}.json")),
+            &archive_doc,
         )?;
         // Prove the writes landed by reading both snapshots back.
         let (readback_active, _order) =

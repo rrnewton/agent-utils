@@ -30,23 +30,25 @@ type Result<T> = std::result::Result<T, String>;
 /// global-state validation does: duplicate slots and agents across
 /// machines, duplicate archived slots, and active/archived overlap.
 pub(crate) fn validate_global(root: Option<&Path>, cfg: &Cfg) -> Result<()> {
-    validate_global_tolerating(root, cfg, &std::collections::HashSet::new())
+    validate_global_tolerating(root, cfg, &std::collections::HashMap::new())
 }
 
 /// `validate_global` tolerating the active/archived overlap of the
-/// given slots only: the exact rows of an outstanding
-/// recover-absent-validate-rows batch, whose archive and removal now
-/// commit together (#2571) but whose interrupted journal a heartbeat
-/// may still meet (#2570, mirroring the Python edition's
-/// `_validate_global_state_beside_absent_batch`).
+/// given slot-to-generation rows only, on one machine: the exact
+/// rows of an outstanding recover-absent-validate-rows batch, whose
+/// archive and removal now commit together (#2571) but whose
+/// interrupted journal a heartbeat may still meet (#2570, mirroring
+/// the Python edition's `_validate_global_state_beside_absent_batch`,
+/// which likewise matches machine, generation, and recovery
+/// identity before tolerating).
 pub(crate) fn validate_global_tolerating(
     root: Option<&Path>,
     cfg: &Cfg,
-    tolerated: &std::collections::HashSet<String>,
+    tolerated: &std::collections::HashMap<String, i64>,
 ) -> Result<()> {
     let mut slot_machine: Vec<(String, String)> = Vec::new();
     let mut agent_slot: Vec<(String, String)> = Vec::new();
-    let mut archived: Vec<(String, String)> = Vec::new();
+    let mut archived: Vec<(String, String, Option<i64>)> = Vec::new();
     for machine in discover_machines(&cfg.control)? {
         let (active, order) = parse_state_ordered(root, Some(&machine))?;
         if let Some(slots) = active.get("slots").and_then(Value::as_array) {
@@ -89,23 +91,33 @@ pub(crate) fn validate_global_tolerating(
                     .get("slot")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if let Some((_, previous)) = archived.iter().find(|(slot, _)| slot == name) {
+                if let Some((_, previous, _)) = archived.iter().find(|(slot, _, _)| slot == name) {
                     if *previous != machine {
                         return Err(format!(
                             "slot '{name}' is archived in both {previous} and {machine}"
                         ));
                     }
                 } else {
-                    archived.push((name.to_string(), machine.clone()));
+                    archived.push((
+                        name.to_string(),
+                        machine.clone(),
+                        record.get("generation").and_then(Value::as_i64),
+                    ));
                 }
             }
         }
     }
-    for (name, archive_machine) in &archived {
-        if tolerated.contains(name) {
-            continue;
-        }
+    for (name, archive_machine, generation) in &archived {
         if let Some((_, active_machine)) = slot_machine.iter().find(|(slot, _)| slot == name) {
+            // Tolerated only as the batch's exact row: same machine
+            // on both sides and the batch item's generation (#2570
+            // review).
+            if *active_machine == *archive_machine
+                && generation.is_some()
+                && tolerated.get(name) == generation.as_ref()
+            {
+                continue;
+            }
             return Err(format!(
                 "slot '{name}' is active on {active_machine} and archived on {archive_machine}"
             ));
