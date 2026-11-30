@@ -100,9 +100,11 @@ they land.
 terminalizes runs nobody owns (a crash between admission and
 materialization leaves exactly such an `admitted` handle) and
 retires their journaled checkouts, oldest debt first. A
-half-removed checkout whose git linkage is already gone stays
-cleanup-pending until the clone slice lands a dirfd-relative
-removal walk; if a sweep reports `row-append-unknown`, publish
+half-removed checkout whose git linkage is already gone is
+removed by a dirfd-relative walk (openat2 with
+`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`,
+bounded depth and entry counts, special files unlinked by
+name and never opened); if a sweep reports `row-append-unknown`, publish
 any spooled row (`ledger publish`) and rerun sweep — it will
 preserve the verdict it then finds — and if no row ever
 surfaces the run stays pending for an operator to resolve

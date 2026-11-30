@@ -1232,16 +1232,11 @@ fn sweep_refuses_hostile_dotdot_handle_and_retires_gitless_debt() {
         fx.state.join("runs/...json").exists(),
         "hostile handle kept"
     );
-    // Gitless leftovers stay pending in this slice (no
-    // dirfd-relative walk yet): terminalized, debt named.
-    assert!(
-        stdout(&out).contains("checkout-gitless-leftover"),
-        "{}",
-        stdout(&out)
-    );
-    assert!(gitless.exists(), "gitless debt kept pending until 3b");
+    // Gitless leftovers retire through the dirfd walk:
+    // terminalized and the tree is gone, cleanup done.
+    assert!(!gitless.exists(), "gitless debt retired by the walk");
     assert!(handle_text(&fx, "run-gitless").contains("\"could-not-run\""));
-    assert!(handle_text(&fx, "run-gitless").contains("\"pending\""));
+    assert!(handle_text(&fx, "run-gitless").contains("\"done\""));
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 

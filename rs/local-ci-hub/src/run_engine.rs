@@ -1183,6 +1183,216 @@ enum RetireOutcome {
     Kept(String),
 }
 
+/// Mount identity (device, mount id) of an open directory,
+/// from statx on the fd itself. `None` when the kernel or
+/// filesystem does not report a mount id.
+fn mount_identity(dir: &File) -> Option<(u64, u64)> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: statx on our own open fd with a zeroed buffer.
+    unsafe {
+        let mut stat: libc::statx = std::mem::zeroed();
+        let empty = std::ffi::CString::new("").ok()?;
+        if libc::statx(
+            dir.as_raw_fd(),
+            empty.as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            &mut stat,
+        ) != 0
+            || stat.stx_mask & libc::STATX_MNT_ID == 0
+        {
+            return None;
+        }
+        Some((
+            libc::makedev(stat.stx_dev_major, stat.stx_dev_minor) as u64,
+            stat.stx_mnt_id,
+        ))
+    }
+}
+
+/// Open a directory strictly beneath `parent` with openat2:
+/// no symlink traversal, no escaping the parent, no crossing
+/// a mount boundary. This is the only way sweep opens
+/// directories it is about to delete from.
+fn open_dir_beneath(parent: &File, name: &std::ffi::CStr) -> std::io::Result<File> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    // open_how is non-exhaustive: zero it, then set fields.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+    // SAFETY: openat2 with a valid dirfd, a NUL-terminated name,
+    // and a correctly sized open_how.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh open file description we own.
+    Ok(unsafe { File::from_raw_fd(fd as std::os::unix::io::RawFd) })
+}
+
+/// Entries of an open directory as raw names, via a dup'd fd
+/// (fdopendir takes ownership of its fd).
+fn list_dir(dir: &File) -> Result<Vec<std::ffi::CString>, String> {
+    use std::os::unix::io::AsRawFd;
+    let dup = dir
+        .try_clone()
+        .map_err(|e| format!("cannot dup directory: {e}"))?;
+    // SAFETY: fdopendir takes ownership of the dup'd fd.
+    let stream = unsafe { libc::fdopendir(dup.as_raw_fd()) };
+    if stream.is_null() {
+        return Err("cannot open directory stream".to_owned());
+    }
+    std::mem::forget(dup);
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: readdir on a live stream; errno distinguishes
+        // end-of-directory from a read error.
+        let entry = unsafe {
+            *libc::__errno_location() = 0;
+            libc::readdir(stream)
+        };
+        if entry.is_null() {
+            let errno = unsafe { *libc::__errno_location() };
+            // SAFETY: closing our own directory stream.
+            unsafe { libc::closedir(stream) };
+            if errno != 0 {
+                return Err("cannot read directory".to_owned());
+            }
+            return Ok(names);
+        }
+        // SAFETY: d_name is NUL-terminated within the entry.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+        }
+    }
+}
+
+/// Remove the tree at `run_id` under the layout's checkouts
+/// directory, dirfd-relative from the first open to the final
+/// unlinkat: no path is ever re-resolved, so an ancestor or
+/// child swapped for a symlink between calls cannot redirect
+/// the deletion (the threat model's static case is closed by
+/// construction here, not by rechecking paths). Depth and
+/// entry counts are bounded with a clear refusal; read-only
+/// directories are made owner-writable through their own fd
+/// (fchmod) before descending; special files (FIFO, socket,
+/// device, symlink) are unlinked by name and never opened.
+/// The root directory must sit on the same mount as
+/// run-checkouts itself. An unsupported openat2 (ENOSYS/EINVAL)
+/// is an error the caller keeps pending — there is no
+/// path-based fallback.
+fn remove_tree_at(layout: &Layout, run_id: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    const MAX_DEPTH: usize = 64;
+    const MAX_ENTRIES: u64 = 200_000;
+    fn walk(
+        dir: &File,
+        root_mount: (u64, u64),
+        depth: usize,
+        count: &mut u64,
+    ) -> Result<(), String> {
+        // A read-only directory cannot have its entries
+        // unlinked: make it owner-writable through its fd.
+        // SAFETY: fstat/fchmod on our own directory fd.
+        let mode = unsafe {
+            let mut stat: libc::stat = std::mem::zeroed();
+            if libc::fstat(dir.as_raw_fd(), &mut stat) != 0 {
+                return Err("cannot stat checkout directory".to_owned());
+            }
+            stat.st_mode
+        };
+        if mode & 0o200 == 0 {
+            // SAFETY: fchmod on our own directory fd.
+            if unsafe { libc::fchmod(dir.as_raw_fd(), (mode | 0o300) as libc::mode_t) } != 0 {
+                return Err("cannot make checkout directory writable".to_owned());
+            }
+        }
+        for name in list_dir(dir)? {
+            *count += 1;
+            if *count > MAX_ENTRIES {
+                return Err("checkout tree exceeds the sweep entry bound".to_owned());
+            }
+            // SAFETY: fstatat on our own dirfd with a name we
+            // just read from it, never following symlinks.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut stat,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err("cannot stat checkout entry".to_owned());
+            }
+            if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                if depth + 1 > MAX_DEPTH {
+                    return Err("checkout tree exceeds the sweep depth bound".to_owned());
+                }
+                let child = open_dir_beneath(dir, &name)
+                    .map_err(|e| format!("cannot open checkout entry: {e}"))?;
+                if let Some(child_mount) = mount_identity(&child) {
+                    if child_mount != root_mount {
+                        return Err("checkout crosses a mount boundary".to_owned());
+                    }
+                }
+                walk(&child, root_mount, depth + 1, count)?;
+                // SAFETY: unlinkat relative to our own dirfd.
+                if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
+                    != 0
+                {
+                    return Err("cannot remove checkout directory".to_owned());
+                }
+            } else {
+                // SAFETY: unlinkat relative to our own dirfd;
+                // the name is never opened.
+                if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                    return Err("cannot remove checkout entry".to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut root_options = OpenOptions::new();
+    root_options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let checkouts = root_options
+        .open(&layout.checkouts)
+        .map_err(|e| format!("cannot open run-checkouts: {e}"))?;
+    let name =
+        std::ffi::CString::new(run_id).map_err(|_| "run id cannot name a directory".to_owned())?;
+    let root =
+        open_dir_beneath(&checkouts, &name).map_err(|e| format!("cannot open checkout: {e}"))?;
+    let (Some(root_mount), Some(parent_mount)) =
+        (mount_identity(&root), mount_identity(&checkouts))
+    else {
+        return Err("checkout mount identity unproven".to_owned());
+    };
+    if root_mount != parent_mount {
+        return Err("checkout crosses a mount boundary".to_owned());
+    }
+    let mut count = 0u64;
+    walk(&root, root_mount, 0, &mut count)?;
+    drop(root);
+    // SAFETY: unlinkat relative to our own dirfd.
+    if unsafe { libc::unlinkat(checkouts.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err("cannot remove checkout directory".to_owned());
+    }
+    Ok(())
+}
+
 /// The admin directory a linked worktree's `.git` file names,
 /// resolved lexically when relative.
 fn linked_worktree_admin(checkout: &Path) -> Option<PathBuf> {
@@ -1222,7 +1432,7 @@ fn source_from_admin(admin: &Path) -> Option<PathBuf> {
 /// this slice; any other materialization kind is kept pending
 /// until the slice that writes it teaches sweep to retire it.
 /// A half-removed checkout whose git linkage is already gone
-/// stays pending in this slice.
+/// retires through the dirfd walk.
 fn retire_journaled_checkout(
     layout: &Layout,
     handle: &RunHandle,
@@ -1351,26 +1561,20 @@ fn retire_journaled_checkout(
         };
     }
     if dry_run {
-        // Would git retire it, or keep it as gitless debt below?
-        return if source.is_some() {
-            RetireOutcome::Retired
-        } else {
-            RetireOutcome::Kept("checkout-gitless-leftover".to_owned())
-        };
+        return RetireOutcome::Retired;
     }
-    // Give git its chance to clean its own registration. If git
-    // can no longer see the checkout, the leftover stays pending
-    // in this slice: deleting it safely needs a dirfd-relative,
-    // no-follow, one-filesystem walk (openat2 RESOLVE_BENEATH),
-    // which lands with the clone materializer in step 3b. A
-    // path-based recursive delete here could be redirected by
-    // an ancestor swap or cross a bind mount mid-walk.
+    // Give git its chance to clean its own registration first.
+    // If git can no longer see the checkout, the dirfd-relative
+    // walk removes the leftover tree itself.
     if let Some(source) = &source {
         if retire_checkout(source, &checkout) && !checkout.exists() {
             return RetireOutcome::Retired;
         }
     }
-    RetireOutcome::Kept("checkout-gitless-leftover".to_owned())
+    match remove_tree_at(layout, &handle.run_id) {
+        Ok(()) => RetireOutcome::Retired,
+        Err(_) => RetireOutcome::Kept("checkout-gitless-leftover".to_owned()),
+    }
 }
 
 /// Remove a run checkout whose child is known dead.
@@ -3165,6 +3369,90 @@ mod tests {
         assert!(read_regular_file_to_string(&fifo, 1024).is_err());
         assert!(!lock_held(&fifo));
         let _ = std::fs::remove_file(&fifo);
+    }
+
+    #[test]
+    fn dirfd_walk_removes_specials_and_readonly_dirs_without_following() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state = base.join("state");
+        let checkout = state.join("run-checkouts/run-walk");
+        std::fs::create_dir_all(checkout.join("readonly/sub")).expect("tree dirs");
+        std::fs::write(checkout.join("readonly/sub/file.txt"), "x\n").expect("file");
+        // A symlink pointing outside, a FIFO, and a socket are
+        // unlinked by name, never opened.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::fs::write(outside.join("keep.txt"), "keep\n").expect("outside file");
+        std::os::unix::fs::symlink(&outside, checkout.join("escape")).expect("symlink");
+        let made = Command::new("mkfifo")
+            .arg(checkout.join("pipe"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        // Bind via a short relative name in a child: this
+        // worktree's absolute path exceeds SUN_LEN.
+        let mut listener = Command::new("python3")
+            .arg("-c")
+            .arg("import socket,time; s=socket.socket(socket.AF_UNIX); s.bind('sock'); time.sleep(3600)")
+            .current_dir(&checkout)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("socket holder spawns");
+        let sock_deadline = Instant::now() + Duration::from_secs(120);
+        while !checkout.join("sock").exists() {
+            assert!(Instant::now() < sock_deadline, "socket never appeared");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Read-only directories once the tree is built.
+        for dir in [checkout.join("readonly/sub"), checkout.join("readonly")] {
+            let mut perms = std::fs::metadata(&dir).expect("dir meta").permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
+            std::fs::set_permissions(&dir, perms).expect("chmod readonly");
+        }
+        let layout = Layout::for_state_dir(&state);
+        remove_tree_at(&layout, "run-walk").expect("walk removes the tree");
+        assert!(!checkout.exists());
+        assert!(outside.join("keep.txt").exists(), "symlink target intact");
+        // The checkout root itself as a symlink is refused,
+        // never followed into its target.
+        std::os::unix::fs::symlink(&outside, state.join("run-checkouts/run-walk"))
+            .expect("root symlink");
+        assert!(remove_tree_at(&layout, "run-walk").is_err());
+        assert!(
+            outside.join("keep.txt").exists(),
+            "root symlink target intact"
+        );
+        let _ = listener.kill();
+        let _ = listener.wait();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dirfd_walk_refuses_beyond_depth_bound() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("walk-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state = base.join("state");
+        let mut deep = state.join("run-checkouts/run-deep");
+        std::fs::create_dir_all(&deep).expect("deep root");
+        for _ in 0..70 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).expect("deep tree");
+        let layout = Layout::for_state_dir(&state);
+        let err = remove_tree_at(&layout, "run-deep").expect_err("depth bound refuses");
+        assert!(err.contains("depth bound"), "{err}");
+        assert!(
+            state.join("run-checkouts/run-deep").exists(),
+            "refused walk leaves the tree"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
