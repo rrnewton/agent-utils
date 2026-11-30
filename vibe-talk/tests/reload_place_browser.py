@@ -84,7 +84,7 @@ def walk(page: Page, base: str, label: str) -> None:
     page.wait_for_selector("#pane-discord:not([hidden])", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_function(
         "() => document.getElementById('discord-log').children.length >= 10",
-        timeout=20_000)
+        timeout=browser_waits.HANG_BACKSTOP_MS)
     # Read mid-channel, then filter with a search, as the owner did.
     page.evaluate("""() => {
       const area = document.getElementById('scroll-area');

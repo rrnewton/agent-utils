@@ -234,7 +234,7 @@ def main() -> int:
             page.goto(url, wait_until="load")
             browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
             # `#1781`: sign-in lands on the channel already.
-            page.wait_for_selector(FIRST_ROW, state="visible", timeout=10_000)
+            page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             page.evaluate(kb.RECORD_KEYS_JS)
             walk.settled()
             walk.shot("loaded")

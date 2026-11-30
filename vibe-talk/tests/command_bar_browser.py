@@ -362,9 +362,9 @@ def hide_reader(page: Page, where: str, touch: bool, shots: Path | None, width: 
     check(menu_state(page)["mode"] == before["mode"], f"{where}: h did not come back round")
     # Kept: a reload opens with it hidden.
     page.reload()
-    page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     check(page.get_attribute("#view-switch", "aria-pressed") == "false", f"{where}: the reload left the channel")
-    page.wait_for_selector(FIRST_ROW, state="visible", timeout=10_000)
+    page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_timeout(300)
     now = menu_state(page)
     check(now["pane"] is False and now["reader"] == "Hide", f"{where}: a reload forgot Hide reader: {now}")

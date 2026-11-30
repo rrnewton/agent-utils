@@ -416,7 +416,7 @@ def mac_walk(reader: Reader, context: BrowserContext, origin: str, errors: list[
     agent = str(reader.page.evaluate("() => navigator.userAgent"))
     cdp.send("Emulation.setUserAgentOverride", {"userAgent": agent, "platform": "MacIntel"})
     mac.goto(f"{origin}/", wait_until="load")
-    mac.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    mac.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     if mac.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") != "false":
         mac.click("#view-switch")
     other = Reader(Desk(mac, reader.desk.screenshots, f"{reader.desk.label}-mac", reader.desk.width, reader.desk.height),

@@ -400,7 +400,7 @@ def main() -> int:
                 browser_waits.sign_in(page, WRITE_TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
                 if not page.is_visible("#channel-compose-text"):
                     page.click("#view-switch")
-                page.wait_for_selector("#channel-compose-text", state="visible", timeout=10_000)
+                page.wait_for_selector("#channel-compose-text", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
                 page.evaluate(COUNTDOWN_RECORDER_JS)
 
                 # 1. A fails at once; B waits behind it; A goes again and lands; then B.
