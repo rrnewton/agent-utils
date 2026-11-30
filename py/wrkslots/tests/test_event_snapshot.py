@@ -1,0 +1,308 @@
+"""A verified snapshot of the folded log serves tail-only replays (#2567).
+
+Costs are counts of event parses, never wall time; equivalence is that the
+snapshot answer, including every refusal, is the full-replay answer.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from wrkslots import cli
+from wrkslots.tests.test_lifecycle import (
+    allow_test_host_for_absent_validate_recovery,
+    create,
+    make_project,
+    make_validate_row_absent,
+    mark_recorded_owner_dead,
+    run_absent_validate_recovery,
+    write_absent_validate_input,
+)
+
+
+def _project_with_events(tmp_path: Path, count: int = 30) -> tuple[Path, cli.Config]:
+    project, _repository, _remote = make_project(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    cli._ensure_event_log(config)
+    writer = cli._event_writer(config, "testhost")
+    for _ in range(count // 2):
+        writer.append("slot-held", {"slot": "bench", "reason": "measure"})
+        writer.append("slot-hold-released", {"slot": "bench"})
+    return project, config
+
+
+def _locked_fold(config: cli.Config) -> object:
+    # A locked streamed read, as doctor's locked snapshot makes: it folds
+    # the companion folds too, so it can freeze the snapshot.
+    with cli._event_memo_scope():
+        cli._bound_event_retention()
+        with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
+            return cli._states_from_events(config, config.machine)
+
+
+def _snapshot_path(config: cli.Config) -> Path:
+    return config.control / f"SNAPSHOT.{config.machine}.json"
+
+
+def _write_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int = 30) -> tuple[Path, cli.Config]:
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    project, config = _project_with_events(tmp_path, count)
+    _locked_fold(config)
+    assert _snapshot_path(config).exists()
+    return project, config
+
+
+def _cold_fold(config: cli.Config) -> object:
+    """The full-replay answer: no snapshot on disk, fresh scope."""
+
+    path = _snapshot_path(config)
+    if path.exists():
+        path.unlink()
+    with cli._event_memo_scope():
+        return cli._states_from_events(config, config.machine)
+
+
+def _count_parses(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    parses: list[int] = []
+    parse = cli._event_from_path
+
+    def counted(path: Path, machine: str, sequence: int, previous: str, **kwargs: object) -> dict[str, object]:
+        parses.append(sequence)
+        return parse(path, machine, sequence, previous, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "_event_from_path", counted)
+    return parses
+
+
+def test_snapshot_round_trip_replays_only_the_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, config = _write_snapshot(tmp_path, monkeypatch)
+    writer = cli._event_writer(config, "testhost")
+    writer.append(
+        "operation-progress-recorded",
+        {
+            "slot": "bench",
+            "operation": "heartbeat",
+            "journal": {"schema": 1, "kind": "heartbeat", "slot": "bench", "generation": 1},
+        },
+    )
+    parses = _count_parses(monkeypatch)
+    with cli._event_memo_scope():
+        cli._bound_event_retention()
+        result = cli._states_from_events(config, config.machine)
+    total = len(cli._event_files(cli._event_directory(config)))
+    assert parses == [total], f"parsed {parses}, want only the tail event {total}"
+    assert result == _cold_fold(config)
+
+
+def test_corrupt_snapshot_falls_back_with_a_named_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _project, config = _write_snapshot(tmp_path, monkeypatch)
+    _snapshot_path(config).write_text('{"schema": 1, "machine": "testhost",', encoding="utf-8")
+    with cli._event_memo_scope():
+        result = cli._states_from_events(config, config.machine)
+    assert result == _cold_fold(config)
+    assert "wrkslots: event snapshot unusable" in capsys.readouterr().err
+
+
+def test_wrong_schema_snapshot_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _project, config = _write_snapshot(tmp_path, monkeypatch)
+    payload = json.loads(_snapshot_path(config).read_text(encoding="utf-8"))
+    payload["schema"] = 999
+    _snapshot_path(config).write_text(json.dumps(payload), encoding="utf-8")
+    with cli._event_memo_scope():
+        result = cli._states_from_events(config, config.machine)
+    assert result == _cold_fold(config)
+    assert "wrkslots: event snapshot unusable" in capsys.readouterr().err
+
+
+def test_snapshot_after_tail_truncation_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A recovery that forgets the chain tail makes the snapshot stale."""
+
+    _project, config = _write_snapshot(tmp_path, monkeypatch)
+    directory = cli._event_directory(config)
+    for path in cli._event_files(directory)[-5:]:
+        path.unlink()
+    with cli._event_memo_scope():
+        result = cli._states_from_events(config, config.machine)
+    assert result is not None
+    assert "wrkslots: event snapshot unusable" in capsys.readouterr().err
+
+
+def test_no_snapshot_while_an_operation_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    _project, config = _project_with_events(tmp_path)
+    writer = cli._event_writer(config, "testhost")
+    writer.append(
+        "operation-progress-recorded",
+        {
+            "slot": "bench",
+            "operation": "heartbeat",
+            "journal": {"schema": 1, "kind": "heartbeat", "slot": "bench", "generation": 1},
+        },
+    )
+    _locked_fold(config)
+    assert not _snapshot_path(config).exists()
+
+
+def test_oversize_snapshot_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _project, config = _write_snapshot(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "_SNAPSHOT_MAX_BYTES", 64)
+    with cli._event_memo_scope():
+        result = cli._states_from_events(config, config.machine)
+    assert result == _cold_fold(config)
+    assert "wrkslots: event snapshot unusable" in capsys.readouterr().err
+
+
+def test_no_snapshot_while_a_foreign_journal_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tolerated foreign journal file is still a pending journal (#2570)."""
+
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    _project, config = _project_with_events(tmp_path)
+    journal = {
+        "schema": 1,
+        "kind": "heartbeat",
+        "slot": "other-slot",
+        "machine": "testhost",
+        "generation": 1,
+    }
+    cli._atomic_write_json(cli._journal_path(config), journal)
+    _locked_fold(config)
+    assert not _snapshot_path(config).exists()
+
+
+def test_snapshot_then_absent_validate_recovery_never_serves_the_old_fold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recovery appends after a snapshot are replayed, never skipped (#2571).
+
+    The recovery's archive and active-removal events land after the
+    snapshot's covered prefix; the load replays that tail, so the answer
+    is the post-recovery state, byte-equal to a snapshot-free replay.
+    """
+
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    project, repository, _remote = make_project(tmp_path)
+    made = create(
+        project, slot="gone0", agent="validate-0", branch=None, slot_type="validate"
+    )
+    assert made.returncode == 0, made.stderr
+    config = cli._load_config(str(project), "testhost")
+    before = _locked_fold(config)
+    assert _snapshot_path(config).exists()
+    assert before is not None
+    record = mark_recorded_owner_dead(project, "gone0")
+    make_validate_row_absent(project, repository, record)
+    input_path = write_absent_validate_input(project, [record])
+    allow_test_host_for_absent_validate_recovery(project, monkeypatch)
+    assert run_absent_validate_recovery(project, input_path, apply=True) == 0
+    covered = json.loads(_snapshot_path(config).read_text(encoding="utf-8"))["count"]
+    total = len(cli._event_files(cli._event_directory(config)))
+    assert covered < total, "the read must not use a snapshot rewritten mid-recovery"
+    with cli._event_memo_scope():
+        result = cli._states_from_events(config, config.machine)
+    assert result is not None
+    active, _archive = result
+    assert active.slots == ()
+    _snapshot_path(config).unlink()
+    with cli._event_memo_scope():
+        cold = cli._states_from_events(config, config.machine)
+    assert cold == result
+    assert cold != before
+
+
+def test_snapshot_with_a_touched_prefix_file_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Same bytes, new timestamps: the identity sweep refuses the prefix."""
+
+    _project, config = _write_snapshot(tmp_path, monkeypatch)
+    first = cli._event_files(cli._event_directory(config))[0]
+    first.write_bytes(first.read_bytes())
+    with cli._event_memo_scope():
+        result = cli._states_from_events(config, config.machine)
+    assert result == _cold_fold(config)
+    assert "wrkslots: event snapshot unusable" in capsys.readouterr().err
+
+
+def test_snapshot_after_truncation_and_reappend_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Count restored, tip moved: the snapshot is stale, never served."""
+
+    _project, config = _write_snapshot(tmp_path, monkeypatch)
+    directory = cli._event_directory(config)
+    for path in cli._event_files(directory)[-4:]:
+        path.unlink()
+    writer = cli._event_writer(config, "testhost")
+    for _ in range(2):
+        writer.append("slot-held", {"slot": "bench", "reason": "measure"})
+        writer.append("slot-hold-released", {"slot": "bench"})
+    with cli._event_memo_scope():
+        result = cli._states_from_events(config, config.machine)
+    assert result == _cold_fold(config)
+    assert "wrkslots: event snapshot unusable" in capsys.readouterr().err
+
+
+def test_snapshot_from_another_config_is_never_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A fold is configuration-dependent; another config replays cold."""
+
+    _project, config = _write_snapshot(tmp_path, monkeypatch)
+    other = dataclasses.replace(
+        config, default_landed_ref="refs/remotes/origin/other"
+    )
+    with cli._event_memo_scope():
+        result = cli._states_from_events(other, other.machine)
+    assert "wrkslots: event snapshot unusable (config)" in capsys.readouterr().err
+    _snapshot_path(config).unlink()
+    with cli._event_memo_scope():
+        cold = cli._states_from_events(other, other.machine)
+    assert result == cold
+
+
+def test_lifecycle_answers_match_with_and_without_a_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Create, heartbeat and reads agree snapshot-served and cold (#2567)."""
+
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    project, _repository, _remote = make_project(tmp_path)
+    made = create(project, slot="slot01", agent="codex-1", branch="codex/task")
+    assert made.returncode == 0, made.stderr
+    config = cli._load_config(str(project), "testhost")
+    _locked_fold(config)
+    assert _snapshot_path(config).exists()
+    with cli._event_memo_scope():
+        served = cli._states_from_events(config, config.machine)
+    assert served == _cold_fold(config)
+    _locked_fold(config)
+    heartbeat = cli.main(
+        [
+            "--project-root", str(project), "--machine", "testhost",
+            "heartbeat", "slot01", "--agent", "codex-1",
+            "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+        ]
+    )
+    assert heartbeat == 0
+    with cli._event_memo_scope():
+        after = cli._states_from_events(config, config.machine)
+    assert after == _cold_fold(config)

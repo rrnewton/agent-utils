@@ -11030,6 +11030,8 @@ class _EventMemo:
         tuple[str, int, str],
         tuple[tuple[str, ...], tuple[_EventFileIdentity | None, ...]],
     ] = dataclasses.field(default_factory=dict)
+    #: Machines whose unusable snapshot already warned in this command.
+    snapshot_warnings: set[str] = dataclasses.field(default_factory=set)
     #: Derived states of _resumable_event_fold at a verified tip (#2468):
     #: (count, tip digest, state, file identities), keyed by (config,
     #: machine, fold name). Small: a fold keeps what it derives, never events.
@@ -11278,10 +11280,421 @@ def _event_index_path(directory: Path, machine: str) -> Path:
 
     It lives at the control top level, never inside ``EVENTS.<machine>/``:
     the event log refuses unexpected entries, while readers of every
-    vintage simply never look at this file.
+    vintage simply never look at this file. The folded-state snapshot
+    (``SNAPSHOT.<machine>.json``, #2567) follows the same rule.
     """
 
     return directory.parent / f"EVENT-INDEX.{machine}.json"
+
+
+_SNAPSHOT_SCHEMA = 1
+_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
+_SNAPSHOT_MIN_TAIL = 1024
+
+
+def _snapshot_config_digest(config: Config) -> str:
+    """Digest of the configuration fields the replay fold reads (#2567).
+
+    The fold quarantines archive records and checks record paths against
+    the configured layout, roots and landed ref, so a snapshot folded
+    under one configuration must never serve under another.
+    """
+
+    return _event_digest(
+        {
+            "root": str(config.root),
+            "worktrees": str(config.worktrees),
+            "control": str(config.control),
+            "machine": config.machine,
+            "default_remote": config.default_remote,
+            "default_landed_ref": config.default_landed_ref,
+            "layout": config.layout,
+            "eden_mount_root": (
+                None if config.eden_mount_root is None else str(config.eden_mount_root)
+            ),
+        }
+    )
+
+
+def _snapshot_path(config: Config, machine: str) -> Path:
+    """The folded-state snapshot beside one machine's event log (#2567).
+
+    Like EVENT-INDEX it lives at the control top level, never inside
+    ``EVENTS.<machine>/``: readers of every vintage simply never look at
+    it, and the event log itself is unchanged. It is not a trust
+    boundary: the self-hash catches corruption, not forgery; the
+    load-time identity sweep plus the tip digest are what make a stale
+    or forged snapshot fall back to a full replay.
+    """
+
+    _validate_name(machine, "machine")
+    return config.control / f"SNAPSHOT.{machine}.json"
+
+
+def _warn_snapshot_unusable(machine: str, reason: str) -> None:
+    if _ACTIVE_EVENT_MEMO:
+        warned = _ACTIVE_EVENT_MEMO[-1].snapshot_warnings
+        if machine in warned:
+            return
+        warned.add(machine)
+    print(
+        f"wrkslots: event snapshot unusable ({reason}); full replay",
+        file=sys.stderr,
+    )
+
+
+def _snapshot_fold_obj(
+    fold: _ReplayFold, companions: Mapping[str, object]
+) -> dict[str, object]:
+    pending = companions.get("pending-operations")
+    releases = companions.get("owner-release-events")
+    return {
+        "active_revision": fold.active_revision,
+        "active_records": [
+            [slot, _record_to_obj(record)]
+            for slot, record in fold.active_records.items()
+        ],
+        "active_agents": dict(fold.active_agents),
+        "archive_revision": fold.archive_revision,
+        "archive_records": fold.archive_records,
+        "archive_ids": sorted(fold.archive_ids),
+        "archived_slots": sorted(fold.archived_slots),
+        "absent_validate_recoveries": sorted(
+            [list(item) for item in fold.absent_validate_recoveries]
+        ),
+        "absent_agent_recoveries": sorted(
+            [list(item) for item in fold.absent_agent_recoveries]
+        ),
+        "quarantined_records": fold.quarantined_records,
+        "path_checks": [
+            [
+                [
+                    key[0],
+                    key[1],
+                    key[2],
+                    [
+                        list(item)
+                        for item in cast("Sequence[Sequence[object]]", key[3])
+                    ],
+                ],
+                _record_to_obj(record),
+            ]
+            for key, record in fold.path_checks.items()
+        ],
+        "companions": {
+            "pending-operations": [
+                [str(path), journal]
+                for path, journal in (
+                    cast("_PendingOperations", pending)
+                    if isinstance(pending, Mapping)
+                    else {}
+                ).items()
+            ],
+            "holds": [
+                [slot, hold]
+                for slot, hold in (
+                    cast("_Holds", companions.get("holds"))
+                    if isinstance(companions.get("holds"), Mapping)
+                    else {}
+                ).items()
+            ],
+            "owner-release-events": [
+                [[slot, generation], list(events)]
+                for (slot, generation), events in (
+                    cast("_ReleaseEvents", releases)
+                    if isinstance(releases, Mapping)
+                    else {}
+                ).items()
+            ],
+        },
+    }
+
+
+def _snapshot_fold_from_obj(
+    value: object,
+) -> tuple[_ReplayFold, dict[str, object]]:
+    raw = _as_mapping(value, "event snapshot fold")
+    active_records: dict[str, ActiveRecord] = {}
+    for pair in _as_list(raw["active_records"], "event snapshot active_records"):
+        pair_items = _as_list(pair, "event snapshot active record entry")
+        active_records[_as_str(pair_items[0], "snapshot active slot")] = (
+            _record_from_obj(pair_items[1], "event snapshot active record")
+        )
+    path_checks: dict[tuple[object, ...], ActiveRecord] = {}
+    for pair in _as_list(raw["path_checks"], "event snapshot path_checks"):
+        pair_items = _as_list(pair, "event snapshot path check")
+        key_raw = _as_list(pair_items[0], "event snapshot path check key")
+        record_value = pair_items[1]
+        checkouts = tuple(
+            tuple(_as_list(item, "event snapshot path check checkout"))
+            for item in _as_list(key_raw[3], "event snapshot path check checkouts")
+        )
+        key = (key_raw[0], key_raw[1], key_raw[2], checkouts)
+        path_checks[key] = _record_from_obj(
+            record_value, "event snapshot path check record"
+        )
+    fold = _ReplayFold(
+        active_revision=_as_int(raw["active_revision"], "snapshot active_revision")
+        if raw["active_revision"] is not None
+        else None,
+        active_records=active_records,
+        active_agents={
+            _as_str(agent, "snapshot agent"): _as_str(slot, "snapshot agent slot")
+            for agent, slot in _as_mapping(
+                raw["active_agents"], "event snapshot active_agents"
+            ).items()
+        },
+        archive_revision=_as_int(raw["archive_revision"], "snapshot archive_revision")
+        if raw["archive_revision"] is not None
+        else None,
+        archive_records=[
+            dict(_as_mapping(item, "event snapshot archive record"))
+            for item in _as_list(raw["archive_records"], "snapshot archive_records")
+        ],
+        archive_ids={
+            _as_str(item, "snapshot archive_id")
+            for item in _as_list(raw["archive_ids"], "snapshot archive_ids")
+        },
+        archived_slots={
+            _as_str(item, "snapshot archived slot")
+            for item in _as_list(raw["archived_slots"], "snapshot archived_slots")
+        },
+        absent_validate_recoveries={
+            (
+                _as_str(parts[0], "recovery slot"),
+                _as_int(parts[1], "recovery generation"),
+                _as_str(parts[2], "recovery id"),
+            )
+            for parts in (
+                _as_list(item, "event snapshot recovery")
+                for item in _as_list(raw["absent_validate_recoveries"], "snapshot recoveries")
+            )
+        },
+        absent_agent_recoveries={
+            (
+                _as_str(parts[0], "recovery slot"),
+                _as_int(parts[1], "recovery generation"),
+                _as_str(parts[2], "recovery id"),
+            )
+            for parts in (
+                _as_list(item, "event snapshot recovery")
+                for item in _as_list(raw["absent_agent_recoveries"], "snapshot recoveries")
+            )
+        },
+        quarantined_records=[
+            dict(_as_mapping(item, "event snapshot quarantined record"))
+            for item in _as_list(
+                raw["quarantined_records"], "snapshot quarantined_records"
+            )
+        ],
+        path_checks=path_checks,
+    )
+    companions_raw = _as_mapping(raw["companions"], "event snapshot companions")
+    pending: _PendingOperations = {}
+    for pair in _as_list(companions_raw["pending-operations"], "snapshot pending"):
+        pair_items = _as_list(pair, "event snapshot pending entry")
+        pending[Path(_as_str(pair_items[0], "snapshot pending path"))] = _as_mapping(
+            pair_items[1], "event snapshot pending journal"
+        )
+    holds: _Holds = {}
+    for pair in _as_list(companions_raw["holds"], "snapshot holds"):
+        pair_items = _as_list(pair, "event snapshot hold entry")
+        holds[_as_str(pair_items[0], "snapshot hold slot")] = dict(
+            _as_mapping(pair_items[1], "event snapshot hold")
+        )
+    releases: _ReleaseEvents = {}
+    for pair in _as_list(
+        companions_raw["owner-release-events"], "snapshot release events"
+    ):
+        pair_items = _as_list(pair, "event snapshot release entry")
+        key_raw = _as_list(pair_items[0], "event snapshot release key")
+        releases[(key_raw[0], key_raw[1])] = [
+            dict(_as_mapping(event, "event snapshot release event"))
+            for event in _as_list(pair_items[1], "snapshot release event list")
+        ]
+    return fold, {
+        "pending-operations": pending,
+        "holds": holds,
+        "owner-release-events": releases,
+        "event-count": None,
+    }
+
+
+def _snapshot_identity(value: object) -> _EventFileIdentity | None:
+    if value is None:
+        return None
+    parts = _as_list(value, "event snapshot identity")
+    if len(parts) != 5:
+        raise StateError("event snapshot identity is not a file identity")
+    return (
+        _as_int(parts[0], "event snapshot identity"),
+        _as_int(parts[1], "event snapshot identity"),
+        _as_int(parts[2], "event snapshot identity"),
+        _as_int(parts[3], "event snapshot identity"),
+        _as_int(parts[4], "event snapshot identity"),
+    )
+
+
+def _load_event_snapshot(
+    config: Config, machine: str
+) -> tuple[int, str, _ReplayFold, tuple[_EventFileIdentity | None, ...]] | None:
+    """A verified snapshot's (count, tip, fold, identities), or None.
+
+    Any defect falls back to a full replay with a named warning; state is
+    never served from an unverified snapshot.
+    """
+
+    path = _snapshot_path(config, machine)
+    if path.is_symlink():
+        _warn_snapshot_unusable(machine, "corrupt")
+        return None
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size > _SNAPSHOT_MAX_BYTES:
+        _warn_snapshot_unusable(machine, "oversize")
+        return None
+    try:
+        raw = _as_mapping(
+            json.loads(path.read_text(encoding="utf-8")), "event snapshot"
+        )
+    except (OSError, ValueError):
+        _warn_snapshot_unusable(machine, "corrupt")
+        return None
+    payload = {key: value for key, value in raw.items() if key != "sha256"}
+    if raw.get("sha256") != _event_digest(payload):
+        _warn_snapshot_unusable(machine, "corrupt")
+        return None
+    schema_value = raw.get("schema")
+    if type(schema_value) is not int or schema_value != _SNAPSHOT_SCHEMA:
+        _warn_snapshot_unusable(machine, "schema")
+        return None
+    if raw.get("config") != _snapshot_config_digest(config):
+        _warn_snapshot_unusable(machine, "config")
+        return None
+    if raw.get("machine") != machine:
+        _warn_snapshot_unusable(machine, "machine")
+        return None
+    try:
+        count = _as_int(raw["count"], "event snapshot count")
+        tip = _as_str(raw["tip"], "event snapshot tip")
+        identities = tuple(
+            _snapshot_identity(item) for item in _as_list(raw["identities"], "event snapshot identities")
+        )
+        if len(identities) != count or any(item is None for item in identities):
+            raise StateError("event snapshot identities do not cover its count")
+        directory = _event_directory(config, machine)
+        names = _event_file_names(directory)
+        if count > len(names) or not _stream_prefix_trusted(
+            directory, names, count, tip, identities
+        ):
+            _warn_snapshot_unusable(machine, "stale")
+            return None
+        fold, companions = _snapshot_fold_from_obj(raw["fold"])
+    except (KeyError, StateError, TypeError, ValueError):
+        _warn_snapshot_unusable(machine, "corrupt")
+        return None
+    _recheck_replay_repositories(config, fold)
+    if _ACTIVE_EVENT_MEMO:
+        specs = {spec.name: spec for spec in _COMPANION_FOLDS}
+        for name, state in companions.items():
+            spec = specs.get(name)
+            if spec is not None:
+                _remember_fold(config, machine, spec, count, tip, state, identities)
+    return count, tip, fold, identities
+
+
+def _maybe_write_event_snapshot(
+    config: Config,
+    machine: str,
+    count: int,
+    tip: str,
+    fold: _ReplayFold,
+    identities: Sequence[_EventFileIdentity | None],
+    companions: Mapping[str, object] | None = None,
+) -> None:
+    """Freeze a just-verified fold for the next process (#2567).
+
+    Locked writers only, never while an operation journal is pending (a
+    half-recovered fold must not be frozen), and only once the tail past
+    the last snapshot is worth a rewrite. Advisory: any failure leaves
+    the old snapshot or none.
+    """
+
+    if machine != config.machine or not _holds_registry_lock(config.control):
+        return
+    try:
+        _write_event_snapshot(
+            config, machine, count, tip, fold, identities, companions
+        )
+    except (OSError, Refusal, StateError, TypeError, ValueError):
+        return
+
+
+def _write_event_snapshot(
+    config: Config,
+    machine: str,
+    count: int,
+    tip: str,
+    fold: _ReplayFold,
+    identities: Sequence[_EventFileIdentity | None],
+    companions: Mapping[str, object] | None = None,
+) -> None:
+    if any(identity is None for identity in identities) or len(identities) != count:
+        return
+    states = dict(companions) if companions is not None else {}
+    if companions is None and _ACTIVE_EVENT_MEMO:
+        # Never fold just to write: take only what this command already
+        # folded to exactly this tip, or leave the snapshot unwritten.
+        folds = _ACTIVE_EVENT_MEMO[-1].folds
+        for spec in _COMPANION_FOLDS:
+            cached = folds.get((config, machine, spec.name))
+            if cached is not None and cached[:2] == (count, tip):
+                states[str(spec.name)] = spec.copy(cached[2])
+    if "pending-operations" not in states:
+        return
+    pending = states["pending-operations"]
+    if isinstance(pending, Mapping) and pending:
+        return
+    if _outstanding_journals(config, {machine}):
+        return
+    path = _snapshot_path(config, machine)
+    verified = _load_event_snapshot(config, machine)
+    existing = 0 if verified is None else verified[0]
+    if count - existing < max(_SNAPSHOT_MIN_TAIL, existing // 10):
+        return
+    for leftover in path.parent.glob(f"{path.name}.tmp.*"):
+        try:
+            leftover.unlink()
+        except OSError:
+            pass
+    payload: dict[str, object] = {
+        "schema": _SNAPSHOT_SCHEMA,
+        "machine": machine,
+        "config": _snapshot_config_digest(config),
+        "count": count,
+        "tip": tip,
+        "identities": [
+            list(identity) if identity is not None else None
+            for identity in identities
+        ],
+        "fold": _snapshot_fold_obj(fold, states),
+    }
+    try:
+        payload["sha256"] = _event_digest(payload)
+        text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        encoded = text.encode("utf-8")
+        if len(encoded) > _SNAPSHOT_MAX_BYTES:
+            return
+        _atomic_write_bytes(path, encoded)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except (OSError, Refusal, StateError, TypeError, ValueError):
+        return
 
 
 def _load_event_index(directory: Path, machine: str) -> dict[str, object] | None:
@@ -12452,6 +12865,10 @@ def _states_from_event_stream(
     """
 
     cached = _cached_replay(memo_key)
+    if cached is None:
+        snapshot = _load_event_snapshot(config, machine)
+        if snapshot is not None:
+            cached = snapshot
     fold = _ReplayFold()
     identities: list[_EventFileIdentity | None] = []
     total = 0
@@ -12530,6 +12947,15 @@ def _states_from_event_stream(
     assert tip is not None
     _remember_replay_fold(memo_key, total, tip, fold, identities)
     companions.remember(total, tip, identities)
+    _maybe_write_event_snapshot(
+        config,
+        machine,
+        total,
+        tip,
+        fold,
+        identities,
+        {str(spec.name): state for spec, state in companions.active},
+    )
     return _states_from_fold(machine, fold)
 
 
@@ -12560,6 +12986,14 @@ def _states_from_events(
     start, fold = (
         _resume_replay(config, memo_key, events) if memoize else (0, _ReplayFold())
     )
+    if memoize and start == 0 and events:
+        snapshot = _load_event_snapshot(config, machine)
+        if (
+            snapshot is not None
+            and snapshot[0] <= len(events)
+            and events[snapshot[0] - 1].get("sha256") == snapshot[1]
+        ):
+            start, fold = snapshot[0], snapshot[2]
     _fold_events_into(config, machine, events[start:], fold)
     if fold.active_revision is None or fold.archive_revision is None:
         raise StateError("append-only event log has no complete imported state")
@@ -12575,6 +13009,21 @@ def _states_from_events(
             _assert_record_paths(config, record, require_repository=True)
     if memoize:
         _remember_replay(memo_key, events, fold)
+        directory = _event_directory(config, machine)
+        chain = (
+            _ACTIVE_EVENT_MEMO[-1].chains.get((str(directory), machine))
+            if _ACTIVE_EVENT_MEMO
+            else None
+        )
+        if chain is not None and len(chain.identities) == len(events):
+            _maybe_write_event_snapshot(
+                config,
+                machine,
+                len(events),
+                _as_str(events[-1]["sha256"], "append-only event.sha256"),
+                fold,
+                chain.identities,
+            )
     return _states_from_fold(machine, fold)
 
 
