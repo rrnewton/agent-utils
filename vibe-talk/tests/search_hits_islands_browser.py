@@ -32,7 +32,9 @@ directly on a shown held row. Then:
     7bb8): the reader's top row is a far card standing across the list's top edge, and its own seam is
     tapped: the row being read holds (rule 370);
   * author (`#2507`): as links, with the author filter on Mine and half the far hits the owner's: only
-    the owner's cards stand, with their seams and count, and a growth holds the reader;
+    the owner's cards stand, with their seams and count, and a growth holds the reader. The growth is the
+    top-edge case at every size: on the phone, where the bar and its chip panel float over the list's head,
+    it is a tall card (a table, drawn whole by the fold) that stands across the edge (`#2548`);
   * clear (every loaded row hidden by the search): the reader scrolls among the far cards and clears
     with every read held: the card #2423's hold takes as the found message is folded whole (no read
     answered) and keeps its top (rule 370), and the list holds what the view held plus that one island;
@@ -94,6 +96,14 @@ HIT_INDEXES = list(range(100, 1100, 20))
 # `#2507`: the far hits holding a link (the links scene), and those the owner wrote (the author scene).
 LINK_HITS = frozenset(HIT_INDEXES[::2])
 MINE_HITS = frozenset(HIT_INDEXES[1::2])
+# `#2548`: with `mine`, two neighbouring far hits in the middle hold a table, as the server renders one
+# (`content_html`). A fold shows three lines of prose however long the message (a far card stands about
+# 125 px), but draws a table whole, so these two cards stand tall: on the phone the bar and its chip panel
+# float over the list's head about 204 px down, and only a card taller than that can stand across the list's
+# top edge with its own seam (below it) in the reader's view. One is the owner's (Mine passes it), one is not.
+TALL_THEIRS = HIT_INDEXES[24]
+TALL_MINE = HIT_INDEXES[25]
+TABLE_ROWS = 8
 # The routes that change read state (as the owner, on the live page): never asked by a search.
 READ_WRITES = ("/upstream-read", "/dismiss", "/own-read", "/voice-heard", "/restore", "/read")
 ROWS_JS = "() => document.querySelectorAll('#discord-log > li[data-id]:not([data-server-hit])').length"
@@ -137,6 +147,15 @@ class SearchIslandApi(IslandApi):
             # `#2507`: with `mine`, the owner wrote the hits in MINE_HITS (the author filter's Mine).
             if mine and index in MINE_HITS:
                 self.messages[index].update(author="owner", author_id=fixture.OWNER_ID, author_is_bot=False)
+            if mine and index in (TALL_THEIRS, TALL_MINE):
+                # `#2548`: a line, then a table: what the message says, and the HTML the server renders for it.
+                rows = [(str(n), f"row {n} of the findings") for n in range(1, TABLE_ROWS + 1)]
+                self.messages[index]["content"] = (f"Message {index}. {WORD} a table of findings\n\n| step | what it found |\n"
+                                                   "|---|---|\n" + "".join(f"| {a} | {b} |\n" for a, b in rows))
+                self.messages[index]["content_html"] = (f"<p>Message {index}. {WORD} a table of findings</p><table><thead><tr>"
+                                                        "<th>step</th><th>what it found</th></tr></thead><tbody>"
+                                                        + "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in rows)
+                                                        + "</tbody></table>")
         self.mine = mine
         self.searches: list[dict[str, list[str]]] = []
         # A growth's own read (an `around` read with rows asked both ways; an island seam's fill asks one way)
@@ -953,6 +972,22 @@ def edge_card(page: Page, prefer: list[str], label: str) -> str:
     return target
 
 
+# `#2548`: how far the scroll owner moves the list to put the far card `id`'s top two fifths down the list's view.
+MIDDLE_MOVE_JS = """(id) => { const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect();
+  const li = document.querySelector(`#discord-log > li[data-id="${id}"][data-server-hit="card"]`); if (!li) return null;
+  return li.getBoundingClientRect().top - (b.top + a.clientHeight * 0.4); }"""
+
+
+def card_to_middle(page: Page, card: str, label: str) -> None:
+    """`#2548`: put the far card `card` in the screen's middle by the scroll owner (where edge_card picks from),
+    then hand the list back quiet."""
+    dy = page.evaluate(MIDDLE_MOVE_JS, card)
+    check(isinstance(dy, (int, float)), f"{label}: far card {card} does not stand to put in the screen's middle")
+    page.evaluate(OWNER_MOVE_JS, float(dy))
+    frames(page, 3)
+    quiet(page)
+
+
 def tappable_card(page: Page, avoid: set[object] | None = None) -> str | None:
     """The lowest far card whose seam stands wholly on screen, other than `avoid`."""
     for mid in page.evaluate(TAPPABLE_JS):
@@ -1388,24 +1423,27 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     # The top-edge case (review 7bb8): a far card across the list's top edge, the reader's top row
                     # and the scroll keeper's anchor, grown by its own seam. The card the filter would hide where
                     # one stands (the review's case; none may stand), else one it passes.
-                    # Liaison 1237 (`#2538`): on the phone with Mine chosen the bar floats over the list and its chip
-                    # panel reaches about 204 px down, so no far card (about 125 px) can stand across the list's top
-                    # edge with its seam in the reader's view (a seam under the panel is no reader's tap, `#2547`). That
-                    # one case grows a far card whose seam stands in view instead; `#2548` adds a tall card for it.
-                    at_edge = not (touch and scene == "author")
-                    if at_edge:
-                        target = edge_card(page, filtered_out, label)
-                    else:
-                        in_view = [str(mid) for mid in page.evaluate(TAPPABLE_JS)]
-                        check(bool(in_view), f"{label}: no far card's seam stood wholly on screen to grow")
-                        target = next((mid for mid in in_view if mid in filtered_out), in_view[0])
+                    # `#2548` (liaison 1237, `#2538`): on the phone with Mine chosen the bar floats over the list and its
+                    # chip panel reaches about 204 px down, so no folded far card (about 125 px) can stand across the list's
+                    # top edge with its seam in the reader's view (a seam under the panel is no reader's tap, `#2547`). There
+                    # the case takes one of the two tall cards (a table, drawn whole), by the same rule, put in the screen's
+                    # middle first.
+                    prefer = filtered_out
+                    tall_case = touch and scene == "author"
+                    if tall_case:
+                        standing_now = set(page.evaluate(STANDING_CARDS_JS))
+                        tall = [str(api.messages[i]["id"]) for i in (TALL_THEIRS, TALL_MINE) if str(api.messages[i]["id"]) in standing_now]
+                        check(bool(tall), f"{label}: neither tall far card stands with {scene_filter}")
+                        prefer = [next((one for one in tall if one in filtered_out), tall[0])]
+                        card_to_middle(page, prefer[0], label)
+                    target = edge_card(page, prefer, label)
+                    check(not tall_case or target == prefer[0], f"{label}: far card {target} was put at the top edge, not the tall card {prefer[0]}")
                     card_top = float(page.evaluate(TOP_JS, target))
-                    if at_edge:
-                        # The card is the row the scroll keeper holds at this moment (review F8): no landed jump,
-                        # filter hold or search walk outranks it.
-                        keeper = page.evaluate(KEEPER_ANCHOR_JS)
-                        check(keeper == [target, "card"], f"{label}: the scroll keeper's anchor at the tap is {keeper}, not far card {target}")
-                    where = "at the list's top edge" if at_edge else "with its seam in view"
+                    # The card is the row the scroll keeper holds at this moment (review F8): no landed jump,
+                    # filter hold or search walk outranks it.
+                    keeper = page.evaluate(KEEPER_ANCHOR_JS)
+                    check(keeper == [target, "card"], f"{label}: the scroll keeper's anchor at the tap is {keeper}, not far card {target}")
+                    where = "at the list's top edge"
                     below = page.evaluate(BELOW_JS, target)
                     check(isinstance(below, list), f"{label}: no message row stands below far card {target}")
                     asked = api.count("grow")
@@ -1427,6 +1465,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         what = f"the row below it ({below[0]})"
                     print(f"{label}: {scene}: the growth of {target} {where} moved {what} {moved:.2f} px "
                           f"(its card {'one the filter hides' if target in filtered_out else 'one the filter passes'})", flush=True)
+                    if args.screenshots:
+                        # The grown hit where its card stood across the list's top edge, as measured (`#2548`).
+                        page.screenshot(path=str(args.screenshots / f"{label}-{scene}-edge-grown.png"))
                     check(rule_370(moved), f"{label}: the growth of {target} {where} moved {what} {moved:.2f} px "
                           f"(its card {'one the filter hides' if target in filtered_out else 'one the filter passes'})")
                     check(chip_before.startswith(f"{len(wanted_ids)} "),
@@ -1459,8 +1500,8 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         filter_step(page, label, "#author-filter", "data-author", "theirs", set(filtered_out), f"{len(filtered_out)} ", "Theirs")
                         filter_step(page, label, "#author-filter", "data-author", "everyone", set(standing) | set(filtered_out),
                                     f"{len(HIT_INDEXES)} ", "Everyone")
-                    grown_where = ("across the list's top edge (the scroll keeper's anchor)" if at_edge else
-                                   "with its seam in view (no card can stand across the top edge with its seam in view here)")
+                    grown_where = ("across the list's top edge (the scroll keeper's anchor"
+                                   f"{', a tall card: a table, drawn whole' if tall_case else ''})")
                     notes.append(f"{scene}: with {'Links on' if scene == 'links' else 'Mine chosen'}, {len(wanted_ids)} of {len(HIT_INDEXES)} "
                                  f"far hits stand as cards (the others drawn nowhere: no card, no seam; {len(standing)} after the growth, "
                                  f"{len(seams)} seams, all theirs), the chip says {chip!r}"
