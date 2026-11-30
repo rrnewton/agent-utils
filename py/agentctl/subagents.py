@@ -5435,6 +5435,9 @@ class ManagedAgents:
                 # The missing-session flag belongs to a single status,
                 # not to fleet rows (the Rust list omits it too) (#948).
                 row.pop("native_session_missing", None)
+                if time.monotonic() > deadline and row.get("probe_error") is None:
+                    return self._list_timeout_row(
+                        other_name, counts, show_argv, timeout)
                 return row
             except HerdrRunError as exc:
                 return {

@@ -14299,7 +14299,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                             && row.get("record_error").is_none()
                             && row["probe_error"].is_null()
                         {
-                            row = self.list_timeout_row(name, &counts, timeout);
+                            row = self.list_timeout_row(name, &counts, timeout, show_argv);
                         }
                         if row.get("children_count").is_none() {
                             row["children_count"] = json!(counts.get(name).copied().unwrap_or(0));
@@ -14327,11 +14327,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         name: &str,
         counts: &BTreeMap<String, usize>,
         timeout: Duration,
+        show_argv: bool,
     ) -> Value {
         let message = probe_timeout_message(timeout);
         let mut row = self
             .load(name)
-            .and_then(|record| self.record_row_showing(&record, false))
+            .and_then(|record| self.record_row_showing(&record, show_argv))
             .unwrap_or_else(|_| {
                 json!({
                     "name": name,
