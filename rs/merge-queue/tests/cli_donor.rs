@@ -199,6 +199,51 @@ fn finish(run: Child) -> (Option<i32>, Value, String) {
     )
 }
 
+/// [`finish`] with a hang backstop (#2378): the run's output is read as it
+/// comes, so a full pipe cannot stall it, and a run still going at
+/// `backstop` is killed and the test fails. The backstop only reports a
+/// hang; it never decides a verdict.
+fn finish_within(mut run: Child, backstop: Duration) -> (Option<i32>, Value, String) {
+    fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    }
+    let stdout = drain(run.stdout.take().expect("the run's stdout is piped"));
+    let stderr = drain(run.stderr.take().expect("the run's stderr is piped"));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = run.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() >= backstop {
+            let _ = run.kill();
+            let _ = run.wait();
+            panic!("the run did not finish within its {backstop:?} hang backstop");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stdout = stdout.join().unwrap();
+    let report = serde_json::from_slice(&stdout).unwrap_or(Value::Null);
+    (
+        status.code(),
+        report,
+        String::from_utf8_lossy(&stderr.join().unwrap()).into_owned(),
+    )
+}
+
+/// Writes the `ALL` gate when dropped (#2378): every gated fake validation
+/// ends once the test is over, passed or failed, so none outlives it.
+struct ReleaseGates(PathBuf);
+
+impl Drop for ReleaseGates {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.join("ALL"), "");
+    }
+}
+
 /// Sets a donor-loop done flag when dropped, so a panic inside a donor
 /// thread scope cannot deadlock the scope join on donor threads that run
 /// until the flag is set.
@@ -384,13 +429,15 @@ fn a_mid_run_root_donor_job_records_the_base_it_was_planned_on() {
     let marker = fx.root.join("donor-saw-env");
     let gates = fx.root.join("gates");
     std::fs::create_dir_all(&gates).unwrap();
-    // The gate wait polls in 0.5 s sleeps (360 tries, a ~180 s give-up):
-    // coarser polling forks far fewer sleep processes on a starved host
-    // than 1200 x 0.05 s did, for the same bound.
+    // A gated validation ends only when the test writes its gate file, or
+    // the `ALL` gate when the test is over (#2378): it has no timer of its
+    // own, so nothing in this test races a clock. It polls in 0.5 s sleeps,
+    // which fork few processes on a starved host.
+    let _release = ReleaseGates(gates.clone());
     let run_cmd = format!(
-        "set=$(ls tests | tr '\\n' _); echo \"base=$MQ_BASE parent=$MQ_PARENT\" >> {}; i=0; while [ ! -e '{}/'$set ] && [ $i -lt 360 ]; do sleep 0.5; i=$((i+1)); done; exit 0",
+        "set=$(ls tests | tr '\\n' _); echo \"base=$MQ_BASE parent=$MQ_PARENT\" >> {}; while [ ! -e '{gates}/'$set ] && [ ! -e '{gates}/ALL' ]; do sleep 0.5; done; exit 0",
         marker.display(),
-        gates.display()
+        gates = gates.display()
     );
     fx.mq_ok(&[
         "init",
@@ -515,7 +562,7 @@ fn a_mid_run_root_donor_job_records_the_base_it_was_planned_on() {
     ] {
         std::fs::write(gates.join(set), "").unwrap();
     }
-    let (code, report, stderr) = finish(run);
+    let (code, report, stderr) = finish_within(run, Duration::from_secs(600));
     assert_eq!(code, Some(0), "{stderr}");
     for pr in 1..=3 {
         assert_eq!(
