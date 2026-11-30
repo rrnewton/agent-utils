@@ -40,6 +40,7 @@ NON_PUBLISHED_RUST_BINARIES = (
     "chat-subscription-fake-plugin",
     "gh-paced",
     "local-ci-hub",
+    "local-ci-hub-test-seam",
     "merge-queue",
     "wrkslotsd",
     "wrkvizd",
