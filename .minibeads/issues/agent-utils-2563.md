@@ -8,7 +8,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-11-29T10:03:38-05:00
-updated_at: 2026-11-29T10:03:38-05:00
+updated_at: 2026-11-30T09:15:00-05:00
 ---
 
 # Description
@@ -38,3 +38,5 @@ Unassigned.
 # Notes
 
 Filed 2026-11-29 at the lead coordinator's request. Related: #2550 (the same rule applied to the tmux lifecycle and lock-rank tests), #1765.
+
+2026-11-30, cl-flaketriage, during the `#2575 agentctl-lib-tests-parallel-flake` runs: `a_headless_reply_block_is_captured_by_the_owner_loop_from_its_event_log` failed in 3 of 14 parallel library runs on 2026-11-30 (release build of main as the gate's `rust.agentctl.test` step builds it, 316 test threads (the default), TMPDIR in a fresh `/dev/shm` directory as the step sets it, host load1 160 to 230), with the same 0 against 1 at `chat_service.rs:18748`. `the_owner_loop_queues_a_headless_coordinators_requests_without_herdr` did not fail in those runs. In the 7 kept gate logs of the step (4 test threads) both passed every time.

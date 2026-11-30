@@ -8,7 +8,7 @@ labels:
 - agentctl
 - tests
 created_at: 2026-11-28T13:08:00-05:00
-updated_at: 2026-11-28T13:08:00-05:00
+updated_at: 2026-11-30T09:15:00-05:00
 ---
 
 # Description
@@ -35,3 +35,5 @@ The test is single-threaded on a private temp queue (`temp_queue()`: the temp di
 # Notes
 
 Filed by `cl-flaketriage` at the coordinator's request (2026-11-28; number pre-assigned), from the 48-hour triage of `rust.agentctl.test` reds. Log read: the console gate log in that lane's scratch directory.
+
+2026-11-30, cl-flaketriage, during the `#2575 agentctl-lib-tests-parallel-flake` runs: with this issue's outcome printing in place, the red now names its cause. The test failed in 4 of 14 parallel library runs on 2026-11-30 (release build of main as the gate's `rust.agentctl.test` step builds it, 316 test threads (the default), TMPDIR in a fresh `/dev/shm` directory as the step sets it, host load1 160 to 230) at `queue_retire.rs:222`, with the same entries every time: `msg-2` (lane `inbox.v2`) `"retired"`, and `msg-1` (lane `inbox`) `"tombstoned"`. `"tombstoned"` maps from `CancelOutcome::Pending` of `agent_queue::queue::cancel` (`queue_retire.rs:130`): the cancel left a tombstone instead of setting the item aside, and the test's all-retired assertion does not accept that. In the 7 kept gate logs of the step (4 test threads) it passed every time.
