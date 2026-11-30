@@ -9,7 +9,7 @@ labels:
 - validate
 - reclamation
 created_at: 2026-11-27T16:02:00-05:00
-updated_at: 2026-11-29T00:17:00-05:00
+updated_at: 2026-11-30T17:49:00-05:00
 ---
 
 # Description
@@ -48,3 +48,5 @@ To be written and reviewed by the consumer's reviewer before any code. It must a
 # Notes
 
 Depends on #2392 landing (keep-and-report, both editions; the Rust stray reaper's repository-wide prune was folded into #2392). Related: #2392, #2376.
+
+[opus 5] DUE 2026-12-14 (set by cl-census at coordb's direction, 2026-11-30): the validate branches kept by C10 (one per subvolume-route removal) and the registrations reported pending pile up until this lands. #2392's exact registration helper (`_retire_exact_registrations`: one administrative directory by its gitdir back-link, never a repository-wide prune) answers this design's first finding for registrations; branch cleanup still needs this issue's reviewed design.

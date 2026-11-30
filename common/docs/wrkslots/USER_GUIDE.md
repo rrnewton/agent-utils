@@ -1420,11 +1420,23 @@ A slot's private state home (`slot-state/<slot_type>/<slot>` under the control
 directory) is reclaimed by `wrkslots remove` together with the slot itself:
 removal refuses while a live process uses the home, and any git repository in
 the home whose HEAD no remote-tracking ref holds is first kept as a verified
-salvage bundle under `wrkslots-salvage/state-home/`. Homes left behind by
+salvage bundle under `wrkslots-salvage/state-home/`. The home is retired by
+identity, never deleted by name (#2392): under the registry locks, a home whose
+slot name is active again is kept; the path from the control directory down is
+opened component by component, each a real directory (never a symlink) on the
+control directory's own mount; a mount point at or beneath the home refuses;
+and the home is renamed to `slot-state/<slot_type>/.reclaim-<slot>-<token>`.
+After the locks the renamed tree is deleted descriptor by descriptor, never
+following a symlink or entering another mount. Anything refused is kept and
+reported as `state-home-kept:`, and the removal itself still completes. The
+unit-proof teardown keeps the home (it deletes nothing outside the slot
+subvolume). Homes left behind by
 slots that were already removed are listed by `wrkslots reclaim-orphan-state`
 (read-only plan by default, keyed to the archived slot records);
 `wrkslots reclaim-orphan-state --apply` reclaims them under the same gates,
-and refuses while the retire freeze is set.
+and refuses while the retire freeze is set. A renamed home left by a crash
+between the rename and the deletion is listed as `quarantined-leftover` and
+deleted by `--apply` with the same bounded walk.
 
 ## Handoffs and retirement
 

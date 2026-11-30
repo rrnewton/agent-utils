@@ -9,7 +9,7 @@ labels:
 - validate
 - reclamation
 created_at: 2026-11-27T11:58:00-05:00
-updated_at: 2026-11-27T12:25:00-05:00
+updated_at: 2026-11-30T17:49:00-05:00
 ---
 
 # Description
@@ -79,3 +79,10 @@ Filed by cl-census (Claude lane); the number was assigned by coordb.
 Dependency: the consumer's `--slice` reland (outer bounds) must launch validation boxes under `validate-<slot>.slice`. Until it does, step 1 prints `slice-absent: kill skipped`. The unmount and the scan still decide, so a live straggler gets a named refusal instead of being killed, and the sweep re-attempts it. The result lines show how often the kill was skipped.
 
 Related: #2376 (named census causes, parked), #1883, #2379, #2380.
+
+[opus 5] cl-census, 2026-11-30 (#2392 cold review on the rebased slice, ab8219823..66c17d24 and its follow-ups): the design text above still describes the namespace pass, which was dropped (slice 8); it is rewritten at the Resolution. Changes since, all on the unit-proof slice:
+- No removal route runs `git worktree prune` any more (F2 on every route): the file-by-file validate route retires exactly this checkout's registrations in every registering repository (the admin directory whose gitdir names its fenced or recorded path, moved out of `.git/worktrees/` and deleted after re-checking the path). The subvolume route and recovery keep and report (D3); branches stay branch-pending (C10, #2406).
+- The slot-state home is retired by identity on every route (F1 on the default route): checks and an identity-checked rename under the locks, a descriptor-relative deletion on one mount after them.
+- Recover refuses `checkout-not-proven-deleted` while the slot's storage (a worktrees-image bind record, a per-slot image) may hide a missing checkout.
+- The kill step refuses `slice-has-child-slices` (new result name) when the slot's slice nests other slices.
+- REMAINING repository-wide prune, not a removal route: `wrkslots reap-stray-worktrees` (both editions: Python `_cmd_reap_stray_worktrees`, Rust `reap_strays.rs`) still runs `git worktree prune --expire now` in each source repository, behind its own guard (dry run by default; `--apply` refuses live or unpushed work and preserves a rescue ref first). It can drop an unlocked registration whose path is unavailable at that moment. Follow-up: give it the same exact retirement (a new issue, to be numbered by coordb).
