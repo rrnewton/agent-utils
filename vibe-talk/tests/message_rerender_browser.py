@@ -77,15 +77,7 @@ def walk(playwright: Playwright, web_root: Path, shots: Path, width: int, height
             page.on("pageerror", lambda e: errors.append(str(e)))
             desk = Desk(page, shots, f"rerender-{width}", width, height)
             page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
-            page.fill("#api-token", TOKEN)
-            page.click("#save-token")
-            try:
-                page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                    page.click("#welcome-start")
-            except Exception:
-                pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-            page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+            browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
             # `#1781`: sign-in lands on the channel already.
             desk.wait_for(
                 "() => document.querySelectorAll('.md li').length === 2",

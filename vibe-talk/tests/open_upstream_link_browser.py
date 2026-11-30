@@ -180,15 +180,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             reader = Reader(Desk(page, args.screenshots, label, width, height), context.new_cdp_session(page))
             reader.origin = origin
             page.goto(f"{origin}/", wait_until="load")
-            page.fill("#api-token", TOKEN)
-            page.click("#save-token")
-            try:
-                page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                    page.click("#welcome-start")
-            except Exception:
-                pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-            page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+            browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
             # `#1781`: sign-in lands on the channel, open in All.
             reader.desk.wait_for("() => document.querySelectorAll('#discord-log > li[data-id]').length === 24",
                                  "the channel did not open in All")
@@ -469,15 +461,7 @@ def deep_walk(chromium: BrowserType, args: argparse.Namespace, label: str, width
             def open_at(origin: str, query: str) -> None:
                 page.goto(f"{origin}/?{query}", wait_until="load")
                 if page.locator("#api-token").is_visible():
-                    page.fill("#api-token", TOKEN)
-                    page.click("#save-token")
-                    try:
-                        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                            page.click("#welcome-start")
-                    except Exception:
-                        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-                    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+                    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
                 if page.evaluate("() => document.getElementById('pane-discord').hidden"):
                     page.click("#view-switch")
                 desk.settled()
@@ -518,15 +502,7 @@ def deep_walk(chromium: BrowserType, args: argparse.Namespace, label: str, width
             page2.on("pageerror", lambda error: errors.append(str(error)))
             page2.goto(f"{other}/?{DEEP_QUERY}", wait_until="load")
             if page2.locator("#api-token").is_visible():
-                page2.fill("#api-token", TOKEN)
-                page2.click("#save-token")
-                try:
-                    page2.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                    if page2.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                        page2.click("#welcome-start")
-                except Exception:
-                    pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-                page2.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+                browser_waits.sign_in(page2, TOKEN, browser_waits.SetupWatch(page2), ready="#search-toggle")
             if page2.evaluate("() => document.getElementById('pane-discord').hidden"):
                 page2.click("#view-switch")
             page2.wait_for_function(

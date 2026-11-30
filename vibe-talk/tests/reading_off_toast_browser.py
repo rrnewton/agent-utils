@@ -128,16 +128,7 @@ def walk(pw: object, args: argparse.Namespace, work: Path, label: str, width: in
             page = context.pages[0] if context.pages else context.new_page()
             page.add_init_script(DEVICE_VOICE)
             page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
-            page.fill("#api-token", TOKEN)
-            page.click("#save-token")
-            try:
-                page.wait_for_function("() => !document.getElementById('screen-welcome').hidden "
-                                       "|| !document.getElementById('screen-main').hidden", timeout=10_000)
-                if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                    page.click("#welcome-start")
-            except Exception:
-                pass
-            page.wait_for_selector("#read-aloud", state="visible", timeout=int(WAIT_S * 1000))
+            browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#read-aloud")
             until(page, "() => document.querySelectorAll('#discord-log > li[data-id]').length >= 8",
                   f"{label}: the channel was not drawn")
             # Read on, then Read off: the read stopped, and the page says "reading mode off."

@@ -79,22 +79,14 @@ def arguments() -> argparse.Namespace:
 
 def open_channel(page: Page, url: str, *, stacked: bool = True) -> None:
     page.goto(url, wait_until="load")
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     page.click("#view-switch")
     # The switcher's cards float over the dock until one is picked; picking Channel both
     # lands on the channel view and puts the cards away, as a reader's tap does.
-    page.wait_for_selector("#view-cards", state="visible", timeout=10_000)
+    page.wait_for_selector("#view-cards", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.click("#view-cards >> text=Channel")
     # On a desk the reading pane hides Sound itself, so there only the selector is awaited.
-    page.wait_for_function(VISIBLE_JS if stacked else AUDIO_JS, timeout=10_000)
+    page.wait_for_function(VISIBLE_JS if stacked else AUDIO_JS, timeout=browser_waits.HANG_BACKSTOP_MS)
 
 
 def assert_stacked(page: Page, where: str) -> None:

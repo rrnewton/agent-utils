@@ -121,19 +121,11 @@ def main() -> int:
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(url, wait_until="load")
-            page.fill("#api-token", TOKEN)
-            page.click("#save-token")
-            try:
-                page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                    page.click("#welcome-start")
-            except Exception:
-                pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-            page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+            browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
             # `#1781`: sign-in lands on the channel already.
             page.wait_for_function(
                 "() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
-                timeout=10_000)
+                timeout=browser_waits.HANG_BACKSTOP_MS)
 
             # The long message, folded as it arrives: bring it on screen and open it with a
             # tap on the card, as a reader does.

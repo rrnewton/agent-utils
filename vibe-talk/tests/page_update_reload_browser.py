@@ -94,13 +94,8 @@ def assert_bar(page: Page, label: str, pane: bool) -> None:
 def walk(page: Page, base: str, label: str, doc_key: str) -> None:
     page.goto(base + "/", wait_until="load")
     # `#1781`: a token-seeded first run meets the Welcome; dismiss it, then to the call view.
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass
-    page.wait_for_selector("#screen-main:not([hidden])", timeout=20_000)
+    browser_waits.enter_main(page, browser_waits.SetupWatch(page))
+    page.wait_for_selector("#screen-main:not([hidden])", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.click("#view-switch")
     page.click("#view-switch")
     page.wait_for_selector("#pane-voice:not([hidden])", timeout=20_000)
@@ -119,7 +114,7 @@ def walk(page: Page, base: str, label: str, doc_key: str) -> None:
     assert_bar(page, f"{label} channel after the chip reload", pane=True)
     # The Documents list: a bar, but no control pane.
     page.goto(base + "/?v=docs", wait_until="load")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     assert_bar(page, f"{label} documents list", pane=False)
     # Open the reader and reload at its deep link: the reader reopens
     # with no read standing, and its transport stands with it (`#1515`).

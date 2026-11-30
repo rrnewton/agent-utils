@@ -41,6 +41,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import browser_waits
 import offline_cache_browser as fixture
 from offline_cache_browser import Json
 from threads_unpack_browser import ParityApi, UnpackApi, open_page, unpack_all
@@ -178,15 +179,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
     page = desk.page
     # Summaries on in All with the owner's row on screen, where the page asks about it, then the
     # thread list: an unpacked row shows the summary state its message already has.
-    page.fill("#api-token", fixture.TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, fixture.TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     # `#1781`: sign-in lands on the channel, open in All.
     desk.wait_for("() => document.querySelectorAll('#discord-log > li[data-id]').length === 24", "the channel did not open in All")
     page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{WIDE_ROW}\"]').scrollIntoView({{block: 'center'}})")
@@ -264,15 +257,7 @@ def toggle_walk(chromium: BrowserType, args: argparse.Namespace, label: str, wid
     api = SummaryApi()
     desk, errors = open_page(chromium, args, label, width, height, scheme, touch, api)
     page = desk.page
-    page.fill("#api-token", fixture.TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, fixture.TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     # `#1781`: sign-in lands on the channel, open in All.
     desk.wait_for("() => document.querySelectorAll('#discord-log > li[data-id]').length === 24", "the channel did not open in All")
     desk.settled()
