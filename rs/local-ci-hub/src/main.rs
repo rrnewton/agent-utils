@@ -1696,19 +1696,48 @@ fn run_start(
                 // EOF) with a generous backstop only, so a
                 // wedged supervisor cannot hold the admission
                 // locks — and this caller — forever.
-                let confirmed = read_ready_line(&ready_read, std::time::Duration::from_secs(600))
-                    .as_deref()
-                    == Some("ready\n");
-                if confirmed {
-                    let report = admitted.started_report();
-                    admitted.release_to_supervisor();
-                    print_run_report(report);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                match admitted.fail("supervisor-spawn-failed") {
-                    Ok(report) => print_run_report(report),
-                    Err(error) => fail(error),
+                match poll_ready_line(&ready_read, std::time::Duration::from_secs(600)) {
+                    ReadyPoll::Ready => {
+                        let report = admitted.started_report();
+                        admitted.release_to_supervisor();
+                        print_run_report(report);
+                    }
+                    ReadyPoll::Eof => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        match admitted.fail("supervisor-spawn-failed") {
+                            Ok(report) => print_run_report(report),
+                            Err(error) => fail(error),
+                        }
+                    }
+                    ReadyPoll::Timeout => {
+                        // The supervisor is wedged before ready.
+                        // Kill its whole session (it setsid'd, so
+                        // its pid is the group), reap, then drain
+                        // the pipe: a ready written as the
+                        // deadline fired means it believed itself
+                        // confirmed and may have materialized, so
+                        // cleanup stays pending for sweep's
+                        // proofs instead of done.
+                        let pid = child.id() as libc::pid_t;
+                        // SAFETY: kill on the session group our
+                        // own spawn created.
+                        unsafe { libc::kill(-pid, libc::SIGKILL) };
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if poll_ready_line(&ready_read, std::time::Duration::from_secs(5))
+                            == ReadyPoll::Ready
+                        {
+                            match admitted.fail_pending("supervisor-spawn-failed") {
+                                Ok(report) => print_run_report(report),
+                                Err(error) => fail(error),
+                            }
+                        }
+                        match admitted.fail("supervisor-spawn-failed") {
+                            Ok(report) => print_run_report(report),
+                            Err(error) => fail(error),
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -1788,6 +1817,19 @@ fn forwarded_global_args(cli: &Cli) -> Vec<std::ffi::OsString> {
 /// output gets EOF when `run start` exits, never a hang on
 /// the supervisor. `LOCAL_CI_HUB_SUPERVISOR_EXE` overrides
 /// the supervisor binary (an internal test seam).
+/// The supervisor binary: this executable. The
+/// `LOCAL_CI_HUB_SUPERVISOR_EXE` override is honored only in
+/// `test-supervisor-exe` builds (test builds enable it via a
+/// dev-dependency); a production build execs itself no
+/// matter what the inherited environment says.
+fn supervisor_exe() -> Result<PathBuf, String> {
+    #[cfg(feature = "test-supervisor-exe")]
+    if let Some(path) = std::env::var_os(local_ci_hub::run_engine::SUPERVISOR_EXE_ENV) {
+        return Ok(PathBuf::from(path));
+    }
+    std::env::current_exe().map_err(|e| format!("supervisor spawn: {e}"))
+}
+
 fn spawn_supervisor(
     cli: &Cli,
     admitted: &local_ci_hub::run_engine::AdmittedRun,
@@ -1813,12 +1855,10 @@ fn spawn_supervisor(
     let log_err = log_file
         .try_clone()
         .map_err(|e| format!("supervisor log: {e}"))?;
-    let exe = match std::env::var_os("LOCAL_CI_HUB_SUPERVISOR_EXE") {
-        Some(path) => PathBuf::from(path),
-        None => std::env::current_exe().map_err(|e| format!("supervisor spawn: {e}"))?,
-    };
+    let exe = supervisor_exe()?;
     let mut command = std::process::Command::new(exe);
     local_ci_hub::store::clear_git_env(&mut command);
+    command.env_remove(local_ci_hub::run_engine::SUPERVISOR_EXE_ENV);
     command
         .args(forwarded_global_args(cli))
         .args([
@@ -1893,31 +1933,42 @@ fn spawn_supervisor(
 /// only — the wake condition is always pipe data or EOF,
 /// never the clock — so a wedged supervisor cannot hold the
 /// admission locks (and its caller) forever.
-fn read_ready_line(ready_read: &std::fs::File, timeout: std::time::Duration) -> Option<String> {
+/// What a ready-pipe poll concluded.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadyPoll {
+    /// The supervisor confirmed.
+    Ready,
+    /// The pipe hit EOF: the supervisor died unconfirmed.
+    Eof,
+    /// The backstop fired with nothing read.
+    Timeout,
+}
+
+fn poll_ready_line(ready_read: &std::fs::File, timeout: std::time::Duration) -> ReadyPoll {
     use std::io::Read;
     use std::os::unix::io::AsRawFd;
     let fd = ready_read.as_raw_fd();
     // SAFETY: fcntl flag toggle on our own pipe read end.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return None;
+        return ReadyPoll::Eof;
     }
     let deadline = std::time::Instant::now() + timeout;
     let mut received: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 64];
     loop {
         match (&*ready_read).read(&mut chunk) {
-            Ok(0) => return None,
+            Ok(0) => return ReadyPoll::Eof,
             Ok(n) => {
                 received.extend_from_slice(&chunk[..n]);
-                if received.contains(&b'\n') {
-                    return String::from_utf8(received).ok();
+                if received.windows(6).any(|window| window == b"ready\n") {
+                    return ReadyPoll::Ready;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    return None;
+                    return ReadyPoll::Timeout;
                 }
                 let remaining_ms = (deadline - now).as_millis().min(100) as libc::c_int;
                 let mut pollfd = libc::pollfd {
@@ -1930,10 +1981,10 @@ fn read_ready_line(ready_read: &std::fs::File, timeout: std::time::Duration) -> 
                 if ready < 0
                     && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
                 {
-                    return None;
+                    return ReadyPoll::Eof;
                 }
             }
-            Err(_) => return None,
+            Err(_) => return ReadyPoll::Eof,
         }
     }
 }
@@ -1957,6 +2008,13 @@ fn run_supervise(cli: &Cli, run_id: &str, source_repo: &Option<PathBuf>) -> ! {
     };
     let life_fd = env_fd(local_ci_hub::run_engine::SUPERVISOR_LIFE_FD_ENV);
     let ready_fd = env_fd(local_ci_hub::run_engine::SUPERVISOR_READY_FD_ENV);
+    // Strip the fd numbers (and any supervisor-exe override)
+    // from this process's environment before anything is
+    // spawned from here, so no engine child inherits them.
+    // This runs before any thread but the main one exists.
+    std::env::remove_var(local_ci_hub::run_engine::SUPERVISOR_LIFE_FD_ENV);
+    std::env::remove_var(local_ci_hub::run_engine::SUPERVISOR_READY_FD_ENV);
+    std::env::remove_var(local_ci_hub::run_engine::SUPERVISOR_EXE_ENV);
     let (deployment, project) = match load_configs(cli) {
         Ok(pair) => pair,
         Err(error) => fail(error),
@@ -2519,34 +2577,29 @@ mod tests {
     }
 
     #[test]
-    fn read_ready_line_reads_ready_and_eof() {
+    fn poll_ready_line_reads_ready_and_eof() {
         use std::io::Write;
         let (read, mut write) = ready_pipe();
         write.write_all(b"ready\n").expect("ready writes");
         assert_eq!(
-            read_ready_line(&read, std::time::Duration::from_secs(5)).as_deref(),
-            Some("ready\n")
+            poll_ready_line(&read, std::time::Duration::from_secs(5)),
+            ReadyPoll::Ready
         );
         let (read, write) = ready_pipe();
         drop(write);
         assert_eq!(
-            read_ready_line(&read, std::time::Duration::from_secs(5)),
-            None,
+            poll_ready_line(&read, std::time::Duration::from_secs(5)),
+            ReadyPoll::Eof,
             "EOF before ready is no confirmation"
         );
     }
 
     #[test]
-    fn read_ready_line_backstop_fires_without_a_writer() {
+    fn poll_ready_line_backstop_fires_without_a_writer() {
         let (read, _write) = ready_pipe();
-        let started = std::time::Instant::now();
         assert_eq!(
-            read_ready_line(&read, std::time::Duration::from_millis(50)),
-            None
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "backstop must be a backstop, not a hang"
+            poll_ready_line(&read, std::time::Duration::from_millis(50)),
+            ReadyPoll::Timeout
         );
     }
 }

@@ -9,6 +9,15 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Test-only seam: let e2e tests point detached start at a
+# stand-in supervisor binary. Never enabled outside test
+# builds (the dev-dependency below is what turns it on).
+test-supervisor-exe = []
+
+[dev-dependencies]
+local-ci-hub = { path = ".", features = ["test-supervisor-exe"] }
+
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

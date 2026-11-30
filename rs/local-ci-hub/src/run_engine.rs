@@ -69,6 +69,12 @@ pub const SUPERVISOR_LIFE_FD: i32 = 100;
 /// Fixed fd the supervisor inherits the ready pipe on.
 pub const SUPERVISOR_READY_FD: i32 = 101;
 
+/// Environment naming a supervisor binary override. Honored
+/// only in builds with the `test-supervisor-exe` feature
+/// (test builds); stripped from the supervisor's and the
+/// validator's environment either way.
+pub const SUPERVISOR_EXE_ENV: &str = "LOCAL_CI_HUB_SUPERVISOR_EXE";
+
 /// One synchronous run request.
 #[derive(Clone, Debug)]
 pub struct RunRequest {
@@ -201,6 +207,23 @@ impl AdmittedRun {
             RunState::CouldNotRun,
             reason,
             None,
+            log,
+        )
+    }
+
+    /// Terminal could-not-run that keeps cleanup pending for
+    /// sweep: the supervisor confirmed (racing the parent's
+    /// backstop kill) and may have materialized, so only
+    /// sweep's proofs may delete what it left.
+    pub fn fail_pending(mut self, reason: &str) -> Result<RunReport, String> {
+        self.handle.cleanup = CleanupState::Pending;
+        let log = self.log.clone();
+        no_row_finish(
+            &self.layout,
+            &mut self.handle,
+            RunState::CouldNotRun,
+            reason,
+            Some(self.checkout.clone()),
             log,
         )
     }
@@ -2913,7 +2936,7 @@ pub fn execute(
 ) -> Result<RunReport, String> {
     match admit(project, request)? {
         AdmitOutcome::Finished(report) => Ok(report),
-        AdmitOutcome::Admitted(admitted) => supervise_admitted(project, *admitted, append),
+        AdmitOutcome::Admitted(admitted) => supervise_admitted(project, *admitted, append, false),
     }
 }
 
@@ -2973,16 +2996,23 @@ pub fn supervise_detached(
     ready_fd_raw: i32,
     append: &mut dyn FnMut(&RawEvent) -> Result<(), String>,
 ) -> Result<RunReport, String> {
-    use std::os::unix::io::FromRawFd;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
     // FIRST, before any child can be spawned: the inherited
     // fds arrived with close-on-exec cleared (dup2); restore
     // it so nothing this process ever execs inherits the life
-    // lock, and drop the fd numbers from the environment any
-    // child would see.
+    // lock. (The fd-number environment is stripped by the
+    // supervisor's own entry point, not here, so this
+    // function stays free of process-global mutation and is
+    // safe to call from a multi-threaded test binary.)
     set_fd_cloexec(life_fd_raw)?;
     set_fd_cloexec(ready_fd_raw)?;
-    std::env::remove_var(SUPERVISOR_LIFE_FD_ENV);
-    std::env::remove_var(SUPERVISOR_READY_FD_ENV);
+    // Own both inherited fds from here on: every early
+    // refusal below closes them instead of leaking the raw
+    // numbers for the life of the process.
+    // SAFETY: the parent spawned this process with exactly
+    // these inherited fds.
+    let life_owned = unsafe { OwnedFd::from_raw_fd(life_fd_raw) };
+    let ready_owned = unsafe { OwnedFd::from_raw_fd(ready_fd_raw) };
     reset_sigchld();
     // Belt to the parent's pre_exec ignore: a detached
     // supervisor must never die with its caller's terminal.
@@ -3010,9 +3040,7 @@ pub fn supervise_detached(
     }
     let mut sidecar = read_sidecar(&layout, run_id)
         .ok_or_else(|| format!("run {run_id} has no readable sidecar"))?;
-    // SAFETY: the parent spawned this process with exactly
-    // this inherited fd for the life lock.
-    let life_file = unsafe { File::from_raw_fd(life_fd_raw) };
+    let life_file = File::from(life_owned);
     verify_life_fd(&layout, run_id, &life_file)?;
     let identity = supervisor_identity()
         .ok_or_else(|| format!("run {run_id} supervisor identity unproven"))?;
@@ -3055,16 +3083,14 @@ pub fn supervise_detached(
         life_file,
     };
     let ready_result = {
-        // SAFETY: the parent spawned this process with exactly
-        // this inherited fd for the ready pipe.
-        let mut ready = unsafe { File::from_raw_fd(ready_fd_raw) };
+        let mut ready = File::from(ready_owned);
         ready.write_all(b"ready\n").and_then(|()| ready.flush())
     };
     if let Err(error) = ready_result {
         let _ = admitted.fail("supervisor-spawn-failed");
         return Err(format!("supervisor ready handshake: {error}"));
     }
-    supervise_admitted(project, admitted, append)
+    supervise_admitted(project, admitted, append, true)
 }
 
 /// Admission half of a run: claim the run id, fetch and prove
@@ -3409,6 +3435,7 @@ fn supervise_admitted(
     project: &ProjectConfig,
     admitted: AdmittedRun,
     append: &mut dyn FnMut(&RawEvent) -> Result<(), String>,
+    detached: bool,
 ) -> Result<RunReport, String> {
     use std::os::unix::process::CommandExt;
     reset_sigchld();
@@ -3610,10 +3637,21 @@ fn supervise_admitted(
         unsafe {
             command.pre_exec(move || {
                 libc::fcntl(life_fd, libc::F_SETFD, 0);
-                // The supervisor ignores SIGHUP and an ignored
-                // disposition survives exec; the validator gets
-                // the default back, as on the synchronous path.
-                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                if detached {
+                    // The supervisor ignores SIGHUP and an
+                    // ignored disposition survives exec; the
+                    // detached validator gets the default back.
+                    // The synchronous path never touches it: an
+                    // inherited SIG_IGN (nohup) stays ignored
+                    // there, exactly as install_signal_guard
+                    // promises. sigaction, not signal().
+                    // SAFETY: zeroed is a valid empty action;
+                    // only the disposition is replaced.
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = libc::SIG_DFL;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut());
+                }
                 Ok(())
             });
         }
@@ -4746,6 +4784,24 @@ mod tests {
                 .spawn()
                 .expect("sleeper spawns"),
         );
+        // Wait until the child has actually exec'd sleep:
+        // before exec its fd table still mirrors this
+        // process, cloexec fds included.
+        let comm_path = format!("/proc/{}/comm", child.0.id());
+        let backstop = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if std::fs::read_to_string(&comm_path)
+                .map(|comm| comm.trim() == "sleep")
+                .unwrap_or(false)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < backstop,
+                "spawned child never exec'd sleep"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let fd_dir = format!("/proc/{}/fd", child.0.id());
         let canonical = lock_path.canonicalize().expect("canonical lock");
         let holds = std::fs::read_dir(&fd_dir)
@@ -4858,15 +4914,140 @@ mod tests {
         let err = supervise_detached(&project, run_id, &base, life_dup, pipe2_fds[1], &mut append)
             .expect_err("incomplete sidecar refuses");
         assert!(err.contains("sidecar is incomplete"), "{err}");
-        // The ready pipe saw no ready byte (the write end the
-        // call owned is closed by now on both paths; close
-        // ours and read EOF).
+        // The ready pipe saw no ready byte. Both write ends
+        // were owned (and closed) by the calls above; only
+        // our read ends remain to close.
         unsafe {
-            libc::close(pipe_fds[1]);
             libc::close(pipe_fds[0]);
             libc::close(pipe2_fds[0]);
         }
         drop(life);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn supervise_detached_children_do_not_inherit_the_life_lock() {
+        // The real supervisor path: admit in this process,
+        // hand the life fd (CLOEXEC cleared, as the parent's
+        // dup2 left it) to supervise_detached, and prove a
+        // child the supervisor spawns — here the append
+        // closure's sleeper, standing in for any git or
+        // connector child — does not inherit the lock fd.
+        use std::io::Read;
+        use std::os::unix::io::FromRawFd;
+        struct KillOnDrop(Option<std::process::Child>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(child) = &mut self.0 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("supchild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let source = base.join("source");
+        std::fs::create_dir_all(&source).expect("source dir");
+        git(&source, &["init", "-q", "-b", "main", "."], false).expect("source init");
+        std::fs::write(source.join("code.txt"), "v1\n").expect("code");
+        git(&source, &["add", "-A"], false).expect("add");
+        git(
+            &source,
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "commit",
+                "-qm",
+                "one",
+            ],
+            false,
+        )
+        .expect("commit");
+        let target = git(&source, &["rev-parse", "HEAD"], false).expect("target");
+        let script = base.join("validate.sh");
+        std::fs::write(
+            &script,
+            "printf '%s' '{\"executed_tests\":1,\"passed_tests\":1,\"filtered_tests\":0,\"failures\":0}' > \"$LOCAL_CI_HUB_RESULT_FILE\"\n",
+        )
+        .expect("validate script");
+        let mut project = ProjectConfig::defaults(&source);
+        project.state_dir = base.join("state");
+        project.validate_command = vec!["sh".to_owned(), script.display().to_string()];
+        let request = RunRequest {
+            source_repo: source.clone(),
+            commit: target.clone(),
+            run_id: Some("run-supchild".to_owned()),
+            cell: String::new(),
+            fetch_floor: Some(false),
+        };
+        let admitted = match admit(&project, &request).expect("admit") {
+            AdmitOutcome::Admitted(admitted) => admitted,
+            AdmitOutcome::Finished(report) => {
+                panic!("admission finished instead: {}", report.reason)
+            }
+        };
+        // Simulate the parent's dup2 arrival state on a dup
+        // of the held life fd, then hand that dup over.
+        // SAFETY: dup of our own open fd.
+        let life_dup = unsafe { libc::fcntl(admitted.life_fd_raw(), libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(life_dup >= 0);
+        // SAFETY: flag toggle on the dup we just made.
+        assert_eq!(unsafe { libc::fcntl(life_dup, libc::F_SETFD, 0) }, 0);
+        let mut pipe_fds = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: both pipe ends are fresh and owned here.
+        let mut ready_read = unsafe { File::from_raw_fd(pipe_fds[0]) };
+        let lock_canonical = life_lock_path(&admitted.layout.engine, "run-supchild")
+            .canonicalize()
+            .expect("canonical lock");
+        let mut append = |_event: &RawEvent| -> Result<(), String> {
+            let sleeper = KillOnDrop(Some(
+                Command::new("sleep")
+                    .arg("3600")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("sleeper spawns"),
+            ));
+            let fd_dir = format!("/proc/{}/fd", sleeper.0.as_ref().expect("sleeper").id());
+            let holds = std::fs::read_dir(&fd_dir)
+                .expect("sleeper fd dir")
+                .filter_map(|entry| entry.ok())
+                .any(|entry| {
+                    std::fs::read_link(entry.path())
+                        .map(|target| target == lock_canonical)
+                        .unwrap_or(false)
+                });
+            assert!(
+                !holds,
+                "a supervisor-spawned child inherited the life lock fd"
+            );
+            Ok(())
+        };
+        let report = supervise_detached(
+            &project,
+            "run-supchild",
+            &source,
+            life_dup,
+            pipe_fds[1],
+            &mut append,
+        )
+        .expect("supervise detached");
+        assert_eq!(report.state, "passed", "{report:?}");
+        let mut ready_text = String::new();
+        ready_read
+            .read_to_string(&mut ready_text)
+            .expect("ready reads");
+        assert_eq!(ready_text, "ready\n");
+        admitted.release_to_supervisor();
         let _ = std::fs::remove_dir_all(&base);
     }
 

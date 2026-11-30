@@ -805,6 +805,7 @@ dependencies = [
  "clap",
  "fs2",
  "libc",
+ "local-ci-hub",
  "rusqlite",
  "schemars",
  "serde",
