@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -306,3 +307,111 @@ def test_lifecycle_answers_match_with_and_without_a_snapshot(
     with cli._event_memo_scope():
         after = cli._states_from_events(config, config.machine)
     assert after == _cold_fold(config)
+
+
+def test_snapshot_round_trips_holds_pending_and_releases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Companion folds served from a snapshot equal their cold folds."""
+
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    _project, config = _project_with_events(tmp_path, count=6)
+    writer = cli._event_writer(config, "testhost")
+    writer.append("slot-held", {"slot": "bench", "reason": "kept"})
+    writer.append(
+        cli.OWNER_RELEASE_EVENT,
+        {"slot": "bench", "generation": 1},
+    )
+    writer.append(
+        "operation-progress-recorded",
+        {
+            "slot": "bench",
+            "operation": "heartbeat",
+            "journal": {"schema": 1, "kind": "heartbeat", "slot": "bench", "generation": 1},
+        },
+    )
+    # Complete the operation so the write gate opens, then hold again so
+    # every companion fold carries state worth round-tripping.
+    writer.append(
+        "operation-completed", {"slot": "bench", "operation": "heartbeat"}
+    )
+    writer.append("slot-held", {"slot": "bench", "reason": "kept"})
+    with cli._event_memo_scope():
+        cli._bound_event_retention()
+        with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
+            cli._states_from_events(config, config.machine)
+            for spec in cli._COMPANION_FOLDS:
+                cli._resumable_event_fold(config, config.machine, spec)
+    # The pending journal above completed, so no snapshot yet: reopen one.
+    writer.append(
+        "operation-progress-recorded",
+        {
+            "slot": "bench",
+            "operation": "heartbeat",
+            "journal": {"schema": 1, "kind": "heartbeat", "slot": "bench", "generation": 1},
+        },
+    )
+    writer.append(
+        "operation-completed", {"slot": "bench", "operation": "heartbeat"}
+    )
+    _locked_fold(config)
+    assert _snapshot_path(config).exists()
+    served: dict[str, object] = {}
+    with cli._event_memo_scope():
+        assert cli._load_event_snapshot(config, config.machine) is not None
+        for spec in cli._COMPANION_FOLDS:
+            state, _total = cli._resumable_event_fold(config, config.machine, spec)
+            served[str(spec.name)] = state
+    _snapshot_path(config).unlink()
+    cold: dict[str, object] = {}
+    with cli._event_memo_scope():
+        for spec in cli._COMPANION_FOLDS:
+            state, _total = cli._resumable_event_fold(config, config.machine, spec)
+            cold[str(spec.name)] = state
+    assert served["holds"] == cold["holds"] and served["holds"]
+    assert served["owner-release-events"] == cold["owner-release-events"]
+    assert served["owner-release-events"]
+    assert served["pending-operations"] == cold["pending-operations"]
+
+
+def test_snapshot_not_written_when_a_companion_fold_is_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A snapshot with a missing companion would serve it as empty.
+
+    In one command: read pending (the streamed pass folds every
+    companion), append, then read only pending again - holds and
+    releases still end at the old tip. A list-form state read under the
+    lock must then not freeze a snapshot at the new tip.
+    """
+
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    later = cli._EVENT_MEMO_STABLE_NS * 10
+    monkeypatch.setattr(cli, "_event_memo_clock_ns", lambda: time.time_ns() + later)
+    _project, config = _project_with_events(tmp_path, count=6)
+    writer = cli._event_writer(config, "testhost")
+    with cli._event_memo_scope() as memo:
+        cli._bound_event_retention()
+        cli._resumable_event_fold(config, config.machine, cli._PENDING_FOLD)
+        writer.append("slot-held", {"slot": "bench", "reason": "kept"})
+        writer.append("slot-hold-released", {"slot": "bench"})
+        cli._resumable_event_fold(config, config.machine, cli._PENDING_FOLD)
+        # The write under test is the list-form one; unbound the scope so
+        # the state read takes it, as a mutation command's read does.
+        memo.bytes_limit = None
+        memo.chain_limit = None
+        with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
+            cli._states_from_events(config, config.machine)
+    assert not _snapshot_path(config).exists()
+
+
+def test_snapshot_from_another_image_config_is_never_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The worktrees-image flag changes record refusals; it is digested."""
+
+    _project, config = _write_snapshot(tmp_path, monkeypatch)
+    other = dataclasses.replace(config, worktrees_image_state="enabled")
+    with cli._event_memo_scope():
+        cli._states_from_events(other, other.machine)
+    assert "wrkslots: event snapshot unusable (config)" in capsys.readouterr().err

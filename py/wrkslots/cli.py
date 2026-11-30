@@ -11292,12 +11292,14 @@ _SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
 _SNAPSHOT_MIN_TAIL = 1024
 
 
-def _snapshot_config_digest(config: Config) -> str:
+def _snapshot_config_digest(config: Config, machine: str) -> str:
     """Digest of the configuration fields the replay fold reads (#2567).
 
     The fold quarantines archive records and checks record paths against
     the configured layout, roots and landed ref, so a snapshot folded
-    under one configuration must never serve under another.
+    under one configuration must never serve under another. The machine
+    is the shard's, not the reader's, so one host may serve another
+    shard's snapshot when the rest of the configuration agrees.
     """
 
     return _event_digest(
@@ -11305,13 +11307,15 @@ def _snapshot_config_digest(config: Config) -> str:
             "root": str(config.root),
             "worktrees": str(config.worktrees),
             "control": str(config.control),
-            "machine": config.machine,
+            "machine": machine,
             "default_remote": config.default_remote,
             "default_landed_ref": config.default_landed_ref,
             "layout": config.layout,
-            "eden_mount_root": (
-                None if config.eden_mount_root is None else str(config.eden_mount_root)
+            "eden_mount_root": str(_eden_mount_root(config)),
+            "worktrees_image": (
+                None if config.worktrees_image is None else str(config.worktrees_image)
             ),
+            "worktrees_image_state": config.worktrees_image_state,
         }
     )
 
@@ -11559,7 +11563,7 @@ def _load_event_snapshot(
         raw = _as_mapping(
             json.loads(path.read_text(encoding="utf-8")), "event snapshot"
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, StateError):
         _warn_snapshot_unusable(machine, "corrupt")
         return None
     payload = {key: value for key, value in raw.items() if key != "sha256"}
@@ -11570,8 +11574,9 @@ def _load_event_snapshot(
     if type(schema_value) is not int or schema_value != _SNAPSHOT_SCHEMA:
         _warn_snapshot_unusable(machine, "schema")
         return None
-    if raw.get("config") != _snapshot_config_digest(config):
-        _warn_snapshot_unusable(machine, "config")
+    if raw.get("config") != _snapshot_config_digest(config, machine):
+        if machine == config.machine:
+            _warn_snapshot_unusable(machine, "config")
         return None
     if raw.get("machine") != machine:
         _warn_snapshot_unusable(machine, "machine")
@@ -11592,7 +11597,7 @@ def _load_event_snapshot(
             _warn_snapshot_unusable(machine, "stale")
             return None
         fold, companions = _snapshot_fold_from_obj(raw["fold"])
-    except (KeyError, StateError, TypeError, ValueError):
+    except (IndexError, KeyError, StateError, TypeError, ValueError):
         _warn_snapshot_unusable(machine, "corrupt")
         return None
     _recheck_replay_repositories(config, fold)
@@ -11616,10 +11621,10 @@ def _maybe_write_event_snapshot(
 ) -> None:
     """Freeze a just-verified fold for the next process (#2567).
 
-    Locked writers only, never while an operation journal is pending (a
-    half-recovered fold must not be frozen), and only once the tail past
-    the last snapshot is worth a rewrite. Advisory: any failure leaves
-    the old snapshot or none.
+    Writers holding the registry lock only, never while an operation
+    journal is pending (a half-recovered fold must not be frozen), and
+    only once the tail past the last snapshot is worth a rewrite.
+    Advisory: any failure leaves the old snapshot or none.
     """
 
     if machine != config.machine or not _holds_registry_lock(config.control):
@@ -11652,7 +11657,7 @@ def _write_event_snapshot(
             cached = folds.get((config, machine, spec.name))
             if cached is not None and cached[:2] == (count, tip):
                 states[str(spec.name)] = spec.copy(cached[2])
-    if "pending-operations" not in states:
+    if any(spec.name not in states for spec in _COMPANION_FOLDS):
         return
     pending = states["pending-operations"]
     if isinstance(pending, Mapping) and pending:
@@ -11672,7 +11677,7 @@ def _write_event_snapshot(
     payload: dict[str, object] = {
         "schema": _SNAPSHOT_SCHEMA,
         "machine": machine,
-        "config": _snapshot_config_digest(config),
+        "config": _snapshot_config_digest(config, machine),
         "count": count,
         "tip": tip,
         "identities": [
@@ -11688,11 +11693,6 @@ def _write_event_snapshot(
         if len(encoded) > _SNAPSHOT_MAX_BYTES:
             return
         _atomic_write_bytes(path, encoded)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
     except (OSError, Refusal, StateError, TypeError, ValueError):
         return
 
