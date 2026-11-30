@@ -939,6 +939,7 @@ async fn main() -> anyhow::Result<()> {
         page_freeze_days: Arc::new(vibe_talk::page_freeze::DayCounts::new()),
         pairing: Arc::new(vibe_talk::pairing::Pairing::new()),
         documents,
+        glossary_time_budget_ms: vibe_talk::glossary_query::RETRIEVAL_TIME_BUDGET_MS,
         headings: Arc::new(vibe_talk::heading::HeadingTags::new()),
         speech_tickets: Arc::new(vibe_talk::speech_tickets::SpeechTickets::new()),
         voice_tickets: Arc::new(vibe_talk::voice_tickets::VoiceTickets::new()),

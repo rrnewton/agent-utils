@@ -669,9 +669,12 @@ async fn every_lookup_outcome_is_logged_privately_and_the_switch_turns_it_off() 
 async fn a_long_selection_with_no_evidence_stays_inside_the_query_budget() {
     // `#2232`: an eight-word selection that matches nothing runs at most the
     // query budget of all-channel searches, and the not-found sentence names
-    // only searches that ran.
+    // only searches that ran. `#2599`: with no time budget in force, so the query
+    // budget is the only stop it can reach, however loaded the host (rule 346);
+    // the time budget has its own case below.
     let backend = backend_with(vec![message(1, "nothing relevant here")]);
-    let (state, summarizer, dir) = cached_state(backend, true).await;
+    let (mut state, summarizer, dir) = cached_state(backend, true).await;
+    state.glossary_time_budget_ms = u64::MAX;
     fill(&state).await;
     let app = vibe_talk::http::router(state);
     let (status, body) = post(
@@ -708,6 +711,38 @@ async fn a_long_selection_with_no_evidence_stays_inside_the_query_budget() {
         !reason.contains("\"sweep\""),
         "an unrun search is never named: {reason}"
     );
+}
+
+#[tokio::test]
+async fn a_spent_time_budget_stops_the_searches_and_says_so() {
+    // `#2599`: the time budget is the other stop. Spent before the first search
+    // (a budget of 0 ms), the lookup runs no search at all and says why; counted,
+    // not timed, so a loaded host cannot change the answer (rule 346).
+    let backend = backend_with(vec![message(1, "nothing relevant here")]);
+    let (mut state, summarizer, dir) = cached_state(backend, true).await;
+    state.glossary_time_budget_ms = 0;
+    fill(&state).await;
+    let app = vibe_talk::http::router(state);
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "Zorblat seven, the quuxing frobnitz manifold sweep check"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("not_found"), "{body}");
+    assert!(
+        summarizer.prompt_calls().is_empty(),
+        "no evidence, no model call"
+    );
+    let records = vibe_talk::glossary_lookup_log::read_records(dir.path());
+    let record = &records[0];
+    assert!(
+        record.queries.is_empty(),
+        "no search runs past a spent budget: {record:?}"
+    );
+    assert_eq!(record.stopped.as_deref(), Some("time_budget"), "{record:?}");
 }
 
 #[tokio::test]

@@ -230,6 +230,11 @@ pub struct AppState {
     /// The linked-document fold index and its bounded fetched cache.
     /// `#628 documents-index-server`; see [`crate::documents`].
     pub documents: Arc<crate::documents::Service>,
+    /// How long the WTF lookup's retrieval may search, in milliseconds:
+    /// [`crate::glossary_query::RETRIEVAL_TIME_BUDGET_MS`] in every deployment. A test sets it
+    /// so that a wall clock on a loaded host cannot decide which stop it reaches (`#2599
+    /// vibe-talk-glossary-time-budget-test`, owner rule 346).
+    pub glossary_time_budget_ms: u64,
 }
 
 fn added_channel_info(row: &AddedChannel, providers: &ChatRouter) -> ChannelInfo {

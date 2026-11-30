@@ -3623,7 +3623,7 @@ fn glossary_and_list(items: &[String]) -> String {
 /// twelve candidates in all. Searching stops early once enough strong
 /// candidates are held, and never runs more than
 /// [`crate::glossary_query::QUERY_BUDGET`] all-channel searches or past
-/// [`crate::glossary_query::RETRIEVAL_TIME_BUDGET_MS`]. Every search and
+/// the state's time budget ([`crate::glossary_query::RETRIEVAL_TIME_BUDGET_MS`]). Every search and
 /// candidate is recorded in `trace`.
 async fn glossary_retrieval(
     state: &AppState,
@@ -3752,7 +3752,7 @@ async fn glossary_retrieval(
             elapsed(started),
             0,
             gq::QUERY_BUDGET,
-            gq::RETRIEVAL_TIME_BUDGET_MS,
+            state.glossary_time_budget_ms,
         ) {
             trace.stopped = Some(stop.as_str().to_owned());
             break;
@@ -3793,7 +3793,7 @@ async fn glossary_retrieval(
                 elapsed(started),
                 strong,
                 gq::QUERY_BUDGET,
-                gq::RETRIEVAL_TIME_BUDGET_MS,
+                state.glossary_time_budget_ms,
             ) {
                 trace.stopped = Some(stop.as_str().to_owned());
                 break;
