@@ -9,7 +9,7 @@ labels:
 - tests
 - census
 created_at: 2026-11-28T15:30:00-05:00
-updated_at: 2026-11-28T15:30:00-05:00
+updated_at: 2026-11-30T16:25:00-05:00
 ---
 
 # Description
@@ -42,3 +42,13 @@ Filed by `cl-flaketriage` at the coordinator's request (2026-11-28; number pre-a
 Related:
 - #1107: the audit's unknown state after a census.
 - #2065: the hot-host census tests.
+
+2026-11-30, cl-flaketriage for coordb: observe-only, no fix without a cause.
+- Repro attempt on main (ab8219823): all 7 parameters of `test_audit_and_validation_removal_agree_on_one_tree`, 20 runs (140 cases), in the shard's own user and PID namespace (`unshare --user --map-root-user --pid --fork --mount-proc` plus `scripts/pid_namespace_init.py`), under nice. Every run passed, 76 to 87 s each, at load1 156 to 197. That never reached 237, so there is no hot-host claim.
+- Every retained gate red of this test:
+  - 1795890126740230136-2a0515e3 on c949532ed (`[core-worktree]`) and 1795894776097312074-bd122e61 on ee2fff80c (`[linked-worktree]`), both 2026-11-28: the two recorded above;
+  - 1795960370912799041-1f7ee6f5 on efac9ec0a (`[git-link]`, 2026-11-29). That was #2309's own gate, and f2e428ecb fixed it, so it is not evidence for this issue.
+  - None since 2026-11-29 9:33 AM ET.
+- Since ee2fff80c, nothing has changed the git stand-in, the wrkslots test conftest or this test, and f2e428ecb (#2309) is the only `cli.py` change to the nested-Git judging.
+- What a red means: the nested-Git judge turns every failure into a refusal (UNKNOWN). A DELETABLE row therefore means the audit's judgment of the verified cache never ran, returned early, found no such `.git` in the census, or ruled the repository disposable. Which one is not yet shown.
+- The diagnostic in 46101fc1e (gate queued) makes the next red name its branch: the first assert prints the row's cache fields and what `_judge_audited_nested_repositories` and `_judge_nested_git_repository` saw and did.
