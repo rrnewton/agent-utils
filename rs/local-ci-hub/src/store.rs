@@ -27,6 +27,8 @@ use std::process::{Command, Stdio};
 /// `url.<base>.insteadOf` rewrite that points a push — and the
 /// fetch meant to prove it — at a different remote altogether,
 /// and `GIT_SSH_COMMAND` could substitute the transport.
+/// `GIT_TEMPLATE_DIR` could seed a fresh clone's `.git` with
+/// caller-chosen config and hooks.
 pub fn clear_git_env(command: &mut Command) {
     for var in [
         "GIT_DIR",
@@ -50,6 +52,7 @@ pub fn clear_git_env(command: &mut Command) {
         "GIT_PROXY_COMMAND",
         "GIT_ALLOW_PROTOCOL",
         "GIT_GRAFT_FILE",
+        "GIT_TEMPLATE_DIR",
     ] {
         command.env_remove(var);
     }
@@ -2569,4 +2572,22 @@ fn decompress_bounded(compressed: &[u8], max_bytes: u64) -> Result<Vec<u8>> {
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_git_env_removes_template_dir() {
+        let mut command = Command::new("git");
+        command.env("GIT_TEMPLATE_DIR", "/caller-chosen-template");
+        clear_git_env(&mut command);
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key.to_str() == Some("GIT_TEMPLATE_DIR") && value.is_none()),
+            "GIT_TEMPLATE_DIR must be removed, not inherited"
+        );
+    }
 }

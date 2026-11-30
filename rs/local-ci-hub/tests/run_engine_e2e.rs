@@ -96,6 +96,7 @@ case "$TOY_MODE" in
     { echo "remotes:[$(git remote)]"; echo "remote-cfg:[$(git config --local --get-regexp '^(remote\.|url\..*insteadof|.*pushurl)' 2>/dev/null)]"; echo "gitdir-kind:$([ -d .git ] && echo dir || echo file)"; echo "alternates:[$(cat .git/objects/info/alternates 2>/dev/null)]"; } > "$state/poison-facts.txt"
     git update-ref refs/heads/main HEAD~1 2>/dev/null || true
     git update-ref refs/heads/poisoned HEAD 2>/dev/null || true
+    git config --local poison.marker yes 2>/dev/null || true
     git push origin HEAD:refs/heads/main 2>/dev/null || true
     exit 0 ;;
   noresult)
@@ -378,7 +379,15 @@ fn clone_validator_cannot_poison_source_refs_or_config() {
     assert!(facts.contains("remotes:[]"), "{facts}");
     assert!(facts.contains("remote-cfg:[]"), "{facts}");
     assert!(facts.contains("gitdir-kind:dir"), "{facts}");
-    assert!(facts.contains("/.git/objects"), "{facts}");
+    let expected_alternates = fx
+        .src
+        .canonicalize()
+        .expect("canonical source")
+        .join(".git/objects");
+    assert!(
+        facts.contains(&format!("alternates:[{}", expected_alternates.display())),
+        "{facts}"
+    );
     assert_eq!(
         git(&fx.src, &["rev-parse", "main"]),
         fx.c2,
@@ -438,6 +447,136 @@ fn relative_source_repo_materializes_a_clone() {
         !fx.state.join("run-checkouts/run-relsrc").exists(),
         "clone retired"
     );
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn clone_ignores_git_template_config() {
+    // A caller-chosen git template (GIT_TEMPLATE_DIR and
+    // init.templateDir in the caller's gitconfig) seeds the
+    // new .git with config — including a core.fsmonitor
+    // script that git would then run on checkout/status.
+    // The engine clears GIT_TEMPLATE_DIR and clones with an
+    // empty template, so the sentinel must never appear.
+    let fx = fixture("tpl");
+    let sentinel = fx.base.join("template-sentinel.txt");
+    let script = fx.base.join("fsmonitor.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho ran >> {}\n", sentinel.display()),
+    )
+    .expect("fsmonitor script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&script)
+            .expect("script meta")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod script");
+    }
+    let template = fx.base.join("template");
+    std::fs::create_dir_all(&template).expect("template dir");
+    std::fs::write(
+        template.join("config"),
+        format!("[core]\n\tfsmonitor = {}\n", script.display()),
+    )
+    .expect("template config");
+    let home = fx.base.join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    // A global core.hooksPath too: every in-clone git call
+    // (remote remove, checkout, proofs) must run hooks-disabled,
+    // so this reference-transaction hook must never fire.
+    let hook_sentinel = fx.base.join("hook-sentinel.txt");
+    let hooks = fx.base.join("hooks");
+    std::fs::create_dir_all(&hooks).expect("hooks dir");
+    let hook = hooks.join("reference-transaction");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\necho ran >> {}\n", hook_sentinel.display()),
+    )
+    .expect("hook script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&hook).expect("hook meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook, perms).expect("chmod hook");
+    }
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[init]\n\ttemplateDir = {}\n[core]\n\thooksPath = {}\n",
+            template.display(),
+            hooks.display()
+        ),
+    )
+    .expect("home gitconfig");
+    let home_text = home.display().to_string();
+    let template_text = template.display().to_string();
+    let out = hub_env(
+        &fx,
+        "pass",
+        &[
+            ("HOME", home_text.as_str()),
+            ("GIT_TEMPLATE_DIR", template_text.as_str()),
+        ],
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-tpl",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("\"row_written\":true"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!sentinel.exists(), "template fsmonitor ran during the run");
+    assert!(
+        !hook_sentinel.exists(),
+        "global reference-transaction hook ran during the run"
+    );
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn preexisting_checkout_path_is_never_deleted() {
+    // A leftover directory at the journaled checkout path is
+    // not this run's to delete: materialization refuses
+    // before cloning, cleanup stays pending for sweep, and
+    // the planted content is intact.
+    let fx = fixture("exists");
+    let checkout = fx.state.join("run-checkouts/run-exists");
+    std::fs::create_dir_all(&checkout).expect("preexisting checkout");
+    std::fs::write(checkout.join("keep.txt"), "not ours\n").expect("sentinel file");
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-exists",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("materialization-checkout-exists"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(checkout.join("keep.txt").exists(), "planted tree deleted");
+    assert!(handle_text(&fx, "run-exists").contains("\"pending\""));
+    assert!(shard_lines(&fx).is_empty(), "no row was appended");
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 

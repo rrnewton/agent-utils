@@ -153,6 +153,16 @@ fn git(repo: &Path, args: &[&str], lazy_fetch: bool) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// One git call inside a materialized clone. Every such call
+/// runs with hooks disabled: the clone's own config and the
+/// caller's global hooksPath must never execute during the
+/// engine's checkout, remote removal, or tree proofs.
+fn git_in_clone(checkout: &Path, args: &[&str]) -> Result<String, String> {
+    let mut full = vec!["-c", "core.hooksPath=/dev/null"];
+    full.extend_from_slice(args);
+    git(checkout, &full, false)
+}
+
 /// Whether `ancestor` is an ancestor of `descendant` (merge-base).
 fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
     let mut command = Command::new("git");
@@ -1609,6 +1619,10 @@ fn retire_journaled_checkout(
     if actual != expected {
         return RetireOutcome::Kept("checkout-path-mismatch".to_owned());
     }
+    // A missing sidecar (or kind) predates clone
+    // materialization, so it defaults to the linked kind; a
+    // clone tree under that default fails the linked proofs
+    // closed instead of deleting as a clone.
     let kind = sidecar
         .and_then(|s| s.get("materialization"))
         .and_then(|m| m.get("kind"))
@@ -1686,17 +1700,18 @@ fn retire_journaled_checkout(
             _ => return RetireOutcome::Kept("checkout-source-mismatch".to_owned()),
         }
     }
-    let source = Some(configured);
     if is_clone {
         return retire_clone_checkout(
             layout,
             handle,
             &checkout,
             &actual,
+            &configured,
             expected_root_identity,
             dry_run,
         );
     }
+    let source = Some(configured);
     // A gitless leftover is what an interrupted `worktree
     // remove` leaves behind: no .git entry at all, or a .git
     // file whose admin dir (or its backlink) is already gone.
@@ -1756,6 +1771,42 @@ fn retire_journaled_checkout(
     }
 }
 
+/// Whether a checkout directory is provably a `--shared`
+/// clone of the configured source: its recorded origin (still
+/// present between clone and checkout, removed after) resolves
+/// to the configured source, or its alternates borrow the
+/// source's object directory. Either proof binds the
+/// directory itself to this engine's materialization; the
+/// canonical journaled path alone does not.
+fn clone_borrow_proven(checkout: &Path, configured_source: &Path) -> bool {
+    let origin_ok = git_in_clone(
+        checkout,
+        &["config", "--local", "--get", "remote.origin.url"],
+    )
+    .ok()
+    .and_then(|url| Path::new(url.trim()).canonicalize().ok())
+    .as_deref()
+        == Some(configured_source);
+    if origin_ok {
+        return true;
+    }
+    let Some(objects) = git(
+        configured_source,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        false,
+    )
+    .ok()
+    .and_then(|common| PathBuf::from(common).join("objects").canonicalize().ok()) else {
+        return false;
+    };
+    read_regular_file_to_string(&checkout.join(".git/objects/info/alternates"), 64 * 1024)
+        .map(|text| {
+            text.lines()
+                .any(|line| Path::new(line.trim()).canonicalize().ok().as_ref() == Some(&objects))
+        })
+        .unwrap_or(false)
+}
+
 /// Retire one journaled clone-shared checkout for sweep,
 /// after the shared identity proofs in
 /// `retire_journaled_checkout`. A clone is never removed
@@ -1772,6 +1823,7 @@ fn retire_clone_checkout(
     handle: &RunHandle,
     checkout: &Path,
     actual: &Path,
+    configured_source: &Path,
     expected_root_identity: (u64, u64),
     dry_run: bool,
 ) -> RetireOutcome {
@@ -1779,10 +1831,9 @@ fn retire_clone_checkout(
     match std::fs::symlink_metadata(&marker) {
         Err(_) => {}
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-            if let Some(top) = git(
+            if let Some(top) = git_in_clone(
                 checkout,
                 &["rev-parse", "--path-format=absolute", "--show-toplevel"],
-                false,
             )
             .ok()
             .and_then(|top| PathBuf::from(top).canonicalize().ok())
@@ -1790,11 +1841,26 @@ fn retire_clone_checkout(
                 if top.as_path() != actual {
                     return RetireOutcome::Kept("checkout-toplevel-mismatch".to_owned());
                 }
-                match git(checkout, &["rev-parse", "HEAD^{commit}"], false) {
+                match git_in_clone(checkout, &["rev-parse", "HEAD^{commit}"]) {
                     Ok(head) if head == handle.commit => {}
-                    _ if handle.state == RunState::Materializing => {}
+                    // The materializing relaxation (crash
+                    // between clone and checkout) still has to
+                    // prove this directory is OUR clone of the
+                    // configured source — origin still in place
+                    // at that point, or alternates borrowing the
+                    // source's objects — never the path alone.
+                    _ if handle.state == RunState::Materializing
+                        && clone_borrow_proven(checkout, configured_source) => {}
+                    _ if handle.state == RunState::Materializing => {
+                        return RetireOutcome::Kept("checkout-clone-unproven".to_owned());
+                    }
                     _ => return RetireOutcome::Kept("checkout-commit-mismatch".to_owned()),
                 }
+            } else if !clone_borrow_proven(checkout, configured_source) {
+                // An unusable .git with no borrow proof is not
+                // identifiable as our clone; keep it for an
+                // operator instead of walking it.
+                return RetireOutcome::Kept("checkout-clone-unproven".to_owned());
             }
         }
         Ok(_) => return RetireOutcome::Kept("checkout-git-marker-unproven".to_owned()),
@@ -2957,20 +3023,41 @@ pub fn execute(
     // whose child is known dead is removed at once.
     let checkout_text = checkout.display().to_string();
     let repo_text = repo.display().to_string();
+    // The checkout path must be absent before cloning: clone
+    // refuses a non-empty destination, and the known-dead
+    // cleanup below may only ever delete a tree this run
+    // created. Anything already there is not ours to delete
+    // — finish could-not-run with cleanup pending and let
+    // sweep's proofs decide.
+    if std::fs::symlink_metadata(&checkout).is_ok() {
+        handle.cleanup = CleanupState::Pending;
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "materialization-checkout-exists",
+            Some(checkout),
+            log,
+        );
+    }
     // Clone with its own ref store: --shared only borrows the
     // source object store through alternates, so materializing
     // reads the source and never writes its refs or config.
-    // One detached checkout of the exact target, then origin
-    // is removed so the validator has no configured remote,
-    // push URL, or fetch path back into the source.
+    // The clone runs from run-checkouts (never inside the
+    // source), with an empty template so no caller-chosen
+    // config or hooks seed the new .git. Origin is removed
+    // before the detached checkout, so the validator has no
+    // configured remote, push URL, or fetch path back into
+    // the source at any point.
     let materialized = git(
-        repo,
+        &layout.checkouts,
         &[
             "-c",
             "core.hooksPath=/dev/null",
             "clone",
             "--shared",
             "--no-checkout",
+            "--template=",
             "--",
             &repo_text,
             &checkout_text,
@@ -2978,19 +3065,8 @@ pub fn execute(
         false,
     )
     .is_ok()
-        && git(
-            &checkout,
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "checkout",
-                "--detach",
-                &target,
-            ],
-            false,
-        )
-        .is_ok()
-        && git(&checkout, &["remote", "remove", "origin"], false).is_ok();
+        && git_in_clone(&checkout, &["remote", "remove", "origin"]).is_ok()
+        && git_in_clone(&checkout, &["checkout", "--detach", &target]).is_ok();
     if !materialized {
         handle.cleanup = retire_clone_known_dead(&layout, &run_id, &checkout);
         return no_row_finish(
@@ -3007,7 +3083,7 @@ pub fn execute(
     // hazard) here. Any skip-worktree entry still means the
     // materialized tree is partial: refuse it as unproven
     // rather than run in it.
-    let has_skip_worktree = git(&checkout, &["ls-files", "-v"], false)
+    let has_skip_worktree = git_in_clone(&checkout, &["ls-files", "-v"])
         .map(|listing| listing.lines().any(|line| line.starts_with('S')))
         .unwrap_or(true);
     if has_skip_worktree {
@@ -3021,11 +3097,10 @@ pub fn execute(
             log,
         );
     }
-    let head = git(&checkout, &["rev-parse", "HEAD^{commit}"], false).unwrap_or_default();
-    let status = git(
+    let head = git_in_clone(&checkout, &["rev-parse", "HEAD^{commit}"]).unwrap_or_default();
+    let status = git_in_clone(
         &checkout,
         &["status", "--porcelain", "--untracked-files=no"],
-        false,
     )
     .unwrap_or_else(|_| "?".to_owned());
     if head != target || !status.is_empty() {
@@ -3237,7 +3312,7 @@ pub fn execute(
     let validator_exit = exit_status.code().unwrap_or(1);
     // A moved checkout can never produce a row; a dirty one writes
     // an honest tree_dirty row that can never qualify.
-    let head_after = git(&checkout, &["rev-parse", "HEAD^{commit}"], false).unwrap_or_default();
+    let head_after = git_in_clone(&checkout, &["rev-parse", "HEAD^{commit}"]).unwrap_or_default();
     if head_after != target {
         handle.cleanup = retire_clone_known_dead(&layout, &run_id, &checkout);
         return no_row_finish(
@@ -3249,10 +3324,9 @@ pub fn execute(
             log,
         );
     }
-    let status_after = git(
+    let status_after = git_in_clone(
         &checkout,
         &["status", "--porcelain", "--untracked-files=no"],
-        false,
     )
     .unwrap_or_else(|_| "?".to_owned());
     let tree_dirty = !status_after.is_empty();
@@ -3935,6 +4009,41 @@ mod tests {
             "source mismatch kept"
         );
         assert!(drifted.exists(), "mismatched clone intact");
+        // A planted unrelated repository at the journaled
+        // path, under a Materializing handle: no origin and
+        // no alternates tie it to the configured source, so
+        // the materializing relaxation must not delete it.
+        let planted = layout.checkouts.join("run-clone-planted");
+        std::fs::create_dir_all(&planted).expect("planted dir");
+        git(&planted, &["init", "-q", "-b", "main", "."], false).expect("planted init");
+        std::fs::write(planted.join("x.txt"), "unrelated\n").expect("planted file");
+        git(&planted, &["add", "-A"], false).expect("planted add");
+        git(
+            &planted,
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "commit",
+                "-qm",
+                "unrelated",
+            ],
+            false,
+        )
+        .expect("planted commit");
+        let outcome = retire_journaled_checkout(
+            &layout,
+            &handle("run-clone-planted", &c1, RunState::Materializing),
+            Some(&sidecar(&source)),
+            &source,
+            false,
+        );
+        assert!(
+            matches!(outcome, RetireOutcome::Kept(ref why) if why == "checkout-clone-unproven"),
+            "planted repo kept"
+        );
+        assert!(planted.join("x.txt").exists(), "planted repo intact");
         let _ = std::fs::remove_dir_all(&base);
     }
 
