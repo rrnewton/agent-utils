@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -554,3 +555,41 @@ def test_doctor_retake_measures_outside_the_lock_and_a_mutation_proceeds(
     assert len(measures) == cli._PHASED_READ_RETRIES + 1
     # 1b: a retake with the same checkouts does not walk the submodules again.
     assert len(walks) == 1
+
+
+def test_doctor_locked_read_lists_fresh_when_the_directory_stat_is_stale(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A directory stat in the same kernel tick as an append proves nothing.
+
+    The shared listing may serve unlocked passes after a stat check, but the
+    locked read always lists fresh (#2567): with the event directory's stat
+    frozen at its pre-append values, doctor's locked read still sees the
+    event a concurrent process appended.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    for index in (1, 2):
+        assert create(
+            project, slot=f"slot{index:02d}", agent=f"codex-{index}", branch=f"codex/t{index}"
+        ).returncode == 0
+    config = cli._load_config(str(project), "testhost")
+    _doctor_json(project, capsys)
+    directory = cli._event_directory(config)
+    frozen = os.stat(directory)
+    real_stat = os.stat
+
+    def stale_stat(path: object, *args: object, **kwargs: object) -> object:
+        if str(path) == str(directory):
+            return frozen
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "stat", stale_stat)
+    result = command(project, "hold", "slot02", "--reason", "mid-run")
+    assert result.returncode == 0, result.stderr
+    warm = _doctor_json(project, capsys)
+    rows = warm["active"]
+    assert isinstance(rows, list)
+    assert [row["slot"] for row in rows if row["held"]] == ["slot02"]

@@ -10828,15 +10828,26 @@ def _event_file_names(directory: Path) -> tuple[str, ...]:
     return tuple(sorted(name for name in names if complete_pattern.fullmatch(name)))
 
 
+def _holds_registry_lock(control: Path) -> bool:
+    """Whether this thread holds any lock filed in the control directory."""
+
+    held: dict[Path, int] = getattr(_HELD_LOCKS, "paths", {})
+    return any(
+        count > 0 and path.parent == control for path, count in held.items()
+    )
+
+
 def _memoized_event_file_names(directory: Path) -> tuple[str, ...]:
     """Event file names listed once per command for replay passes (#2567).
 
     _load_events and the writer keep the fresh listing (a stray entry or an
     append between loads must be seen); resumable folds reuse this one and
-    forget it where the command itself appends.
+    forget it where the command itself appends. Under the registry lock the
+    listing is always fresh: a directory stat can share a kernel clock tick
+    with a concurrent append, so it cannot prove the listing current there.
     """
 
-    if not _ACTIVE_EVENT_MEMO:
+    if not _ACTIVE_EVENT_MEMO or _holds_registry_lock(directory.parent):
         return _event_file_names(directory)
     try:
         stat_result = os.stat(directory)
@@ -12148,13 +12159,16 @@ def _stream_prefix_trusted(
     out: the hash chain makes that digest cover every earlier event.
     """
 
+    remembered_match = False
     if _ACTIVE_EVENT_MEMO:
         remembered = _ACTIVE_EVENT_MEMO[-1].trusted_prefixes.get(
             (str(directory), count, tip)
         )
-        if remembered is not None and remembered == (tuple(names), tuple(identities)):
-            return True
-    if not (
+        remembered_match = remembered is not None and remembered == (
+            tuple(names),
+            tuple(identities),
+        )
+    if not remembered_match and not (
         0 < count <= len(names)
         and len(identities) == count
         and all(identity is not None for identity in identities)
@@ -12163,6 +12177,8 @@ def _stream_prefix_trusted(
             for index in range(count)
         )
     ):
+        return False
+    if not (0 < count <= len(names)) or len(identities) != count:
         return False
     try:
         tip_mapping = _as_mapping(

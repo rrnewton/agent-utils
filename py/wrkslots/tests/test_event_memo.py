@@ -1423,6 +1423,7 @@ def test_status_trusts_a_verified_prefix_without_rewalking_it(
     assert report["control_dir"] == str(config.control)
     assert walks <= 4 * total + 16, f"{walks} prefix-walk calls for {total} events"
     # _load_events keeps its fresh listing (a stray entry between loads must
-    # refuse); the replay passes share one. A handful of one-off listings is
-    # the bound, not one per pass.
-    assert listings <= 6, f"{listings} event-directory listings in one command"
+    # refuse); unlocked replay passes share one, and each locked pass takes
+    # exactly one fresh listing (#2567: a directory stat cannot prove a
+    # listing current under the lock). Listings are O(passes), never O(N).
+    assert listings <= 16, f"{listings} event-directory listings in one command"
