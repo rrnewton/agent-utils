@@ -1,6 +1,6 @@
 ---
 title: 'chat-retired-request-message: after a bridge retires a request, chat thread fails with os error 2 and chat sent says it holds nothing; say the request was retired and point at the chat thread instead'
-status: open
+status: closed
 priority: 3
 issue_type: bug
 assignee: unassigned
@@ -8,7 +8,8 @@ labels:
 - agentctl
 - chat
 created_at: 2026-11-28T06:07:00-05:00
-updated_at: 2026-11-29T10:30:00-05:00
+updated_at: 2026-11-29T22:15:00-05:00
+closed_at: 2026-11-29T22:15:00-05:00
 ---
 
 # Description
@@ -45,3 +46,9 @@ Related: #2338 (reply windows and retirement, landed 2026-11-27), #2454 (chat hi
 [watermelon-full-preview] mu-chathist, partial landing note.
 
 - Update 2026-11-29 (archive half, pending landing): the retirement tombstone now also keeps the request's first line and its channel and thread, so the refusal quotes the first line and links the thread when a link builds. Rollback limit, recorded here as asked: an old build decodes the new tombstone and journal (serde ignores the new fields) and its date-only refusal still works; an old build that rewrites a retirement journal mid-retirement writes its own format and can lose the first line — never the refusal, which needs only the retirement time.
+
+## Resolution
+
+Closed 2026-11-29: both halves landed on main (d913763b the named refusal with exit 69; 9d179805 the closure archive), live on the bridge only after the next service turnover that refreshes it. `chat thread` and `chat sent` for a retired request print the retirement date, the request's first line, and the chat thread link when one builds, and exit 69; the tombstone keeps the first line and thread beside the date, bounded by the 4,096-slot retirement ring. Rollback limit: an old build decodes the new tombstone and retirement journal (serde ignores the new fields) and its date-only refusal still works; an old build that rewrites a retirement journal mid-retirement writes its own format and can lose the first line — never the refusal, which needs only the retirement time. An ID the bridge never gave is still reported as unknown, not retired.
+
+[watermelon-full-preview] closed by mu-chathist.
