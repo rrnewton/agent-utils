@@ -7341,6 +7341,118 @@ mod short_ref_tests {
         );
     }
 
+    /// The `href` value of the first link in `html`.
+    fn href_of(html: &str) -> String {
+        let start = html.find("href=\"").expect("a link is drawn") + "href=\"".len();
+        let end = html[start..].find('"').expect("the href is quoted") + start;
+        html[start..end].to_owned()
+    }
+
+    #[test]
+    fn a_top_level_message_reference_links_in_app() {
+        // `#2579 shortref-top-level-message-dead-link`: the fixture's
+        // n=1846 IS a top-level message (its message is its thread root,
+        // so it resolves with no thread), beside the reply n=1847. On
+        // main its drawn href kept the internal placeholder host.
+        let refs = ShortRefs::parse(FIXTURE).expect("the fixture parses");
+        let top = refs.message(None, 1846).expect("1846 resolves");
+        assert_eq!(top.thread, None, "1846 is a top-level message");
+        let reply = refs.message(None, 1847).expect("1847 resolves");
+        let reply_thread = reply.thread.clone().expect("1847 is a reply");
+        let top_message = top.message.clone().expect("1846 names a message");
+        let want_href = format!(
+            "?c={}&v=all&m=slack:{}:{}",
+            super::short_ref_encode(&top.channel),
+            super::short_ref_encode(&top.channel),
+            super::short_ref_encode(&top_message)
+        );
+        let want_target = crate::message_links::Target {
+            service: crate::message_links::Service::Slack,
+            channel: top.channel.clone(),
+            message: Some(top_message),
+            thread: None,
+        };
+        for text in ["see :email:1846", "see :msg:1846"] {
+            let html = drawn(text);
+            assert!(!html.contains("shortrefs.invalid"), "{text}: {html}");
+            assert!(
+                html.contains(&format!("href=\"{want_href}\"")),
+                "{text}: {html}"
+            );
+            assert!(
+                html.contains(&format!("data-msg=\"{}\"", want_target.attribute())),
+                "{text}: {html}"
+            );
+            assert!(html.contains("data-shortref=\"email\""), "{text}: {html}");
+        }
+        // The same deep link a thread-reply reference produces today,
+        // minus its thread part.
+        let reply_href = href_of(&drawn("see :email:1847"));
+        assert_eq!(
+            reply_href,
+            format!(
+                "{want_href}:{}",
+                super::short_ref_encode(&reply_thread)
+            )
+        );
+    }
+
+    #[test]
+    fn no_short_ref_output_carries_the_internal_host() {
+        // `#2579`: no rendered output ever carries `SHORTREF_HOST`, in
+        // any attribute or text, for any reference shape.
+        for text in [
+            "see :thread:060",
+            "see :email:1847",
+            "see :msg:1847",
+            "see :email:1846",
+            "see :msg:1846",
+            "see :email:1846 and :thread:060 and :email:1847",
+            "see :thread:999 and :email:9999",
+            "see :issue:1565",
+            "see :thread:60 and :email:01846",
+        ] {
+            let html = drawn(text);
+            assert!(!html.contains("shortrefs.invalid"), "{text}: {html}");
+            assert!(!html.contains(super::SHORTREF_HOST), "{text}: {html}");
+        }
+        // The address shapes the reader-back can meet, fed straight to
+        // it: today's emitted top-level form (trailing empty segment),
+        // missing and extra parts, an unknown kind, the host alone.
+        for href in [
+            "https://shortrefs.invalid/message/C0123ABCD/1700000000000100/",
+            "https://shortrefs.invalid/message/C0123ABCD",
+            "https://shortrefs.invalid/message/C0123ABCD/1700000000000100/1700000000.000100/extra",
+            "https://shortrefs.invalid/bogus/C0123ABCD",
+            "https://shortrefs.invalid/thread/C0123ABCD/",
+            "https://shortrefs.invalid",
+        ] {
+            let html = super::mark_message_links(&format!("<p><a href=\"{href}\">label</a></p>"));
+            assert!(!html.contains("shortrefs.invalid"), "{href}: {html}");
+            assert!(!html.contains(super::SHORTREF_HOST), "{href}: {html}");
+        }
+        // An unmatched internal address becomes plain text, never a link.
+        let html = super::mark_message_links(
+            "<p><a href=\"https://shortrefs.invalid/bogus\">label</a></p>",
+        );
+        assert!(html.contains("class=\"shortref-unknown\""), "{html}");
+        assert!(html.contains(">label<"), "{html}");
+        assert!(!html.contains("<a "), "{html}");
+        // Today's emitted top-level form becomes the in-app deep link.
+        let html = super::mark_message_links(
+            "<p><a href=\"https://shortrefs.invalid/message/C0123ABCD/1700000000000100/\">✉️1846</a></p>",
+        );
+        assert!(
+            html.contains("href=\"?c=C0123ABCD&v=all&m=slack:C0123ABCD:1700000000000100\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-msg=\"slack:C0123ABCD:1700000000000100:\""),
+            "{html}"
+        );
+        assert!(html.contains("data-shortref=\"email\""), "{html}");
+    }
+
     #[test]
     fn short_links_carry_the_opens_here_title() {
         // The owner's form: a short link to a thread or message in this app
