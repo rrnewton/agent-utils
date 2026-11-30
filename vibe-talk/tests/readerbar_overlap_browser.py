@@ -80,11 +80,10 @@ def arguments() -> argparse.Namespace:
 def open_channel(page: Page, url: str, *, stacked: bool = True) -> None:
     page.goto(url, wait_until="load")
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
-    page.click("#view-switch")
-    # The switcher's cards float over the dock until one is picked; picking Channel both
-    # lands on the channel view and puts the cards away, as a reader's tap does.
-    page.wait_for_selector("#view-cards", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
-    page.click("#view-cards >> text=Channel")
+    # `#1781`: sign-in lands on the Channel already. This used to press the view switch (on to Documents) and pick
+    # Channel back from the cards row, which takes itself away 600 ms after the press (`VIEW_CARDS_SETTLE_MS`): at
+    # load the pick could come after the row had gone, a race against the page's own timer (`#2569`, rule 346). The
+    # channel's reading controls are waited for instead, where the walk always ended up.
     # On a desk the reading pane hides Sound itself, so there only the selector is awaited.
     page.wait_for_function(VISIBLE_JS if stacked else AUDIO_JS, timeout=browser_waits.HANG_BACKSTOP_MS)
 
