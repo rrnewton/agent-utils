@@ -131,10 +131,11 @@ pub(crate) fn in_doubt(
     Ok(doubt)
 }
 
-const MESSAGE_COLUMNS: &str = "m.message_id, m.author_id, m.author, m.author_is_bot, m.reply_to,
+pub(super) const MESSAGE_COLUMNS: &str =
+    "m.message_id, m.author_id, m.author, m.author_is_bot, m.reply_to,
      m.content, m.extra, m.created_ms, m.observed_ms, m.content_partial";
 
-fn cached(channel_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedMessage> {
+pub(super) fn cached(channel_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedMessage> {
     let message = rows::reconstruct(
         channel_id,
         &row.get::<_, String>(0)?,
@@ -155,7 +156,7 @@ fn cached(channel_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedM
 }
 
 /// A row read through one scope: [`MESSAGE_COLUMNS`], then that membership's `vouched_ms`.
-fn scoped(channel_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedMessage> {
+pub(super) fn scoped(channel_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedMessage> {
     Ok(CachedMessage {
         vouched_ms: row.get(10)?,
         ..cached(channel_id, row)?

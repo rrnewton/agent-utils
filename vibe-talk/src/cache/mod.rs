@@ -127,6 +127,7 @@ pub mod coverage;
 pub mod file;
 pub mod grant;
 mod held;
+pub mod layout;
 pub mod lifecycle;
 pub mod marker;
 pub mod merge;
@@ -151,6 +152,7 @@ use std::time::{Duration, Instant};
 
 pub use file::default_path;
 pub use grant::{FillGrant, ServerFill};
+pub use layout::{LayoutAnswer, LayoutRead, LayoutSteps, LayoutView};
 pub use rows::{CachedMessage, ChanKey, Incoming, Scope};
 pub use search_text::{PlainText, Rendered, SearchTextSource};
 pub use sink::{
@@ -2387,6 +2389,28 @@ impl MessageCache {
         let scope_key = scope.key();
         self.read_scope(chan, &scope_key, |connection| {
             reader::newest(connection, chan, &scope_key, limit)
+        })
+    }
+
+    /// One view's layout chunk (`#2426` R5a, [`crate::channel_layout`]): up to `limit` messages
+    /// older than `before` (the newest when `None`), newest first, with the view's counts, in one
+    /// snapshot; `excluded` threads (transcripts) left out of rows and counts alike. Blocked while
+    /// the view's scope is (Main's, for [`layout::LayoutView::AllRows`]).
+    #[must_use]
+    pub fn layout(
+        &self,
+        chan: &ChanKey,
+        view: &layout::LayoutView,
+        before: Option<&str>,
+        limit: usize,
+        excluded: &[String],
+    ) -> Read<layout::LayoutAnswer> {
+        let scope_key = match view {
+            layout::LayoutView::Scope(scope) => scope.key(),
+            layout::LayoutView::AllRows => Scope::Main.key(),
+        };
+        self.read_scope(chan, &scope_key, |connection| {
+            layout::read(connection, chan, view, before, limit, excluded)
         })
     }
 

@@ -407,6 +407,58 @@ async fn a_threads_layout_answers_while_the_provider_is_held_and_begins_no_call(
 }
 
 #[tokio::test]
+async fn a_channels_layout_answers_while_the_provider_is_held_and_begins_no_call() {
+    // `#2426` R5a: the page reads a channel view's layout to stand its gaps at their height and
+    // read around messages it never held. It is the copy's alone, as a thread's layout is:
+    // answered while the next provider call is held, and no call begun at all, behind included,
+    // for Main and for All, the newest chunk and one below a message. The entries themselves are
+    // `message_cache_serve`'s and the cache's own tests'.
+    let d = deployment("state-sync-channel-layout").await;
+    d.fill_timeline().await;
+    d.clock.advance(2 * HOUR);
+    d.state.message_cache.set_serve(true);
+    let below = d.ids[5].clone();
+    // A Done mark: the layout's done bit is the store's archive, read without writing.
+    let done = d.ids[3].clone();
+    d.state
+        .store
+        .dismiss(
+            &ChannelId(READ_CHANNEL.to_owned()),
+            std::slice::from_ref(&done),
+        )
+        .await
+        .expect("the mark is stored");
+    for token in [WRITE_TOKEN, READ_TOKEN] {
+        for query in [
+            "?view=main".to_owned(),
+            "?view=flat".to_owned(),
+            format!("?view=main&before={below}&limit=3"),
+        ] {
+            let before = d.counting.calls().len();
+            let body =
+                ok_while_held_as(&d, &path(READ_CHANNEL, &format!("/layout{query}")), token).await;
+            assert!(body["entries"]["ids"].is_array(), "{query}: {body}");
+            assert_eq!(body["channel_id"], READ_CHANNEL, "{query}: {body}");
+            let ids = body["entries"]["ids"].as_array().expect("ids");
+            let flags = body["entries"]["flags"].as_array().expect("flags");
+            for (id, word) in ids.iter().zip(flags) {
+                let word = word.as_u64().expect("a word");
+                assert_eq!(
+                    word & 8 != 0,
+                    *id == done.0.as_str(),
+                    "{query}: only the archived message is done: {body}"
+                );
+            }
+            assert_eq!(
+                calls_since(&d, before),
+                Vec::<String>::new(),
+                "the layout began a provider call: {query}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_step_back_from_a_served_page_answers_while_the_provider_is_held() {
     // As `message_cache_serve`'s cursor walk, through the counting hold: a proven page
     // first (hours later, serving on), then its own cursor back into held history.
@@ -1514,6 +1566,8 @@ fn classification() -> Vec<Entry> {
             "/api/v1/channels/{channel_id}/threads/{thread_id}/layout",
             Class::Held,
         ),
+        // `#2426` R5a: from the copy alone, as the thread's; its case requires no call begun.
+        e("GET", "/api/v1/channels/{channel_id}/layout", Class::Held),
         e("GET", "/api/v1/channels/{channel_id}/search", Class::Held),
         e("GET", "/api/v1/search", Class::Held),
         e(
@@ -1971,6 +2025,7 @@ const HELD_TEMPLATES: &[(&str, &str)] = &[
         "GET",
         "/api/v1/channels/{channel_id}/threads/{thread_id}/layout",
     ),
+    ("GET", "/api/v1/channels/{channel_id}/layout"),
 ];
 
 /// Every `(METHOD, path)` the router source registers with a literal path. The same

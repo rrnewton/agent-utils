@@ -7666,6 +7666,65 @@ pub async fn thread_layout(
     Ok(answer)
 }
 
+/// One channel view's layout chunk from this server's own copy (`#2426` R5a,
+/// [`crate::channel_layout`]): up to `limit` messages of `view` older than `before` (the newest
+/// when `None`), newest first, each with its size and flags, and the view's counts. Nothing here
+/// reads the chat service, inline or behind, and nothing is written: the Done marks are read as
+/// the store holds them (a timeline read's own-read settling is the timeline's), and the noise
+/// rules decide as every read does. Transcript threads are left out of rows and counts, as a raw
+/// view leaves them out (`#1608`). A copy that may not answer for the view answers no entries and
+/// a null total.
+///
+/// # Errors
+///
+/// [`OpError::UnknownChannel`] for a channel off the allowlist; [`OpError::UnknownMessage`] when
+/// `before` names no message of the view (another channel's, a reply Main does not list, a
+/// transcript thread's, or one the copy does not hold).
+pub async fn channel_layout(
+    state: &AppState,
+    channel_id: &str,
+    view: crate::threads::TimelineView,
+    before: Option<String>,
+    limit: usize,
+) -> Result<crate::contract::ChannelLayoutResponse, OpError> {
+    let channel = allowed(state, channel_id).await?;
+    let limit = limit.clamp(1, crate::channel_layout::MAX_LIMIT);
+    let excluded: Vec<String> = match state.store.transcript_threads().await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|row| row.channel == channel.id)
+            .map(|row| row.thread_id)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let read = match state
+        .message_cache
+        .channel_layout(&channel.id, view, before, limit, excluded)
+        .await
+    {
+        None => return Ok(crate::channel_layout::empty(channel.id, view)),
+        Some(crate::cache::LayoutAnswer::NotInView) => return Err(OpError::UnknownMessage),
+        Some(crate::cache::LayoutAnswer::Read(read)) => read,
+    };
+    let done: std::collections::HashSet<String> = state
+        .store
+        .dismissals(&channel.id)
+        .await?
+        .into_iter()
+        .map(|id| id.0)
+        .collect();
+    let noise = crate::noise::filter_for(state, &channel.id).await;
+    Ok(crate::channel_layout::answer(
+        channel.id,
+        view,
+        &read,
+        &crate::channel_layout::Marks {
+            done: &done,
+            noise: &noise,
+        },
+    ))
+}
+
 /// The most Done marks one [`crate::contract::ReplyDismissals`] carries. `#222 unread-replies`.
 ///
 /// A thousand ids is about twenty kilobytes before compression, on a newest read of Main and not on

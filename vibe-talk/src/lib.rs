@@ -55,6 +55,7 @@ pub mod cache;
 pub mod cache_first;
 pub mod catchup;
 pub mod chain;
+pub mod channel_layout;
 pub mod chat;
 pub mod client_debug;
 pub mod client_settings;

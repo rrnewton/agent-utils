@@ -616,6 +616,115 @@ declare namespace VibeTalk {
   }
 
   /**
+   * The newest message of a view when a [`ChannelLayoutResponse`] was read.
+   */
+  interface ChannelLayoutAsOf {
+    /**
+     * Its message id.
+     */
+    newest_id: MessageId;
+    /**
+     * When this server last saw it, local milliseconds since the Unix epoch.
+     */
+    observed_ms: number;
+  }
+
+  /**
+   * A [`ChannelLayoutResponse`] chunk's messages, newest first, as parallel arrays of one length:
+   * index `i` of every array describes the same message.
+   */
+  interface ChannelLayoutEntries {
+    /**
+     * The author, as an index into the response's `authors`.
+     */
+    author: number[];
+    /**
+     * Creation times, provider milliseconds since the Unix epoch: the first absolute, each after
+     * it the difference from the one before (zero or negative, newest first).
+     */
+    created_ms: number[];
+    /**
+     * What each message is, one 16-bit word of flags. Bit 0 long (past the page's fold
+     * threshold), 1 attachments (a file line), 2 root (heads a thread with replies), 3 done
+     * (archived by the reader), 4 partial (only a pushed snippet is held: the length is a lower
+     * bound), 5 bot, 6 noise (this server's noise rules, as every read decides it), 7 blank (the
+     * text is blank by the page's own rule), 8 reacted (a reaction with a count above zero).
+     * Bits 9 to 15 are reserved and always 0, so no word exceeds 511.
+     */
+    flags: number[];
+    /**
+     * Message ids.
+     */
+    ids: MessageId[];
+    /**
+     * The stored body's length in UTF-16 code units (JavaScript's `String.length`).
+     */
+    length_utf16: number[];
+    /**
+     * The stored body's lines: its line breaks plus one.
+     */
+    lines: number[];
+  }
+
+  /**
+   * One channel view's layout before its bodies: `GET /api/v1/channels/{id}/layout`. `#2426
+   * vibe-talk-sparse-loading-program`, slice R5a. A chunk of the view's messages, newest first, each
+   * with its size and what it is, and where the chunk stands in the whole view, so the page can stand
+   * a box of the right height for a message it has never held and read around its id.
+   *
+   * Read from this server's own copy alone (no read of the chat service begins for it). `total`
+   * null means the copy may not answer for the view at all (serving off, the account unchecked):
+   * the page must not read it as an empty view. See [`crate::channel_layout`].
+   */
+  interface ChannelLayoutResponse {
+    /**
+     * The copy's newest message of the view as it was read: what the page's live stream carries
+     * on from. Null for an empty view or a refused one.
+     */
+    as_of: ChannelLayoutAsOf | null;
+    /**
+     * The authors the chunk names, each once; `entries.author` indexes into it.
+     */
+    authors: UserId[];
+    /**
+     * The channel, as the request named it.
+     */
+    channel_id: ChannelId;
+    /**
+     * The chunk's messages, newest first, as parallel arrays.
+     */
+    entries: ChannelLayoutEntries;
+    /**
+     * Whether the copy holds messages of the view older than the chunk's last entry.
+     */
+    more_before: boolean;
+    /**
+     * How many messages of the view are newer than the chunk's first entry: 0 for the newest
+     * chunk. An entry's place from the newest is `newer` plus its index.
+     */
+    newer: number;
+    /**
+     * Whether nothing of the view is older than the chunk's last entry: the copy holds no more
+     * and its claims cover the view from its start.
+     */
+    reaches_start: boolean;
+    /**
+     * How many messages of the view the copy holds; null when it may not answer for the view.
+     */
+    total: number | null;
+    /**
+     * Whether `total` is every message the view has: the copy's claims cover the view from its
+     * start to its newest message without a hole (and, for Slack's All, every thread's replies
+     * are held). False: older messages, or replies, may exist that the copy has not read.
+     */
+    total_exact: boolean;
+    /**
+     * The view laid out: `main` or `flat`.
+     */
+    view: TimelineView;
+  }
+
+  /**
    * What this server knows of one channel's threads as a whole, carried on a timeline answer so
    * a channel row needs no counting of its own (`#1986 vibe-talk-one-page-complete-rows`). Absent
    * from an older server, and when this server's cache cannot say.
@@ -4169,6 +4278,7 @@ declare namespace VibeTalk {
     MessageLabelChangeResponse: MessageLabelChangeResponse;
     MessageLabelsResponse: MessageLabelsResponse;
     ThreadLayoutResponse: ThreadLayoutResponse;
+    ChannelLayoutResponse: ChannelLayoutResponse;
   }
 
   /** A contract type a peer may extend with new `type` tags. */

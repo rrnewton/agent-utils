@@ -5245,3 +5245,199 @@ async fn a_threads_layout_the_copy_cannot_give_is_empty_and_never_reads_slack() 
     let (status, _) = call(&state, &layout_path("%20", ""), READ_TOKEN).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// The channel layout route of the Slack channel, with `query` after it. `#2426` R5a.
+fn channel_layout_path(query: &str) -> String {
+    path(SLACK_CH, &format!("/layout{query}"))
+}
+
+/// A layout answer's ids, newest first.
+fn layout_ids(body: &Value) -> Vec<String> {
+    body["entries"]["ids"]
+        .as_array()
+        .expect("ids")
+        .iter()
+        .map(|id| id.as_str().expect("an id").to_owned())
+        .collect()
+}
+
+/// A layout answer's flag words, in the ids' order.
+fn layout_flags(body: &Value) -> Vec<u64> {
+    body["entries"]["flags"]
+        .as_array()
+        .expect("flags")
+        .iter()
+        .map(|word| word.as_u64().expect("a word"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_channels_layout_is_the_timelines_messages_with_their_flags_from_the_copy_alone() {
+    let (state, fake, _dir, _thread_ts, replies) = slack_layout_deployment("channel-layout").await;
+    // A noise rule, so the layout's noise bit can be held to the timeline's own.
+    state
+        .store
+        .set_noise_rules(&["message 2".to_owned()])
+        .await
+        .expect("the rules are stored");
+    let main_path = path(SLACK_CH, "/timeline?view=main&limit=50");
+    let first = ok(&state, &main_path, WRITE_TOKEN).await;
+    let ids_of = |page: &Value| -> Vec<String> {
+        let mut ids: Vec<String> = page["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|message| message["id"].as_str().expect("an id").to_owned())
+            .collect();
+        ids.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| b.cmp(a)));
+        ids
+    };
+    let newest_first = ids_of(&first);
+    let oldest = newest_first.last().expect("messages").clone();
+    // And a Done mark on the oldest, by the id the server gave it.
+    state
+        .store
+        .dismiss(
+            &ChannelId(SLACK_CH.to_owned()),
+            &[MessageId(oldest.clone())],
+        )
+        .await
+        .expect("the mark is stored");
+    let timeline = ok(&state, &main_path, WRITE_TOKEN).await;
+    let messages = timeline["messages"].as_array().expect("messages").clone();
+    let root = messages
+        .iter()
+        .find(|message| {
+            message["thread"]["is_root"] == true
+                && message["thread"]["reply_count"].as_u64().unwrap_or(0) > 0
+        })
+        .and_then(|message| message["id"].as_str())
+        .expect("the thread's root in Main")
+        .to_owned();
+    let dismissed: Vec<&str> = timeline["dismissed"]
+        .as_array()
+        .expect("dismissed")
+        .iter()
+        .map(|id| id.as_str().expect("an id"))
+        .collect();
+    assert!(dismissed.contains(&oldest.as_str()), "{timeline}");
+
+    let before = slack_calls(&fake);
+    let main = tokio::time::timeout(
+        WAIT,
+        ok(&state, &channel_layout_path("?view=main"), READ_TOKEN),
+    )
+    .await
+    .expect("the layout answered");
+    settled(&state).await;
+    assert_eq!(slack_calls(&fake), before, "the layout read Slack: {main}");
+
+    // The same messages as the timeline, newest first, every one counted (Done among them: the
+    // page shows a Done message unless Hide read is on, and decides that from the bit).
+    assert_eq!(layout_ids(&main), newest_first, "{main}\n{timeline}");
+    assert_eq!(main["total"], messages.len(), "{main}");
+    assert_eq!(main["newer"], 0, "{main}");
+    let flags = layout_flags(&main);
+    let mut noise_seen = (false, false);
+    for (at, id) in layout_ids(&main).iter().enumerate() {
+        let message = messages
+            .iter()
+            .find(|message| message["id"] == id.as_str())
+            .expect("in the timeline");
+        let noise = message["noise"] == true;
+        assert_eq!(
+            flags[at] & 64 != 0,
+            noise,
+            "{id}: the layout's noise is the timeline's: {main}"
+        );
+        if noise {
+            noise_seen.0 = true;
+        } else {
+            noise_seen.1 = true;
+        }
+        assert_eq!(
+            flags[at] & 8 != 0,
+            dismissed.contains(&id.as_str()),
+            "{id}: the layout's done is the timeline's dismissed: {main}"
+        );
+        assert_eq!(
+            flags[at] & 4 != 0,
+            *id == root,
+            "{id}: only the root heads a thread"
+        );
+        assert_eq!(flags[at] >> 9, 0, "reserved bits are zero");
+    }
+    assert_eq!(
+        noise_seen,
+        (true, true),
+        "a noise and a plain message compared"
+    );
+
+    // All: Main and the thread's replies, newest first, each once.
+    let all = ok(&state, &channel_layout_path("?view=flat"), READ_TOKEN).await;
+    let ids = layout_ids(&all);
+    assert_eq!(all["total"], messages.len() + replies.len(), "{all}");
+    for reply in &replies {
+        assert!(ids.contains(reply), "{reply} in All: {all}");
+    }
+
+    // A chunk below the root: what is older, and how many are newer (the root and above).
+    let below = ok(
+        &state,
+        &channel_layout_path(&format!("?view=main&before={root}")),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(layout_ids(&below), std::slice::from_ref(&oldest), "{below}");
+    assert_eq!(
+        below["newer"], 2,
+        "the root and the message above it: {below}"
+    );
+    assert_eq!(below["more_before"], false, "{below}");
+
+    // Positions that are not of the view, a view that has its own route, a channel off the list.
+    let reply = &replies[0];
+    for (uri, want) in [
+        (
+            channel_layout_path("?view=main&before=1.000000"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            channel_layout_path(&format!("?view=main&before={reply}")),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            channel_layout_path("?view=threads"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            channel_layout_path("?view=main&before="),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/channels/C0000NOPE1/layout".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, body) = call(&state, &uri, READ_TOKEN).await;
+        assert_eq!(status, want, "{uri}: {body}");
+    }
+    let in_all = ok(
+        &state,
+        &channel_layout_path(&format!("?view=flat&before={reply}")),
+        READ_TOKEN,
+    )
+    .await;
+    assert!(
+        in_all["newer"].as_u64().expect("newer") >= 1,
+        "a reply is a place in All: {in_all}"
+    );
+
+    // Serving off: the copy answers for nothing, which is not "no messages".
+    state.message_cache.set_serve(false);
+    let off = ok(&state, &channel_layout_path("?view=main"), READ_TOKEN).await;
+    assert!(off["total"].is_null(), "{off}");
+    assert_eq!(off["entries"]["ids"], serde_json::json!([]), "{off}");
+    settled(&state).await;
+    assert_eq!(slack_calls(&fake), before, "the layout read Slack");
+}

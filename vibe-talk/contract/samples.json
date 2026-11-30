@@ -415,6 +415,76 @@
       "walking": true
     }
   ],
+  "ChannelLayoutResponse": [
+    {
+      "as_of": {
+        "newest_id": "1700000500.000100",
+        "observed_ms": 1790000000000
+      },
+      "authors": [
+        "7",
+        "8"
+      ],
+      "channel_id": "100",
+      "entries": {
+        "author": [
+          0,
+          1,
+          0
+        ],
+        "created_ms": [
+          1700000300000,
+          -100000,
+          -100000
+        ],
+        "flags": [
+          0,
+          3,
+          384
+        ],
+        "ids": [
+          "1700000300.000100",
+          "1700000200.000100",
+          "1700000100.000100"
+        ],
+        "length_utf16": [
+          12,
+          640,
+          0
+        ],
+        "lines": [
+          1,
+          9,
+          1
+        ]
+      },
+      "more_before": true,
+      "newer": 2000,
+      "reaches_start": false,
+      "total": 5000,
+      "total_exact": true,
+      "view": "flat"
+    },
+    {
+      "as_of": null,
+      "authors": [],
+      "channel_id": "100",
+      "entries": {
+        "author": [],
+        "created_ms": [],
+        "flags": [],
+        "ids": [],
+        "length_utf16": [],
+        "lines": []
+      },
+      "more_before": false,
+      "newer": 0,
+      "reaches_start": false,
+      "total": null,
+      "total_exact": false,
+      "view": "main"
+    }
+  ],
   "ClientConfigResponse": [
     {
       "app_name": "vibe-talk at work",

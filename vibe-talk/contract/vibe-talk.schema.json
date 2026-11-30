@@ -883,6 +883,166 @@
       ],
       "type": "object"
     },
+    "ChannelLayoutAsOf": {
+      "description": "The newest message of a view when a [`ChannelLayoutResponse`] was read.",
+      "properties": {
+        "newest_id": {
+          "$ref": "#/$defs/MessageId",
+          "description": "Its message id."
+        },
+        "observed_ms": {
+          "description": "When this server last saw it, local milliseconds since the Unix epoch.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "newest_id",
+        "observed_ms"
+      ],
+      "type": "object"
+    },
+    "ChannelLayoutEntries": {
+      "description": "A [`ChannelLayoutResponse`] chunk's messages, newest first, as parallel arrays of one length:\nindex `i` of every array describes the same message.",
+      "properties": {
+        "author": {
+          "description": "The author, as an index into the response's `authors`.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "created_ms": {
+          "description": "Creation times, provider milliseconds since the Unix epoch: the first absolute, each after\nit the difference from the one before (zero or negative, newest first).",
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "flags": {
+          "description": "What each message is, one 16-bit word of flags. Bit 0 long (past the page's fold\nthreshold), 1 attachments (a file line), 2 root (heads a thread with replies), 3 done\n(archived by the reader), 4 partial (only a pushed snippet is held: the length is a lower\nbound), 5 bot, 6 noise (this server's noise rules, as every read decides it), 7 blank (the\ntext is blank by the page's own rule), 8 reacted (a reaction with a count above zero).\nBits 9 to 15 are reserved and always 0, so no word exceeds 511.",
+          "items": {
+            "format": "uint16",
+            "maximum": 511,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "ids": {
+          "description": "Message ids.",
+          "items": {
+            "$ref": "#/$defs/MessageId"
+          },
+          "type": "array"
+        },
+        "length_utf16": {
+          "description": "The stored body's length in UTF-16 code units (JavaScript's `String.length`).",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "lines": {
+          "description": "The stored body's lines: its line breaks plus one.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ids",
+        "created_ms",
+        "length_utf16",
+        "lines",
+        "author",
+        "flags"
+      ],
+      "type": "object"
+    },
+    "ChannelLayoutResponse": {
+      "description": "One channel view's layout before its bodies: `GET /api/v1/channels/{id}/layout`. `#2426\nvibe-talk-sparse-loading-program`, slice R5a. A chunk of the view's messages, newest first, each\nwith its size and what it is, and where the chunk stands in the whole view, so the page can stand\na box of the right height for a message it has never held and read around its id.\n\nRead from this server's own copy alone (no read of the chat service begins for it). `total`\nnull means the copy may not answer for the view at all (serving off, the account unchecked):\nthe page must not read it as an empty view. See [`crate::channel_layout`].",
+      "properties": {
+        "as_of": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChannelLayoutAsOf"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The copy's newest message of the view as it was read: what the page's live stream carries\non from. Null for an empty view or a refused one."
+        },
+        "authors": {
+          "description": "The authors the chunk names, each once; `entries.author` indexes into it.",
+          "items": {
+            "$ref": "#/$defs/UserId"
+          },
+          "type": "array"
+        },
+        "channel_id": {
+          "$ref": "#/$defs/ChannelId",
+          "description": "The channel, as the request named it."
+        },
+        "entries": {
+          "$ref": "#/$defs/ChannelLayoutEntries",
+          "description": "The chunk's messages, newest first, as parallel arrays."
+        },
+        "more_before": {
+          "description": "Whether the copy holds messages of the view older than the chunk's last entry.",
+          "type": "boolean"
+        },
+        "newer": {
+          "description": "How many messages of the view are newer than the chunk's first entry: 0 for the newest\nchunk. An entry's place from the newest is `newer` plus its index.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reaches_start": {
+          "description": "Whether nothing of the view is older than the chunk's last entry: the copy holds no more\nand its claims cover the view from its start.",
+          "type": "boolean"
+        },
+        "total": {
+          "description": "How many messages of the view the copy holds; null when it may not answer for the view.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_exact": {
+          "description": "Whether `total` is every message the view has: the copy's claims cover the view from its\nstart to its newest message without a hole (and, for Slack's All, every thread's replies\nare held). False: older messages, or replies, may exist that the copy has not read.",
+          "type": "boolean"
+        },
+        "view": {
+          "$ref": "#/$defs/TimelineView",
+          "description": "The view laid out: `main` or `flat`."
+        }
+      },
+      "required": [
+        "channel_id",
+        "view",
+        "total",
+        "total_exact",
+        "newer",
+        "more_before",
+        "reaches_start",
+        "as_of",
+        "authors",
+        "entries"
+      ],
+      "type": "object"
+    },
     "ChannelSummary": {
       "description": "What this server knows of one channel's threads as a whole, carried on a timeline answer so\na channel row needs no counting of its own (`#1986 vibe-talk-one-page-complete-rows`). Absent\nfrom an older server, and when this server's cache cannot say.",
       "properties": {
@@ -5615,6 +5775,9 @@
     },
     {
       "$ref": "#/$defs/ThreadLayoutResponse"
+    },
+    {
+      "$ref": "#/$defs/ChannelLayoutResponse"
     }
   ],
   "description": "Generated from vibe-talk/src/contract.rs by `make -C vibe-talk contract`. Do not edit.",

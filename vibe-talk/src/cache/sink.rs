@@ -2872,6 +2872,58 @@ impl Sink {
             .then_some(read)
     }
 
+    /// One channel view's layout chunk from the file (`#2426` R5a, [`crate::channel_layout`]).
+    /// Read from the file alone; nothing here or behind it reads the provider.
+    ///
+    /// The view is Main on every shape (a channel narrowed to one thread lays out that thread),
+    /// a bridge's Flat for its All, and every message held of the channel for Slack's and
+    /// Discord's All ([`super::LayoutView::AllRows`]). `None` wherever a page read may not be
+    /// answered from the file either: serving off, the channel unrouted or its account unchecked,
+    /// the Threads or Thread view, or the scope blocked. Checked again after the read, as a serve
+    /// is, so rows read as one account never leave as another's.
+    pub async fn channel_layout(
+        &self,
+        channel: &ChannelId,
+        view: TimelineView,
+        before: Option<String>,
+        limit: usize,
+        excluded: Vec<String>,
+    ) -> Option<super::LayoutAnswer> {
+        if !self.serve_enabled() {
+            return None;
+        }
+        let route_of = |sink: &Self| {
+            let routes = sink.state.routes();
+            routes
+                .fills
+                .get(channel)
+                .filter(|route| sink.verification(&route.key) == Verification::Verified)
+                .map(|route| (route.key.clone(), route.shape))
+        };
+        let (key, shape) = route_of(self)?;
+        let layout_view = match (shape, view) {
+            (Shape::SlackThread, TimelineView::Main | TimelineView::Flat)
+            | (_, TimelineView::Main) => super::LayoutView::Scope(Scope::Main),
+            (Shape::Bridge, TimelineView::Flat) => super::LayoutView::Scope(Scope::Flat),
+            (Shape::Slack | Shape::DiscordNative, TimelineView::Flat) => super::LayoutView::AllRows,
+            (_, TimelineView::Thread | TimelineView::Threads) => return None,
+        };
+        let cache = self.cache()?;
+        let chan = ChanKey::new(key.clone(), channel.as_str());
+        let read = tokio::task::spawn_blocking(move || {
+            match cache.layout(&chan, &layout_view, before.as_deref(), limit, &excluded) {
+                Read::Served(answer) => Some(answer),
+                Read::Off | Read::Failed(_) | Read::Moved | Read::Blocked => None,
+            }
+        })
+        .await
+        .ok()
+        .flatten()?;
+        route_of(self)
+            .is_some_and(|(again, _)| again == key)
+            .then_some(read)
+    }
+
     /// Slack's thread list as the file holds it: the `limit` threads with the latest activity
     /// whose roots it holds whole, oldest activity first, each summarised as Slack's own list
     /// summarises it (its root, the root's first line as its title, its reply count, and its latest

@@ -106,6 +106,22 @@ for (const [label, contract] of [["web/contract.js", loadContract()], ["web/src/
     assert.throws(() => contract.decode("Message", null), /^Error: malformed Message: /);
   });
 
+  test(`${label}: a channel layout's flag word is 16 bits with the reserved bits zero`, () => {
+    // `#2426` R5a: bits 0-8 are in use (long, attachments, root, done, partial, bot, noise, blank,
+    // reacted); 9-15 are reserved and always 0, so no word exceeds 511.
+    const layout = clone(SAMPLES.ChannelLayoutResponse[0]);
+    const withFlags = (flags) => ({ ...layout, entries: { ...layout.entries, flags } });
+    assert.equal(contract.is("ChannelLayoutResponse", withFlags([0, 511, 256])), true);
+    for (const flags of [[512], [0, 1 << 15], [-1], [1.5], ["1"]]) {
+      assert.equal(contract.is("ChannelLayoutResponse", withFlags(flags)), false,
+        `a flag word ${JSON.stringify(flags)} was accepted`);
+    }
+    // A refused layout says nothing (a null total), never "no messages".
+    const refused = clone(SAMPLES.ChannelLayoutResponse[1]);
+    assert.equal(refused.total, null);
+    assert.equal(contract.is("ChannelLayoutResponse", refused), true);
+  });
+
   test(`${label}: an extra field is tolerated, so the server may add one without breaking an open page`, () => {
     for (const [root, samples] of Object.entries(SAMPLES)) {
       for (const sample of samples) {

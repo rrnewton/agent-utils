@@ -336,6 +336,12 @@ fn routes(state: AppState) -> Router {
             "/api/v1/channels/{channel_id}/threads/{thread_id}/layout",
             get(api::thread_layout),
         )
+        // `#2426` R5a: one chunk of a channel view's messages, each one's size and what it is,
+        // before their bodies, from this server's own copy alone.
+        .route(
+            "/api/v1/channels/{channel_id}/layout",
+            get(api::channel_layout),
+        )
         .route("/api/v1/channels/{channel_id}/count", get(api::count))
         // `#717 vt-unread-recap`. READ scope: a window grouped by thread with Done tags.
         .route("/api/v1/channels/{channel_id}/recap", get(api::recap))

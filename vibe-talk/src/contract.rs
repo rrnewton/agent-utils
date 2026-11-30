@@ -1365,6 +1365,77 @@ pub struct ThreadLayoutFlags {
     pub long: bool,
 }
 
+/// One channel view's layout before its bodies: `GET /api/v1/channels/{id}/layout`. `#2426
+/// vibe-talk-sparse-loading-program`, slice R5a. A chunk of the view's messages, newest first, each
+/// with its size and what it is, and where the chunk stands in the whole view, so the page can stand
+/// a box of the right height for a message it has never held and read around its id.
+///
+/// Read from this server's own copy alone (no read of the chat service begins for it). `total`
+/// null means the copy may not answer for the view at all (serving off, the account unchecked):
+/// the page must not read it as an empty view. See [`crate::channel_layout`].
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChannelLayoutResponse {
+    /// The channel, as the request named it.
+    pub channel_id: ChannelId,
+    /// The view laid out: `main` or `flat`.
+    pub view: crate::threads::TimelineView,
+    /// How many messages of the view the copy holds; null when it may not answer for the view.
+    pub total: Option<u64>,
+    /// Whether `total` is every message the view has: the copy's claims cover the view from its
+    /// start to its newest message without a hole (and, for Slack's All, every thread's replies
+    /// are held). False: older messages, or replies, may exist that the copy has not read.
+    pub total_exact: bool,
+    /// How many messages of the view are newer than the chunk's first entry: 0 for the newest
+    /// chunk. An entry's place from the newest is `newer` plus its index.
+    pub newer: u64,
+    /// Whether the copy holds messages of the view older than the chunk's last entry.
+    pub more_before: bool,
+    /// Whether nothing of the view is older than the chunk's last entry: the copy holds no more
+    /// and its claims cover the view from its start.
+    pub reaches_start: bool,
+    /// The copy's newest message of the view as it was read: what the page's live stream carries
+    /// on from. Null for an empty view or a refused one.
+    pub as_of: Option<ChannelLayoutAsOf>,
+    /// The authors the chunk names, each once; `entries.author` indexes into it.
+    pub authors: Vec<crate::model::UserId>,
+    /// The chunk's messages, newest first, as parallel arrays.
+    pub entries: ChannelLayoutEntries,
+}
+
+/// The newest message of a view when a [`ChannelLayoutResponse`] was read.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChannelLayoutAsOf {
+    /// Its message id.
+    pub newest_id: MessageId,
+    /// When this server last saw it, local milliseconds since the Unix epoch.
+    pub observed_ms: i64,
+}
+
+/// A [`ChannelLayoutResponse`] chunk's messages, newest first, as parallel arrays of one length:
+/// index `i` of every array describes the same message.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct ChannelLayoutEntries {
+    /// Message ids.
+    pub ids: Vec<MessageId>,
+    /// Creation times, provider milliseconds since the Unix epoch: the first absolute, each after
+    /// it the difference from the one before (zero or negative, newest first).
+    pub created_ms: Vec<i64>,
+    /// The stored body's length in UTF-16 code units (JavaScript's `String.length`).
+    pub length_utf16: Vec<u64>,
+    /// The stored body's lines: its line breaks plus one.
+    pub lines: Vec<u64>,
+    /// The author, as an index into the response's `authors`.
+    pub author: Vec<u32>,
+    /// What each message is, one 16-bit word of flags. Bit 0 long (past the page's fold
+    /// threshold), 1 attachments (a file line), 2 root (heads a thread with replies), 3 done
+    /// (archived by the reader), 4 partial (only a pushed snippet is held: the length is a lower
+    /// bound), 5 bot, 6 noise (this server's noise rules, as every read decides it), 7 blank (the
+    /// text is blank by the page's own rule), 8 reacted (a reaction with a count above zero).
+    /// Bits 9 to 15 are reserved and always 0, so no word exceeds 511.
+    #[schemars(inner(range(max = 511)))]
+    pub flags: Vec<u16>,
+}
+
 /// One channel's bookmark, read or written: `GET`, `PUT` and `DELETE /api/v1/channels/{id}/bookmark`.
 /// `#240 reading-bookmark`.
 ///
@@ -2408,6 +2479,8 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<MessageLabelsResponse>(),
         // `#2385 vibe-talk-thread-open-layout-first`. Appended, for the same reason.
         generator.subschema_for::<ThreadLayoutResponse>(),
+        // `#2426` R5a. Appended, for the same reason.
+        generator.subschema_for::<ChannelLayoutResponse>(),
     ]
 }
 

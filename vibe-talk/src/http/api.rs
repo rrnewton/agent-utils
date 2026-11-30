@@ -3256,6 +3256,52 @@ pub async fn recap(
     Ok(no_store(Json(response)))
 }
 
+/// Query parameters for a channel view's layout. `#2426` R5a.
+#[derive(Debug, Default, Deserialize)]
+pub struct ChannelLayoutQuery {
+    /// `main` (the default) or `flat`; a thread's layout has its own route.
+    #[serde(default)]
+    pub view: crate::threads::TimelineView,
+    /// A message of the view: the chunk is the messages older than it. Absent: the newest.
+    pub before: Option<String>,
+    /// How many messages the chunk carries: 2,000 unless given, at most 5,000.
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/v1/channels/{channel_id}/layout` — one chunk of a channel view's messages, newest
+/// first, each with its id, time, author, the stored body's size and a word of flags, and the
+/// view's counts, before any body. READ scope. Answered from this server's own copy alone: no
+/// read of the chat service begins for it, inline or behind. See [`crate::channel_layout`].
+pub async fn channel_layout(
+    State(state): State<AppState>,
+    ReadScope(_caller): ReadScope,
+    Path(channel_id): Path<String>,
+    Query(query): Query<ChannelLayoutQuery>,
+) -> Result<Response, ApiError> {
+    if !matches!(
+        query.view,
+        crate::threads::TimelineView::Main | crate::threads::TimelineView::Flat
+    ) {
+        return Err(ApiError::bad_request(
+            "view must be main or flat (a thread has its own layout route)",
+        ));
+    }
+    if let Some(before) = &query.before {
+        if before.trim().is_empty() || before.len() > 1024 || before.chars().any(char::is_control) {
+            return Err(ApiError::bad_request(
+                "before must be a non-empty message identifier",
+            ));
+        }
+    }
+    let limit = query
+        .limit
+        .unwrap_or(crate::channel_layout::DEFAULT_LIMIT)
+        .clamp(1, crate::channel_layout::MAX_LIMIT);
+    let response =
+        ops::channel_layout(&state, &channel_id, query.view, query.before, limit).await?;
+    Ok(no_store(Json(response)))
+}
+
 /// Query parameters for a thread's layout. `#2385 vibe-talk-thread-open-layout-first`.
 #[derive(Debug, Default, Deserialize)]
 pub struct ThreadLayoutQuery {
