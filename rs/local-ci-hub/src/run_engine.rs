@@ -206,13 +206,20 @@ struct Layout {
     admission_lock: PathBuf,
 }
 
+/// (device, inode) identity carried by a metadata value the
+/// caller already holds (an lstat in layout validation, an
+/// fstat on an opened fd in the walk).
+fn identity_of(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
 /// (device, inode) identity of the directory a path resolves
 /// to. Used only to compare against an identity captured at
 /// layout validation time.
 fn dir_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
-    meta.is_dir().then_some((meta.dev(), meta.ino()))
+    meta.is_dir().then_some(identity_of(&meta))
 }
 
 impl Layout {
@@ -266,7 +273,7 @@ impl Layout {
                         dir.display()
                     ));
                 }
-                Ok(_) => {
+                Ok(meta) => {
                     let canonical = dir
                         .canonicalize()
                         .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
@@ -277,7 +284,9 @@ impl Layout {
                         ));
                     }
                     if name == "run-checkouts" {
-                        layout.checkouts_identity = dir_identity(dir);
+                        // The lstat meta already held, not a
+                        // second symlink-following metadata().
+                        layout.checkouts_identity = Some(identity_of(&meta));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
@@ -298,7 +307,17 @@ impl Layout {
                         ));
                     }
                     if name == "run-checkouts" {
-                        layout.checkouts_identity = dir_identity(dir);
+                        // Freshly created: take the identity
+                        // from an lstat of the new directory.
+                        let meta = std::fs::symlink_metadata(dir)
+                            .map_err(|e| format!("cannot stat {}: {e}", dir.display()))?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(format!(
+                                "state layout directory {} is not a plain directory",
+                                dir.display()
+                            ));
+                        }
+                        layout.checkouts_identity = Some(identity_of(&meta));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -314,11 +333,13 @@ impl Layout {
 }
 
 /// Write `text` durably at `path` (temp file, fsync, rename).
-/// The temp name is unpredictable (pid, nanoseconds and a
-/// per-process sequence), created with `create_new` and
-/// `O_NOFOLLOW`, and removed again on any error after creation:
-/// a planted FIFO or symlink at a guessable temp name can
-/// neither block the writer nor receive its bytes.
+/// The temp name is unique (pid, nanoseconds and a per-process
+/// sequence) but not a secret: the safety is `create_new` with
+/// `O_NOFOLLOW`, so a planted FIFO or symlink at any temp name
+/// can neither block the writer nor receive its bytes. The
+/// temp is removed on any error after creation; a crash
+/// between create and rename can still leave a `.tmp-*` file
+/// behind for an operator to clean up.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -549,20 +570,16 @@ fn kept_needs_operator(layout: &Layout, handle: &RunHandle) -> bool {
     if sidecar.get("phase").and_then(|p| p.as_str()) == Some("row-appending") {
         return true;
     }
-    match sidecar
-        .get("sweep")
-        .and_then(|s| s.get("kept_reason"))
-        .and_then(|r| r.as_str())
-    {
+    matches!(
+        sidecar
+            .get("sweep")
+            .and_then(|s| s.get("kept_reason"))
+            .and_then(|r| r.as_str()),
         Some(reason)
-            if reason.starts_with("checkout-gitless-leftover")
-                || matches!(reason, "checkout-kind-unknown" | "row-append-unknown") =>
-        {
-            true
-        }
-        Some(reason) if reason.contains("bound") => true,
-        _ => false,
-    }
+            if reason == "checkout-gitless-leftover"
+                || reason.starts_with("checkout-gitless-leftover: ")
+                || matches!(reason, "checkout-kind-unknown" | "row-append-unknown")
+    )
 }
 
 /// Whether `run list`/`run status` should flag this handle as
@@ -1355,14 +1372,20 @@ fn list_dir(dir: &File, budget: &mut u64) -> Result<Vec<std::ffi::CString>, Stri
 /// One active-race limit remains, as with `rm -rf`: a
 /// subdirectory renamed out of the tree after it was opened is
 /// still emptied through its fd (an actively racing writer is
-/// outside the static threat model in the README). The root directory must sit on the same mount as
-/// run-checkouts itself. An unsupported openat2 (ENOSYS/EINVAL)
-/// is an error the caller keeps pending — there is no
-/// path-based fallback.
+/// outside the static threat model in the README). The root
+/// directory must sit on the same mount as run-checkouts
+/// itself. An unsupported openat2 (ENOSYS/EINVAL) is an error
+/// the caller keeps pending — there is no path-based
+/// fallback. A directory without the owner read bit cannot
+/// be opened to fchmod it and refuses. Identity is compared
+/// by (dev, inode) at open time; the validation-time
+/// run-checkouts fd is not held open, so an inode freed and
+/// reused between validation and the walk could in theory
+/// alias (holding that fd would close this).
 fn remove_tree_at(
     layout: &Layout,
     run_id: &str,
-    expected_root_identity: Option<(u64, u64)>,
+    expected_root_identity: (u64, u64),
 ) -> Result<(), String> {
     remove_tree_bounded(layout, run_id, expected_root_identity, 200_000)
 }
@@ -1370,14 +1393,20 @@ fn remove_tree_at(
 fn remove_tree_bounded(
     layout: &Layout,
     run_id: &str,
-    expected_root_identity: Option<(u64, u64)>,
+    expected_root_identity: (u64, u64),
     max_entries: u64,
 ) -> Result<(), String> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     if !valid_run_id(run_id) {
         return Err("run id cannot name a directory".to_owned());
     }
+    // Fail closed: a layout that never captured the
+    // run-checkouts identity cannot prove the first path open
+    // landed in the validated tree, so it may not walk.
+    let Some(expected_checkouts_identity) = layout.checkouts_identity else {
+        return Err("run-checkouts identity unproven".to_owned());
+    };
     const MAX_DEPTH: usize = 64;
     fn walk(
         dir: &File,
@@ -1456,12 +1485,9 @@ fn remove_tree_bounded(
     // directory the layout validated: an ancestor swapped for
     // a symlink since validation would otherwise let this one
     // path resolution land the walk in a different tree.
-    if let Some(expected) = layout.checkouts_identity {
-        let actual = checkouts
-            .metadata()
-            .map(|meta| (meta.dev(), meta.ino()))
-            .unwrap_or((0, 0));
-        if actual != expected {
+    {
+        let actual = checkouts.metadata().map(|meta| identity_of(&meta)).ok();
+        if actual != Some(expected_checkouts_identity) {
             return Err("run-checkouts identity changed".to_owned());
         }
     }
@@ -1471,12 +1497,9 @@ fn remove_tree_bounded(
         open_dir_beneath(&checkouts, &name).map_err(|e| format!("cannot open checkout: {e}"))?;
     // The opened root must be the directory the caller just
     // proved identity on, not a swapped namesake.
-    if let Some(expected) = expected_root_identity {
-        let actual = root
-            .metadata()
-            .map(|meta| (meta.dev(), meta.ino()))
-            .unwrap_or((0, 0));
-        if actual != expected {
+    {
+        let actual = root.metadata().map(|meta| identity_of(&meta)).ok();
+        if actual != Some(expected_root_identity) {
             return Err("checkout root identity changed".to_owned());
         }
     }
@@ -1555,19 +1578,20 @@ fn retire_journaled_checkout(
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return RetireOutcome::Kept("checkout-not-a-directory".to_owned());
     }
-    let expected_root_identity = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
+    let expected_root_identity = identity_of(&meta);
     // The roots themselves must still be the directories the
     // layout validated: a swapped state or run-checkouts
     // directory (same canonical names, different inodes) is
-    // refused before any deletion is contemplated.
-    if layout.state_identity.is_some() && dir_identity(&layout.state_dir) != layout.state_identity {
+    // refused before any deletion is contemplated. A layout
+    // that never captured either identity proves nothing and
+    // refuses the same way (fail closed, never a quiet skip).
+    let (Some(state_identity), Some(checkouts_identity)) =
+        (layout.state_identity, layout.checkouts_identity)
+    else {
         return RetireOutcome::Kept("checkout-path-unproven".to_owned());
-    }
-    if layout.checkouts_identity.is_some()
-        && dir_identity(&layout.checkouts) != layout.checkouts_identity
+    };
+    if dir_identity(&layout.state_dir) != Some(state_identity)
+        || dir_identity(&layout.checkouts) != Some(checkouts_identity)
     {
         return RetireOutcome::Kept("checkout-path-unproven".to_owned());
     }
@@ -1692,7 +1716,7 @@ fn retire_journaled_checkout(
             return RetireOutcome::Retired;
         }
     }
-    match remove_tree_at(layout, &handle.run_id, Some(expected_root_identity)) {
+    match remove_tree_at(layout, &handle.run_id, expected_root_identity) {
         Ok(()) => RetireOutcome::Retired,
         // Keep the stable operator class and carry the walk's
         // own reason after it (a bound, a mount crossing, an
@@ -3564,15 +3588,17 @@ mod tests {
             std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
             std::fs::set_permissions(&dir, perms).expect("chmod readonly");
         }
-        let layout = Layout::for_state_dir(&state);
-        remove_tree_at(&layout, "run-walk", None).expect("walk removes the tree");
+        let layout = Layout::validated(&state, true).expect("layout validates");
+        let root_identity = dir_identity(&checkout).expect("checkout identity");
+        remove_tree_at(&layout, "run-walk", root_identity).expect("walk removes the tree");
         assert!(!checkout.exists());
         assert!(outside.join("keep.txt").exists(), "symlink target intact");
         // The checkout root itself as a symlink is refused,
         // never followed into its target.
         std::os::unix::fs::symlink(&outside, state.join("run-checkouts/run-walk"))
             .expect("root symlink");
-        assert!(remove_tree_at(&layout, "run-walk", None).is_err());
+        let outside_identity = dir_identity(&outside).expect("outside identity");
+        assert!(remove_tree_at(&layout, "run-walk", outside_identity).is_err());
         assert!(
             outside.join("keep.txt").exists(),
             "root symlink target intact"
@@ -3585,7 +3611,7 @@ mod tests {
     fn dirfd_walk_identity_guards_refuse() {
         // A slash in the run id can never name a directory.
         let layout = Layout::for_state_dir(Path::new("/nonexistent-state"));
-        assert!(remove_tree_at(&layout, "a/b", None).is_err());
+        assert!(remove_tree_at(&layout, "a/b", (0, 0)).is_err());
         // An unreported child mount id is a refusal, exactly
         // like a different mount.
         assert!(same_mount((1, 2), None).is_err());
@@ -3602,36 +3628,47 @@ mod tests {
         for i in 0..5 {
             std::fs::write(checkout.join(format!("f{i}.txt")), "x\n").expect("bound file");
         }
-        let layout = Layout::for_state_dir(&base.join("state"));
-        let err =
-            remove_tree_bounded(&layout, "run-bound", None, 3).expect_err("entry bound refuses");
+        let layout = Layout::validated(&base.join("state"), true).expect("layout validates");
+        let root_identity = dir_identity(&checkout).expect("checkout identity");
+        // A layout that never captured the run-checkouts
+        // identity refuses before any open (fail closed, never
+        // a quiet skip of the compare).
+        let unproven = Layout::for_state_dir(&base.join("state"));
+        let err = remove_tree_at(&unproven, "run-bound", root_identity)
+            .expect_err("unproven layout refuses");
+        assert!(err.contains("identity unproven"), "{err}");
+        assert!(checkout.exists(), "unproven refusal leaves the tree");
+        let err = remove_tree_bounded(&layout, "run-bound", root_identity, 3)
+            .expect_err("entry bound refuses");
         assert!(err.contains("entry bound"), "{err}");
         assert!(checkout.exists(), "bound refusal leaves the tree");
         // The opened run-checkouts fd itself must still be the
         // directory the layout validated: a layout carrying a
         // different directory's identity refuses before the
         // walk opens the checkout root.
-        let mut wrong = Layout::for_state_dir(&base.join("state"));
+        let mut wrong = Layout::validated(&base.join("state"), true).expect("layout validates");
         wrong.checkouts_identity = dir_identity(&base);
-        let err =
-            remove_tree_at(&wrong, "run-bound", None).expect_err("checkouts identity refuses");
+        let err = remove_tree_at(&wrong, "run-bound", root_identity)
+            .expect_err("checkouts identity refuses");
         assert!(err.contains("identity changed"), "{err}");
         assert!(checkout.exists(), "identity refusal leaves the tree");
         // The opened checkout root must be the directory the
         // caller proved identity on: a different expected
         // identity refuses and leaves the tree.
-        let err = remove_tree_at(&layout, "run-bound", dir_identity(&base))
-            .expect_err("root identity refuses");
+        let wrong_root = dir_identity(&base).expect("base identity");
+        let err =
+            remove_tree_at(&layout, "run-bound", wrong_root).expect_err("root identity refuses");
         assert!(err.contains("root identity changed"), "{err}");
         assert!(checkout.exists(), "root identity refusal leaves the tree");
-        remove_tree_at(&layout, "run-bound", None).expect("unbounded-enough walk removes it");
+        remove_tree_at(&layout, "run-bound", root_identity)
+            .expect("unbounded-enough walk removes it");
         // A slash run id against a real nested tree: the walk
         // validates the id itself, so RESOLVE_BENEATH never
         // gets to accept "a/b" as a two-component path.
         let nested = base.join("state/run-checkouts/a/b");
         std::fs::create_dir_all(&nested).expect("nested tree");
         std::fs::write(nested.join("keep.txt"), "keep\n").expect("nested file");
-        assert!(remove_tree_at(&layout, "a/b", None).is_err());
+        assert!(remove_tree_at(&layout, "a/b", (0, 0)).is_err());
         assert!(nested.join("keep.txt").exists(), "slash id deletes nothing");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -3678,6 +3715,83 @@ mod tests {
     }
 
     #[test]
+    fn retire_refuses_unproven_layout_identities() {
+        // A layout that never captured its root identities
+        // proves nothing: retirement refuses before any git or
+        // walk step, and the checkout stays.
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("unproven-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state = base.join("state");
+        let validated = Layout::validated(&state, true).expect("layout validates");
+        let checkout = validated.checkouts.join("run-unproven");
+        std::fs::create_dir_all(&checkout).expect("checkout dir");
+        std::fs::write(checkout.join("keep.txt"), "keep\n").expect("checkout file");
+        let unproven = Layout::for_state_dir(&validated.state_dir);
+        let handle = RunHandle {
+            schema: SCHEMA.to_owned(),
+            run_id: "run-unproven".to_owned(),
+            commit: "a".repeat(40),
+            cell: String::new(),
+            state: RunState::Materializing,
+            cleanup: CleanupState::Pending,
+            outcome: None,
+            exit_code: None,
+            started_at: None,
+            host_limits_path: None,
+        };
+        let outcome =
+            retire_journaled_checkout(&unproven, &handle, None, &validated.state_dir, false);
+        assert!(
+            matches!(outcome, RetireOutcome::Kept(ref why) if why == "checkout-path-unproven"),
+            "unproven layout must refuse"
+        );
+        assert!(checkout.join("keep.txt").exists(), "checkout intact");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kept_needs_operator_matches_only_the_stable_classes() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("keptclass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let layout = Layout::validated(&base.join("state"), true).expect("layout validates");
+        let handle = RunHandle {
+            schema: SCHEMA.to_owned(),
+            run_id: "run-kept".to_owned(),
+            commit: "a".repeat(40),
+            cell: String::new(),
+            state: RunState::CouldNotRun,
+            cleanup: CleanupState::Pending,
+            outcome: None,
+            exit_code: None,
+            started_at: None,
+            host_limits_path: None,
+        };
+        for (reason, expected) in [
+            ("checkout-gitless-leftover", true),
+            ("checkout-gitless-leftover: depth bound", true),
+            ("checkout-kind-unknown", true),
+            ("row-append-unknown", true),
+            ("unbound", false),
+            ("bounded-by-nothing", false),
+            ("checkout-gitless-leftoverXYZ", false),
+            ("checkout-gitless-leftover:no-space", false),
+        ] {
+            let sidecar = serde_json::json!({"sweep": {"kept_reason": reason}});
+            write_sidecar(&layout, "run-kept", &sidecar).expect("sidecar writes");
+            assert_eq!(
+                kept_needs_operator(&layout, &handle),
+                expected,
+                "reason {reason:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn retire_carries_walk_bound_reason() {
         // A gitless leftover past the walk's depth bound stays
         // pending with the walk's own reason carried after the
@@ -3688,6 +3802,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let state = base.join("state");
         let layout = Layout::validated(&state, true).expect("layout validates");
+        // The configured source is this test's own scratch
+        // repository: retire's `git worktree remove` must
+        // never run against the enclosing real repository
+        // (the state dir lives under its target tree).
+        let source = base.join("source");
+        std::fs::create_dir_all(&source).expect("scratch source dir");
+        git(&source, &["init", "-q", "-b", "main", "."], false).expect("scratch source init");
         let checkout = layout.checkouts.join("run-deepbound");
         let mut deep = checkout.clone();
         for _ in 0..70 {
@@ -3709,11 +3830,10 @@ mod tests {
         let sidecar = serde_json::json!({
             "materialization": {
                 "kind": "linked-worktree",
-                "source_repo": layout.state_dir.display().to_string()
+                "source_repo": source.display().to_string()
             }
         });
-        let outcome =
-            retire_journaled_checkout(&layout, &handle, Some(&sidecar), &layout.state_dir, false);
+        let outcome = retire_journaled_checkout(&layout, &handle, Some(&sidecar), &source, false);
         assert!(
             matches!(outcome, RetireOutcome::Kept(ref why)
                 if why.starts_with("checkout-gitless-leftover:") && why.contains("depth bound")),
@@ -3792,8 +3912,11 @@ mod tests {
             deep = deep.join("d");
         }
         std::fs::create_dir_all(&deep).expect("deep tree");
-        let layout = Layout::for_state_dir(&state);
-        let err = remove_tree_at(&layout, "run-deep", None).expect_err("depth bound refuses");
+        let layout = Layout::validated(&state, true).expect("layout validates");
+        let root_identity =
+            dir_identity(&state.join("run-checkouts/run-deep")).expect("deep root identity");
+        let err =
+            remove_tree_at(&layout, "run-deep", root_identity).expect_err("depth bound refuses");
         assert!(err.contains("depth bound"), "{err}");
         assert!(
             state.join("run-checkouts/run-deep").exists(),

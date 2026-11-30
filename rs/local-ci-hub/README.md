@@ -142,7 +142,13 @@ the admission lock, or permanent admission blockage.
 `--dry-run` reports identity-proven `would-…` entries without
 executing the walk, so walk-level refusals (a bound, a mount
 crossing, an unsupported openat2) surface only on a real
-sweep.
+sweep. A checkout directory without the owner read bit
+cannot be opened to repair its permissions and stays
+pending. Directory identity is compared by (device, inode)
+when the walk opens it; the validation-time directory is
+not held open, so an inode freed and reused in between
+could in theory alias (holding that fd open would close
+this).
 
 Every writer-constructed row carries `profile` and
 `selection_mode` at the event top level and inside `legacy_row`,
