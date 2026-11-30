@@ -1831,8 +1831,9 @@ mod measure {
     /// After: the last 24 hours every hour, and the whole recent stretch once a day.
     #[tokio::test]
     async fn measure_backfill_reads_a_day_before_and_after_the_tiers() {
-        // `max_days = 14`, as on the live instance: the recent walk goes as far back as that, as
-        // the single walk did, and with both intervals at six hours this is that walk exactly.
+        // `max_days = 14`, as the live instance ran before its full-history backfill (`#595`): the
+        // recent walk goes as far back as that, as the single walk did, and with both intervals at
+        // six hours this is that walk exactly.
         const BEFORE: &str = "\n[message_cache]\nmax_days = 14\nrewalk_recent_hours = 6\n\
                               rewalk_hot_minutes = 360\n";
         const AFTER: &str = "\n[message_cache]\nmax_days = 14\n";

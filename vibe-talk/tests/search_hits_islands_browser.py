@@ -211,7 +211,13 @@ class SearchIslandApi(IslandApi):
             self.record("older")
             self.older_open.wait(120)
         if around is None or below <= 0 or above <= 0:
-            return super().timeline(query)
+            answer = super().timeline(query)
+            if around is not None:
+                # `#2603`: every around read's answer is logged once it is written (here an island's fill; a far
+                # card's growth below), so a walk can wait until each read it asked has answered before it judges
+                # what the list holds ("around-answered" is no "around" read: `count` keys on the kind or "kind:").
+                self.record("around-answered")
+            return answer
         self.record("grow")
         self.grow_hold.wait(20)
         if not self.grow_apart:
@@ -229,6 +235,7 @@ class SearchIslandApi(IslandApi):
                                   f"c:{first}" if at >= 0 and first > 0 else None)
             answer["around"] = {"target": around, "held": at >= 0, "below": below, "above": above,
                                 "more_below": at < 0 or first > 0, "more_above": at < 0 or last < len(rows) - 1}
+        self.record("around-answered")
         self.record("grow-answered")
         return answer
 
@@ -1329,8 +1336,12 @@ def filter_step(page: Page, label: str, button: str, attribute: str, value: str,
         browser_waits.wait_until(page, "() => document.getElementById('author-filter-chip').hidden", f"{label}: the author chip did not go")
     settle(page)
     standing = set(page.evaluate(STANDING_CARDS_JS))
-    check(standing == cards, f"{label}: {what}: {len(standing)} far cards stand, not {len(cards)} "
-          f"(extra {sorted(standing - cards)[:4]}, missing {sorted(cards - standing)[:4]})")
+    if standing != cards:
+        # `#2603`: say whether a missing card is held as a row now (a fill that landed after the walk's snapshot).
+        held_now = set(page.evaluate(HELD_IDS_JS))
+        check(False, f"{label}: {what}: {len(standing)} far cards stand, not {len(cards)} "
+              f"(extra {sorted(standing - cards)[:4]}, missing {sorted(cards - standing)[:4]}; "
+              f"of the missing, held as rows now {sorted((cards - standing) & held_now)[:4]})")
     seams = set(page.evaluate(SEAM_IDS_JS))
     check(seams == standing, f"{label}: {what}: the seams stand for {sorted(seams ^ standing)[:4]} wrongly")
     said = bucket_chip(page)
@@ -2057,6 +2068,17 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         settle(page)
                         if api.count("around") > around_before:
                             fills += 1
+                            # `#2603`: every read the tap asked (a far card's growth, an island's fill) answered and
+                            # drawn before the held hits are read: its rows can bring hits that then stand as rows,
+                            # and settle() alone (four still frames) does not wait for an answer still on its way
+                            # on a hot host.
+                            asked = api.count("around")
+                            wait_asked(page, api, "around-answered", asked - 1)
+                            check(api.count("around-answered") >= asked,
+                                  f"{label}: {asked - api.count('around-answered')} around read(s) the seam taps asked never answered")
+                            browser_waits.wait_until(page, "() => !document.querySelector('#discord-log > li.island-gap[aria-busy=\"true\"]')",
+                                                     f"{label}: an island fill stayed on its way")
+                            settle(page)
                     older_before = api.count("before")
                     # Hits the island now holds as rows (the grown hit, and any hit its reads brought) stand as rows
                     # under Theirs and Everyone, not as cards (`#2507`); with island seams standing in the search
