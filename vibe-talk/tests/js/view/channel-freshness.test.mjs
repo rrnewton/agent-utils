@@ -53,3 +53,42 @@ test("setting freshness draws the pill with the live words", () => {
   armed[0].fn();
   assert.equal(pill.hidden, true, "the current pill stayed after its clock");
 });
+
+test("`#2582 freshness-pill-blames-provider`: the pill keeps a decision's stale reason, and a bare state clears it", () => {
+  const state = { freshness: "fresh", freshAt: 42, refreshing: false, staleReason: null };
+  const pill = { textContent: "", hidden: true, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; }, removeAttribute(k) { delete this.attrs[k]; } };
+  const gesture = { hidden: true, getAttribute: () => null };
+  const seen = [];
+  const owner = createFreshness({
+    clock: { setTimeout: () => 1, clearTimeout: () => {} },
+    loadState: () => state,
+    side: () => false,
+    el: (id) => (id === "channel-freshness" ? pill : gesture),
+    leftEl: () => pill,
+    stamp: (at) => `at ${at}`,
+    liveAttached: () => false,
+    liveDelivery: () => "off",
+    staleWords: (stateArg, at, refreshing, what, service, reason) => { seen.push([stateArg, reason]); return `words:${stateArg}:${reason}`; },
+    chatServiceOf: () => "Slack",
+    selectedChannelId: () => "c1",
+    view: () => "discord",
+    searchOpen: () => false,
+    columnsShown: () => false,
+    sideColumn: () => ({ mode: "closed" }),
+    mainColumn: () => null,
+    inColumn: (_column, act) => act(),
+    sideColumnUp: () => false,
+    threadListFailure: () => "",
+    threadListLandedAt: () => 0,
+    setTextIfChanged: (node, text) => { node.textContent = text; },
+    holdingReader: (act) => act(),
+    keepingCardPlace: (act) => act(),
+  });
+  owner.setChannelFreshness("stale", "not_scheduled");
+  assert.equal(state.staleReason, "not_scheduled");
+  assert.equal(pill.textContent, "words:stale:not_scheduled");
+  // A state set without a reason (a read failure's, say) must not borrow the old reason.
+  owner.setChannelFreshness("slow");
+  assert.equal(state.staleReason, null);
+  assert.deepEqual(seen[seen.length - 1], ["slow", null]);
+});

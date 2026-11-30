@@ -699,6 +699,48 @@ test("`#624 voice-page-modularity`: a timeline read is counted as it is sent and
   assert.equal(reader.landedAnswer([]), null);
   assert.equal(reader.landedAnswer([a]).delta, null);
 });
+
+test("`#2582 freshness-pill-blames-provider`: a stale as_of is blamed only on the server's stated reason", () => {
+  const { createTimelineReader } = SYNC;
+  const NOW = 1800000000000;
+  const reader = createTimelineReader({
+    decoded: async () => ({ messages: [], threads: [], dismissed: [] }),
+    ledger: { epoch: () => 0, noteSent: () => {}, sentEpochOf: () => 0 },
+    order: { asked: () => 0, noteSent: () => {} },
+    pageLimit: 50,
+    channelId: () => "c/1", view: () => "flat", threadId: () => null,
+    withThreadQuery: (path) => path, searchWalkActive: () => false,
+    storeChannel: () => "c/1", selectedChannel: () => "c/1",
+    cover: () => undefined, complete: () => null, mutationAwaits: () => false,
+    refreshFailed: (payload) => Boolean(payload && payload.refresh_failed), now: () => NOW,
+  });
+  const old = new Date(NOW - 5 * 60000).toISOString();
+  const recent = new Date(NOW - 30000).toISOString();
+  // Current, and a young stand-in copy: fresh either way.
+  assert.equal(reader.freshDecision({}).freshness, "fresh");
+  assert.equal(reader.freshDecision({ as_of: recent, refresh_failed: "copy" }).freshness, "fresh");
+  // An old copy the server could not refresh: a refresh failure, as before.
+  assert.equal(reader.freshDecision({ as_of: old, refresh_failed: "copy" }).freshness, "failed");
+  // Stale with no reason — an older server sends no stale_reason — is never the provider's fault.
+  const bare = reader.freshDecision({ as_of: old });
+  assert.equal(bare.freshness, "stale", "a bare stale as_of was blamed as slow");
+  assert.equal(bare.staleReason, null);
+  // Each server reason, and what an unrecognised one falls back to.
+  assert.deepEqual([reader.freshDecision({ as_of: old, stale_reason: "not_scheduled" }).freshness,
+    reader.freshDecision({ as_of: old, stale_reason: "not_scheduled" }).staleReason], ["stale", "not_scheduled"]);
+  assert.deepEqual([reader.freshDecision({ as_of: old, stale_reason: "refreshing" }).freshness,
+    reader.freshDecision({ as_of: old, stale_reason: "refreshing" }).staleReason], ["stale", "refreshing"]);
+  assert.deepEqual([reader.freshDecision({ as_of: old, stale_reason: "provider_rate_limited" }).freshness,
+    reader.freshDecision({ as_of: old, stale_reason: "provider_rate_limited" }).staleReason],
+    ["stale", "provider_rate_limited"]);
+  assert.deepEqual([reader.freshDecision({ as_of: old, stale_reason: "provider_timeout" }).freshness,
+    reader.freshDecision({ as_of: old, stale_reason: "provider_timeout" }).staleReason], ["slow", "provider_timeout"]);
+  assert.deepEqual([reader.freshDecision({ as_of: old, stale_reason: "provider_refused" }).freshness,
+    reader.freshDecision({ as_of: old, stale_reason: "provider_refused" }).staleReason], ["slow", "provider_refused"]);
+  const unknown = reader.freshDecision({ as_of: old, stale_reason: "something-else" });
+  assert.equal(unknown.freshness, "stale", "an unrecognised reason was blamed");
+  assert.equal(unknown.staleReason, null);
+});
 test("`#624 voice-page-modularity`: reads given up on hold their view and their late answers stand or not, from the module alone", async () => {
   const { createAbandonedReads, createLiveEvents, createReadHolds } = SYNC;
   let now = 1000;

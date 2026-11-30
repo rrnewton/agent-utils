@@ -27,7 +27,7 @@ function makeFresh() {
     loadState: () => state,
     channelPoll: () => ({ armed: () => state.armed, dueAt: () => state.dueAt }),
     scheduleDiscordPoll: (ms) => calls.push(["schedulePoll", ms]),
-    setChannelFreshness: (s) => calls.push(["freshness", s]),
+    setChannelFreshness: (s, r) => calls.push(["freshness", s, r]),
     notePinsRevision: (rev) => calls.push(["pins", rev]),
     noteBookmark: () => calls.push("bookmark"),
     providerOfChannel: () => state.provider,
@@ -37,11 +37,19 @@ function makeFresh() {
   return { fresh, state, calls };
 }
 
+test("`#2582 freshness-pill-blames-provider`: a landed read hands its stale reason to the pill", () => {
+  const { fresh, state, calls } = makeFresh();
+  state.decision = { freshAt: 9, failed: false, freshness: "stale", staleReason: "not_scheduled" };
+  fresh.noteFreshRead({});
+  assert.deepEqual(calls.filter((c) => Array.isArray(c) && c[0] === "freshness"),
+    [["freshness", "stale", "not_scheduled"]]);
+});
+
 test("a landed read stamps its freshness, pins and bookmark", () => {
   const { fresh, state, calls } = makeFresh();
   fresh.noteFreshRead({ pins_revision: 7 });
   assert.equal(state.freshAt, 42);
-  assert.deepEqual(calls, [["noteRead", false], ["freshness", "fresh"], ["pins", 7], "bookmark"]);
+  assert.deepEqual(calls, [["noteRead", false], ["freshness", "fresh", undefined], ["pins", 7], "bookmark"]);
 });
 
 test("a stand-in read brings an armed poll forward, and only then", () => {

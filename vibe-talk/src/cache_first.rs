@@ -818,6 +818,80 @@ mod tests {
         );
     }
 
+    fn limited(attempts: u32) -> crate::chat::ChatError {
+        crate::chat::ChatError::RateLimited(crate::chat::RateLimitExhausted {
+            provider: "example",
+            route: "GET /timeline".to_owned(),
+            attempts,
+            waited: Duration::from_secs(1),
+            budget: Duration::from_secs(2),
+            retry_after: Duration::from_secs(1),
+            global: false,
+        })
+    }
+
+    #[test]
+    fn only_a_sent_read_that_ran_out_of_time_is_a_provider_timeout() {
+        // `#2582 freshness-pill-blames-provider`: the blame the page may show starts here, in
+        // what this channel's own last refresh actually did.
+        use crate::chat::ChatError;
+        assert_eq!(RefreshFailure::of(&ChatError::Transport("operation timed out".to_owned())), RefreshFailure::Timeout);
+        assert_eq!(RefreshFailure::of(&ChatError::time_budget_spent("the timeline")), RefreshFailure::Timeout);
+        assert_eq!(RefreshFailure::of(&ChatError::Status { status: 408, body: String::new() }), RefreshFailure::Timeout);
+        assert_eq!(RefreshFailure::of(&ChatError::Status { status: 504, body: String::new() }), RefreshFailure::Timeout);
+        assert_eq!(RefreshFailure::of(&ChatError::Status { status: 502, body: "history read timed out".to_owned() }), RefreshFailure::Timeout);
+        assert_eq!(RefreshFailure::of(&ChatError::Transport("operation timed out".to_owned()).with_provider("example")), RefreshFailure::Timeout,
+            "a provider label hid the timeout");
+        // Sent, and answered or unreachable without running out of time: no timeout blame.
+        assert_eq!(RefreshFailure::of(&ChatError::Status { status: 502, body: "upstream exited".to_owned() }), RefreshFailure::Other);
+        assert_eq!(RefreshFailure::of(&ChatError::Transport("connection reset".to_owned())), RefreshFailure::Other);
+        // The provider saying no is a refusal; this server refusing is not the provider at all.
+        assert_eq!(RefreshFailure::of(&ChatError::Status { status: 403, body: String::new() }), RefreshFailure::Refused);
+        assert_eq!(RefreshFailure::of(&ChatError::Refused("budget".to_owned())), RefreshFailure::Other);
+        // A limit the provider imposed was waited out; one never sent was this server's budget.
+        assert_eq!(RefreshFailure::of(&limited(2)), RefreshFailure::RateLimited);
+        assert_eq!(RefreshFailure::of(&limited(0)), RefreshFailure::Other);
+    }
+
+    #[test]
+    fn a_stale_reason_names_only_this_views_own_last_refresh() {
+        use crate::threads::StaleReason;
+        let schedule = RefreshSchedule::new();
+        let other = RefreshKey::view(ChannelId("C2".to_owned()), TimelineView::Flat, None);
+        // Never scheduled: the server says so, and another channel's timeout says nothing here.
+        assert_eq!(schedule.stale_reason(&view()), Some(StaleReason::NotScheduled));
+        assert!(schedule.try_schedule(&view()));
+        assert_eq!(schedule.stale_reason(&view()), Some(StaleReason::Refreshing));
+        schedule.note_failure(&view(), RefreshFailure::Timeout);
+        assert_eq!(schedule.stale_reason(&view()), Some(StaleReason::ProviderTimeout));
+        assert_eq!(schedule.stale_reason(&other), Some(StaleReason::NotScheduled),
+            "one channel's timeout blamed another channel");
+        // A later success, refusal or different failure supersedes the old timeout.
+        schedule.note_outcome(&view(), true);
+        assert_eq!(schedule.stale_reason(&view()), None, "an old timeout still blamed after a success");
+        schedule.note_failure(&view(), RefreshFailure::Timeout);
+        schedule.note_refusal(&view());
+        assert_eq!(schedule.stale_reason(&view()), None, "a budget refusal kept the timeout's blame");
+        schedule.note_failure(&view(), RefreshFailure::RateLimited);
+        assert_eq!(schedule.stale_reason(&view()), Some(StaleReason::ProviderRateLimited));
+        schedule.note_failure(&view(), RefreshFailure::Refused);
+        assert_eq!(schedule.stale_reason(&view()), Some(StaleReason::ProviderRefused));
+        schedule.note_failure(&view(), RefreshFailure::Other);
+        assert_eq!(schedule.stale_reason(&view()), None);
+    }
+
+    #[test]
+    fn a_not_scheduled_note_logs_once_per_view_per_hour_on_an_injected_clock() {
+        // `#2582`: no wall-clock waits; the throttle reads the instant it is handed.
+        let schedule = RefreshSchedule::new();
+        let other = RefreshKey::view(ChannelId("C2".to_owned()), TimelineView::Flat, None);
+        let t0 = Instant::now();
+        assert!(schedule.should_log_not_scheduled(&view(), t0), "the first note");
+        assert!(!schedule.should_log_not_scheduled(&view(), t0 + Duration::from_secs(59 * 60)), "inside the hour");
+        assert!(schedule.should_log_not_scheduled(&other, t0 + Duration::from_secs(59 * 60)), "another channel has its own hour");
+        assert!(schedule.should_log_not_scheduled(&view(), t0 + Duration::from_secs(61 * 60)), "the hour is over");
+    }
+
     #[test]
     fn a_budget_refused_refresh_is_due_again_in_seconds_and_a_success_clears_it() {
         // `#1715 vibe-talk-refresh-refused-stale-page`: a refusal by this server's own

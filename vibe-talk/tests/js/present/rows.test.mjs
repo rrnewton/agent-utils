@@ -578,6 +578,42 @@ test("`#624 voice-page-modularity`: how fresh the rows are said to be, and All's
   assert.equal(allNoticeWords("other words", { threading: true, view: "flat", messages: [], tally: () => ({ threads: new Map() }) }), "other words");
 });
 
+test("`#2582 freshness-pill-blames-provider`: stale words blame the provider only on the server's evidence", () => {
+  const { staleWords } = ROWS;
+  const hhmm = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}`; };
+  const at = 1700000000000;
+  const min = 60000;
+  const slack = () => "Slack";
+  // No reason (including an older server that sends no stale_reason) and not_scheduled: the
+  // fact only, in minutes under an hour and in hours from sixty minutes.
+  assert.equal(staleWords("stale", at, false, "messages", slack, null, at + 5 * min),
+    `Showing messages from ${hhmm(at)} · server last read Slack 5 min ago`);
+  assert.equal(staleWords("stale", at, false, "messages", slack, undefined, at + 5 * min),
+    `Showing messages from ${hhmm(at)} · server last read Slack 5 min ago`, "an older server was blamed");
+  assert.equal(staleWords("stale", at, false, "messages", slack, "not_scheduled", at + 12 * min),
+    `Showing messages from ${hhmm(at)} · server last read Slack 12 min ago`);
+  assert.equal(staleWords("stale", at, false, "messages", slack, null, at + 65 * min),
+    `Showing messages from ${hhmm(at)} · server last read Slack 1 h ago`);
+  assert.equal(staleWords("stale", at, false, "messages", slack, null, at + 3 * 60 * min),
+    `Showing messages from ${hhmm(at)} · server last read Slack 3 h ago`);
+  assert.doesNotMatch(staleWords("stale", at, false, "messages", slack, null, at + 5 * min), /slow to answer|could not answer/);
+  // Each server reason in its own words.
+  assert.equal(staleWords("stale", at, false, "messages", slack, "refreshing", at + 5 * min),
+    `Showing messages from ${hhmm(at)} · refreshing…`);
+  assert.equal(staleWords("stale", at, false, "messages", slack, "provider_rate_limited", at + 5 * min),
+    `Showing messages from ${hhmm(at)} · server waiting to re-read Slack`);
+  assert.equal(staleWords("slow", at, false, "messages", slack, "provider_timeout", at + 5 * min),
+    `Slack is slow to answer · showing messages from ${hhmm(at)}`);
+  assert.equal(staleWords("slow", at, false, "messages", slack, "provider_refused", at + 5 * min),
+    `Slack could not answer · showing messages from ${hhmm(at)}`);
+  // A read that itself timed out (the page's own evidence, no server reason) keeps the blame.
+  assert.equal(staleWords("slow", at, false, "messages", slack, null, at + 5 * min),
+    `Slack is slow to answer · showing messages from ${hhmm(at)}`);
+  // The refresh-failure words are unchanged.
+  assert.equal(staleWords("failed", at, false, "messages", slack, null, at + 5 * min),
+    `Refresh failed · showing messages from ${hhmm(at)}`);
+});
+
 test("`#624 voice-page-modularity`: a heading restates the body's first words or is not shown, from the module alone", () => {
   const { headingOf, headingLength } = ROWS;
   const message = { content: "Deploy at dawn\nWe ship the thing.", heading: { tag: "Ops", time: "07:00", title: "Deploy at dawn", cut: 14 } };
