@@ -1812,18 +1812,6 @@ fn forwarded_global_args(cli: &Cli) -> Vec<std::ffi::OsString> {
     args
 }
 
-/// Spawn the detached supervisor for one admitted run. The
-/// child starts a new session, ignores SIGHUP, has exactly
-/// the life-lock and ready-pipe fds (dup'd onto their fixed
-/// numbers, everything else closed), its stdio is its own
-/// `<id>.supervisor.log` (the validator's log is truncated
-/// and rewritten by supervision, so the supervisor's own
-/// output must not share it), and its environment is the
-/// caller's minus the git variables `clear_git_env` removes
-/// plus the two fd names — a caller capturing this process's
-/// output gets EOF when `run start` exits, never a hang on
-/// the supervisor. `LOCAL_CI_HUB_SUPERVISOR_EXE` overrides
-/// the supervisor binary (an internal test seam).
 /// How a detached start chooses its supervisor binary. The
 /// production binary passes `Production` and contains no
 /// override seam at all; the test-only seam binary passes
@@ -1834,6 +1822,7 @@ pub enum SupervisorExe {
     /// This executable, resolved at spawn time.
     Production,
     /// A stand-in supervisor binary (test seam binary only).
+    #[doc(hidden)]
     Override(PathBuf),
 }
 
@@ -1846,6 +1835,19 @@ fn supervisor_exe(mode: &SupervisorExe) -> Result<PathBuf, String> {
     }
 }
 
+/// Spawn the detached supervisor for one admitted run. The
+/// child starts a new session, ignores SIGHUP, has exactly
+/// the life-lock and ready-pipe fds (dup'd onto their fixed
+/// numbers, everything else closed), its stdio is its own
+/// `<id>.supervisor.log` (the validator's log is truncated
+/// and rewritten by supervision, so the supervisor's own
+/// output must not share it), and its environment is the
+/// caller's minus the git variables `clear_git_env` removes
+/// plus the two fd names — a caller capturing this process's
+/// output gets EOF when `run start` exits, never a hang on
+/// the supervisor. A supervisor-binary override exists only
+/// in the separate test seam bin, which passes it through
+/// `mode`; this shared code never reads the variable itself.
 fn spawn_supervisor(
     cli: &Cli,
     admitted: &crate::run_engine::AdmittedRun,

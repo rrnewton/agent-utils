@@ -69,9 +69,9 @@ pub const SUPERVISOR_LIFE_FD: i32 = 100;
 /// Fixed fd the supervisor inherits the ready pipe on.
 pub const SUPERVISOR_READY_FD: i32 = 101;
 
-/// Environment naming a supervisor binary override. Honored
-/// only in builds with the `test-supervisor-exe` feature
-/// (test builds); stripped from the supervisor's and the
+/// Environment naming a supervisor binary override. Only
+/// the separate `local-ci-hub-test-seam` bin reads it; the
+/// variable is stripped from the supervisor's and the
 /// validator's environment either way.
 pub const SUPERVISOR_EXE_ENV: &str = "LOCAL_CI_HUB_SUPERVISOR_EXE";
 
@@ -4947,27 +4947,54 @@ mod tests {
         let err = supervise_detached(&project, run_id, &base, wrong_dup, pipe_fds[1], &mut append)
             .expect_err("wrong life fd refuses");
         assert!(err.contains("life lock fd mismatch"), "{err}");
-        // Correct life fd, incomplete sidecar (no fetched).
+        // A second, independent open of the real lock file
+        // while the first open still holds it: same identity,
+        // but a different open file description, so the
+        // supervisor must refuse it as not held.
         use fs2::FileExt;
         let life =
             open_lock_file(&life_lock_path(&layout.engine, run_id), true).expect("life lock opens");
         life.try_lock_exclusive().expect("life lock held");
-        let life_dup = unsafe { libc::fcntl(life.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        assert!(life_dup >= 0);
+        let second_life = open_lock_file(&life_lock_path(&layout.engine, run_id), true)
+            .expect("second life lock opens");
+        // SAFETY: dup of our own independent open fd for the
+        // call to own; the dup keeps the second description.
+        let second_dup = unsafe { libc::fcntl(second_life.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(second_dup >= 0);
         let mut pipe2_fds = [0 as libc::c_int; 2];
         assert_eq!(
             unsafe { libc::pipe2(pipe2_fds.as_mut_ptr(), libc::O_CLOEXEC) },
             0
         );
-        let err = supervise_detached(&project, run_id, &base, life_dup, pipe2_fds[1], &mut append)
+        let err = supervise_detached(
+            &project,
+            run_id,
+            &base,
+            second_dup,
+            pipe2_fds[1],
+            &mut append,
+        )
+        .expect_err("second open of held life lock refuses");
+        assert!(err.contains("life lock not held"), "{err}");
+        drop(second_life);
+        // Correct life fd, incomplete sidecar (no fetched).
+        let life_dup = unsafe { libc::fcntl(life.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(life_dup >= 0);
+        let mut pipe3_fds = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe3_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let err = supervise_detached(&project, run_id, &base, life_dup, pipe3_fds[1], &mut append)
             .expect_err("incomplete sidecar refuses");
         assert!(err.contains("sidecar is incomplete"), "{err}");
-        // The ready pipe saw no ready byte. Both write ends
+        // The ready pipes saw no ready byte. Their write ends
         // were owned (and closed) by the calls above; only
         // our read ends remain to close.
         unsafe {
             libc::close(pipe_fds[0]);
             libc::close(pipe2_fds[0]);
+            libc::close(pipe3_fds[0]);
         }
         drop(life);
         let _ = std::fs::remove_dir_all(&base);

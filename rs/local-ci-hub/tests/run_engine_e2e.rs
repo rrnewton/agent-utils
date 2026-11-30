@@ -91,11 +91,16 @@ case "$TOY_MODE" in
     # it (its atomic rename can land between the rm and the
     # mkdir below and recreate the file).
     i=0
+    found=
     while [ $i -lt 600 ]; do
-      grep -q '"validator"' "$state/runs-engine/$id.json" 2>/dev/null && break
+      if grep -q '"validator"' "$state/runs-engine/$id.json" 2>/dev/null; then
+        found=1
+        break
+      fi
       i=$((i + 1))
       sleep 0.05
     done
+    [ -n "$found" ] || exit 99
     rm -f "$state/runs-engine/$id.json"
     mkdir "$state/runs-engine/$id.json"
     printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
