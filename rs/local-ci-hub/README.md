@@ -72,9 +72,15 @@ pid.
 
 `run start --wait COMMIT` executes one synchronous validation:
 admission under `[validate] admission_slots`, the cleanup-debt
-bound, and the disk floor; a detached checkout materialized at
-the exact commit under `<state_dir>/run-checkouts/` (journaled in
-the run handle and the `run-engine/v1` sidecar before it exists);
+bound, and the disk floor; a shared clone with its own ref
+store (`git clone --shared --no-checkout`, then one detached
+checkout) materialized at the exact commit under
+`<state_dir>/run-checkouts/` (journaled in the run handle and
+the `run-engine/v1` sidecar before it exists; the clone's
+`origin` remote is removed before the validator runs, and
+the clone only borrows the source object store through
+alternates, so the source must not prune objects a live
+clone borrows);
 the `[validate] command` argv in its own process group with
 output streamed to `<state_dir>/run-logs/`; and the terminal
 row, spooled and fanned out through the same writers as
@@ -104,7 +110,10 @@ half-removed checkout whose git linkage is already gone is
 removed by a dirfd-relative walk (openat2 with
 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`,
 bounded depth and entry counts, special files unlinked by
-name and never opened); if a sweep reports `row-append-unknown`, publish
+name and never opened). Clone checkouts — intact, or partial
+from a crash between clone and checkout — retire through
+that same walk; linked worktrees journaled by an older
+binary retire through git's worktree registry. If a sweep reports `row-append-unknown`, publish
 any spooled row (`ledger publish`) and rerun sweep — it will
 preserve the verdict it then finds — and if no row ever
 surfaces the run stays pending for an operator to resolve
@@ -178,10 +187,12 @@ layer; `receipt verify` itself does no I/O beyond the ledger.
 Rows that carry no evidence at all keep the legacy behaviour
 (judged by the other clauses) — accepted policy while pre-floor
 ledgers exist. Two trust limits are named, not hidden: the
-validator runs inside a linked worktree of the source
-repository, so it must be trusted code (it could move the
-source's refs and lower later floors; isolating it from the
-source's ref store is future work), and child containment is
+validator runs inside a clone with its own ref store and no
+remote, which closes git-level ref/config poisoning of the
+source, so it must still be trusted code (a validator with
+plain filesystem access could still write into the borrowed
+objects directory, and that stays inside the stated model:
+trusted code, static confusion), and child containment is
 process-group based — a grandchild that calls `setsid`, or a
 `SIGKILL` of the engine itself, escapes the group kill (only a
 cgroup would close that). Without a configured remote the

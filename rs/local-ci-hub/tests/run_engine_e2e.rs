@@ -90,6 +90,14 @@ case "$TOY_MODE" in
     mkdir "$state/runs-engine/$id.json"
     printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
     exit 0 ;;
+  poison)
+    printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
+    state=$(dirname "$(dirname "$LOCAL_CI_HUB_RESULT_FILE")")
+    { echo "remotes:[$(git remote)]"; echo "remote-cfg:[$(git config --local --get-regexp '^(remote\.|url\..*insteadof|.*pushurl)' 2>/dev/null)]"; echo "gitdir-kind:$([ -d .git ] && echo dir || echo file)"; echo "alternates:[$(cat .git/objects/info/alternates 2>/dev/null)]"; } > "$state/poison-facts.txt"
+    git update-ref refs/heads/main HEAD~1 2>/dev/null || true
+    git update-ref refs/heads/poisoned HEAD 2>/dev/null || true
+    git push origin HEAD:refs/heads/main 2>/dev/null || true
+    exit 0 ;;
   noresult)
     exit 0 ;;
   selfkill)
@@ -200,6 +208,21 @@ fn hub_env(fx: &Fixture, mode: &str, env: &[(&str, &str)], extra: &[&str]) -> Ou
         .arg(&fx.ledger)
         .args(extra)
         .current_dir(&fx.src)
+        .output()
+        .expect("hub runs")
+}
+
+fn hub_in_dir(fx: &Fixture, dir: &Path, mode: &str, extra: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
+    local_ci_hub::store::clear_git_env(&mut command);
+    command.env("TOY_MODE", mode);
+    command
+        .arg("--config")
+        .arg(&fx.config)
+        .arg("--repo")
+        .arg(&fx.ledger)
+        .args(extra)
+        .current_dir(dir)
         .output()
         .expect("hub runs")
 }
@@ -322,6 +345,98 @@ fn pass_run_qualifies_through_receipt_verify() {
         "stdout {} stderr {}",
         stdout(&verify),
         String::from_utf8_lossy(&verify.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn clone_validator_cannot_poison_source_refs_or_config() {
+    // The ref-poisoning regression at the heart of 3b: the
+    // validator moves its own clone's main, creates a branch,
+    // and tries to push — the SOURCE refs and config must be
+    // byte-identical afterwards, and the clone it ran in had
+    // no remote of any name, no push URL, and no insteadOf.
+    let fx = fixture("poison");
+    let source_config_before = std::fs::read(fx.src.join(".git/config")).expect("source config");
+    let source_refs_before = git(&fx.src, &["show-ref"]);
+    let out = hub(
+        &fx,
+        "poison",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-poison",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let facts = std::fs::read_to_string(fx.state.join("poison-facts.txt")).expect("poison facts");
+    assert!(facts.contains("remotes:[]"), "{facts}");
+    assert!(facts.contains("remote-cfg:[]"), "{facts}");
+    assert!(facts.contains("gitdir-kind:dir"), "{facts}");
+    assert!(facts.contains("/.git/objects"), "{facts}");
+    assert_eq!(
+        git(&fx.src, &["rev-parse", "main"]),
+        fx.c2,
+        "source main moved by the validator"
+    );
+    assert_eq!(
+        git(&fx.src, &["show-ref"]),
+        source_refs_before,
+        "source refs changed by the validator"
+    );
+    assert_eq!(
+        std::fs::read(fx.src.join(".git/config")).expect("source config"),
+        source_config_before,
+        "source .git/config mutated by the run"
+    );
+    let sidecar = std::fs::read_to_string(fx.state.join("runs-engine/run-poison.json"))
+        .expect("sidecar written");
+    assert!(sidecar.contains("clone-shared"), "{sidecar}");
+    assert!(handle_text(&fx, "run-poison").contains("\"state\": \"passed\""));
+    assert!(
+        !fx.state.join("run-checkouts/run-poison").exists(),
+        "clone retired"
+    );
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn relative_source_repo_materializes_a_clone() {
+    // --source-repo "src" from the fixture base: execute
+    // canonicalizes the source once, so the clone source
+    // argument cannot re-resolve against the repo itself
+    // (which would look for src/src and fail materialization).
+    let fx = fixture("relsrc");
+    let out = hub_in_dir(
+        &fx,
+        &fx.base,
+        "pass",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-relsrc",
+            "--source-repo",
+            "src",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("\"row_written\":true"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(handle_text(&fx, "run-relsrc").contains("\"state\": \"passed\""));
+    assert!(
+        !fx.state.join("run-checkouts/run-relsrc").exists(),
+        "clone retired"
     );
     let _ = std::fs::remove_dir_all(&fx.base);
 }
@@ -911,6 +1026,40 @@ fn make_checkout(fx: &Fixture, run_id: &str) {
     );
 }
 
+fn write_clone_sidecar_file(fx: &Fixture, run_id: &str, phase: &str) {
+    let engine = fx.state.join("runs-engine");
+    std::fs::create_dir_all(&engine).expect("engine dir");
+    let checkout = fx.state.join("run-checkouts").join(run_id);
+    std::fs::write(
+        engine.join(format!("{run_id}.json")),
+        format!(
+            "{{\"schema\":\"local-ci-hub/run-engine/v1\",\"run_id\":\"{run_id}\",\"phase\":\"{phase}\",\"commit\":\"{}\",\"checkout\":\"{}\",\"materialization\":{{\"kind\":\"clone-shared\",\"source_repo\":\"{}\"}}}}",
+            fx.c2,
+            checkout.display(),
+            fx.src.display()
+        ),
+    )
+    .expect("clone sidecar file");
+}
+
+fn make_partial_clone(fx: &Fixture, run_id: &str) {
+    // A crash between clone and checkout: a --no-checkout
+    // clone (own .git directory, alternates, no working tree).
+    let checkout = fx.state.join("run-checkouts").join(run_id);
+    std::fs::create_dir_all(fx.state.join("run-checkouts")).expect("checkouts dir");
+    git(
+        &fx.src,
+        &[
+            "clone",
+            "--shared",
+            "--no-checkout",
+            "--",
+            fx.src.to_str().expect("utf8"),
+            checkout.to_str().expect("utf8"),
+        ],
+    );
+}
+
 #[test]
 fn sweep_reconciles_crash_fixtures_and_is_idempotent() {
     use fs2::FileExt;
@@ -1237,6 +1386,48 @@ fn sweep_refuses_hostile_dotdot_handle_and_retires_gitless_debt() {
     assert!(!gitless.exists(), "gitless debt retired by the walk");
     assert!(handle_text(&fx, "run-gitless").contains("\"could-not-run\""));
     assert!(handle_text(&fx, "run-gitless").contains("\"done\""));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn sweep_retires_partial_clone_crash_debt() {
+    // Crash between clone and checkout: a materializing
+    // handle, a clone-shared sidecar, and a --no-checkout
+    // clone (own .git directory, no working tree yet). Sweep
+    // terminalizes the orphan and retires the clone through
+    // the dirfd walk.
+    let fx = fixture("sweepclone");
+    write_handle_file(&fx, "run-clone-partial", "materializing", "pending");
+    write_clone_sidecar_file(&fx, "run-clone-partial", "materializing");
+    make_partial_clone(&fx, "run-clone-partial");
+    let checkout = fx.state.join("run-checkouts/run-clone-partial");
+    assert!(checkout.join(".git").is_dir(), "clone .git directory");
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(!checkout.exists(), "partial clone retired by the walk");
+    assert!(handle_text(&fx, "run-clone-partial").contains("\"could-not-run\""));
+    assert!(handle_text(&fx, "run-clone-partial").contains("\"done\""));
+    // Idempotent: a second sweep finds only terminal debt done.
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 
