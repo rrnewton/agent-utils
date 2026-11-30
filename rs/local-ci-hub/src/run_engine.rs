@@ -264,7 +264,12 @@ impl Layout {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
-                    std::fs::create_dir(dir)
+                    // create_dir_all is idempotent when a
+                    // concurrent sweep/start creates the same
+                    // layout directory first; the canonical and
+                    // symlink checks below still refuse anything
+                    // that is not the expected plain directory.
+                    std::fs::create_dir_all(dir)
                         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
                     let canonical = dir
                         .canonicalize()
