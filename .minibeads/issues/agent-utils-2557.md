@@ -1,6 +1,6 @@
 ---
 title: 'filter-walk-past-far-cards: a filter change while far search cards stand walks back through the plain older step, drawing that page above every far card and losing the hits it loaded'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: cl-loading
@@ -77,3 +77,17 @@ Reachability, measured by cl-loading 2026-11-29, 7:00-8:00 AM ET (liaison 1260; 
 - Owner: a fresh lane, mu-filterwalk (liaison 1261), based on main. It reads these logs in cl-loading's scratch, `r4c/p2551/`.
 
 Related: `#2551`, `#2502`, `#2426` (R2, R4), `#243`, `#262`.
+
+## Resolution
+
+Landed on main as 4a57030f0 (four commits on dbad6fad, gated head 693c7e133), and live: deployed 2026-11-29 at 6:17 PM ET as 033d879f, bundled with `#2552`, with a clean watch.
+
+While a far search card stands, the filter walk never reads the plain older page: `placeFilterAnchor` and `walkToFilterAnchor` in filterplace.ts now require that no far card stands before walking, with `farCardsStanding` wired in main.js from the placed hits in the visible list. The reader falls through to the existing substitute — the far card standing for the kept message, or the nearest shown card or row. No around read was needed: every kept message in the failing sequence is held, a standing card, or has a shown neighbour.
+
+The acceptance criteria:
+- The new filterwalk scene (grow under Mine, two island fills, Theirs, Everyone) asserts no plain older read, time order, and a card or a row for every hit: passes on phone, desk and desk2, including after the `#2551a` rebase whose fills run the filtered search pass.
+- The unit test for the guard fails on the pre-fix tree for the exact reason (the plain older read is called) and passes with the fix; the node suite passes whole (3551).
+- The full R4 walk, `#2545`'s walks, the overlay and boot_guard walks, scripts-check and typecheck pass; the owner gate on 693c7e133 was green with failed and incomplete empty.
+- Stills of the list after Everyone (light and dark, phone, desk and desk2) were approved by the liaison.
+
+Waived for this change by the liaison: keyboard-open and Discuss-open still cells (a placement fix; no new surface and no composer touched). Design review finding F2 (the Threads scope pill checked at phone/desk but not desk2) is pre-existing on main's page, shown by a desk/desk2 pair of stills from the unfixed tree; no issue filed, at the liaison's direction.
