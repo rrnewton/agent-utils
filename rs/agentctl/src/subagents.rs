@@ -19052,7 +19052,10 @@ pub(crate) mod tests {
                     fail_panes: AtomicBool::new(false),
                     probe_gate_armed: AtomicBool::new(false),
                     probe_gate_target: AtomicU64::new(0),
-                    probe_gate: Arc::new((Mutex::new(ProbeGate::default()), std::sync::Condvar::new())),
+                    probe_gate: Arc::new((
+                        Mutex::new(ProbeGate::default()),
+                        std::sync::Condvar::new(),
+                    )),
                     fail_pane_info_once: Arc::new(AtomicBool::new(false)),
                     add_sibling_on_read: AtomicBool::new(false),
                     require_start_lock: AtomicBool::new(false),
@@ -25349,12 +25352,7 @@ fi
         fixture.client.started.store(true, Ordering::Relaxed);
         for (index, name) in names.iter().enumerate() {
             let pane = format!("fleet-{index}");
-            fixture
-                .client
-                .panes
-                .lock()
-                .unwrap()
-                .push(Fake::pane(&pane));
+            fixture.client.panes.lock().unwrap().push(Fake::pane(&pane));
             // Each pane resumes its own session, as real panes do;
             // without this every pane reports the fake's default
             // session and a resolve finds the fleet ambiguous.
@@ -25362,10 +25360,7 @@ fi
                 pane.clone(),
                 (
                     "codex".to_owned(),
-                    vec![
-                        "--session-id".to_owned(),
-                        format!("fleet-thread-{index}"),
-                    ],
+                    vec!["--session-id".to_owned(), format!("fleet-thread-{index}")],
                 ),
             );
             let mut options = fixture.adopt_options();
@@ -25381,10 +25376,7 @@ fi
         // listing never reaches three and fails the count below.
         let fixture = Fixture::new();
         adopt_fleet(&fixture, &["fleet-a", "fleet-b", "fleet-c", "fleet-d"]);
-        fixture
-            .client
-            .probe_gate_target
-            .store(3, Ordering::SeqCst);
+        fixture.client.probe_gate_target.store(3, Ordering::SeqCst);
         fixture
             .client
             .probe_gate_armed
@@ -25405,9 +25397,10 @@ fi
             );
         }
         assert_eq!(rows.len(), 4, "{rows:?}");
-        assert!(rows
-            .iter()
-            .all(|row| row["probe_error"].is_null()), "{rows:?}");
+        assert!(
+            rows.iter().all(|row| row["probe_error"].is_null()),
+            "{rows:?}"
+        );
     }
 
     #[test]
