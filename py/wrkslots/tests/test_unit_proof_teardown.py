@@ -2325,7 +2325,7 @@ def test_n6_post_delete_recovery_reports_the_private_admin_from_the_retained_reg
         assert "submodule-admin-pending:" not in output.err  # no partial count
         assert "registration-pending:" in output.err and "registration-removed:" not in output.err
         return
-    # #2392 (lead-014 2026-11-30 4:51 PM ET, reversing D3 here; a stated goalpost
+    # #2392 (the lead, 2026-11-30 4:51 PM ET, reversing D3 here; a stated goalpost
     # change: this test asserted the registration and its modules untouched): the
     # inventory is complete and the checkout proven gone, so exactly this
     # registration is retired, its private module repository with it, each named
@@ -4292,7 +4292,7 @@ def test_state_home_quarantine_leftover_is_listed_and_finished_by_reclaim_orphan
     assert not (home.parent / quarantine).exists()
 
 
-# ------ #2392 D3 reversed for this case (lead-014 2026-11-30): exact retirement after the delete
+# ------ #2392 D3 reversed for this case (the lead, 2026-11-30): exact retirement after the delete
 
 
 def test_subvolume_route_retires_exactly_this_checkouts_registration_after_the_delete(

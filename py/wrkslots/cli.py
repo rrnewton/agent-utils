@@ -73141,7 +73141,7 @@ def _validate_subvolume_delete_first(
     if bind_slot is not None:
         fenced_slot.rmdir()
     _interrupt_for_test("after-validate-subvolume-delete")
-    # #2392 (seat F1/F2; the lead's C10 decision; lead-014 2026-11-30 4:51 PM
+    # #2392 (seat F1/F2; the lead's C10 decision; the lead, 2026-11-30 4:51 PM
     # ET reversing D3 for this case): the whole-subvolume delete above is
     # this path's only deleter of checkout files, for the unit-proof teardown
     # and the census-based removal alike. After it -- the delete is proven:
@@ -73735,7 +73735,7 @@ def _finish_remove_paths_in_policy(
                 repositories=repositories,
                 already_deleted=True,
             )
-            # #2392 (lead-014 2026-11-30, reversing D3 here): the checkout is
+            # #2392 (the lead, 2026-11-30, reversing D3 here): the checkout is
             # proven gone (the guard above), so exactly its registrations are
             # retired below, after the private-admin inventory (an unknown
             # inventory keeps them: nothing is deleted on a partial count).

@@ -22160,7 +22160,7 @@ def test_recover_clears_leftover_registration_only_in_second_repo(
     # second repository is still cleared by recover.
     # #2392 (a stated goalpost change, twice): #1766 cleared it with a
     # repository-wide `git worktree prune`; the slice (D3) kept it and
-    # reported it pending; lead-014 (2026-11-30 4:51 PM ET) reversed D3 for
+    # reported it pending; the lead (2026-11-30 4:51 PM ET) reversed D3 for
     # this case. recover drops wrkslots' own lock and retires EXACTLY this
     # checkout's registration (its admin directory, by its gitdir back-link,
     # after re-checking the path is missing), and nothing else: a
