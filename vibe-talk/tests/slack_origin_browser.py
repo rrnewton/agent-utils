@@ -90,7 +90,7 @@ def main() -> int:
                 page.add_init_script(
                     "try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
                 page.goto(base + "/", wait_until="load")
-                page.wait_for_selector("#view-switch", state="visible", timeout=20_000)
+                page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
                 for _ in range(3):
                     if not page.locator("#discord-channel").is_hidden():
                         break
@@ -100,10 +100,10 @@ def main() -> int:
                         break
                     except Exception:
                         continue
-                page.wait_for_selector("#discord-channel", state="visible", timeout=20_000)
+                page.wait_for_selector("#discord-channel", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
                 page.wait_for_function(
                     "() => document.body.innerText.includes('Ada shipped the fix.')",
-                    timeout=20_000)
+                    timeout=browser_waits.HANG_BACKSTOP_MS)
                 # Send from the composer: the page's exact send request.
                 page.wait_for_selector("#channel-compose-text", state="visible", timeout=20_000)
                 page.fill("#channel-compose-text", "sent from the page in the origin walk")

@@ -304,17 +304,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, url: str, label: str, 
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(url, wait_until="load")
-            page.fill("#api-token", TOKEN)
-            page.click("#save-token")
-            try:
-                page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                    page.click("#welcome-start")
-            except Exception:
-                pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-            page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+            browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
             last = "303" if named else "302"
-            page.wait_for_selector(f'#discord-log > li[data-id="{last}"]', timeout=10_000)
+            page.wait_for_selector(f'#discord-log > li[data-id="{last}"]', timeout=browser_waits.HANG_BACKSTOP_MS)
             for scheme in ("dark", "light"):
                 page.emulate_media(color_scheme=scheme)
                 if not mobile:

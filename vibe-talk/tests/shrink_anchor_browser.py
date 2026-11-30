@@ -46,6 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import browser_waits
 import offline_cache_browser as fixture
 import page_sources
 from offline_cache_browser import TOKEN, Json, check, handler_for, said
@@ -288,17 +289,7 @@ def collect_frames(page: Page, index: int, want_folded: bool) -> list[Json]:
 
 
 def open_fold(page: Page) -> None:
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function(
-            "() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden",
-            timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     until(page, "() => document.querySelectorAll('#discord-log > li[data-id]').length > 0", "the channel did not open")
     page.evaluate("() => document.getElementById('action-menu-open').click()")
     until(page, "() => { const b = document.getElementById('todo-filter');"
@@ -569,6 +560,7 @@ def run(chromium: object, args: argparse.Namespace, label: str, width: int, heig
                 profile, headless=True, executable_path=args.browser_executable,
                 viewport={"width": width, "height": height}, color_scheme=scheme,
                 device_scale_factor=2.625 if touch else 1, is_mobile=touch, has_touch=touch)
+            browser_waits.hot_host_timeouts(context)
             init = ""
             if after_unread:
                 init += "try { localStorage.setItem('vibe-talk.voice.after-done', 'unread'); } catch (e) {}\n"
@@ -670,6 +662,7 @@ def shots(chromium: object, args: argparse.Namespace) -> list[str]:
                             profile, headless=True, executable_path=args.browser_executable,
                             viewport={"width": width, "height": height}, color_scheme=scheme,
                             device_scale_factor=2.625 if touch else 1, is_mobile=touch, has_touch=touch)
+                        browser_waits.hot_host_timeouts(context)
                         page = context.pages[0]
                         page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
                         open_fold(page)

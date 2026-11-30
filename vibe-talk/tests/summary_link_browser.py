@@ -358,7 +358,7 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
     page.context.add_init_script(
         "try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
     page.goto(base + "/", wait_until="load")
-    page.wait_for_selector("#view-switch", state="visible", timeout=20_000)
+    page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     for _ in range(3):
         if not page.locator("#discord-channel").is_hidden():
             break
@@ -368,7 +368,7 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
             break
         except Exception:
             continue
-    page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=20_000)
+    page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     loaded = page.evaluate(
         "() => [...document.querySelectorAll('#discord-log > li[data-id]')]"
         ".map(r => r.getAttribute('data-id'))")
@@ -943,9 +943,11 @@ def main() -> int:
                     phone = browser.new_context(
                         viewport={"width": 412, "height": 915}, has_touch=True, is_mobile=True,
                         color_scheme=scheme)
+                    browser_waits.hot_host_timeouts(phone)
                     walk(phone.new_page(), base, f"phone-412-{scheme}", shots)
                     desk = browser.new_context(viewport={"width": 1280, "height": 800},
                                                 color_scheme=scheme)
+                    browser_waits.hot_host_timeouts(desk)
                     walk(desk.new_page(), base, f"desk-1280-{scheme}", shots)
                 browser.close()
             print("summary link browser: phone and desk, light and dark walks passed")

@@ -207,15 +207,7 @@ def first_row(found: Json) -> Json:
 
 
 def sign_in(desk: Desk) -> None:
-    desk.page.fill("#api-token", fixture.TOKEN)
-    desk.page.click("#save-token")
-    try:
-        desk.page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if desk.page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            desk.page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    desk.page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(desk.page, fixture.TOKEN, browser_waits.SetupWatch(desk.page), ready="#search-toggle")
     desk.wait_for("() => document.querySelectorAll('#discord-log > li[data-id]').length >= 2",
                   "the channel did not open", seconds=20)
 

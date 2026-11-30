@@ -287,11 +287,7 @@ def main() -> int:
                 page.add_init_script(script)
                 page.goto(url, wait_until="load")
                 # `#1781`: a token-seeded first run meets the Welcome; dismiss it.
-                try:
-                    page.wait_for_function("() => !document.getElementById('screen-welcome').hidden", timeout=3_000)
-                    page.click("#welcome-start")
-                except Exception:
-                    pass
+                browser_waits.enter_main(page, browser_waits.SetupWatch(page))
                 return context, page, errors
 
             with tempfile.TemporaryDirectory(prefix="vibe-talk-device-a-") as profile_a, \

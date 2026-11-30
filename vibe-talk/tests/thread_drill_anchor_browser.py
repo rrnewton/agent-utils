@@ -320,9 +320,7 @@ class Walk:
 
 def drill_anchor_walk(walk: Walk) -> None:
     page = walk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     # Sign-in lands on the Channel (`#1781`): no switch press, it is already up.
     walk.wait_for(f"() => !!document.querySelector('#discord-log > li[data-ids~=\"{ANCHOR}\"]')",
                   "the channel did not open")
