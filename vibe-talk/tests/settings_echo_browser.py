@@ -114,11 +114,13 @@ def walk(page: Page, base: str, label: str) -> list[str]:
             continue
     page.wait_for_selector("#audio-source", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     wait_note(page, "GET - answered")
-    # The cloud voice on, agreed with the server, before the race.
+    # The cloud voice on, agreed with the server, before the race. The server holds no value for the key (each walk
+    # forgets it first), so it is agreed only once a push or the first pass's seed carrying it is answered: wait for
+    # that either way. A switch already on is the sign-in's default, not yet on the server.
     if page.locator("#audio-source").get_attribute("aria-checked") != "true":
         page.click("#audio-source")
         wait_switch(page, "true")
-        wait_note(page, "PUT agent answered")
+    wait_note(page, "PUT agent answered")
     check(held_value(base) == "agent", f"{label}: the server does not hold the cloud voice before the race: "
           f"{held_value(base)!r}")
     page.evaluate("() => { window.__holdOff = true; }")
