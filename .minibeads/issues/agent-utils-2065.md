@@ -8,7 +8,7 @@ labels:
 - agentctl
 - testing
 created_at: 2026-11-21T12:45:00-05:00
-updated_at: 2026-11-28T19:17:00-05:00
+updated_at: 2026-11-30T14:01:00-05:00
 ---
 
 # Description
@@ -31,6 +31,7 @@ Fast first: quarantine the affected cases out of gating, each with a pointer to 
 - No gating wrkslots or agentctl test reads the live host process table for its verdict.
 - The census-not-closed, exiting-process and non-dumpable-holder cases are each covered by deterministic tests on a controlled inventory.
 - The quarantine is removed once the hermetic versions pass under the gate's load.
+- `test_census_late_fork.py::test_naming_matches_read_argv_and_environ_from_proc` is re-enabled (its `load_quarantine` mark removed) and green 20 times in a row on a hot host (load1 >= 237).
 
 # Notes
 
@@ -155,3 +156,5 @@ The holder scan's 600 s timeouts in the two image unmount tests are the #2372 su
 - **Related.**
   - Two `test_worktrees_image` busy-holder tests hit the 600 s per-test timeout inside `scan_mount_holders` on another gate. #2372's test fix (906b54fc) gives them a fixture proc root, and its production change (#2372 50a174b4, pending) parses each distinct mount table once.
   - Outside #2065, noted for #2382's audit annex: `cross.herdr-run.differential`, `rust.merge-queue.test` and `vibe-talk.check.documents-browser` were red in the discovery gate.
+
+2026-11-30, cl-flaketriage for coordb (liaison decision under owner rule 346): `test_census_late_fork.py::test_naming_matches_read_argv_and_environ_from_proc` is quarantined in code by the commit "wrkslots tests: quarantine the #2065 census naming check in code (rule 346)", with `@pytest.mark.load_quarantine(issue="#2065", reason=...)`. It is excluded from the shards by default and named in the run summary. It still runs on demand with `WRKSLOTS_INCLUDE_QUARANTINED=1` or `-m load_quarantine`. Its logged reds 11-28 to 11-30: `python.wrkslots.shard-13` on 4eca6aa1b and `python.wrkslots.shard-5` on 6c8354d6c, both heads that did not touch `py/wrkslots`.

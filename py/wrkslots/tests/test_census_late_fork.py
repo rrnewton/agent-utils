@@ -415,6 +415,13 @@ def test_a_holder_born_after_the_first_listing_still_refuses(
         census.assert_slot_unused(slot, None, ignore_current_process=False)
 
 
+# Disabled under owner rule 346 until #2065 makes it hermetic: it reads the live host
+# process table (a real child's argv and environ) and failed on unrelated heads on a
+# busy host. Run it on demand with WRKSLOTS_INCLUDE_QUARANTINED=1 (or -m load_quarantine).
+@pytest.mark.load_quarantine(
+    issue="#2065",
+    reason="#2065: disabled from gating under rule 346 until it is hermetic; it reads the live host process table and failed on unrelated heads on a busy host",
+)
 def test_naming_matches_read_argv_and_environ_from_proc(slot: Path) -> None:
     """The real argv/environ reader finds a target named by a live process."""
 
