@@ -77,6 +77,13 @@ directly on a shown held row. Then:
     answer; a date window typed (its answer held; a guard, since `#2507` drops the far cards outside it at
     once) is judged against the held rows: from Jan 6 the step back still offers to search before them, from
     Jan 7 it says the older history lies outside the dates;
+  * threads-reply and no-threads (`#2503 far-card-not-islandable-no-seam`): a far card that cannot stand as an
+    island (a far thread reply in Main with "in threads" on; every far card on a chat service without threads,
+    whose page reads `/channels/<id>/page`) stands on a passive seam, never on the held rows: a muted line, no
+    control (nothing to press or focus inside, no role, no pointer, not thumb-tall), a tap on it asks nothing
+    and moves nothing; fifty cards keep fifty seams. Its words name the step back ("“Search before” at the top
+    loads them") while that is drawn offering to search further back, and say to close the search while it is
+    not (a walk further back under way); after the walk no passive seam says "not loaded" over what it loaded;
   * in every scene nothing sends a read-state write (server-side count of the read-state routes).
 
 Negative control: on main's page the far cards have no seams (the first check fails). Counts and
@@ -144,7 +151,8 @@ CARDS_JS = "() => document.querySelectorAll('#discord-log > li[data-server-hit=\
 # The words of each standing far card's seam: its own line (`#2502`: the seam may also carry the line of the hidden
 # stretch after it, a gap line of its own).
 SEAMS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-hit-seam]')]
-  .filter((li) => !li.classList.contains('search-hidden')).map((li) => (li.querySelector('.island-gap-line')?.textContent || '').trim())"""
+  .filter((li) => !li.classList.contains('search-hidden')).map((li) => (li.querySelector('.island-gap-line')?.textContent
+    || li.querySelector('.island-gap-passive-text')?.innerText || '').trim())"""
 
 
 class SearchIslandApi(IslandApi):
@@ -187,11 +195,21 @@ class SearchIslandApi(IslandApi):
         # answer after ("search-answered"), so a walk can read the page with a refined ask out and the old cards up.
         self.search_open = threading.Event()
         self.search_open.set()
+        self.older_open = threading.Event()
+        self.older_open.set()
+
+    def search_rows(self) -> list[Json]:
+        """The messages the server's search reads, oldest first (a subclass may add rows no page carries)."""
+        return list(self.messages)
 
     def timeline(self, query: dict[str, list[str]]) -> Json:
         around: str | None = (query.get("around") or [""])[0] or None
         below = int(query.get("below", ["10"])[0])
         above = int(query.get("above", ["10"])[0])
+        if around is None and query.get("before"):
+            # `#2503`: an older page (a walk further back, a scroll's step) waits here while `older_open` is cleared.
+            self.record("older")
+            self.older_open.wait(120)
         if around is None or below <= 0 or above <= 0:
             return super().timeline(query)
         self.record("grow")
@@ -229,7 +247,7 @@ class SearchIslandApi(IslandApi):
             self.searches.append(dict(query))
         self.search_open.wait(120)
         with self.lock:
-            rows = list(self.messages)
+            rows = self.search_rows()
         words = (query.get("q") or [""])[0].lower()
         below = (query.get("below") or [""])[0]
         below_ms = int(below) if below else None
@@ -308,6 +326,42 @@ THREAD_ID = "spaces/A/threads/islands"
 # The long thread's replies (review f1ec W3): enough to scroll the right column at 1920x1080.
 THREAD_REPLIES = 30
 
+# `#2503 far-card-not-islandable-no-seam`: the far thread reply the threads-reply scene's server search finds.
+REPLY_ID = "9500"
+
+
+class ReplyHitIslandApi(SearchThreadIslandApi):
+    """`#2503`: the thread fixture (its root message 50, older than every far hit), plus one more reply in that thread
+    saying the word at message 1100's time + 30 s: older than the newest page, newer than every far hit, so with "in
+    threads" on it is the newest far card. Only the server's search reads it: Main's pages carry roots, and no read of
+    the thread is made. A reply cannot stand as an island in Main (nothing in Main would grow)."""
+
+    def __init__(self) -> None:
+        super().__init__((), old_thread=True)
+        base = self.messages[1100]
+        root = self.thread_rows[0]
+        self.reply: Json = {**base, "id": REPLY_ID, "content": f"A reply in the long thread: {WORD} spotted again. " + FILL,
+                            "timestamp": str(base["timestamp"]).replace(":00Z", ":30Z"),
+                            "thread": {"id": THREAD_ID, "root_message_id": root["id"], "is_root": False,
+                                       "reply_count": THREAD_REPLIES + 1, "reply_count_exact": True}}
+        self.reply.pop("labels", None)
+
+    def search_rows(self) -> list[Json]:
+        return sorted([*self.messages, self.reply], key=self.ms_of)
+
+
+class NoThreadsIslandApi(SearchIslandApi):
+    """`#2503`: the same channel on a chat service without threads (`threading_supported` false). Its page reads the
+    channel with `GET /channels/<id>/page`, answered as the timeline is; no far card can stand as an island there."""
+
+    def client_config(self, scope: str) -> Json:
+        return {**super().client_config(scope), "threading_supported": False}
+
+    def extra_get(self, path: str, query: dict[str, list[str]]) -> tuple[int, Json] | None:
+        if path.endswith("/page"):
+            return 200, self.timeline(query)
+        return super().extra_get(path, query)
+
 
 # `#2442` R5: the sentences the place-keeper says for a selection a filter hides; this walk can say the first.
 SENTENCES = ("Filtered out — the nearest is here.", "Not pinned — the nearest pin is here.",
@@ -367,11 +421,11 @@ def open_page(chromium: BrowserType, args: argparse.Namespace, api: SearchIsland
     return context, page, errors, ""
 
 
-def search(page: Page, api: SearchIslandApi, label: str, query: str = WORD) -> None:
+def search(page: Page, api: SearchIslandApi, label: str, query: str = WORD, cards: int = len(HIT_INDEXES)) -> None:
     page.click("#search-toggle")
     page.fill("#search-field", query)
-    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === {len(HIT_INDEXES)}",
-                             f"{label}: the fifty far hits did not stand as cards")
+    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === {cards}",
+                             f"{label}: the {cards} far hits did not stand as cards")
     check(len(api.searches) >= 1 and api.searches[-1].get("q") == [query], f"{label}: the search asked {api.searches}")
 
 
@@ -636,6 +690,159 @@ def refine(page: Page, api: SearchIslandApi, label: str) -> str:
             f"same with them gone; {WORD!r} typed on asked below the oldest held row ({asked.get('below')}), not the oldest far "
             f"card ({card_ms}), and all {len(HIT_INDEXES)} cards stood after its answer; a date window typed, its answer out (a "
             f"guard): {'; '.join(said)}")
+
+
+# `#2503 far-card-not-islandable-no-seam` (liaisons 1324, 1325): what a passive seam says while the step back is not
+# drawn offering to search further back; and, while it is, the words naming it (the phone opens shorter).
+PASSIVE_FALLBACK = "Older messages not loaded · close the search to load them"
+
+
+def passive_named(page: Page, name: str) -> str:
+    narrow = bool(page.evaluate("() => window.matchMedia('(max-width: 480px)').matches"))
+    return f"{'Not loaded' if narrow else 'Older messages not loaded'} · “{name}” at the top loads them"
+
+
+def passive_words(page: Page) -> set[str]:
+    return {passive_named(page, "Search before"), PASSIVE_FALLBACK}
+
+
+# Each far card standing, with what stands next below it: [card id, kind, the seam's hit id].
+PASSIVE_CENSUS_JS = """() => { const shown = (li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0;
+  const out = [];
+  for (const card of document.querySelectorAll('#discord-log > li[data-server-hit="card"]')) {
+    if (!shown(card)) continue;
+    let next = card.nextElementSibling; while (next && !shown(next)) next = next.nextElementSibling;
+    const kind = !next ? 'none' : next.classList.contains('island-gap-passive') ? 'passive'
+      : next.hasAttribute('data-hit-seam') ? 'seam' : next.hasAttribute('data-server-hit') ? 'card' : 'row';
+    out.push([card.getAttribute('data-id'), kind, next ? next.getAttribute('data-hit-seam') : null]); }
+  return out; }"""
+# Each standing passive seam's words as drawn (one opening of the two shows).
+PASSIVE_TEXTS_JS = """() => [...document.querySelectorAll('#discord-log > li.island-gap-passive')]
+  .filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0)
+  .map((li) => [li.getAttribute('data-hit-seam'), (li.querySelector('.island-gap-passive-text')?.innerText || '').trim()])"""
+# Why a passive seam would read as a control: a button or focusable in its words, a role or tab stop, taking focus,
+# a pointer cursor, a thumb-tall target. [hit id, reasons] for each that does. (The "N unmatched messages" line a
+# search puts on a seam, `#2502`, is that stretch's own control, not the seam's: not judged here.)
+PASSIVE_CONTROL_JS = """() => { const out = [];
+  for (const li of document.querySelectorAll('#discord-log > li.island-gap-passive')) {
+    if (li.getClientRects().length === 0) continue; const why = [];
+    const words = li.querySelector(':scope > .island-gap-passive-words');
+    if (!words) { out.push([li.getAttribute('data-hit-seam'), 'no words']); continue; }
+    if (words.querySelector('button, a[href], input, select, textarea, [tabindex], [role], [contenteditable]')) why.push('a control in its words');
+    if (li.hasAttribute('role') || li.tabIndex >= 0) why.push(`role ${li.getAttribute('role')} tabindex ${li.getAttribute('tabindex')}`);
+    li.focus(); if (document.activeElement === li) why.push('takes focus');
+    if (getComputedStyle(words).cursor === 'pointer') why.push('a pointer cursor');
+    const height = words.getBoundingClientRect().height; if (height >= 40) why.push(`${height.toFixed(0)} px tall`);
+    if (why.length) out.push([li.getAttribute('data-hit-seam'), why.join(', ')]); }
+  return out; }"""
+# A passive seam wholly on screen, uncovered: [hit id, x, y] of its middle, or null.
+PASSIVE_SPOT_JS = """() => { const a = document.getElementById('scroll-area'); const b = a.getBoundingClientRect(); const foot = b.top + a.clientHeight;
+  for (const li of document.querySelectorAll('#discord-log > li.island-gap-passive')) {
+    if (li.classList.contains('search-hidden') || li.getClientRects().length === 0) continue; const r = li.getBoundingClientRect();
+    if (r.top < b.top + 60 || r.bottom > foot - 60) continue; const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    const hit = document.elementFromPoint(x, y); if (!hit || !li.contains(hit)) continue;
+    return [li.getAttribute('data-hit-seam'), x, y]; }
+  return null; }"""
+
+
+def passive_seams(page: Page, api: SearchIslandApi, label: str, touch: bool, scene: str) -> str:
+    """`#2503 far-card-not-islandable-no-seam` (liaisons 1324, 1325): a far card that cannot stand as an island (a far
+    thread reply in Main with "in threads" on; every far card on a chat service without threads) stands on a PASSIVE
+    seam, never on the held rows: under each such card a muted line, no control (nothing inside to press or focus, no
+    role, no pointer, not thumb-tall), and a tap on it does nothing (no read asked, the reader 0.00 px); R4's fifty
+    cards keep fifty seams. Its words, both ways: while the step back at the list's head is drawn offering to search
+    further back, the seam names it by its own name ("Search before"); while it is not (a walk further back under way,
+    its reads held), the seam says to close the search instead; and after the walk, each seam that names it again
+    finds it drawn so."""
+    if scene == "threads-reply":
+        # "in threads" on: the far reply joins the cards, the newest of them.
+        page.evaluate("() => document.getElementById('search-bucket-threads').click()")
+        browser_waits.wait_until(page, f"() => ({CARDS_JS})() === {len(HIT_INDEXES)}",
+                                 f"{label}: with in-threads on, the far reply did not join the cards")
+        settle(page)
+    census = page.evaluate(PASSIVE_CENSUS_JS)
+    cards = [str(one[0]) for one in census]
+    passive = {REPLY_ID} if scene == "threads-reply" else set(cards)
+    check(len(cards) == len(HIT_INDEXES), f"{label}: {len(cards)} far cards stand, not {len(HIT_INDEXES)}")
+    check(scene != "threads-reply" or REPLY_ID in cards, f"{label}: the far reply {REPLY_ID} is not among the cards")
+    seams = int(page.evaluate("() => document.querySelectorAll('#discord-log > li[data-hit-seam]').length"))
+    check(seams == len(HIT_INDEXES), f"{label}: {seams} seams stand among the {len(HIT_INDEXES)} far cards (R4: one each)")
+    wrong = [one for one in census
+             if one[1] != ("passive" if str(one[0]) in passive else "seam") or str(one[2]) != str(one[0])]
+    check(not wrong, f"{label}: not every far card stands on its own seam, passive where it cannot be an island: {wrong[:4]}")
+    check(page.evaluate(NEWEST_CARD_NEXT_JS) is None and not page.evaluate(TOUCHING_JS),
+          f"{label}: a far card stands directly on a held row ({page.evaluate(NEWEST_CARD_NEXT_JS)!r}, {page.evaluate(TOUCHING_JS)})")
+    controls = page.evaluate(PASSIVE_CONTROL_JS)
+    check(not controls, f"{label}: a passive seam reads as a control: {controls[:3]}")
+    # Its words while the step back offers to search further back: it names that control, which is drawn so.
+    step_back = page.evaluate(STEP_BACK_JS)
+    texts = page.evaluate(PASSIVE_TEXTS_JS)
+    named = passive_named(page, "Search before")
+    check(isinstance(step_back, str) and step_back.startswith("Search before"),
+          f"{label}: the step back says {step_back!r}, not an offer to search further back")
+    check(len(texts) == len(passive) and all(text == named for _, text in texts),
+          f"{label}: the passive seams say {sorted({text for _, text in texts})}, not {named!r}")
+    # A tap on one: nothing asked, nothing moved, nothing focused.
+    spot = page.evaluate(PASSIVE_SPOT_JS)
+    if spot is None:
+        page.evaluate("""() => { const li = document.querySelector('#discord-log > li.island-gap-passive:not(.search-hidden)');
+          if (li) li.scrollIntoView({block: 'center'}); }""")
+        stand_still(page, f"{label}: the list never stood still after bringing a passive seam into view")
+        spot = page.evaluate(PASSIVE_SPOT_JS)
+    check(isinstance(spot, list), f"{label}: no passive seam stood uncovered on screen to tap")
+    assert isinstance(spot, list)
+    seam_id = str(spot[0])
+    before_top = page.evaluate(TOP_JS, seam_id)
+    asked = (api.count("grow"), len(api.searches), api.count("older"))
+    tap_at(page, (float(spot[1]), float(spot[2])), touch)
+    frames(page, 6)
+    quiet(page)
+    after_top = page.evaluate(TOP_JS, seam_id)
+    moved = abs(float(after_top) - float(before_top))
+    check(rule_370(moved), f"{label}: a tap on far card {seam_id}'s passive seam moved the card {moved:.2f} px")
+    check((api.count("grow"), len(api.searches), api.count("older")) == asked,
+          f"{label}: a tap on a passive seam asked something (grow, search, older: {asked} -> "
+          f"{(api.count('grow'), len(api.searches), api.count('older'))})")
+    focused = page.evaluate("() => !!document.activeElement && !!document.activeElement.closest('li.island-gap-passive')")
+    check(not focused, f"{label}: a tap on a passive seam focused it")
+    # The step back not drawn so (a walk further back under way, its reads held): every passive seam says to close the
+    # search instead.
+    api.older_open.clear()
+    older = api.count("older")
+    page.evaluate("() => document.getElementById('load-older').click()")
+    wait_asked(page, api, "older", older)
+    frames(page, 4)
+    walking = page.evaluate(STEP_BACK_JS)
+    texts_walking = page.evaluate(PASSIVE_TEXTS_JS)
+    check(not (isinstance(walking, str) and walking.startswith("Search before")),
+          f"{label}: with a walk further back under way the step back still says {walking!r}")
+    check(texts_walking != [] and all(text == PASSIVE_FALLBACK for _, text in texts_walking),
+          f"{label}: with the step back saying {walking!r}, the passive seams say {sorted({t for _, t in texts_walking})}, not "
+          f"{PASSIVE_FALLBACK!r}")
+    api.older_open.set()
+    browser_waits.wait_until(page, """() => { const b = document.getElementById('load-older');
+      return !b || b.hidden || !/^(Fetching|Stopping)/.test(b.textContent.trim()); }""", f"{label}: the walk further back never ended")
+    settle(page)
+    # After it, both ways again, whatever the walk loaded: a seam naming the step back finds it drawn so, and one
+    # saying to close the search finds it not.
+    after = page.evaluate(STEP_BACK_JS)
+    texts_after = page.evaluate(PASSIVE_TEXTS_JS)
+    offering = isinstance(after, str) and after.startswith("Search before")
+    check(all(text == (named if offering else PASSIVE_FALLBACK) for _, text in texts_after),
+          f"{label}: after the walk the step back says {after!r} and the passive seams say {sorted({t for _, t in texts_after})}")
+    # And none says "not loaded" over a stretch the walk loaded: a passive seam stands only under a card older than the
+    # oldest row the list now holds.
+    by_id = {str(row["id"]): row for row in api.search_rows()}
+    held_now = [api.ms_of(by_id[one]) for one in page.evaluate(HELD_IDS_JS) if one in by_id]
+    oldest_now = min(held_now) if held_now else None
+    stale = [one for one, _ in texts_after if oldest_now is not None and str(one) in by_id and api.ms_of(by_id[str(one)]) >= oldest_now]
+    check(not stale, f"{label}: after the walk (the list holding back to {oldest_now}) passive seams still say not loaded under "
+          f"cards {stale[:5]} inside what is loaded")
+    return (f"{scene} (#2503): {len(cards)} far cards, {seams} seams, {len(passive)} of them passive (under "
+            f"{'the far reply' if scene == 'threads-reply' else 'every card'}), none a control, none on a held row; their words "
+            f"{named!r} with the step back saying {step_back!r}, {PASSIVE_FALLBACK!r} with it saying {walking!r}; a tap on "
+            f"{seam_id}'s moved it {moved:.2f} px and asked nothing; after the walk ({after!r}) {len(texts_after)} passive "
+            f"seam(s) stood, worded to match")
 
 
 def reader_scroll(page: Page, touch: bool, dy: float) -> None:
@@ -1290,6 +1497,11 @@ def kept_rows(page: Page, before: dict[str, Json]) -> list[str]:
     return kept
 
 
+# The view chooser's value, or null where it is not drawn or not enabled (`#2503`: a chat service without threads
+# has no view to choose).
+THREAD_SELECT_JS = "() => { const s = document.getElementById('thread-select'); return s && !s.hidden && !s.disabled && s.getClientRects().length > 0 ? s.value : null; }"
+
+
 def open_scene(chromium: BrowserType, args: argparse.Namespace, api: SearchIslandApi, profile: str, label: str,
                width: int, height: int, touch: bool, two: bool, port: int, open_thread: bool,
                timezone: str | None = None) -> tuple[object, Page, list[str], int]:
@@ -1332,28 +1544,30 @@ def open_scene(chromium: BrowserType, args: argparse.Namespace, api: SearchIslan
             page.mouse.move(x, y)
             page.mouse.wheel(0, -40)
             frames(page, 3)
-    elif page.evaluate("() => document.getElementById('thread-select').value") != "flat":
+    elif page.evaluate(THREAD_SELECT_JS) not in (None, "flat"):
         page.select_option("#thread-select", "flat")
     settle(page)
     return context, page, errors, int(page.evaluate(ROWS_JS))
 
 
-def searched(page: Page, api: SearchIslandApi, label: str, held: int, query: str = WORD) -> tuple[int, int]:
-    """Search; while it stands: rows held plus fifty cards, a seam below each far card and none hidden,
+def searched(page: Page, api: SearchIslandApi, label: str, held: int, query: str = WORD,
+             expected: int = len(HIT_INDEXES)) -> tuple[int, int]:
+    """Search; while it stands: rows held plus `expected` (fifty) cards, a seam below each far card and none hidden,
     and no far card on a held row. Answers (rows, cards)."""
-    search(page, api, label, query)
+    search(page, api, label, query, expected)
     frames(page, 4)
     during = int(page.evaluate(ROWS_JS))
     cards = int(page.evaluate(CARDS_JS))
-    check(during == held and cards == len(HIT_INDEXES),
-          f"{label}: while searching the list holds {during} rows and {cards} cards, not {held} and {len(HIT_INDEXES)}")
+    check(during == held and cards == expected,
+          f"{label}: while searching the list holds {during} rows and {cards} cards, not {held} and {expected}")
     seams = page.evaluate("() => document.querySelectorAll('#discord-log > li[data-hit-seam]').length")
     # A seam between each two far cards and one below the newest of them; the oldest stands under the
     # list's head, whose "Older messages" control already says what lies below it.
-    check(seams == len(HIT_INDEXES), f"{label}: {seams} seams stand among the far cards, not {len(HIT_INDEXES)}")
+    check(seams == expected, f"{label}: {seams} seams stand among the far cards, not {expected}")
     shown_seams = page.evaluate(SEAMS_JS)
     check(len(shown_seams) == seams, f"{label}: {seams - len(shown_seams)} of the far cards' seams are hidden by the filter")
-    check(set(shown_seams) <= {"Messages not loaded"}, f"{label}: a far card's seam says {set(shown_seams)}")
+    # `#2503`: a card that cannot stand as an island has a passive seam, in its own words.
+    check(set(shown_seams) <= {"Messages not loaded", *passive_words(page)}, f"{label}: a far card's seam says {set(shown_seams)}")
     touching = page.evaluate(NEWEST_CARD_NEXT_JS)
     check(touching is None, f"{label}: the newest far card stands directly on {touching!r}")
     on_rows = page.evaluate(TOUCHING_JS)
@@ -1436,18 +1650,21 @@ def clear_on_card(page: Page, api: SearchIslandApi, label: str, two: bool, touch
 PROFILES = {"phone": ("phone-412", 412, 915, True, False), "desk": ("desk-1280", 1280, 800, False, False),
             "desk2": ("desk2-1920", 1920, 1080, False, True)}
 SCENES = ("grow", "interrupt-scroll", "interrupt-page", "interrupt-close", "links", "author", "clear", "note", "closed",
-          "closed-moved", "label", "label-fill", "panel-taps", "late-fill", "open-thread", "filterwalk", "refine")
+          "closed-moved", "label", "label-fill", "panel-taps", "late-fill", "open-thread", "filterwalk", "refine",
+          "threads-reply", "no-threads")
 
 
 def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int, height: int, touch: bool,
          two: bool = False) -> list[str]:
     notes: list[str] = []
     wanted = getattr(args, "scenes", SCENES)
-    scenes = [one for one in SCENES if one in wanted and (two or one != "open-thread")]
+    # Two columns need threads: a chat service without them shows one (`#2503`'s no-threads scene).
+    scenes = [one for one in SCENES if one in wanted and (two or one != "open-thread") and not (two and one == "no-threads")]
     for scene in scenes:
         held_hits = NOTE_HELD_HITS if scene in ("grow", "note") else ()
         linked, mine = scene == "links", scene in ("author", "late-fill", "filterwalk")
-        api: SearchIslandApi = (SearchThreadIslandApi(held_hits, old_thread=scene == "open-thread", linked=linked, mine=mine)
+        api: SearchIslandApi = (ReplyHitIslandApi() if scene == "threads-reply" else NoThreadsIslandApi(held_hits) if scene == "no-threads"
+                                else SearchThreadIslandApi(held_hits, old_thread=scene == "open-thread", linked=linked, mine=mine)
                                 if two else SearchIslandApi(held_hits, linked=linked, mine=mine))
         server = ThreadingHTTPServer(("127.0.0.1", 0), island_handler(api))
         server.daemon_threads = True
@@ -1458,6 +1675,11 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 context, page, errors, held = open_scene(chromium, args, api, profile, label, width, height, touch, two,
                                                          server.server_port, scene == "open-thread",
                                                          "UTC" if scene == "refine" else None)
+                if scene == "threads-reply" and page.evaluate(THREAD_SELECT_JS) not in (None, "main"):
+                    # `#2503`: Main, where a far reply cannot stand as an island (nothing in Main would grow).
+                    page.select_option("#thread-select", "main")
+                    settle(page)
+                    held = int(page.evaluate(ROWS_JS))
                 selected = ""
                 said_text: object = ""
                 newest = str(api.messages[NOTE_SELECTED]["id"])
@@ -1472,7 +1694,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 # Growth waits on the wire until the walk lets it go: the counts below are of what the page asks.
                 api.hold.clear()
                 during, cards = searched(page, api, f"{label} {scene}", held, f"label:{LABEL}" if scene in ("label", "label-fill")
-                                         else REFINE_FIRST if scene == "refine" else WORD)
+                                         else REFINE_FIRST if scene == "refine" else WORD,
+                                         # `#2503`: in Main the far reply is the threads bucket's, off until the scene turns it on.
+                                         len(HIT_INDEXES) - 1 if scene == "threads-reply" else len(HIT_INDEXES))
                 if args.screenshots:
                     page.screenshot(path=str(args.screenshots / f"{label}-{scene}-searching.png"))
                 if scene == "grow":
@@ -1999,6 +2223,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 elif scene == "refine":
                     api.hold.set()
                     notes.append(refine(page, api, label))
+                elif scene in ("threads-reply", "no-threads"):
+                    api.hold.set()
+                    notes.append(passive_seams(page, api, label, touch, scene))
                 else:
                     if scene == "note":
                         hidden = page.evaluate(f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{selected}"]');

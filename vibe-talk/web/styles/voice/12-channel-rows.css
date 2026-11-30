@@ -471,6 +471,52 @@
   color: var(--ink);
 }
 
+/*
+ * `#2503 far-card-not-islandable-no-seam` (liaison 1324): the seam below a far search card that cannot stand as an
+ * island (a far reply in Main, any far card on a chat service without threads). It says the stretch is not loaded
+ * and how to load it, but it is no control, so it must not look like the seam a tap grows: a dotted rule, not a
+ * dashed one; smaller words; no thumb-tall target; no pointer, press or focus look. Plain text to a screen reader.
+ */
+.messages li.island-gap-passive {
+  padding: 0;
+}
+
+.messages li.island-gap-passive .island-gap-passive-words {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.25rem 0.5rem;
+  color: var(--muted);
+  font-size: calc(0.74rem * var(--msg-scale));
+  letter-spacing: 0.02em;
+  text-align: center;
+  cursor: default;
+}
+
+.messages li.island-gap-passive .island-gap-passive-words::before,
+.messages li.island-gap-passive .island-gap-passive-words::after {
+  content: "";
+  flex: 1 1 0;
+  min-width: 1rem;
+  border-top: 1px dotted var(--edge);
+}
+
+/* The desk says "Older messages not loaded", the phone "Not loaded"; one of the two openings is drawn. */
+.messages li.island-gap-passive .island-gap-passive-narrow {
+  display: none;
+}
+
+@media (max-width: 480px) {
+  .messages li.island-gap-passive .island-gap-passive-wide {
+    display: none;
+  }
+
+  .messages li.island-gap-passive .island-gap-passive-narrow {
+    display: inline;
+  }
+}
+
 /* `#2502` (liaisons 1222, 1247): a seam folded into the seam standing just before it (nothing loaded between the
    two, so they stand for one unloaded stretch) is not drawn. The module that owns it keeps it, and the search's
    next pass shows it again once something stands between (searchrows.ts `collapseSeams`). */

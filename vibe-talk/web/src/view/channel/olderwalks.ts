@@ -11,7 +11,7 @@ import type { Message, SearchScope } from "../../contract/index.ts";
 import { DISCORD_PAGE_LIMIT, exactReplyCount, threadOf } from "../../core/channels/index.ts";
 import type { ChannelStore, ReplyTally } from "../../core/channels/index.ts";
 import { failureWords, searchMomentWords, searchWalkProgress, searchWalkWords } from "../../present/notices/index.ts";
-import { setClassWord, setTextIfChanged } from "../dom/index.ts";
+import { classWords, setClassWord, setTextIfChanged } from "../dom/index.ts";
 import { HIT_SEAM_MARK, SERVER_HIT_AT, SERVER_HIT_MARK, insertPlacedHits, isMessageRow, rowSentMs, rowShown } from "./rows.ts";
 import type { TimelineColumn, TimelineColumnSteps, TimelineOlderPages, TimelineSelection } from "./readcore.ts";
 import type { CancelSignal } from "../../ports/index.ts";
@@ -716,6 +716,8 @@ function searchOlder() {
         if (!(walk.controller && walk.controller.signal.aborted)) walk.read += 1;
         if (!searchWalkHolds(walk, column) || walk.stopping) break;
         countSearchWalk(walk);
+        // `#2503`: the far cards' seams stand against what the list holds now (`placeHitsForWalk`).
+        if (column === columns.main) inColumn(columns.main, placeHitsForWalk);
         // How many have come so far, on the control (`searchWalkProgress`).
         renderOlderControl();
         if (walk.found >= SEARCH_OLDER_HITS) break;
@@ -739,6 +741,8 @@ function searchOlder() {
         // another search has taken over from says nothing there.
         const holds = searchWalkHolds(walk, column);
         if (holds) countSearchWalk(walk);
+        // `#2503`: and after a last step that Stop cut short before the loop placed for it.
+        if (holds && column === columns.main) inColumn(columns.main, placeHitsForWalk);
         column.searchWalk = null;
         const text = holds ? searchWalkNote(walk, reason, failure) : "";
         column.searchNote = text ? { key: walk.key, text } : null;
@@ -1522,7 +1526,11 @@ const seamNodes = new Map<string, HTMLElement>();
  * item 1: a thread opened on the right older than Main's window took every far card's seam away).
  */
 function heldOldestMs(): number | null {
-  return deps.viewOldestMs ? deps.viewOldestMs() : null;
+  const held = deps.viewOldestMs ? deps.viewOldestMs() : null;
+  // `#2503`: a chat service without threads keeps no timeline rows for its view (its list is read page by page), so
+  // there the oldest row the list holds is read from the list itself, never a placed far card (`oldestLoadedMs`,
+  // `#2504`). Without it no far card there had a seam, and each stood on the held rows as if the stretch were loaded.
+  return held !== null || providerFacts.threading() ? held : oldestLoadedMs();
 }
 
 /** `#2426` R4: whether `hit` can stand as an island here: the fold's, the seams' and the place-keeper's one test. */
@@ -1548,9 +1556,10 @@ function hitSeams(placed: readonly { at: number; node: HTMLElement }[]): { at: n
     const gap = gaps.find((one) => at > one.olderMs && at < one.newerMs);
     return gap ? `gap:${gap.olderMs}` : null;
   };
-  // Only cards that can stand as islands here (a far reply in Main cannot: nothing would grow).
-  const cards = placed.filter(({ node }) => node.getAttribute(SERVER_HIT_MARK) === "card" && placedHit.has(node) &&
-    islandable(placedHit.get(node) as Message));
+  // `#2503 far-card-not-islandable-no-seam`: every far card, not only those that can stand as islands here. A card
+  // that cannot (a far reply in Main with "in threads" on: nothing in Main would grow; any far card on a chat service
+  // without threads) takes a passive seam instead, which says the stretch is not loaded and is no control.
+  const cards = placed.filter(({ node }) => node.getAttribute(SERVER_HIT_MARK) === "card" && placedHit.has(node));
   const seams: { at: number; node: HTMLElement }[] = [];
   // One seam below each far card, which grows that card: between two far cards, and between the
   // newest of them and the rows held. The oldest stands under the list's head, whose "Older messages"
@@ -1565,10 +1574,104 @@ function hitSeams(placed: readonly { at: number; node: HTMLElement }[]): { at: n
     const bucket = node.getAttribute("data-bucket") || "";
     // A run inside a seam starts on held rows (the island below the seam): a seam above its first card.
     const previous = cards[index - 1];
-    if (run !== "under" && (!previous || where(previous.at) !== run)) seams.push({ at: at - 0.5, node: hitSeam(String(hit.id), "above", bucket) });
-    seams.push({ at: at + 0.5, node: hitSeam(String(hit.id), "below", bucket) });
+    // (Not named `seam`: the transcript's seam builder has exactly two callers, counted by name in tests/js.)
+    const seamOf = islandable(hit) ? hitSeam : passiveSeam;
+    if (run !== "under" && (!previous || where(previous.at) !== run)) seams.push({ at: at - 0.5, node: seamOf(String(hit.id), "above", bucket) });
+    seams.push({ at: at + 0.5, node: seamOf(String(hit.id), "below", bucket) });
   });
   return seams;
+}
+
+/**
+ * `#2503` (liaison 1325): what the step back at the list's head is called while it offers to search further back,
+ * as its label begins: the one source for that label and for the passive seams that point the reader at it, so a
+ * new name for the control is the seams' too.
+ */
+function stepBackName(sent: number | null): string {
+  return `Search ${selection().view === "thread" ? "replies " : ""}${sent === null ? "older messages" : "before"}`;
+}
+
+/** `#2503`: the step back's name while it is drawn offering to search further back (its label begins so), else null. */
+function stepBackNamed(): string | null {
+  const button = el("load-older") as HTMLButtonElement;
+  if (button.hidden) return null;
+  const name = stepBackName(oldestLoadedMs());
+  return (button.textContent || "").startsWith(name) ? name : null;
+}
+
+/** `#2503`: the classes of a passive seam's two openings, the desk's and the phone's (the stylesheet shows one). */
+const PASSIVE_WIDE = "island-gap-passive-wide";
+const PASSIVE_NARROW = "island-gap-passive-narrow";
+
+/**
+ * `#2503` (liaisons 1324, 1325): what a passive seam says, chosen each time the list or the step back is drawn. While
+ * the step back is drawn offering to search further back, it names that control by its own name: the way, during a
+ * search, to load what the seam stands for (a search loads nothing on a scroll up, `#262`). While it is not (a walk
+ * under way, a date window above what is loaded, a chat service without threads under Hide read), it says to close
+ * the search, after which a scroll up loads older messages again.
+ */
+function wordPassiveSeam(seam: HTMLElement, named: string | null): void {
+  const key = named ?? "";
+  // Children read by their class words, not by a `:scope` selector (the page's test fixtures have none).
+  const held = [...seam.children].find((child) => classWords(child).includes("island-gap-passive-words"));
+  if (seam.getAttribute("data-passive-named") === key && held) return;
+  seam.setAttribute("data-passive-named", key);
+  const words = document.createElement("span");
+  words.className = "island-gap-passive-words";
+  const text = document.createElement("span");
+  text.className = "island-gap-passive-text";
+  if (named !== null) {
+    const wide = document.createElement("span");
+    wide.className = PASSIVE_WIDE;
+    wide.textContent = "Older messages not loaded";
+    const narrow = document.createElement("span");
+    narrow.className = PASSIVE_NARROW;
+    narrow.textContent = "Not loaded";
+    // Elements only, each with its words (the page's test fixtures append no bare strings).
+    const rest = document.createElement("span");
+    rest.textContent = ` · “${named}” at the top loads them`;
+    text.append(wide, narrow, rest);
+  } else {
+    text.textContent = "Older messages not loaded · close the search to load them";
+  }
+  words.append(text);
+  // Only its own words change: a search's "N unmatched messages" line it carries (seams.ts, `#2502`) stays.
+  if (held) {
+    seam.insertBefore(words, held);
+    seam.removeChild(held);
+  } else {
+    const above = [...seam.children].find((child) => classWords(child).includes("row-seam") && !classWords(child).includes("row-seam-below"));
+    seam.insertBefore(words, above ? above.nextSibling : seam.firstChild);
+  }
+}
+
+/** `#2503`: every passive seam in the list being worked on, worded for the step back as it is drawn now. */
+function wordPassiveSeams(): void {
+  const seams = ([...el("discord-log").children] as HTMLElement[]).filter((row) => classWords(row).includes("island-gap-passive"));
+  if (seams.length === 0) return;
+  const named = stepBackNamed();
+  for (const seam of seams) wordPassiveSeam(seam, named);
+}
+
+/**
+ * `#2503`: the seam below (or above) a far card that cannot stand as an island: the same place in the list as a far
+ * card's seam (`HIT_SEAM`, so it goes with its hit, ends a hidden stretch and is kept with the placed results), but no
+ * control: plain words in a muted line, no button, no focus, no tap. A far card never stands on the held rows as if
+ * the stretch between were loaded (R4).
+ */
+function passiveSeam(id: string, side: string, bucket: string): HTMLElement {
+  const key = `${id}|${side}|passive`;
+  let seam = seamNodes.get(key);
+  if (!seam) {
+    seam = document.createElement("li");
+    seam.className = "island-gap island-gap-passive";
+    seam.setAttribute(HIT_SEAM, id);
+    seamNodes.set(key, seam);
+  }
+  wordPassiveSeam(seam, stepBackNamed());
+  seam.setAttribute("data-bucket", bucket);
+  setClassWord(seam as never, "search-hidden", false);
+  return seam;
 }
 
 function hitSeam(id: string, side: string, bucket: string): HTMLElement {
@@ -1683,6 +1786,18 @@ function foldsOnClear(row: HTMLElement): boolean {
   return foldableHit(row) !== null;
 }
 
+/**
+ * `#2503`: a walk step's rows against the far cards: a card the list never draws as a row (a far reply in Main) keeps
+ * its card, and its "not loaded" seam goes once the step loaded the stretch around it. The placement alone, whose key
+ * reads what the view holds (`placeServerHits`), so it rebuilds only when the step changed that. Never the whole
+ * server render on each step (its search pass, chips and bucket defaults): with it, the step back's own count stopped
+ * advancing on a second press (two_column's search-advance: "the sentence did not advance").
+ */
+function placeHitsForWalk(): void {
+  if (serverSearchNow().key === "" || placedNow.length === 0) return;
+  preservingScroll(() => placeServerHits(bucketHits()), "other");
+}
+
 function placeServerHits(grouped: Map<string, Message[]>): void {
   // Rebuilding every placed card on every render is real work per answer
   // (a full row render each); when the answer, the toggles and the view
@@ -1690,9 +1805,14 @@ function placeServerHits(grouped: Map<string, Message[]>): void {
   // that build. A hit loaded for real since changes the hit counts the
   // key reads, so it rebuilds then.
   const now = serverSearchNow();
+  // `#2503`: and what the view holds, where the far cards' seams stand by (`hitSeams`): a card the list never draws as
+  // a row (a far reply in Main) keeps its card when a walk further back loads the stretch around it, and its seam
+  // must then go, not go on saying the stretch is not loaded.
+  const gaps = deps.viewGaps ? deps.viewGaps() : [];
   const key = `${now.ticket}|${now.hits.length}|${(now.transcriptHits || []).length}|` +
     `${[...grouped.values()].map((hits) => hits.length).join()}|` +
     `${[...bucketOn.entries()].join()}|${bucketView()}|${String(selectedChannelId() || "")}|${serverSearchOwner.allChannels()}|` +
+    `${heldOldestMs()}|${gaps.map((gap) => `${gap.olderMs}-${gap.newerMs}`).join()}|` +
     cardFilterKey();
   const list = el("discord-log");
   if (key === placedFor && placedNow.every((node) => node.parentNode === list)) return;
@@ -2254,9 +2374,12 @@ function renderOlderControl() {
   } else if (offered) {
     // `#578 search-status-clarity`. To the minute, so that every press that brings anything older moves it.
     const sent = oldestLoadedMs();
-    label = `Search ${selection().view === "thread" ? "replies " : ""}${sent === null ? "older messages" : `before ${searchMomentWords(sent)}`}`;
+    // `#2503`: its name from the one source the passive seams that point at it read too (`stepBackName`).
+    label = sent === null ? stepBackName(sent) : `${stepBackName(sent)} ${searchMomentWords(sent)}`;
   }
   setTextIfChanged(button, label);
+  // `#2503`: the passive seams name this control only while it is drawn naming itself (worded each draw).
+  wordPassiveSeams();
   const name = offered ? `${label}: fetches up to ${SEARCH_OLDER_PAGES * DISCORD_PAGE_LIMIT} older messages from ` +
     `${serviceWords()} and searches them here. Enter in the search field does the same.` : "";
   if ((button.getAttribute("aria-label") || "") !== name) {
