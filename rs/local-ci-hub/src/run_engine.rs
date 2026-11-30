@@ -128,8 +128,27 @@ fn now_rfc3339() -> String {
 /// deliberate `fetch` call; every other call must never touch the
 /// network or write through a promisor.
 fn git(repo: &Path, args: &[&str], lazy_fetch: bool) -> Result<String, String> {
+    git_inner(repo, args, lazy_fetch, false)
+}
+
+fn git_inner(
+    repo: &Path,
+    args: &[&str],
+    lazy_fetch: bool,
+    isolate_config: bool,
+) -> Result<String, String> {
     let mut command = Command::new("git");
     clear_git_env(&mut command);
+    if isolate_config {
+        // No global or system config at all: clearing the
+        // GIT_CONFIG_* env only falls back to $HOME/.gitconfig
+        // and /etc/gitconfig, whose fsmonitor/attributes/filter
+        // settings must never run inside (or while creating) a
+        // materialized clone. Set AFTER the clear.
+        command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+    }
     command
         .arg("-C")
         .arg(repo)
@@ -153,14 +172,25 @@ fn git(repo: &Path, args: &[&str], lazy_fetch: bool) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// One git call inside a materialized clone. Every such call
-/// runs with hooks disabled: the clone's own config and the
-/// caller's global hooksPath must never execute during the
-/// engine's checkout, remote removal, or tree proofs.
+/// One git call inside a materialized clone (or creating
+/// one). Every such call runs config-isolated: no global or
+/// system config, hooks disabled, no fsmonitor (one that
+/// answers "nothing changed" could hide a validator's edits
+/// from the tree-dirty proof), and no global attributes file
+/// (whose filter drivers would smudge during checkout). The
+/// clone's own local config was written by clone itself with
+/// an empty template; these `-c` values pin the rest.
 fn git_in_clone(checkout: &Path, args: &[&str]) -> Result<String, String> {
-    let mut full = vec!["-c", "core.hooksPath=/dev/null"];
+    let mut full = vec![
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.attributesFile=/dev/null",
+    ];
     full.extend_from_slice(args);
-    git(checkout, &full, false)
+    git_inner(checkout, &full, false, true)
 }
 
 /// Whether `ancestor` is an ancestor of `descendant` (merge-base).
@@ -3028,8 +3058,22 @@ pub fn execute(
     // cleanup below may only ever delete a tree this run
     // created. Anything already there is not ours to delete
     // — finish could-not-run with cleanup pending and let
-    // sweep's proofs decide.
+    // sweep's proofs decide. The sidecar kind is rewritten
+    // first: journaled as clone-shared, sweep would route
+    // this pre-existing directory to the clone walk and
+    // delete it; as "preexisting" it falls into
+    // checkout-kind-unknown and sweep keeps it for good.
     if std::fs::symlink_metadata(&checkout).is_ok() {
+        let _ = set_sidecar_field(
+            &layout,
+            &run_id,
+            &mut sidecar,
+            "materialization",
+            serde_json::json!({
+                "kind": "preexisting",
+                "source_repo": repo.display().to_string(),
+            }),
+        );
         handle.cleanup = CleanupState::Pending;
         return no_row_finish(
             &layout,
@@ -3049,11 +3093,9 @@ pub fn execute(
     // before the detached checkout, so the validator has no
     // configured remote, push URL, or fetch path back into
     // the source at any point.
-    let materialized = git(
+    let materialized = git_in_clone(
         &layout.checkouts,
         &[
-            "-c",
-            "core.hooksPath=/dev/null",
             "clone",
             "--shared",
             "--no-checkout",
@@ -3062,7 +3104,6 @@ pub fn execute(
             &repo_text,
             &checkout_text,
         ],
-        false,
     )
     .is_ok()
         && git_in_clone(&checkout, &["remote", "remove", "origin"]).is_ok()

@@ -90,6 +90,11 @@ case "$TOY_MODE" in
     mkdir "$state/runs-engine/$id.json"
     printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
     exit 0 ;;
+  tplfacts)
+    printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
+    state=$(dirname "$(dirname "$LOCAL_CI_HUB_RESULT_FILE")")
+    echo "fsmonitor:[$(git config --local --get core.fsmonitor 2>/dev/null)]" > "$state/tpl-facts.txt"
+    exit 0 ;;
   poison)
     printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
     state=$(dirname "$(dirname "$LOCAL_CI_HUB_RESULT_FILE")")
@@ -514,7 +519,7 @@ fn clone_ignores_git_template_config() {
     let template_text = template.display().to_string();
     let out = hub_env(
         &fx,
-        "pass",
+        "tplfacts",
         &[
             ("HOME", home_text.as_str()),
             ("GIT_TEMPLATE_DIR", template_text.as_str()),
@@ -537,9 +542,75 @@ fn clone_ignores_git_template_config() {
         stdout(&out)
     );
     assert!(!sentinel.exists(), "template fsmonitor ran during the run");
+    let facts = std::fs::read_to_string(fx.state.join("tpl-facts.txt")).expect("tpl facts");
+    assert!(
+        facts.contains("fsmonitor:[]"),
+        "template config seeded the clone: {facts}"
+    );
     assert!(
         !hook_sentinel.exists(),
         "global reference-transaction hook ran during the run"
+    );
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn global_fsmonitor_cannot_hide_a_dirty_tree() {
+    // The caller's global git config carries a lying
+    // fsmonitor: it answers every query with a fresh token
+    // and no changed files, which makes git status report a
+    // dirtied tree as clean (verified empirically against
+    // plain git). The engine's in-clone calls are
+    // config-isolated, so the dirty validator's row must
+    // still say tree_dirty and never qualify.
+    let fx = fixture("fsmhide");
+    let lie = fx.base.join("lie.sh");
+    std::fs::write(&lie, "#!/bin/sh\nprintf 'tok\\0'\n").expect("lie script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&lie).expect("lie meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&lie, perms).expect("chmod lie");
+    }
+    let home = fx.base.join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!("[core]\n\tfsmonitor = {}\n", lie.display()),
+    )
+    .expect("home gitconfig");
+    let home_text = home.display().to_string();
+    let out = hub_env(
+        &fx,
+        "dirty",
+        &[("HOME", home_text.as_str())],
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-fsmhide",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let lines = shard_lines(&fx);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("\"tree_dirty\":true"), "{}", lines[0]);
+    commit_all(&fx.ledger, "row");
+    let verify = hub_env(
+        &fx,
+        "dirty",
+        &[("HOME", home_text.as_str())],
+        &["receipt", "verify", &fx.c2],
+    );
+    assert_eq!(
+        verify.status.code(),
+        Some(1),
+        "dirty row qualified through a lying fsmonitor: {}",
+        stdout(&verify)
     );
     let _ = std::fs::remove_dir_all(&fx.base);
 }
@@ -577,6 +648,29 @@ fn preexisting_checkout_path_is_never_deleted() {
     assert!(checkout.join("keep.txt").exists(), "planted tree deleted");
     assert!(handle_text(&fx, "run-exists").contains("\"pending\""));
     assert!(shard_lines(&fx).is_empty(), "no row was appended");
+    // Sweep must also keep it: the refusal rewrote the sidecar
+    // kind to preexisting, which sweep keeps as
+    // checkout-kind-unknown instead of walking the tree.
+    let swept = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(swept.status.code(), Some(0), "{}", stdout(&swept));
+    assert!(
+        stdout(&swept).contains("checkout-kind-unknown"),
+        "{}",
+        stdout(&swept)
+    );
+    assert!(
+        checkout.join("keep.txt").exists(),
+        "sweep deleted the pre-existing tree"
+    );
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 

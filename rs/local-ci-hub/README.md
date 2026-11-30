@@ -80,7 +80,11 @@ the `run-engine/v1` sidecar before it exists; the clone's
 `origin` remote is removed before the validator runs, and
 the clone only borrows the source object store through
 alternates, so the source must not prune objects a live
-clone borrows);
+clone borrows). Git inside the clone runs without the
+caller's global or system git configuration, so global
+hooks, fsmonitor, and filter drivers (LFS-style smudge
+included) do not run there — the materialized tree is the
+exact tree, not a filtered one;
 the `[validate] command` argv in its own process group with
 output streamed to `<state_dir>/run-logs/`; and the terminal
 row, spooled and fanned out through the same writers as
@@ -151,7 +155,11 @@ the admission lock, or permanent admission blockage.
 `--dry-run` reports identity-proven `would-…` entries without
 executing the walk, so walk-level refusals (a bound, a mount
 crossing, an unsupported openat2) surface only on a real
-sweep. A checkout directory without the owner read bit
+sweep. A crash mid-clone, before the new clone's origin or
+alternates exist, leaves `checkout-clone-unproven` debt
+that sweep keeps rather than deletes (it fails closed); an
+operator removes that partial tree by hand and reruns
+sweep, which then closes the run out as absent. A checkout directory without the owner read bit
 cannot be opened to repair its permissions and stays
 pending. Directory identity is compared by (device, inode)
 when the walk opens it; the validation-time directory is
