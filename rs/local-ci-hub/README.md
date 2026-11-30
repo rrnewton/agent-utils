@@ -70,7 +70,19 @@ pid.
 
 ## Running validations (`run start`)
 
-`run start --wait COMMIT` executes one synchronous validation:
+`run start --wait COMMIT` executes one synchronous validation.
+Without `--wait`, admission still happens synchronously in
+the caller (a refusal is an immediate 75 with no checkout
+and no row) and a detached supervisor process — its own
+session, journaled pid identity in the sidecar, output
+appended to the run log — owns the rest; `run status` /
+`run list` report it live by lock ownership until it lands
+its terminal handle. One limit is named, not hidden: a
+supervisor started inside a systemd scope or transient unit
+(a gate's validation scope, for example) stays in that
+cgroup and dies when the scope ends, so prefer `--wait`
+inside scopes; sweep reconciles the orphan either way. The
+synchronous form:
 admission under `[validate] admission_slots`, the cleanup-debt
 bound, and the disk floor; a shared clone with its own ref
 store (`git clone --shared --no-checkout`, then one detached
@@ -102,9 +114,8 @@ failure row: an admission refusal, an unprovable floor, a failed
 materialization, a checkout whose HEAD moved, or a deadline
 expiry writes the terminal handle (`refused` / `could-not-run`)
 and NO ledger row. A validator that dirties tracked files writes
-an honest `tree_dirty` row, which can never qualify. Detached
-start and `run stop` are a later step and refuse by name until
-they land.
+an honest `tree_dirty` row, which can never qualify. `run
+stop` is a later step and refuses by name until it lands.
 
 `run sweep` reconciles retained state after crashes: it
 terminalizes runs nobody owns (a crash between admission and
@@ -126,7 +137,8 @@ whose sidecar proves its row was already appended keeps that
 verdict; every other orphan becomes `could-not-run` with no
 ledger row. Checkouts retire only after identity proofs (the
 canonical journaled path, the handle's exact commit, and a
-recorded validator provably dead — identity checks read only
+recorded validator and detached supervisor provably dead
+— identity checks read only
 the recorded pid's own `/proc/<pid>/stat` and the boot id;
 `/proc` is never scanned or enumerated). Sweep is idempotent,
 safe to run concurrently with itself, never deletes handles,

@@ -54,6 +54,21 @@ pub const ENGINE_SCHEMA: &str = "local-ci-hub/run-engine/v1";
 /// spelled as the Python edition spells it.
 pub const RESULT_FILE_ENV: &str = "LOCAL_CI_HUB_RESULT_FILE";
 
+/// Environment naming the inherited life-lock fd number for a
+/// detached supervisor (internal; set only by `run start`
+/// when it spawns its supervisor).
+pub const SUPERVISOR_LIFE_FD_ENV: &str = "LOCAL_CI_HUB_SUPERVISOR_LIFE_FD";
+
+/// Environment naming the inherited ready-pipe write fd
+/// number for a detached supervisor.
+pub const SUPERVISOR_READY_FD_ENV: &str = "LOCAL_CI_HUB_SUPERVISOR_READY_FD";
+
+/// Fixed fd the supervisor inherits the life lock on.
+pub const SUPERVISOR_LIFE_FD: i32 = 100;
+
+/// Fixed fd the supervisor inherits the ready pipe on.
+pub const SUPERVISOR_READY_FD: i32 = 101;
+
 /// One synchronous run request.
 #[derive(Clone, Debug)]
 pub struct RunRequest {
@@ -89,6 +104,116 @@ pub struct RunReport {
     pub checkout: Option<PathBuf>,
     /// The validator log path (retained under `run-logs/`).
     pub log: PathBuf,
+}
+
+/// One admitted run: admission (claim, slot, disk floor,
+/// floor proof, journal, life lock) is complete and durable,
+/// supervision (materialize, validator, terminal row) has
+/// not started. Returned by [`admit`] so a detached start can
+/// hand the run to a supervisor process without ever leaving
+/// it unowned.
+pub struct AdmittedRun {
+    layout: Layout,
+    handle: RunHandle,
+    sidecar: serde_json::Value,
+    repo_buf: PathBuf,
+    target: String,
+    target_tree: String,
+    floor_sha: String,
+    floor_tree: String,
+    observed_at: String,
+    fetched: bool,
+    checkout: PathBuf,
+    log: PathBuf,
+    result_file: PathBuf,
+    started_at: String,
+    host: String,
+    claim_file: Option<File>,
+    admission_file: Option<File>,
+    life_file: File,
+}
+
+impl AdmittedRun {
+    /// The admitted run's id.
+    pub fn run_id(&self) -> &str {
+        &self.handle.run_id
+    }
+
+    /// The journaled checkout path.
+    pub fn checkout_path(&self) -> &Path {
+        &self.checkout
+    }
+
+    /// The validator log path.
+    pub fn log_path(&self) -> &Path {
+        &self.log
+    }
+
+    /// The canonicalized source repository.
+    pub fn source_repo(&self) -> &Path {
+        &self.repo_buf
+    }
+
+    /// Raw fd of the held life lock, for a supervisor spawn
+    /// to inherit (the supervisor receives it dup'd onto
+    /// [`SUPERVISOR_LIFE_FD`]).
+    pub fn life_fd_raw(&self) -> i32 {
+        use std::os::unix::io::AsRawFd;
+        self.life_file.as_raw_fd()
+    }
+
+    /// The report a detached start returns once its
+    /// supervisor has confirmed the handoff.
+    pub fn started_report(&self) -> RunReport {
+        RunReport {
+            run_id: self.handle.run_id.clone(),
+            state: "started".to_owned(),
+            exit_code: 0,
+            row_written: false,
+            reason: "detached".to_owned(),
+            checkout: Some(self.checkout.clone()),
+            log: self.log.clone(),
+        }
+    }
+
+    /// Release this process's ownership to the supervisor:
+    /// the claim and admission locks go, and this copy of the
+    /// life lock closes (the supervisor's inherited copy of
+    /// the same open file description keeps it held).
+    pub fn release_to_supervisor(self) {
+        drop(self.claim_file);
+        if let Some(file) = &self.admission_file {
+            let _ = fs2::FileExt::unlock(file);
+        }
+        drop(self.admission_file);
+        drop(self.life_file);
+    }
+
+    /// Terminal could-not-run for a detached start whose
+    /// supervisor never confirmed: no checkout was created
+    /// yet, so cleanup is already done.
+    pub fn fail(mut self, reason: &str) -> Result<RunReport, String> {
+        self.handle.cleanup = CleanupState::Done;
+        let log = self.log.clone();
+        no_row_finish(
+            &self.layout,
+            &mut self.handle,
+            RunState::CouldNotRun,
+            reason,
+            None,
+            log,
+        )
+    }
+}
+
+/// What [`admit`] decided: the run is admitted and journaled,
+/// or it already finished synchronously (refused /
+/// could-not-run, no supervisor to spawn).
+pub enum AdmitOutcome {
+    /// Admission complete; supervision has not started.
+    Admitted(Box<AdmittedRun>),
+    /// A terminal report (refused or could-not-run).
+    Finished(RunReport),
 }
 
 /// Days from civil date (Howard Hinnant's algorithm), for
@@ -1137,16 +1262,26 @@ fn validator_identity(pgid: libc::pid_t) -> Option<serde_json::Value> {
     }))
 }
 
-/// Whether a recorded validator identity is still the live
-/// process, reading only that recorded pid's stat file (never a
-/// /proc enumeration). `None` means the recorded identity is
-/// malformed and liveness is unproven.
-fn recorded_validator_alive(sidecar: &serde_json::Value) -> Option<bool> {
-    let validator = sidecar.get("validator")?;
-    let pid = validator.get("pgid")?.as_i64()?;
+/// Boot id + start ticks naming this supervisor process.
+fn supervisor_identity() -> Option<serde_json::Value> {
+    let pid = std::process::id() as libc::pid_t;
+    Some(serde_json::json!({
+        "pid": pid,
+        "start_ticks": process_start_ticks(pid)?,
+        "boot_id": boot_id()?,
+    }))
+}
+
+/// Whether one recorded process identity (a pid under
+/// `pid_key`, with start ticks and boot id) is still the live
+/// process, reading only that recorded pid's stat file (never
+/// a /proc enumeration). `None` means the recorded identity
+/// is malformed and liveness is unproven.
+fn recorded_identity_alive(identity: &serde_json::Value, pid_key: &str) -> Option<bool> {
+    let pid = identity.get(pid_key)?.as_i64()?;
     let pid = libc::pid_t::try_from(pid).ok()?;
-    let ticks = validator.get("start_ticks")?.as_u64()?;
-    let recorded_boot = validator.get("boot_id")?.as_str()?;
+    let ticks = identity.get("start_ticks")?.as_u64()?;
+    let recorded_boot = identity.get("boot_id")?.as_str()?;
     match boot_id() {
         Some(current) if current != recorded_boot => return Some(false),
         Some(_) => {}
@@ -1156,6 +1291,16 @@ fn recorded_validator_alive(sidecar: &serde_json::Value) -> Option<bool> {
         Some(current) => Some(current == ticks),
         None => Some(false),
     }
+}
+
+/// Whether the recorded validator is still live.
+fn recorded_validator_alive(sidecar: &serde_json::Value) -> Option<bool> {
+    recorded_identity_alive(sidecar.get("validator")?, "pgid")
+}
+
+/// Whether the recorded detached supervisor is still live.
+fn recorded_supervisor_alive(sidecar: &serde_json::Value) -> Option<bool> {
+    recorded_identity_alive(sidecar.get("supervisor")?, "pid")
 }
 
 /// What a non-reaping peek at the validator leader found.
@@ -1677,6 +1822,13 @@ fn retire_journaled_checkout(
                 Some(true) => return RetireOutcome::Kept("validator-alive".to_owned()),
                 Some(false) => {}
                 None => return RetireOutcome::Kept("validator-identity-unproven".to_owned()),
+            }
+        }
+        if sidecar.get("supervisor").is_some() {
+            match recorded_supervisor_alive(sidecar) {
+                Some(true) => return RetireOutcome::Kept("supervisor-alive".to_owned()),
+                Some(false) => {}
+                None => return RetireOutcome::Kept("supervisor-identity-unproven".to_owned()),
             }
         }
     }
@@ -2213,31 +2365,46 @@ pub fn sweep(
                 });
                 continue;
             }
-            if sidecar
+            // Never terminalize while either recorded
+            // identity — supervisor or validator — is live.
+            let validator_live = sidecar
                 .as_ref()
                 .and_then(recorded_validator_alive)
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            let supervisor_live = sidecar
+                .as_ref()
+                .and_then(recorded_supervisor_alive)
+                .unwrap_or(false);
+            if validator_live || supervisor_live {
                 report.live += 1;
                 report.entries.push(SweepEntry {
                     run_id,
                     action: "live".to_owned(),
-                    reason: "validator-alive".to_owned(),
+                    reason: if supervisor_live && !validator_live {
+                        "supervisor-alive".to_owned()
+                    } else {
+                        "validator-alive".to_owned()
+                    },
                 });
                 continue;
             }
-            if sidecar
-                .as_ref()
-                .is_some_and(|s| s.get("validator").is_some())
-                && recorded_validator_alive(sidecar.as_ref().expect("sidecar present")).is_none()
-            {
+            let unproven_reason = sidecar.as_ref().and_then(|s| {
+                if s.get("supervisor").is_some() && recorded_supervisor_alive(s).is_none() {
+                    Some("supervisor-identity-unproven")
+                } else if s.get("validator").is_some() && recorded_validator_alive(s).is_none() {
+                    Some("validator-identity-unproven")
+                } else {
+                    None
+                }
+            });
+            if let Some(reason) = unproven_reason {
                 if handle.cleanup == CleanupState::Pending || !is_terminal(handle.state) {
                     report.kept_pending += 1;
                 }
                 report.entries.push(SweepEntry {
                     run_id,
                     action: "kept-pending".to_owned(),
-                    reason: "validator-identity-unproven".to_owned(),
+                    reason: reason.to_owned(),
                 });
                 continue;
             }
@@ -2721,6 +2888,18 @@ fn no_row_finish(
     })
 }
 
+/// Reset SIGCHLD to its default disposition for this
+/// process. The wait loop peeks at the validator with waitid
+/// WNOWAIT and reaps it itself; an inherited SIGCHLD SIG_IGN
+/// would auto-reap children under it (ECHILD forever, and
+/// the pgid recyclable before the kill). peek_exited still
+/// treats any residual waitid failure as a wait failure
+/// rather than spinning.
+fn reset_sigchld() {
+    // SAFETY: plain disposition reset for this process.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+}
+
 /// Execute one synchronous run. `append` spools and fans out the
 /// terminal event (the caller owns writer construction); its
 /// error names the refusal while the batch stays spooled.
@@ -2732,15 +2911,118 @@ pub fn execute(
     request: &RunRequest,
     append: &mut dyn FnMut(&RawEvent) -> Result<(), String>,
 ) -> Result<RunReport, String> {
-    use std::os::unix::process::CommandExt;
-    // The wait loop below peeks at the validator with waitid
-    // WNOWAIT and reaps it itself; an inherited SIGCHLD SIG_IGN
-    // would auto-reap children under it (ECHILD forever, and the
-    // pgid recyclable before the kill). Reset it for this
-    // process; peek_exited still treats any residual waitid
-    // failure as a wait failure rather than spinning.
-    // SAFETY: plain disposition reset for this process.
-    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    match admit(project, request)? {
+        AdmitOutcome::Finished(report) => Ok(report),
+        AdmitOutcome::Admitted(admitted) => supervise_admitted(project, *admitted, append),
+    }
+}
+
+/// Detached supervisor entry: reconstruct one admitted run
+/// from its journal in a fresh process and supervise it. The
+/// life lock arrives as an inherited fd (the same open file
+/// description the admitting parent locked, so ownership
+/// never lapses), the supervisor's own recorded-pid identity
+/// is journaled, and only then is the ready handshake written
+/// — the parent holds the claim and admission locks until it
+/// reads that byte, so the run is never unowned. Materialize
+/// happens only after the handshake.
+pub fn supervise_detached(
+    project: &ProjectConfig,
+    run_id: &str,
+    source_repo: &Path,
+    life_fd_raw: i32,
+    ready_fd_raw: i32,
+    append: &mut dyn FnMut(&RawEvent) -> Result<(), String>,
+) -> Result<RunReport, String> {
+    use std::os::unix::io::FromRawFd;
+    reset_sigchld();
+    // Belt to the parent's pre_exec ignore: a detached
+    // supervisor must never die with its caller's terminal.
+    // SAFETY: plain disposition set for this process.
+    unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    if !valid_run_id(run_id) {
+        return Err(format!("invalid run id {run_id:?}"));
+    }
+    let layout = Layout::validated(&project.state_dir, false)?;
+    let handle_text = read_regular_file_to_string(
+        &layout.runs.join(format!("{run_id}.json")),
+        MAX_STATE_JSON_BYTES,
+    )
+    .map_err(|_| format!("no such run {run_id}"))?;
+    let handle: RunHandle =
+        serde_json::from_str(&handle_text).map_err(|e| format!("run {run_id} handle: {e}"))?;
+    if handle.run_id != run_id {
+        return Err(format!("run {run_id} handle names a different run"));
+    }
+    if handle.state != RunState::Materializing {
+        return Err(format!(
+            "run {run_id} is not awaiting supervision (state {:?})",
+            handle.state
+        ));
+    }
+    let mut sidecar = read_sidecar(&layout, run_id)
+        .ok_or_else(|| format!("run {run_id} has no readable sidecar"))?;
+    // SAFETY: the parent spawned this process with exactly
+    // this inherited fd for the life lock.
+    let life_file = unsafe { File::from_raw_fd(life_fd_raw) };
+    let identity = supervisor_identity()
+        .ok_or_else(|| format!("run {run_id} supervisor identity unproven"))?;
+    set_sidecar_field(&layout, run_id, &mut sidecar, "supervisor", identity)?;
+    {
+        // SAFETY: the parent spawned this process with exactly
+        // this inherited fd for the ready pipe.
+        let mut ready = unsafe { File::from_raw_fd(ready_fd_raw) };
+        ready
+            .write_all(b"ready\n")
+            .and_then(|()| ready.flush())
+            .map_err(|e| format!("supervisor ready handshake: {e}"))?;
+    }
+    let floor = sidecar
+        .get("floor")
+        .ok_or_else(|| format!("run {run_id} sidecar has no floor"))?;
+    let text = |value: Option<&serde_json::Value>| -> Result<String, String> {
+        value
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| format!("run {run_id} sidecar is incomplete"))
+    };
+    let admitted = AdmittedRun {
+        checkout: layout.checkouts.join(run_id),
+        log: layout.logs.join(format!("{run_id}.log")),
+        result_file: PathBuf::from(text(sidecar.get("result_file"))?),
+        target: handle.commit.clone(),
+        target_tree: text(sidecar.get("target_tree"))?,
+        floor_sha: text(floor.get("sha"))?,
+        floor_tree: text(floor.get("tree"))?,
+        observed_at: text(floor.get("observed_at"))?,
+        fetched: floor
+            .get("fetched")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        started_at: handle.started_at.clone().unwrap_or_default(),
+        host: short_hostname(),
+        claim_file: None,
+        admission_file: None,
+        repo_buf: source_repo
+            .canonicalize()
+            .unwrap_or_else(|_| source_repo.to_path_buf()),
+        layout,
+        handle,
+        sidecar,
+        life_file,
+    };
+    supervise_admitted(project, admitted, append)
+}
+
+/// Admission half of a run: claim the run id, fetch and prove
+/// the floor under the admission lock, journal handle and
+/// sidecar, and take the life lock. Refusals finish
+/// synchronously ([`AdmitOutcome::Finished`]) with no checkout
+/// and no row; an admitted run is durable and owned (claim +
+/// admission + life locks held) and supervision has not
+/// started, so it can be handed to a detached supervisor.
+pub fn admit(project: &ProjectConfig, request: &RunRequest) -> Result<AdmitOutcome, String> {
+    reset_sigchld();
     if project.validate_command.is_empty() {
         return Err("no validate command configured ([validate] command)".to_owned());
     }
@@ -2866,14 +3148,14 @@ pub fn execute(
                 Err(error) => Err(error),
             };
             if fetched.is_err() {
-                return no_row_finish(
+                return Ok(AdmitOutcome::Finished(no_row_finish(
                     &layout,
                     &mut handle,
                     RunState::CouldNotRun,
                     "floor-fetch-failed",
                     None,
                     log,
-                );
+                )?));
             }
         }
     }
@@ -2885,34 +3167,34 @@ pub fn execute(
         .map_err(|e| format!("admission lock: {e}"))?;
     let (live, pending) = count_runs(&layout, Some(&run_id));
     if live >= project.admission_slots {
-        return no_row_finish(
+        return Ok(AdmitOutcome::Finished(no_row_finish(
             &layout,
             &mut handle,
             RunState::Refused,
             "admission-slots-full",
             None,
             log,
-        );
+        )?));
     }
     if matches!(project.cleanup_pending_max, Some(max) if pending > max) {
-        return no_row_finish(
+        return Ok(AdmitOutcome::Finished(no_row_finish(
             &layout,
             &mut handle,
             RunState::Refused,
             "admission-cleanup-debt",
             None,
             log,
-        );
+        )?));
     }
     if project.disk_floor_bytes > 0 && free_bytes(&project.state_dir) < project.disk_floor_bytes {
-        return no_row_finish(
+        return Ok(AdmitOutcome::Finished(no_row_finish(
             &layout,
             &mut handle,
             RunState::Refused,
             "admission-disk-floor",
             None,
             log,
-        );
+        )?));
     }
     // Floor observation, under the lock: prove the target
     // contains the observed tip.
@@ -2927,14 +3209,14 @@ pub fn execute(
     ) {
         Ok(sha) if crate::event::is_lower_hex40(&sha) => sha,
         _ => {
-            return no_row_finish(
+            return Ok(AdmitOutcome::Finished(no_row_finish(
                 &layout,
                 &mut handle,
                 RunState::CouldNotRun,
                 "floor-unobservable",
                 None,
                 log,
-            )
+            )?));
         }
     };
     let (Ok(floor_tree), Ok(target_tree)) = (
@@ -2945,24 +3227,24 @@ pub fn execute(
         ),
         git(repo, &["rev-parse", &format!("{target}^{{tree}}")], false),
     ) else {
-        return no_row_finish(
+        return Ok(AdmitOutcome::Finished(no_row_finish(
             &layout,
             &mut handle,
             RunState::CouldNotRun,
             "floor-tree-unobservable",
             None,
             log,
-        );
+        )?));
     };
     if !is_ancestor(repo, &floor_sha, &target) {
-        return no_row_finish(
+        return Ok(AdmitOutcome::Finished(no_row_finish(
             &layout,
             &mut handle,
             RunState::CouldNotRun,
             "floor-not-ancestor",
             None,
             log,
-        );
+        )?));
     }
     let observed_at = now_rfc3339();
     // Journal BEFORE the checkout exists: handle (cleanup pending)
@@ -2972,16 +3254,16 @@ pub fn execute(
     handle.state = RunState::Materializing;
     handle.cleanup = CleanupState::Pending;
     if write_handle(&layout, &handle).is_err() {
-        return no_row_finish(
+        return Ok(AdmitOutcome::Finished(no_row_finish(
             &layout,
             &mut handle,
             RunState::CouldNotRun,
             "handle-write-failed",
             None,
             log,
-        );
+        )?));
     }
-    let mut sidecar = serde_json::json!({
+    let sidecar = serde_json::json!({
             "schema": ENGINE_SCHEMA,
             "run_id": run_id.as_str(),
             "phase": "materializing",
@@ -3008,14 +3290,14 @@ pub fn execute(
     });
     let sidecar_result = write_sidecar(&layout, &run_id, &sidecar);
     if sidecar_result.is_err() {
-        return no_row_finish(
+        return Ok(AdmitOutcome::Finished(no_row_finish(
             &layout,
             &mut handle,
             RunState::CouldNotRun,
             "sidecar-write-failed",
             None,
             log,
-        );
+        )?));
     }
     // The life lock marks this supervisor as the run's owner for
     // admission counting; held until the terminal handle lands.
@@ -3023,30 +3305,92 @@ pub fn execute(
     let life_file = match open_lock_file(&life_lock_path(&layout.engine, &run_id), true) {
         Ok(file) => file,
         Err(_) => {
-            return no_row_finish(
+            return Ok(AdmitOutcome::Finished(no_row_finish(
                 &layout,
                 &mut handle,
                 RunState::CouldNotRun,
                 "life-lock-failed",
                 None,
                 log,
-            )
+            )?));
         }
     };
     if life_file.try_lock_exclusive().is_err() {
-        return no_row_finish(
+        return Ok(AdmitOutcome::Finished(no_row_finish(
             &layout,
             &mut handle,
             RunState::CouldNotRun,
             "run-already-executing",
             None,
             log,
-        );
+        )?));
     }
-    // Ownership handoff: the life lock is now held, so the claim
-    // lock and the admission lock can both go.
+    Ok(AdmitOutcome::Admitted(Box::new(AdmittedRun {
+        layout,
+        handle,
+        sidecar,
+        repo_buf,
+        target,
+        target_tree,
+        floor_sha,
+        floor_tree,
+        observed_at,
+        fetched: fetch && project.validate_remote.is_some(),
+        checkout,
+        log,
+        result_file,
+        started_at,
+        host,
+        claim_file: Some(claim_file),
+        admission_file: Some(admission_file),
+        life_file,
+    })))
+}
+
+/// Supervision half of a run: materialize, run the validator,
+/// append the terminal row, and write the terminal handle.
+/// Runs in the admitting process for a synchronous start, or
+/// in a detached supervisor process (which reconstructed the
+/// admitted run from its journal) for a detached start.
+fn supervise_admitted(
+    project: &ProjectConfig,
+    admitted: AdmittedRun,
+    append: &mut dyn FnMut(&RawEvent) -> Result<(), String>,
+) -> Result<RunReport, String> {
+    use std::os::unix::process::CommandExt;
+    reset_sigchld();
+    let AdmittedRun {
+        layout,
+        mut handle,
+        mut sidecar,
+        repo_buf,
+        target,
+        target_tree,
+        floor_sha,
+        floor_tree,
+        observed_at,
+        fetched,
+        checkout,
+        log,
+        result_file,
+        started_at,
+        host,
+        claim_file,
+        admission_file,
+        life_file,
+    } = admitted;
+    let repo = &repo_buf;
+    let run_id = handle.run_id.clone();
+    // Ownership handoff: the life lock is held (by this
+    // process, or inherited by the supervisor), so the claim
+    // lock and the admission lock can both go. In a detached
+    // supervisor both are None here: the parent released them
+    // after the ready handshake.
     drop(claim_file);
-    let _admission = fs2::FileExt::unlock(&admission_file);
+    if let Some(file) = &admission_file {
+        let _ = fs2::FileExt::unlock(file);
+    }
+    drop(admission_file);
     // Materialize the exact commit and prove it. From here on
     // the run is journaled: every engine error is a terminal
     // could-not-run (75), never a usage error, and a checkout
@@ -3393,7 +3737,7 @@ pub fn execute(
         &floor_sha,
         &floor_tree,
         &observed_at,
-        fetch && project.validate_remote.is_some(),
+        fetched,
         &started_at,
         &finished_at,
         &host,
@@ -4267,6 +4611,35 @@ mod tests {
         assert_eq!(json_bracket_depth(r#"{"a": ["[[[", {"b": 1}]}"#), 3);
         assert_eq!(json_bracket_depth("[[[[x"), 4);
         assert_eq!(json_bracket_depth(r#""\"[[""#), 0);
+    }
+
+    #[test]
+    fn recorded_supervisor_and_validator_liveness() {
+        // Both recorded identities report live for a running
+        // sleeper and dead after it is reaped; a malformed
+        // identity is unproven, never alive.
+        let mut child = Command::new("sleep")
+            .arg("3600")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sleep spawns");
+        let pid = child.id() as libc::pid_t;
+        let ticks = process_start_ticks(pid).expect("start ticks");
+        let boot = boot_id().expect("boot id");
+        let sidecar = serde_json::json!({
+            "supervisor": {"pid": pid, "start_ticks": ticks, "boot_id": boot},
+            "validator": {"pgid": pid, "start_ticks": ticks, "boot_id": boot},
+        });
+        assert_eq!(recorded_supervisor_alive(&sidecar), Some(true));
+        assert_eq!(recorded_validator_alive(&sidecar), Some(true));
+        child.kill().expect("kill sleeper");
+        child.wait().expect("reap sleeper");
+        assert_eq!(recorded_supervisor_alive(&sidecar), Some(false));
+        assert_eq!(recorded_validator_alive(&sidecar), Some(false));
+        let malformed = serde_json::json!({"supervisor": {"pid": "nope"}});
+        assert_eq!(recorded_supervisor_alive(&malformed), None);
     }
 
     #[test]

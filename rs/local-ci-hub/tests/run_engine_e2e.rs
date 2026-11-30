@@ -455,6 +455,334 @@ fn relative_source_repo_materializes_a_clone() {
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 
+/// Poll a run handle until it contains `needle` (a condition
+/// wait with a generous backstop, never a fixed sleep).
+fn poll_handle_contains(fx: &Fixture, run_id: &str, needle: &str) {
+    let backstop = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let text = handle_text(fx, run_id);
+        if text.contains(needle) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < backstop,
+            "handle {run_id} never contained {needle:?}: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn detached_start_returns_and_finishes() {
+    // The validator blocks on a release file, so a returned
+    // start proves detachment. hub() captures through
+    // output(), which also proves the supervisor does not
+    // hold the caller's stdout pipe (EOF at start's exit).
+    let fx = fixture("detach");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let release_text = release.to_string_lossy().into_owned();
+    let out = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-detached",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("\"state\":\"started\""),
+        "{}",
+        stdout(&out)
+    );
+    let status = hub(&fx, "block", &["run", "status", "run-detached"]);
+    assert!(
+        stdout(&status).contains("liveness=live"),
+        "{}",
+        stdout(&status)
+    );
+    poll_handle_contains(&fx, "run-detached", "\"running\"");
+    // Sweep leaves a detached live run completely alone.
+    let swept = hub(
+        &fx,
+        "block",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(swept.status.code(), Some(0), "{}", stdout(&swept));
+    assert!(handle_text(&fx, "run-detached").contains("\"running\""));
+    std::fs::write(&release, "go\n").expect("release validator");
+    poll_handle_contains(&fx, "run-detached", "\"passed\"");
+    assert!(
+        !fx.state.join("run-checkouts/run-detached").exists(),
+        "clone retired"
+    );
+    commit_all(&fx.ledger, "row");
+    let verify = hub(&fx, "block", &["receipt", "verify", &fx.c2]);
+    assert_eq!(verify.status.code(), Some(0), "{}", stdout(&verify));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn detached_admission_refusal_is_synchronous() {
+    let fx = fixture("detachslots");
+    write_config(&fx.config, &fx.ledger, &fx.state, 1, 0);
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let release_text = release.to_string_lossy().into_owned();
+    let first = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-detached-1",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stdout(&first));
+    let second = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-detached-2",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(second.status.code(), Some(75), "{}", stdout(&second));
+    assert!(
+        stdout(&second).contains("admission-slots-full"),
+        "{}",
+        stdout(&second)
+    );
+    assert!(
+        !fx.state.join("run-checkouts/run-detached-2").exists(),
+        "refused detached start created a checkout"
+    );
+    assert!(shard_lines(&fx).is_empty(), "refused start wrote a row");
+    std::fs::write(&release, "go\n").expect("release first");
+    poll_handle_contains(&fx, "run-detached-1", "\"passed\"");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn detached_run_survives_caller_group_kill() {
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    let fx = fixture("detachkill");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let script = format!(
+        "\"{}\" --config \"{}\" --repo \"{}\" run start \"{}\" --run-id run-grpkill --source-repo \"{}\"; echo wrapper-started; sleep 3600",
+        env!("CARGO_BIN_EXE_local-ci-hub"),
+        fx.config.display(),
+        fx.ledger.display(),
+        fx.c2,
+        fx.src.display()
+    );
+    let mut command = Command::new("sh");
+    local_ci_hub::store::clear_git_env(&mut command);
+    command
+        .arg("-c")
+        .arg(&script)
+        .env("TOY_MODE", "block")
+        .env("TOY_RELEASE", &release)
+        .stdout(std::process::Stdio::piped())
+        .process_group(0);
+    let mut wrapper = command.spawn().expect("wrapper spawns");
+    let wrapper_pgid = wrapper.id();
+    // If an assertion below panics, the wrapper's sleep would
+    // otherwise outlive the test (and hold its stdout pipe):
+    // kill the whole caller group on drop either way. The
+    // group kill under test then just races the guard.
+    struct KillGroupOnDrop(u32);
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{}", self.0)])
+                .status();
+        }
+    }
+    let _wrapper_guard = KillGroupOnDrop(wrapper_pgid);
+    {
+        let stdout = wrapper.stdout.take().expect("wrapper stdout");
+        let mut lines = std::io::BufReader::new(stdout).lines();
+        let started = lines.next().expect("started line").expect("started reads");
+        assert!(started.contains("\"state\":\"started\""), "{started}");
+        let marker = lines.next().expect("marker line").expect("marker reads");
+        assert_eq!(marker, "wrapper-started");
+    }
+    // The supervisor leads its own session (its recorded pid
+    // is its session id in its own stat file).
+    let sidecar = std::fs::read_to_string(fx.state.join("runs-engine/run-grpkill.json"))
+        .expect("sidecar written");
+    let supervisor_pid: u32 = sidecar
+        .split("\"pid\":")
+        .nth(1)
+        .expect("supervisor pid journaled")
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .expect("supervisor pid parses");
+    let stat =
+        std::fs::read_to_string(format!("/proc/{supervisor_pid}/stat")).expect("supervisor stat");
+    let session: u32 = stat
+        .rsplit_once(')')
+        .expect("stat comm")
+        .1
+        .split_whitespace()
+        .nth(3)
+        .expect("session field")
+        .parse()
+        .expect("session parses");
+    assert_eq!(
+        session, supervisor_pid,
+        "supervisor is not a session leader"
+    );
+    // Kill the caller's whole group; the supervisor is in its
+    // own session and must be untouched.
+    let killed = Command::new("kill")
+        .args(["-KILL", &format!("-{wrapper_pgid}")])
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    let _ = wrapper.wait();
+    let status = hub(&fx, "block", &["run", "status", "run-grpkill"]);
+    assert!(
+        stdout(&status).contains("liveness=live"),
+        "{}",
+        stdout(&status)
+    );
+    std::fs::write(&release, "go\n").expect("release validator");
+    poll_handle_contains(&fx, "run-grpkill", "\"passed\"");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn detached_supervisor_death_leaves_sweepable_run() {
+    // Supervisor SIGKILLed mid-run: the validator (its own
+    // group, life lock inherited) outlives it, finishes, and
+    // nobody appends — sweep then owns the orphan and
+    // terminalizes it could-not-run with no row.
+    let fx = fixture("detachsupdead");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let release_text = release.to_string_lossy().into_owned();
+    let out = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-supdead",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let sidecar = std::fs::read_to_string(fx.state.join("runs-engine/run-supdead.json"))
+        .expect("sidecar written");
+    let pid_text = sidecar
+        .split("\"pid\":")
+        .nth(1)
+        .expect("supervisor pid journaled");
+    let pid: String = pid_text
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    assert!(!pid.is_empty(), "sidecar: {sidecar}");
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid])
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    std::fs::write(&release, "go\n").expect("release validator");
+    // The validator finishes and the life lock frees; the run
+    // is then an orphan sweep can see.
+    let backstop = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let status = hub(&fx, "block", &["run", "status", "run-supdead"]);
+        if stdout(&status).contains("liveness=orphaned") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < backstop,
+            "run never orphaned: {}",
+            stdout(&status)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let swept = hub(
+        &fx,
+        "block",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(swept.status.code(), Some(0), "{}", stdout(&swept));
+    assert!(handle_text(&fx, "run-supdead").contains("\"could-not-run\""));
+    assert!(
+        !fx.state.join("run-checkouts/run-supdead").exists(),
+        "orphan clone retired"
+    );
+    assert!(shard_lines(&fx).is_empty(), "no row was appended");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
 #[test]
 fn clone_ignores_git_template_config() {
     // A caller-chosen git template (GIT_TEMPLATE_DIR and

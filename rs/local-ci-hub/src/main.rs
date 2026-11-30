@@ -12,8 +12,9 @@
 //! run listing are S5 step 1; synchronous `run start --wait` is
 //! S5 step 2; `run sweep` (orphan reconciliation and checkout
 //! retirement, with lock-ownership liveness in list/status) is
-//! S5 step 3a (detached start and stop arrive later in step 3
-//! and refuse by name until then, never stubbed).
+//! S5 step 3a; detached start (admission here, supervision in
+//! a detached supervisor process) is step 3c (stop arrives
+//! later in step 3 and refuses by name until then).
 
 use clap::{Parser, Subcommand};
 use local_ci_hub::deployment::{
@@ -285,8 +286,9 @@ enum RunAction {
     Start {
         /// Exact commit id (or a rev the source repo resolves).
         commit: String,
-        /// Wait for the run (required today; detached start is a
-        /// later step and is refused by name, never stubbed).
+        /// Wait for the run to finish. Without it, admission
+        /// still happens synchronously and a detached
+        /// supervisor owns the rest.
         #[arg(long)]
         wait: bool,
         /// Run id to mint (default: generated).
@@ -302,6 +304,17 @@ enum RunAction {
         /// Observe the existing floor ref without fetching.
         #[arg(long)]
         no_fetch: bool,
+    },
+    /// Internal detached supervisor (spawned by `run start`
+    /// without --wait; not a user verb).
+    #[command(hide = true)]
+    Supervise {
+        /// The admitted run to supervise.
+        #[arg(long)]
+        run_id: String,
+        /// Repository holding the commit and floor branch.
+        #[arg(long)]
+        source_repo: Option<PathBuf>,
     },
     /// Re-prove one row's admission floor evidence against a
     /// repository: shape and bindings, then git ancestry and
@@ -752,6 +765,10 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             source_repo,
             no_fetch,
         } => run_start(cli, commit, *wait, run_id, cell, source_repo, *no_fetch),
+        RunAction::Supervise {
+            run_id,
+            source_repo,
+        } => run_supervise(cli, run_id, source_repo),
         RunAction::VerifyFloor { file, source_repo } => run_verify_floor(file, source_repo),
         RunAction::Sweep {
             dry_run,
@@ -763,7 +780,10 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
     }
     let explicit = match action {
         RunAction::List { runs_dir } | RunAction::Status { runs_dir, .. } => runs_dir.clone(),
-        RunAction::Start { .. } | RunAction::VerifyFloor { .. } | RunAction::Sweep { .. } => {
+        RunAction::Start { .. }
+        | RunAction::Supervise { .. }
+        | RunAction::VerifyFloor { .. }
+        | RunAction::Sweep { .. } => {
             unreachable!()
         }
     };
@@ -857,7 +877,10 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             }
             std::process::exit(0);
         }
-        RunAction::Start { .. } | RunAction::VerifyFloor { .. } | RunAction::Sweep { .. } => {
+        RunAction::Start { .. }
+        | RunAction::Supervise { .. }
+        | RunAction::VerifyFloor { .. }
+        | RunAction::Sweep { .. } => {
             unreachable!()
         }
         RunAction::Status { run_id, .. } => {
@@ -1606,9 +1629,27 @@ fn spool_and_fanout(
     Ok(any_refused)
 }
 
-/// `run start --wait`: one synchronous engine run (see
-/// [`local_ci_hub::run_engine`]). Detached start is a later step
-/// and refuses by name rather than pretending.
+/// Print one run report as JSON and exit with its code.
+fn print_run_report(report: local_ci_hub::run_engine::RunReport) -> ! {
+    println!(
+        "{}",
+        serde_json::json!({
+            "run_id": report.run_id,
+            "state": report.state,
+            "row_written": report.row_written,
+            "reason": report.reason,
+            "checkout": report.checkout.map(|p| p.display().to_string()),
+            "log": report.log.display().to_string(),
+            "exit_code": report.exit_code,
+        })
+    );
+    std::process::exit(report.exit_code);
+}
+
+/// `run start`: admission is synchronous in this process;
+/// supervision then runs here (`--wait`) or in a detached
+/// supervisor process (see `run supervise`) that inherits
+/// the life lock.
 fn run_start(
     cli: &Cli,
     commit: &str,
@@ -1622,9 +1663,6 @@ fn run_start(
         eprintln!("local-ci-hub: {error}");
         std::process::exit(2);
     };
-    if !wait {
-        fail("detached start is not implemented yet; pass --wait".to_owned());
-    }
     let (deployment, project) = match load_configs(cli) {
         Ok(pair) => pair,
         Err(error) => fail(error),
@@ -1642,6 +1680,40 @@ fn run_start(
         cell: cell.clone().unwrap_or_default(),
         fetch_floor: if no_fetch { Some(false) } else { None },
     };
+    if !wait {
+        let admitted = match local_ci_hub::run_engine::admit(&project, &request) {
+            Ok(local_ci_hub::run_engine::AdmitOutcome::Finished(report)) => {
+                print_run_report(report)
+            }
+            Ok(local_ci_hub::run_engine::AdmitOutcome::Admitted(admitted)) => *admitted,
+            Err(error) => fail(error),
+        };
+        match spawn_supervisor(cli, &admitted) {
+            Ok((mut child, mut ready_read)) => {
+                use std::io::BufRead;
+                let mut line = String::new();
+                let confirmed = ready_read.read_line(&mut line).is_ok() && line == "ready\n";
+                if confirmed {
+                    let report = admitted.started_report();
+                    admitted.release_to_supervisor();
+                    print_run_report(report);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                match admitted.fail("supervisor-spawn-failed") {
+                    Ok(report) => print_run_report(report),
+                    Err(error) => fail(error),
+                }
+            }
+            Err(error) => {
+                eprintln!("local-ci-hub: detached start: {error}");
+                match admitted.fail("supervisor-spawn-failed") {
+                    Ok(report) => print_run_report(report),
+                    Err(error) => fail(error),
+                }
+            }
+        }
+    }
     let mut append = |event: &local_ci_hub::event::RawEvent| match spool_and_fanout(
         &deployment,
         &project,
@@ -1653,21 +1725,201 @@ fn run_start(
         Err(error) => Err(error),
     };
     match local_ci_hub::run_engine::execute(&project, &request, &mut append) {
-        Ok(report) => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "run_id": report.run_id,
-                    "state": report.state,
-                    "row_written": report.row_written,
-                    "reason": report.reason,
-                    "checkout": report.checkout.map(|p| p.display().to_string()),
-                    "log": report.log.display().to_string(),
-                    "exit_code": report.exit_code,
-                })
-            );
-            std::process::exit(report.exit_code);
+        Ok(report) => print_run_report(report),
+        Err(error) => fail(error),
+    }
+}
+
+/// Global CLI flags, forwarded so a detached supervisor loads
+/// exactly the same configuration as its parent.
+fn forwarded_global_args(cli: &Cli) -> Vec<std::ffi::OsString> {
+    fn push(args: &mut Vec<std::ffi::OsString>, flag: &str, value: &Option<PathBuf>) {
+        if let Some(value) = value {
+            args.push(flag.into());
+            args.push(value.into());
         }
+    }
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    push(&mut args, "--config", &cli.config);
+    push(&mut args, "--repo", &cli.repo);
+    if let Some(value) = &cli.git_ref {
+        args.push("--git-ref".into());
+        args.push(value.into());
+    }
+    push(&mut args, "--evidence-root", &cli.evidence_root);
+    if let Some(value) = &cli.binding_tree_field {
+        args.push("--binding-tree-field".into());
+        args.push(value.into());
+    }
+    for value in &cli.base_field {
+        args.push("--base-field".into());
+        args.push(value.into());
+    }
+    for value in &cli.fixture_producer {
+        args.push("--fixture-producer".into());
+        args.push(value.into());
+    }
+    if let Some(value) = &cli.evidence_head_field {
+        args.push("--evidence-head-field".into());
+        args.push(value.into());
+    }
+    push(&mut args, "--index", &cli.index);
+    if cli.json {
+        args.push("--json".into());
+    }
+    args
+}
+
+/// Spawn the detached supervisor for one admitted run. The
+/// child starts a new session, ignores SIGHUP, has exactly
+/// the life-lock and ready-pipe fds (dup'd onto their fixed
+/// numbers, everything else closed), its stdio is the run
+/// log, and its environment is the caller's minus the git
+/// variables `clear_git_env` removes plus the two fd names —
+/// a caller capturing this process's output gets EOF when
+/// `run start` exits, never a hang on the supervisor.
+fn spawn_supervisor(
+    cli: &Cli,
+    admitted: &local_ci_hub::run_engine::AdmittedRun,
+) -> Result<(std::process::Child, std::io::BufReader<std::fs::File>), String> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    let mut pipe_fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe2 into a two-element array.
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err("supervisor ready pipe failed".to_owned());
+    }
+    // SAFETY: both fds are fresh pipe ends owned by this call.
+    let ready_read = unsafe { std::fs::File::from_raw_fd(pipe_fds[0]) };
+    let ready_write = unsafe { std::fs::File::from_raw_fd(pipe_fds[1]) };
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(admitted.log_path())
+        .map_err(|e| format!("supervisor log: {e}"))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("supervisor log: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("supervisor spawn: {e}"))?;
+    let mut command = std::process::Command::new(exe);
+    local_ci_hub::store::clear_git_env(&mut command);
+    command
+        .args(forwarded_global_args(cli))
+        .args([
+            "run",
+            "supervise",
+            "--run-id",
+            admitted.run_id(),
+            "--source-repo",
+        ])
+        .arg(admitted.source_repo())
+        .env(
+            local_ci_hub::run_engine::SUPERVISOR_LIFE_FD_ENV,
+            local_ci_hub::run_engine::SUPERVISOR_LIFE_FD.to_string(),
+        )
+        .env(
+            local_ci_hub::run_engine::SUPERVISOR_READY_FD_ENV,
+            local_ci_hub::run_engine::SUPERVISOR_READY_FD.to_string(),
+        )
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_err));
+    let life_orig = admitted.life_fd_raw();
+    let ready_orig = ready_write.as_raw_fd();
+    // SAFETY: the closure runs in the child between fork and
+    // exec and only makes fd/signal syscalls: park the two
+    // inherited fds on their fixed numbers, close everything
+    // else (the caller's stdout pipe above all), start a new
+    // session, and ignore SIGHUP.
+    unsafe {
+        command.pre_exec(move || {
+            let last_err = || std::io::Error::last_os_error();
+            let life_tmp = libc::fcntl(life_orig, libc::F_DUPFD_CLOEXEC, 200);
+            if life_tmp < 0 {
+                return Err(last_err());
+            }
+            let ready_tmp = libc::fcntl(ready_orig, libc::F_DUPFD_CLOEXEC, 201);
+            if ready_tmp < 0 {
+                return Err(last_err());
+            }
+            if libc::dup2(life_tmp, local_ci_hub::run_engine::SUPERVISOR_LIFE_FD) < 0
+                || libc::dup2(ready_tmp, local_ci_hub::run_engine::SUPERVISOR_READY_FD) < 0
+            {
+                return Err(last_err());
+            }
+            if libc::syscall(libc::SYS_close_range, 3u32, 99u32, 0u32) < 0 {
+                for fd in 3..100 {
+                    libc::close(fd);
+                }
+            }
+            if libc::syscall(libc::SYS_close_range, 102u32, u32::MAX, 0u32) < 0 {
+                for fd in 102..1024 {
+                    libc::close(fd);
+                }
+            }
+            if libc::setsid() < 0 {
+                return Err(last_err());
+            }
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let child = command
+        .spawn()
+        .map_err(|e| format!("supervisor spawn: {e}"))?;
+    drop(ready_write);
+    Ok((child, std::io::BufReader::new(ready_read)))
+}
+
+/// `run supervise` (internal): the detached half of a
+/// detached start. Reconstructs the admitted run from its
+/// journal, confirms the ready handshake, then supervises.
+fn run_supervise(cli: &Cli, run_id: &str, source_repo: &Option<PathBuf>) -> ! {
+    let fail = |error: String| -> ! {
+        eprintln!("local-ci-hub: {error}");
+        std::process::exit(2);
+    };
+    let env_fd = |name: &str| -> i32 {
+        match std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+        {
+            Some(fd) => fd,
+            None => fail(format!("supervisor {name} missing or invalid")),
+        }
+    };
+    let life_fd = env_fd(local_ci_hub::run_engine::SUPERVISOR_LIFE_FD_ENV);
+    let ready_fd = env_fd(local_ci_hub::run_engine::SUPERVISOR_READY_FD_ENV);
+    let (deployment, project) = match load_configs(cli) {
+        Ok(pair) => pair,
+        Err(error) => fail(error),
+    };
+    let project = project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")));
+    let repo_default = cli
+        .repo
+        .clone()
+        .or_else(|| deployment.repo.clone().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let source = source_repo.clone().unwrap_or_else(|| project.root.clone());
+    let mut append = |event: &local_ci_hub::event::RawEvent| match spool_and_fanout(
+        &deployment,
+        &project,
+        &repo_default,
+        std::slice::from_ref(event),
+    ) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("a connector refused the event (kept in spool)".to_owned()),
+        Err(error) => Err(error),
+    };
+    match local_ci_hub::run_engine::supervise_detached(
+        &project,
+        run_id,
+        &source,
+        life_fd,
+        ready_fd,
+        &mut append,
+    ) {
+        Ok(report) => print_run_report(report),
         Err(error) => fail(error),
     }
 }
