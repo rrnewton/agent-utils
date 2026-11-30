@@ -1,12 +1,12 @@
 ---
 title: 'wrkslots-absent-validate-atomic: absent-validation recovery writes archived and removal as two commits'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-11-29T12:54:00-05:00
-updated_at: 2026-11-29T12:54:00-05:00
+updated_at: 2026-11-30T09:28:00-05:00
 ---
 
 # Description
@@ -76,3 +76,32 @@ Reported 2026-11-29. Companion to the heartbeat-refusal issue filed
 alongside this one; the replay cost that stretched the window is #2567
 wrkslots-event-replay-snapshot (coordinate before touching that path).
 Reproduction and tests use throwaway projects only.
+
+## Resolution
+
+Landed on main as 2916fd02c (three commits: heartbeat judging only its
+own row, the active-delete boundary kept, fail-closed journal scope).
+All 10 of the change's files at 2916fd02c are identical to the gated
+528a211d4 (gate row pass, failed/incomplete/known-red empty; one
+untouched vibe-talk browser step passed on its solo rerun).
+
+The recovery now runs every load, fold, and safety/liveness check
+before its first append, then appends each chunk's archive events and
+ACTIVE-removal events back to back on one writer, advances the journal
+cursor past both, and materializes the snapshots only after (ACTIVE
+before ARCHIVED, so a crash between the snapshot writes leaves a row
+in neither snapshot, never both). A crash between the two appends
+leaves the journal open with the archive event durable, and recover
+finishes it deterministically; a heartbeat for an unrelated slot
+records throughout the window. Proven by
+test_crash_between_appends_recovers_and_heartbeat_records and
+test_safety_refusal_before_first_append_writes_no_events in
+py/wrkslots/tests/test_heartbeat_foreign_journal.py, with the Rust
+edition's recovery reordered the same way.
+
+No persisted shape changed (same journal, event, and snapshot
+shapes). The older pinned reader (the 5dc97ff3 pin) reads every state
+the fix writes: a completed recovery (active holds only the caller,
+archived holds the recovered row, global validation passes, the full
+event log parses) and the crash-window state (journal at cursor 0,
+folding to active+archived until recover completes it).

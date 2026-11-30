@@ -1,12 +1,12 @@
 ---
 title: 'wrkslots-live-mutation-journal-reads-interrupted: a live remove journal reads as interrupted to a concurrent heartbeat'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-11-17T04:33:45-05:00
-updated_at: 2026-11-17T04:33:45-05:00
+updated_at: 2026-11-30T09:28:00-05:00
 ---
 
 # Description
@@ -30,3 +30,21 @@ The busy classification exists: a finish journal whose recorded removing process
 # Notes
 
 Related: #992 (the create-journal busy classification), #1736 wrkslots-live-seal-reported-as-interrupted, #1795 wrkslots-no-lock-budget-remove-holds-locks-through-salvage (the remove shape in the report). Queued after #1795 in the mu-removelock lane.
+
+## Resolution
+
+Closed by the #2570 wrkslots-heartbeat-foreign-row landing on main as
+2916fd02c. A heartbeat now judges only its own row and steps past a
+journal provably scoped to another slot, whatever its actor's
+liveness, so a live remove (finish) journal can no longer read as
+interrupted - or as busy - to a concurrent heartbeat of an unrelated
+slot; the journal is named on stderr with its 'wrkslots recover'
+finisher. A journal scoped to the heartbeat's own slot keeps the
+busy/interrupted classification. Proven by
+test_heartbeat_records_beside_live_finish_journal in
+py/wrkslots/tests/test_heartbeat_foreign_journal.py (a real remove
+journal whose recorded remover is live; the heartbeat records), with
+the Rust edition scoped the same way
+(journal_blocker_message_heartbeat). The proven-dead case still
+reports interrupted with the recover command named for callers that
+judge foreign rows; heartbeat is no longer one of them.
