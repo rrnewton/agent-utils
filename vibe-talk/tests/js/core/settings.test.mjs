@@ -549,9 +549,20 @@ function settingsWorld() {
     server.set(key, { value, updated_ms: stamp });
     return { key, value, updated_ms: stamp };
   }
-  function tab(name, initial) {
-    const kept = new Map(initial);
-    const storage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
+  /**
+   * A page on a device. `kept` shares one device's storage between pages (two tabs, or the page before and after a
+   * reload); `load` takes what the page found at load (`#2577`) before `boot`, the sign-in's own writes, runs.
+   */
+  function tab(name, initial, { kept = new Map(initial), load = false, boot = null, scope = "server-a\ntok", token = "tok" } = {}) {
+    const writes = [];
+    const timers = [];
+    const storage = {
+      getItem: (k) => kept.get(k) ?? null,
+      setItem: (k, v) => { writes.push(k); kept.set(k, v); },
+      removeItem: (k) => { writes.push(k); kept.delete(k); },
+    };
+    const atLoad = load ? SETTINGS.captureSettingsAtLoad?.(storage) : undefined;
+    if (boot) boot(kept);
     const answers = [];
     const frames = [];
     const puts = [];
@@ -559,7 +570,9 @@ function settingsWorld() {
     let holdNext = false;
     const sync = SETTINGS.createSettingsSync({
       storage,
-      clock: { setTimeout: () => {}, clearTimeout: () => {} },
+      atLoad,
+      recordScope: () => scope,
+      clock: { setTimeout: (run, ms) => timers.push(ms), clearTimeout: () => {} },
       decoded: async (type, path, options) => {
         if (options?.method !== "PUT") return doc();
         puts.push(options.body.set.map((entry) => [entry.key, entry.value]));
@@ -572,14 +585,14 @@ function settingsWorld() {
         holdNext = false;
         return new Promise((done) => answers.push(() => done(answer)));
       },
-      token: () => "tok",
+      token: () => token,
       tokenScope: () => "write",
       apply: (key) => applied.push([key, kept.get(key) ?? null]),
       status: () => {},
       landed: () => {},
     });
     const self = {
-      name, kept, sync, puts, applied, frames,
+      name, kept, sync, puts, applied, frames, writes, timers,
       /** Begin a pass; with `held`, its PUT's answer waits for `answer()`. Resolves once the pass has gone as far as it can. */
       async pass(held = false) {
         holdNext = held;
@@ -599,7 +612,11 @@ function settingsWorld() {
     tabs.push(self);
     return self;
   }
-  return { server, write, tab, flush, tabs };
+  /** A page closed (or reloaded away): it takes no more frames. */
+  function retire(gone) {
+    tabs.splice(tabs.indexOf(gone), 1);
+  }
+  return { server, write, tab, retire, flush, tabs };
 }
 
 /** The cases of `#2576`'s table, each run once per synced key: `(world, key, A, B, C)`; each returns what must stand. */
@@ -821,4 +838,194 @@ test("`#2576 settings-sync-stale-echo`: for every synced key, a seed another dev
     }
   }
   assert.deepStrictEqual(failed, [], `${failed.length} of ${SETTINGS.SYNCED_SETTING_KEYS.length} keys:\n${failed.slice(0, 3).join("\n")}`);
+});
+
+/** `#2577 settings-reload-loses-change`: where this device records what it last agreed with the server. */
+const RECORD_KEY = "vibe-talk.settings-sync.record";
+
+/** A fresh load of the page on a device: what it found is taken at load, the sign-in proves the token, the first read lands. */
+async function loadPage(world, name, kept, options = {}) {
+  const page = world.tab(name, [], { kept, load: true, ...options });
+  page.sync.start();
+  page.sync.setSupported(true);
+  await page.pass();
+  return page;
+}
+
+/** Quiet the wire, then every page agrees with the server on `key` and a pass has nothing to push. */
+async function settledOn(world, key) {
+  for (let round = 0; round < 4; round += 1) for (const page of world.tabs) { await page.pass(); page.deliver(); }
+  const held = world.server.get(key)?.value;
+  for (const page of world.tabs) {
+    assert.equal(page.kept.get(key), held, `${page.name}: ends at ${page.kept.get(key)}, the server at ${held}`);
+    assert.equal(page.sync.agreed(key)?.value, held, `${page.name}: the archive ends at ${page.sync.agreed(key)?.value}`);
+    const pushes = page.puts.length;
+    await page.pass();
+    assert.equal(page.puts.length, pushes, `${page.name}: a quiet pass still pushed ${JSON.stringify(page.puts.at(-1))}`);
+  }
+  return held;
+}
+
+const frameOf = (entry) => ({ data: JSON.stringify({ settings: [entry] }) });
+const recordOf = (kept) => { try { return JSON.parse(kept.get(RECORD_KEY)); } catch (_error) { return null; } };
+
+/** The cases of `#2577`'s table, each run once per synced key: `(world, key, other, A, B, C)`; each returns what must stand. */
+const RELOAD_CASES = {
+  async "a change made less than one pass before a reload stands after it, and the next pass pushes it"(world, key, other, A, B) {
+    const device = new Map([[key, A]]);
+    const before = await loadPage(world, "before", device);
+    before.kept.set(key, B);
+    world.retire(before);
+    const after = await loadPage(world, "after", device);
+    assert.equal(device.get(key), B, "the first read after the reload put the server's older value back");
+    await after.pass();
+    assert.deepStrictEqual(after.puts.at(-1), [[key, B]], "the next pass did not push the change");
+    return B;
+  },
+  async "a newer write from another device made before the reload wins over the change"(world, key, other, A, B, C) {
+    const device = new Map([[key, A]]);
+    const before = await loadPage(world, "before", device);
+    before.kept.set(key, B);
+    world.retire(before);
+    world.write(key, C);
+    await loadPage(world, "after", device);
+    assert.equal(device.get(key), C, "a change older than another device's write was kept over it");
+    return C;
+  },
+  async "a value the sign-in rewrites as the page loads is not a change, and is not pushed"(world, key, other, A) {
+    const device = new Map([[key, A]]);
+    const before = await loadPage(world, "before", device);
+    world.retire(before);
+    const after = await loadPage(world, "after", device, { boot: (kept) => kept.set(key, `${A}:as-this-page-reads-it`) });
+    assert.deepStrictEqual(after.puts, [], "the sign-in's own rewrite was pushed as a change");
+    assert.equal(world.server.get(key)?.value, A, "the server's value moved because a page loaded");
+    return A;
+  },
+  async "a record from another server is ignored and cleared"(world, key, other, A, B) {
+    const device = new Map([[key, A]]);
+    const before = await loadPage(world, "before", device, { scope: "server-a\ntok" });
+    const old = recordOf(device);
+    assert.ok(old !== null && typeof old.scope === "string", "no record was kept");
+    before.kept.set(key, B);
+    world.retire(before);
+    await loadPage(world, "after", device, { scope: "server-b\ntok" });
+    assert.equal(device.get(key), A, "another server's record was applied");
+    assert.notEqual(recordOf(device)?.scope, old.scope, "another server's record was not cleared");
+    return A;
+  },
+  async "a record kept under another token is ignored and cleared"(world, key, other, A, B) {
+    const device = new Map([[key, A]]);
+    const before = await loadPage(world, "before", device, { scope: "server-a\ntok", token: "tok" });
+    const old = recordOf(device);
+    assert.ok(old !== null, "no record was kept");
+    before.kept.set(key, B);
+    world.retire(before);
+    await loadPage(world, "after", device, { scope: "server-a\ntok2", token: "tok2" });
+    assert.equal(device.get(key), A, "another token's record was applied");
+    assert.notEqual(recordOf(device)?.scope, old.scope, "another token's record was not cleared");
+    return A;
+  },
+  async "signing out clears the record at once"(world, key, other, A) {
+    const device = new Map([[key, A]]);
+    const page = await loadPage(world, "page", device);
+    assert.ok(recordOf(device) !== null, "no record was kept");
+    page.sync.forget();
+    assert.equal(device.has(RECORD_KEY), false, "the record outlived the sign-out");
+    world.retire(page);
+    await loadPage(world, "again", device);
+    return A;
+  },
+  async "a record from an older page, or an unreadable one, is ignored and cleared"(world, key, other, A, B) {
+    const device = new Map([[key, A]]);
+    const before = await loadPage(world, "before", device);
+    before.kept.set(key, B);
+    world.retire(before);
+    device.set(RECORD_KEY, JSON.stringify({ v: 0, keys: {} }).slice(0, 9));
+    await loadPage(world, "after", device);
+    assert.equal(device.get(key), A, "an unreadable record was applied");
+    assert.equal(recordOf(device)?.v, 1, "the unreadable record was not replaced");
+    return A;
+  },
+  async "two tabs: another key's frame makes one tab write the record while the other holds a change; the other reloads and its change stands"(world, key, other, A, B) {
+    const device = new Map([[key, A], [other, "o1"]]);
+    const x = await loadPage(world, "x", device);
+    const y = await loadPage(world, "y", device);
+    y.kept.set(key, B);
+    const writes = x.writes.filter((k) => k === RECORD_KEY).length;
+    x.frames.push(frameOf(world.write(other, "o2")));
+    x.deliver();
+    assert.ok(x.writes.filter((k) => k === RECORD_KEY).length > writes, "taking a frame did not write the record");
+    world.retire(y);
+    await loadPage(world, "y-again", device);
+    assert.equal(device.get(key), B, "the change the other tab held was lost to the reload");
+    return B;
+  },
+  async "two tabs: a third device's newer write reaches one tab while the other holds a change; the other reloads and its change stands, as it would have in the page"(world, key, other, A, B, C) {
+    const device = new Map([[key, A], [other, "o1"]]);
+    const x = await loadPage(world, "x", device);
+    const y = await loadPage(world, "y", device);
+    y.kept.set(key, B);
+    x.frames.push(frameOf(world.write(key, C)));
+    x.deliver();
+    assert.equal(device.get(key), B, "the tab holding no change of its own applied the newer write over the shared change");
+    world.retire(y);
+    await loadPage(world, "y-again", device);
+    assert.equal(device.get(key), B, "the reload lost a change the page would have pushed after the newer write");
+    return B;
+  },
+  async "two tabs: a tab with an older view writes the record after the other agreed a newer value; the other's next change still stands across a reload"(world, key, other, A, B, C) {
+    const device = new Map([[key, A], [other, "o1"]]);
+    const x = await loadPage(world, "x", device);
+    const y = await loadPage(world, "y", device);
+    y.kept.set(key, B);
+    await y.pass();
+    assert.equal(world.server.get(key)?.value, B, "the change was not pushed");
+    y.kept.set(key, C);
+    x.frames.length = 0;
+    x.frames.push(frameOf(world.write(other, "o2")));
+    x.deliver();
+    world.retire(y);
+    await loadPage(world, "y-again", device);
+    assert.equal(device.get(key), C, "the older tab's record put the newer agreement back, and the change was lost");
+    return C;
+  },
+};
+
+test("`#2577 settings-reload-loses-change`: for every synced key, a change made just before a reload stands across it, unless a newer write landed first; the record is scoped, cleared and shared safely between tabs", async (t) => {
+  for (const [name, run] of Object.entries(RELOAD_CASES)) {
+    await t.test(name, async () => {
+      const failed = [];
+      for (const key of SETTINGS.SYNCED_SETTING_KEYS) {
+        const other = SETTINGS.SYNCED_SETTING_KEYS.find((one) => one !== key);
+        const [A, B, C] = ["a", "b", "c"].map((letter) => `${letter}:${key}`);
+        try {
+          const world = settingsWorld();
+          world.write(key, A);
+          world.write(other, "o1");
+          const wins = await run(world, key, other, A, B, C);
+          const held = await settledOn(world, key);
+          assert.equal(held, wins, `the server ends at ${held}, not ${wins}`);
+        } catch (error) {
+          failed.push(`${key}: ${error.message.split("\n")[0]}`);
+        }
+      }
+      assert.deepStrictEqual(failed, [], `${failed.length} of ${SETTINGS.SYNCED_SETTING_KEYS.length} keys:\n${failed.slice(0, 3).join("\n")}`);
+    });
+  }
+});
+
+test("`#2577 settings-reload-loses-change`: the record is written with the archive and never on its own: no write on a quiet pass, one with a frame, and no timer", async () => {
+  const KEY = SETTINGS.SYNCED_SETTING_KEYS[0];
+  const world = settingsWorld();
+  world.write(KEY, "a");
+  const page = await loadPage(world, "page", new Map([[KEY, "a"]]));
+  const recordWrites = () => page.writes.filter((k) => k === RECORD_KEY).length;
+  assert.ok(recordWrites() >= 1, "the first read did not write the record");
+  const before = recordWrites();
+  await page.pass();
+  assert.equal(recordWrites(), before, "a quiet pass wrote the record");
+  page.frames.push(frameOf(world.write(KEY, "b")));
+  page.deliver();
+  assert.equal(recordWrites(), before + 1, "a frame did not write the record exactly once");
+  assert.deepStrictEqual(page.timers, [], "the record set a timer");
 });

@@ -23,21 +23,27 @@ so the frame orders (a frame before the answer, a lost echo, two tabs) are the u
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 import browser_waits
 from discuss_browser import CHANNEL, READ_TOKEN, ROOT, WRITE_TOKEN, call, check, free_port
 
 KEY = "vibe-talk.voice.read-audio-source"
 
-# The two levers, and a timeline of what the page did with the key: each client-settings request (the key's value
-# sent, held, answered) and each value kept for the key.
+# The settings pass (1750 ms) every 100 ms. A pass rule is a JavaScript expression of `ms`: the delay to use, or null
+# for a timer that never fires.
+FAST_PASSES = "ms === 1750 ? 100 : ms"
+
+# The levers, and a timeline of what the page did with the key: each client-settings request (the key's value sent,
+# held, answered) and each value kept for the key.
 LEVERS = """(() => {
   const KEY = %s;
   const log = [];
@@ -45,7 +51,9 @@ LEVERS = """(() => {
   const note = (what) => log.push(what);
   const realSetTimeout = window.setTimeout;
   window.setTimeout = function (run, ms, ...rest) {
-    return realSetTimeout.call(this, run, ms === 1750 ? 100 : ms, ...rest);
+    const wanted = (__PASS_RULE__);
+    if (wanted === null) return 0;
+    return realSetTimeout.call(this, run, wanted, ...rest);
   };
   window.__holdOff = false;
   const realFetch = window.fetch;
@@ -96,14 +104,9 @@ def wait_switch(page: Page, checked: str) -> None:
                            arg=checked, timeout=browser_waits.HANG_BACKSTOP_MS)
 
 
-def walk(page: Page, base: str, label: str) -> list[str]:
-    """One walk: OFF pushed and held, ON, the held push let go; the ON must stand. Answers the page's timeline."""
-    page.add_init_script(LEVERS)
-    page.add_init_script(f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)}); }} catch (e) {{}}")
-    page.add_init_script("try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
-    page.goto(base + "/", wait_until="load")
+def to_channel_view(page: Page) -> None:
+    """To the channel view, which carries the switch: the view switch rotates through the views."""
     page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
-    # To the channel view, which carries the switch: the view switch rotates through the views.
     for _ in range(3):
         if page.locator("#discord-channel").is_visible():
             break
@@ -113,10 +116,24 @@ def walk(page: Page, base: str, label: str) -> list[str]:
         except Exception:  # noqa: BLE001 - not this view yet: press again
             continue
     page.wait_for_selector("#audio-source", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
+
+
+def open_page(page: Page, base: str, pass_rule: str = FAST_PASSES) -> None:
+    """Sign in with the levers in place (on every load of the page), to the channel view, the first settings read in."""
+    page.add_init_script(LEVERS.replace("__PASS_RULE__", pass_rule))
+    page.add_init_script(f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)}); }} catch (e) {{}}")
+    page.add_init_script("try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
+    page.goto(base + "/", wait_until="load")
+    to_channel_view(page)
     wait_note(page, "GET - answered")
-    # The cloud voice on, agreed with the server, before the race. The server holds no value for the key (each walk
-    # forgets it first), so it is agreed only once a push or the first pass's seed carrying it is answered: wait for
-    # that either way. A switch already on is the sign-in's default, not yet on the server.
+
+
+def walk(page: Page, base: str, label: str) -> list[str]:
+    """One walk: OFF pushed and held, ON, the held push let go; the ON must stand. Answers the page's timeline."""
+    open_page(page, base)
+    # The cloud voice on, agreed with the server, before the race. The server holds no value for the key (`forget_key`),
+    # so it is agreed only once a push or the first pass's seed carrying it is answered: wait for that either way. A
+    # switch already on is the sign-in's default, not yet on the server.
     if page.locator("#audio-source").get_attribute("aria-checked") != "true":
         page.click("#audio-source")
         wait_switch(page, "true")
@@ -148,24 +165,36 @@ def walk(page: Page, base: str, label: str) -> list[str]:
     return timeline
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/vibe-talk",
-                        help="the vibe-talk server to walk (default: this checkout's release build)")
-    args = parser.parse_args()
+# The sizes each walk runs at: a desk, and a touch phone.
+CONTEXTS: tuple[tuple[str, int, int, bool], ...] = (
+    ("desk 1280x800", 1280, 800, False),
+    ("phone 393x852", 393, 852, True),
+)
+
+
+def new_context(browser: Browser, width: int, height: int, phone: bool) -> BrowserContext:
+    """A fresh browser profile at one size, with the walks' hot-host timeouts."""
+    context = browser.new_context(viewport={"width": width, "height": height}, has_touch=phone, is_mobile=phone)
+    browser_waits.hot_host_timeouts(context)
+    return context
+
+
+@contextlib.contextmanager
+def serving(binary: Path, name: str) -> Iterator[str]:
+    """The real server on a local fake upstream, one channel with one message; answers its base URL."""
     port = free_port()
     base = f"http://127.0.0.1:{port}"
-    with tempfile.TemporaryDirectory(prefix="settings-echo-check-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"{name}-check-") as tmp:
         work = Path(tmp)
         (work / "vibe-talk.toml").write_text(
             f'[server]\nbind = "127.0.0.1:{port}"\n'
-            '[discord]\nbot_token = "settings-echo-check-bot-token-never-sent"\n'
+            f'[discord]\nbot_token = "{name}-check-bot-token-never-sent"\n'
             f'[auth]\nread_token = "{READ_TOKEN}"\nwrite_token = "{WRITE_TOKEN}"\n'
             f'[[channels]]\nid = "{CHANNEL}"\nlabel = "lead team"\nwritable = true\n'
             f'[storage]\npath = "{work}/store.sqlite3"\n'
         )
         server = subprocess.Popen(
-            [str(args.binary.resolve()), "--config", str(work / "vibe-talk.toml"), "--fake-discord", "--skip-startup-probe"],
+            [str(binary.resolve()), "--config", str(work / "vibe-talk.toml"), "--fake-discord", "--skip-startup-probe"],
             cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
@@ -179,25 +208,33 @@ def main() -> int:
                     check(time.time() < deadline, "the server did not come up")
                     time.sleep(0.25)
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE_TOKEN, {"text": "Ada shipped the fix."})
-            with sync_playwright() as playwright:
-                browser = playwright.chromium.launch()
-                for label, options in (
-                    ("desk 1280x800", {"viewport": {"width": 1280, "height": 800}}),
-                    ("phone 393x852", {"viewport": {"width": 393, "height": 852}, "has_touch": True, "is_mobile": True}),
-                ):
-                    # A fresh server document per walk: forget the key the last walk left behind.
-                    call(base, "PUT", "/api/v1/client-settings", WRITE_TOKEN, {"set": [{"key": KEY, "value": None, "updated_ms": 0}], "seed": []})
-                    context = browser.new_context(**options)
-                    browser_waits.hot_host_timeouts(context)
-                    timeline = walk(context.new_page(), base, label)
-                    print(f"settings echo: {label}: the newer choice stood; timeline {timeline}", flush=True)
-                    context.close()
-                browser.close()
-            print("settings echo: desk and phone walks passed")
-            return 0
+            yield base
         finally:
             server.terminate()
             server.wait()
+
+
+def forget_key(base: str) -> None:
+    """A fresh server document per walk: forget the key the last walk left behind."""
+    call(base, "PUT", "/api/v1/client-settings", WRITE_TOKEN, {"set": [{"key": KEY, "value": None, "updated_ms": 0}], "seed": []})
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/vibe-talk",
+                        help="the vibe-talk server to walk (default: this checkout's release build)")
+    args = parser.parse_args()
+    with serving(args.binary, "settings-echo") as base, sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        for label, width, height, phone in CONTEXTS:
+            forget_key(base)
+            context = new_context(browser, width, height, phone)
+            timeline = walk(context.new_page(), base, label)
+            print(f"settings echo: {label}: the newer choice stood; timeline {timeline}", flush=True)
+            context.close()
+        browser.close()
+    print("settings echo: desk and phone walks passed")
+    return 0
 
 
 if __name__ == "__main__":

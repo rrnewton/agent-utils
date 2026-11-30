@@ -1,0 +1,19 @@
+steps:
+  # `#2577 settings-reload-loses-change`: a setting changed just before a reload stands across it. One lever in the
+  # page makes the order certain (no settings pass before the reload; every 100 ms after it); the real server, a
+  # local fake upstream.
+  - group: check
+    job: settings-reload-browser
+    desc: the audio source turned off and the page reloaded before the next settings pass stays off and is pushed after the reload (the change stands unless a newer write landed first), on the real server at a desk and a phone in current Chromium (#2577)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/settings_reload_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 30
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1879048192
