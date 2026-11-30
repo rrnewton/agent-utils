@@ -1,0 +1,35 @@
+---
+title: 'headless-wrapper-starves-normal-sends: a run-headless coordinator''s normal sends starved behind urgent watch notices'
+status: open
+priority: 1
+issue_type: bug
+assignee: mu-headlessq
+created_at: 2026-11-30T04:05:00-05:00
+updated_at: 2026-11-30T04:05:00-05:00
+---
+
+# Description
+
+A run-headless coordinator's normal sends starved behind urgent watch notices. Normal `agentctl send NAME --deliver-while-working` prompts stayed in the queue lane `inbox.v2` for many minutes across real turn boundaries, while only priority `urgent` / deliver `now` inputs (watch notices) were queued and started, each mid-turn. The wrapper's events log shows `input.queued` only for the urgent inputs after the starvation began; no normal input was queued again. A context compaction of the session ran at about the point where the normal path stopped, and may be part of the trigger. The queue status at the time showed dozens of pending normal entries with the oldest many minutes old.
+
+Senders saw a second symptom: `agentctl send` to the headless agent timed out at the caller's own limit with empty output, several times, while the entries still reached the target queue (one entry may never have arrived). A sender cannot tell "queued" from "lost", so lanes re-send and duplicate work.
+
+# Design
+
+Find the root cause in the Rust `agentctl` run-headless wrapper's input selection, the queue drain, priority ordering, mid-turn delivery for `--deliver-while-working`, and compaction handling, using a read-only copy of the affected wrapper's events log and the source only. Answer whether `agentctl drain` is safe beside a live run-headless wrapper (which locks each side takes, and whether drain supports a headless record at all); if safety cannot be proved from the code, say so.
+
+Fix shape: normal sends are taken at every turn boundary, and mid-turn for `--deliver-while-working`, even while urgent inputs keep arriving. No starvation: a fairness rule or an age bound makes an old normal input win. The send path must persist durably first, print its receipt (message id plus outcome pending/queued) at once, and only then wait (or not wait) for delivery, so a caller's timeout never hides a persisted entry. Establish whether an entry killed between accepting and persisting could be lost, or only delayed.
+
+Test first: urgent inputs arriving continuously plus normal sends, with and without a compaction event, using the existing fake-harness doubles. Assert every normal send is queued within a bounded number of turn boundaries (count turns, not wall-clock). Red before the fix, green after. The Python edition, if it has the same logic, must match.
+
+# Acceptance Criteria
+
+- A regression test reproduces the starvation (continuous urgent inputs plus normal sends, with and without a compaction event) and fails before the fix.
+- After the fix, every normal send is queued within a bounded number of turn boundaries, counted in turns.
+- A send to a headless agent prints a receipt naming the message id and its pending/queued outcome before any delivery wait, so a caller timeout never hides a persisted entry.
+- The drain-safety question is answered from the code (locks on both sides), or explicitly reported as not safe / unproven.
+- Focused suites for the touched crates pass; formatting and lints are clean.
+
+# Notes
+
+Reported by another team's coordinator whose message flow was blocked; their queue and retired entries are their audit trail and must not be changed, drained, or retired by this work. Investigation works only from a read-only copy of the events log and from source.
