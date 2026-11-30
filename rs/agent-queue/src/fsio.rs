@@ -241,6 +241,20 @@ impl HeldLock {
         }
     }
 
+    /// Hold `file`, whose lock the caller has just taken, until this value is dropped, without
+    /// entering it in the thread's held-lock registry (#2604): dropping it unlocks the
+    /// description explicitly, before the file closes, so a child between fork and exec no
+    /// longer holds the lock; but a second description opened by the same thread still
+    /// contends, as a plain file's lock does. The queue delivery lock's callers rely on that.
+    #[must_use]
+    pub fn unregistered(file: File) -> Self {
+        Self {
+            file,
+            key: None,
+            release: true,
+        }
+    }
+
     /// Hold one more guard on a lock this process already holds (#1723): `file` is a
     /// fresh, unflocked description of the same lock file, so dropping this guard
     /// unlocks nothing — the outer guard keeps the lock until it drops.

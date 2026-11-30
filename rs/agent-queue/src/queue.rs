@@ -278,15 +278,19 @@ pub fn verify_queue_lock(
 }
 
 /// Take the queue's delivery lock, waiting through `waiter`, and verify it against `identity`.
-/// The lock is held until the returned file is dropped.
+/// The lock is held until the returned guard is dropped, which unlocks it explicitly before
+/// the file closes (#2604, #2487): released by close alone, a child that another thread forked
+/// meanwhile would hold the lock until its exec, and the next try without waiting would find
+/// it busy.
 pub fn lock_delivery(
     root: &Path,
     identity: DirectoryIdentity,
     waiter: &dyn Waiter,
-) -> Result<File> {
+) -> Result<HeldLock> {
     let lock_path = root.join(DELIVERY_LOCK);
     let lock = open_private_lock(&lock_path, "queue delivery lock")?;
     lock_exclusive(&lock, &lock_path, "queue delivery", waiter)?;
+    let lock = HeldLock::unregistered(lock);
     verify_queue_lock(root, identity, &lock_path, &lock, "queue delivery lock")?;
     Ok(lock)
 }
@@ -1733,6 +1737,81 @@ mod tests {
         assert_eq!(
             message_state(root, "w").unwrap(),
             Some(MessageState::Processed)
+        );
+    }
+
+    /// Lets a child parked between fork and exec go on to exec (and exit) when dropped, so a
+    /// failing assertion never leaves it holding a copy of the delivery lock's description.
+    struct ReleaseChild(libc::c_int);
+
+    impl Drop for ReleaseChild {
+        fn drop(&mut self) {
+            // SAFETY: a plain write of one byte to a pipe this test owns.
+            unsafe {
+                libc::write(self.0, [1_u8].as_ptr().cast(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_released_delivery_lock_is_free_at_once_while_a_forked_child_has_not_execd() {
+        // #2604 / #2487: a flock belongs to the open file description, and a child forked by
+        // any thread while the lock is held shares that description until its exec closes it.
+        // A holder that releases only by closing its descriptor leaves the lock held for that
+        // window, and a try without waiting right after the release finds it busy. The child
+        // here parks in pre_exec on a pipe, so the window stays open for as long as the test
+        // needs it, with no clock.
+        use std::os::unix::process::CommandExt as _;
+        let queue = TestQueue::new();
+        let root = &queue.0;
+        prepare(root).unwrap();
+        let identity = directory_identity(root).unwrap();
+        let held = lock_delivery(root, identity, &Blocking).unwrap();
+        let mut ready = [0 as libc::c_int; 2];
+        let mut go = [0 as libc::c_int; 2];
+        // SAFETY: pipe(2) fills two descriptors this test owns.
+        unsafe {
+            assert_eq!(libc::pipe(ready.as_mut_ptr()), 0);
+            assert_eq!(libc::pipe(go.as_mut_ptr()), 0);
+        }
+        let (ready_read, ready_write, go_read, go_write) = (ready[0], ready[1], go[0], go[1]);
+        let release = ReleaseChild(go_write);
+        let spawner = std::thread::spawn(move || {
+            let mut command = std::process::Command::new("true");
+            // SAFETY: the closure makes only async-signal-safe calls (write and read on pipes)
+            // and allocates nothing.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::write(ready_write, [1_u8].as_ptr().cast(), 1);
+                    let mut byte = [0_u8; 1];
+                    libc::read(go_read, byte.as_mut_ptr().cast(), 1);
+                    Ok(())
+                });
+            }
+            // spawn returns only once the child has exec'd, so this thread waits for the go.
+            command.status()
+        });
+        let mut byte = [0_u8; 1];
+        // SAFETY: a plain read of one byte from a pipe this test owns.
+        let readied = unsafe { libc::read(ready_read, byte.as_mut_ptr().cast(), 1) };
+        assert_eq!(readied, 1, "the child reached pre_exec");
+        // The child now holds copies of every descriptor, the delivery lock's included.
+        drop(held);
+        let retaken = lock_delivery(root, identity, &NoWait);
+        let freed = retaken.is_ok();
+        drop(retaken);
+        drop(release);
+        let status = spawner.join().unwrap().unwrap();
+        assert!(status.success(), "{status}");
+        // SAFETY: closing descriptors this test owns.
+        unsafe {
+            for descriptor in [ready_read, ready_write, go_read, go_write] {
+                libc::close(descriptor);
+            }
+        }
+        assert!(
+            freed,
+            "the released delivery lock stayed held by a child between fork and exec"
         );
     }
 
