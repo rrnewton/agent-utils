@@ -314,7 +314,7 @@ def start_server(binary: Path, config: Path, port: int, log: Path) -> subprocess
     with log.open("wb") as sink:
         server = subprocess.Popen([str(binary), "--config", str(config), "--skip-startup-probe"],
                                   cwd=config.parent, stdout=sink, stderr=subprocess.STDOUT, env=env)
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
     while time.monotonic() < deadline:
         if server.poll() is not None:
             raise RuntimeError(f"the server exited: {log.read_text(errors='replace')[-2000:]}")
@@ -397,15 +397,7 @@ def main() -> int:
                 errors: list[str] = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.goto(f"http://127.0.0.1:{port}/", wait_until="load")
-                page.fill("#api-token", WRITE_TOKEN)
-                page.click("#save-token")
-                try:
-                    page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                    if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                        page.click("#welcome-start")
-                except Exception:
-                    pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-                page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+                browser_waits.sign_in(page, WRITE_TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
                 if not page.is_visible("#channel-compose-text"):
                     page.click("#view-switch")
                 page.wait_for_selector("#channel-compose-text", state="visible", timeout=10_000)

@@ -322,19 +322,10 @@ def resting(found: Json, rest: Json, where: str) -> None:
 
 def sign_in(page: Page, url: str) -> None:
     page.goto(url, wait_until="load")
-    if page.locator("#api-token").is_visible():
-        page.fill("#api-token", TOKEN)
-        page.click("#save-token")
-        try:
-            page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-            if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                page.click("#welcome-start")
-        except Exception:
-            pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    browser_waits.sign_in_if_asked(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     if page.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") != "false":
         page.click("#view-switch")
-    page.wait_for_selector(FIRST_ROW, state="visible", timeout=10_000)
+    page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
 
 
 def to_the_foot(desk: Desk, list_id: str = "scroll-area") -> None:
@@ -539,14 +530,14 @@ def call_tick_after_paste(desk: Desk) -> None:
 def reload_with_a_long_draft(desk: Desk, url: str) -> None:
     box = CHANNEL_PARTS[1]
     desk.page.reload(wait_until="load")
-    desk.page.wait_for_selector(FIRST_ROW, state="visible", timeout=10_000)
+    desk.page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     again = desk.geometry()
     check(again["checked"] is True and again["stored"] == "1", f"{desk.label}: a reload unticked Grow: {again}")
     # A long draft kept for the channel, the reader at the foot: back at the foot, Send on screen.
     desk.page.fill(f"#{box}", LONG)
     to_the_foot(desk)
     desk.page.reload(wait_until="load")
-    desk.page.wait_for_selector(FIRST_ROW, state="visible", timeout=10_000)
+    desk.page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     desk.page.wait_for_function("(id) => document.getElementById(id).value.length > 1000", arg=box, timeout=5000)
     desk.page.wait_for_timeout(400)
     back = desk.geometry()

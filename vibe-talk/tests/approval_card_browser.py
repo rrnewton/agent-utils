@@ -747,19 +747,11 @@ def open_call(page: Page, url: str, voice: FakeVoice, api: FakeApi, rows: int, b
     page.goto(url, wait_until="load")
     page.evaluate("() => { localStorage.clear(); sessionStorage.clear(); }")
     page.goto(url, wait_until="load")
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     # `#1781`: sign-in lands on the Channel; the call this walk opens is two presses away.
     page.click("#view-switch")
     page.click("#view-switch")
-    page.wait_for_selector("#pane-voice", state="visible", timeout=10_000)
+    page.wait_for_selector("#pane-voice", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.fill("#compose-text", "question 0")
     page.click("#send-text")
     until(page, lambda: len(voice.routes) == 1, "the first send to open a conversation")
@@ -773,7 +765,7 @@ def open_call(page: Page, url: str, voice: FakeVoice, api: FakeApi, rows: int, b
         voice.send({"type": "turn_complete", "turn": turn})
     if rows > 1:
         page.wait_for_function(f"() => document.querySelectorAll('#transcript > li').length >= {rows}",
-                               timeout=10_000)
+                               timeout=browser_waits.HANG_BACKSTOP_MS)
     if banner:
         page.evaluate("() => { const b = document.getElementById('connection-banner'); b.hidden = false; }")
     else:
@@ -1151,19 +1143,11 @@ def recap_case(page: Page, url: str, hosted: FakeHosted, api: FakeApi, size: tup
     page.goto(url, wait_until="load")
     page.evaluate("() => { localStorage.clear(); sessionStorage.clear(); localStorage.setItem('vibe-talk.voice.resume', 'on'); }")
     page.goto(url, wait_until="load")
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     # `#1781`: sign-in lands on the Channel; the call this walk opens is two presses away.
     page.click("#view-switch")
     page.click("#view-switch")
-    page.wait_for_selector("#pane-voice", state="visible", timeout=10_000)
+    page.wait_for_selector("#pane-voice", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.fill("#compose-text", "question 0")
     page.click("#send-text")
     until(page, lambda: len(hosted.routes) == 1, "the first send to open a conversation")

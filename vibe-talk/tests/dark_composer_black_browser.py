@@ -123,18 +123,10 @@ def open_page(browser: Browser, url: str, scheme: Scheme, choice: str | None, wi
         "try { for (const [k, v] of Object.entries(" + json.dumps(stored) + ")) localStorage.setItem(k, v); }"
         " catch (e) {}")
     page.goto(url, wait_until="load")
-    try:
-        page.wait_for_function(
-            "() => !document.getElementById('screen-welcome').hidden"
-            " || !document.getElementById('screen-main').hidden", timeout=5_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path
-    page.wait_for_selector("#channel-compose-text", state="visible", timeout=STATE_MS)
+    browser_waits.enter_main(page, browser_waits.SetupWatch(page), ready="#channel-compose-text")
     page.wait_for_function(
         "() => [...document.querySelectorAll('#discord-log li.discord-message')]"
-        ".some((li) => li.getClientRects().length > 0)", timeout=STATE_MS)
+        ".some((li) => li.getClientRects().length > 0)", timeout=browser_waits.HANG_BACKSTOP_MS)
     return context, page
 
 

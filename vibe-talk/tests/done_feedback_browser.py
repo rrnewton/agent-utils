@@ -367,17 +367,9 @@ def open_channel(browser: Browser, api: FakeApi, *, reduced: bool = False, schem
     browser_waits.hot_host_timeouts(page)
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(f"{ORIGIN}/", wait_until="load")
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     # `#1781`: sign-in lands on the channel already.
-    page.wait_for_selector(f'#discord-log > li[data-id="{api.messages[-1]["id"]}"]', timeout=10_000)
+    page.wait_for_selector(f'#discord-log > li[data-id="{api.messages[-1]["id"]}"]', timeout=browser_waits.HANG_BACKSTOP_MS)
     if not touch:
         page.mouse.move(1, 1)  # off every row, so the keys alone choose what is selected
     page.evaluate("() => document.getElementById('scroll-area').focus()")

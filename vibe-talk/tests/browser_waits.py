@@ -174,10 +174,43 @@ def sign_in(page: Page, token: str, watch: SetupWatch, *, ready: str | None = No
     watch.wait_for("#api-token", "the sign-in field")
     page.fill("#api-token", token)
     page.click("#save-token")
-    watch.wait(WELCOME_OR_MAIN_JS, "the Welcome or main screen after signing in")
-    if page.evaluate(WELCOME_SHOWN_JS):
-        page.click("#welcome-start")
-    watch.wait(MAIN_SHOWN_JS, "the main screen")
+    pass_welcome(page, watch, "the Welcome or main screen after signing in")
     if ready:
         watch.wait_for(ready, ready_what or ready)
 
+
+def pass_welcome(page: Page, watch: SetupWatch, what: str = "the Welcome or main screen") -> None:
+    """The first-run Welcome, which shows on some loads and not on others (`#2569`): race the two real outcomes, the
+    Welcome or the main screen, whichever shows first, under the hang backstop, then press Start on the Welcome and
+    wait for the main screen. Not a probe with a clock: a load with no Welcome meets the main screen at once and never
+    sits, and a Welcome that comes late is still met. It replaces a 3 s "is the Welcome shown?" probe swallowed on a
+    timeout, which under load skipped a late Welcome and left the walk stuck behind it."""
+    watch.wait(WELCOME_OR_MAIN_JS, what)
+    if page.evaluate(WELCOME_SHOWN_JS):
+        page.click("#welcome-start")
+    watch.wait(MAIN_SHOWN_JS, "the main screen")
+
+
+SIGNIN_WELCOME_OR_MAIN_JS = ("() => !document.getElementById('screen-signin').hidden"
+                             " || !document.getElementById('screen-welcome').hidden"
+                             " || !document.getElementById('screen-main').hidden")
+
+
+def enter_main(page: Page, watch: SetupWatch, *, ready: str | None = None, ready_what: str = "") -> None:
+    """A load with the token already kept (`#2569`): the first-run Welcome passed where it shows, the main screen,
+    then `ready` (a selector) when given. Each step waits on its condition under the hang backstop, as `sign_in`'s do.
+    It replaces a Welcome check that was a short clock swallowed on a timeout."""
+    pass_welcome(page, watch)
+    if ready:
+        watch.wait_for(ready, ready_what or ready)
+
+
+def sign_in_if_asked(page: Page, token: str, watch: SetupWatch, *, ready: str | None = None, ready_what: str = "") -> None:
+    """A load that may or may not ask for the token (`#2569`): wait for the sign-in, Welcome or main screen under the
+    hang backstop, then sign in if it asked, or pass the Welcome if not. It replaces an `is_visible()` check of the
+    sign-in field right after the load, which a slow boot answers "no" before the field is drawn."""
+    watch.wait(SIGNIN_WELCOME_OR_MAIN_JS, "the sign-in, Welcome or main screen")
+    if page.evaluate("() => !document.getElementById('screen-signin').hidden"):
+        sign_in(page, token, watch, ready=ready, ready_what=ready_what)
+    else:
+        enter_main(page, watch, ready=ready, ready_what=ready_what)
