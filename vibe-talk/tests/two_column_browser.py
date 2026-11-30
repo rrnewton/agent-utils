@@ -376,15 +376,7 @@ def scroll_top(page: Page, element_id: str) -> float:
 
 def columns_walk(desk: Desk) -> None:
     page = desk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     desk.wait_for("() => document.querySelectorAll('#discord-log > li[data-id]').length === 24",
                   "the channel did not open in All")
     desk.settled()
@@ -1067,15 +1059,7 @@ def edge(box: object, name: str) -> float:
 
 def older_walk(desk: Desk, api: OlderApi, touch: bool) -> None:
     page = desk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     desk.wait_for(f"() => document.querySelectorAll('#discord-log > li[data-id]').length === {OLDER_PAGE}",
                   "the channel did not open on its newest page")
     if not touch:
@@ -1326,15 +1310,7 @@ def measured_replies(page: Page) -> Json:
 
 def replies_walk(desk: Desk, api: RepliesApi, touch: bool) -> None:
     page = desk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     desk.wait_for(f"() => document.querySelectorAll('#discord-log > li[data-id]').length === {OLDER_PAGE}",
                   "the channel did not open on All's newest page")
     if touch:
@@ -1458,15 +1434,7 @@ def replies_place(desk: Desk) -> None:
     """Scrolled into the cards the search shows, the cards' walk ends with three more found and a note at their
     head, and the card the reader was on has not moved, nor the left column, nor the search."""
     page = desk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     desk.wait_for(f"() => document.querySelectorAll('#discord-log > li[data-id]').length === {OLDER_PAGE}",
                   "the channel did not open on All's newest page")
     page.click("#column-toggle")
@@ -1651,15 +1619,7 @@ def advance_press(desk: Desk, touch: bool) -> None:
 
 def advance_walk(desk: Desk, api: AdvanceApi, touch: bool) -> None:
     page = desk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     desk.wait_for(f"() => document.querySelectorAll('#discord-log > li[data-id]').length === {OLDER_PAGE}",
                   "the channel did not open on All's newest page")
     page.click("#search-toggle")

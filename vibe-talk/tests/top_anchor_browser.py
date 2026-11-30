@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 from urllib.parse import parse_qs, urlsplit
 
+import browser_waits
 import offline_cache_browser as fixture
 import page_sources
 from offline_cache_browser import TOKEN, Json, check, handler_for, said
@@ -540,15 +541,7 @@ def forced_poll_at_foot(page: Page, api: AnchorApi, label: str) -> str:
 
 
 def open_main(page: Page, touch: bool, threads: bool = True) -> None:
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     until(page, "() => document.querySelectorAll('#discord-log > li[data-id]').length > 0", "the channel did not open")
     if not threads:
         pass  # one list: no Main to pick, no thread column beside it
@@ -578,6 +571,7 @@ def run(chromium: object, args: argparse.Namespace, label: str, width: int, heig
                 profile, headless=True, executable_path=args.browser_executable,
                 viewport={"width": width, "height": height}, color_scheme=scheme,
                 device_scale_factor=2.625 if touch else 1, is_mobile=touch, has_touch=touch)
+            browser_waits.hot_host_timeouts(context)
             page = context.pages[0]
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))

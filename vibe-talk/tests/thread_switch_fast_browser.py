@@ -171,17 +171,7 @@ class Walk:
 
 def walk_through(walk: Walk) -> None:
     page = walk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function(
-            "() => !document.getElementById('screen-welcome').hidden "
-            "|| !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass
-    page.wait_for_selector("#search-toggle", state="visible", timeout=15_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     page.select_option("#thread-select", "main")
     walk.until(f"() => document.querySelectorAll('#discord-log > li[data-id]').length >= {MAIN_ROWS - 20}",
                "the big channel did not open in Main with its messages")

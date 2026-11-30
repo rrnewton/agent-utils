@@ -363,9 +363,7 @@ def badge(page: Page, row: str) -> Json:
 
 
 def open_main(page: Page) -> None:
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    page.wait_for_selector("#view-switch", state="visible", timeout=15_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     # Sign-in lands on the Channel (`#1781`): no switch press, it is already up.
     wait_for(page, "() => !!document.querySelector('#discord-log > li[data-id=\"201\"] .thread-badge')",
              "the channel did not open")

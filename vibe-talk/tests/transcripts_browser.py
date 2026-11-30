@@ -249,16 +249,8 @@ def walk_through(walk: Walk, keyboard: bool, discuss: bool = False) -> None:
     if keyboard:
         page.evaluate(f"() => window.__iosKeyboard(window.innerHeight - {KEYBOARD_PX})")
         walk.settled()
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    # The welcome screen newer builds show first (as `bookmark_browser`
-    # handles it): start through it where it is up.
-    page.wait_for_function(
-        "() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden",
-        timeout=10_000)
-    if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-        page.click("#welcome-start")
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    # The welcome screen newer builds show first: start through it where it is up.
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     # `#1781`: sign-in lands on the channel already; the old build's
     # view-switch click would now cycle away from it (to Documents).
     walk.until(f"() => document.querySelectorAll('#discord-log > li[data-id]').length === {LOADED}",

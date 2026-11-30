@@ -550,15 +550,7 @@ def parity(chromium: BrowserType, args: argparse.Namespace, label: str, width: i
 def perf(chromium: BrowserType, args: argparse.Namespace) -> str:
     desk, errors = open_page(chromium, args, "perf-1280-dark", 1280, 800, "dark", False, ManyApi())
     page = desk.page
-    page.fill("#api-token", fixture.TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, fixture.TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     # `#1781`: sign-in lands on the channel already.
     desk.wait_for("() => document.querySelectorAll('#discord-log > li[data-id]').length >= 50", "All did not open")
     page.select_option("#thread-select", "threads")

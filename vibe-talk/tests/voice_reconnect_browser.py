@@ -609,18 +609,11 @@ def main() -> int:
                 errors: list[str] = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.goto(f"{origin}/", wait_until="load")
-                page.fill("#api-token", TOKEN)
-                page.click("#save-token")
-                try:
-                    page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                    if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                        page.click("#welcome-start")
-                except Exception:
-                    pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
+                browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
                 # `#1781`: the call's view is two presses from the Channel sign-in lands on.
                 page.click("#view-switch")
                 page.click("#view-switch")
-                page.wait_for_selector("#talk", state="visible", timeout=10_000)
+                page.wait_for_selector("#talk", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
                 summary = call_a(page, api, voice, args.screenshots)
                 summary += "; " + call_b(page, api, voice, args.screenshots)
                 summary += "; " + call_c(page, api, voice)

@@ -248,17 +248,7 @@ def settled(page: Page) -> None:
 
 
 def sign_in(page: Page) -> None:
-    if page.evaluate("() => { const t = document.getElementById('api-token'); return !!t && !!t.offsetParent; }"):
-        page.fill("#api-token", TOKEN)
-        page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden "
-                               "|| !document.getElementById('screen-main').hidden", timeout=10_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass
-    page.wait_for_selector("#search-toggle", state="visible", timeout=int(WAIT_S * 1000))
+    browser_waits.sign_in_if_asked(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
 
 
 def frames(page: Page) -> list[Frame]:
