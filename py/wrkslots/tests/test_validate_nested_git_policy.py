@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -131,6 +132,71 @@ def _audit_row(
     return row
 
 
+def _record_nested_judgment(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record what the audit's nested-Git judgment saw and did (#2498 observe-only).
+
+    The audit judges a verified validation cache's ``.git`` entries through
+    ``_judge_audited_nested_repositories``, which calls ``_judge_nested_git_repository``
+    on each. A DELETABLE row where a refusal was due means one of: that step never ran,
+    it returned early, the census listed no such ``.git``, or the judge ruled it
+    disposable. The record says which, so a red names its branch.
+    """
+
+    seen: list[str] = []
+    real_audited = cli._judge_audited_nested_repositories
+    real_judge = cli._judge_nested_git_repository
+
+    def audited(
+        cache: cli.CacheDirectory,
+        root: Mapping[str, object],
+        *,
+        deadline: cli._CensusBudget | float,
+    ) -> str | None:
+        listed: list[str] = []
+        for field in ("verified_directories", "verified_entries"):
+            items = root.get(field)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and str(item.get("path", "")).endswith(".git"):
+                        listed.append(str(item.get("path")))
+        seen.append(
+            f"audited judgment ran: nested_git={cache.nested_git!r}; census .git entries={sorted(listed)}"
+        )
+        result = real_audited(cache, root, deadline=deadline)
+        seen.append(f"audited judgment returned {result!r}")
+        return result
+
+    def judge(
+        dotgit: Path,
+        removed_roots: Sequence[Path],
+        *,
+        display: Path | None = None,
+        budget: cli._NestedGitBudget | None = None,
+        salvage: cli._NestedSalvageTarget | None = None,
+        validation_complete: bool = False,
+    ) -> cli._DisposableNestedRepository:
+        try:
+            outcome = real_judge(
+                dotgit, removed_roots, display=display, budget=budget, salvage=salvage,
+                validation_complete=validation_complete,
+            )
+        except cli.Refusal as exc:
+            seen.append(f"judge {dotgit}: refused: {exc}")
+            raise
+        seen.append(f"judge {dotgit}: disposable")
+        return outcome
+
+    monkeypatch.setattr(cli, "_judge_audited_nested_repositories", audited)
+    monkeypatch.setattr(cli, "_judge_nested_git_repository", judge)
+    return seen
+
+
+def _judgment_report(row: Mapping[str, object], seen: Sequence[str]) -> str:
+    """The audit row's cache fields and the recorded judgment, for an assertion message."""
+    fields = {key: row.get(key) for key in ("verdict", "cache_status", "cache_bytes", "cache_error", "reasons")}
+    return f"row {fields}; judgment: {list(seen) or ['the audited judgment never ran']}"
+
+
 def _remove_validate_complete(project: Path) -> tuple[int, str, str]:
     removed = raw_command_with_census_authority_stub(
         project,
@@ -168,10 +234,12 @@ def test_audit_and_validation_removal_agree_on_one_tree(
         f"not provably disposable: {condition}"
     )
 
+    seen = _record_nested_judgment(monkeypatch)
     row = _audit_row(project, monkeypatch, capsys)
 
     # #1107: what the census found leaves the expired row's state unknown.
-    assert row["verdict"] == "UNKNOWN"
+    # #2498: twice on 2026-11-28 this was DELETABLE; the report names the branch taken.
+    assert row["verdict"] == "UNKNOWN", _judgment_report(row, seen)
     error = row["cache_error"]
     assert isinstance(error, str) and error.startswith(refusal), error
     assert row["reasons"] == [f"cache inspection failed: {error}"]
