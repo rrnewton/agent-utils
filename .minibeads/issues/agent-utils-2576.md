@@ -1,6 +1,6 @@
 ---
 title: 'settings-sync-stale-echo: a setting moved back while its push is in flight is overwritten by the answer to that push (the latest local choice must win)'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: cl-flaketriage
@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-29T17:49:00-05:00
-updated_at: 2026-11-29T18:40:00-05:00
+updated_at: 2026-11-29T20:07:00-05:00
 ---
 
 # Description
@@ -50,3 +50,25 @@ The rule: the latest choice wins over an older echo.
 # Notes
 
 Owner fast track (the liaison, via coordb). The change has no visible surface, so no stills.
+
+## Resolution
+
+Fixed and live. The rule: the latest choice wins over an older echo.
+- While a push is on the wire, a key is also pending if its local value differs from the value that push sent. The values are recorded per push and cleared once the answer is taken (also on failure), in the per-entry loop and in the whole-document branch for absent keys.
+- Once a push's answer is taken, a key still at the value it sent but agreed at another value lost to that value: another device's newer write met in a frame that outran this push's own echo, or, for a seed, the earlier device's value. That value is put into force (`takePushAnswer`, at both push sites).
+
+Landed 179dfcf6b (the tests) and 3edacfd88 (the fix, with `#2175`'s known-red signature retired). The owner gate on b93e9002d was green: 261 steps, none failed, incomplete or known-red. Live in 3edacfd8, deployed 2026-11-29 at 7:46 PM ET, with a clean 15-minute watch; the release binary carries `sentInFlight` and `takePushAnswer`.
+
+The acceptance criteria:
+- The unit table runs over all 42 synced keys, all green with the fix. Six cases fail on main for every key:
+  - A -> B -> A with B in flight, the answer before its frame, and the frame before its answer;
+  - two tabs, the other tab's newer change met during our push with our echo missed, and met on one stream before our echo on the other;
+  - a seed beaten by another device;
+  - the audio-source A -> B -> A case with its late frame.
+- The other cases pass on main and on the fix. Among them, the late-frame guard is main's existing behaviour: an older stamp arriving after the answer is dropped by `updated_ms`. It is proven in `vibe-talk/tests/js/core/settings.test.mjs` by the test "`#2576 settings-sync-stale-echo`: for every synced key, the latest choice wins over an older echo, whatever the order of answers and frames, and nothing is left pending", subtest "A -> B -> C with B in flight, C answered before B's late frame".
+- No stuck pending: every case ends with the replica, the archive and the server at one value, and a further pass pushes nothing.
+- The walk `tests/settings_echo_browser.py` (check settings-echo-browser) failed 3 of 3 on main's page and passed 3 of 3 with the fix, at a desk and a phone.
+- The Discuss walk passed 10 of 10 at CPUQuota 25% on the fix (40 contexts, load1 161-208). The node test glob passed 3564 of 3564.
+- `#2175`'s "the cloud read prepared []" signature is retired in 3edacfd88, and coordb removed it from the team known-red file, so a recurrence goes red.
+
+Follow-up: the walk's own wait before the race had a gap. When the sign-in's default had already turned the cloud voice on, the walk checked the server before the first pass's seed was answered, and at CPUQuota 25% it failed 1 of 3 runs with "the server does not hold the cloud voice before the race: None". The walk now waits for that answer either way (six of six runs at CPUQuota 25% passed). The fix rides `#2577`'s branch.
