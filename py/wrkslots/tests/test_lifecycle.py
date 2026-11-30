@@ -22157,17 +22157,22 @@ def test_recover_clears_leftover_registration_only_in_second_repo(
 ) -> None:
     # Review (5): the subvolume is gone and the recorded repository
     # no longer lists the checkout; a locked-own leftover only in the
-    # second repository no longer blocks recover.
-    # #2392 (the lead's D3/C10, slice commit 1b7eea6f; a stated goalpost
-    # change): a resumed validate removal whose files are gone runs no
-    # repository-wide `git worktree prune`. recover still drops wrkslots'
-    # own lock on that leftover, but the registration itself stays, is
-    # reported registration-pending, and is left to Git's own prune policy.
+    # second repository is still cleared by recover.
+    # #2392 (a stated goalpost change, twice): #1766 cleared it with a
+    # repository-wide `git worktree prune`; the slice (D3) kept it and
+    # reported it pending; lead-014 (2026-11-30 4:51 PM ET) reversed D3 for
+    # this case. recover drops wrkslots' own lock and retires EXACTLY this
+    # checkout's registration (its admin directory, by its gitdir back-link,
+    # after re-checking the path is missing), and nothing else: a
+    # registration naming a different path, missing too, stays.
     project, fenced, foreign, fenced_checkout = (
         _fenced_validate_with_foreign_registration(
             tmp_path, wrkslots.WORKTREES_IMAGE_LOCK_REASON
         )
     )
+    unrelated = tmp_path / "unrelated-checkout"
+    git(foreign, "worktree", "add", "-q", "-b", "unrelated", str(unrelated))
+    shutil.rmtree(unrelated)  # the test's own scratch: unlocked, its path missing
     git_file = (fenced_checkout / ".git").read_text(encoding="utf-8")
     admin = Path(git_file.removeprefix("gitdir:").strip())
     shutil.rmtree(admin)
@@ -22175,11 +22180,10 @@ def test_recover_clears_leftover_registration_only_in_second_repo(
     recovered = _recover_command(project)
     assert recovered.returncode == 0, recovered.stderr
     listed = git(foreign, "worktree", "list", "--porcelain").stdout
-    assert f"worktree {fenced_checkout}\n" in listed  # kept, not pruned
-    entry = listed.split(f"worktree {fenced_checkout}\n", 1)[1].split("\n\n", 1)[0]
-    assert "locked" not in entry, entry  # wrkslots' own lock was dropped
-    assert not (foreign / ".git" / "worktrees" / "foreign1" / "locked").exists()
-    assert f"registration-pending: {foreign} {fenced_checkout}" in recovered.stderr
+    assert f"worktree {fenced_checkout}\n" not in listed  # exactly this one retired
+    assert f"worktree {unrelated}\n" in listed  # a different path: never touched
+    assert not (foreign / ".git" / "worktrees" / "foreign1").exists()
+    assert f"registration-removed: {foreign} {fenced_checkout}" in recovered.stderr
     assert [row["slot"] for row in active_slots(project) if isinstance(row, dict)] == ["holder"]
 
 

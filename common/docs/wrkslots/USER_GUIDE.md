@@ -1175,8 +1175,11 @@ A validate slot backed by the worktrees image is deleted subvolume-first: after 
 fence, the bind is unmounted, anything sitting underneath it refuses (the bind is restored and
 nothing is deleted), the slot's whole subvolume is deleted with `btrfs subvolume delete` — which
 itself refuses nested subvolumes, so it cannot reach outside the slot. No `git worktree prune`
-runs and no branch is deleted (#2392): each checkout's Git registration and branch stay and are
-reported `registration-pending:` / `branch-pending:`. The per-file emptying walks are skipped, so a
+runs and no branch is deleted (#2392). After the delete has returned, exactly this checkout's Git
+registration is retired in every repository that registers it (`registration-removed:`), the
+same exact retirement as on the file-by-file path below; one that cannot be retired is reported
+`registration-pending:`. Each branch stays and is reported `branch-pending:` (#2406). Recovery
+of an interrupted removal does the same once the checkout is proven gone. The per-file emptying walks are skipped, so a
 large validation tree goes in one operation instead of file by file. Slots without that backing
 (per-slot disk images, plain directories, and image slots with initialized submodules) keep the
 file-by-file path: `git worktree remove` in the recorded repository, then, in every other
@@ -1304,15 +1307,19 @@ NOT a proof for a stale private copy, since none was shown to exist in that pass
 question is settled, treat the space of a subvolume deleted under a stale private copy as
 possibly still in use until the last process holding the copy has exited.
 
-That delete is the teardown's only deleter, including when `wrkslots recover` finishes an
-interrupted teardown. It runs no `git worktree prune` (which is repository-wide) and deletes no
-branch: each checkout's Git registrations and its branch stay and are reported on stderr as
-`registration-pending:` and `branch-pending:` lines and counted on the result line
-(`registration_pending=N branch_pending=N`), for Git's own prune policy or a later explicit
-cleanup. Each submodule's Git directory stays inside its superproject's pending registration,
-is never deleted, and is named with its size, `submodule-admin-pending: PATH bytes=N` (the
-size is measured within its own 10-second bound, else `bytes=unknown`) and counted
-(`submodules_pending=N`). A `slot-state` home of the slot is kept, reported as `state-home-kept:`
+That delete is the teardown's only deleter of checkout files, including when `wrkslots recover`
+finishes an interrupted teardown. It runs no `git worktree prune` (which is repository-wide) and
+deletes no branch. After the delete has returned, exactly this checkout's Git registration is
+retired in each repository that registers it: only the administrative directory whose `gitdir`
+names the checkout's fenced or recorded path, moved out of `.git/worktrees/` and deleted after
+the path is checked again, never through a symlink or across a mount; it is reported as
+`registration-removed:` and counted (`registration_removed=N`). One that cannot be retired
+(locked by someone else, its path back) stays, reported as `registration-pending:` and counted
+(`registration_pending=N`). Each branch stays, reported as `branch-pending:` and counted
+(`branch_pending=N`, cleanup in #2406). A private submodule's Git directory lives inside its
+superproject's registration and goes with it; one inside a registration that stays is named with
+its size, `submodule-admin-pending: PATH bytes=N` (the size is measured within its own 10-second
+bound, else `bytes=unknown`) and counted (`submodules_pending=N`). A `slot-state` home of the slot is kept, reported as `state-home-kept:`
 (`state_home=kept`). These are retained on purpose; they are not reclaimed. A state outside the
 teardown's proof -- a checkout whose Git registration is gone, unexpected entries in the fenced
 slot, a leftover fenced path that is not exactly the empty mount point the delete left -- is
@@ -1383,7 +1390,7 @@ deleted and never re-binds it. Each teardown prints one
 line, for example:
 
 ```text
-unit-proof slot=validate-fresh-... result=retired at=2026-11-28T15:00:00+00:00 load1=241.3 kill=killed kill_wait_s=0.01 unmount_s=0.05 delete_s=0.2 referenced_bytes=31457280 registration_pending=1 branch_pending=1 submodules_pending=3 remove_s=3.1
+unit-proof slot=validate-fresh-... result=retired at=2026-11-28T15:00:00+00:00 load1=241.3 kill=killed kill_wait_s=0.01 unmount_s=0.05 delete_s=0.2 referenced_bytes=31457280 registration_pending=0 registration_removed=1 branch_pending=1 submodules_pending=0 remove_s=3.1
 ```
 
 **The result names are a stable interface: new ones may be added, none is ever renamed.** They

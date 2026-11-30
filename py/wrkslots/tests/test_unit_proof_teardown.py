@@ -373,7 +373,9 @@ def test_unit_proof_subvolume_delete_is_the_only_deleter(
     assert f"registration-pending: {tmp_path / 'repo'} {fenced / 'checkout'}" in err
     assert "branch-pending:" in err and "validate/slot01" in err
     line = wrkslots._unit_proof_line({"slot": "slot01", "result": "retired", **report})
-    assert "registration_pending=1 branch_pending=1" in line
+    # This stub VCS cannot locate an administrative directory, so nothing is
+    # retired and the registration is reported pending.
+    assert "registration_pending=1 registration_removed=0 branch_pending=1" in line
 
 
 def test_unit_proof_keeps_the_state_home(tmp_path: Path) -> None:
@@ -2312,19 +2314,29 @@ def test_n6_post_delete_recovery_reports_the_private_admin_from_the_retained_reg
     # operator scan and no /proc host-process count anywhere in this recovery.
     assert not seal_path.exists() and not journal_path.exists()
     assert extra == [], extra
-    assert tree(own) == admin_before  # the registration and its modules: untouched
-    assert (admin_module / "HEAD").is_file()  # kept
     if deadline == "backstop-hit":
+        # An unknown inventory keeps the registration whole: nothing is deleted on a
+        # partial count (the lead's R3).
+        assert tree(own) == admin_before  # the registration and its modules: untouched
+        assert (admin_module / "HEAD").is_file()  # kept
         assert "submodule-admin-inventory=unknown: checkout" in output.err
         assert "deadline of 0s reached" in output.err
         assert "submodules-pending=unknown (validate slot val1)" in output.err
         assert "submodule-admin-pending:" not in output.err  # no partial count
+        assert "registration-pending:" in output.err and "registration-removed:" not in output.err
         return
-    assert f"submodule-admin-pending: {admin_module} bytes=" in output.err
-    size = output.err.split(f"submodule-admin-pending: {admin_module} bytes=", 1)[1].split()[0]
+    # #2392 (lead-014 2026-11-30 4:51 PM ET, reversing D3 here; a stated goalpost
+    # change: this test asserted the registration and its modules untouched): the
+    # inventory is complete and the checkout proven gone, so exactly this
+    # registration is retired, its private module repository with it, each named
+    # with its size first.
+    assert not own.exists()
+    assert "registration-removed: " in output.err
+    assert f"submodule-admin-retired: {admin_module} bytes=" in output.err
+    size = output.err.split(f"submodule-admin-retired: {admin_module} bytes=", 1)[1].split()[0]
     assert size.isdigit() and int(size) > 0
-    assert "(submodule mod, inside the pending registration of checkout" in output.err
-    assert "submodules-pending=1 (validate slot val1)" in output.err  # the count, asserted
+    assert "(submodule mod, inside the registration of checkout" in output.err
+    assert "submodules-pending=0 (validate slot val1)" in output.err  # the count, asserted
     assert "submodule-admin-inventory=unknown" not in output.err
 
 
@@ -4278,3 +4290,43 @@ def test_state_home_quarantine_leftover_is_listed_and_finished_by_reclaim_orphan
     assert applied.returncode == 0, applied.stderr
     assert "outcome=quarantined-leftover-deleted" in applied.stdout
     assert not (home.parent / quarantine).exists()
+
+
+# ------ #2392 D3 reversed for this case (lead-014 2026-11-30): exact retirement after the delete
+
+
+def test_subvolume_route_retires_exactly_this_checkouts_registration_after_the_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """After the PROVEN subvolume delete (it returned, the fenced directory is gone) the
+    admin directory whose gitdir names this checkout is retired, and nothing else: a
+    registration naming a DIFFERENT path -- another slot's, missing here -- is never
+    removed. The branch is not deleted (C10)."""
+
+    state, calls = _unit_proof_stubs(monkeypatch, tmp_path)
+    fenced = cast(Path, state["fenced"])
+    repository = tmp_path / "repo"  # created (empty) by the stub
+    t.git(repository, "init", "-q")
+    t.git(repository, "commit", "-q", "--allow-empty", "-m", "init")
+    _add_registration(repository, tmp_path / "own-scratch", "validate/slot01")
+    (own_admin,) = list((repository / ".git" / "worktrees").iterdir())
+    # Point this registration at the slot's checkout, as wrkslots' own checkout is.
+    (own_admin / "gitdir").write_text(f"{fenced / 'checkout' / '.git'}\n", encoding="utf-8")
+    other = tmp_path / "slot02" / "product"
+    _add_registration(repository, other, "validate/slot02")
+    real = wrkslots._GitVcs()
+    monkeypatch.setattr(type(state["vcs"]), "common_directory", lambda _s, repo: real.common_directory(repo), raising=False)
+    monkeypatch.setattr(type(state["vcs"]), "listed_worktrees", lambda _s, repo: real.listed_worktrees(repo))
+    report: dict[str, object] = {}
+    assert _run(state, tmp_path, report) is True
+    listed = _listed(repository)
+    assert f"worktree {fenced / 'checkout'}\n" not in listed  # this checkout's: retired
+    assert f"worktree {other}\n" in listed, "a registration naming a different path was removed"
+    assert not own_admin.exists()
+    assert report["registration_removed"] == 1 and report["registration_pending"] == 0
+    assert not [c for c in calls if "prune" in c or c.startswith("delete-branch")], calls
+    err = capsys.readouterr().err
+    assert f"registration-removed: {repository} {fenced / 'checkout'}" in err
+    assert "branch-pending:" in err
+    line = wrkslots._unit_proof_line({"slot": "slot01", "result": "retired", **report})
+    assert "registration_pending=0 registration_removed=1 branch_pending=1" in line

@@ -73141,20 +73141,36 @@ def _validate_subvolume_delete_first(
     if bind_slot is not None:
         fenced_slot.rmdir()
     _interrupt_for_test("after-validate-subvolume-delete")
-    # #2392 (seat F1/F2; the lead's D3/C10 decisions): the whole-subvolume
-    # delete above is this path's ONLY deleter, for the unit-proof teardown
-    # and for the census-based removal alike (an interrupted unit-proof
-    # teardown is finished by 'wrkslots recover' through the latter). No `git
-    # worktree prune` (it is repository-wide) and no branch deletion: each
-    # checkout's registrations and its branch stay in Git and are reported
-    # pending, for Git's own prune policy or a later explicit cleanup.
+    # #2392 (seat F1/F2; the lead's C10 decision; lead-014 2026-11-30 4:51 PM
+    # ET reversing D3 for this case): the whole-subvolume delete above is
+    # this path's only deleter of checkout files, for the unit-proof teardown
+    # and the census-based removal alike. After it -- the delete is proven:
+    # it returned and the fenced directory is gone -- exactly THIS checkout's
+    # registrations are retired (_retire_exact_registrations: only the admin
+    # directory whose gitdir names this checkout's fenced or recorded path;
+    # never `git worktree prune`, which is repository-wide). What cannot be
+    # retired (locked, path back, unreadable) stays and is reported pending.
+    # No branch is deleted (C10): each is reported branch-pending (#2406).
     registration_pending = 0
+    registration_removed = 0
     branch_pending = 0
     submodules_pending = 0
     for checkout in moved_checkouts:
         _relative, repository = _stored_repository_path(config, checkout.repository)
         moved_path = moved_paths[checkout.name]
         canonical = _stored_path(config, checkout.path, "checkout path")
+        retired_rows = _retire_exact_registrations(
+            vcs,
+            [repository, *registration_repositories[checkout.name]],
+            [moved_path, canonical],
+        )
+        _report_retired_registrations(
+            [row for row in retired_rows if row[2] == "removed"], slot=record.slot
+        )
+        registration_removed += sum(1 for row in retired_rows if row[2] == "removed")
+        own_admin_removed = any(
+            row[2] == "removed" and Path(row[0]) == Path(repository) for row in retired_rows
+        )
         for registering in dict.fromkeys(
             [repository, *registration_repositories[checkout.name]]
         ):
@@ -73165,7 +73181,7 @@ def _validate_subvolume_delete_first(
                     print(
                         f"wrkslots: registration-pending: {registering} {path} "
                         f"(checkout {checkout.name} of validate slot {record.slot}; "
-                        "the subvolume delete runs no git worktree prune)",
+                        "kept: it could not be retired exactly; no git worktree prune runs)",
                         file=sys.stderr,
                     )
         if checkout.branch:
@@ -73176,6 +73192,10 @@ def _validate_subvolume_delete_first(
                 file=sys.stderr,
             )
         for relative, git_dir in private_submodules.get(checkout.name, []):
+            if own_admin_removed:
+                # Private submodule admin lives inside the superproject
+                # registration's own administrative directory: retired with it.
+                continue
             submodules_pending += 1
             print(
                 f"wrkslots: submodule-admin-pending: {git_dir} "
@@ -73188,6 +73208,7 @@ def _validate_subvolume_delete_first(
         removing.discard(checkout.name)
     if unit_proof is not None:
         report["registration_pending"] = registration_pending
+        report["registration_removed"] = registration_removed
         report["branch_pending"] = branch_pending
         report["submodules_pending"] = submodules_pending
     journal["removed"] = sorted(removed)
@@ -73615,6 +73636,7 @@ def _finish_remove_paths_in_policy(
     present: list[Checkout] = []
     missing_after_remove: list[Checkout] = []
     abandoned_after_remove: list[Checkout] = []
+    to_retire: dict[str, tuple[list[Path], list[Path]]] = {}
     for checkout in record.checkouts:
         if checkout.name in removed:
             continue
@@ -73713,16 +73735,11 @@ def _finish_remove_paths_in_policy(
                 repositories=repositories,
                 already_deleted=True,
             )
-            for registering in dict.fromkeys([repository, *repositories]):
-                registered = vcs.listed_worktrees(registering)
-                for pending in dict.fromkeys((path.absolute(), canonical.absolute())):
-                    if pending in registered:
-                        print(
-                            f"wrkslots: registration-pending: {registering} {pending} "
-                            f"(checkout {checkout.name} of validate slot {record.slot} is "
-                            "gone; no git worktree prune runs)",
-                            file=sys.stderr,
-                        )
+            # #2392 (lead-014 2026-11-30, reversing D3 here): the checkout is
+            # proven gone (the guard above), so exactly its registrations are
+            # retired below, after the private-admin inventory (an unknown
+            # inventory keeps them: nothing is deleted on a partial count).
+            to_retire[checkout.name] = ([repository, *repositories], [path, canonical])
         missing_after_remove.append(checkout)
     if missing_after_remove:
         if record.slot_type == "validate":
@@ -73738,15 +73755,28 @@ def _finish_remove_paths_in_policy(
                         f"(validate slot {record.slot}; the removal deletes no branch)",
                         file=sys.stderr,
                     )
+                retire = to_retire.get(checkout.name)
                 if unit_proof_mode:
                     # #2392 seats N6/R3: after the delete the worktree is gone, so the
-                    # private submodule admin is re-read from the retained
-                    # registration itself (read-only, bounded, in a child) and
-                    # reported the same way; an unknown inventory is named.
+                    # private submodule admin is re-read from the registration
+                    # itself (read-only, bounded, in a child) and reported the same
+                    # way; an unknown inventory is named, and then the registration
+                    # is kept whole (nothing deleted on a partial count).
                     _moved, moved_path = _checkout_at_slot(config, record, checkout, fenced_slot)
                     canonical = _stored_path(config, checkout.path, "checkout path")
                     inventory = _retained_private_admin(repository, (moved_path, canonical))
+                    if not inventory.complete:
+                        retire = None
                     for relative, git_dir in inventory.modules:
+                        if retire is not None:
+                            print(
+                                f"wrkslots: submodule-admin-retired: {git_dir} "
+                                f"bytes={_bounded_tree_bytes(git_dir)} (submodule {relative}, "
+                                f"inside the registration of checkout {checkout.name} of "
+                                f"validate slot {record.slot}; retired with it)",
+                                file=sys.stderr,
+                            )
+                            continue
                         submodules_pending += 1
                         print(
                             f"wrkslots: submodule-admin-pending: {git_dir} "
@@ -73765,6 +73795,29 @@ def _finish_remove_paths_in_policy(
                             "nothing deleted, no git command)",
                             file=sys.stderr,
                         )
+                if checkout.name in to_retire:
+                    repositories_to_judge, paths_to_judge = to_retire[checkout.name]
+                    if retire is not None:
+                        _report_retired_registrations(
+                            [
+                                row
+                                for row in _retire_exact_registrations(
+                                    vcs, repositories_to_judge, paths_to_judge
+                                )
+                                if row[2] == "removed"
+                            ],
+                            slot=record.slot,
+                        )
+                    for registering in dict.fromkeys(repositories_to_judge):
+                        registered = vcs.listed_worktrees(registering)
+                        for pending in dict.fromkeys(item.absolute() for item in paths_to_judge):
+                            if pending in registered:
+                                print(
+                                    f"wrkslots: registration-pending: {registering} {pending} "
+                                    f"(checkout {checkout.name} of validate slot {record.slot} "
+                                    "is gone; kept; no git worktree prune runs)",
+                                    file=sys.stderr,
+                                )
             if unit_proof_mode:
                 pending_text = "unknown" if inventory_unknown else str(submodules_pending)
                 print(
@@ -79397,6 +79450,7 @@ def _unit_proof_line(report: Mapping[str, object]) -> str:
         ("delete_s", report.get("delete_seconds")),
         ("referenced_bytes", report.get("referenced_bytes")),
         ("registration_pending", report.get("registration_pending")),
+        ("registration_removed", report.get("registration_removed")),
         ("branch_pending", report.get("branch_pending")),
         ("submodules_pending", report.get("submodules_pending")),
         ("state_home", report.get("state_home")),
