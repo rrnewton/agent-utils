@@ -3030,9 +3030,11 @@ impl MessageCache {
 }
 
 /// How long [`MessageCache::close`] waits for handles on the writer to go away before it
-/// fails loudly instead of waiting for ever. A hang backstop only: the wait itself is on the
-/// handles reaching none, never on this duration.
-const CLOSE_BACKSTOP: Duration = Duration::from_secs(30);
+/// fails loudly instead of waiting for ever: the host's shared hang backstop (120 s, as in
+/// `browser_waits.py`'s `HANG_BACKSTOP_MS`). A hang backstop only: the wait itself is on the
+/// handles reaching none, never on this duration, and on a hot host a legitimate in-flight
+/// read gets the whole of it.
+const CLOSE_BACKSTOP: Duration = Duration::from_secs(120);
 
 impl MessageCache {
     /// Close this cache: stop its writer and release the file lock, before returning.
@@ -3043,16 +3045,24 @@ impl MessageCache {
     /// `current()` escapes a public call — each is held only for the length of that call — so
     /// a caller never waits on itself; a holder on another thread ends its read (served or
     /// interrupted) and drops its handle, and the close completes. If a handle is still held
-    /// after [`CLOSE_BACKSTOP`], the close fails naming how many, and the cache is left
-    /// stopped: a later drop releases the lock without joining the writer.
+    /// after [`CLOSE_BACKSTOP`], the close fails naming how many, and this cache still holds
+    /// its file lock: no reopen can slip in beside the still-running writer. Dropping the
+    /// cache then is the one release on that path, and it is never silent (see
+    /// [`Drop for MessageCache`]).
     ///
     /// Closing is idempotent, and a closed cache serves nothing: its other handles read as
-    /// off. Dropping a cache closes it the same way, reporting a failed close as a warning.
+    /// off. Dropping a cache closes it the same way.
     ///
     /// # Errors
     ///
     /// [`CacheError::Filesystem`] when a writer handle outlives the backstop.
     pub fn close(&self) -> Result<(), CacheError> {
+        self.close_within(CLOSE_BACKSTOP)
+    }
+
+    /// [`MessageCache::close`] with a caller-chosen backstop, so a test can hold a handle
+    /// past a short backstop instead of waiting out the shared one.
+    fn close_within(&self, backstop: Duration) -> Result<(), CacheError> {
         let taken = self
             .inner
             .write()
@@ -3063,13 +3073,13 @@ impl MessageCache {
             let started = Instant::now();
             let mut last_interrupt = Instant::now();
             while Arc::strong_count(&inner) > 1 {
-                if started.elapsed() >= CLOSE_BACKSTOP {
+                if started.elapsed() >= backstop {
                     return Err(CacheError::Filesystem(format!(
                         "the message cache at {} did not close: {} handle(s) still hold \
                          its writer after {}s",
                         self.path.display(),
                         Arc::strong_count(&inner) - 1,
-                        CLOSE_BACKSTOP.as_secs(),
+                        backstop.as_secs(),
                     )));
                 }
                 if last_interrupt.elapsed() >= ERASE_GRACE {
@@ -3087,8 +3097,15 @@ impl MessageCache {
 
 impl Drop for MessageCache {
     fn drop(&mut self) {
+        // On a failed close the writer is still running (its last handle joins it when that
+        // handle drops). The drop still releases the file lock as the fields drop — a dead
+        // cache must not hold a path hostage for the process's life — and says so in one
+        // line naming how many handles kept the writer alive, never silently.
         if let Err(error) = self.close() {
-            tracing::warn!(%error, "the message cache did not close cleanly when dropped");
+            tracing::warn!(
+                "{error}; the dropped cache releases its file lock and its writer stops \
+                 when the last handle on it drops"
+            );
         }
     }
 }

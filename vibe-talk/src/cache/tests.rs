@@ -4176,3 +4176,28 @@ fn a_restart_after_close_never_sees_the_file_locked() {
     let _reopened = fixtures::open(&dir, &clock, Limits::default());
     drop(round);
 }
+
+#[test]
+fn a_close_past_its_backstop_names_the_held_handle_and_then_closes() {
+    let dir = crate::testing::TempDir::new("cache-close-backstop");
+    let clock = Arc::new(ManualClock(AtomicI64::new(T0)));
+    let cache = fixtures::open(&dir, &clock, Limits::default());
+    let held = cache.current().expect("a writer handle");
+    let error = cache
+        .close_within(Duration::from_millis(50))
+        .expect_err("a held handle outlives the backstop");
+    assert!(
+        error.to_string().contains("1 handle(s)"),
+        "the backstop names the holders: {error}"
+    );
+    // A failed close holds the lock: no reopen slips in beside the running writer.
+    let refused = MessageCache::open(CacheOptions::new(
+        dir.path().join("cache").join("c.sqlite3"),
+    ));
+    assert!(matches!(refused, Err(CacheError::Locked(_))), "{refused:?}");
+    drop(held);
+    cache
+        .close()
+        .expect("the cache closes once the handle goes");
+    let _reopened = fixtures::open(&dir, &clock, Limits::default());
+}
