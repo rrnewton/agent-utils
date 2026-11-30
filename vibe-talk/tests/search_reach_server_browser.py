@@ -169,20 +169,14 @@ def main() -> int:
             f'[[channels]]\nid = "{CHANNEL}"\nlabel = "lead team"\nwritable = true\n'
             f'[storage]\npath = "{tmp}/store.sqlite3"\n'
             f'[message_cache]\nenabled = true\nserve = true\nbackfill = "full"\npath = "{tmp}/cache.sqlite3"\n')
+        server_log = tmp / "server.log"
         server = subprocess.Popen([str(binary), "--config", str(tmp / "vibe-talk.toml"),
                                    "--fake-discord", "--skip-startup-probe"],
-                                  cwd=tmp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                  cwd=tmp, stdout=server_log.open("wb"), stderr=subprocess.STDOUT)
         report: list[str] = []
         failed: list[str] = []
         try:
-            deadline = time.monotonic() + 60
-            while True:
-                try:
-                    call(base, "GET", "/healthz", READ)
-                    break
-                except Exception:
-                    check(time.monotonic() < deadline, "the server came up")
-                    time.sleep(0.25)
+            browser_waits.wait_for_server(server, lambda: call(base, "GET", "/healthz", READ), server_log)
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE,
                  {"text": f"an old {WORD} note, long before the rest"})
             for n in range(PLAIN):

@@ -128,20 +128,14 @@ def main() -> int:
             'paste_url_prefixes = ["https://paste.example/"]\n'
             'paste_command = ["/bin/cat", "--", "{}"]\n'
         )
+        server_log = work / "server.log"
         server = subprocess.Popen(
             [str(ROOT / "target/release/vibe-talk"), "--config", str(work / "vibe-talk.toml"),
              "--fake-discord", "--skip-startup-probe"],
-            cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=work, stdout=server_log.open("wb"), stderr=subprocess.STDOUT,
         )
         try:
-            deadline = time.time() + 30
-            while True:
-                try:
-                    call(base, "GET", "/healthz", READ_TOKEN)
-                    break
-                except Exception:
-                    check(time.time() < deadline, "the server did not come up")
-                    time.sleep(0.25)
+            browser_waits.wait_for_server(server, lambda: call(base, "GET", "/healthz", READ_TOKEN), server_log)
             # Twenty replies of six links: mention times stay ordered oldest to newest.
             names = [f"doc-{index:03d}" for index in range(DOCS)]
             for start in range(0, DOCS, 6):

@@ -76,19 +76,13 @@ def main() -> int:
             f'[[channels]]\nid = "{CHANNEL}"\nlabel = "lead team"\nwritable = true\n'
             f'[storage]\npath = "{work}/store.sqlite3"\n'
             f'[message_cache]\nenabled = true\npath = "{work}/cache.sqlite3"\n')
+        server_log = work / "server.log"
         server = subprocess.Popen(
             [str(ROOT / "target/release/vibe-talk"), "--config", str(work / "vibe-talk.toml"),
              "--fake-discord", "--skip-startup-probe"],
-            cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cwd=work, stdout=server_log.open("wb"), stderr=subprocess.STDOUT)
         try:
-            deadline = time.time() + 30
-            while True:
-                try:
-                    call(base, "GET", "/healthz", READ)
-                    break
-                except Exception:
-                    check(time.time() < deadline, "server did not come up")
-                    time.sleep(0.25)
+            browser_waits.wait_for_server(server, lambda: call(base, "GET", "/healthz", READ), server_log)
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE,
                  {"text": "Ada shipped the fix."})
             with sync_playwright() as pw:

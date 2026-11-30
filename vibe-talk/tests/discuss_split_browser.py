@@ -119,18 +119,13 @@ class Instance:
             f'[summaries.llm]\ndialect = "anthropic"\n'
             f'base_url = "http://127.0.0.1:{self.model_port}"\n'
             f'api_key_file = "{work}/model-key"\n')
+        server_log = work / "server.log"
         self.server = subprocess.Popen(
             [str(ROOT / "target/release/vibe-talk"), "--config", str(work / "vibe-talk.toml"),
              "--fake-discord", "--skip-startup-probe"],
-            cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.time() + 60
-        while True:
-            try:
-                call(self.base, "GET", "/healthz", READ_TOKEN)
-                break
-            except Exception:
-                check(time.time() < deadline, "the walk server did not come up")
-                time.sleep(0.25)
+            cwd=work, stdout=server_log.open("wb"), stderr=subprocess.STDOUT)
+        browser_waits.wait_for_server(self.server, lambda: call(self.base, "GET", "/healthz", READ_TOKEN), server_log,
+                                      "the walk server")
         now = int(time.time() * 1000)
         for n in range(8):
             call(self.base, "POST", f"/api/v1/channels/{CHANNEL}/fake-seed", WRITE_TOKEN,

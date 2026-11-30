@@ -717,19 +717,13 @@ def main() -> int:
             f'[local_tts]\nendpoint = "{sidecar_base}"\nvoice = "check-voice"\n'
         )
         import subprocess
+        server_log = work / "server.log"
         server = subprocess.Popen(
             [str(ROOT / "target/release/vibe-talk"), "--config", str(work / "vibe-talk.toml"),
              "--fake-discord", "--skip-startup-probe"],
-            cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cwd=work, stdout=server_log.open("wb"), stderr=subprocess.STDOUT)
         try:
-            deadline = time.time() + 30
-            while True:
-                try:
-                    call(base, "GET", "/healthz", READ_TOKEN)
-                    break
-                except Exception:
-                    check(time.time() < deadline, "the server did not come up")
-                    time.sleep(0.25)
+            browser_waits.wait_for_server(server, lambda: call(base, "GET", "/healthz", READ_TOKEN), server_log)
             names = ("big-phonecloud", "big-phonedevice", "big-deskcloud", "big-deskdevice",
                      "authored-doc", "table-doc", "canary-cloud", "canary-device", "canary-phone",
                      "canary-taps")

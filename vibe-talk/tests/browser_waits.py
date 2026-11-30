@@ -18,6 +18,10 @@ import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import subprocess
+    from collections.abc import Callable
+    from pathlib import Path
+
     from playwright.sync_api import BrowserContext, ConsoleMessage, Error, Page, Request, Response
 
 HANG_BACKSTOP_MS = 120_000
@@ -214,3 +218,34 @@ def sign_in_if_asked(page: Page, token: str, watch: SetupWatch, *, ready: str | 
         sign_in(page, token, watch, ready=ready, ready_what=ready_what)
     else:
         enter_main(page, watch, ready=ready, ready_what=ready_what)
+
+
+def _log_tail(log: Path, lines: int = 20) -> str:
+    """The last `lines` lines of a server's log, for a failure to quote; what it says when the log cannot be read."""
+    try:
+        text = log.read_text(errors="replace")
+    except OSError as error:
+        return f"(its log {log} could not be read: {error})"
+    tail = text.strip().splitlines()[-lines:]
+    return "\n".join(tail) if tail else "(its log is empty)"
+
+
+def wait_for_server(server: subprocess.Popen[bytes], probe: Callable[[], object], log: Path,
+                    what: str = "the server") -> None:
+    """A server this walk started (`#2569`): wait for `probe` to answer, under the hang backstop. If the process exits
+    first, fail at once naming its exit code. Either way a failure quotes the tail of its log (the server's stdout and
+    stderr, kept in the walk's temp dir rather than sent to /dev/null), so "did not come up" says why. It replaces a
+    fixed 30 s loop that never looked at the process: a server that died at once was waited out and left unexplained."""
+    deadline = time.monotonic() + HANG_BACKSTOP_MS / 1000
+    while True:
+        code = server.poll()
+        if code is not None:
+            raise AssertionError(f"{what} exited with {code} before it answered; its log ends:\n{_log_tail(log)}")
+        try:
+            probe()
+            return
+        except Exception:  # noqa: BLE001 - not answering yet: poll the process again
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{what} did not answer within the hang backstop ({HANG_BACKSTOP_MS // 1000} s); "
+                                     f"its log ends:\n{_log_tail(log)}") from None
+            time.sleep(0.25)

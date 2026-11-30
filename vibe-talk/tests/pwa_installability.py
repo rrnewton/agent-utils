@@ -99,7 +99,7 @@ def start_server(binary: Path, config: Path, port: int, log: Path) -> subprocess
     with log.open("wb") as sink:
         server = subprocess.Popen([str(binary), "--config", str(config), "--skip-startup-probe"],
                                   cwd=config.parent, stdout=sink, stderr=subprocess.STDOUT, env=env)
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
     while time.monotonic() < deadline:
         if server.poll() is not None:
             raise RuntimeError(f"the server exited: {log.read_text(errors='replace')[-2000:]}")

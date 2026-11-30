@@ -152,18 +152,12 @@ def main() -> None:
         f'[summaries.llm]\nbase_url = "http://127.0.0.1:{stub_port}"\nmodel = "model-stub"\napi_key_file = "{tmp}/model-key"\n')
     stub = subprocess.Popen([sys.executable, str(ROOT / "scripts/model_stub.py"), "--port", str(stub_port)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    server_log = tmp / "server.log"
     server = subprocess.Popen([str(binary), "--config", str(tmp / "vibe-talk.toml"),
                                "--fake-discord", "--skip-startup-probe"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                              stdout=server_log.open("wb"), stderr=subprocess.STDOUT)
     try:
-        deadline = time.time() + 40
-        while True:
-            try:
-                call(base, "GET", "/healthz", READ)
-                break
-            except Exception:
-                check(time.time() < deadline, "the server did not come up")
-                time.sleep(0.25)
+        browser_waits.wait_for_server(server, lambda: call(base, "GET", "/healthz", READ), server_log)
         call(base, "GET", f"/api/v1/channels/{CHANNEL}/messages?limit=6", WRITE)
         posted = call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE,
                       {"text": "Alpha thread root about deployment."})["posted"]
