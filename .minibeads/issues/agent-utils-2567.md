@@ -72,3 +72,11 @@ pin an older reader keep working because the snapshot is a separate,
 ignorable file (see Design). Measurement uses synthetic logs built with the
 project's own event writer (or a read-only copy of a large real log) against
 throwaway projects only.
+
+Step A landed on main as fc9f008d5 ("wrkslots: compute event-file identities
+once per command"): within one command, event-file identities are computed
+once and reused by the prefix-trust passes, and forgotten where the command
+itself appends. Contract note: a mid-command external rewrite of an old event
+is now noticed on the next command, not mid-command; the log is append-only
+and its writers never rewrite an existing file, and `_load_events` still
+stats fresh per load, so a rewrite between loads is still refused.
