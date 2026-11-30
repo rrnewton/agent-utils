@@ -26,6 +26,10 @@ A failing walk prints its own trace with the failure (`#2463 search-typing-foot-
 the scroll, the list's padding above and below its rows (the place-keeper's head and foot room), what
 stands above the list and past its foot, the viewport or the row being read changed, failing frames
 marked, so a move seen once in a gate's step log names its cause.
+
+Two `follow-newest` scenes (`#2463`): nothing typed, the reader pinned to the foot on the newest
+rows, the search opened (its settled pass and seam draw run with no words standing): the foot
+stays in view, so the typing fix cannot take the follow-newest with it.
 """
 
 from __future__ import annotations
@@ -299,6 +303,51 @@ def walk(page: Page, api: TypingApi, name: str, parked: int, delay: int, touch: 
     return line, failures
 
 
+# The list's foot as the reader following the newest line stands on it: the room past the foot,
+# the newest row standing and where its foot stands. `#2463`: a seam draw with nothing typed must
+# leave a reader pinned to the foot on the foot.
+FOOT_JS = """() => { const area = document.getElementById('scroll-area');
+  const rows = [...document.querySelectorAll('#discord-log > li[data-id]')].filter((li) => li.getClientRects().length);
+  const last = rows[rows.length - 1];
+  const box = last ? last.getBoundingClientRect() : null;
+  return {gap: area.scrollHeight - area.clientHeight - area.scrollTop, last: last ? last.dataset.id : null,
+    lastBottom: box ? box.bottom : null, areaBottom: area.getBoundingClientRect().bottom,
+    seams: document.querySelectorAll('#discord-log > li[data-seam]').length}; }"""
+
+
+def follow_newest(page: Page, name: str, touch: bool) -> list[str]:
+    """Nothing typed: park on the newest rows, stand pinned to the foot, open the search (its
+    settled pass and seam draw run with no words standing), and the foot stays in view — the
+    follow-newest the typing fix must not take (`#2463`, evidence item 3). (Closing the bar again
+    is not measured here: on a phone it moves the foot by the bar's own height dance on main
+    already, seams or no seams.)"""
+    clear_walk.park(page, 390, touch)
+    clear_walk.reader_scroll(page, touch, -900)
+    page.wait_for_function("() => { const a = document.getElementById('scroll-area');"
+                           " return a.scrollHeight - a.clientHeight - a.scrollTop <= 1; }")
+    before = page.evaluate(FOOT_JS)
+    clear_walk.open_search(page, touch)
+    clear_walk.quiet(page, 90)
+    after = page.evaluate(FOOT_JS)
+    failures: list[str] = []
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return [f"{name}: no foot measured"]
+    if clear_walk.number(before.get("gap")) > 1:
+        failures.append(f"{name}: the reader never stood at the foot (gap {before.get('gap')})")
+    if after.get("last") != before.get("last"):
+        failures.append(f"{name}: the newest row changed {before.get('last')} -> {after.get('last')}")
+    if clear_walk.number(after.get("gap")) > 1:
+        failures.append(f"{name}: the seam draw left the foot (gap {after.get('gap')},"
+                        f" was {before.get('gap')})")
+    last_bottom, area_bottom = after.get("lastBottom"), after.get("areaBottom")
+    if not isinstance(last_bottom, (int, float)) or not isinstance(area_bottom, (int, float)) \
+            or last_bottom > area_bottom + 1:
+        failures.append(f"{name}: the newest row's foot left the view ({last_bottom} past {area_bottom})")
+    print(f"{name}: foot gap {before.get('gap')} -> {after.get('gap')}, newest row"
+          f" {after.get('last')}, {after.get('seams')} seam(s) drawn, {len(failures)} failure(s)")
+    return failures
+
+
 # (name, channel total, rows loaded, parked index counted from the oldest loaded row, key delay ms)
 WALKS = (
     ("small-foot-slow", 200, 120, 110, 120),
@@ -362,6 +411,37 @@ def main() -> int:
                 thread.join()
             report.append(line)
             failed.extend(f"{name}: {failure}" for failure in failures)
+        # `#2463` evidence item 3: nothing typed, the reader pinned to the foot, a seam draw must
+        # leave the foot in view (the follow-newest the typing scenes' fix may not take).
+        follow = [("light", "desk", False), ("light", "phone", True)]
+        if args.all_schemes:
+            follow += [("dark", "desk", False), ("dark", "phone", True)]
+        for scheme, label, keyboard in follow:
+            width, height, touch, _clear = clear_walk.PROFILES[label]
+            name = f"{scheme}-{label}-{'keyboard' if keyboard else 'nokeyboard'}-follow-newest"
+            if args.only and args.only not in name:
+                continue
+            api = TypingApi()
+            api.setup(400, 300)
+            clear_walk.use_count(300)
+            server, thread, url = serve(api, web_root)
+            try:
+                with tempfile.TemporaryDirectory(prefix="vibe-talk-search-typing-") as profile:
+                    context = clear_walk.launch(playwright, args, profile, width, height, touch, scheme)
+                    page = context.pages[0]
+                    errors = []
+                    page.on("pageerror", lambda error: errors.append(str(error)))
+                    page.goto(url, wait_until="load")
+                    clear_walk.sign_in(page, keyboard)
+                    failures = follow_newest(page, name, touch)
+                    check(not errors, f"{name}: the page threw: {errors}")
+                    context.close()
+            finally:
+                api.stopping.set()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+            failed.extend(failures)
     for line in report:
         print(line)
     if failed and not args.report_only:
