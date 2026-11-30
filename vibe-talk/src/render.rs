@@ -1478,6 +1478,22 @@ fn mark_message_links(html: &str) -> String {
             rest = &rest[end + 1..];
             continue;
         }
+        // An internal address no shape matches is plain text, never a link:
+        // the placeholder host must not reach the page carrying it. `#2579`.
+        if href.starts_with(SHORTREF_HOST) {
+            let Some(tag_end) = rest[end..].find('>').map(|at| end + at) else {
+                break;
+            };
+            let Some(close) = rest[tag_end + 1..].find("</a>").map(|at| tag_end + 1 + at) else {
+                break;
+            };
+            out.push_str(&rest[..at]);
+            out.push_str(&format!("<span class=\"{SHORTREF_UNKNOWN_CLASS}\">"));
+            out.push_str(&rest[tag_end + 1..close]);
+            out.push_str("</span>");
+            rest = &rest[close + "</a>".len()..];
+            continue;
+        }
         out.push_str(&rest[..=end]);
         if let Some(target) = crate::message_links::recognize(&href) {
             // A bridge-expanded thread reference (`#1889 vibe-talk-thread-ref-opens-thread-view`):
@@ -1569,6 +1585,18 @@ fn short_ref_link(href: &str) -> Option<(String, crate::message_links::Target, &
             message: message.map(str::to_owned),
             thread: thread.map(str::to_owned),
         };
+    let message_link = |channel: &str, message: &str, thread: Option<&str>| {
+        let mut deep = format!(
+            "?c={}&v=all&m=slack:{}:{}",
+            short_ref_encode(channel),
+            short_ref_encode(channel),
+            short_ref_encode(message)
+        );
+        if let Some(thread) = thread {
+            deep.push_str(&format!(":{}", short_ref_encode(thread)));
+        }
+        (deep, target(channel, Some(message), thread), "email")
+    };
     match parts.as_slice() {
         ["thread", channel, root] if !root.is_empty() => Some((
             format!(
@@ -1579,19 +1607,16 @@ fn short_ref_link(href: &str) -> Option<(String, crate::message_links::Target, &
             target(channel, None, Some(root)),
             "thread",
         )),
-        ["message", channel, message, thread] if !message.is_empty() => {
-            let thread = (!thread.is_empty()).then_some(*thread);
-            let mut deep = format!(
-                "?c={}&v=all&m=slack:{}:{}",
-                short_ref_encode(channel),
-                short_ref_encode(channel),
-                short_ref_encode(message)
-            );
-            if let Some(thread) = thread {
-                deep.push_str(&format!(":{}", short_ref_encode(thread)));
-            }
-            Some((deep, target(channel, Some(message), thread), "email"))
+        // A top-level message has no thread part (`#2579`): the same
+        // deep link a reply gets, without its thread suffix.
+        ["message", channel, message] if !message.is_empty() => {
+            Some(message_link(channel, message, None))
         }
+        ["message", channel, message, thread] if !message.is_empty() => Some(message_link(
+            channel,
+            message,
+            (!thread.is_empty()).then_some(*thread),
+        )),
         _ => None,
     }
 }
@@ -3317,12 +3342,17 @@ fn short_ref_url(
             )
         }),
         ShortRefKind::Email | ShortRefKind::Msg => refs.message(channel, number).map(|resolved| {
-            format!(
-                "{SHORTREF_HOST}/message/{}/{}/{}",
+            // No trailing empty segment for a top-level message: its
+            // address is the 3-part form `short_ref_link` reads. `#2579`.
+            let mut url = format!(
+                "{SHORTREF_HOST}/message/{}/{}",
                 resolved.channel,
-                resolved.message.unwrap_or_default(),
-                resolved.thread.unwrap_or_default()
-            )
+                resolved.message.unwrap_or_default()
+            );
+            if let Some(thread) = &resolved.thread {
+                url.push_str(&format!("/{thread}"));
+            }
+            url
         }),
     }
 }
@@ -7385,16 +7415,22 @@ mod short_ref_tests {
             );
             assert!(html.contains("data-shortref=\"email\""), "{text}: {html}");
         }
-        // The same deep link a thread-reply reference produces today,
-        // minus its thread part.
+        // The same deep-link form a thread-reply reference produces
+        // today, with its thread part; the top-level form above is
+        // that form without the thread suffix.
+        let reply_message = reply.message.clone().expect("1847 names a message");
         let reply_href = href_of(&drawn("see :email:1847"));
         assert_eq!(
             reply_href,
             format!(
-                "{want_href}:{}",
+                "?c={}&v=all&m=slack:{}:{}:{}",
+                super::short_ref_encode(&reply.channel),
+                super::short_ref_encode(&reply.channel),
+                super::short_ref_encode(&reply_message),
                 super::short_ref_encode(&reply_thread)
             )
         );
+        assert!(want_href.starts_with("?c=C0123ABCD&v=all&m=slack:C0123ABCD:"));
     }
 
     #[test]
