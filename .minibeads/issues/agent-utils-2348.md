@@ -9,7 +9,7 @@ labels:
 - tests
 - flaky-test
 created_at: 2026-11-26T22:40:00-05:00
-updated_at: 2026-11-26T22:40:00-05:00
+updated_at: 2026-11-30T01:29:00-05:00
 ---
 
 # Description
@@ -29,3 +29,5 @@ Test-only. Find what defers the prepare in the bundle (the attempt-scope lock wa
 # Notes
 
 Reported by `mu-restoreboot` (2026-11-26) from the `#2000` wrkslots-lock-order combined-tree checks. Same file as `#1947` retire-lock-scope-flaky-budget (closed: the 60 s item budget), different mechanism. Queued in `cl-flaketriage` after its current items (coordinator, 2026-11-26).
+
+Parked work: refs/rescue/cl-flaketriage/2348-retire-foreign-events-test at 9bc85c134 ("the retire foreign-events test names what refused its prepare"), not landed, needs a rebase + gate (cl-flaketriage, 2026-11-30).

@@ -9,7 +9,7 @@ labels:
 - rust
 - census
 created_at: 2026-11-26T21:00:00-05:00
-updated_at: 2026-11-26T21:00:00-05:00
+updated_at: 2026-11-30T01:29:00-05:00
 ---
 
 # Description
@@ -42,3 +42,5 @@ Other errnos keep today's handling (gone process: no evidence; `EACCES`/`EPERM`:
 # Notes
 
 Found and reproduced by `cl-flaketriage` (coordinator's assignment, 2026-11-26). The 2026-10-28 incident `test_census_long_paths.py` cites (every validate-checkout removal on the host refused with "File name too long") is the same class on the Python side, fixed there by `#618`/`#651`; this ports it. Stacking: `remove_write.rs` is also changed by the queued wrkslots stack (`#2000`, `#2168`, and possibly later members); this change rebases onto whatever of it has landed before its gate.
+
+Parked work: refs/rescue/cl-flaketriage/2341-census-long-path-and-deep-path-tmpfs at e9df70898 ("the Rust census places a too-long /proc link by its parents, as Python does", on top of a `#2344` commit 9428332a5), not landed, needs a rebase + gate (cl-flaketriage, 2026-11-30).

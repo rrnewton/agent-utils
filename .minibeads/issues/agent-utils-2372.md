@@ -9,7 +9,7 @@ labels:
 - tests
 - flaky-test
 created_at: 2026-11-27T06:44:00-05:00
-updated_at: 2026-11-27T06:44:00-05:00
+updated_at: 2026-11-30T01:29:00-05:00
 ---
 
 # Description
@@ -41,3 +41,5 @@ For the coordinator, a production proposal (not part of the test fix): the holde
 # Notes
 
 Filed by `cl-flaketriage` at the coordinator's request (2026-11-27) as a sub-cause linked to `#2065`. Related: `#2299` (its gate's only reds were these two tests).
+
+Parked work: refs/rescue/cl-flaketriage/2372-busy-holder-mount-scan-once at 50a174b4c ("the busy-holder scan parses each distinct mount table once"), not landed, needs a rebase + gate (cl-flaketriage, 2026-11-30).

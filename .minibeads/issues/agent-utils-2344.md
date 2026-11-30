@@ -9,7 +9,7 @@ labels:
 - tests
 - census
 created_at: 2026-11-26T22:00:00-05:00
-updated_at: 2026-11-26T22:00:00-05:00
+updated_at: 2026-11-30T01:29:00-05:00
 ---
 
 # Description
@@ -31,3 +31,5 @@ Every test that holds a path deeper than `PATH_MAX` builds it, and the slot or t
 # Notes
 
 Found by `cl-flaketriage` (coordinator's assignment, 2026-11-26) from gate `16c5d41f`'s wrkslots shards; the probe PIDs in its logs were this lane's own `#2341` helpers. Lands before `#2341`, which rebases on it. Related: `#618`, `#651`, `#2341`.
+
+Parked work, two variants: refs/rescue/cl-flaketriage/2344-deep-path-tests-runtime-tmpfs at 252bf52d8 (the deep-path tests on the per-user runtime tmpfs), and 9428332a5 under refs/rescue/cl-flaketriage/2341-census-long-path-and-deep-path-tmpfs (on a private tmpfs). Not landed; pick one, then rebase + gate (cl-flaketriage, 2026-11-30).
