@@ -2072,6 +2072,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                  nothing was typed"
             } else if detail.contains("composer") {
                 "cancelled while waiting for the composer to clear; nothing was typed"
+            } else if detail.contains(TARGET_LOCK_WAIT) {
+                // #2575: the pane's host-wide target lock is not a lock of this queue.
+                "cancelled while waiting for the pane's host-wide target lock; nothing was typed"
             } else {
                 "cancelled while waiting for a lock of queue; nothing was typed"
             };
@@ -2087,11 +2090,19 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             });
         }
         match lock_bound {
-            Some(limit) if lock_runtime.cancelled() && error.to_string().contains("waiting to lock") => {
+            Some(limit)
+                if lock_runtime.cancelled() && error.to_string().contains("waiting to lock") =>
+            {
+                // #2575: name the lock that stayed held. LOCK_BOUND_HELD stays in the text either
+                // way, so `pending_retryable` treats both alike.
+                let held = if error.to_string().contains(TARGET_LOCK_WAIT) {
+                    "the pane's host-wide target lock".to_owned()
+                } else {
+                    format!("a lock of queue {}", root.display())
+                };
                 AgentError::Pending(UndeliveredMessage {
                     message: format!(
-                        "a lock of queue {} {LOCK_BOUND_HELD} {}s lock bound; nothing was typed: {error}",
-                        root.display(),
+                        "{held} {LOCK_BOUND_HELD} {}s lock bound; nothing was typed: {error}",
                         limit.as_secs_f64()
                     ),
                     message_id: String::new(),
@@ -3710,6 +3721,11 @@ const NOT_READY: &str = "did not become idle/done within";
 /// The words a drain uses when another holder kept the queue or pane lock past its bound.
 const LOCK_BOUND_HELD: &str = "stayed held for the drain's";
 
+/// What a wait for a pane's host-wide target lock calls itself in its error
+/// ("cancelled while waiting to lock interactive-agent target: ..."), so a drain names that lock
+/// rather than blaming a lock of its queue (#2575 agentctl-lib-tests-parallel-flake).
+const TARGET_LOCK_WAIT: &str = "interactive-agent target";
+
 /// Whether a pending outcome (a drain's `blocked`, or a send's pending message) only says the
 /// pane was not ready yet, or that another drain held a lock, so that probing again later can
 /// type the prompt (#703 send-lock-free-wait). A blocked pane, a refused paste or an open
@@ -5287,7 +5303,7 @@ pub(crate) fn lock_resolved_target_with_runtime<A: AgentApi + ?Sized>(
 ) -> AgentResult<(TargetLock, AgentPaneInfo)> {
     let initial = resolve_target_with_runtime(client, target, runtime)?;
     let lock = lock_target_with(&initial.pane_id, "host-wide target lock", |file, path| {
-        lock_exclusive_with_runtime(file, path, "interactive-agent target", runtime)
+        lock_exclusive_with_runtime(file, path, TARGET_LOCK_WAIT, runtime)
     })?;
     let confirmed = resolve_target_with_runtime(client, target, runtime)?;
     if confirmed.pane_id != initial.pane_id {
@@ -9114,6 +9130,88 @@ mod tests {
         assert!(
             !blocked.contains("waiting for a lock of queue"),
             "a Herdr wait is not a queue-lock wait: {blocked}"
+        );
+    }
+
+    /// The drain's report of a lock wait, whether it came back as an error or as `blocked`.
+    fn drain_report(outcome: AgentResult<QueueResult>) -> String {
+        match outcome {
+            Err(error) => error.to_string(),
+            Ok(result) => result
+                .blocked
+                .clone()
+                .unwrap_or_else(|| format!("no blocked report: {result:?}")),
+        }
+    }
+
+    #[test]
+    fn a_wait_for_the_panes_target_lock_is_named_as_that_lock_not_a_queue_lock() {
+        // #2575 agentctl-lib-tests-parallel-flake: a drain cancelled, or out of its lock bound,
+        // while another sender held the pane's host-wide target lock reported "a lock of queue
+        // <path>", a queue lock nobody held. A pane no other test uses keeps this test's own holder
+        // the only one. The holder is another thread: a lock the drain's own thread holds counts
+        // as held by it (#1723), never as contended.
+        let pane = "w1:p-target-lock-named-2575";
+        let directory = TestDirectory::new("target-lock-named");
+        let root = directory.path();
+        enqueue(root, "waits for the pane", Some("target-held-1")).unwrap();
+        let fake = FakeAgent::with_pane(&["idle"], pane);
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            // Dropped when this closure ends, by return or by a failed assertion's unwind, so the
+            // holder lets go and the scope can join it: a red here fails, it never hangs.
+            let release = release_tx;
+            scope.spawn(move || {
+                let _holder =
+                    lock_target(pane, "another sender").expect("the holder takes the lock");
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            held_rx.recv().expect("the holder holds the pane's lock");
+
+            // Cancelled while it waits: enough checks to reach the target-lock wait, which then
+            // polls until the runtime says cancelled.
+            let cancelled = drain_report(drain_with_runtime(
+                &fake,
+                &target_for(pane),
+                root,
+                DrainOptions::default(),
+                &CancelRuntime::new(1_000),
+            ));
+            assert!(
+                cancelled.contains("cancelled while waiting for the pane's host-wide target lock"),
+                "the target-lock wait is named: {cancelled}"
+            );
+            assert!(
+                !cancelled.contains("lock of queue"),
+                "a target-lock wait is not a queue-lock wait: {cancelled}"
+            );
+
+            // Out of its lock bound: the same lock is named, and the text still marks it
+            // retryable.
+            let bounded = drain_report(drain_with_runtime(
+                &fake,
+                &target_for(pane),
+                root,
+                DrainOptions {
+                    lock_timeout: Some(Duration::from_millis(50)),
+                    ..DrainOptions::default()
+                },
+                &FakeRuntime::default(),
+            ));
+            assert!(
+                bounded.contains("the pane's host-wide target lock stayed held for the drain's"),
+                "the held lock is named: {bounded}"
+            );
+            assert!(!bounded.contains("lock of queue"), "{bounded}");
+            assert!(pending_retryable(&bounded), "still retryable: {bounded}");
+            drop(release);
+        });
+        assert!(fake.runs().is_empty(), "nothing was typed");
+        assert_eq!(
+            message_state(root, "target-held-1").unwrap(),
+            Some(QueueMessageState::Pending)
         );
     }
 

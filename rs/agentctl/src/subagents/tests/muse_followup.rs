@@ -87,6 +87,10 @@ fn a_watchers_drain_types_a_queued_prompt_into_a_busy_muse() {
     // while the watcher reported typed 0 with no error. The shared drain the
     // watchers run must steer one in, exactly as a send does.
     let fixture = Fixture::new();
+    // #2575 agentctl-lib-tests-parallel-flake: on the shared `owned` pane the drain's 30 s
+    // deadline (and its 75 s retry) ran out queued behind other tests' holds of that pane's
+    // target lock: about 7 s alone, 34 to 81 s among the other subagents tests.
+    fixture.use_pane("watcher-drain-2575");
     let manager = start_busy_muse(&fixture, false);
     manager
         .queue_identified(

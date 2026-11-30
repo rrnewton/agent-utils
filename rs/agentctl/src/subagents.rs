@@ -18868,6 +18868,7 @@ pub(crate) mod tests {
                     root: root.clone(),
                     panes: Mutex::new(Vec::new()),
                     named_pane: Mutex::new("owned".to_owned()),
+                    pane_name: Mutex::new("owned".to_owned()),
                     moves: Mutex::new(Vec::new()),
                     panes_calls: AtomicU64::new(0),
                     panes_fail_on_call: AtomicU64::new(0),
@@ -18999,6 +19000,14 @@ pub(crate) mod tests {
         pub(crate) fn with_registry_name(mut self, name: &'static str) -> Self {
             self.registry_name = name;
             self
+        }
+        /// Launch this fixture's agent on `pane` instead of the shared `owned` (#2575): the pane's
+        /// host-wide target lock is then this test's alone, so other tests' sends and drains,
+        /// which all queue on `owned`'s lock in this process, cannot spend its deadline. Call it
+        /// before the agent starts.
+        pub(crate) fn use_pane(&self, pane: &str) {
+            *self.client.pane_name.lock().unwrap() = pane.to_owned();
+            *self.client.named_pane.lock().unwrap() = pane.to_owned();
         }
         pub(crate) fn manager(&self) -> ManagedAgents<'_, Fake> {
             ManagedAgents::new(&self.client, &self.root.join(self.registry_name))
@@ -19331,6 +19340,12 @@ pub(crate) mod tests {
         root: PathBuf,
         panes: Mutex<Vec<Pane>>,
         named_pane: Mutex<String>,
+        /// The pane id this fake allocates for a launch (`owned` unless a test picks its own with
+        /// [`Fixture::use_pane`]; a fresh presentation appends `-<n>`). Every fixture shares one
+        /// target-lock root in this test process, so a test whose verdict waits on a send or a
+        /// drain under a deadline takes a pane no other test uses (#2575
+        /// agentctl-lib-tests-parallel-flake).
+        pane_name: Mutex<String>,
         moves: Mutex<Vec<(String, String, String)>>,
         /// How many times `panes` was called.
         pub(crate) panes_calls: AtomicU64,
@@ -19806,6 +19821,7 @@ pub(crate) mod tests {
             } else if let Some(value) = requested_session {
                 Some(value)
             } else if matches!(pane, "owned" | "claude" | "reported" | "project-pane")
+                || pane == self.pane_name.lock().unwrap().as_str()
                 || self.duplicate_session.load(Ordering::Relaxed)
             {
                 Some("thread".to_owned())
@@ -20157,10 +20173,11 @@ pub(crate) mod tests {
             } else {
                 "tab".to_owned()
             };
+            let base = self.pane_name.lock().unwrap().clone();
             let pane = if fresh {
-                format!("owned-{allocation}")
+                format!("{base}-{allocation}")
             } else {
-                "owned".to_owned()
+                base
             };
             self.labels
                 .lock()

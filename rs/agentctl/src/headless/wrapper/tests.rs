@@ -135,7 +135,9 @@ def turn(first):
             {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 30"}}]}})
         if mode == "crashmid":
             sys.exit(5)
-        deadline = time.time() + 20
+        # A hang backstop only (#2575): beyond every fixture wait, so the tool ends by the
+        # interrupt or mid-turn input a test drives, never by itself under load.
+        deadline = time.time() + 120
         interrupted = False
         while time.time() < deadline:
             try:
@@ -692,9 +694,17 @@ fn interrupt_with_a_message_makes_it_the_next_turn() {
                 .is_some_and(|text| text.contains("owner redirect"))
         })
     });
-    fixture.wait("later processed", || {
-        fixture.state("later") == Some(queue::MessageState::Processed)
+    // Wait for the echo itself (#2575 agentctl-lib-tests-parallel-flake): an item is processed
+    // at the harness's "started", before its turn's text, so waiting for Processed and then
+    // reading the echo raced the echo under load.
+    fixture.wait("later echoed", || {
+        fixture.has_event("assistant.text", |data| {
+            data["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("queued agent note"))
+        })
     });
+    assert_eq!(fixture.state("later"), Some(queue::MessageState::Processed));
     // The redirect is echoed before the queued note (they may share one
     // combined turn-boundary prompt, redirect first).
     let echoed = fixture
@@ -707,6 +717,9 @@ fn interrupt_with_a_message_makes_it_the_next_turn() {
     let redirect_at = echoed.find("owner redirect").expect("redirect echoed");
     let later_at = echoed.find("queued agent note").expect("later echoed");
     assert!(redirect_at < later_at, "{echoed}");
+    // The interrupt, not the tool's own backstop, ended the slow turn: the fake echoes a turn's
+    // input only when the turn completes.
+    assert!(!echoed.contains("SLOW work"), "{echoed}");
     fixture.stop(handle);
 }
 

@@ -166,9 +166,13 @@ fn a_send_gives_up_at_its_deadline_while_the_agent_stays_locked_and_queues_nothi
 #[test]
 fn a_send_whose_pane_never_becomes_ready_gives_up_at_its_deadline_and_releases_every_lock() {
     let fixture = Fixture::new();
+    // #2575 agentctl-lib-tests-parallel-flake: on the shared `owned` pane this send queued behind
+    // other tests' holds of that pane's target lock, and its 400 ms ran out there.
+    fixture.use_pane("never-ready-2575");
     fixture.start(None);
     *fixture.client.status.lock().unwrap() = Some("working".to_owned());
     let manager = fixture.manager();
+    let ready_timeout = Duration::from_secs(900);
     let started = std::time::Instant::now();
     // A slash command waits for an idle pane, even for a Codex that takes follow-ups.
     let error = manager
@@ -176,7 +180,7 @@ fn a_send_whose_pane_never_becomes_ready_gives_up_at_its_deadline_and_releases_e
             "worker",
             "/status",
             DrainOptions {
-                ready_timeout: Duration::from_secs(900),
+                ready_timeout,
                 deadline: Some(Duration::from_millis(400)),
                 ..DrainOptions::default()
             },
@@ -187,9 +191,13 @@ fn a_send_whose_pane_never_becomes_ready_gives_up_at_its_deadline_and_releases_e
     let elapsed = started.elapsed();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
     assert_eq!(error.exit_code(), 75);
+    // The deadline ended it, in whichever wait it landed (#2575): the first probe, or the
+    // lock-free wait between probes, which alone adds "holding no lock". The lock checks below
+    // prove that nothing stays held.
     assert!(error.to_string().contains("the send deadline"), "{error}");
-    assert!(error.to_string().contains("holding no lock"), "{error}");
-    assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+    // A hang backstop, never a speed budget: it only tells the deadline apart from the readiness
+    // timeout this send must not wait out.
+    assert!(elapsed < ready_timeout / 3, "{elapsed:?}");
     let queue = manager.queue("worker").unwrap();
     assert_eq!(
         agent::message_state(&queue, "hard-deadline-ready").unwrap(),
