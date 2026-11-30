@@ -1,6 +1,6 @@
 ---
 title: 'shortref-top-level-message-dead-link: a short link to a top-level message opens a placeholder address that never loads'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: mu-shortref
@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-29T19:11:00-05:00
-updated_at: 2026-11-29T19:27:00-05:00
+updated_at: 2026-11-30T04:41:00-05:00
 ---
 
 # Description
@@ -36,3 +36,7 @@ So the one case with no thread is the one case the reader-back cannot read, and 
 # Notes
 
 Owner fast track: the owner asked at 7:11 PM ET on 2026-11-29 (liaison 1306). Assigned to mu-shortref. Local fixtures only; never the live page or server.
+
+## Resolution
+
+Fixed and live. `short_ref_link` accepts the 3-part message form (thread `None`); `short_ref_url` no longer emits the trailing empty segment; an unmatched `SHORTREF_HOST` address becomes `shortref-unknown` plain text in `mark_message_links`, never a link. Landed as 759115637 (tests), 54fbe016e (fix) and 81cf0e0e0 (browser walk); the landed change's files are identical to the gated ba42b7ce3. The owner gate on ba42b7ce3 passed with no failed, incomplete or known-red steps. Live in 81cf0e0e, deployed 2026-11-30 at 4:26 AM ET, with a clean 15-minute watch (0 errors, 0 restarts).
