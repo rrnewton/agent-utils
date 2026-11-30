@@ -432,6 +432,35 @@ fn run_headless_spawns_the_launcher_as_given_and_pins_the_post_exec_identity() {
 }
 
 #[test]
+fn a_deliver_while_working_send_is_now_but_not_urgent_and_receipt_precedes_wait() {
+    // #2590: --deliver-while-working enqueues deliver "now" at normal
+    // priority, and the receipt fires with the id once persisted, before
+    // the delivery wait.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    let receipts = std::sync::Mutex::new(Vec::new());
+    let result = manager
+        .send_headless_with_receipt(
+            "lead",
+            "while you work",
+            Some("dww-1"),
+            false,
+            true,
+            None,
+            None,
+            Duration::ZERO,
+            &|id| receipts.lock().unwrap().push(id.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(receipts.lock().unwrap().as_slice(), ["dww-1"]);
+    assert_eq!(result.message_id, "dww-1");
+    let queue = manager.queue("lead").unwrap();
+    let item = agent_queue::queue::load_message(&queue.join("inbox.v2/dww-1.json")).unwrap();
+    assert_eq!(item["priority"], "normal", "{item:?}");
+    assert_eq!(item["deliver"], "now", "{item:?}");
+}
+
+#[test]
 fn a_raw_bridge_send_to_a_headless_agent_keeps_its_raw_mark() {
     // #1223 bridge-raw-headless: the raw flag must survive the headless
     // enqueue, as the one shared raw-item definition the console uses.

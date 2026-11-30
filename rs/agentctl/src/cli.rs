@@ -7877,17 +7877,31 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     let not_after = value.ttl.map(|ttl| {
                         crate::agent::now_millis().saturating_add((ttl * 1000.0).ceil() as u64)
                     });
-                    Ok(json!(manager.send_headless(
+                    // #2590: receipt first — print the persisted id before
+                    // any wait, so a caller timeout never hides it.
+                    let receipt = |id: &str| {
+                        use std::io::Write as _;
+                        let mut out = std::io::stdout().lock();
+                        let _ = serde_json::to_writer(
+                            &mut out,
+                            &json!({"message_id": id, "outcome": "pending", "queued": true}),
+                        );
+                        let _ = out.write_all(b"\n");
+                        let _ = out.flush();
+                    };
+                    Ok(json!(manager.send_headless_with_receipt(
                         target,
                         text,
                         message_id,
                         value.urgent,
+                        value.delivery.deliver_while_working,
                         not_after,
                         value.supersede_key.as_deref(),
                         headless_send_wait(
                             value.queue_only,
                             value.delivery.options().ready_timeout
                         ),
+                        &receipt,
                     )?))
                 } else if manager.is_cloud(target)? {
                     if value.ttl.is_some() {

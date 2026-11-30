@@ -169,6 +169,7 @@ def hookdeny(denials):
          "content": "PreToolUse:Bash hook error: [hook]: Refused by the permission hook: never cd in a compound command.\nUse absolute paths."}]},
         "tool_result_meta": [{"id": "t4", "permission_decision": {"decision": "reject", "source": "hook"}}]})
     denials.append({"tool_name": "Bash", "tool_use_id": "t4", "tool_input": {"command": "cd /x && make"}})
+deferred = []
 def turn(first):
     batch = [first]
     life(first["uuid"], "started")
@@ -221,6 +222,11 @@ def turn(first):
                 control(message)
                 interrupted = True
                 break
+            if mode == "defermid":
+                life(message["uuid"], "queued")
+                record(message["uuid"])
+                deferred.append(message)
+                break
             life(message["uuid"], "queued")
             life(message["uuid"], "started")
             record(message["uuid"])
@@ -234,6 +240,10 @@ def turn(first):
             return
         out({"type": "user", "parent_tool_use_id": None, "message": {"content": [
             {"type": "tool_result", "tool_use_id": "t1", "content": "done"}]}})
+    if "COMPACT" in first["message"]["content"]:
+        out({"type": "system", "subtype": "status", "status": "compacting"})
+        out({"type": "system", "subtype": "compact_boundary",
+             "compact_metadata": {"trigger": "auto", "pre_tokens": 900, "post_tokens": 30}})
     for item in batch:
         out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
             {"type": "text", "text": "echo: " + item["message"]["content"]}]}})
@@ -243,6 +253,9 @@ def turn(first):
     for item in batch:
         life(item["uuid"], "completed")
 while True:
+    if deferred:
+        turn(deferred.pop(0))
+        continue
     message = inputs.get()
     if message is None:
         break
@@ -632,6 +645,74 @@ fn a_now_item_starts_mid_turn_and_a_turn_boundary_item_waits() {
     assert_eq!(later.data["mid_turn"], false);
     assert!(later.seq > first_turn_end);
     fixture.stop(handle);
+}
+
+/// #2590: continuous urgent inputs whose starts the harness defers to the
+/// next boundary must not starve a normal item: it is queued within two
+/// turn boundaries of the first urgent-only boundary (counted in turns).
+fn aged_normal_survives_continuous_urgents(label: &str, compact: bool) {
+    let fixture = Fixture::new(label, "defermid");
+    let handle = fixture.start();
+    let starter = if compact {
+        "SLOW COMPACT start"
+    } else {
+        "SLOW start"
+    };
+    fixture.enqueue("start1", starter, json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    fixture.enqueue("n1", "normal one", json!({}));
+    fixture.enqueue(
+        "u1",
+        "SLOW urgent one",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    });
+    fixture.enqueue(
+        "u2",
+        "SLOW urgent two",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u2 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u2")
+    });
+    fixture.enqueue(
+        "u3",
+        "SLOW urgent three",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("n1 queued within two boundaries", || {
+        let events = fixture.events();
+        let queued = events
+            .iter()
+            .find(|event| event.kind == "input.queued" && event.data["queue_id"] == "n1");
+        let Some(queued) = queued else { return false };
+        events
+            .iter()
+            .filter(|event| event.kind == "turn.completed" && event.seq < queued.seq)
+            .count()
+            <= 2
+    });
+    fixture.wait("n1 processed", || {
+        fixture.state("n1") == Some(queue::MessageState::Processed)
+    });
+    if compact {
+        assert!(fixture.has_event("compact.completed", |_| true));
+    }
+    fixture.stop(handle);
+}
+
+#[test]
+fn aged_normal_is_not_starved_by_continuous_urgent_inputs() {
+    aged_normal_survives_continuous_urgents("starve", false);
+}
+
+#[test]
+fn aged_normal_is_not_starved_across_a_compaction() {
+    aged_normal_survives_continuous_urgents("starvecompact", true);
 }
 
 #[test]

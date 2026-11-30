@@ -1687,6 +1687,62 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         supersede_key: Option<&str>,
         wait: Duration,
     ) -> Result<QueueResult> {
+        self.send_headless_inner(
+            agent_name,
+            text,
+            message_id,
+            urgent,
+            urgent,
+            not_after,
+            supersede_key,
+            wait,
+            &|_| {},
+        )
+    }
+
+    /// #2590: as [`Self::send_headless`], but `deliver_while_working` makes
+    /// the input mid-turn-eligible (`deliver: now`) without raising its
+    /// priority, and `receipt` runs with the message id right after the
+    /// durable enqueue, before any wait for delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_headless_with_receipt(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: Option<&str>,
+        urgent: bool,
+        deliver_while_working: bool,
+        not_after: Option<u64>,
+        supersede_key: Option<&str>,
+        wait: Duration,
+        receipt: &dyn Fn(&str),
+    ) -> Result<QueueResult> {
+        self.send_headless_inner(
+            agent_name,
+            text,
+            message_id,
+            urgent,
+            urgent || deliver_while_working,
+            not_after,
+            supersede_key,
+            wait,
+            receipt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_headless_inner(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: Option<&str>,
+        urgent: bool,
+        deliver_now: bool,
+        not_after: Option<u64>,
+        supersede_key: Option<&str>,
+        wait: Duration,
+        receipt: &dyn Fn(&str),
+    ) -> Result<QueueResult> {
         let (queue_root, enqueued) = {
             let _lock = self.lock(agent_name)?;
             crate::relay::assert_sender_current(self).map_err(fail)?;
@@ -1696,12 +1752,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 text,
                 message_id,
                 urgent,
+                deliver_now,
                 not_after,
                 false,
                 supersede_key,
             )?
         };
         let id = enqueued.id;
+        receipt(&id);
         let blocked = self.wake(agent_name);
         let wait = if blocked.is_some() {
             Duration::ZERO
@@ -1731,6 +1789,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             record,
             text,
             message_id,
+            options.deliver_while_working,
             options.deliver_while_working,
             options.not_after,
             options.raw_prompt,
@@ -1772,6 +1831,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             record,
             text,
             Some(message_id),
+            options.deliver_while_working,
             options.deliver_while_working,
             options.not_after,
             options.raw_prompt,
@@ -1871,6 +1931,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         text: &str,
         message_id: Option<&str>,
         urgent: bool,
+        deliver_now: bool,
         not_after: Option<u64>,
         raw: bool,
         supersede_key: Option<&str>,
@@ -1884,10 +1945,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if record.paused {
             return Err(fail(format!("agent {:?} is paused", record.name)));
         }
-        let (priority, deliver) = if urgent {
-            ("urgent", "now")
+        let priority = if urgent { "urgent" } else { "normal" };
+        let deliver = if deliver_now || urgent {
+            "now"
         } else {
-            ("normal", "turn-boundary")
+            "turn-boundary"
         };
         let queue_root = self.queue(&record.name)?;
         let enqueued = self.enqueue_headless(

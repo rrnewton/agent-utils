@@ -507,6 +507,14 @@ struct Wrapper {
     pin_hook_failed: bool,
     /// When pinning was last attempted, to pace retries.
     pin_last_attempt: Instant,
+    /// Completed turn boundaries so far (#2590: fairness is counted in turns, never seconds).
+    boundary: u64,
+    /// Whether the running turn has started a normal-priority input.
+    turn_had_normal: bool,
+    /// Consecutive boundaries that started no normal input while one waited.
+    urgent_only_boundaries: u32,
+    /// Boundary at which each pending normal input was first seen waiting.
+    normal_seen_at: HashMap<String, u64>,
 }
 
 impl Wrapper {
@@ -985,6 +993,20 @@ impl Wrapper {
                 }
             }
         }
+        // #2590: remember when each pending normal item was first seen, in
+        // turn boundaries, so an aged one can win against urgent items.
+        let present: Vec<String> = items
+            .iter()
+            .filter(|(_, document)| priority_of(document) == Priority::Normal)
+            .filter_map(|(path, _)| queue::message_id_from_path(path).ok())
+            .collect();
+        self.normal_seen_at
+            .retain(|identifier, _| present.contains(identifier));
+        for identifier in present {
+            self.normal_seen_at
+                .entry(identifier)
+                .or_insert(self.boundary);
+        }
         items.sort_by_key(|(_, document)| priority_of(document));
         Ok(items)
     }
@@ -1017,6 +1039,25 @@ impl Wrapper {
         self.pause_until = None;
         let pending = self.pending()?;
         if self.busy {
+            // #2590: no two consecutive boundaries may both be urgent-only
+            // while a normal item older than one boundary waits: once one
+            // urgent-only boundary has passed, the oldest aged normal item
+            // goes mid-turn ahead of any further urgent item.
+            if self.urgent_only_boundaries >= 1 {
+                let aged = pending.iter().find(|(path, document)| {
+                    priority_of(document) == Priority::Normal
+                        && queue::message_id_from_path(path).is_ok_and(|identifier| {
+                            self.normal_seen_at
+                                .get(&identifier)
+                                .is_some_and(|seen| self.boundary.saturating_sub(*seen) >= 1)
+                        })
+                });
+                if let Some((path, document)) = aged.cloned() {
+                    if self.deliver(&path, document)? {
+                        return Ok(());
+                    }
+                }
+            }
             // Mid-turn only `now` items go, one at a time, as before.
             for (path, document) in pending {
                 if !delivers_now(&document) {
@@ -1329,6 +1370,14 @@ impl Wrapper {
             InputState::Started if is_current => {
                 let mut current = self.current.take().expect("current input");
                 let mid_turn = self.busy;
+                if priority_of(&current.document) == Priority::Normal
+                    || current
+                        .batch
+                        .iter()
+                        .any(|member| priority_of(&member.document) == Priority::Normal)
+                {
+                    self.turn_had_normal = true;
+                }
                 strip_stamps(&mut current.document);
                 current
                     .document
@@ -1676,6 +1725,16 @@ impl Wrapper {
                         json!({"outcome": outcome, "subtype": subtype, "usage": usage,
                                "cost_usd": cost_usd, "duration_ms": duration_ms.or(wall)}),
                     )?;
+                    // #2590: count this boundary for the fairness rule.
+                    self.boundary += 1;
+                    if self.turn_had_normal {
+                        self.urgent_only_boundaries = 0;
+                    } else if !self.normal_seen_at.is_empty() {
+                        self.urgent_only_boundaries += 1;
+                    } else {
+                        self.urgent_only_boundaries = 0;
+                    }
+                    self.turn_had_normal = false;
                     self.busy = false;
                     self.interrupt_requested = false;
                     self.turn_causation = None;
@@ -3274,6 +3333,10 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         pin_pending: false,
         pin_hook_failed: false,
         pin_last_attempt: Instant::now(),
+        boundary: 0,
+        turn_had_normal: false,
+        urgent_only_boundaries: 0,
+        normal_seen_at: HashMap::new(),
         config,
     };
     let settings_digest = settings_digest(&wrapper.config.arguments);
