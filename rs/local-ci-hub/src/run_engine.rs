@@ -190,8 +190,12 @@ fn free_bytes(path: &Path) -> u64 {
 /// per-run collection in its own directory, never beside the
 /// fixed admission lock at the root).
 struct Layout {
-    // Canonical anchor every layout path was derived from.
-    _state_dir: PathBuf,
+    // Canonical anchor every layout path was derived from, and
+    // the root retirement containment is judged against: it is
+    // captured once by Layout::validated, never re-derived by
+    // canonicalizing a layout path at retire time (a swapped
+    // symlink would resolve both sides of that comparison).
+    state_dir: PathBuf,
     runs: PathBuf,
     engine: PathBuf,
     checkouts: PathBuf,
@@ -203,7 +207,7 @@ struct Layout {
 impl Layout {
     fn for_state_dir(state_dir: &Path) -> Layout {
         Layout {
-            _state_dir: state_dir.to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
             runs: state_dir.join("runs"),
             engine: state_dir.join("runs-engine"),
             checkouts: state_dir.join("run-checkouts"),
@@ -395,7 +399,7 @@ fn lock_held(path: &Path) -> bool {
     options
         .read(true)
         .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW);
     let Ok(file) = options.open(path) else {
         return false;
     };
@@ -422,6 +426,21 @@ fn is_terminal(state: RunState) -> bool {
             | RunState::Stopped
             | RunState::Stale
     )
+}
+
+/// Open a lock file without following a final symlink: a
+/// planted symlink at a lock path must fail closed instead of
+/// locking (or being locked as) some other file.
+fn open_lock_file(path: &Path, create: bool) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.open(path)
 }
 
 /// Engine-private directory belonging to a handles directory:
@@ -457,19 +476,57 @@ pub struct LivenessProbe {
     _admission: Option<File>,
 }
 
+fn state_dir_for_runs_dir(runs_dir: &Path) -> &Path {
+    if runs_dir.file_name().and_then(|name| name.to_str()) == Some("runs") {
+        runs_dir.parent().unwrap_or(runs_dir)
+    } else {
+        runs_dir
+    }
+}
+
+/// Whether a cleanup-pending run is debt an operator must
+/// resolve rather than ordinary admission debt: its verdict is
+/// unknown (row-appending) or its checkout is a kept gitless /
+/// unknown-kind leftover. Kept kinds are reported separately
+/// (list/status `needs_operator`) and do NOT count toward
+/// `cleanup_pending_max`, so enough of them can never refuse
+/// every admission forever; `run sweep --resolve` is the
+/// operator path for the unknown-verdict kind.
+fn kept_needs_operator(layout: &Layout, handle: &RunHandle) -> bool {
+    if handle.cleanup != CleanupState::Pending {
+        return false;
+    }
+    let Some(sidecar) = read_sidecar(layout, &handle.run_id) else {
+        return false;
+    };
+    if sidecar.get("phase").and_then(|p| p.as_str()) == Some("row-appending") {
+        return true;
+    }
+    matches!(
+        sidecar
+            .get("sweep")
+            .and_then(|s| s.get("kept_reason"))
+            .and_then(|r| r.as_str()),
+        Some("checkout-gitless-leftover" | "checkout-kind-unknown" | "row-append-unknown")
+    )
+}
+
+/// Whether `run list`/`run status` should flag this handle as
+/// kept-needs-operator (see [`kept_needs_operator`]).
+pub fn needs_operator(runs_dir: &Path, handle: &RunHandle) -> bool {
+    if !valid_run_id(&handle.run_id) || handle.cleanup != CleanupState::Pending {
+        return false;
+    }
+    let layout = Layout::for_state_dir(state_dir_for_runs_dir(runs_dir));
+    kept_needs_operator(&layout, handle)
+}
+
 /// Lock the admission file beside a handles directory, when it
 /// already exists, for a consistent liveness snapshot. A
 /// missing lock file is not created: listing stays read-only.
 pub fn lock_liveness_probe(runs_dir: &Path) -> LivenessProbe {
-    let state_dir = if runs_dir.file_name().and_then(|name| name.to_str()) == Some("runs") {
-        runs_dir.parent().unwrap_or(runs_dir)
-    } else {
-        runs_dir
-    };
-    let admission = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(state_dir.join("admission.lock"))
+    let state_dir = state_dir_for_runs_dir(runs_dir);
+    let admission = open_lock_file(&state_dir.join("admission.lock"), false)
         .ok()
         .and_then(|file| file.lock_exclusive().ok().map(|()| file));
     LivenessProbe {
@@ -534,7 +591,7 @@ fn count_runs(layout: &Layout, exclude_run_id: Option<&str>) -> (u32, u32) {
         if exclude_run_id == Some(handle.run_id.as_str()) {
             continue;
         }
-        if handle.cleanup == CleanupState::Pending {
+        if handle.cleanup == CleanupState::Pending && !kept_needs_operator(layout, &handle) {
             pending += 1;
         }
         let non_terminal = matches!(
@@ -1165,6 +1222,7 @@ fn retire_journaled_checkout(
     layout: &Layout,
     handle: &RunHandle,
     sidecar: Option<&serde_json::Value>,
+    configured_source: &Path,
     dry_run: bool,
 ) -> RetireOutcome {
     if !valid_run_id(&handle.run_id) {
@@ -1177,10 +1235,17 @@ fn retire_journaled_checkout(
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return RetireOutcome::Kept("checkout-not-a-directory".to_owned());
     }
-    let (Ok(root), Ok(actual)) = (layout.checkouts.canonicalize(), checkout.canonicalize()) else {
+    // Containment is judged against the canonical state root
+    // captured when the layout was validated, never by
+    // canonicalizing layout.checkouts again here: if
+    // run-checkouts were swapped for a symlink since, a fresh
+    // canonicalize would resolve both sides through it and
+    // "prove" containment of a tree outside the state root.
+    let expected = layout.state_dir.join("run-checkouts").join(&handle.run_id);
+    let Ok(actual) = checkout.canonicalize() else {
         return RetireOutcome::Kept("checkout-path-unproven".to_owned());
     };
-    if actual != root.join(&handle.run_id) {
+    if actual != expected {
         return RetireOutcome::Kept("checkout-path-mismatch".to_owned());
     }
     let kind = sidecar
@@ -1209,7 +1274,17 @@ fn retire_journaled_checkout(
             }
         }
     }
-    let source = sidecar
+    // The repository git worktree remove runs from is the
+    // CONFIGURED source, never a value taken from the sidecar
+    // or derived from the checkout's own .git file: a buggy or
+    // planted sidecar naming another repository must not get
+    // sweep to remove a worktree there. Any derived source is
+    // only a cross-check and must agree with the configured
+    // one, both canonicalized.
+    let Ok(configured) = configured_source.canonicalize() else {
+        return RetireOutcome::Kept("checkout-source-unknown".to_owned());
+    };
+    let derived = sidecar
         .and_then(|s| s.get("materialization"))
         .and_then(|m| m.get("source_repo"))
         .and_then(|v| v.as_str())
@@ -1226,6 +1301,13 @@ fn retire_journaled_checkout(
             (common.file_name().and_then(|n| n.to_str()) == Some(".git"))
                 .then(|| common.parent().map(Path::to_path_buf))?
         });
+    if let Some(derived) = &derived {
+        match derived.canonicalize() {
+            Ok(canonical) if canonical == configured => {}
+            _ => return RetireOutcome::Kept("checkout-source-mismatch".to_owned()),
+        }
+    }
+    let source = Some(configured);
     // A gitless leftover is what an interrupted `worktree
     // remove` leaves behind: no .git entry at all, or a .git
     // file whose admin dir (or its backlink) is already gone.
@@ -1374,21 +1456,54 @@ fn find_appended_row(
             let Ok(file) = open_regular_file(&path) else {
                 continue;
             };
-            let reader = std::io::BufReader::new(file);
-            for line in std::io::BufRead::lines(reader) {
-                let Ok(line) = line else { continue };
-                let line = line.as_str();
+            // Cap both axes: a planted or corrupt shard must
+            // not make the search allocate without bound, and a
+            // read error ends this file's search (never loops).
+            const MAX_SEARCH_FILE_BYTES: u64 = 256 * 1024 * 1024;
+            const MAX_SEARCH_LINE_BYTES: u64 = 16 * 1024 * 1024;
+            if file
+                .metadata()
+                .map(|meta| meta.len() > MAX_SEARCH_FILE_BYTES)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let mut reader = std::io::BufReader::new(file);
+            loop {
+                use std::io::{BufRead, Read};
+                let mut raw = Vec::new();
+                match reader
+                    .by_ref()
+                    .take(MAX_SEARCH_LINE_BYTES + 1)
+                    .read_until(b'\n', &mut raw)
+                {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                if raw.len() as u64 > MAX_SEARCH_LINE_BYTES {
+                    continue;
+                }
+                let Ok(line) = std::str::from_utf8(&raw) else {
+                    continue;
+                };
+                let line = line.trim_end();
                 let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
                     continue;
                 };
+                // A recorded event id is authoritative: the
+                // run-id fallback (which another host's row in a
+                // shared ledger could also match) applies only
+                // when no event id was journaled.
                 let by_event = event_id.is_some()
                     && value.get("event_id").and_then(|v| v.as_str()) == event_id;
-                let by_run = value.get("run_id").and_then(|v| v.as_str()) == Some(run_id)
-                    || value
-                        .get("legacy_row")
-                        .and_then(|row| row.get("run_id"))
-                        .and_then(|v| v.as_str())
-                        == Some(run_id);
+                let by_run = event_id.is_none()
+                    && (value.get("run_id").and_then(|v| v.as_str()) == Some(run_id)
+                        || value
+                            .get("legacy_row")
+                            .and_then(|row| row.get("run_id"))
+                            .and_then(|v| v.as_str())
+                            == Some(run_id));
                 if by_event || by_run {
                     return true;
                 }
@@ -1422,6 +1537,7 @@ fn prune_lock_files(layout: &Layout, run_id: &str) {
 pub fn sweep(
     project: &ProjectConfig,
     spool_dir: &Path,
+    source_repo: &Path,
     dry_run: bool,
 ) -> Result<SweepReport, String> {
     let mut report = SweepReport {
@@ -1436,12 +1552,7 @@ pub fn sweep(
         if dry_run && !layout.admission_lock.exists() {
             return Ok(None);
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(!dry_run)
-            .truncate(false)
-            .open(&layout.admission_lock)
+        let file = open_lock_file(&layout.admission_lock, !dry_run)
             .map_err(|e| format!("admission lock: {e}"))?;
         file.lock_exclusive()
             .map_err(|e| format!("admission lock: {e}"))?;
@@ -1592,13 +1703,7 @@ pub fn sweep(
             let claim = if dry_run {
                 None
             } else {
-                let file = match OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(claim_lock_path(&layout.engine, &run_id))
-                {
+                let file = match open_lock_file(&claim_lock_path(&layout.engine, &run_id), true) {
                     Ok(file) => file,
                     Err(_) => {
                         report.kept_pending += 1;
@@ -1677,6 +1782,7 @@ pub fn sweep(
             &layout,
             &item.handle,
             item.sidecar.as_ref(),
+            source_repo,
             dry_run,
         ));
     }
@@ -1765,6 +1871,7 @@ pub fn sweep(
                 report.retired += 1;
             }
             let mut counted_kept = false;
+            let kept_reason_text = kept_reason.clone();
             if let Some(why) = kept_reason {
                 report.kept_pending += 1;
                 counted_kept = true;
@@ -1854,13 +1961,17 @@ pub fn sweep(
                     "run_id": run_id.as_str(),
                 })
             });
-            let _ = set_sidecar_field(
-                &layout,
-                &run_id,
-                &mut sidecar,
-                "sweep",
-                serde_json::json!({"action": action, "reason": reason, "at": now_rfc3339()}),
-            );
+            let mut sweep_note = serde_json::json!({
+                "action": action,
+                "reason": reason,
+                "at": now_rfc3339(),
+            });
+            if let Some(why) = &kept_reason_text {
+                if let serde_json::Value::Object(fields) = &mut sweep_note {
+                    fields.insert("kept_reason".to_owned(), serde_json::json!(why));
+                }
+            }
+            let _ = set_sidecar_field(&layout, &run_id, &mut sidecar, "sweep", sweep_note);
             if cleanup == CleanupState::Done {
                 // Our claim lock is still held (its File drops
                 // with the work item); unlinking the paths now
@@ -1870,6 +1981,145 @@ pub fn sweep(
         }
     }
     Ok(report)
+}
+
+/// Operator resolution for one `row-append-unknown` run. The
+/// spool and ledger are searched first: a row that surfaces is
+/// preserved exactly as sweep would. Only when no row is found
+/// does the operator's assertion terminalize the run as
+/// could-not-run, reason `operator-resolved-row-unknown`; a
+/// present checkout must be explicitly discarded
+/// (`discard_checkout`), and retirement still has to pass the
+/// same identity proofs as sweep. This is the documented way
+/// out of kept-pending for verdicts no evidence will ever
+/// settle — there is deliberately no silent timeout.
+pub fn resolve_row_append_unknown(
+    project: &ProjectConfig,
+    spool_dir: &Path,
+    source_repo: &Path,
+    run_id: &str,
+    discard_checkout: bool,
+) -> Result<SweepEntry, String> {
+    if !valid_run_id(run_id) {
+        return Err(format!("invalid run id {run_id:?}"));
+    }
+    if !project.state_dir.exists() {
+        return Err(format!("no such run {run_id}"));
+    }
+    let layout = Layout::validated(&project.state_dir, true)?;
+    let admission_file =
+        open_lock_file(&layout.admission_lock, true).map_err(|e| format!("admission lock: {e}"))?;
+    admission_file
+        .lock_exclusive()
+        .map_err(|e| format!("admission lock: {e}"))?;
+    let handle_text = read_regular_file_to_string(
+        &layout.runs.join(format!("{run_id}.json")),
+        MAX_STATE_JSON_BYTES,
+    )
+    .map_err(|_| format!("no such run {run_id}"))?;
+    let mut handle: RunHandle =
+        serde_json::from_str(&handle_text).map_err(|e| format!("run {run_id} handle: {e}"))?;
+    if handle.run_id != run_id {
+        return Err(format!("run {run_id} handle names a different run"));
+    }
+    if is_terminal(handle.state) {
+        return Err(format!("run {run_id} is already terminal"));
+    }
+    let sidecar_path = layout.engine.join(format!("{run_id}.json"));
+    let mut sidecar = read_sidecar(&layout, run_id)
+        .ok_or_else(|| format!("run {run_id} has no readable sidecar"))?;
+    if sidecar.get("phase").and_then(|p| p.as_str()) != Some("row-appending") {
+        return Err(format!("run {run_id} is not a row-append-unknown run"));
+    }
+    if ownership_lock_held(&layout, run_id) {
+        return Err(format!("run {run_id} is live or claimed"));
+    }
+    // Claim the run for the whole resolve, like sweep phase A.
+    let claim_file = open_lock_file(&claim_lock_path(&layout.engine, run_id), true)
+        .map_err(|e| format!("run claim lock: {e}"))?;
+    if claim_file.try_lock_exclusive().is_err() {
+        return Err(format!("run {run_id} is live or claimed"));
+    }
+    let checkout = layout.checkouts.join(run_id);
+    let found = find_appended_row(spool_dir, &project.ledger_dir, Some(&sidecar), run_id);
+    let retire = if found || discard_checkout || !checkout.exists() {
+        Some(retire_journaled_checkout(
+            &layout,
+            &handle,
+            Some(&sidecar),
+            source_repo,
+            false,
+        ))
+    } else {
+        return Err(format!(
+            "run {run_id}: row-append-unknown with a present checkout; \
+             pass --discard-checkout to retire it, or publish the spooled row and rerun sweep"
+        ));
+    };
+    let (cleanup, kept) = match retire.expect("retire decision") {
+        RetireOutcome::Retired | RetireOutcome::Absent => (CleanupState::Done, None),
+        RetireOutcome::Kept(why) => (CleanupState::Pending, Some(why)),
+    };
+    let (state, action, reason) = if found {
+        let passed = sidecar
+            .get("passed")
+            .and_then(|p| p.as_bool())
+            .unwrap_or_else(|| {
+                sidecar.get("validator_exit_code").and_then(|v| v.as_i64()) == Some(0)
+            });
+        handle.outcome = Some(if passed { "pass" } else { "fail" }.to_owned());
+        handle.exit_code = sidecar
+            .get("validator_exit_code")
+            .and_then(|v| v.as_i64())
+            .or(Some(if passed { 0 } else { 1 }));
+        (
+            if passed {
+                RunState::Passed
+            } else {
+                RunState::Failed
+            },
+            "preserved-row-appended",
+            "resolved-after-row-found",
+        )
+    } else {
+        handle.outcome = Some("no_result".to_owned());
+        handle.exit_code = Some(75);
+        (
+            RunState::CouldNotRun,
+            "operator-resolved",
+            "operator-resolved-row-unknown",
+        )
+    };
+    handle.state = state;
+    handle.cleanup = cleanup;
+    write_handle(&layout, &handle)?;
+    let _ = set_sidecar_field(
+        &layout,
+        run_id,
+        &mut sidecar,
+        "phase",
+        if found {
+            serde_json::json!("row-appended")
+        } else {
+            serde_json::json!("operator-resolved")
+        },
+    );
+    let _ = set_sidecar_field(
+        &layout,
+        run_id,
+        &mut sidecar,
+        "sweep",
+        serde_json::json!({"action": action, "reason": reason, "at": now_rfc3339()}),
+    );
+    if cleanup == CleanupState::Done {
+        prune_lock_files(&layout, run_id);
+    }
+    let _ = sidecar_path;
+    Ok(SweepEntry {
+        run_id: run_id.to_owned(),
+        action: action.to_owned(),
+        reason: kept.unwrap_or_else(|| reason.to_owned()),
+    })
 }
 
 /// Terminal handle write + report for the no-row outcomes
@@ -1997,13 +2247,8 @@ pub fn execute(
     // (the event_id is this host's namespaced run id, so reuse
     // here would also poison the ledger read path with two
     // bodies under one id).
-    let admission_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&layout.admission_lock)
-        .map_err(|e| format!("admission lock: {e}"))?;
+    let admission_file =
+        open_lock_file(&layout.admission_lock, true).map_err(|e| format!("admission lock: {e}"))?;
     admission_file
         .lock_exclusive()
         .map_err(|e| format!("admission lock: {e}"))?;
@@ -2017,12 +2262,7 @@ pub fn execute(
     // lock as live ownership, so the fetch/admission window
     // between the Admitted handle and the life lock can never be
     // reconciled as an orphan under a live start.
-    let claim_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(claim_lock_path(&layout.engine, &run_id))
+    let claim_file = open_lock_file(&claim_lock_path(&layout.engine, &run_id), true)
         .map_err(|e| format!("run claim lock: {e}"))?;
     if claim_file.try_lock_exclusive().is_err() {
         return Err(format!("run id {run_id} is already used"));
@@ -2210,13 +2450,7 @@ pub fn execute(
     // The life lock marks this supervisor as the run's owner for
     // admission counting; held until the terminal handle lands.
     // From the journal on, failures are could-not-run, not usage.
-    let life_file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(life_lock_path(&layout.engine, &run_id))
-    {
+    let life_file = match open_lock_file(&life_lock_path(&layout.engine, &run_id), true) {
         Ok(file) => file,
         Err(_) => {
             return no_row_finish(
@@ -2913,6 +3147,22 @@ mod tests {
     }
 
     #[test]
+    fn regular_file_reads_refuse_a_fifo_without_hanging() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/test-tmp");
+        std::fs::create_dir_all(&dir).expect("test tmp dir");
+        let fifo = dir.join(format!("guard-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_file(&fifo);
+        let made = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        assert!(read_regular_file_to_string(&fifo, 1024).is_err());
+        assert!(!lock_held(&fifo));
+        let _ = std::fs::remove_file(&fifo);
+    }
+
+    #[test]
     fn bracket_depth_ignores_strings() {
         assert_eq!(json_bracket_depth(r#"{"a": ["[[[", {"b": 1}]}"#), 3);
         assert_eq!(json_bracket_depth("[[[[x"), 4);
@@ -3002,7 +3252,7 @@ mod tests {
         ));
         std::fs::write(&blocker, "not a dir\n").expect("blocker file");
         let layout = Layout {
-            _state_dir: blocker.clone(),
+            state_dir: blocker.clone(),
             runs: blocker.join("runs"),
             engine: blocker.join("runs-engine"),
             checkouts: blocker.join("run-checkouts"),

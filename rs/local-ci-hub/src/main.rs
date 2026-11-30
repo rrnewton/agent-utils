@@ -339,6 +339,21 @@ enum RunAction {
         /// Report what would happen, writing nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Repository worktree removal runs from; a journaled
+        /// checkout whose derived source differs is kept, never
+        /// removed (default: the project root).
+        #[arg(long)]
+        source_repo: Option<PathBuf>,
+        /// Terminally resolve one row-append-unknown run: after
+        /// re-checking the spool/ledger for its row, write
+        /// could-not-run (operator assertion that no row will
+        /// surface). Independent of a full sweep pass.
+        #[arg(long)]
+        resolve: Option<String>,
+        /// With --resolve: also retire the journaled checkout.
+        /// Without it, a present checkout refuses the resolve.
+        #[arg(long)]
+        discard_checkout: bool,
     },
 }
 
@@ -738,7 +753,12 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             no_fetch,
         } => run_start(cli, commit, *wait, run_id, cell, source_repo, *no_fetch),
         RunAction::VerifyFloor { file, source_repo } => run_verify_floor(file, source_repo),
-        RunAction::Sweep { dry_run } => run_sweep(cli, *dry_run),
+        RunAction::Sweep {
+            dry_run,
+            source_repo,
+            resolve,
+            discard_checkout,
+        } => run_sweep(cli, *dry_run, source_repo, resolve, *discard_checkout),
         RunAction::List { .. } | RunAction::Status { .. } => {}
     }
     let explicit = match action {
@@ -780,6 +800,8 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             } else {
                 "invalid"
             },
+            "needs_operator": Path::new(file).file_stem().and_then(|n| n.to_str()) == Some(handle.run_id.as_str())
+                && local_ci_hub::run_engine::needs_operator(&runs_dir, handle),
         }),
         RunEntry::Unreadable { file, error } => serde_json::json!({
             "file": file,
@@ -800,8 +822,8 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
             } else {
                 for entry in &entries {
                     match entry {
-                        RunEntry::Handle { handle, .. } => println!(
-                            "{} state={} commit={} cell={} started={} outcome={} exit={} cleanup={} liveness={}",
+                        RunEntry::Handle { file, handle } => println!(
+                            "{} state={} commit={} cell={} started={} outcome={} exit={} cleanup={} liveness={} needs-operator={}",
                             handle.run_id,
                             serde_json::to_value(handle.state)
                                 .ok()
@@ -816,7 +838,16 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                                 .ok()
                                 .and_then(|v| v.as_str().map(str::to_owned))
                                 .unwrap_or_default(),
-                            local_ci_hub::run_engine::liveness(&runs_dir, handle, &probe),
+                            if Path::new(file).file_stem().and_then(|n| n.to_str())
+                                == Some(handle.run_id.as_str())
+                            {
+                                local_ci_hub::run_engine::liveness(&runs_dir, handle, &probe)
+                            } else {
+                                "invalid"
+                            },
+                            Path::new(file).file_stem().and_then(|n| n.to_str())
+                                == Some(handle.run_id.as_str())
+                                && local_ci_hub::run_engine::needs_operator(&runs_dir, handle),
                         ),
                         RunEntry::Unreadable { file, error } => {
                             println!("UNREADABLE {file}: {error}")
@@ -883,7 +914,7 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                         );
                     } else if let RunEntry::Handle { file, handle } = entry {
                         println!(
-                            "{} state={} commit={} cell={} started={} outcome={} exit={} cleanup={} host-limits={} file={} liveness={}",
+                            "{} state={} commit={} cell={} started={} outcome={} exit={} cleanup={} host-limits={} file={} liveness={} needs-operator={}",
                             handle.run_id,
                             serde_json::to_value(handle.state)
                                 .ok()
@@ -900,7 +931,16 @@ fn run_run(cli: &Cli, action: &RunAction) -> ! {
                                 .unwrap_or_default(),
                             handle.host_limits_path.as_deref().unwrap_or("-"),
                             file,
-                            local_ci_hub::run_engine::liveness(&runs_dir, handle, &probe),
+                            if Path::new(file).file_stem().and_then(|n| n.to_str())
+                                == Some(handle.run_id.as_str())
+                            {
+                                local_ci_hub::run_engine::liveness(&runs_dir, handle, &probe)
+                            } else {
+                                "invalid"
+                            },
+                            Path::new(file).file_stem().and_then(|n| n.to_str())
+                                == Some(handle.run_id.as_str())
+                                && local_ci_hub::run_engine::needs_operator(&runs_dir, handle),
                         );
                         for entry in &entries {
                             if let RunEntry::Unreadable { file, error } = entry {
@@ -1634,11 +1674,23 @@ fn run_start(
 
 /// `run sweep`: terminalize orphans and retire journaled
 /// checkout debt (see [`local_ci_hub::run_engine::sweep`]).
-fn run_sweep(cli: &Cli, dry_run: bool) -> ! {
+fn run_sweep(
+    cli: &Cli,
+    dry_run: bool,
+    source_repo: &Option<PathBuf>,
+    resolve: &Option<String>,
+    discard_checkout: bool,
+) -> ! {
     let fail = |error: String| -> ! {
         eprintln!("local-ci-hub: {error}");
         std::process::exit(2);
     };
+    if discard_checkout && resolve.is_none() {
+        fail("--discard-checkout requires --resolve".to_owned());
+    }
+    if dry_run && resolve.is_some() {
+        fail("--resolve writes a verdict and cannot be combined with --dry-run".to_owned());
+    }
     let (deployment, project) = match load_configs(cli) {
         Ok(pair) => pair,
         Err(error) => fail(error),
@@ -1649,7 +1701,33 @@ fn run_sweep(cli: &Cli, dry_run: bool) -> ! {
         .clone()
         .map(PathBuf::from)
         .unwrap_or_else(|| project.state_dir.join("spool"));
-    match local_ci_hub::run_engine::sweep(&project, &spool_dir, dry_run) {
+    let source_repo = source_repo.clone().unwrap_or_else(|| project.root.clone());
+    if let Some(run_id) = resolve {
+        match local_ci_hub::run_engine::resolve_row_append_unknown(
+            &project,
+            &spool_dir,
+            &source_repo,
+            run_id,
+            discard_checkout,
+        ) {
+            Ok(entry) => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"schema_version": 1, "resolved": entry})
+                    );
+                } else {
+                    println!(
+                        "{} sweep={} reason={}",
+                        entry.run_id, entry.action, entry.reason
+                    );
+                }
+                std::process::exit(0);
+            }
+            Err(error) => fail(error),
+        }
+    }
+    match local_ci_hub::run_engine::sweep(&project, &spool_dir, &source_repo, dry_run) {
         Ok(report) => {
             if cli.json {
                 println!(

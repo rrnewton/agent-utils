@@ -83,6 +83,13 @@ case "$TOY_MODE" in
     echo $! > "$TOY_GPID"
     sleep 60
     exit 0 ;;
+  breaksidecar)
+    state=$(dirname "$(dirname "$LOCAL_CI_HUB_RESULT_FILE")")
+    id=$(basename "$LOCAL_CI_HUB_RESULT_FILE" .result.json)
+    rm -f "$state/runs-engine/$id.json"
+    mkdir "$state/runs-engine/$id.json"
+    printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
+    exit 0 ;;
   noresult)
     exit 0 ;;
   selfkill)
@@ -966,7 +973,17 @@ fn sweep_reconciles_crash_fixtures_and_is_idempotent() {
 
     // Dry run writes nothing.
     let before = handle_text(&fx, "run-orphan-admitted");
-    let out = hub(&fx, "pass", &["run", "sweep", "--dry-run"]);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--dry-run",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(
         stdout(&out).contains("would-terminalized-orphan"),
@@ -980,7 +997,16 @@ fn sweep_reconciles_crash_fixtures_and_is_idempotent() {
         .exists());
 
     // The real pass.
-    let out = hub(&fx, "pass", &["run", "sweep"]);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(handle_text(&fx, "run-orphan-admitted").contains("\"could-not-run\""));
     assert!(handle_text(&fx, "run-orphan-materializing").contains("\"could-not-run\""));
@@ -1017,7 +1043,16 @@ fn sweep_reconciles_crash_fixtures_and_is_idempotent() {
     }
 
     // Idempotent: a second pass terminalizes nothing new.
-    let out = hub(&fx, "pass", &["run", "sweep"]);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(stdout(&out).contains("terminalized=0"), "{}", stdout(&out));
     drop(life);
@@ -1037,7 +1072,12 @@ fn sweep_concurrent_with_itself_terminalizes_once() {
             .arg(&fx.config)
             .arg("--repo")
             .arg(&fx.ledger)
-            .args(["run", "sweep"])
+            .args([
+                "run",
+                "sweep",
+                "--source-repo",
+                fx.src.to_str().expect("utf8"),
+            ])
             .current_dir(&fx.src)
             .output()
             .expect("sweep runs")
@@ -1067,8 +1107,49 @@ fn sweep_concurrent_with_itself_terminalizes_once() {
     };
     assert_eq!(terminalized(&mine) + terminalized(&theirs), 1);
     assert!(handle_text(&fx, "run-orphan").contains("\"could-not-run\""));
-    let out = hub(&fx, "pass", &["run", "sweep"]);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
     assert!(stdout(&out).contains("terminalized=0"), "{}", stdout(&out));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn failed_row_appending_journal_appends_no_row() {
+    // The validator replaces its own sidecar with a directory
+    // mid-run, so the row-appending journal cannot be written:
+    // the engine must refuse to append (could-not-run, no row)
+    // rather than write a row sweep could later misjudge.
+    let fx = fixture("breaksidecar");
+    let out = hub(
+        &fx,
+        "breaksidecar",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-breaksidecar",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("sidecar-write-failed"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(handle_text(&fx, "run-breaksidecar").contains("\"could-not-run\""));
+    assert!(shard_lines(&fx).is_empty(), "no row was appended");
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 
@@ -1109,7 +1190,16 @@ fn sweep_refuses_hostile_dotdot_handle_and_retires_gitless_debt() {
     std::fs::create_dir_all(&gitless).expect("gitless checkout");
     std::fs::write(gitless.join("leftover.txt"), "debt\n").expect("leftover");
 
-    let out = hub(&fx, "pass", &["run", "sweep"]);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(stdout(&out).contains("run-id-invalid"), "{}", stdout(&out));
     assert!(fx.state.join("sentinel.txt").exists(), "state dir intact");
@@ -1161,7 +1251,16 @@ fn sweep_refuses_symlinked_run_checkouts_layout() {
     )
     .expect("sidecar");
 
-    let out = hub(&fx, "pass", &["run", "sweep"]);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
     assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
     assert!(
         home_like.join("work/keep.txt").exists(),
@@ -1201,7 +1300,16 @@ fn sweep_row_appending_preserves_found_and_keeps_unknown() {
     );
     make_checkout(&fx, "run-appending-unknown");
 
-    let out = hub(&fx, "pass", &["run", "sweep"]);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(
         stdout(&out).contains("row-append-unknown"),
@@ -1217,6 +1325,143 @@ fn sweep_row_appending_preserves_found_and_keeps_unknown() {
         .state
         .join("run-checkouts/run-appending-unknown")
         .exists());
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn sweep_resolve_unknown_requires_discard_and_spares_admission_budget() {
+    let fx = fixture("sweepresolve");
+    write_handle_file(&fx, "run-resolve-unknown", "recording", "pending");
+    write_sidecar_file(
+        &fx,
+        "run-resolve-unknown",
+        "row-appending",
+        ",\"passed\":true,\"validator_exit_code\":0,\"event_id\":\"evt-never@host\"",
+    );
+    make_checkout(&fx, "run-resolve-unknown");
+    // cleanup_pending_max = 0: ordinary pending debt would
+    // refuse every admission, but a kept-needs-operator run
+    // does not eat the budget, so a real start still admits.
+    write_config_full(&fx.config, &fx.ledger, &fx.state, 2, 0, 0, "main");
+    let config_text = std::fs::read_to_string(&fx.config).expect("config");
+    std::fs::write(
+        &fx.config,
+        config_text.replace(
+            "child_deadline_seconds = 0\n",
+            "child_deadline_seconds = 0\ncleanup_pending_max = 0\n",
+        ),
+    )
+    .expect("config with cleanup bound");
+    let src = fx.src.to_str().expect("utf8");
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--resolve",
+            "run-resolve-unknown",
+            "--source-repo",
+            src,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(handle_text(&fx, "run-resolve-unknown").contains("\"recording\""));
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-after-unknown",
+            "--source-repo",
+            src,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--resolve",
+            "run-resolve-unknown",
+            "--discard-checkout",
+            "--source-repo",
+            src,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("operator-resolved-row-unknown"),
+        "{}",
+        stdout(&out)
+    );
+    let resolved = handle_text(&fx, "run-resolve-unknown");
+    assert!(resolved.contains("\"could-not-run\""), "{resolved}");
+    assert!(resolved.contains("\"done\""), "{resolved}");
+    assert!(!fx.state.join("run-checkouts/run-resolve-unknown").exists());
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--resolve",
+            "run-resolve-unknown",
+            "--discard-checkout",
+            "--source-repo",
+            src,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "already terminal refuses");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn sweep_refuses_sidecar_source_other_than_configured() {
+    let fx = fixture("sweepsrc");
+    let other = fx.base.join("other");
+    std::fs::create_dir_all(&other).expect("other repo dir");
+    git(&other, &["init", "-q", "-b", "main", "."]);
+    std::fs::write(other.join("f.txt"), "other\n").expect("other file");
+    commit_all(&other, "other");
+    write_handle_file(&fx, "run-mismatch", "passed", "pending");
+    write_sidecar_file(&fx, "run-mismatch", "row-appended", "");
+    make_checkout(&fx, "run-mismatch");
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            other.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("checkout-source-mismatch"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(fx.state.join("run-checkouts/run-mismatch").exists());
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(!fx.state.join("run-checkouts/run-mismatch").exists());
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 
@@ -1255,7 +1500,16 @@ fn sweep_leaves_recorded_live_validator_and_real_start_alone() {
         ),
     );
     make_checkout(&fx, "run-validator-live");
-    let out = hub(&fx, "pass", &["run", "sweep"]);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(handle_text(&fx, "run-validator-live").contains("\"running\""));
     assert!(fx.state.join("run-checkouts/run-validator-live").exists());
@@ -1312,7 +1566,16 @@ fn sweep_leaves_recorded_live_validator_and_real_start_alone() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let out = hub(&fx, "pass", &["run", "sweep"]);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(handle_text(&fx, "run-real-live").contains("\"running\""));
     std::fs::write(&release, "go\n").expect("release file");
