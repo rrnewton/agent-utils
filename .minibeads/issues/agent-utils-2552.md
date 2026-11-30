@@ -1,6 +1,6 @@
 ---
 title: 'search-gap-press-moves-reader: pressing an "N unmatched messages" line moves the list, so what the reader looked at jumps by hundreds of pixels instead of the stretch opening in place'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: mu-gappress
@@ -56,3 +56,7 @@ Filed by cl-loading at coordb's request, 2026-11-29 ~5:05 AM ET. The number is c
 Related: `#2502`, `#439`, `#2426` (R4), `#2545` (scroll keeper reader attribution).
 
 Fixed by mu-gappress: a search gap's press now holds what stands just above the opened stretch through the scroll owner, and the `#2200` seam landing (`intoView` of the first opened row) no longer runs for a search gap (liaison 1262: the opened rows appear below the pressed line, in place, and the reader scrolls to them). Card and unpack gaps keep that landing as they are; they may want the same review later, but that is not in this change.
+
+## Resolution
+
+Landed on main as 7a7dee7b5 and live 2026-11-29 6:36 PM ET (deploy watch clean; the deployed binary carries the fix). A press on an unmatched line now holds what stands just above the opened stretch within 0.5 px on phone, desk and desk2, for lines above and below their row, checked by the new `search_gap_press_browser` walk (dag step `search-gap-press-browser`), which fails on the old page. Remaining, by design: `#2502` rebases onto this head and its walk asserts the seam-carried press; card and unpack gaps keep the seam landing and may want the same review later.
