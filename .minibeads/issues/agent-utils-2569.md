@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - hot-host
 created_at: 2026-11-29T12:30:00-05:00
-updated_at: 2026-11-29T16:07:00-05:00
+updated_at: 2026-11-29T22:46:00-05:00
 ---
 
 # Description
@@ -55,3 +55,15 @@ Landed, 2026-11-29:
   - Both walks passed 5 of 5 at CPUQuota 10% (load1 173-292) with no setup timeout.
 Still open: the short setup clocks in the other 61 test files of the inventory, adopted in their own commits (never mu-typingstays's walk files).
 
+
+## The remaining setup clocks, 2026-11-29 evening (cl-flaketriage)
+
+The rest of the walks' setup moves to conditions under the hang backstop, setup waits only, in four gates of about 34 files each. The inventory finds setup waits by what they wait for (the sign-in field, the Welcome and main screens, the view switch, FIRST_ROW, the documents list) and by where they are (right after a page load). Matching function names undercounted them.
+- The 3 s "is the Welcome shown?" probe, swallowed on a timeout, is replaced by `browser_waits.pass_welcome`. It races the two real outcomes (the Welcome or the main screen) under the backstop, so a load with no Welcome never sits. `sign_in`, `enter_main` (the token already kept) and `sign_in_if_asked` all use it.
+- Each batch has a before/after table: rc, wall time and setup time per walk, at CPUQuota 25% and unloaded. Setup time runs from a page's first load to its first scene action.
+
+Excluded, with why:
+- Walks other lanes are working on, or that sit in unlanded branches.
+- `autoscroll_follow_browser.py`: red on a clean base, at row 509 "resolved to hidden". It is not a gate step (read_start_follow imports it only for its fixture), so it is left for a separate fix.
+
+Listed rather than stretched: the 5 s view-switch probes inside retry loops.
