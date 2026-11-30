@@ -309,7 +309,7 @@ def walk(page: Page, base: str, touch: bool, name: str, blocks: list[str]) -> No
             page.click(selector)
 
     page.goto(base + "/?v=docs", wait_until="load")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     card = page.locator("#documents-list .doc-card", has_text=name)
     if touch:
         card.tap()
@@ -559,7 +559,7 @@ def walk(page: Page, base: str, touch: bool, name: str, blocks: list[str]) -> No
     act("#doc-back")
     wait_stopped(page)
     wait_unlit(page)
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     card = page.locator("#documents-list .doc-card", has_text=name)
     if touch:
         card.tap()
@@ -572,7 +572,7 @@ def walk(page: Page, base: str, touch: bool, name: str, blocks: list[str]) -> No
     check(page.evaluate("() => document.querySelectorAll('#doc-body [data-reading-block]').length") == 0,
           "a freshly opened document still carries the last read's light")
     act("#doc-back")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
 
 
 # The list document (`#1505`): a heading, an intro, a long bulleted list
@@ -622,7 +622,7 @@ def forget_synced_source(base: str) -> None:
 def walk_list(page: Page, base: str) -> None:
     """The list document by touch: lit == spoken through the list, tap-to-read."""
     page.goto(base + "/?v=docs", wait_until="load")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.locator("#documents-list .doc-card", has_text="list-doc").tap()
     page.wait_for_function(
         "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
@@ -706,7 +706,7 @@ def walk_list(page: Page, base: str) -> None:
           "the tapped list item is not the lit block")
     page.tap("#doc-back")
     wait_stopped(page)
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
 
 
 def write_build_stamp(folder: Path) -> None:
@@ -761,7 +761,7 @@ def screenshot_matrix(browser: Browser, base: str, out: Path) -> None:
 
     def open_document(page: Page) -> None:
         page.goto(base + "/?v=docs", wait_until="load")
-        page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+        page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
         page.locator("#documents-list .doc-card", has_text=name).first.click()
         page.wait_for_function(
             "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
@@ -770,7 +770,7 @@ def screenshot_matrix(browser: Browser, base: str, out: Path) -> None:
 
     def open_channel(page: Page) -> None:
         page.goto(base + "/", wait_until="load")
-        page.wait_for_selector("#view-switch", state="visible", timeout=20_000)
+        page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
         for _ in range(3):
             if not page.locator("#discord-channel").is_hidden():
                 break
@@ -780,7 +780,7 @@ def screenshot_matrix(browser: Browser, base: str, out: Path) -> None:
                 break
             except Exception:
                 continue
-        page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=20_000)
+        page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
 
     def press(page: Page, element_id: str) -> None:
         page.evaluate(f"() => document.getElementById('{element_id}').click()")

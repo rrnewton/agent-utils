@@ -111,7 +111,7 @@ def tap_visible_card(page: Page, has_touch: bool) -> None:
 
 def walk(page: Page, base: str, has_touch: bool, label: str) -> None:
     page.goto(base + "/?v=docs", wait_until="load")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     check(page.locator("#documents-list .doc-card").count() == DOCS, f"{label}: the list did not draw every row")
     page.wait_for_function(
         """() => {
@@ -134,7 +134,7 @@ def walk(page: Page, base: str, has_touch: bool, label: str) -> None:
     page.evaluate("() => { document.getElementById('scroll-area').scrollTop = 400; }")
     listing = delay_routes(page, r"/api/v1/documents\?")
     page.tap("#doc-back") if has_touch else page.click("#doc-back")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_function(
         """() => {
           const root = document.getElementById('scroll-area');
@@ -156,7 +156,7 @@ def walk(page: Page, base: str, has_touch: bool, label: str) -> None:
     page.evaluate("() => { document.getElementById('scroll-area').scrollTop = 500; }")
     listing = delay_routes(page, r"/api/v1/documents\?")
     page.tap("#doc-back") if has_touch else page.click("#doc-back")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.unroute(listing)
     page.wait_for_function(
         "(want) => document.getElementById('scroll-area').scrollTop === want",

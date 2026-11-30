@@ -142,7 +142,7 @@ def visible(box: dict[str, object]) -> bool:
 
 def open_reader(page: Page, touch: bool) -> None:
     card = page.locator("#documents-list .doc-card", has_text="control-doc")
-    card.wait_for(state="visible", timeout=20_000)
+    card.wait_for(state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     if touch:
         box = card.bounding_box()
         assert box is not None
@@ -345,7 +345,7 @@ def check_narrow_desktop(page: Page, mention_id: str) -> None:
 
 
 def check_phone(page: Page, mention_id: str) -> None:
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     state = bar_state(page)
     fetch = cast(dict[str, object], state["fetch"])
     check(fetch["display"] != "none" and not flag(fetch, "hidden"),
@@ -460,7 +460,7 @@ def main() -> int:
                     dpage.add_init_script(
                         f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)}); }} catch (e) {{}}")
                     dpage.goto(base + "/?v=docs", wait_until="load")
-                    dpage.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+                    dpage.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
                     return dctx, dpage
 
                 dctx, dpage = desk(1280)

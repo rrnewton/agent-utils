@@ -223,10 +223,10 @@ def traced_tap(page: Page, key: str, *, touch: bool, label: str, needle: str) ->
 
 
 def walk(page: Page, prefix: str, *, label: str, touch: bool, shots: Path | None, scheme: str) -> None:
-    page.wait_for_selector("#documents-list .doc-card", timeout=30_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_function(
         "() => document.querySelectorAll('#documents-list .doc-card').length >= 30",
-        timeout=30_000)
+        timeout=browser_waits.HANG_BACKSTOP_MS)
     flaky = doc_key(special(prefix, "flaky"))
     good = doc_key(special(prefix, "good"))
     broken = doc_key(special(prefix, "broken"))
@@ -372,7 +372,7 @@ def main() -> int:
                     # photograph a success tap on any still-unfetched card they find.
                     for label, width, height, touch in (("phone412", 412, 915, True), ("desktop", 1280, 800, False)):
                         page = open_page(width, height, touch=touch, scheme="dark")
-                        page.wait_for_selector("#documents-list .doc-card", timeout=30_000)
+                        page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
                         key = cast(str, page.evaluate(
                             """() => {
                               const card = document.querySelector('#documents-list .doc-card.doc-unfetched');

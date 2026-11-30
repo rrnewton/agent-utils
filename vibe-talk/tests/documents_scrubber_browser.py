@@ -538,7 +538,7 @@ def walk_geometry(page: Page) -> None:
 
     def reopen_and_read() -> None:
         page.reload(wait_until="load")
-        page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+        page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
         page.locator("#documents-list .doc-card", has_text="canary-cloud").first.click()
         page.wait_for_function(
             "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
@@ -759,7 +759,7 @@ def main() -> int:
                     page.add_init_script(harness.DEVICE_VOICE)
                     page.add_init_script(harness.MEDIA_PROBE)
                     page.goto(base + "/?v=docs", wait_until="load")
-                    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+                    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
                     return ctx, page
 
                 for width, height, touch, name, voice in (

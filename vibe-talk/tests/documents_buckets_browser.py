@@ -157,7 +157,7 @@ def main() -> int:
                 page.add_init_script(
                     f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)}); }} catch (e) {{}}")
                 page.goto(base + "/?v=docs", wait_until="load")
-                page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+                page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
                 check(page.locator("#documents-list .doc-card").count() == 4, "the list did not draw every row")
                 listing = page.locator("#documents-list").text_content() or ""
                 check("#1176" in listing, "the issue card names no number")

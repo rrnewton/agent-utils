@@ -84,10 +84,10 @@ def call(base: str, method: str, path: str, token: str, body: dict[str, object] 
 
 def check_list(page: Page, *, label: str, narrow: bool) -> None:
     """One meta line per card, mentions pop-up, one duplicate, chips docked."""
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_function(
         "() => document.querySelectorAll('#documents-list .doc-card').length >= 12",
-        timeout=20_000)
+        timeout=browser_waits.HANG_BACKSTOP_MS)
     facts = page.evaluate(
         """() => {
           const list = document.getElementById('documents-list');

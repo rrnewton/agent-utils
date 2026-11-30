@@ -175,7 +175,7 @@ class Walk:
             f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)});"
             " localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
         page.goto(instance.base + "/", wait_until="load")
-        page.wait_for_selector("#view-switch", state="visible", timeout=20_000)
+        page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
         for _ in range(3):
             if not page.locator("#discord-channel").is_hidden():
                 break

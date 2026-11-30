@@ -272,14 +272,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
 def open_all(reader: Reader) -> None:
     """Signed in, the channel in All."""
     page = reader.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
     page.wait_for_selector("#search-toggle", state="visible", timeout=int(STATE_S * 1000))
     # `#1781`: sign-in lands on the channel, open in All.
     reader.wait_for("() => document.querySelector(\"#discord-log > li[data-id='209']\")", "the channel did not open in All")

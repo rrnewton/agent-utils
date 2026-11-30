@@ -225,7 +225,7 @@ def walk(page: Page, base: str, has_touch: bool, label: str, shots: Path | None)
         page.screenshot(path=str(shots / f"keepplace-{label}-{name}.png"))
 
     page.goto(base + "/?v=docs", wait_until="load")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     check(page.locator("#documents-list .doc-card").count() == DOCS, f"{label}: the list did not draw every row")
     # A FRESH load lands at the bottom (the #2002 split: fresh = bottom).
     page.wait_for_function(
@@ -250,7 +250,7 @@ def walk(page: Page, base: str, has_touch: bool, label: str, shots: Path | None)
     # (A) No document open: toggle to the channel and back; the list returns.
     show_pane(page, "pane-discord", has_touch, label)
     show_pane(page, "pane-docs", has_touch, label)
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     check(page.evaluate("() => document.getElementById('docs-reader').hidden"),
           f"{label}: a list return opened the reader")
     wait_top_card(page, list_place, label, "the list return")
@@ -280,7 +280,7 @@ def walk(page: Page, base: str, has_touch: bool, label: str, shots: Path | None)
 
     # (C) Back from the document after the toggle: the list's own place.
     page.tap("#doc-back") if has_touch else page.click("#doc-back")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     wait_top_card(page, list_place, label, "Back after a toggle")
 
 

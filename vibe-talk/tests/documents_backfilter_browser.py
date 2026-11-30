@@ -133,10 +133,10 @@ def star(page: Page, name: str) -> None:
 
 def walk(page: Page, base: str, grow: object, label: str) -> None:
     page.goto(base + "/?v=docs", wait_until="load")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_function(
         f"() => document.querySelectorAll('#documents-list .doc-card').length === {DOCS}",
-        timeout=20_000)
+        timeout=browser_waits.HANG_BACKSTOP_MS)
 
     for name in STARRED:
         star(page, name)

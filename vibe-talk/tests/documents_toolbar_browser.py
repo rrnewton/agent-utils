@@ -191,10 +191,10 @@ def check_toolbar(page: Page, label: str) -> None:
 
 
 def walk(page: Page, label: str, shots: Path | None) -> None:
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_function(
         f"() => document.querySelectorAll('#documents-list .doc-card').length === {DOCS}",
-        timeout=20_000)
+        timeout=browser_waits.HANG_BACKSTOP_MS)
     for name in FETCHED:
         fetch_doc(page, name)
     for name in STARRED:
@@ -243,7 +243,7 @@ def functional_walk(page: Page, base: str, label: str) -> None:
     # and resets to the full list, while each document's own star and
     # fetched state — the state that has always persisted — remain.
     page.reload(wait_until="load")
-    page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     check(not pressed(page, "docs-downloaded-toggle"), f"{label}: Downloaded stayed on across a reload")
     wait_names(page, [f"doc-00{i}" for i in range(DOCS)], f"{label} reloaded full list")
     page.locator("#docs-downloaded-toggle").click()
@@ -335,7 +335,7 @@ def main() -> int:
                             timeout=20_000)
                         page.screenshot(path=str(shots / "documents-toolbar-reader-audio.png"))
                         page.locator("#doc-back").click()
-                        page.wait_for_selector("#documents-list .doc-card", timeout=20_000)
+                        page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
                     if folder_name == "dark-phone-412":
                         functional_walk(page, base, label)
                     ctx.close()
