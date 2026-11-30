@@ -12,6 +12,11 @@ writes them and checks the taps: a thread link drills into the thread, a
 message link highlights its message in Main, and the unknown reference is
 no link at all.
 
+`#2579 shortref-top-level-message-dead-link`: a `:email:` reference to a
+TOP-LEVEL message (no thread part, `✉️1846` below) is walked the same way:
+its tap highlights the message in Main and never navigates off the page.
+The dead placeholder address it used to carry is pinned in `src/render.rs`.
+
 Pass --screenshots DIR to keep a PNG of each step for review.
 """
 
@@ -64,11 +69,15 @@ class ShortRefApi(fixture.FakeApi):
             f'data-msg="{mark(CHAN, "201")}" data-shortref="email" '
             'title="Opens here" '
             'target="_blank" rel="noopener noreferrer nofollow">✉️1847</a> and '
+            f'<a href="?c={CHAN}&v=all&m=discord:{CHAN}:200" '
+            f'data-msg="{mark(CHAN, "200")}" data-shortref="email" '
+            'title="Opens here" '
+            'target="_blank" rel="noopener noreferrer nofollow">✉️1846</a> and '
             '<a href="https://tracker.example.invalid/issues/1565" '
             'target="_blank" rel="noopener noreferrer nofollow">:issue:1565</a> and '
             '<span class="shortref-unknown">🧵999</span></p>\n'
         )
-        citing = message(3, "see :thread:060 and :msg:1847 and :issue:1565 and :thread:999")
+        citing = message(3, "see :thread:060 and :msg:1847 and :email:1846 and :issue:1565 and :thread:999")
         citing["content_html"] = html
         self.messages = [
             message(0, "main channel announcement"),
@@ -237,6 +246,8 @@ def short_ref_walk(desk: Desk, api: ShortRefApi) -> None:
     found = page.evaluate("""() => {
       const thread = document.querySelector('a[data-shortref="thread"]');
       const email = document.querySelector('a[data-shortref="email"]');
+      const top = [...document.querySelectorAll('a[data-shortref="email"]')]
+        .find(a => a.textContent === '✉️1846');
       const unknown = document.querySelector('.shortref-unknown');
       const issue = [...document.querySelectorAll('a')].find(a => a.textContent === ':issue:1565');
       return {
@@ -244,6 +255,8 @@ def short_ref_walk(desk: Desk, api: ShortRefApi) -> None:
         threadTitle: thread ? thread.getAttribute('title') : null,
         email: email ? email.textContent : null,
         emailTitle: email ? email.getAttribute('title') : null,
+        top: top ? top.getAttribute('href') : null,
+        topMark: top ? top.getAttribute('data-msg') : null,
         unknown: unknown ? unknown.textContent : null,
         unknownIsLink: unknown ? unknown.tagName === 'A' : null,
         issue: issue ? issue.getAttribute('href') : null,
@@ -262,6 +275,12 @@ def short_ref_walk(desk: Desk, api: ShortRefApi) -> None:
     desk.check(found["issue"] == "https://tracker.example.invalid/issues/1565",
                f"the issue reference does not use the template: {found}")
     desk.check(found["overflow"] <= 0, f"the page overflows sideways: {found}")
+    # `#2579`: the top-level message link carries the in-app deep link and
+    # a message-only mark (empty thread part), never the placeholder host.
+    desk.check(found["top"] == f"?c={CHAN}&v=all&m=discord:{CHAN}:200",
+               f"the top-level message link is not the in-app deep link: {found}")
+    desk.check(found["topMark"] == mark(CHAN, "200"),
+               f"the top-level message link does not name its message alone: {found}")
 
     # A message link highlights its message where Main already shows it.
     page.click('a[data-shortref="email"]')
@@ -271,6 +290,26 @@ def short_ref_walk(desk: Desk, api: ShortRefApi) -> None:
     }""", "the message link did not highlight its message in Main")
     desk.settled()
     desk.shot("email-highlight")
+
+    # `#2579`: a top-level message link highlights its message in Main
+    # and the tap never navigates off the page.
+    home = page.url
+    page.click('a[data-shortref="email"]:has-text("✉️1846")')
+    desk.wait_for("""() => {
+      const row = document.querySelector('#discord-log > li[data-id="200"]');
+      return row && (row.querySelector('.linked-marker') || row.classList.contains('linked'));
+    }""", "the top-level message link did not highlight its message in Main")
+    # In-app jumps rewrite the deep-link query on this same page (one
+    # history entry each, `#543`); leaving would change the origin or
+    # carry the placeholder host.
+    landed = urlsplit(page.url)
+    desk.check(
+        (landed.scheme, landed.netloc, landed.path)
+        == (urlsplit(home).scheme, urlsplit(home).netloc, urlsplit(home).path)
+        and "shortrefs.invalid" not in page.url,
+        f"the top-level message link navigated away: {page.url} (from {home})")
+    desk.settled()
+    desk.shot("toplevel-highlight")
 
     # A thread link drills into the thread, root highlighted (#1889).
     page.click('a[data-shortref="thread"]')
