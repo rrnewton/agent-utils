@@ -1,9 +1,12 @@
 //! Idempotent resolution of the Herdr server/workspace/tab/pane chain.
 //!
 //! The on-disk cache is only an optimization.  Every cached ID is checked against live Herdr
-//! state, including the workspace and tab labels, before it can select a pane.  Cache updates use
-//! an inter-process advisory lock and a unique temporary-file rename so concurrent callers cannot
-//! tear the document or silently discard each other's entries.
+//! state, including the workspace and tab labels and the pane's liveness, before it can select
+//! a pane.  A pane left dead by a failed Herdr restore (listed, but restore-errored or answering
+//! `pane_not_found` to `process-info`) is replaced -- tab closed and re-created under the same
+//! label -- on either resolution path instead of being handed back on every run.  Cache updates
+//! use an inter-process advisory lock and a unique temporary-file rename so concurrent callers
+//! cannot tear the document or silently discard each other's entries.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -362,6 +365,7 @@ fn dead_pane_reason<A: HerdrApi + ?Sized>(client: &A, pane: &Pane) -> Option<&'s
 /// before a close), and the pane is re-listed and re-judged under it, so a pane another
 /// invocation just re-created is never closed. A close or re-create that fails is reported
 /// plainly (exit 69) with the state left as it is; there is no retry loop.
+#[allow(clippy::too_many_arguments)]
 fn replace_dead_pane<A: HerdrApi + ?Sized>(
     client: &A,
     config: &Config,
@@ -419,13 +423,15 @@ fn replace_dead_pane<A: HerdrApi + ?Sized>(
             quote(tab_id)
         ))
     })?;
-    let new_tab_id = client.create_tab(workspace_id, tab_label, cwd).map_err(|error| {
-        HerdrRunError::unavailable(format!(
-            "closed dead restored pane {} (tab {}) but cannot re-create its tab: {error}",
-            quote(&pane.pane_id),
-            quote(tab_id)
-        ))
-    })?;
+    let new_tab_id = client
+        .create_tab(workspace_id, tab_label, cwd)
+        .map_err(|error| {
+            HerdrRunError::unavailable(format!(
+                "closed dead restored pane {} (tab {}) but cannot re-create its tab: {error}",
+                quote(&pane.pane_id),
+                quote(tab_id)
+            ))
+        })?;
     created.push("tab".to_owned());
     output::diagnostic(&format!(
         "herdr-run: replaced dead restored pane {} (tab {tab_id}) in workspace {}: {reason}",
@@ -457,7 +463,16 @@ fn replace_if_dead<A: HerdrApi + ?Sized>(
     if dead_pane_reason(client, pane).is_none() {
         return Ok(tab_id.to_owned());
     }
-    replace_dead_pane(client, config, workspace_id, tab_id, pane, tab_label, cwd, created)
+    replace_dead_pane(
+        client,
+        config,
+        workspace_id,
+        tab_id,
+        pane,
+        tab_label,
+        cwd,
+        created,
+    )
 }
 
 fn cache_still_valid<A: HerdrApi + ?Sized>(

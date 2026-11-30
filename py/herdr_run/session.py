@@ -6,9 +6,15 @@ by LOOKING FOR IT (by label) before creating it, so two agents racing to bring u
 converge on at most one extra tab rather than a growing pile.
 
 The cache is a pure optimisation and is never trusted. Cached ids are re-validated against the live
-session (the pane still exists, and still belongs to a tab with the expected label) before use; any
-mismatch discards the cache and re-resolves from labels. A cache that could go stale and be believed
-would be a proxy for the real session state, which is precisely the failure mode to avoid.
+session (the pane still exists, still belongs to a tab with the expected label, and is alive) before
+use; any mismatch discards the cache and re-resolves from labels. A cache that could go stale and be
+believed would be a proxy for the real session state, which is precisely the failure mode to avoid.
+
+Alive matters because a failed Herdr restore leaves its pane listed but process-less: the listing
+carries a restore error, or ``process-info`` answers ``pane_not_found`` for a pane the listing still
+shows. On either resolution path such a pane in the command workspace is replaced -- its tab closed
+and re-created under the same label, under the resolution lock and the pane's own lock -- instead of
+being handed back on every run. Weaker evidence closes nothing.
 """
 
 from __future__ import annotations

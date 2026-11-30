@@ -420,6 +420,16 @@ account-global resolution lock covers lookup, creation, and cache publication, s
 first runs from different projects cannot create duplicate labels. Running the tool twice does the
 bring-up work once; running it against half-built state completes only the missing part.
 
+Re-validation also includes **liveness**. A pane left behind by a failed Herdr restore (its saved
+directory is gone) is still listed, but it has no process: the listing carries a restore error, or
+`pane process-info` answers `pane_not_found` while the listing still shows the pane. When either
+signal proves a pane in the command workspace dead -- on the cached path or when re-resolving from
+labels -- bring-up closes that tab and re-creates it under the same label, then proceeds; one line
+on stderr says the dead restored pane was replaced. Nothing is closed on weaker evidence: a live
+or busy pane, a pane in another workspace, and a control call that failed for an unrelated reason
+all leave the session untouched, and a failed close or re-create is reported plainly (exit 69)
+with the state left as it is.
+
 ### Why the server must start via `systemd-run`
 
 Panes are children of the Herdr **server**. If a confined process starts the server, every pane it
