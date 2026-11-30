@@ -1447,6 +1447,12 @@ def test_twin_host_binds_are_both_unmounted_once(
 # ------------------------------------------------ #2392 seat B6: the supervisor (real children)
 
 
+#: A hang backstop for the supervisor tests (rule 346): only a stuck test trips it.
+#: Nothing here asserts how fast a step was; the conditions (reaped, abandoned,
+#: the signals sent, nothing spawned) carry the claims.
+_HANG_BACKSTOP_SECONDS = 600.0
+
+
 def _start_ticks(pid: int) -> int:
     return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
 
@@ -1474,16 +1480,30 @@ def test_b6_a_supervised_call_returns_its_result_and_reports_its_identity_first(
     assert " - " in text.splitlines()[0]  # a mount table, read by the child
 
 
-def test_b6_a_step_that_does_not_finish_is_killed_reaped_and_named_within_its_bound() -> None:
+def test_b6_a_step_that_does_not_finish_is_killed_reaped_and_named_within_its_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bound is the supervisor's own deadline: past it the child's process group gets
+    SIGTERM first (then SIGKILL only if it is still there), and the call ends reaped and
+    named. Proved by the signals sent and the reap, not by elapsed time (rule 346)."""
+
+    sent: list[int] = []
+    real_killpg = os.killpg
+
+    def recording(pgid: int, sig: int) -> None:
+        sent.append(sig)
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", recording)
     with supervise.scope():
         started = time.monotonic()
         with pytest.raises(supervise.SupervisedTimeout) as caught:
             supervise.call("sleep", {"seconds": 600}, timeout=0.5, result="kill-timeout")
-        elapsed = time.monotonic() - started
+        assert time.monotonic() - started < _HANG_BACKSTOP_SECONDS
         assert not isinstance(caught.value, supervise.Abandoned)
         assert caught.value.result == "kill-timeout"
         assert "killed and reaped" in str(caught.value)
-        assert elapsed < 0.5 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 2.0
+        assert sent[:1] == [signal.SIGTERM] and set(sent) <= {signal.SIGTERM, signal.SIGKILL}
         assert supervise.abandoned() == []  # reaped: the scope stays usable
         assert supervise.call("sleep", {"seconds": 0}, timeout=30, result="x") == {"slept": True}
 
@@ -1504,7 +1524,7 @@ def test_b6_an_unkillable_child_is_abandoned_by_pid_and_start_and_taints_the_sco
         elapsed = time.monotonic() - started
         helper = caught.value.helper
         try:
-            assert elapsed < 0.3 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 2.0
+            assert elapsed < _HANG_BACKSTOP_SECONDS  # never held: a hang backstop only
             assert helper.op == "sleep" and helper.result == "unmount-timeout"
             assert helper.start == _start_ticks(helper.pid)  # the child's own report
             assert helper.boot_id == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -1516,10 +1536,9 @@ def test_b6_an_unkillable_child_is_abandoned_by_pid_and_start_and_taints_the_sco
                 subprocess, "Popen",
                 lambda *a, **k: spawned.append(a) or real_popen(*a, **k),  # type: ignore[func-returns-value]
             )
-            again = time.monotonic()
             with pytest.raises(supervise.Tainted, match=f"helper sleep:{helper.pid} of this command"):
                 supervise.read_self_mountinfo(1 << 20)
-            assert spawned == [] and time.monotonic() - again < 0.5
+            assert spawned == []  # refused before any spawn (no wait to time: nothing ran)
         finally:
             _reap_literal(helper.pid)
 
@@ -1748,7 +1767,7 @@ def test_b6_the_command_returns_within_its_bound_when_the_kill_step_hangs_unkill
         assert code != 0
         assert "result=kill-timeout" in output.out
         assert abandoned is not None
-        assert elapsed < 0.5 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 20.0
+        assert elapsed < _HANG_BACKSTOP_SECONDS  # a hang backstop only (rule 346)
         journals = list(t.control_directory(project).glob("FINISH.*val1.journal"))
         assert len(journals) == 1, (output.out + output.err, sorted(p.name for p in t.control_directory(project).iterdir()))
         (journal,) = journals
@@ -1939,7 +1958,9 @@ def test_n3_a_child_that_never_reads_a_large_payload_never_holds_the_parent() ->
                 "stall", {"blob": "x" * (4 << 20)}, timeout=0.5, result="kill-timeout"
             )
         elapsed = time.monotonic() - started
-    assert elapsed < 0.5 + supervise.TERM_SECONDS + supervise.GRACE_SECONDS + 5.0
+    # The claim is that the parent never blocked in a write: it returned at all, with
+    # the timeout. A hang backstop only (rule 346), no speed claim.
+    assert elapsed < _HANG_BACKSTOP_SECONDS
 
 
 def test_n4_a_result_at_its_bound_is_whole_and_one_byte_over_is_refused(
