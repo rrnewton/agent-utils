@@ -26,3 +26,13 @@ Judge only processes that could touch the slot (for example by the slot's filesy
 # Notes
 
 Filed by the coordinator from a consumer report; the owning lane refines this file as it works.
+
+**New evidence 11-30.** From a consuming validation setup's cleanup runs:
+each validation teardown held the shared wrkslots lock for about 6.4–7.0
+minutes in total, and other lanes' heartbeats were refused (lock busy)
+inside those windows. Of that, about 2.5–2.9 minutes was one removal
+attempt whose same-UID census never closed ("did not close: 8 rounds")
+and was refused; the checkout was retained. The lock files are empty
+flocks, so "census held the lock" is inferred from the event gaps and
+heartbeat refusals, not directly observed. (The cargo-home portion of the
+same teardowns is #2597 validate-cargo-home-same-user-teardown.)
