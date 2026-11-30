@@ -72615,7 +72615,11 @@ def _validate_subvolume_delete_first(
                 # reader keeps with its seal) and after the lock admission
                 # above; the same place for a recovered teardown.
                 try:
-                    _unit_proof_kill_step(record.slot, report)
+                    _unit_proof_kill_step(
+                        record.slot,
+                        report,
+                        other_validate_slots=_active_validate_slot_names(config),
+                    )
                 except unitproof.UnitProofError as kill_error:
                     raise Refusal(
                         f"{kill_error}; no delete-step unmount or deletion occurred and no "
@@ -78796,6 +78800,7 @@ def _unit_proof_kill_step(
     cgroup_root: Path = Path("/sys/fs/cgroup"),
     uid: int | None = None,
     unified: bool | None = None,
+    other_validate_slots: Sequence[str] = (),
 ) -> None:
     """Unit-proof step 1 for one slot: kill its slice, wait bounded for empty.
 
@@ -78803,11 +78808,24 @@ def _unit_proof_kill_step(
     ``validate-SLOT.slice``: the consumer's ``--slice`` adoption is the named
     dependency) or an already-empty one is recorded and the later steps
     still run; the proof is never skipped.  Raises ``UnitProofError``
-    (``cgroup-not-empty``) when the slice stays populated past the bound.
+    (``cgroup-not-empty``) when the slice stays populated past the bound,
+    and (``slice-has-child-slices``) before any kill when the slice is the
+    parent of other slices: another active validate slot's name extends this
+    one's by a dash (``other_validate_slots``), or its cgroup holds child
+    slices (#2392 cold review SHOULD4).
     """
 
     slice_name = _validate_slice_name(slot)
     report["slice"] = slice_name
+    nesting = unitproof.nesting_slots(slot, other_validate_slots)
+    if nesting:
+        raise unitproof.UnitProofError(
+            unitproof.SLICE_HAS_CHILD_SLICES,
+            f"{slice_name} is the parent slice of the active validate slot(s) "
+            f"{', '.join(nesting[:8])}{' ...' if len(nesting) > 8 else ''} (systemd nests "
+            "slices by dash); cgroup.kill would kill their validations too, so nothing "
+            "was killed",
+        )
     try:
         # Recorded per teardown so an acceptance verdict can be computed
         # from the result lines alone ("hot" = load1 >= 237 for the run).
@@ -78824,6 +78842,16 @@ def _unit_proof_kill_step(
         unitproof.SLICE_ABSENT_NOTE if kill.state == "absent" else kill.state
     )
     report["kill_wait_seconds"] = kill.seconds
+
+
+def _active_validate_slot_names(config: Config) -> list[str]:
+    """This machine's active validate slot names (read-only; for the slice-nesting check)."""
+
+    return [
+        row.slot
+        for row in _load_active_snapshot(config, require_repository=False).slots
+        if row.slot_type == "validate"
+    ]
 
 
 def _supervised_kill(cgroup_dir: Path, unified: bool | None) -> unitproof.KillResult:

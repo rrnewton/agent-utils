@@ -75,6 +75,11 @@ OUTSIDE_PROOF = "outside-proof-retained"
 #: any mount operation. The delete keeps its name (delete-timeout).
 KILL_TIMEOUT = "kill-timeout"
 UNMOUNT_TIMEOUT = "unmount-timeout"
+#: The slot's slice is (or would be) the parent of other slices: systemd nests
+#: slices by dash, so ``validate-fresh.slice`` holds ``validate-fresh-1.slice``,
+#: and ``cgroup.kill`` kills a whole subtree. Refused before any kill, nothing
+#: unmounted or deleted; structural, so never swept (#2392 cold review SHOULD4).
+SLICE_HAS_CHILD_SLICES = "slice-has-child-slices"
 #: Bound on the whole unmount step (each privileged call and mount-table read in it).
 UNMOUNT_STEP_SECONDS = 30.0
 #: Margin a supervised step adds to its own bound before its child is killed.
@@ -95,6 +100,7 @@ RESULT_NAMES = (
     OUTSIDE_PROOF,
     KILL_TIMEOUT,
     UNMOUNT_TIMEOUT,
+    SLICE_HAS_CHILD_SLICES,
 )
 
 #: Results the sweep re-attempts.  ``slot-not-unit-proof-placed`` is not
@@ -158,6 +164,31 @@ def slice_relative_path(slice_name: str) -> Path:
     stem = slice_name[: -len(".slice")]
     parts = stem.split("-")
     return Path(*(f"{'-'.join(parts[: index + 1])}.slice" for index in range(len(parts))))
+
+
+def nesting_slots(slot: str, others: Sequence[str]) -> list[str]:
+    """The other validate slots whose slice nests under ``slot``'s (dash prefix).
+
+    ``validate-SLOT.slice`` is the parent of ``validate-SLOT-x.slice``, so a
+    slot named ``fresh`` (or ``validate``) owns the slice of every slot named
+    ``fresh-...`` (``validate-...``). Pure, from the names alone.
+    """
+
+    return sorted(other for other in others if other != slot and other.startswith(f"{slot}-"))
+
+
+def child_slices(cgroup_dir: Path) -> list[str]:
+    """The child slice cgroups directly under ``cgroup_dir`` (one directory read)."""
+
+    try:
+        with os.scandir(cgroup_dir) as entries:
+            return sorted(
+                entry.name
+                for entry in entries
+                if entry.name.endswith(".slice") and entry.is_dir(follow_symlinks=False)
+            )
+    except FileNotFoundError:
+        return []
 
 
 def slice_cgroup_dir(
@@ -303,6 +334,15 @@ def kill_and_wait_empty(
             raise UnitProofError(CGROUP_NOT_EMPTY, f"cannot read {cgroup_dir}/cgroup.events: {exc}") from exc
         if _populated(text) == "0":
             return KillResult("empty", round(clock() - start, 3))
+        children = child_slices(cgroup_dir)
+        if children:
+            # cgroup.kill would end every validation below this slice too.
+            raise UnitProofError(
+                SLICE_HAS_CHILD_SLICES,
+                f"{cgroup_dir} holds the child slices {', '.join(children[:8])}"
+                f"{' ...' if len(children) > 8 else ''}; cgroup.kill would kill them too, "
+                "so nothing was killed",
+            )
         try:
             with open(cgroup_dir / "cgroup.kill", "w", encoding="ascii") as handle:
                 handle.write("1")

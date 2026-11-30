@@ -1252,7 +1252,12 @@ takes the same steps in the same order.
    `cgroup.events`, at most 60 seconds, for it to empty. Removal of the cgroup counts as empty.
    Past the bound: `cgroup-not-empty`, listing the remaining tasks and their states. An absent
    slice (the validation was not launched under it) prints `slice-absent: kill skipped`, and the
-   later steps still run. The step's helper itself has 65 seconds (`kill-timeout`).
+   later steps still run. The step's helper itself has 65 seconds (`kill-timeout`). systemd nests
+   slices by dash (`validate-fresh-1.slice` lives under `validate-fresh.slice`) and `cgroup.kill`
+   kills the whole subtree, so before any kill the step refuses with `slice-has-child-slices` when
+   another active validate slot's name extends this slot's by a dash (a slot `fresh` beside
+   `fresh-1`, or `validate` beside `validate-x`), or when the slice's cgroup holds child slices.
+   Nothing is killed, unmounted or deleted, and the sweep does not re-attempt it.
 2. **Unmount the host binds once, never lazily**, both when the path fence moves the bind and
    when the delete step takes it down. `EBUSY` means some process in this mount namespace still
    has its directory, root or an open file beneath the checkout:
@@ -1376,7 +1381,8 @@ are `retired`, `cgroup-not-empty`, `checkout-in-use-through-host-path`,
 `delete-timeout`, `delete-refused`, `slot-not-unit-proof-placed`, `teardown-stuck`,
 `refused-before-proof` (a lock, journal or preflight refusal before the teardown's own steps, or
 a step not attempted after an abandoned helper), `outside-proof-retained`, and, since #2392's
-supervised steps, `kill-timeout` and `unmount-timeout`. Since the namespace pass was dropped,
+supervised steps, `kill-timeout` and `unmount-timeout`, and `slice-has-child-slices`. Since the
+namespace pass was dropped,
 `checkout-mounted-in-another-namespace`, `namespace-scan-incomplete` and `namespace-unreadable`
 are no longer produced; they stay on this list because no name is ever removed or reused.
 

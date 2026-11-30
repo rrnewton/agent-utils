@@ -54,10 +54,12 @@ def test_result_names_are_a_stable_interface() -> None:
         "outside-proof-retained",
         "kill-timeout",  # #2392 seat B6 (new names, appended)
         "unmount-timeout",
+        "slice-has-child-slices",  # #2392 cold review SHOULD4 (appended)
     )
     assert unitproof.SLICE_ABSENT_NOTE == "slice-absent: kill skipped"
     assert unitproof.NOT_PLACED not in unitproof.SWEEPABLE_RESULTS
     assert unitproof.RETIRED not in unitproof.SWEEPABLE_RESULTS
+    assert unitproof.SLICE_HAS_CHILD_SLICES not in unitproof.SWEEPABLE_RESULTS
 
 
 # --------------------------------------------------------- step 1: the slice
@@ -153,6 +155,71 @@ def test_slice_still_populated_after_the_bound_is_cgroup_not_empty(tmp_path: Pat
     assert f"{os.getpid()}:" in excinfo.value.detail  # remaining tasks are listed
 
 
+# --------------------------------- the slice nests other slices (#2392 cold review SHOULD4)
+
+
+def _fake_slice(tmp_path: Path, slice_name: str, *, uid: int = 7) -> Path:
+    cgroup = unitproof.slice_cgroup_dir(slice_name, uid=uid, cgroup_root=tmp_path)
+    cgroup.mkdir(parents=True)
+    (cgroup / "cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="ascii")
+    return cgroup
+
+
+def test_nesting_slots_are_exactly_the_dash_extensions_of_the_name() -> None:
+    others = ["fresh-1", "fresh-2-a", "fresh2", "freshx-1", "fresh", "validate-x", "other"]
+    assert unitproof.nesting_slots("fresh", others) == ["fresh-1", "fresh-2-a"]
+    assert unitproof.nesting_slots("validate", others) == ["validate-x"]
+    assert unitproof.nesting_slots("fresh-1", others) == []
+    # The path systemd uses: validate-fresh-1.slice sits under validate-fresh.slice.
+    assert unitproof.slice_relative_path("validate-fresh-1.slice") == Path(
+        "validate.slice/validate-fresh.slice/validate-fresh-1.slice"
+    )
+
+
+def test_kill_refuses_a_slice_that_holds_child_slices_and_writes_no_kill(tmp_path: Path) -> None:
+    """A populated slice with a child slice cgroup (another slot's validation below it)
+    is never killed: cgroup.kill is not written, the result is named."""
+
+    cgroup = _fake_slice(tmp_path, "validate-fresh.slice")
+    (cgroup / "validate-fresh-1.slice").mkdir()
+    with pytest.raises(unitproof.UnitProofError) as excinfo:
+        unitproof.kill_and_wait_empty(cgroup, unified=True)
+    assert excinfo.value.result == unitproof.SLICE_HAS_CHILD_SLICES
+    assert "validate-fresh-1.slice" in excinfo.value.detail
+    assert not (cgroup / "cgroup.kill").exists()  # nothing was killed
+
+
+@pytest.mark.parametrize(
+    ("slot", "others", "refused"),
+    [
+        ("fresh", ["fresh-1", "other"], True),  # owns validate-fresh-1.slice
+        ("validate", ["validate-x"], True),  # the slot named exactly 'validate'
+        ("validate", ["fresh-1"], False),  # no slice nests under validate-validate.slice
+        ("fresh-1", ["fresh", "fresh-2"], False),  # siblings and the parent are not below
+    ],
+)
+def test_kill_step_refuses_a_slot_whose_slice_is_the_parent_of_an_active_slots_slice(
+    tmp_path: Path, slot: str, others: list[str], refused: bool
+) -> None:
+    """Static, from the registry's names, before any cgroup is touched: an active validate
+    slot whose name extends this one by a dash runs under this slot's slice."""
+
+    report: dict[str, object] = {}
+    if refused:
+        with pytest.raises(unitproof.UnitProofError) as excinfo:
+            wrkslots._unit_proof_kill_step(
+                slot, report, cgroup_root=tmp_path, uid=7, unified=True, other_validate_slots=others
+            )
+        assert excinfo.value.result == unitproof.SLICE_HAS_CHILD_SLICES
+        assert "kill" not in report
+        assert not any(tmp_path.rglob("cgroup.kill"))
+    else:
+        wrkslots._unit_proof_kill_step(
+            slot, report, cgroup_root=tmp_path, uid=7, unified=True, other_validate_slots=others
+        )
+        assert report["kill"] == unitproof.SLICE_ABSENT_NOTE
+
+
 def test_kill_step_records_slice_absent_and_lets_the_proof_continue(tmp_path: Path) -> None:
     report: dict[str, object] = {}
     wrkslots._unit_proof_kill_step("slot01", report, cgroup_root=tmp_path, uid=7, unified=True)
@@ -210,6 +277,8 @@ def _unit_proof_stubs(
     fenced = cast(Path, state["fenced"])
     hidden = tmp_path / "hidden-subvolume-tree"
     mounted = {"yes": True}
+    # The stub configuration has no registry; no other validate slot is active.
+    monkeypatch.setattr(wrkslots, "_active_validate_slot_names", lambda _config: [])
 
     def unmount_once(_path: Path) -> list[Path]:
         calls.append("unmount-once")
