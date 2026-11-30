@@ -1,13 +1,14 @@
 ---
 title: 'agentctl-lock-rank-load-panic: a lock_rank test in rust.agentctl.test panicked under host load and passed alone'
-status: open
+status: closed
 priority: 2
 issue_type: bug
+assignee: cl-flaketriage
 labels:
 - agentctl
 - validation
 created_at: 2026-11-12T11:05:29+00:00
-updated_at: 2026-11-27T08:30:00-05:00
+updated_at: 2026-11-30T13:49:00-05:00
 ---
 
 # Description
@@ -38,3 +39,7 @@ Numbered from devbig030's interim block (1400-1469). The devbig014 lead asked fo
   - Test: `subagents::tests::lock_rank::a_priority_manager_takes_a_contended_lifecycle_lock_first_and_waiters_are_visible`.
   - Panic at `agentctl/src/subagents/tests/lock_rank.rs:90:5`: `assertion left == right failed: ["agent-a", "bridge", "agent-c", "agent-b"]`, with left `Some("agent-a")` and right `Some("bridge")`.
   - The priority manager ("bridge") was expected to take the contended lock first, but came second.
+
+## Resolution
+
+Duplicate of `#2486 lock-rank-priority-test-timing`, closed 2026-11-30 by cl-flaketriage for coordb. Both track the same test, `subagents::tests::lock_rank::a_priority_manager_takes_a_contended_lifecycle_lock_first_and_waiters_are_visible`; `#2486` names the cause (the test orders its waiters with millisecond sleeps) and carries the fix.
