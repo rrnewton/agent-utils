@@ -6120,6 +6120,33 @@ def _worktrees_bind_slot(config: Config, path: Path) -> str | None:
     return None
 
 
+def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slot: Path) -> str | None:
+    """Why a validate checkout missing from this mount view is NOT proven deleted, or None.
+
+    A missing path proves deletion only where the slot's storage cannot be
+    hiding it (#2392 cold review): a worktrees-image bind record still kept
+    for the slot (the subvolume delete drops it right after the delete), or a
+    per-slot disk image still recorded with its image file present, while no
+    mount is visible at the slot's fenced or canonical path, may be storage
+    mounted in another mount namespace. Plain directory slots have no such
+    storage: their missing path is the deletion.
+    """
+
+    canonical = _slot_directory(config, record.slot, record.slot_type)
+    visible = any(_mount_entry_at(path) is not None for path in (fenced_slot, canonical))
+    if visible:
+        return None
+    for path in (fenced_slot, canonical):
+        bind = _worktrees_bind_slot(config, path)
+        if bind is not None:
+            return f"its worktrees-image bind record ({bind}) still exists"
+    for path in (canonical, fenced_slot):
+        image = _slot_image_at(config, path)
+        if image is not None and os.path.lexists(image.slot_image):
+            return f"its per-slot image {image.slot_image} still exists"
+    return None
+
+
 def _mount_entry_at(path: Path) -> slotimage.MountEntry | None:
     """The mount-table entry mounted exactly at ``path``, or None."""
 
@@ -73535,6 +73562,18 @@ def _finish_remove_paths_in_policy(
             # (no repository-wide `git worktree prune`) and is reported
             # pending; this is also how an interrupted unit-proof teardown
             # is resumed, so its only deleter stays the subvolume delete.
+            # #2392 cold review: "not visible here" is not "deleted": while
+            # the slot's storage may still exist where this command cannot
+            # see it, nothing about its registration changes.
+            unproven = _checkout_deletion_unproven(config, record, fenced_slot)
+            if unproven is not None:
+                raise Refusal(
+                    f"checkout-not-proven-deleted: checkout {checkout.name} of validate "
+                    f"slot {record.slot} is not visible at {path}, but {unproven}; it may "
+                    "be mounted where this command cannot see it, so recover keeps every "
+                    "lock and registration and archives nothing; run 'wrkslots recover' "
+                    "where that storage is visible"
+                )
             repositories = _registration_repositories(config, checkout, vcs)
             _unlock_own_registration_locks(
                 config,

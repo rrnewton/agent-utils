@@ -4096,3 +4096,54 @@ def test_forward_validate_removal_keeps_another_slots_invisible_registration(tmp
     finally:
         hidden.rename(val2)
     assert t.git(val2, "status", "--porcelain").returncode == 0  # val2's checkout still works
+
+
+# ----------- #2392 cold review (goalpost follow-up): invisible is not deleted
+
+
+def _in_process_batch_recovery_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The census-authority launcher's stubs (test_lifecycle), for an in-process recover."""
+
+    _in_process_recovery_stubs(monkeypatch)
+    empty = wrkslots._ProcessPathCensus((), ())
+    monkeypatch.setattr(wrkslots, "_capture_lsof_process_path_census", lambda *_a, **_k: empty)
+    monkeypatch.setattr(wrkslots, "_capture_same_uid_process_path_census", lambda *_a, **_k: empty)
+    monkeypatch.setattr(
+        wrkslots, "_retained_unit_cgroup_members", lambda units, root=None: dict.fromkeys(units, 0)
+    )
+
+
+def test_recover_never_treats_a_checkout_hidden_by_its_storage_as_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The goalpost scenario (a fenced validate checkout also registered, under wrkslots'
+    own lock, in a second repository), but the checkout is only INVISIBLE: its storage
+    (here a worktrees-image bind record still kept for the slot, with no mount visible at
+    the slot's paths) may be mounted where recover cannot see it. Recover refuses by name
+    and changes nothing: the own lock, both registrations and the row all stay."""
+
+    project, fenced, foreign, fenced_checkout = t._fenced_validate_with_foreign_registration(
+        tmp_path, wrkslots.WORKTREES_IMAGE_LOCK_REASON
+    )
+    hidden = tmp_path / "storage-mounted-elsewhere"
+    fenced.rename(hidden)  # present, but not at the path recover looks at
+    monkeypatch.setattr(
+        wrkslots,
+        "_worktrees_bind_slot",
+        lambda _config, path: "target" if path.name == "target" or path.name.startswith(".target.fenced.") else None,
+    )
+    _in_process_batch_recovery_stubs(monkeypatch)
+    foreign_before = _listed(foreign)
+    code = wrkslots.main(
+        ["--project-root", str(project), "recover", "--slot", "target",
+         "--coordinator-pid", str(os.getpid())]
+    )
+    output = capsys.readouterr()
+    assert code != 0
+    assert "checkout-not-proven-deleted" in output.err, output.err
+    assert "worktrees-image bind record (target) still exists" in output.err
+    assert _listed(foreign) == foreign_before  # registration and its lock unchanged
+    assert f"worktree {fenced_checkout}\n" in foreign_before and "locked" in foreign_before
+    assert "target" in [row["slot"] for row in t.active_slots(project) if isinstance(row, dict)]
+    hidden.rename(fenced)
+    assert (fenced_checkout / ".git").is_file()  # the checkout itself was never touched
