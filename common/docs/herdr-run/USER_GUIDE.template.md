@@ -426,9 +426,11 @@ directory is gone) is still listed, but it has no process: the listing carries a
 signal proves a pane in the command workspace dead -- on the cached path or when re-resolving from
 labels -- bring-up closes that tab and re-creates it under the same label, then proceeds; one line
 on stderr says the dead restored pane was replaced. Nothing is closed on weaker evidence: a live
-or busy pane, a pane in another workspace, and a control call that failed for an unrelated reason
-all leave the session untouched, and a failed close or re-create is reported plainly (exit 69)
-with the state left as it is.
+or busy pane (a pane whose process still answers counts as alive even when its listing carries a
+restore error -- a person may have restarted it in place), a pane in another workspace, and a
+control call that failed for an unrelated reason all leave the session untouched. A failed close
+leaves the session as it is; a failed re-create has already closed the old tab, and the next run
+re-creates it. Both are reported plainly (exit 69), with no retry loop.
 
 ### Why the server must start via `systemd-run`
 

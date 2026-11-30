@@ -65,6 +65,17 @@ class FakeHerdrClient:
         #: shell instead, as if another invocation re-created the pane in the meantime.
         self.revive_dead_after: dict[str, int] = {}
         self._dead_probes: dict[str, int] = {}
+        #: Panes carrying a restore error whose process answers anyway: restarted in place by a
+        #: person after the failed restore, with the listing not yet caught up.
+        self.restarted_panes: set[str] = set()
+        #: Panes whose ``process_info`` fails with an envelope that merely MENTIONS
+        #: ``pane_not_found`` under a different error code.
+        self.lookalike_panes: set[str] = set()
+        #: A tab id that gains a second, live pane in the listing right after the next
+        #: ``panes`` call returns, as if somebody split it between two listings.
+        self.split_on_next_list: str | None = None
+        #: When true, ``create_tab`` fails the way a refused control call does.
+        self.fail_create_tab = False
         #: Per-pane shell pid, so a sweep can plant a shell that /proc does or does not know.
         self.shell_pids: dict[str, int] = {}
         #: When true, ``panes`` fails the way an unreachable server does. Distinguishing that from
@@ -134,6 +145,8 @@ class FakeHerdrClient:
     def create_tab(self, *, workspace_id: str, label: str, cwd: str) -> str:
         """Create a labelled tab with one pane."""
         self.calls.append(f"create_tab({workspace_id},{label})")
+        if self.fail_create_tab:
+            raise HerdrUnavailable(f"tab create {label}: herdr refused")
         workspace = self.workspaces[workspace_id]
         created = self._tabs_created.get(workspace_id, len(workspace.tabs)) + 1
         self._tabs_created[workspace_id] = created
@@ -182,6 +195,12 @@ class FakeHerdrClient:
                             restore_error=self.restore_errors.get(pane_id),
                         )
                     )
+        if self.split_on_next_list is not None:
+            tab_id = self.split_on_next_list
+            self.split_on_next_list = None
+            for workspace in self.workspaces.values():
+                if tab_id in workspace.tabs:
+                    workspace.tabs[tab_id].pane_ids.append(f"{tab_id}:split")
         return tuple(out)
 
     def pane_exists(self, pane_id: str) -> bool:
@@ -193,7 +212,14 @@ class FakeHerdrClient:
         self.probed.append(pane_id)
         if self.fail_process_info:
             raise HerdrUnavailable("pane process-info: herdr is not answering")
-        if pane_id in self.dead_panes or pane_id in self.restore_errors:
+        if pane_id in self.lookalike_panes:
+            raise HerdrUnavailable(
+                f'pane process-info {pane_id}: {{"error":{{"code":"other_error",'
+                f'"message":"pane_not_found was ruled out for this pane"}}}}'
+            )
+        if pane_id in self.dead_panes or (
+            pane_id in self.restore_errors and pane_id not in self.restarted_panes
+        ):
             self._dead_probes[pane_id] = self._dead_probes.get(pane_id, 0) + 1
             allowed = self.revive_dead_after.get(pane_id)
             if allowed is not None and self._dead_probes[pane_id] > allowed:

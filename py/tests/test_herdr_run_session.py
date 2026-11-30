@@ -618,6 +618,107 @@ def test_pane_revived_before_the_close_is_not_closed(tmp_path: object) -> None:
     assert fake.closed_tabs == []
 
 
+def test_tab_split_between_listings_is_not_closed(tmp_path: object) -> None:
+    """A live sibling that appears under the lock must survive: the close would kill it too."""
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+    fake.split_on_next_list = first.tab_id
+
+    with pytest.raises(HerdrUnavailable):
+        resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert fake.closed_tabs == []
+    assert len(fake.workspaces[first.workspace_id].tabs[first.tab_id].pane_ids) == 2
+
+
+def test_restore_error_with_a_live_process_is_not_replaced(tmp_path: object) -> None:
+    """A person may restart a restore-failed pane in place; its answering process proves life."""
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+    fake.restarted_panes.add(first.pane_id)
+
+    second = resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert second.pane_id == first.pane_id
+    assert fake.closed_tabs == []
+
+
+def test_error_body_merely_mentioning_pane_not_found_is_not_dead(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    fake.lookalike_panes.add(first.pane_id)
+
+    second = resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert second.pane_id == first.pane_id
+    assert fake.closed_tabs == []
+
+
+def test_just_started_server_replaces_only_confirmed_restore_errors(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=False)
+    fake._server_running = False
+
+    second = resolve_target(_client(fake), config, "agent")
+
+    # The server this run started may still be restoring: a bare pane_not_found waits.
+    assert second.pane_id == first.pane_id
+    assert fake.closed_tabs == []
+
+    _kill_pane(fake, first.pane_id, restore_error=True)
+    fake._server_running = False
+    third = resolve_target(_client(fake), config, "agent")
+    assert third.pane_id != first.pane_id
+    assert fake.closed_tabs == [first.tab_id]
+
+
+def test_failed_recreate_reports_and_the_next_run_recovers(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+    fake.fail_create_tab = True
+
+    with pytest.raises(HerdrUnavailable) as caught:
+        resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert caught.value.exit_code == 69
+    assert "next run will re-create it" in str(caught.value)
+    assert fake.closed_tabs == [first.tab_id]
+
+    fake.fail_create_tab = False
+    recovered = resolve_target(_client(fake), config, "agent", use_cache=False)
+    assert recovered.pane_id != first.pane_id
+    assert fake.workspaces[recovered.workspace_id].tabs[recovered.tab_id].label == "agent"
+
+
+def test_same_label_dead_pane_in_another_workspace_is_untouched(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    other_id, other_tab, other_pane = fake.create_workspace(label="someone-else", cwd=root)
+    fake.rename_tab(other_tab, "agent")
+    _kill_pane(fake, other_pane, restore_error=True)
+
+    target = resolve_target(_client(fake), config, "agent")
+
+    assert target.workspace_id != other_id
+    assert fake.closed_tabs == []
+    assert other_tab in fake.workspaces[other_id].tabs
+
+
 def test_failed_close_reports_plainly_and_leaves_state_as_is(tmp_path: object) -> None:
     root = str(tmp_path)
     fake = FakeHerdrClient()

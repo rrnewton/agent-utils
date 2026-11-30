@@ -146,15 +146,19 @@ fn resolve_target_locked<A: HerdrApi + ?Sized>(
     let (workspace_id, tab_id) = match client.workspace_id_for_label(&config.workspace)? {
         Some(workspace_id) => {
             let tab_id = match client.tab_id_for_label(&workspace_id, &tab_label)? {
-                Some(tab_id) => replace_if_dead(
-                    client,
-                    config,
-                    &workspace_id,
-                    &tab_id,
-                    &tab_label,
-                    cwd,
-                    &mut created,
-                )?,
+                Some(tab_id) => {
+                    let server_just_started = created.iter().any(|level| level == "server");
+                    replace_if_dead(
+                        client,
+                        config,
+                        &workspace_id,
+                        &tab_id,
+                        &tab_label,
+                        cwd,
+                        &mut created,
+                        server_just_started,
+                    )?
+                }
                 None => {
                     if let Some(reuse) = evict::reuse_idle_tab(
                         client,
@@ -337,24 +341,64 @@ fn pane_of_tab<A: HerdrApi + ?Sized>(
     }
 }
 
+/// Did a failed control call answer with Herdr's `pane_not_found` error ENVELOPE?
+///
+/// The code is read out of the parsed JSON envelope, never matched as a substring: an error
+/// body that merely mentions `pane_not_found` (another code's message, a non-JSON preview)
+/// is an ambiguous failure, and ambiguous failures are not evidence of death.
+fn is_pane_not_found(error_text: &str) -> bool {
+    let Some(start) = error_text.find('{') else {
+        return false;
+    };
+    let document = serde_json::Deserializer::from_str(&error_text[start..])
+        .into_iter::<serde_json::Value>()
+        .next()
+        .and_then(|parsed| parsed.ok());
+    let Some(document) = document else {
+        return false;
+    };
+    document
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(|code| code.as_str())
+        == Some("pane_not_found")
+}
+
 /// Positive evidence that `pane` is dead, or `None` when it is not proven dead.
 ///
-/// A pane left behind by a failed Herdr restore is still listed, but it has no process: the
-/// listing carries a `restore_error`, or `process-info` answers `pane_not_found` while the
-/// listing still shows the pane. Anything else -- a live shell, a busy shell, or a control
-/// call that failed for an unrelated reason -- is NOT evidence, and the caller must leave
-/// the pane alone: failing closed only costs a refused replacement, while closing a live or
-/// human-used pane would destroy work.
-fn dead_pane_reason<A: HerdrApi + ?Sized>(client: &A, pane: &Pane) -> Option<&'static str> {
-    if pane.restore_error.is_some() {
-        return Some("pane list reports a restore error for the pane");
-    }
+/// A pane left behind by a failed Herdr restore is still listed, but it has no process.
+/// `process-info` is always asked (one call): a pane whose process answers is alive, even
+/// when the listing still carries a restore error -- a person may have restarted the pane
+/// in place after the failed restore. Death needs the process to NOT answer, plus one of:
+/// `process-info`'s `pane_not_found` envelope, or a non-empty `restore_error` in the
+/// listing. A control call that failed for an unrelated reason, without a restore error,
+/// is NOT evidence: failing closed only costs a refused replacement, while closing a live
+/// or human-used pane would destroy work.
+///
+/// When this run just started the Herdr server, the session may still be restoring: only a
+/// restore error confirmed by the silent process counts, and a bare `pane_not_found` is
+/// left for the next run.
+fn dead_pane_reason<A: HerdrApi + ?Sized>(
+    client: &A,
+    pane: &Pane,
+    server_just_started: bool,
+) -> Option<&'static str> {
+    let restore_error = pane
+        .restore_error
+        .as_deref()
+        .filter(|text| !text.is_empty());
     match client.process_info(&pane.pane_id) {
         Ok(_) => None,
-        Err(error) => error
-            .to_string()
-            .contains("pane_not_found")
-            .then_some("pane process-info reports pane_not_found"),
+        Err(error) => {
+            if is_pane_not_found(&error.to_string()) {
+                if server_just_started && restore_error.is_none() {
+                    return None;
+                }
+                return Some("pane process-info reports pane_not_found");
+            }
+            restore_error
+                .map(|_| "pane list reports a restore error and process-info does not answer")
+        }
     }
 }
 
@@ -363,8 +407,12 @@ fn dead_pane_reason<A: HerdrApi + ?Sized>(client: &A, pane: &Pane) -> Option<&'s
 /// Only ever called for a pane in the configured command workspace, under the account-global
 /// resolution lock. The pane's own lock is taken without waiting (the same lock reap takes
 /// before a close), and the pane is re-listed and re-judged under it, so a pane another
-/// invocation just re-created is never closed. A close or re-create that fails is reported
-/// plainly (exit 69) with the state left as it is; there is no retry loop.
+/// invocation just re-created is never closed. The re-list must still show the tab holding
+/// exactly this one pane: closing a tab that gained a live sibling in the meantime would
+/// kill that sibling. A close that fails leaves the session as it is; a re-create that
+/// fails has already closed the old tab, and the next run re-creates it (the cache is not
+/// republished, so the next resolution finds no tab under the label). Failures are reported
+/// plainly (exit 69); there is no retry loop.
 #[allow(clippy::too_many_arguments)]
 fn replace_dead_pane<A: HerdrApi + ?Sized>(
     client: &A,
@@ -375,6 +423,7 @@ fn replace_dead_pane<A: HerdrApi + ?Sized>(
     tab_label: &str,
     cwd: &str,
     created: &mut Vec<String>,
+    server_just_started: bool,
 ) -> Result<String> {
     let lock_path = pane_lock_path(&pane.pane_id)?;
     let lock = open_lock_file(&lock_path)?;
@@ -412,7 +461,14 @@ fn replace_dead_pane<A: HerdrApi + ?Sized>(
             quote(&pane.pane_id)
         )));
     }
-    let Some(reason) = dead_pane_reason(client, current) else {
+    let siblings = listed.iter().filter(|item| item.tab_id == tab_id).count();
+    if siblings != 1 {
+        return Err(HerdrRunError::unavailable(format!(
+            "tab {} held one pane when surveyed but holds {siblings} now; refusing to close it with a live sibling inside",
+            quote(tab_id)
+        )));
+    }
+    let Some(reason) = dead_pane_reason(client, current, server_just_started) else {
         // Another invocation re-created the pane in the meantime: use it as it stands.
         return Ok(tab_id.to_owned());
     };
@@ -427,7 +483,7 @@ fn replace_dead_pane<A: HerdrApi + ?Sized>(
         .create_tab(workspace_id, tab_label, cwd)
         .map_err(|error| {
             HerdrRunError::unavailable(format!(
-                "closed dead restored pane {} (tab {}) but cannot re-create its tab: {error}",
+                "closed dead restored pane {} (tab {}) but cannot re-create its tab: {error}; the next run will re-create it",
                 quote(&pane.pane_id),
                 quote(tab_id)
             ))
@@ -441,6 +497,7 @@ fn replace_dead_pane<A: HerdrApi + ?Sized>(
 }
 
 /// Replace `tab_id`'s pane when it is proven dead; otherwise return `tab_id` unchanged.
+#[allow(clippy::too_many_arguments)]
 fn replace_if_dead<A: HerdrApi + ?Sized>(
     client: &A,
     config: &Config,
@@ -449,6 +506,7 @@ fn replace_if_dead<A: HerdrApi + ?Sized>(
     tab_label: &str,
     cwd: &str,
     created: &mut Vec<String>,
+    server_just_started: bool,
 ) -> Result<String> {
     let panes = client
         .panes(Some(workspace_id))?
@@ -460,7 +518,7 @@ fn replace_if_dead<A: HerdrApi + ?Sized>(
         // a dead-pane replacement, and closing anything here would be a guess.
         return Ok(tab_id.to_owned());
     };
-    if dead_pane_reason(client, pane).is_none() {
+    if dead_pane_reason(client, pane, server_just_started).is_none() {
         return Ok(tab_id.to_owned());
     }
     replace_dead_pane(
@@ -472,6 +530,7 @@ fn replace_if_dead<A: HerdrApi + ?Sized>(
         tab_label,
         cwd,
         created,
+        server_just_started,
     )
 }
 
@@ -517,7 +576,7 @@ fn cache_still_valid<A: HerdrApi + ?Sized>(
     // satisfies every id/label check above, so without this the cache would hand back a
     // pane with no process behind it on every run.
     Ok(match matched {
-        Some(pane) => dead_pane_reason(client, &pane).is_none(),
+        Some(pane) => dead_pane_reason(client, &pane, false).is_none(),
         None => false,
     })
 }
@@ -743,6 +802,10 @@ mod tests {
         fail_process_info: bool,
         failing_close: std::collections::HashSet<String>,
         closed_tabs: Vec<String>,
+        restarted: std::collections::HashSet<String>,
+        lookalike: std::collections::HashSet<String>,
+        split_on_next_list: Option<String>,
+        fail_create_tab: bool,
     }
 
     impl Default for FakeHerdr {
@@ -764,6 +827,10 @@ mod tests {
                     fail_process_info: false,
                     failing_close: std::collections::HashSet::new(),
                     closed_tabs: Vec::new(),
+                    restarted: std::collections::HashSet::new(),
+                    lookalike: std::collections::HashSet::new(),
+                    split_on_next_list: None,
+                    fail_create_tab: false,
                 })),
                 create_gate: None,
             }
@@ -846,6 +913,11 @@ mod tests {
         fn create_tab(&self, workspace_id: &str, label: &str, _cwd: &str) -> Result<String> {
             let mut state = self.state.lock().expect("state");
             state.calls.push("create-tab".to_owned());
+            if state.fail_create_tab {
+                return Err(HerdrRunError::unavailable(format!(
+                    "tab create {label}: herdr refused"
+                )));
+            }
             state.tab_id = Some("t2".to_owned());
             state.tab_label = Some(label.to_owned());
             state.panes = vec![Pane {
@@ -866,8 +938,8 @@ mod tests {
         }
 
         fn panes(&self, workspace_id: Option<&str>) -> Result<Vec<Pane>> {
-            let state = self.state.lock().expect("state");
-            Ok(state
+            let mut state = self.state.lock().expect("state");
+            let listed = state
                 .panes
                 .iter()
                 .filter(|pane| workspace_id.is_none_or(|wanted| pane.workspace_id == wanted))
@@ -881,7 +953,20 @@ mod tests {
                     }
                     pane
                 })
-                .collect())
+                .collect::<Vec<_>>();
+            if let Some(tab_id) = state.split_on_next_list.take() {
+                let workspace_id = listed
+                    .first()
+                    .map(|pane| pane.workspace_id.clone())
+                    .unwrap_or_else(|| "w1".to_owned());
+                state.panes.push(Pane {
+                    pane_id: format!("{tab_id}:split"),
+                    tab_id: tab_id.clone(),
+                    workspace_id,
+                    restore_error: None,
+                });
+            }
+            Ok(listed)
         }
 
         fn close_tab(&self, tab_id: &str) -> Result<()> {
@@ -917,7 +1002,14 @@ mod tests {
                     "pane process-info: herdr is not answering",
                 ));
             }
-            if state.dead.contains(pane_id) || state.restore_failed.contains(pane_id) {
+            if state.lookalike.contains(pane_id) {
+                return Err(HerdrRunError::unavailable(format!(
+                    "pane process-info {pane_id}: {{\"error\":{{\"code\":\"other_error\",\"message\":\"pane_not_found was ruled out for this pane\"}}}}"
+                )));
+            }
+            if state.dead.contains(pane_id)
+                || (state.restore_failed.contains(pane_id) && !state.restarted.contains(pane_id))
+            {
                 let probes = {
                     let entry = state.dead_probes.entry(pane_id.to_owned()).or_insert(0);
                     *entry += 1;
@@ -1693,6 +1785,108 @@ mod tests {
         assert_eq!(error.exit_code(), 69, "{error}");
         assert!(fake.closed_tabs().is_empty());
         drop(held);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tab_split_between_listings_is_not_closed() {
+        let root = temporary_root("dead-split");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583split-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, true);
+        fake.state.lock().expect("state").split_on_next_list = Some(first.tab_id.clone());
+
+        let error = resolve_target(&fake, &config, "agent", false).expect_err("split must refuse");
+
+        assert_eq!(error.exit_code(), 69, "{error}");
+        assert!(fake.closed_tabs().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_error_with_a_live_process_is_not_replaced() {
+        let root = temporary_root("dead-restarted");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583restart-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, true);
+        fake.state
+            .lock()
+            .expect("state")
+            .restarted
+            .insert(first.pane_id.clone());
+
+        let second = resolve_target(&fake, &config, "agent", false).unwrap();
+
+        assert_eq!(second.pane_id, first.pane_id);
+        assert!(fake.closed_tabs().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn error_body_merely_mentioning_pane_not_found_is_not_dead() {
+        let root = temporary_root("dead-lookalike");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583look-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.state
+            .lock()
+            .expect("state")
+            .lookalike
+            .insert(first.pane_id.clone());
+
+        let second = resolve_target(&fake, &config, "agent", false).unwrap();
+
+        assert_eq!(second.pane_id, first.pane_id);
+        assert!(fake.closed_tabs().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn just_started_server_replaces_only_confirmed_restore_errors() {
+        let root = temporary_root("dead-freshserver");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583fresh-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, false);
+        fake.state.lock().expect("state").start_server = true;
+
+        let second = resolve_target(&fake, &config, "agent", true).unwrap();
+
+        assert_eq!(second.pane_id, first.pane_id);
+        assert!(fake.closed_tabs().is_empty());
+
+        fake.kill(&first.pane_id, true);
+        fake.state.lock().expect("state").start_server = true;
+        let third = resolve_target(&fake, &config, "agent", true).unwrap();
+        assert_ne!(third.pane_id, first.pane_id);
+        assert_eq!(fake.closed_tabs(), vec![first.tab_id.clone()]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_recreate_reports_and_the_next_run_recovers() {
+        let root = temporary_root("dead-recreatefail");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583recreate-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, true);
+        fake.state.lock().expect("state").fail_create_tab = true;
+
+        let error =
+            resolve_target(&fake, &config, "agent", false).expect_err("re-create must fail");
+
+        assert_eq!(error.exit_code(), 69, "{error}");
+        assert!(
+            error.to_string().contains("next run will re-create it"),
+            "{error}"
+        );
+        assert_eq!(fake.closed_tabs(), vec![first.tab_id.clone()]);
+
+        fake.state.lock().expect("state").fail_create_tab = false;
+        let recovered = resolve_target(&fake, &config, "agent", false).unwrap();
+        assert_ne!(recovered.pane_id, first.pane_id);
         fs::remove_dir_all(root).unwrap();
     }
 

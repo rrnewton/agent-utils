@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import fcntl
 import itertools
+import json
 import os
 import time
 from collections.abc import Iterator
@@ -236,23 +237,53 @@ def _enforce_pane_cap(
     raise HerdrUnavailable(message)
 
 
-def _dead_pane_reason(client: HerdrClient, pane: Pane) -> str | None:
+def _is_pane_not_found(error_text: str) -> bool:
+    """Did a failed control call answer with Herdr's ``pane_not_found`` error ENVELOPE?
+
+    The code is read out of the parsed JSON envelope, never matched as a substring: an error
+    body that merely mentions ``pane_not_found`` (another code's message, a non-JSON preview)
+    is an ambiguous failure, and ambiguous failures are not evidence of death.
+    """
+    start = error_text.find("{")
+    if start < 0:
+        return False
+    try:
+        document, _end = json.JSONDecoder().raw_decode(error_text[start:])
+    except ValueError:
+        return False
+    if not isinstance(document, dict):
+        return False
+    error = document.get("error")
+    return isinstance(error, dict) and error.get("code") == "pane_not_found"
+
+
+def _dead_pane_reason(
+    client: HerdrClient, pane: Pane, *, server_just_started: bool = False
+) -> str | None:
     """Positive evidence that ``pane`` is dead, or ``None`` when it is not proven dead.
 
-    A pane left behind by a failed Herdr restore is still listed, but it has no process: the
-    listing carries a ``restore_error``, or ``process-info`` answers ``pane_not_found`` while
-    the listing still shows the pane. Anything else -- a live shell, a busy shell, or a
-    control call that failed for an unrelated reason -- is NOT evidence, and the caller must
-    leave the pane alone: failing closed only costs a refused replacement, while closing a
-    live or human-used pane would destroy work.
+    A pane left behind by a failed Herdr restore is still listed, but it has no process.
+    ``process-info`` is always asked (one call): a pane whose process answers is alive, even
+    when the listing still carries a restore error -- a person may have restarted the pane
+    in place after the failed restore. Death needs the process to NOT answer, plus one of:
+    ``process-info``'s ``pane_not_found`` envelope, or a non-empty ``restore_error`` in the
+    listing. A control call that failed for an unrelated reason, without a restore error,
+    is NOT evidence: failing closed only costs a refused replacement, while closing a live
+    or human-used pane would destroy work.
+
+    When this run just started the Herdr server, the session may still be restoring: only a
+    restore error confirmed by the silent process counts, and a bare ``pane_not_found`` is
+    left for the next run.
     """
-    if pane.restore_error:
-        return "pane list reports a restore error for the pane"
     try:
         client.process_info(pane.pane_id)
     except HerdrUnavailable as exc:
-        if "pane_not_found" in str(exc):
+        if _is_pane_not_found(str(exc)):
+            if server_just_started and not pane.restore_error:
+                return None
             return "pane process-info reports pane_not_found"
+        if pane.restore_error:
+            return "pane list reports a restore error and process-info does not answer"
         return None
     return None
 
@@ -266,14 +297,20 @@ def _replace_dead_pane(
     tab_label: str,
     cwd: str,
     created: list[str],
+    *,
+    server_just_started: bool = False,
 ) -> str:
     """Close a proven-dead pane's tab and re-create it under the same label; return the tab id.
 
     Only ever called for a pane in the configured command workspace, under the account-global
     resolution lock. The pane's own lock is taken without waiting (the same lock reap takes
     before a close), and the pane is re-listed and re-judged under it, so a pane another
-    invocation just re-created is never closed. A close or re-create that fails is reported
-    plainly (exit 69) with the state left as it is; there is no retry loop.
+    invocation just re-created is never closed. The re-list must still show the tab holding
+    exactly this one pane: closing a tab that gained a live sibling in the meantime would
+    kill that sibling. A close that fails leaves the session as it is; a re-create that
+    fails has already closed the old tab, and the next run re-creates it (the cache is not
+    republished, so the next resolution finds no tab under the label). Failures are reported
+    plainly (exit 69); there is no retry loop.
     """
     lock = open_lock_file(pane_lock_path(pane.pane_id))
     try:
@@ -301,7 +338,13 @@ def _replace_dead_pane(
                 f"pane {quote(pane.pane_id)} changed before it could be replaced; "
                 "leaving the session as it is"
             )
-        reason = _dead_pane_reason(client, current)
+        siblings = [item for item in listed if item.tab_id == tab_id]
+        if len(siblings) != 1:
+            raise HerdrUnavailable(
+                f"tab {quote(tab_id)} held one pane when surveyed but holds {len(siblings)} "
+                "now; refusing to close it with a live sibling inside"
+            )
+        reason = _dead_pane_reason(client, current, server_just_started=server_just_started)
         if reason is None:
             # Another invocation re-created the pane in the meantime: use it as it stands.
             return tab_id
@@ -317,7 +360,7 @@ def _replace_dead_pane(
         except HerdrUnavailable as exc:
             raise HerdrUnavailable(
                 f"closed dead restored pane {quote(pane.pane_id)} (tab {quote(tab_id)}) but "
-                f"cannot re-create its tab: {exc}"
+                f"cannot re-create its tab: {exc}; the next run will re-create it"
             ) from exc
         created.append("tab")
         output.diagnostic(
@@ -337,6 +380,8 @@ def _replace_if_dead(
     tab_label: str,
     cwd: str,
     created: list[str],
+    *,
+    server_just_started: bool = False,
 ) -> str:
     """Replace ``tab_id``'s pane when it is proven dead; otherwise return ``tab_id`` unchanged."""
     panes = [pane for pane in client.panes(workspace_id) if pane.tab_id == tab_id]
@@ -344,9 +389,19 @@ def _replace_if_dead(
         # No pane (the caller reports it) or a split tab (refused as ambiguous): neither is a
         # dead-pane replacement, and closing anything here would be a guess.
         return tab_id
-    if _dead_pane_reason(client, panes[0]) is None:
+    if _dead_pane_reason(client, panes[0], server_just_started=server_just_started) is None:
         return tab_id
-    return _replace_dead_pane(client, config, workspace_id, tab_id, panes[0], tab_label, cwd, created)
+    return _replace_dead_pane(
+        client,
+        config,
+        workspace_id,
+        tab_id,
+        panes[0],
+        tab_label,
+        cwd,
+        created,
+        server_just_started=server_just_started,
+    )
 
 
 def _cache_still_valid(
@@ -463,7 +518,16 @@ def _resolve_target_locked(
     else:
         tab_id = client.tab_id_for_label(workspace_id, tab_label)
         if tab_id is not None:
-            tab_id = _replace_if_dead(client, config, workspace_id, tab_id, tab_label, cwd, created)
+            tab_id = _replace_if_dead(
+                client,
+                config,
+                workspace_id,
+                tab_id,
+                tab_label,
+                cwd,
+                created,
+                server_just_started="server" in created,
+            )
         if tab_id is None:
             # Imported here, not at module level: evict reaches session through sweep.
             from herdr_run.evict import reuse_idle_tab
