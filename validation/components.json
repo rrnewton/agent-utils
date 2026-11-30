@@ -491,6 +491,7 @@
         "py/wrkslots/tests/test_handoff_state_rust.py",
         "py/wrkslots/tests/test_handoff_write_rust.py",
         "py/wrkslots/tests/test_harness_layout.py",
+        "py/wrkslots/tests/test_heartbeat_foreign_journal.py",
         "py/wrkslots/tests/test_heartbeat_lock_scope.py",
         "py/wrkslots/tests/test_heartbeat_unrelated_row.py",
         "py/wrkslots/tests/test_heartbeat_write_rust.py",

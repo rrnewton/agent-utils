@@ -224,22 +224,24 @@ def test_refusal_after_a_write_keeps_the_journal_for_recover(
     input_path = write_absent_validate_input(project, [record])
     allow_test_host_for_absent_validate_recovery(project, monkeypatch)
 
-    original_removed = wrkslots._write_active_rows_removed
+    original_removed = wrkslots._append_active_rows_removed
 
     def refuse_removal(*_args: object, **_kwargs: object) -> object:
         raise wrkslots.Refusal("probe refusal after the archive write")
 
-    monkeypatch.setattr(wrkslots, "_write_active_rows_removed", refuse_removal)
+    monkeypatch.setattr(wrkslots, "_append_active_rows_removed", refuse_removal)
     assert run_absent_validate_recovery(project, input_path, apply=True) != 0
     # The archive append is durable, so the journal stays for replay:
-    # the row is both active and archived until the batch resumes.
+    # the folded row is both active and archived until the batch
+    # resumes.  The snapshots are only materialized once the commit
+    # completes (#2571), so durability is judged on the fold here.
     assert wrkslots._journal_path(config).exists()
-    archive = wrkslots._load_archive_snapshot(config)
+    archive = wrkslots._load_archive(config)
     assert [entry.get("slot") for entry in archive.records] == [record.slot]
     state = wrkslots._load_active(config)
     assert [row.slot for row in state.slots] == [record.slot]
 
-    monkeypatch.setattr(wrkslots, "_write_active_rows_removed", original_removed)
+    monkeypatch.setattr(wrkslots, "_append_active_rows_removed", original_removed)
     assert run_absent_validate_recovery(project, input_path, apply=True) == 0
     assert not wrkslots._journal_path(config).exists()
     state = wrkslots._load_active(config)

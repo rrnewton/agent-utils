@@ -443,6 +443,80 @@ pub(crate) fn journal_blocker_message_scoped(
     Some(journal_blocker_message(control, name))
 }
 
+/// The slots a journal is provably scoped to, for the kinds a
+/// heartbeat may step past: a finish (its recorded slot), an
+/// absent-agent recovery (its slot), and an absent-validation batch
+/// (its journal items). None when the scope cannot be proven, so the
+/// caller keeps the strict refusal. Mirrors the Python edition's
+/// `_journal_scoped_slots` (#2570).
+pub(crate) fn journal_scoped_slots(
+    raw: &serde_json::Map<String, Value>,
+) -> Option<std::collections::HashSet<String>> {
+    match raw.get("kind").and_then(Value::as_str) {
+        Some("finish") | Some("recover-absent-agent-row") => {
+            let slot = raw.get("slot").and_then(Value::as_str)?;
+            if slot.is_empty() {
+                return None;
+            }
+            Some(std::collections::HashSet::from([slot.to_string()]))
+        }
+        Some("recover-absent-validate-rows") => {
+            let items = raw.get("items").and_then(Value::as_array)?;
+            let mut slots = std::collections::HashSet::new();
+            for item in items {
+                let slot = item
+                    .get("input")
+                    .and_then(|input| input.get("slot"))
+                    .and_then(Value::as_str)?;
+                slots.insert(slot.to_string());
+            }
+            if slots.is_empty() {
+                None
+            } else {
+                Some(slots)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Heartbeat's journal refusal (#2570, closing #1799 for this
+/// edition): a journal provably scoped to other slots never blocks a
+/// heartbeat, whatever its actor's liveness; it is named on stderr
+/// with its finisher. Anything else defers to
+/// `journal_blocker_message_scoped`.
+pub(crate) fn journal_blocker_message_heartbeat(
+    control: &Path,
+    name: &str,
+    target_slot: &str,
+) -> Option<String> {
+    let path = control.join(name);
+    if let Ok(contents) = std::fs::read_to_string(&path) {
+        if let Ok(raw) = serde_json::from_str::<Value>(&contents) {
+            if let Some(raw) = raw.as_object() {
+                if let Some(scoped) = journal_scoped_slots(raw) {
+                    if !scoped.contains(target_slot) {
+                        let mut slots: Vec<&String> = scoped.iter().collect();
+                        slots.sort();
+                        let joined = slots
+                            .iter()
+                            .map(|slot| slot.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        eprintln!(
+                            "wrkslots: proceeding beside the '{}' journal in {name} \
+                             (slot(s) {joined}); 'wrkslots recover' will finish it",
+                            raw.get("kind").and_then(Value::as_str).unwrap_or_default()
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    journal_blocker_message_scoped(control, name, target_slot)
+}
+
 /// The exact command that resumes one interrupted mutation (#1700).
 pub(crate) fn recover_command(slot: Option<&str>, kind: Option<&str>) -> String {
     match (slot, kind) {
@@ -623,7 +697,7 @@ fn parse_journal_timestamp(value: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{failed_create_cleanup_command, verified_failed_create_slot};
+    use super::{failed_create_cleanup_command, journal_scoped_slots, verified_failed_create_slot};
     use serde_json::json;
 
     fn failed_raw(status: &str) -> serde_json::Map<String, serde_json::Value> {
@@ -661,5 +735,34 @@ mod tests {
             failed_create_cleanup_command("badslot"),
             "wrkslots recover --coordinator-pid PID --slot badslot --abort-create"
         );
+    }
+
+    #[test]
+    fn scoped_slots_cover_only_the_steppable_kinds() {
+        // #2570: a heartbeat steps past journals provably scoped to
+        // other slots; unscoped kinds stay strict (None).
+        let finish = json!({"kind": "finish", "slot": "victim"});
+        assert_eq!(
+            journal_scoped_slots(finish.as_object().unwrap()),
+            Some(std::collections::HashSet::from(["victim".to_string()]))
+        );
+        let batch = json!({
+            "kind": "recover-absent-validate-rows",
+            "items": [
+                {"input": {"slot": "gone-a"}},
+                {"input": {"slot": "gone-b"}},
+            ],
+        });
+        assert_eq!(
+            journal_scoped_slots(batch.as_object().unwrap()),
+            Some(std::collections::HashSet::from([
+                "gone-a".to_string(),
+                "gone-b".to_string()
+            ]))
+        );
+        let create = json!({"kind": "create", "slot": "newslot"});
+        assert_eq!(journal_scoped_slots(create.as_object().unwrap()), None);
+        let empty_batch = json!({"kind": "recover-absent-validate-rows", "items": []});
+        assert_eq!(journal_scoped_slots(empty_batch.as_object().unwrap()), None);
     }
 }

@@ -12921,6 +12921,43 @@ def _write_active_rows_removed(
         previous = _load_active(config, state.machine, stream_events=True)
         if previous != state:
             raise StateError("active state changed before batch removal")
+    updated = _append_active_rows_removed(
+        config,
+        state,
+        names,
+        evidence_by_slot=evidence_by_slot,
+        event_writer=event_writer,
+    )
+    _atomic_write_json(_active_path(config, state.machine), _active_to_obj(updated))
+    return updated
+
+
+def _append_active_rows_removed(
+    config: Config,
+    state: ActiveState,
+    slots: Sequence[str],
+    *,
+    evidence_by_slot: Mapping[str, Mapping[str, object]] | None = None,
+    event_writer: _EventWriter | None = None,
+) -> ActiveState:
+    """Append removal events for ``slots`` and return the advanced state.
+
+    No load, fold of the stored log, or snapshot write happens here:
+    the caller has already proven ``state`` is the log's end, so the
+    in-memory replayability fold is the only check (the same fold
+    ``_write_active_rows_removed`` ran after its load).  A caller that
+    archives rows and removes them as one commit appends the archive
+    events and then these, back to back, and materializes both
+    snapshots only after both appends (#2571).
+    """
+
+    names = tuple(_validate_name(slot, "slot") for slot in slots)
+    if not names or len(names) != len(set(names)):
+        raise StateError("active-row batch removal requires unique slots")
+    current = {record.slot: record for record in state.slots}
+    missing = [slot for slot in names if slot not in current]
+    if missing:
+        raise StateError(f"cannot batch-remove missing slot {missing[0]}")
     revision = state.revision
     payloads: list[dict[str, object]] = []
     for slot in names:
@@ -12938,7 +12975,7 @@ def _write_active_rows_removed(
             }
         )
     _assert_active_events_replayable(
-        config, state.machine, previous, payloads, require_repository=True
+        config, state.machine, state, payloads, require_repository=True
     )
     writer = event_writer or _event_writer(config, state.machine)
     for index, payload in enumerate(payloads, start=1):
@@ -12951,7 +12988,6 @@ def _write_active_rows_removed(
         tuple(record for record in state.slots if record.slot not in removed),
     )
     _interrupt_for_test("after-absent-validate-active-event")
-    _atomic_write_json(_active_path(config, state.machine), _active_to_obj(updated))
     return updated
 
 
@@ -14592,7 +14628,8 @@ def _validate_global_state_beside_absent_batch(
     if announce:
         print(
             f"wrkslots: proceeding beside the interrupted absent-validation-row batch in "
-            f"{path}: its {len(items)} row(s) stay active and archived until it is replayed",
+            f"{path}: its {len(items)} row(s) stay active and archived until it is replayed; "
+            "'wrkslots recover' will finish it",
             file=sys.stderr,
         )
     return states, archives, frozenset({path}), frozenset(item.slot for item in items)
@@ -46099,6 +46136,40 @@ def _wait_for_control_change(
             os.close(fd)
 
 
+def _journal_scoped_slots(
+    config: Config, raw: Mapping[str, object], path: Path
+) -> AbstractSet[str] | None:
+    """The slots a journal is scoped to, or None when that is unproven.
+
+    Only the kinds a slot-local caller may step past are scoped here:
+    an absent-row recovery batch (its journal items), an absent-agent
+    recovery, and a finish (its recorded removing slot).  Any other
+    kind, and any journal whose scope cannot be read, returns None so
+    the caller keeps the strict refusal.
+    """
+
+    kind = raw.get("kind")
+    if kind == "recover-absent-validate-rows":
+        try:
+            _cursor, items = _absent_validate_batch_items(config, raw)
+        except (Refusal, StateError, KeyError, TypeError, ValueError):
+            return None
+        return frozenset(item.slot for item, _record, _entry in items)
+    if kind == "recover-absent-agent-row":
+        slot = raw.get("slot")
+        return frozenset({slot}) if isinstance(slot, str) and slot else None
+    if kind == "finish":
+        try:
+            scoped = _verified_finish_slot(config, raw, path)
+        except (Refusal, StateError, KeyError, TypeError, ValueError):
+            scoped = None
+        if scoped is not None:
+            return frozenset({scoped})
+        slot = raw.get("slot")
+        return frozenset({slot}) if isinstance(slot, str) and slot else None
+    return None
+
+
 def _assert_no_journal(
     config: Config,
     *,
@@ -46106,6 +46177,7 @@ def _assert_no_journal(
     wait_seconds: float = 0.0,
     target_slot: str | None = None,
     recover_dead_actors: bool = True,
+    tolerate_foreign_scoped: bool = False,
 ) -> None:
     """Refuse while any mutation journal blocks this command.
 
@@ -46150,6 +46222,21 @@ def _assert_no_journal(
             except (Refusal, StateError):
                 blocker = (path, None, "journal cannot be read")
                 break
+            if tolerate_foreign_scoped and target_slot is not None:
+                # A caller that judges only its own row (heartbeat,
+                # #2570) steps past a journal provably scoped to other
+                # slots, whatever its actor's liveness: the journal is
+                # named, and 'wrkslots recover' remains its finisher.
+                # This also closes #1799 for heartbeat: a live foreign
+                # finish can no longer read as interrupted to it.
+                scoped = _journal_scoped_slots(config, raw, path)
+                if scoped is not None and target_slot not in scoped:
+                    tolerated.append(
+                        f"wrkslots: proceeding beside the {raw.get('kind')!r} journal "
+                        f"in {path.name} (slot(s) {', '.join(sorted(scoped))}); "
+                        "'wrkslots recover' will finish it"
+                    )
+                    continue
             classification, actor, since, reason = _journal_blocker(raw, path)
             if classification == "live":
                 blocker = (path, raw, reason)
@@ -53743,7 +53830,16 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
         # Other rows are read lexically (#2396): a row whose source
         # repository was deleted must not refuse this slot's heartbeat.
         # This heartbeat's own row is resolved strictly just below.
-        states, archives = _validate_global_state(config, require_repository=False)
+        # Only the caller's row is judged (#2570): the exact overlap of
+        # an outstanding absent-validation batch is tolerated through
+        # the create path's shared helper, and this slot belonging to
+        # that batch still refuses by name.
+        states, archives, _excluded, absent_slots = (
+            _validate_global_state_beside_absent_batch(
+                config, require_repository=False
+            )
+        )
+        _assert_not_in_absent_batch(args.slot, absent_slots)
         state = next(
             (item for item in states if item.machine == config.machine), None
         )
@@ -53772,6 +53868,7 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
             record,
             action="heartbeat",
             recover_dead_actors=False,
+            tolerate_foreign_scoped=True,
         )
         # #1492: a nested worktree Git registers inside this slot (e.g.
         # <slot>/.muse/worktrees/<name>) is a warning, not a refusal —
@@ -53879,9 +53976,12 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
             )
             archives: Sequence[ArchiveState] = prepared.archives
         elif _validate_batch_seal_journals(config):
-            states, archives = _validate_global_state(
-                config, require_repository=False
+            states, archives, _excluded, absent_slots = (
+                _validate_global_state_beside_absent_batch(
+                    config, require_repository=False
+                )
             )
+            _assert_not_in_absent_batch(args.slot, absent_slots)
         else:
             # Without a seal the check reads no fleet fact: it runs the
             # journal phase for this slot alone.
@@ -53892,6 +53992,7 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
             archives,
             record,
             action="heartbeat",
+            tolerate_foreign_scoped=True,
         )
         _assert_record_storage_consistent(config, record)
         warnings = (
@@ -69484,6 +69585,7 @@ def _assert_validate_cleanup_journals_disjoint_from_record(
     *,
     action: str,
     recover_dead_actors: bool = True,
+    tolerate_foreign_scoped: bool = False,
 ) -> None:
     """Allow a slot-local action beside only an exact disjoint cleanup.
 
@@ -69494,7 +69596,10 @@ def _assert_validate_cleanup_journals_disjoint_from_record(
     loaded = _load_validate_batch_seal_journal(config)
     if loaded is None:
         _assert_no_journal(
-            config, target_slot=record.slot, recover_dead_actors=recover_dead_actors
+            config,
+            target_slot=record.slot,
+            recover_dead_actors=recover_dead_actors,
+            tolerate_foreign_scoped=tolerate_foreign_scoped,
         )
         return
     _seal_path, _seal_raw, targets = loaded
@@ -102590,8 +102695,19 @@ def _recover_absent_validate_rows(
     if any(not present for present in presence[first_present:]):
         raise StateError("absent-validation-row ACTIVE removals do not form a durable prefix")
     _retire_deleted_subvolume_binds(config, current_records)
-    if not safety_prechecked and archived_prefix < len(items):
-        _assert_absent_validate_rows_safe(config, current_records)
+    # One commit (#2571): every load, fold and safety/liveness check
+    # for the whole batch runs here, before the first state append.
+    # What follows appends archive and ACTIVE-removal events back to
+    # back per chunk and only then materializes the snapshots, so no
+    # caller ever observes a row both active and archived behind a
+    # long replay or census between the two writes.
+    if current_records:
+        _assert_absent_validate_rows_safe(
+            config,
+            current_records,
+            host_process_census=archived_prefix < len(items)
+            and not (safety_prechecked and census_prechecked),
+        )
     before_states, before_archives = states, archives
     target_slots = {item.slot for item, _record, _entry in items}
     before = {
@@ -102599,13 +102715,20 @@ def _recover_absent_validate_rows(
         for key, value in _global_rows(before_states, before_archives).items()
         if key[2] not in target_slots
     }
+    evidence_by_slot = {
+        item.slot: _absent_validate_recovery_evidence(item, entry)
+        for item, _record, entry in items
+    }
     writer = _event_writer(config, config.machine)
     # Bounded commits (#1701): archives land in chunks and the
     # journal cursor advances per chunk, so a process killed by a
     # memory cap mid-batch leaves a resumable journal whose durable
     # archive prefix the next run revalidates and continues, instead
     # of one all-or-nothing append held in memory.  The prefix
-    # invariants above are per-chunk identical.
+    # invariants above are per-chunk identical.  Each chunk is now
+    # one commit (#2571): its archive events and its ACTIVE-removal
+    # events append back to back, the cursor advances past both, and
+    # neither snapshot is materialized until every chunk has landed.
     chunk = 64
     index = archived_prefix
     while index < len(items):
@@ -102618,32 +102741,36 @@ def _recover_absent_validate_rows(
         )
         for item, _record, archive_entry in part:
             archived_by_slot[item.slot] = (archive_state, archive_entry)
+        part_slots = tuple(
+            item.slot
+            for item, _record, _entry in part
+            if item.slot in {record.slot for record in active_state.slots}
+        )
+        if part_slots:
+            active_state = _append_active_rows_removed(
+                config,
+                active_state,
+                part_slots,
+                evidence_by_slot=evidence_by_slot,
+                event_writer=writer,
+            )
         index += len(part)
         journal["cursor"] = index
         _write_journal(config, journal, event_writer=writer)
         _interrupt_for_test("after-absent-validate-row")
-    _atomic_write_json(_archive_path(config, archive_state.machine), _archive_to_obj(archive_state))
     remaining = [
         record
         for item, _recorded, _archive_entry in items
         if (record := active_by_slot.get(item.slot)) is not None
+        and record.slot in {row.slot for row in active_state.slots}
     ]
     if remaining:
-        _assert_absent_validate_rows_safe(
-            config,
-            remaining,
-            host_process_census=archived_prefix < len(items) and not census_prechecked,
-        )
-        active_state = _write_active_rows_removed(
+        active_state = _append_active_rows_removed(
             config,
             active_state,
             tuple(record.slot for record in remaining),
-            evidence_by_slot={
-                item.slot: _absent_validate_recovery_evidence(item, entry)
-                for item, _record, entry in items
-            },
+            evidence_by_slot=evidence_by_slot,
             event_writer=writer,
-            previous_verified=prepared is not None,
         )
         _interrupt_for_test("after-absent-validate-active-delete")
     # EVENTS is authoritative.  A crash can occur after either append-only

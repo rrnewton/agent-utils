@@ -20,7 +20,7 @@ use crate::ensure_states::{
 };
 use crate::global_state::{event_log_status, load_event_chain, EventLogStatus};
 use crate::hold_write::{
-    active_document, refuse_target_storage_except_nested_tolerant, validate_global,
+    active_document, refuse_target_storage_except_nested_tolerant, validate_global_tolerating,
 };
 use crate::journals_state::parse_journals;
 use crate::status_state::{process_state, read_process_identity, Identity};
@@ -368,6 +368,44 @@ fn heartbeat_lock_wait(ttl_seconds: f64) -> std::time::Duration {
     }
 }
 
+/// This registry's outstanding recover-absent-validate-rows batch:
+/// its item slots and its journal file name with the item count.
+/// Mirrors the Python edition's `_outstanding_absent_validate_batch`
+/// for the heartbeat's beside-batch tolerance (#2570).
+fn absent_validate_batch(
+    cfg: &Cfg,
+) -> (std::collections::HashSet<String>, Option<(String, usize)>) {
+    let mut slots = std::collections::HashSet::new();
+    let mut journal: Option<(String, usize)> = None;
+    let Ok(entries) = std::fs::read_dir(&cfg.control) else {
+        return (slots, journal);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("ACTIVE.") || !name.ends_with(".journal") {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(raw) = serde_json::from_str::<Value>(&contents) else {
+            continue;
+        };
+        let Some(raw) = raw.as_object() else {
+            continue;
+        };
+        if raw.get("kind").and_then(Value::as_str) != Some("recover-absent-validate-rows") {
+            continue;
+        }
+        if let Some(scoped) = crate::journals_state::journal_scoped_slots(raw) {
+            let count = scoped.len();
+            slots.extend(scoped);
+            journal = Some((name, count));
+        }
+    }
+    (slots, journal)
+}
+
 /// Refresh the named slot's heartbeat, printing the outcome.
 pub(crate) fn heartbeat(
     root: Option<&Path>,
@@ -451,7 +489,26 @@ pub(crate) fn heartbeat(
         )?;
         refuse_partial_state_allow_seals(&cfg.control)?;
     }
-    validate_global(root, &cfg)?;
+    // Only the caller's row is judged (#2570): the exact overlap of
+    // an outstanding absent-validation batch is tolerated, as the
+    // Python edition's shared beside-batch helper tolerates it, and
+    // this slot belonging to that batch still refuses by name.
+    let (batch_slots, batch_journal) = absent_validate_batch(&cfg);
+    if batch_slots.contains(slot) {
+        return Err(format!(
+            "slot '{slot}' belongs to the interrupted absent-validation-row batch; \
+             replay it with 'wrkslots recover' first"
+        ));
+    }
+    if let Some((name, count)) = &batch_journal {
+        eprintln!(
+            "wrkslots: proceeding beside the interrupted absent-validation-row batch in \
+             {}: its {count} row(s) stay active and archived until it is replayed; \
+             'wrkslots recover' will finish it",
+            cfg.control.join(name).display()
+        );
+    }
+    validate_global_tolerating(root, &cfg, &batch_slots)?;
     let prepared_active = active_document(root, &cfg, &selected)?;
     let record = prepared_active
         .get("slots")
@@ -508,9 +565,11 @@ pub(crate) fn heartbeat(
         let journals = parse_journals(root)?;
         if let Some(names) = journals.get("journals").and_then(Value::as_array) {
             for name in names.iter().filter_map(Value::as_str) {
-                if let Some(message) =
-                    crate::journals_state::journal_blocker_message_scoped(&cfg.control, name, slot)
-                {
+                if let Some(message) = crate::journals_state::journal_blocker_message_heartbeat(
+                    &cfg.control,
+                    name,
+                    slot,
+                ) {
                     return Err(message);
                 }
             }
@@ -624,9 +683,11 @@ pub(crate) fn heartbeat(
         let journals = parse_journals(root)?;
         if let Some(names) = journals.get("journals").and_then(Value::as_array) {
             for name in names.iter().filter_map(Value::as_str) {
-                if let Some(message) =
-                    crate::journals_state::journal_blocker_message_scoped(&cfg.control, name, slot)
-                {
+                if let Some(message) = crate::journals_state::journal_blocker_message_heartbeat(
+                    &cfg.control,
+                    name,
+                    slot,
+                ) {
                     return Err(message);
                 }
             }

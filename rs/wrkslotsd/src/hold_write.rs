@@ -30,6 +30,20 @@ type Result<T> = std::result::Result<T, String>;
 /// global-state validation does: duplicate slots and agents across
 /// machines, duplicate archived slots, and active/archived overlap.
 pub(crate) fn validate_global(root: Option<&Path>, cfg: &Cfg) -> Result<()> {
+    validate_global_tolerating(root, cfg, &std::collections::HashSet::new())
+}
+
+/// `validate_global` tolerating the active/archived overlap of the
+/// given slots only: the exact rows of an outstanding
+/// recover-absent-validate-rows batch, whose archive and removal now
+/// commit together (#2571) but whose interrupted journal a heartbeat
+/// may still meet (#2570, mirroring the Python edition's
+/// `_validate_global_state_beside_absent_batch`).
+pub(crate) fn validate_global_tolerating(
+    root: Option<&Path>,
+    cfg: &Cfg,
+    tolerated: &std::collections::HashSet<String>,
+) -> Result<()> {
     let mut slot_machine: Vec<(String, String)> = Vec::new();
     let mut agent_slot: Vec<(String, String)> = Vec::new();
     let mut archived: Vec<(String, String)> = Vec::new();
@@ -88,6 +102,9 @@ pub(crate) fn validate_global(root: Option<&Path>, cfg: &Cfg) -> Result<()> {
         }
     }
     for (name, archive_machine) in &archived {
+        if tolerated.contains(name) {
+            continue;
+        }
         if let Some((_, active_machine)) = slot_machine.iter().find(|(slot, _)| slot == name) {
             return Err(format!(
                 "slot '{name}' is active on {active_machine} and archived on {archive_machine}"

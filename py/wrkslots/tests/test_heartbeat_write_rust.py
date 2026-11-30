@@ -326,3 +326,92 @@ def test_heartbeat_refuses_without_fixture_attestation(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "fixture-only" in result.stderr
     assert _active(rust_root)["revision"] == 7
+
+
+def _add_absent_batch(root: Path) -> None:
+    """Half-applied absent-validation batch for slot 'gone' (#2570)."""
+
+    active_path = root / "worktrees" / "ACTIVE.node-a.json"
+    active = json.loads(active_path.read_text())
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    gone_dir = wrkslots_cli._slot_directory(config, "gone", "validate")
+    gone = dict(active["slots"][0])
+    gone["slot"] = "gone"
+    gone["agent"] = "validate-a"
+    gone["slot_type"] = "validate"
+    gone["checkouts"] = [
+        dict(
+            gone["checkouts"][0],
+            path=(gone_dir / "repo").relative_to(config.root).as_posix(),
+        )
+    ]
+    active["slots"].append(gone)
+    active_path.write_text(json.dumps(active))
+    record = wrkslots_cli._record_from_obj(gone, "test gone record")
+    item = wrkslots_cli.AbsentValidateRow(
+        machine="node-a",
+        slot="gone",
+        generation=1,
+        record_sha256=wrkslots_cli._record_sha256(record),
+    )
+    entry = wrkslots_cli._absent_validate_archive_entry(
+        record, item, "2026-10-26T02:00:00Z"
+    )
+    # Import the two-row state, then land the batch's archive event
+    # and snapshot, leaving the ACTIVE row in place: the durable
+    # half of the interrupted batch.
+    wrkslots_cli._ensure_event_log(config, "node-a", require_repository=False)
+    archive = wrkslots_cli._load_archive(config, require_repository=False)
+    writer = wrkslots_cli._event_writer(config, "node-a")
+    writer.append(
+        "archive-state-recorded",
+        {
+            "action": "absent-validation-row-recovered",
+            "slot": "gone",
+            "previous_revision": archive.revision,
+            "revision": archive.revision + 1,
+            "record": entry,
+            "evidence": wrkslots_cli._absent_validate_recovery_evidence(item, entry),
+        },
+    )
+    archive = wrkslots_cli._load_archive(config, require_repository=False)
+    wrkslots_cli._atomic_write_json(
+        wrkslots_cli._archive_path(config, "node-a"),
+        wrkslots_cli._archive_to_obj(archive),
+    )
+    identity = _live_identity()
+    journal = {
+        "schema": 2,
+        "kind": "recover-absent-validate-rows",
+        "machine": "node-a",
+        "host_id": identity["host_id"],
+        "slot": "absent-validate-rows",
+        "input_sha256": "c" * 64,
+        "cursor": 0,
+        "actor": identity,
+        "items": [
+            {
+                "input": {
+                    "machine": "node-a",
+                    "slot": "gone",
+                    "generation": 1,
+                    "record_sha256": item.record_sha256,
+                },
+                "record": gone,
+                "archive_entry": entry,
+            }
+        ],
+    }
+    wrkslots_cli._write_journal(config, journal)
+
+
+def test_heartbeat_beside_absent_batch_matches_python(tmp_path: Path) -> None:
+    rust_root, oracle_root = _pair(tmp_path)
+    _add_absent_batch(rust_root)
+    _add_absent_batch(oracle_root)
+    assert _python_hb(oracle_root, "slot-a", "agent-slot-a", os.getpid(), 1) == 0
+    result = _rust_hb(rust_root, "slot-a", "agent-slot-a", os.getpid(), 1)
+    assert result.returncode == 0, result.stderr
+    assert "'wrkslots recover' will finish it" in result.stderr
+    assert _active(rust_root) == _active(oracle_root)
+    assert _active(rust_root)["revision"] == 8

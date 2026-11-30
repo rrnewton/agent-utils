@@ -1261,6 +1261,11 @@ fn execute_recovery(
             .cloned()
             .unwrap_or_default();
         // Bounded commits (#1701): chunks of 64, cursor per chunk.
+        // Each chunk is one commit (#2571, mirroring the Python
+        // edition): its archive events and its ACTIVE-removal events
+        // append back to back, the cursor advances past both, and
+        // neither snapshot is materialized until every chunk landed.
+        let mut active_revision = active.get("revision").and_then(Value::as_i64).unwrap_or(0);
         let mut index = 0usize;
         while index < planned.len() {
             let end = (index + 64).min(planned.len());
@@ -1282,6 +1287,24 @@ fn execute_recovery(
                 )?;
                 archive_records.push(item.entry.clone());
             }
+            for item in &planned[index..end] {
+                let previous = active_revision;
+                active_revision += 1;
+                append_event(
+                    cfg,
+                    selected,
+                    "active-state-recorded",
+                    json!({
+                        "action": "absent-validation-row-recovered",
+                        "slot": item.row.slot,
+                        "previous_revision": previous,
+                        "revision": active_revision,
+                        "previous_record_sha256": canonical_sha256(&item.record).map_err(|error| error.to_string())?,
+                        "record": Value::Null,
+                        "evidence": recovery_evidence(&item.row, &item.entry),
+                    }),
+                )?;
+            }
             index = end;
             journal["cursor"] = json!(index);
             write_batch_journal(root, cfg, selected, &journal)?;
@@ -1290,31 +1313,7 @@ fn execute_recovery(
             "schema": 2, "machine": selected,
             "revision": archive_revision, "records": archive_records,
         });
-        atomic_write_json(
-            &cfg.control.join(format!("ARCHIVED.{selected}.json")),
-            &archive_doc,
-        )?;
-        // ACTIVE removal, one event per row.
-        let mut active_revision = active.get("revision").and_then(Value::as_i64).unwrap_or(0);
         let removed: Vec<String> = planned.iter().map(|item| item.row.slot.clone()).collect();
-        for item in planned {
-            let previous = active_revision;
-            active_revision += 1;
-            append_event(
-                cfg,
-                selected,
-                "active-state-recorded",
-                json!({
-                    "action": "absent-validation-row-recovered",
-                    "slot": item.row.slot,
-                    "previous_revision": previous,
-                    "revision": active_revision,
-                    "previous_record_sha256": canonical_sha256(&item.record).map_err(|error| error.to_string())?,
-                    "record": Value::Null,
-                    "evidence": recovery_evidence(&item.row, &item.entry),
-                }),
-            )?;
-        }
         let active_slots: Vec<Value> = active
             .get("slots")
             .and_then(Value::as_array)
