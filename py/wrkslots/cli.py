@@ -10828,6 +10828,23 @@ def _event_file_names(directory: Path) -> tuple[str, ...]:
     return tuple(sorted(name for name in names if complete_pattern.fullmatch(name)))
 
 
+def _memoized_event_file_names(directory: Path) -> tuple[str, ...]:
+    """Event file names listed once per command for replay passes (#2567).
+
+    _load_events and the writer keep the fresh listing (a stray entry or an
+    append between loads must be seen); resumable folds reuse this one and
+    forget it where the command itself appends.
+    """
+
+    if not _ACTIVE_EVENT_MEMO:
+        return _event_file_names(directory)
+    cache = _ACTIVE_EVENT_MEMO[-1].event_names
+    key = str(directory)
+    if key not in cache:
+        cache[key] = _event_file_names(directory)
+    return cache[key]
+
+
 def _event_files(directory: Path) -> list[Path]:
     return [directory / name for name in _event_file_names(directory)]
 
@@ -10977,6 +10994,16 @@ class _EventMemo:
     identities: dict[str, _EventFileIdentity | None] = dataclasses.field(
         default_factory=dict
     )
+    #: Event file names listed once in this scope (#2567 Step A2).
+    event_names: dict[str, tuple[str, ...]] = dataclasses.field(
+        default_factory=dict
+    )
+    #: Prefixes already verified in this scope, by (directory, count, tip),
+    #: with the names and identities that verification saw (#2567 Step A2).
+    trusted_prefixes: dict[
+        tuple[str, int, str],
+        tuple[tuple[str, ...], tuple[_EventFileIdentity | None, ...]],
+    ] = dataclasses.field(default_factory=dict)
     #: Derived states of _resumable_event_fold at a verified tip (#2468):
     #: (count, tip digest, state, file identities), keyed by (config,
     #: machine, fold name). Small: a fold keeps what it derives, never events.
@@ -11119,6 +11146,11 @@ def _forget_event_chain(directory: Path, machine: str) -> None:
         prefix = str(directory) + os.sep
         for key in [key for key in memo.identities if key.startswith(prefix)]:
             del memo.identities[key]
+        memo.event_names.pop(str(directory), None)
+        for prefix_key in [
+            k for k in memo.trusted_prefixes if k[0] == str(directory)
+        ]:
+            del memo.trusted_prefixes[prefix_key]
 
 
 def _load_events(config: Config, machine: str | None = None) -> tuple[dict[str, object], ...]:
@@ -12101,6 +12133,12 @@ def _stream_prefix_trusted(
     out: the hash chain makes that digest cover every earlier event.
     """
 
+    if _ACTIVE_EVENT_MEMO:
+        remembered = _ACTIVE_EVENT_MEMO[-1].trusted_prefixes.get(
+            (str(directory), count, tip)
+        )
+        if remembered is not None and remembered == (tuple(names), tuple(identities)):
+            return True
     if not (
         0 < count <= len(names)
         and len(identities) == count
@@ -12117,11 +12155,17 @@ def _stream_prefix_trusted(
             "append-only event",
         )
         raw_tip = _as_str(tip_mapping["sha256"], "append-only event.sha256")
-        return raw_tip == tip and _event_digest(
+        trusted = raw_tip == tip and _event_digest(
             {key: value for key, value in tip_mapping.items() if key != "sha256"}
         ) == raw_tip
     except StateError:
         return False
+    if trusted and _ACTIVE_EVENT_MEMO:
+        _ACTIVE_EVENT_MEMO[-1].trusted_prefixes[(str(directory), count, tip)] = (
+            tuple(names),
+            tuple(identities),
+        )
+    return trusted
 
 
 @dataclasses.dataclass(frozen=True)
@@ -12288,7 +12332,7 @@ def _resumable_event_fold(
     memo = _ACTIVE_EVENT_MEMO[-1] if _ACTIVE_EVENT_MEMO else None
     key = (config, machine, spec.name)
     directory = _event_directory(config, machine)
-    names = _event_file_names(directory)
+    names = _memoized_event_file_names(directory)
     state = spec.initial()
     identities: list[_EventFileIdentity | None] = []
     previous = "0" * 64
@@ -12385,7 +12429,7 @@ def _states_from_event_stream(
     if cached is not None:
         count, cached_tip, cached_fold, cached_identities = cached
         directory = _event_directory(config, machine)
-        names = _event_file_names(directory)
+        names = _memoized_event_file_names(directory)
         if _stream_prefix_trusted(directory, names, count, cached_tip, cached_identities):
             # The remembered tip still ends the prefix: the hash
             # chain makes that digest cover every earlier event,

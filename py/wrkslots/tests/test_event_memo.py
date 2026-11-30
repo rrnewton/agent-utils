@@ -1369,3 +1369,58 @@ def test_status_sweeps_event_identities_once_per_command(
     report = json.loads(capsys.readouterr().out)
     assert report["control_dir"] == str(config.control)
     assert calls <= 4 * total + 16, f"{calls} identity stats for {total} events"
+
+
+def test_status_trusts_a_verified_prefix_without_rewalking_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One command walks a verified prefix once, not once per pass (#2567).
+
+    After the first prefix verification, later passes compare the freshly
+    listed names tuple with the remembered one (a C-speed tuple compare)
+    instead of re-walking every file, and the directory listing itself is
+    computed once. The counts, never wall time, are the pinned cost.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    cli._ensure_event_log(config)
+    writer = cli._event_writer(config, "testhost")
+    for _ in range(30):
+        writer.append(
+            "operation-progress-recorded",
+            {
+                "slot": "bench",
+                "operation": "heartbeat",
+                "journal": {"schema": 1, "kind": "heartbeat", "slot": "bench", "generation": 1},
+            },
+        )
+    total = len(cli._event_files(cli._event_directory(config)))
+    walks = 0
+    memoized = cli._memoized_event_file_identity
+
+    def counted_memoized(path: object) -> object:
+        nonlocal walks
+        walks += 1
+        return memoized(path)  # type: ignore[arg-type]
+
+    listings = 0
+    listdir = os.listdir
+
+    def counted_listdir(path: object) -> object:
+        nonlocal listings
+        if "EVENTS." in str(path):
+            listings += 1
+        return listdir(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "_memoized_event_file_identity", counted_memoized)
+    monkeypatch.setattr(os, "listdir", counted_listdir)
+    argv = ["--project-root", str(project), "--machine", "testhost", "status", "--format", "json"]
+    assert cli.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["control_dir"] == str(config.control)
+    assert walks <= 4 * total + 16, f"{walks} prefix-walk calls for {total} events"
+    # _load_events keeps its fresh listing (a stray entry between loads must
+    # refuse); the replay passes share one. A handful of one-off listings is
+    # the bound, not one per pass.
+    assert listings <= 6, f"{listings} event-directory listings in one command"
