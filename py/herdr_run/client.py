@@ -82,6 +82,10 @@ class Pane:
     pane_id: str
     tab_id: str
     workspace_id: str
+    #: Herdr's restore failure for this pane, when the saved session could not be brought back
+    #: (for example its saved directory is gone). A pane carrying one is listed but has no
+    #: process: ``pane process-info`` answers ``pane_not_found`` for it.
+    restore_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -674,6 +678,7 @@ class HerdrClient:
                 pane_id=_required_string(entry, "pane_id", "pane list entry"),
                 tab_id=_required_string(entry, "tab_id", "pane list entry"),
                 workspace_id=_required_string(entry, "workspace_id", "pane list entry"),
+                restore_error=_optional_string(entry, "restore_error", "pane list entry"),
             )
             for entry in entries
         )

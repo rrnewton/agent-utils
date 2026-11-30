@@ -508,6 +508,7 @@ mod tests {
                     pane_id: pane_id.to_owned(),
                     tab_id: "w1:t1".to_owned(),
                     workspace_id: "w1".to_owned(),
+                    restore_error: None,
                 }],
                 shell_pids: BTreeMap::from([(pane_id.to_owned(), shell_pid)]),
                 workspace_queries: AtomicUsize::new(0),
@@ -1077,6 +1078,7 @@ mod tests {
                 pane_id: pane_id.to_owned(),
                 tab_id: "w1:t2".to_owned(),
                 workspace_id: "w1".to_owned(),
+                restore_error: None,
             });
         }
         fake

@@ -525,6 +525,10 @@ pub struct Pane {
     pub tab_id: String,
     /// Herdr workspace identifier.
     pub workspace_id: String,
+    /// Herdr's restore failure for this pane, when the saved session could not be brought
+    /// back (for example its saved directory is gone). A pane carrying one is listed but has
+    /// no process: `pane process-info` answers `pane_not_found` for it.
+    pub restore_error: Option<String>,
 }
 
 /// A pane's foreground-process state as reported by Herdr.
@@ -961,6 +965,7 @@ impl HerdrClient {
                     pane_id: required_string(pane, "pane_id", "pane list entry")?,
                     tab_id: required_string(pane, "tab_id", "pane list entry")?,
                     workspace_id: required_string(pane, "workspace_id", "pane list entry")?,
+                    restore_error: optional_string(pane, "restore_error", "pane list entry")?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

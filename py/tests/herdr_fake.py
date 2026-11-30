@@ -55,6 +55,16 @@ class FakeHerdrClient:
         self._tabs_created: dict[str, int] = {}
         #: Panes reported as running a job rather than sitting at a prompt.
         self.busy_panes: set[str] = set()
+        #: Panes whose saved session failed to restore: listed with this ``restore_error`` and
+        #: given no process, so ``process_info`` answers ``pane_not_found`` for them.
+        self.restore_errors: dict[str, str] = {}
+        #: Panes listed normally but with no process behind them: ``process_info`` answers
+        #: ``pane_not_found`` even though ``panes`` still shows them.
+        self.dead_panes: set[str] = set()
+        #: Per dead pane, how many ``pane_not_found`` answers to give before answering as a live
+        #: shell instead, as if another invocation re-created the pane in the meantime.
+        self.revive_dead_after: dict[str, int] = {}
+        self._dead_probes: dict[str, int] = {}
         #: Per-pane shell pid, so a sweep can plant a shell that /proc does or does not know.
         self.shell_pids: dict[str, int] = {}
         #: When true, ``panes`` fails the way an unreachable server does. Distinguishing that from
@@ -107,6 +117,7 @@ class FakeHerdrClient:
         # A real workspace arrives with one default tab labelled "1".
         tab = FakeTab(tab_id=tab_id, label="1", workspace_id=workspace_id, pane_ids=[pane_id])
         self.workspaces[workspace_id] = FakeWorkspace(workspace_id, label, {tab_id: tab})
+        self._tabs_created[workspace_id] = 1
         return workspace_id, tab_id, pane_id
 
     def tab_id_for_label(self, workspace_id: str, label: str) -> str | None:
@@ -163,7 +174,14 @@ class FakeHerdrClient:
                 continue
             for tab in workspace.tabs.values():
                 for pane_id in tab.pane_ids:
-                    out.append(Pane(pane_id=pane_id, tab_id=tab.tab_id, workspace_id=workspace.workspace_id))
+                    out.append(
+                        Pane(
+                            pane_id=pane_id,
+                            tab_id=tab.tab_id,
+                            workspace_id=workspace.workspace_id,
+                            restore_error=self.restore_errors.get(pane_id),
+                        )
+                    )
         return tuple(out)
 
     def pane_exists(self, pane_id: str) -> bool:
@@ -175,6 +193,18 @@ class FakeHerdrClient:
         self.probed.append(pane_id)
         if self.fail_process_info:
             raise HerdrUnavailable("pane process-info: herdr is not answering")
+        if pane_id in self.dead_panes or pane_id in self.restore_errors:
+            self._dead_probes[pane_id] = self._dead_probes.get(pane_id, 0) + 1
+            allowed = self.revive_dead_after.get(pane_id)
+            if allowed is not None and self._dead_probes[pane_id] > allowed:
+                self.dead_panes.discard(pane_id)
+                self.restore_errors.pop(pane_id, None)
+                shell_pid = self.shell_pids.get(pane_id, 100)
+                return ProcessInfo(pane_id=pane_id, shell_pid=shell_pid, foreground_pgid=shell_pid, foreground=((shell_pid, "bash", "/bin/bash"),))
+            raise HerdrUnavailable(
+                f'pane process-info {pane_id}: {{"error":{{"code":"pane_not_found",'
+                f'"message":"no live process for pane {pane_id}"}}}}'
+            )
         shell_pid = self.shell_pids.get(pane_id, 100)
         if pane_id in self.busy_panes:
             return ProcessInfo(pane_id=pane_id, shell_pid=shell_pid, foreground_pgid=shell_pid + 100, foreground=((shell_pid + 100, "git", "git push"),))

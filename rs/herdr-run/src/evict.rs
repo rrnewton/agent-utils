@@ -1316,6 +1316,7 @@ mod tests {
                 pane_id: pane.to_owned(),
                 tab_id: tab.to_owned(),
                 workspace_id: "w1".to_owned(),
+                restore_error: None,
             });
             if let Some(pid) = idle_shell {
                 self.idle.lock().unwrap().insert(pane.to_owned(), pid);
@@ -1459,6 +1460,7 @@ mod tests {
                     pane_id: pair[0].as_str().unwrap().to_owned(),
                     tab_id: pair[1].as_str().unwrap().to_owned(),
                     workspace_id: "w1".to_owned(),
+                    restore_error: None,
                 })
                 .collect::<Vec<_>>();
             let records = case["records"].as_array().unwrap().clone();
@@ -1565,6 +1567,7 @@ mod tests {
                     pane_id: pair[0].as_str().unwrap().to_owned(),
                     tab_id: pair[1].as_str().unwrap().to_owned(),
                     workspace_id: "w1".to_owned(),
+                    restore_error: None,
                 })
                 .collect::<Vec<_>>();
             let records = case["records"].as_array().unwrap().clone();
@@ -1771,6 +1774,7 @@ mod tests {
             pane_id: "sibling".to_owned(),
             tab_id: format!("tab-{old}"),
             workspace_id: "w1".to_owned(),
+            restore_error: None,
         });
         let sweep = retire_idle_tabs(
             &world.fake,

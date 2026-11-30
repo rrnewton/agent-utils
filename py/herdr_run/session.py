@@ -22,12 +22,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from herdr_run import output
 from herdr_run.audit import make_private_dirs
-from herdr_run.client import HerdrClient
+from herdr_run.client import HerdrClient, Pane
 from herdr_run.config import Config, render_tab_name
 from herdr_run.errors import HerdrUnavailable
-from herdr_run.state import open_lock_file, session_lock_path
-from herdr_run.textfmt import json_text, quote, strict_json_loads
+from herdr_run.state import open_lock_file, pane_lock_path, session_lock_path
+from herdr_run.textfmt import json_text, os_error_text, quote, strict_json_loads
 
 if TYPE_CHECKING:
     from herdr_run.evict import PaneReservation
@@ -229,6 +230,119 @@ def _enforce_pane_cap(
     raise HerdrUnavailable(message)
 
 
+def _dead_pane_reason(client: HerdrClient, pane: Pane) -> str | None:
+    """Positive evidence that ``pane`` is dead, or ``None`` when it is not proven dead.
+
+    A pane left behind by a failed Herdr restore is still listed, but it has no process: the
+    listing carries a ``restore_error``, or ``process-info`` answers ``pane_not_found`` while
+    the listing still shows the pane. Anything else -- a live shell, a busy shell, or a
+    control call that failed for an unrelated reason -- is NOT evidence, and the caller must
+    leave the pane alone: failing closed only costs a refused replacement, while closing a
+    live or human-used pane would destroy work.
+    """
+    if pane.restore_error:
+        return "pane list reports a restore error for the pane"
+    try:
+        client.process_info(pane.pane_id)
+    except HerdrUnavailable as exc:
+        if "pane_not_found" in str(exc):
+            return "pane process-info reports pane_not_found"
+        return None
+    return None
+
+
+def _replace_dead_pane(
+    client: HerdrClient,
+    config: Config,
+    workspace_id: str,
+    tab_id: str,
+    pane: Pane,
+    tab_label: str,
+    cwd: str,
+    created: list[str],
+) -> str:
+    """Close a proven-dead pane's tab and re-create it under the same label; return the tab id.
+
+    Only ever called for a pane in the configured command workspace, under the account-global
+    resolution lock. The pane's own lock is taken without waiting (the same lock reap takes
+    before a close), and the pane is re-listed and re-judged under it, so a pane another
+    invocation just re-created is never closed. A close or re-create that fails is reported
+    plainly (exit 69) with the state left as it is; there is no retry loop.
+    """
+    lock = open_lock_file(pane_lock_path(pane.pane_id))
+    try:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise HerdrUnavailable(
+                f"pane {quote(pane.pane_id)} looks dead, but another herdr-run holds its pane "
+                "lock; not replacing it"
+            ) from None
+        except OSError as exc:
+            raise HerdrUnavailable(
+                f"cannot lock dead pane {quote(pane.pane_id)} before replacing it: "
+                f"{os_error_text(exc)}"
+            ) from exc
+        try:
+            listed = client.panes(workspace_id)
+        except HerdrUnavailable as exc:
+            raise HerdrUnavailable(
+                f"cannot re-list panes before replacing dead pane {quote(pane.pane_id)}: {exc}"
+            ) from exc
+        current = next((item for item in listed if item.pane_id == pane.pane_id), None)
+        if current is None or current.tab_id != tab_id or current.workspace_id != workspace_id:
+            raise HerdrUnavailable(
+                f"pane {quote(pane.pane_id)} changed before it could be replaced; "
+                "leaving the session as it is"
+            )
+        reason = _dead_pane_reason(client, current)
+        if reason is None:
+            # Another invocation re-created the pane in the meantime: use it as it stands.
+            return tab_id
+        try:
+            client.close_tab(tab_id)
+        except HerdrUnavailable as exc:
+            raise HerdrUnavailable(
+                f"cannot close dead restored pane {quote(pane.pane_id)} (tab {quote(tab_id)}): "
+                f"{exc}; leaving the session as it is"
+            ) from exc
+        try:
+            new_tab_id = client.create_tab(workspace_id=workspace_id, label=tab_label, cwd=cwd)
+        except HerdrUnavailable as exc:
+            raise HerdrUnavailable(
+                f"closed dead restored pane {quote(pane.pane_id)} (tab {quote(tab_id)}) but "
+                f"cannot re-create its tab: {exc}"
+            ) from exc
+        created.append("tab")
+        output.diagnostic(
+            f"herdr-run: replaced dead restored pane {pane.pane_id} (tab {tab_id}) in workspace "
+            f"{config.workspace}: {reason}"
+        )
+        return new_tab_id
+    finally:
+        lock.close()
+
+
+def _replace_if_dead(
+    client: HerdrClient,
+    config: Config,
+    workspace_id: str,
+    tab_id: str,
+    tab_label: str,
+    cwd: str,
+    created: list[str],
+) -> str:
+    """Replace ``tab_id``'s pane when it is proven dead; otherwise return ``tab_id`` unchanged."""
+    panes = [pane for pane in client.panes(workspace_id) if pane.tab_id == tab_id]
+    if len(panes) != 1:
+        # No pane (the caller reports it) or a split tab (refused as ambiguous): neither is a
+        # dead-pane replacement, and closing anything here would be a guess.
+        return tab_id
+    if _dead_pane_reason(client, panes[0]) is None:
+        return tab_id
+    return _replace_dead_pane(client, config, workspace_id, tab_id, panes[0], tab_label, cwd, created)
+
+
 def _cache_still_valid(
     client: HerdrClient,
     cached: _CacheRecord,
@@ -252,12 +366,22 @@ def _cache_still_valid(
             return False
     except HerdrUnavailable:
         return False
-    return any(
-        pane.pane_id == cached.pane_id
-        and pane.tab_id == cached.tab_id
-        and pane.workspace_id == cached.workspace_id
-        for pane in client.panes(cached.workspace_id)
+    matched = next(
+        (
+            pane
+            for pane in client.panes(cached.workspace_id)
+            if pane.pane_id == cached.pane_id
+            and pane.tab_id == cached.tab_id
+            and pane.workspace_id == cached.workspace_id
+        ),
+        None,
     )
+    if matched is None:
+        return False
+    # Liveness is part of re-validation: a pane left dead by a failed restore still satisfies
+    # every id/label check above, so without this the cache would hand back a pane with no
+    # process behind it on every run.
+    return _dead_pane_reason(client, matched) is None
 
 
 @contextmanager
@@ -332,6 +456,8 @@ def _resolve_target_locked(
         created.extend(["workspace", "tab"])
     else:
         tab_id = client.tab_id_for_label(workspace_id, tab_label)
+        if tab_id is not None:
+            tab_id = _replace_if_dead(client, config, workspace_id, tab_id, tab_label, cwd, created)
         if tab_id is None:
             # Imported here, not at module level: evict reaches session through sweep.
             from herdr_run.evict import reuse_idle_tab

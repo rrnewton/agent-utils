@@ -18,6 +18,7 @@ import pytest
 
 import herdr_run.state as state
 from herdr_run.identity import current_boot_id, process_start_ticks
+from herdr_run.state import open_lock_file, pane_lock_path
 from herdr_run.client import HerdrClient
 from herdr_run.config import Config
 from herdr_run.errors import ConfigError, HerdrUnavailable
@@ -470,3 +471,165 @@ def test_pane_cap_replaces_the_least_recently_used_idle_tab(tmp_path: object) ->
     assert fake.closed_tabs == [victim.tab_id]
     assert len(fake.panes()) == 3
     assert victim.pane_id not in {pane.pane_id for pane in fake.panes()}
+
+
+# --- dead restored panes are replaced, never reused (#2583) ---------------------------------------
+#
+# A Herdr restore whose saved directory is gone leaves the pane listed (with a restore_error, or
+# at least with no process behind it) but dead. Bring-up must close that tab and re-create it
+# under the same label instead of choosing the dead pane again on every run.
+
+_RESTORE_ERROR = "Saved directory is unavailable. Restore the directory and restart this session."
+
+
+def _kill_pane(fake: FakeHerdrClient, pane_id: str, *, restore_error: bool) -> None:
+    if restore_error:
+        fake.restore_errors[pane_id] = _RESTORE_ERROR
+    else:
+        fake.dead_panes.add(pane_id)
+
+
+def test_restore_failed_pane_is_replaced_on_the_cache_path(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+
+    second = resolve_target(_client(fake), config, "agent")
+
+    assert second.from_cache is False
+    assert second.pane_id != first.pane_id
+    assert second.tab_id != first.tab_id
+    assert fake.closed_tabs == [first.tab_id]
+    workspace = fake.workspaces[second.workspace_id]
+    assert workspace.tabs[second.tab_id].label == "agent"
+    # The cache is republished with the new ids, and a third run reuses the new pane as-is.
+    with open(cache_path(config), encoding="utf-8") as handle:
+        cached = json.load(handle)
+    entry = next(iter(cached.values()))
+    assert entry["pane_id"] == second.pane_id
+    assert entry["tab_id"] == second.tab_id
+    third = resolve_target(_client(fake), config, "agent")
+    assert third.from_cache is True
+    assert third.pane_id == second.pane_id
+    assert fake.closed_tabs == [first.tab_id]
+
+
+def test_restore_failed_pane_is_replaced_without_cache(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+
+    second = resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert second.pane_id != first.pane_id
+    assert fake.closed_tabs == [first.tab_id]
+
+
+def test_pane_not_found_pane_is_replaced_on_both_paths(tmp_path: object) -> None:
+    for use_cache in (True, False):
+        root = str(tmp_path)
+        fake = FakeHerdrClient()
+        config = _config(root)
+        first = resolve_target(_client(fake), config, "agent")
+        _kill_pane(fake, first.pane_id, restore_error=False)
+
+        second = resolve_target(_client(fake), config, "agent", use_cache=use_cache)
+
+        assert second.pane_id != first.pane_id
+        assert fake.closed_tabs == [first.tab_id]
+
+
+def test_live_pane_is_never_replaced(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    fake.busy_panes.add(first.pane_id)
+
+    second = resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert second.pane_id == first.pane_id
+    assert fake.closed_tabs == []
+
+
+def test_dead_pane_in_another_workspace_is_never_replaced(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    other_id, other_tab, other_pane = fake.create_workspace(label="someone-else", cwd=root)
+    _kill_pane(fake, other_pane, restore_error=True)
+
+    target = resolve_target(_client(fake), config, "agent")
+
+    assert target.workspace_id != other_id
+    assert fake.closed_tabs == []
+    assert other_tab in fake.workspaces[other_id].tabs
+
+
+def test_ambiguous_process_info_failure_closes_nothing(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    fake.fail_process_info = True
+
+    second = resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert second.pane_id == first.pane_id
+    assert fake.closed_tabs == []
+
+
+def test_replacement_refuses_while_another_run_holds_the_pane_lock(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+
+    lock = open_lock_file(pane_lock_path(first.pane_id))
+    try:
+        import fcntl
+
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        with pytest.raises(HerdrUnavailable) as caught:
+            resolve_target(_client(fake), config, "agent", use_cache=False)
+    finally:
+        lock.close()
+    assert caught.value.exit_code == 69
+    assert fake.closed_tabs == []
+
+
+def test_pane_revived_before_the_close_is_not_closed(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=False)
+    # Two dead answers (cache check, label check); the under-lock re-check finds a live shell.
+    fake.revive_dead_after[first.pane_id] = 2
+
+    second = resolve_target(_client(fake), config, "agent")
+
+    assert second.pane_id == first.pane_id
+    assert fake.closed_tabs == []
+
+
+def test_failed_close_reports_plainly_and_leaves_state_as_is(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+    fake.failing_close.add(first.tab_id)
+    creates_before = [call for call in fake.calls if call.startswith("create_tab")]
+
+    with pytest.raises(HerdrUnavailable) as caught:
+        resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert caught.value.exit_code == 69
+    assert first.tab_id in fake.workspaces[first.workspace_id].tabs
+    assert [call for call in fake.calls if call.startswith("create_tab")] == creates_before

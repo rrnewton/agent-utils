@@ -275,6 +275,7 @@ mod tests {
                     pane_id: format!("w1:p{index}"),
                     tab_id: "w1:t1".to_owned(),
                     workspace_id: "w1".to_owned(),
+                    restore_error: None,
                 })
                 .collect())
         }

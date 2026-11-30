@@ -14,11 +14,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
-use crate::client::HerdrApi;
+use crate::client::{HerdrApi, Pane};
 use crate::config::{render_tab_name, Config};
 use crate::error::{HerdrRunError, Result};
 use crate::evict;
-use crate::state::{open_lock_file, session_lock_path};
+use crate::output;
+use crate::state::{open_lock_file, pane_lock_path, session_lock_path};
 use crate::textfmt::{json_pretty, quote, strict_json};
 
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -142,7 +143,15 @@ fn resolve_target_locked<A: HerdrApi + ?Sized>(
     let (workspace_id, tab_id) = match client.workspace_id_for_label(&config.workspace)? {
         Some(workspace_id) => {
             let tab_id = match client.tab_id_for_label(&workspace_id, &tab_label)? {
-                Some(tab_id) => tab_id,
+                Some(tab_id) => replace_if_dead(
+                    client,
+                    config,
+                    &workspace_id,
+                    &tab_id,
+                    &tab_label,
+                    cwd,
+                    &mut created,
+                )?,
                 None => {
                     if let Some(reuse) = evict::reuse_idle_tab(
                         client,
@@ -325,6 +334,132 @@ fn pane_of_tab<A: HerdrApi + ?Sized>(
     }
 }
 
+/// Positive evidence that `pane` is dead, or `None` when it is not proven dead.
+///
+/// A pane left behind by a failed Herdr restore is still listed, but it has no process: the
+/// listing carries a `restore_error`, or `process-info` answers `pane_not_found` while the
+/// listing still shows the pane. Anything else -- a live shell, a busy shell, or a control
+/// call that failed for an unrelated reason -- is NOT evidence, and the caller must leave
+/// the pane alone: failing closed only costs a refused replacement, while closing a live or
+/// human-used pane would destroy work.
+fn dead_pane_reason<A: HerdrApi + ?Sized>(client: &A, pane: &Pane) -> Option<&'static str> {
+    if pane.restore_error.is_some() {
+        return Some("pane list reports a restore error for the pane");
+    }
+    match client.process_info(&pane.pane_id) {
+        Ok(_) => None,
+        Err(error) => error
+            .to_string()
+            .contains("pane_not_found")
+            .then_some("pane process-info reports pane_not_found"),
+    }
+}
+
+/// Close a proven-dead pane's tab and re-create it under the same label; return the tab id.
+///
+/// Only ever called for a pane in the configured command workspace, under the account-global
+/// resolution lock. The pane's own lock is taken without waiting (the same lock reap takes
+/// before a close), and the pane is re-listed and re-judged under it, so a pane another
+/// invocation just re-created is never closed. A close or re-create that fails is reported
+/// plainly (exit 69) with the state left as it is; there is no retry loop.
+fn replace_dead_pane<A: HerdrApi + ?Sized>(
+    client: &A,
+    config: &Config,
+    workspace_id: &str,
+    tab_id: &str,
+    pane: &Pane,
+    tab_label: &str,
+    cwd: &str,
+    created: &mut Vec<String>,
+) -> Result<String> {
+    let lock_path = pane_lock_path(&pane.pane_id)?;
+    let lock = open_lock_file(&lock_path)?;
+    match lock.try_lock_exclusive() {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            return Err(HerdrRunError::unavailable(format!(
+                "pane {} looks dead, but another herdr-run holds its pane lock; not replacing it",
+                quote(&pane.pane_id)
+            )));
+        }
+        Err(error) => {
+            return Err(HerdrRunError::unavailable(format!(
+                "cannot lock dead pane {} before replacing it: {error}",
+                quote(&pane.pane_id)
+            )));
+        }
+    }
+    let listed = client.panes(Some(workspace_id)).map_err(|error| {
+        HerdrRunError::unavailable(format!(
+            "cannot re-list panes before replacing dead pane {}: {error}",
+            quote(&pane.pane_id)
+        ))
+    })?;
+    let current = listed.iter().find(|item| item.pane_id == pane.pane_id);
+    let Some(current) = current else {
+        return Err(HerdrRunError::unavailable(format!(
+            "pane {} changed before it could be replaced; leaving the session as it is",
+            quote(&pane.pane_id)
+        )));
+    };
+    if current.tab_id != tab_id || current.workspace_id != workspace_id {
+        return Err(HerdrRunError::unavailable(format!(
+            "pane {} changed before it could be replaced; leaving the session as it is",
+            quote(&pane.pane_id)
+        )));
+    }
+    let Some(reason) = dead_pane_reason(client, current) else {
+        // Another invocation re-created the pane in the meantime: use it as it stands.
+        return Ok(tab_id.to_owned());
+    };
+    client.close_tab(tab_id).map_err(|error| {
+        HerdrRunError::unavailable(format!(
+            "cannot close dead restored pane {} (tab {}): {error}; leaving the session as it is",
+            quote(&pane.pane_id),
+            quote(tab_id)
+        ))
+    })?;
+    let new_tab_id = client.create_tab(workspace_id, tab_label, cwd).map_err(|error| {
+        HerdrRunError::unavailable(format!(
+            "closed dead restored pane {} (tab {}) but cannot re-create its tab: {error}",
+            quote(&pane.pane_id),
+            quote(tab_id)
+        ))
+    })?;
+    created.push("tab".to_owned());
+    output::diagnostic(&format!(
+        "herdr-run: replaced dead restored pane {} (tab {tab_id}) in workspace {}: {reason}",
+        pane.pane_id, config.workspace
+    ));
+    Ok(new_tab_id)
+}
+
+/// Replace `tab_id`'s pane when it is proven dead; otherwise return `tab_id` unchanged.
+fn replace_if_dead<A: HerdrApi + ?Sized>(
+    client: &A,
+    config: &Config,
+    workspace_id: &str,
+    tab_id: &str,
+    tab_label: &str,
+    cwd: &str,
+    created: &mut Vec<String>,
+) -> Result<String> {
+    let panes = client
+        .panes(Some(workspace_id))?
+        .into_iter()
+        .filter(|pane| pane.tab_id == tab_id)
+        .collect::<Vec<_>>();
+    let [pane] = panes.as_slice() else {
+        // No pane (the caller reports it) or a split tab (refused as ambiguous): neither is
+        // a dead-pane replacement, and closing anything here would be a guess.
+        return Ok(tab_id.to_owned());
+    };
+    if dead_pane_reason(client, pane).is_none() {
+        return Ok(tab_id.to_owned());
+    }
+    replace_dead_pane(client, config, workspace_id, tab_id, pane, tab_label, cwd, created)
+}
+
 fn cache_still_valid<A: HerdrApi + ?Sized>(
     client: &A,
     cached: &CacheRecord,
@@ -355,14 +490,21 @@ fn cache_still_valid<A: HerdrApi + ?Sized>(
         Ok(Some(id)) if id == cached.tab_id => {}
         _ => return Ok(false),
     }
-    Ok(client
+    let matched = client
         .panes(Some(&cached.workspace_id))?
-        .iter()
-        .any(|pane| {
+        .into_iter()
+        .find(|pane| {
             pane.pane_id == cached.pane_id
                 && pane.tab_id == cached.tab_id
                 && pane.workspace_id == cached.workspace_id
-        }))
+        });
+    // Liveness is part of re-validation: a pane left dead by a failed restore still
+    // satisfies every id/label check above, so without this the cache would hand back a
+    // pane with no process behind it on every run.
+    Ok(match matched {
+        Some(pane) => dead_pane_reason(client, &pane).is_none(),
+        None => false,
+    })
 }
 
 fn load_cache(path: &Path, key: &str) -> Option<CacheRecord> {
@@ -578,6 +720,14 @@ mod tests {
         tab_label: Option<String>,
         panes: Vec<Pane>,
         calls: Vec<String>,
+        nonce: String,
+        dead: std::collections::HashSet<String>,
+        restore_failed: std::collections::HashSet<String>,
+        revive_dead_after: std::collections::HashMap<String, usize>,
+        dead_probes: std::collections::HashMap<String, usize>,
+        fail_process_info: bool,
+        failing_close: std::collections::HashSet<String>,
+        closed_tabs: Vec<String>,
     }
 
     impl Default for FakeHerdr {
@@ -591,6 +741,14 @@ mod tests {
                     tab_label: None,
                     panes: Vec::new(),
                     calls: Vec::new(),
+                    nonce: String::new(),
+                    dead: std::collections::HashSet::new(),
+                    restore_failed: std::collections::HashSet::new(),
+                    revive_dead_after: std::collections::HashMap::new(),
+                    dead_probes: std::collections::HashMap::new(),
+                    fail_process_info: false,
+                    failing_close: std::collections::HashSet::new(),
+                    closed_tabs: Vec::new(),
                 })),
                 create_gate: None,
             }
@@ -598,8 +756,27 @@ mod tests {
     }
 
     impl FakeHerdr {
+        fn with_nonce(nonce: &str) -> Self {
+            let fake = Self::default();
+            fake.state.lock().expect("state").nonce = nonce.to_owned();
+            fake
+        }
+
         fn calls(&self) -> Vec<String> {
             self.state.lock().expect("state").calls.clone()
+        }
+
+        fn closed_tabs(&self) -> Vec<String> {
+            self.state.lock().expect("state").closed_tabs.clone()
+        }
+
+        fn kill(&self, pane_id: &str, restore_failed: bool) {
+            let mut state = self.state.lock().expect("state");
+            if restore_failed {
+                state.restore_failed.insert(pane_id.to_owned());
+            } else {
+                state.dead.insert(pane_id.to_owned());
+            }
         }
     }
 
@@ -631,12 +808,14 @@ mod tests {
             state.workspace_id = Some("w1".to_owned());
             state.workspace_label = Some(label.to_owned());
             state.tab_id = Some("t1".to_owned());
+            let pane_id = format!("p{}1", state.nonce);
             state.panes = vec![Pane {
-                pane_id: "p1".to_owned(),
+                pane_id: pane_id.clone(),
                 tab_id: "t1".to_owned(),
                 workspace_id: "w1".to_owned(),
+                restore_error: None,
             }];
-            Ok(("w1".to_owned(), "t1".to_owned(), "p1".to_owned()))
+            Ok(("w1".to_owned(), "t1".to_owned(), pane_id))
         }
 
         fn tab_id_for_label(&self, workspace_id: &str, label: &str) -> Result<Option<String>> {
@@ -655,9 +834,10 @@ mod tests {
             state.tab_id = Some("t2".to_owned());
             state.tab_label = Some(label.to_owned());
             state.panes = vec![Pane {
-                pane_id: "p2".to_owned(),
+                pane_id: format!("p{}2", state.nonce),
                 tab_id: "t2".to_owned(),
                 workspace_id: workspace_id.to_owned(),
+                restore_error: None,
             }];
             Ok("t2".to_owned())
         }
@@ -676,8 +856,34 @@ mod tests {
                 .panes
                 .iter()
                 .filter(|pane| workspace_id.is_none_or(|wanted| pane.workspace_id == wanted))
-                .cloned()
+                .map(|pane| {
+                    let mut pane = pane.clone();
+                    if state.restore_failed.contains(&pane.pane_id) {
+                        pane.restore_error = Some(
+                            "Saved directory is unavailable. Restore the directory and restart this session."
+                                .to_owned(),
+                        );
+                    }
+                    pane
+                })
                 .collect())
+        }
+
+        fn close_tab(&self, tab_id: &str) -> Result<()> {
+            let mut state = self.state.lock().expect("state");
+            state.calls.push("close-tab".to_owned());
+            if state.failing_close.contains(tab_id) {
+                return Err(HerdrRunError::unavailable(format!(
+                    "tab close {tab_id}: herdr refused"
+                )));
+            }
+            state.closed_tabs.push(tab_id.to_owned());
+            state.panes.retain(|pane| pane.tab_id != tab_id);
+            if state.tab_id.as_deref() == Some(tab_id) {
+                state.tab_id = None;
+                state.tab_label = None;
+            }
+            Ok(())
         }
 
         fn pane_exists(&self, pane_id: &str) -> bool {
@@ -689,8 +895,37 @@ mod tests {
                 .any(|pane| pane.pane_id == pane_id)
         }
 
-        fn process_info(&self, _pane_id: &str) -> Result<ProcessInfo> {
-            unreachable!()
+        fn process_info(&self, pane_id: &str) -> Result<ProcessInfo> {
+            let mut state = self.state.lock().expect("state");
+            if state.fail_process_info {
+                return Err(HerdrRunError::unavailable(
+                    "pane process-info: herdr is not answering",
+                ));
+            }
+            if state.dead.contains(pane_id) || state.restore_failed.contains(pane_id) {
+                let probes = {
+                    let entry = state.dead_probes.entry(pane_id.to_owned()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                let revive = state
+                    .revive_dead_after
+                    .get(pane_id)
+                    .is_some_and(|allowed| probes > *allowed);
+                if !revive {
+                    return Err(HerdrRunError::unavailable(format!(
+                        "pane process-info {pane_id}: {{\"error\":{{\"code\":\"pane_not_found\",\"message\":\"no live process for pane {pane_id}\"}}}}"
+                    )));
+                }
+                state.dead.remove(pane_id);
+                state.restore_failed.remove(pane_id);
+            }
+            Ok(ProcessInfo {
+                pane_id: pane_id.to_owned(),
+                shell_pid: 100,
+                foreground_pgid: 100,
+                foreground: vec![(100, "bash".to_owned(), "/bin/bash".to_owned())],
+            })
         }
 
         fn read(&self, _pane_id: &str, _source: &str, _lines: Option<usize>) -> Result<String> {
@@ -750,6 +985,7 @@ mod tests {
                             pane_id: format!("{pane_prefix}{index}"),
                             tab_id: format!("t{index}"),
                             workspace_id: "w1".to_owned(),
+                            restore_error: None,
                         })
                         .collect(),
                 ),
@@ -814,6 +1050,7 @@ mod tests {
                 pane_id: format!("{}{index}", self.pane_prefix),
                 tab_id: format!("t{index}"),
                 workspace_id: workspace_id.to_owned(),
+                restore_error: None,
             });
             Ok(format!("t{index}"))
         }
@@ -1244,6 +1481,7 @@ mod tests {
                 pane_id: "p-extra".to_owned(),
                 tab_id: "t1".to_owned(),
                 workspace_id: "w1".to_owned(),
+                restore_error: None,
             });
         }
         let error = resolve_target(&fake, &config, "agent", false).unwrap_err();
@@ -1285,6 +1523,187 @@ mod tests {
         assert_eq!(document.len(), 2);
         assert!(document.contains_key("key-0"));
         assert!(document.contains_key("key-1"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Dead restored panes are replaced, never reused (#2583). Mirrors the Python suite.
+
+    #[test]
+    fn restore_failed_pane_is_replaced_on_the_cache_path() {
+        let root = temporary_root("dead-cache");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583cache-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, true);
+
+        let second = resolve_target(&fake, &config, "agent", true).unwrap();
+
+        assert!(!second.from_cache);
+        assert_ne!(second.pane_id, first.pane_id);
+        assert_ne!(second.tab_id, first.tab_id);
+        assert_eq!(fake.closed_tabs(), vec![first.tab_id.clone()]);
+        // The cache is republished with the new ids, and a third run reuses the new pane.
+        let cached = fs::read_to_string(cache_path(&config)).unwrap();
+        assert!(cached.contains(&second.pane_id), "{cached}");
+        assert!(cached.contains(&second.tab_id), "{cached}");
+        let third = resolve_target(&fake, &config, "agent", true).unwrap();
+        assert!(third.from_cache);
+        assert_eq!(third.pane_id, second.pane_id);
+        assert_eq!(fake.closed_tabs(), vec![first.tab_id.clone()]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_failed_pane_is_replaced_without_cache() {
+        let root = temporary_root("dead-nocache");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583nocache-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, true);
+
+        let second = resolve_target(&fake, &config, "agent", false).unwrap();
+
+        assert_ne!(second.pane_id, first.pane_id);
+        assert_eq!(fake.closed_tabs(), vec![first.tab_id.clone()]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pane_not_found_pane_is_replaced_on_both_paths() {
+        for use_cache in [true, false] {
+            let root = temporary_root("dead-notfound");
+            let config = config(&root);
+            let fake = FakeHerdr::with_nonce("2583notfound-");
+            let first = resolve_target(&fake, &config, "agent", true).unwrap();
+            fake.kill(&first.pane_id, false);
+
+            let second = resolve_target(&fake, &config, "agent", use_cache).unwrap();
+
+            assert_ne!(second.pane_id, first.pane_id);
+            assert_eq!(fake.closed_tabs(), vec![first.tab_id.clone()]);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn live_pane_is_never_replaced() {
+        let root = temporary_root("dead-live");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583live-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+
+        let second = resolve_target(&fake, &config, "agent", false).unwrap();
+
+        assert_eq!(second.pane_id, first.pane_id);
+        assert!(fake.closed_tabs().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_process_info_failure_closes_nothing() {
+        let root = temporary_root("dead-ambiguous");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583ambig-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.state.lock().expect("state").fail_process_info = true;
+
+        let second = resolve_target(&fake, &config, "agent", false).unwrap();
+
+        assert_eq!(second.pane_id, first.pane_id);
+        assert!(fake.closed_tabs().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pane_revived_before_the_close_is_not_closed() {
+        let root = temporary_root("dead-revived");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583revive-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, false);
+        fake.state
+            .lock()
+            .expect("state")
+            .revive_dead_after
+            .insert(first.pane_id.clone(), 2);
+
+        let second = resolve_target(&fake, &config, "agent", true).unwrap();
+
+        assert_eq!(second.pane_id, first.pane_id);
+        assert!(fake.closed_tabs().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dead_pane_in_another_workspace_is_never_replaced() {
+        let root = temporary_root("dead-otherws");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583other-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.state.lock().expect("state").panes.push(Pane {
+            pane_id: "p-other".to_owned(),
+            tab_id: "t-other".to_owned(),
+            workspace_id: "w-other".to_owned(),
+            restore_error: None,
+        });
+        fake.kill("p-other", true);
+
+        let second = resolve_target(&fake, &config, "agent", false).unwrap();
+
+        assert_eq!(second.pane_id, first.pane_id);
+        assert!(fake.closed_tabs().is_empty());
+        assert!(fake
+            .state
+            .lock()
+            .expect("state")
+            .panes
+            .iter()
+            .any(|pane| pane.pane_id == "p-other"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacement_refuses_while_another_run_holds_the_pane_lock() {
+        let root = temporary_root("dead-locked");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583lock-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, true);
+        let lock_path = pane_lock_path(&first.pane_id).unwrap();
+        let held = open_lock_file(&lock_path).unwrap();
+        FileExt::lock_exclusive(&held).unwrap();
+
+        let error = resolve_target(&fake, &config, "agent", false).expect_err("lock must refuse");
+
+        assert_eq!(error.exit_code(), 69, "{error}");
+        assert!(fake.closed_tabs().is_empty());
+        drop(held);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_close_reports_plainly_and_leaves_state_as_is() {
+        let root = temporary_root("dead-closefail");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583closefail-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, true);
+        fake.state
+            .lock()
+            .expect("state")
+            .failing_close
+            .insert(first.tab_id.clone());
+
+        let error = resolve_target(&fake, &config, "agent", false).expect_err("close must fail");
+
+        assert_eq!(error.exit_code(), 69, "{error}");
+        assert!(fake
+            .state
+            .lock()
+            .expect("state")
+            .panes
+            .iter()
+            .any(|pane| pane.tab_id == first.tab_id));
         fs::remove_dir_all(root).unwrap();
     }
 }
