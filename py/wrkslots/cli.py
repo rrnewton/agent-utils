@@ -57873,12 +57873,122 @@ def _prepare_state_home_reclaim(
     return bundles
 
 
-def _reclaim_slot_state_home(config: Config, slot_type: str, slot: str) -> bool:
-    """Delete a slot-state home already cleared by _prepare_state_home_reclaim."""
+#: A retired slot-state home between its rename (under the locks) and its
+#: deletion (after them) (#2392 F1): slot-state/<type>/.reclaim-<slot>-<token>.
+#: A leading dot is never a slot name; a leftover from a crash is listed by
+#: reclaim-orphan-state as quarantined-leftover and finished by --apply.
+STATE_HOME_RECLAIM_PREFIX = ".reclaim-"
+
+
+def _quarantine_slot_state_home(config: Config, slot_type: str, slot: str) -> str | None:
+    """Move the home out of its name under the mutation locks; the quarantine name, or None.
+
+    Bound to identity (#2392 F1): control -> slot-state -> <type> -> <slot> is
+    opened as a descriptor chain, every component a real directory
+    (``O_NOFOLLOW``) on the control directory's own mount (st_dev and mount
+    id), so a symlinked or bind-mounted ancestor, or a home that is itself
+    another mount, refuses. A mount point at or beneath the home refuses
+    (one read of this process's mount table). With the locks held, a home
+    whose slot name is active again (a new generation) is kept. The rename
+    is ``renameat2(RENAME_NOREPLACE)`` between the held type directory and
+    itself, and the moved entry is checked to be the very directory that
+    was opened.
+    """
+
+    if not _MUTATION_LOCKS_HELD.get():
+        with _mutation_locks(config, _resolved_wait_seconds(None)):
+            return _quarantine_slot_state_home(config, slot_type, slot)
+    if any(
+        row.slot == slot and row.slot_type == slot_type
+        for row in _load_active_snapshot(config, require_repository=False).slots
+    ):
+        raise Refusal(f"slot {slot} is active again; its slot-state home belongs to it")
     home = _slot_state_home(config, slot_type, slot)
-    if not home.exists():
+    try:
+        control_fd = os.open(config.control, _ONE_MOUNT_DIR_FLAGS)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise Refusal(f"cannot open the control directory {config.control}: {exc}") from exc
+    fds = [control_fd]
+    try:
+        base = _mount_base(control_fd, config.control)
+        for name, shown in (
+            ("slot-state", config.control / "slot-state"),
+            (slot_type, config.control / "slot-state" / slot_type),
+        ):
+            try:
+                os.lstat(name, dir_fd=fds[-1])
+            except FileNotFoundError:
+                return None
+            fds.append(_open_dir_on_mount(fds[-1], name, base, shown))
+        type_fd = fds[-1]
+        try:
+            os.lstat(slot, dir_fd=type_fd)
+        except FileNotFoundError:
+            return None
+        for entry in slotimage.mount_table():
+            if entry.mount_point == home or home in entry.mount_point.parents:
+                raise Refusal(f"{entry.mount_point} is a mount point at or beneath {home}")
+        home_fd = _open_dir_on_mount(type_fd, slot, base, home)
+        fds.append(home_fd)
+        quarantine = f"{STATE_HOME_RECLAIM_PREFIX}{slot}-{secrets.token_hex(8)}"
+        _renameat_noreplace(type_fd, slot, type_fd, quarantine, f"retire slot-state home {home}")
+        moved = os.stat(quarantine, dir_fd=type_fd, follow_symlinks=False)
+        held = os.fstat(home_fd)
+        if (moved.st_dev, moved.st_ino) != (held.st_dev, held.st_ino):
+            _renameat_noreplace(type_fd, quarantine, type_fd, slot, f"put back {home}")
+            raise Refusal(f"{home} changed while it was being retired; it was put back")
+        return quarantine
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def _delete_quarantined_state_home(config: Config, slot_type: str, quarantine: str) -> None:
+    """Delete one quarantined home, descriptor-relative on the control directory's mount."""
+
+    state_type = config.control / "slot-state" / slot_type
+    control_fd = os.open(config.control, _ONE_MOUNT_DIR_FLAGS)
+    fds = [control_fd]
+    try:
+        base = _mount_base(control_fd, config.control)
+        fds.append(_open_dir_on_mount(control_fd, "slot-state", base, config.control / "slot-state"))
+        fds.append(_open_dir_on_mount(fds[-1], slot_type, base, state_type))
+        _remove_tree_at(fds[-1], quarantine, base, state_type / quarantine)
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def _reclaim_slot_state_home(config: Config, slot_type: str, slot: str) -> bool:
+    """Delete a slot-state home already cleared by _prepare_state_home_reclaim (#796).
+
+    Bound (#2392 F1, the cold review's MUST2): never ``shutil.rmtree`` by
+    name. Under the mutation locks the home is checked and moved out of its
+    name (:func:`_quarantine_slot_state_home`); after them the moved tree is
+    deleted descriptor-relative, never following a symlink and never
+    crossing into another mount (:func:`_remove_tree_at`). Returns True when
+    the home was deleted; a refusal keeps it (at its name, or quarantined)
+    and is reported on stderr, never failing the caller.
+    """
+
+    try:
+        quarantine = _quarantine_slot_state_home(config, slot_type, slot)
+    except (Refusal, StateError, OSError) as exc:
+        print(f"wrkslots: state-home-kept: {_slot_state_home(config, slot_type, slot)} ({exc})", file=sys.stderr)
         return False
-    shutil.rmtree(home)
+    if quarantine is None:
+        return False
+    try:
+        _delete_quarantined_state_home(config, slot_type, quarantine)
+    except (Refusal, OSError) as exc:
+        print(
+            f"wrkslots: state-home-kept: {config.control / 'slot-state' / slot_type / quarantine} "
+            f"(quarantined, not deleted: {exc}); 'wrkslots reclaim-orphan-state --apply' finishes it",
+            file=sys.stderr,
+        )
+        return False
     return True
 
 
@@ -57905,6 +58015,7 @@ def _cmd_reclaim_orphan_state(args: argparse.Namespace) -> int:
     vcs = _GitVcs()
     base = config.control / "slot-state"
     rows: list[dict[str, object]] = []
+    leftovers: list[dict[str, str]] = []
     if base.is_dir():
         for slot_type in sorted(os.listdir(base)):
             type_dir = base / slot_type
@@ -57912,6 +58023,10 @@ def _cmd_reclaim_orphan_state(args: argparse.Namespace) -> int:
                 continue
             for slot in sorted(os.listdir(type_dir)):
                 home = type_dir / slot
+                if slot.startswith(STATE_HOME_RECLAIM_PREFIX):
+                    if home.is_dir() and not home.is_symlink():
+                        leftovers.append({"slot": slot, "slot_type": slot_type, "quarantine": slot, "home": str(home)})
+                    continue
                 if not home.is_dir() or (slot_type, slot) in active:
                     continue
                 if (slot_type, slot) not in archived:
@@ -57939,7 +58054,9 @@ def _cmd_reclaim_orphan_state(args: argparse.Namespace) -> int:
         except Refusal as exc:
             outcomes.append({**row, "outcome": "retained", "reason": str(exc)})
             continue
-        _reclaim_slot_state_home(config, slot_type, slot)
+        if not _reclaim_slot_state_home(config, slot_type, slot):
+            outcomes.append({**row, "outcome": "retained", "reason": "kept (see stderr)"})
+            continue
         outcomes.append(
             {
                 **row,
@@ -57947,6 +58064,17 @@ def _cmd_reclaim_orphan_state(args: argparse.Namespace) -> int:
                 "salvage_bundles": [str(bundle) for bundle in bundles],
             }
         )
+    for leftover in leftovers:
+        # #2392 F1: a home retired under the locks whose deletion did not run.
+        if not args.apply:
+            outcomes.append({**leftover, "outcome": "quarantined-leftover"})
+            continue
+        try:
+            _delete_quarantined_state_home(config, leftover["slot_type"], leftover["quarantine"])
+        except (Refusal, OSError) as exc:
+            outcomes.append({**leftover, "outcome": "quarantined-leftover", "reason": str(exc)})
+            continue
+        outcomes.append({**leftover, "outcome": "quarantined-leftover-deleted"})
     if getattr(args, "format", "human") == "json":
         payload: dict[str, object] = {
             "applied": bool(args.apply),

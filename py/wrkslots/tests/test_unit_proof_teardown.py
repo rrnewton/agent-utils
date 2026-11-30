@@ -4147,3 +4147,134 @@ def test_recover_never_treats_a_checkout_hidden_by_its_storage_as_deleted(
     assert "target" in [row["slot"] for row in t.active_slots(project) if isinstance(row, dict)]
     hidden.rename(fenced)
     assert (fenced_checkout / ".git").is_file()  # the checkout itself was never touched
+
+
+# ---------------- #2392 F1 on the default route (cold review MUST2): the state home
+
+
+def _state_home_project(tmp_path: Path) -> tuple[Path, Path]:
+    """A project and the slot-state home of an archived-looking agent slot 'gone1'."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    home = wrkslots._slot_state_home(config, "agent", "gone1")
+    (home / "cache").mkdir(parents=True)
+    (home / "cache" / "own.txt").write_text("own\n", encoding="utf-8")
+    return project, home
+
+
+def _reclaim_in_namespace(project: Path, setup: str) -> dict[str, object]:
+    """Run ``_reclaim_slot_state_home`` in an unprivileged user+mount namespace after
+    ``setup`` (Python run there first, with ``home`` and ``mount_bind`` in scope)."""
+
+    import shutil as _shutil
+    import textwrap as _textwrap
+
+    unshare = _shutil.which("unshare")
+    if unshare is None or subprocess.run([unshare, "-U", "-m", "-r", "true"], capture_output=True).returncode:
+        pytest.skip("no unprivileged user+mount namespace")
+    code = _textwrap.dedent(f"""
+        import json, os, subprocess, sys
+        from pathlib import Path
+        sys.path.insert(0, {str(t.PY_ROOT)!r})
+        os.environ["WRKSLOTS_INIT_REPRESENTATION"] = "worktree"
+        from wrkslots import cli
+        config = cli._load_config({str(project)!r}, "testhost")
+        home = cli._slot_state_home(config, "agent", "gone1")
+        def mount_bind(source, target):
+            subprocess.run(["mount", "--bind", str(source), str(target)], check=True)
+    """) + _textwrap.dedent(setup) + _textwrap.dedent("""
+        error = None
+        try:
+            result = cli._reclaim_slot_state_home(config, "agent", "gone1")
+        except BaseException as exc:
+            result, error = None, f"{type(exc).__name__}: {exc}"
+        print(json.dumps({"result": result, "error": error}))
+    """)
+    run = subprocess.run([unshare, "-U", "-m", "-r", sys.executable, "-c", code],
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr[-3000:]
+    outcome = cast("dict[str, object]", json.loads(run.stdout.strip().splitlines()[-1]))
+    outcome["stderr"] = run.stderr
+    return outcome
+
+
+def test_state_home_control_an_ordinary_home_is_deleted_with_no_leftover(tmp_path: Path) -> None:
+    project, home = _state_home_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    assert wrkslots._reclaim_slot_state_home(config, "agent", "gone1") is True
+    assert not home.exists()
+    assert not [p for p in home.parent.iterdir() if p.name.startswith(".reclaim-")]
+
+
+def test_state_home_bind_mount_beneath_it_keeps_its_source(tmp_path: Path) -> None:
+    """The real hazard: shutil.rmtree recursed through a bind beneath the home and
+    deleted the bound source's files (red on github/main)."""
+
+    project, home = _state_home_project(tmp_path)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "precious.txt").write_text("precious\n", encoding="utf-8")
+    outcome = _reclaim_in_namespace(
+        project, f'(home / "bound").mkdir()\nmount_bind({str(victim)!r}, home / "bound")\n'
+    )
+    assert (victim / "precious.txt").read_text(encoding="utf-8") == "precious\n", outcome
+    assert outcome["result"] is False and outcome["error"] is None, outcome
+    assert "is a mount point at or beneath" in str(outcome["stderr"])
+    assert (home / "cache" / "own.txt").exists()  # refused before anything moved
+
+
+def test_state_home_that_is_itself_another_mount_refuses(tmp_path: Path) -> None:
+    project, home = _state_home_project(tmp_path)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "precious.txt").write_text("precious\n", encoding="utf-8")
+    outcome = _reclaim_in_namespace(project, f"mount_bind({str(victim)!r}, home)\n")
+    assert (victim / "precious.txt").read_text(encoding="utf-8") == "precious\n", outcome
+    assert outcome["result"] is False and outcome["error"] is None, outcome
+
+
+def test_state_home_under_a_symlinked_ancestor_refuses(tmp_path: Path) -> None:
+    """control/slot-state/<type> replaced by a symlink to elsewhere: nothing there is
+    deleted (red on github/main: rmtree followed the ancestor)."""
+
+    project, home = _state_home_project(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    home.parent.rename(elsewhere)
+    home.parent.symlink_to(elsewhere)
+    config = wrkslots._load_config(str(project), "testhost")
+    assert wrkslots._reclaim_slot_state_home(config, "agent", "gone1") is False
+    assert (elsewhere / "gone1" / "cache" / "own.txt").read_text(encoding="utf-8") == "own\n"
+
+
+def test_state_home_of_a_name_that_is_active_again_is_kept(tmp_path: Path) -> None:
+    """Checked under the locks: a home whose slot name is active (a new generation) belongs
+    to it (red on github/main)."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    assert t.create(project, slot="gone1").returncode == 0
+    config = wrkslots._load_config(str(project), "testhost")
+    home = wrkslots._slot_state_home(config, "agent", "gone1")
+    (home / "cache").mkdir(parents=True, exist_ok=True)
+    (home / "cache" / "own.txt").write_text("own\n", encoding="utf-8")
+    assert wrkslots._reclaim_slot_state_home(config, "agent", "gone1") is False
+    assert (home / "cache" / "own.txt").exists()
+
+
+def test_state_home_quarantine_leftover_is_listed_and_finished_by_reclaim_orphan_state(
+    tmp_path: Path,
+) -> None:
+    """A crash between the rename (under the locks) and the delete leaves
+    slot-state/<type>/.reclaim-<slot>-<token>: reclaim-orphan-state lists it and --apply
+    deletes it (same bound walk)."""
+
+    project, home = _state_home_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    quarantine = wrkslots._quarantine_slot_state_home(config, "agent", "gone1")
+    assert quarantine is not None and not home.exists()
+    plan = t.raw_command(project, "reclaim-orphan-state")
+    assert plan.returncode == 0 and "outcome=quarantined-leftover" in plan.stdout, plan.stdout
+    applied = t.raw_command(project, "reclaim-orphan-state", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    assert "outcome=quarantined-leftover-deleted" in applied.stdout
+    assert not (home.parent / quarantine).exists()
