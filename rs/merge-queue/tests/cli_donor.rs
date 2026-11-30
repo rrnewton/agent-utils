@@ -9,7 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use support::{git, Fixture};
+use support::{git, write_job, Fixture};
 
 const IDENTITY: [(&str, &str); 7] = [
     ("GIT_AUTHOR_NAME", "Dev"),
@@ -52,14 +52,6 @@ fn own_revision() -> String {
         "a test build comes from a checkout and records its revision: {text:?}"
     );
     commit
-}
-
-/// Write a donor job as a donor or the sweep would: atomically, so a
-/// concurrent reader in the run never sees a truncated file.
-fn write_job(path: &Path, job: &Value) {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(job).unwrap()).unwrap();
-    std::fs::rename(&tmp, path).unwrap();
 }
 
 fn job_path(fx: &Fixture, id: &str) -> PathBuf {

@@ -161,3 +161,13 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     );
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
+
+/// Write a donor job file as a donor or the sweep would: to a temporary file in
+/// the same directory, then a rename, so a run listing the jobs never reads a
+/// half-written record (#2608: an in-place rewrite stopped a run on "unreadable
+/// ... EOF while parsing").
+pub fn write_job(path: &Path, job: &serde_json::Value) {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(job).unwrap()).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}

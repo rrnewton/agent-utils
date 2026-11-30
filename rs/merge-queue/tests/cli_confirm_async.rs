@@ -10,7 +10,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use support::{git, Fixture};
+use support::{git, write_job, Fixture};
 
 const IDENTITY: [(&str, &str); 7] = [
     ("GIT_AUTHOR_NAME", "Dev"),
@@ -379,7 +379,9 @@ fn cancel_job_file(fx: &Fixture, id: &str) {
     let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     record["state"] = serde_json::json!("cancelled");
     record["history"] = serde_json::json!(["cancelled: by the operator in the test"]);
-    std::fs::write(&path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+    // Atomically, as a donor or the sweep writes (#2608): the run lists the jobs
+    // meanwhile, and an in-place rewrite let it read a half-written file and stop.
+    write_job(&path, &record);
 }
 
 #[test]
