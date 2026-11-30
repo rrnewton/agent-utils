@@ -10838,11 +10838,24 @@ def _memoized_event_file_names(directory: Path) -> tuple[str, ...]:
 
     if not _ACTIVE_EVENT_MEMO:
         return _event_file_names(directory)
+    try:
+        stat_result = os.stat(directory)
+    except OSError:
+        return _event_file_names(directory)
+    identity = (
+        stat_result.st_dev,
+        stat_result.st_ino,
+        stat_result.st_mtime_ns,
+        stat_result.st_ctime_ns,
+    )
     cache = _ACTIVE_EVENT_MEMO[-1].event_names
     key = str(directory)
-    if key not in cache:
-        cache[key] = _event_file_names(directory)
-    return cache[key]
+    cached = cache.get(key)
+    if cached is not None and cached[0] == identity:
+        return cached[1]
+    names = _event_file_names(directory)
+    cache[key] = (identity, names)
+    return names
 
 
 def _event_files(directory: Path) -> list[Path]:
@@ -10994,10 +11007,12 @@ class _EventMemo:
     identities: dict[str, _EventFileIdentity | None] = dataclasses.field(
         default_factory=dict
     )
-    #: Event file names listed once in this scope (#2567 Step A2).
-    event_names: dict[str, tuple[str, ...]] = dataclasses.field(
-        default_factory=dict
-    )
+    #: Event file names listed once in this scope (#2567 Step A2), each
+    #: with the directory stat that validates it: a concurrent append
+    #: changes the directory, so a stale listing is never reused.
+    event_names: dict[
+        str, tuple[tuple[int, int, int, int], tuple[str, ...]]
+    ] = dataclasses.field(default_factory=dict)
     #: Prefixes already verified in this scope, by (directory, count, tip),
     #: with the names and identities that verification saw (#2567 Step A2).
     trusted_prefixes: dict[

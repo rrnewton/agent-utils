@@ -1407,11 +1407,13 @@ def test_status_trusts_a_verified_prefix_without_rewalking_it(
     listings = 0
     listdir = os.listdir
 
-    def counted_listdir(path: object) -> object:
+    def counted_listdir(
+        path: str | os.PathLike[str] | None = None,
+    ) -> list[str]:
         nonlocal listings
         if "EVENTS." in str(path):
             listings += 1
-        return listdir(path)  # type: ignore[arg-type]
+        return listdir(path)
 
     monkeypatch.setattr(cli, "_memoized_event_file_identity", counted_memoized)
     monkeypatch.setattr(os, "listdir", counted_listdir)
