@@ -3994,3 +3994,105 @@ def test_real_kernel_a_reused_pid_receives_no_cleanup_signal() -> None:
     assert data["signalled"] == []  # the cleanup reached nobody
     assert data["gone"] == [data["first"]]  # it knows the adopted waiter exited
     assert data["stopped"] is True  # the replacement got no SIGKILL
+
+
+# ------------------------- #2392 F2 on every removal route (cold review MUST1)
+
+
+def _registered_repo(tmp_path: Path) -> Path:
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    t.git(repository, "init", "-q")
+    t.git(repository, "commit", "-q", "--allow-empty", "-m", "init")
+    return repository
+
+
+def _add_registration(repository: Path, path: Path, branch: str, *, keep_dir: bool = False) -> None:
+    t.git(repository, "worktree", "add", "-q", "-b", branch, str(path))
+    if not keep_dir:
+        import shutil
+
+        shutil.rmtree(path)  # the test's own scratch: a registration whose path is missing
+
+
+def _listed(repository: Path) -> str:
+    return t.git(repository, "worktree", "list", "--porcelain").stdout
+
+
+def test_exact_retirement_touches_only_the_named_checkouts_registration(tmp_path: Path) -> None:
+    """Only the administrative directory whose gitdir names THIS checkout goes. Another
+    path's registration (another slot's, invisible right now), a prefix-sharing path, a
+    locked one and one whose path is back are all kept, unchanged."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    other = tmp_path / "slot2" / "product"  # missing here: invisible to this caller
+    prefix = tmp_path / "slot1" / "product-x"
+    locked = tmp_path / "slot3" / "product"
+    back = tmp_path / "slot4" / "product"
+    for path, branch in ((target, "b1"), (other, "b2"), (prefix, "b3"), (locked, "b4")):
+        _add_registration(repository, path, branch)
+    _add_registration(repository, back, "b5", keep_dir=True)
+    t.git(repository, "worktree", "lock", "--reason", "someone else", str(locked))
+    admin = repository / ".git" / "worktrees"
+    before = {entry.name: (entry / "gitdir").read_text() for entry in admin.iterdir()}
+    rows = wrkslots._retire_exact_registrations(
+        wrkslots._GitVcs(), [repository], [target, locked, back]
+    )
+    outcome = {str(path): result for _repo, path, result in rows}
+    assert outcome == {str(target): "removed", str(locked): "kept-locked", str(back): "kept-path-exists"}
+    listed = _listed(repository)
+    assert f"worktree {target}\n" not in listed
+    for kept in (other, prefix, locked, back):
+        assert f"worktree {kept}\n" in listed, kept
+    after = {entry.name: (entry / "gitdir").read_text() for entry in admin.iterdir()}
+    assert len(after) == len(before) - 1 and all(before[name] == text for name, text in after.items())
+    assert not list((repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR).iterdir())
+
+
+def test_exact_retirement_never_follows_a_symlink_or_crosses_into_another_mount(tmp_path: Path) -> None:
+    """The administrative directory is opened by descriptor, never through a symlink: a
+    worktrees/<id> that is a symlink to elsewhere is not read and not removed."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    admin = repository / ".git" / "worktrees"
+    (real,) = list(admin.iterdir())
+    elsewhere = tmp_path / "elsewhere"
+    real.rename(elsewhere)
+    (admin / real.name).symlink_to(elsewhere)
+    rows = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    assert rows == []
+    assert (admin / real.name).is_symlink() and (elsewhere / "gitdir").is_file()
+
+
+def test_forward_validate_removal_keeps_another_slots_invisible_registration(tmp_path: Path) -> None:
+    """MUST1 through the real entry point (the file-by-file validate route, which per-slot
+    images and image slots with initialized submodules take): removing val1 retires val1's
+    registration only. val2's checkout directory is invisible to the removal (moved away,
+    as an unmounted per-slot image is), and its registration -- unlocked, path missing --
+    survives; a repository-wide `git worktree prune` dropped it (red on github/main)."""
+
+    project, repository, _remote = t.make_project(tmp_path)
+    for slot in ("val1", "val2"):
+        assert t.create(project, slot=slot, slot_type="validate", branch=None).returncode == 0
+    t.set_original_coordinator_dead(project)
+    config = wrkslots._load_config(str(project), "testhost")
+    val1 = wrkslots._slot_directory(config, "val1", "validate") / "product"
+    val2 = wrkslots._slot_directory(config, "val2", "validate") / "product"
+    assert f"worktree {val2}\n" in _listed(repository)
+    hidden = tmp_path / "val2-invisible"
+    val2.rename(hidden)
+    try:
+        removed = t.raw_command_with_census_authority_stub(
+            project, "remove", "val1", "--validate-complete", "--coordinator-authorized",
+            "--coordinator-pid", str(os.getpid()), "--expected-generation", "1",
+        )
+        assert removed.returncode == 0, removed.stderr
+        listed = _listed(repository)
+        assert f"worktree {val2}\n" in listed, "another slot's registration was pruned"
+        assert str(val1) not in listed
+    finally:
+        hidden.rename(val2)
+    assert t.git(val2, "status", "--porcelain").returncode == 0  # val2's checkout still works

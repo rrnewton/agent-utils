@@ -72383,30 +72383,293 @@ def _unlock_own_registration_locks(
     )
 
 
-def _prune_registration_repositories(
-    vcs: _GitVcs, repositories: Sequence[Path]
-) -> Refusal | None:
-    """Prune every registering repository; the first prune failure, if any.
+#: Descriptor flags of the one-mount walk (#2392): a real directory, never a symlink.
+_ONE_MOUNT_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
-    Accepted side effect (#1766): ``git worktree prune --expire now``
-    in a registering repository also drops that repository's other
-    stale, unlocked registrations (entries whose paths are gone),
-    whoever created them.  The repositories are confined to recorded
-    or registry-named paths, and locked registrations are never
-    pruned by Git.
+
+def _open_dir_on_mount(parent_fd: int, name: str, base: tuple[int, int], shown: Path) -> int:
+    """Open ``name`` beneath ``parent_fd``, never through a symlink, on the base mount.
+
+    ``base`` is ``(st_dev, mount id)`` of the trusted starting directory. A
+    symlink, a non-directory, or a directory on another mount (a bind on it or
+    on anything above it, even of the same file system) refuses by name.
     """
 
-    failure: Refusal | None = None
-    for repository in repositories:
-        pruned = vcs._run(
-            repository, ["worktree", "prune", "--expire", "now"], check=False
-        )
-        if pruned.returncode != 0 and failure is None:
-            failure = Refusal(
-                f"git worktree prune failed for {repository}: "
-                f"{(pruned.stderr or pruned.stdout).strip()}"
+    try:
+        fd = os.open(name, _ONE_MOUNT_DIR_FLAGS, dir_fd=parent_fd)
+    except OSError as exc:
+        raise Refusal(f"cannot open {shown} as a real directory: {exc}") from exc
+    try:
+        if (os.fstat(fd).st_dev, _fd_mount_id(fd, str(shown))) != base:
+            raise Refusal(f"refusing to act through {shown}: it is on another mount")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _mount_base(fd: int, shown: Path) -> tuple[int, int]:
+    return (os.fstat(fd).st_dev, _fd_mount_id(fd, str(shown)))
+
+
+def _empty_tree_fd(directory_fd: int, here: Path, base: tuple[int, int]) -> None:
+    """Delete everything beneath the open directory ``directory_fd``, on one mount (#2392).
+
+    Descriptor-relative throughout: each child directory is opened with
+    ``O_NOFOLLOW`` from its already-checked parent and checked against
+    ``base`` BEFORE anything inside it is deleted, so a mount met anywhere
+    (made before the walk or during it) refuses at its boundary with nothing
+    beneath it touched; symlinks are unlinked, never followed.
+    """
+
+    with os.scandir(directory_fd) as listing:
+        entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in listing]
+    for name, is_dir in entries:
+        if is_dir:
+            child_fd = _open_dir_on_mount(directory_fd, name, base, here / name)
+            try:
+                _empty_tree_fd(child_fd, here / name, base)
+            finally:
+                os.close(child_fd)
+            os.rmdir(name, dir_fd=directory_fd)
+        else:
+            os.unlink(name, dir_fd=directory_fd)
+
+
+def _remove_tree_at(parent_fd: int, name: str, base: tuple[int, int], shown: Path) -> None:
+    """Delete ``name`` beneath ``parent_fd`` and everything under it, on one mount (#2392).
+
+    The emptied root is removed by ``unlinkat(AT_REMOVEDIR)`` relative to
+    ``parent_fd``, which can only ever remove an empty directory.
+    """
+
+    root_fd = _open_dir_on_mount(parent_fd, name, base, shown)
+    try:
+        _empty_tree_fd(root_fd, shown, base)
+    finally:
+        os.close(root_fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _renameat_noreplace(src_fd: int, src_name: str, dst_fd: int, dst_name: str, label: str) -> None:
+    """``renameat2(RENAME_NOREPLACE)`` between two held directories; never replaces."""
+
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as exc:
+        raise Refusal(f"cannot {label}: atomic no-replace rename is unavailable") from exc
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if renameat2(src_fd, os.fsencode(src_name), dst_fd, os.fsencode(dst_name), 1) == 0:
+        return
+    error = ctypes.get_errno()
+    if error == errno.EEXIST:
+        raise Refusal(f"cannot {label}: {dst_name} already exists; both entries were kept")
+    raise Refusal(f"cannot {label}: {os.strerror(error)}")
+
+
+#: Where an exact registration retirement moves the administrative directory
+#: before deleting it (#2392 F2): inside the repository's common directory but
+#: outside ``worktrees/``, so Git never reads it as a worktree. A leftover
+#: (a crash between the move and the delete) is finished by the next
+#: retirement in that repository when its checkout path is still missing.
+RETIRED_REGISTRATIONS_DIR = "wrkslots-retired-worktrees"
+_GITDIR_FILE_LIMIT = 64 * 1024
+
+
+def _registered_checkout(admin_fd: int, admin: Path) -> Path | None:
+    """The checkout path an administrative directory's ``gitdir`` names, or None."""
+
+    try:
+        fd = os.open("gitdir", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=admin_fd)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        raw = os.read(fd, _GITDIR_FILE_LIMIT + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _GITDIR_FILE_LIMIT:
+        return None
+    text = raw.decode("utf-8", "surrogateescape").strip()
+    if not text:
+        return None
+    named = Path(text)
+    if not named.is_absolute():  # worktree.useRelativePaths: relative to the admin dir
+        named = admin / named
+    return Path(os.path.normpath(named)).parent
+
+
+def _path_forms(path: Path) -> set[str]:
+    absolute = os.path.normpath(os.path.abspath(path))
+    return {absolute, os.path.realpath(absolute)}
+
+
+def _retire_exact_registrations(
+    vcs: _GitVcs, repositories: Sequence[Path], checkouts: Sequence[Path]
+) -> list[tuple[Path, Path, str]]:
+    """Retire exactly the registrations of ``checkouts`` in each repository (#2392 F2).
+
+    Replaces the repository-wide ``git worktree prune --expire now``. In each
+    repository's ``<common>/worktrees`` only an administrative directory whose
+    ``gitdir`` names one of ``checkouts`` (paths this removal itself just
+    deleted) is touched; a registration naming any other path -- another
+    slot's, even one whose directory is invisible to this caller right now --
+    is never read past its ``gitdir`` file. Such a directory is kept when it is
+    locked (wrkslots' own lock was dropped before the delete; any other lock is
+    not ours) or when the checkout path exists again. Otherwise it is moved
+    out of ``worktrees/`` in one ``renameat2(RENAME_NOREPLACE)``, the path is
+    checked again (if it reappeared the directory is moved back and kept), and
+    only then deleted, descriptor-relative on one mount. No Git command that
+    can delete worktree files runs. Returns ``(repository, checkout, outcome)``
+    rows: ``removed``, ``kept-locked``, ``kept-path-exists`` or ``kept: why``.
+    """
+
+    common_directory = getattr(vcs, "common_directory", None)
+    targets: set[str] = set()
+    for checkout in checkouts:
+        targets |= _path_forms(checkout)
+    rows: list[tuple[Path, Path, str]] = []
+    for repository in dict.fromkeys(repositories):
+        if common_directory is None:
+            continue
+        try:
+            common = Path(common_directory(repository))
+        except (Refusal, OSError) as exc:
+            print(f"wrkslots: registration-pending: {repository} (its common directory: {exc})", file=sys.stderr)
+            continue
+        try:
+            common_fd = os.open(common, _ONE_MOUNT_DIR_FLAGS)
+        except OSError:
+            continue
+        try:
+            base = _mount_base(common_fd, common)
+            try:
+                os.lstat("worktrees", dir_fd=common_fd)
+            except FileNotFoundError:
+                continue
+            admin_root_fd = _open_dir_on_mount(common_fd, "worktrees", base, common / "worktrees")
+            try:
+                _finish_retired_leftovers(common_fd, admin_root_fd, base, common, repository)
+                rows.extend(_retire_exact_in(common_fd, admin_root_fd, base, common, repository, targets))
+            finally:
+                os.close(admin_root_fd)
+        except Refusal as exc:
+            print(f"wrkslots: registration-pending: {repository} ({exc})", file=sys.stderr)
+        finally:
+            os.close(common_fd)
+    return rows
+
+
+def _retire_exact_in(
+    common_fd: int,
+    admin_root_fd: int,
+    base: tuple[int, int],
+    common: Path,
+    repository: Path,
+    targets: set[str],
+) -> list[tuple[Path, Path, str]]:
+    rows: list[tuple[Path, Path, str]] = []
+    with os.scandir(admin_root_fd) as listing:
+        names = sorted(entry.name for entry in listing if entry.is_dir(follow_symlinks=False))
+    for name in names:
+        admin = common / "worktrees" / name
+        try:
+            admin_fd = _open_dir_on_mount(admin_root_fd, name, base, admin)
+        except Refusal:
+            continue
+        try:
+            registered = _registered_checkout(admin_fd, admin)
+            if registered is None or not (_path_forms(registered) & targets):
+                continue  # another path: never touched
+            try:
+                os.lstat("locked", dir_fd=admin_fd)
+                rows.append((repository, registered, "kept-locked"))
+                continue
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(admin_fd)
+        if os.path.lexists(registered):
+            rows.append((repository, registered, "kept-path-exists"))
+            continue
+        try:
+            os.mkdir(RETIRED_REGISTRATIONS_DIR, 0o700, dir_fd=common_fd)
+        except FileExistsError:
+            pass
+        retired_fd = _open_dir_on_mount(common_fd, RETIRED_REGISTRATIONS_DIR, base, common / RETIRED_REGISTRATIONS_DIR)
+        try:
+            moved = f"{name}.{secrets.token_hex(8)}"
+            _renameat_noreplace(admin_root_fd, name, retired_fd, moved, f"retire registration {admin}")
+            if os.path.lexists(registered):
+                _renameat_noreplace(retired_fd, moved, admin_root_fd, name, f"put back registration {admin}")
+                rows.append((repository, registered, "kept-path-exists"))
+                continue
+            _remove_tree_at(retired_fd, moved, base, common / RETIRED_REGISTRATIONS_DIR / moved)
+            rows.append((repository, registered, "removed"))
+        except (Refusal, OSError) as exc:
+            rows.append((repository, registered, f"kept: {exc}"))
+        finally:
+            os.close(retired_fd)
+    return rows
+
+
+def _finish_retired_leftovers(
+    common_fd: int, admin_root_fd: int, base: tuple[int, int], common: Path, repository: Path
+) -> None:
+    """Finish an earlier retirement that stopped between its move and its delete.
+
+    A moved directory whose checkout path is still missing is deleted (what
+    that retirement would have done next); one whose path exists again is
+    moved back to ``worktrees/<name>`` when that name is free, else kept and
+    reported.
+    """
+
+    try:
+        retired_fd = _open_dir_on_mount(common_fd, RETIRED_REGISTRATIONS_DIR, base, common / RETIRED_REGISTRATIONS_DIR)
+    except Refusal:
+        return
+    try:
+        with os.scandir(retired_fd) as listing:
+            names = sorted(entry.name for entry in listing if entry.is_dir(follow_symlinks=False))
+        for moved in names:
+            shown = common / RETIRED_REGISTRATIONS_DIR / moved
+            try:
+                moved_fd = _open_dir_on_mount(retired_fd, moved, base, shown)
+            except Refusal:
+                continue
+            try:
+                registered = _registered_checkout(moved_fd, shown)
+            finally:
+                os.close(moved_fd)
+            try:
+                if registered is not None and not os.path.lexists(registered):
+                    _remove_tree_at(retired_fd, moved, base, shown)
+                    continue
+                original = moved.rsplit(".", 1)[0]
+                _renameat_noreplace(retired_fd, moved, admin_root_fd, original, f"put back registration {shown}")
+            except (Refusal, OSError) as exc:
+                print(f"wrkslots: registration-pending: {repository} {shown} (kept: {exc})", file=sys.stderr)
+    finally:
+        os.close(retired_fd)
+
+
+def _report_retired_registrations(rows: Sequence[tuple[Path, Path, str]], *, slot: str) -> None:
+    for repository, checkout, outcome in rows:
+        if outcome == "removed":
+            print(
+                f"wrkslots: registration-removed: {repository} {checkout} (exactly this "
+                f"checkout's registration, validate slot {slot}; no git worktree prune runs)",
+                file=sys.stderr,
             )
-    return failure
+        else:
+            print(
+                f"wrkslots: registration-pending: {repository} {checkout} ({outcome}; "
+                f"validate slot {slot}; no git worktree prune runs)",
+                file=sys.stderr,
+            )
 
 
 def _still_registered_in(
@@ -73891,10 +74154,20 @@ def _finish_remove_paths_in_policy(
         journal["removing"] = sorted(removing)
         _write_journal(config, journal, journal_path=journal_path)
         if registration_repositories:
-            # Prune the stale entry in every other registering
-            # repository; the checkout is already journaled removed,
-            # so a prune failure there is left for the next recovery.
-            _prune_registration_repositories(vcs, registration_repositories)
+            # The stale entry of THIS checkout in every other registering
+            # repository, and nothing else (#2392 F2: no repository-wide
+            # `git worktree prune`, which also dropped other slots'
+            # unlocked registrations whose paths were unavailable). The
+            # checkout is already journaled removed; what cannot be
+            # retired is reported pending.
+            _report_retired_registrations(
+                _retire_exact_registrations(
+                    vcs,
+                    registration_repositories,
+                    [path, _stored_path(config, checkout.path, "checkout path")],
+                ),
+                slot=record.slot,
+            )
         _interrupt_for_test("after-remove-worktree")
     if _record_layout(config, record) == "nested" and record.slot_type == "agent":
         handoff = fenced_slot / "HANDOFF.md"

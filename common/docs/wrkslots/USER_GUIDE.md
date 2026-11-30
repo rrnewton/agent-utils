@@ -1178,7 +1178,17 @@ itself refuses nested subvolumes, so it cannot reach outside the slot. No `git w
 runs and no branch is deleted (#2392): each checkout's Git registration and branch stay and are
 reported `registration-pending:` / `branch-pending:`. The per-file emptying walks are skipped, so a
 large validation tree goes in one operation instead of file by file. Slots without that backing
-keep the previous path unchanged.
+(per-slot disk images, plain directories, and image slots with initialized submodules) keep the
+file-by-file path: `git worktree remove` in the recorded repository, then, in every other
+repository that registers the same checkout, exactly that checkout's registration is retired and
+nothing else (#2392): only the administrative directory whose `gitdir` names this checkout's
+fenced or recorded path, unlocked, with the path still missing; it is moved out of
+`.git/worktrees/` (to `.git/wrkslots-retired-worktrees/`), the path is checked again, and only
+then deleted, never through a symlink or across a mount. A locked one, or one whose path exists
+again, is kept and reported `registration-pending:`. No removal route runs a repository-wide
+`git worktree prune`, which would also drop other slots' unlocked registrations whose paths are
+unavailable at that moment (an unmounted image). `reap-stray-worktrees` is not a removal route
+and still runs its own prune.
 
 ### Prompt, deterministic teardown: `--unit-proof` (#2392)
 
