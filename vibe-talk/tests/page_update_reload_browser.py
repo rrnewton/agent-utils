@@ -153,15 +153,17 @@ def main() -> int:
             browser_waits.wait_for_server(server, lambda: call(base, "GET", "/healthz", READ_TOKEN), server_log)
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE_TOKEN,
                  {"text": "Report: https://paste.example/demo-doc"})
-            deadline = time.time() + 30
             doc_key = ""
-            while time.time() < deadline:
+
+            def registered() -> bool:
+                nonlocal doc_key
                 answer = call(base, "GET", "/api/v1/documents?limit=10", READ_TOKEN)
                 docs = cast(list[dict[str, object]], answer.get("documents", []))
-                if len(docs) >= 1:
+                if docs:
                     doc_key = str(docs[0].get("key") or docs[0].get("file_name") or "")
-                    break
-                time.sleep(0.5)
+                return bool(docs)
+
+            browser_waits.wait_for_fixture(server, server_log, registered, "the seeded document to register")
             check(doc_key != "", "the seeded document never registered")
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(

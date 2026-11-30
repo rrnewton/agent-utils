@@ -92,7 +92,8 @@ def call(
 
 
 def wait_helper(base: str) -> dict[str, object]:
-    deadline = time.time() + 30
+    # `#2569`: a condition wait under the hang backstop, not a 30 s clock.
+    deadline = time.time() + browser_waits.HANG_BACKSTOP_MS / 1000
     helper: dict[str, object] = {}
     while time.time() < deadline:
         try:
@@ -200,12 +201,14 @@ def main() -> int:
             f'github_token_command = ["{work}/gh-gone", "auth", "token"]\n'
             "github_token_helper_fallbacks = []\n"
         )
+        server_log = work / "server.log"
         server = subprocess.Popen(
             [str(BIN), "--config", str(work / "vibe-talk.toml"),
              "--fake-discord", "--skip-startup-probe"],
-            cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=work, stdout=server_log.open("wb"), stderr=subprocess.STDOUT,
         )
         try:
+            browser_waits.wait_for_server(server, lambda: call(base, "GET", "/healthz"), server_log)
             helper = wait_helper(base)
             print("healthz github_helper:", json.dumps(helper))
             check(helper.get("status") == "missing" and CAUSE in str(helper.get("detail")),
@@ -219,16 +222,18 @@ def main() -> int:
                 raise AssertionError(f"the seed reply was refused: {reply_status}")
             print("ok: the seed reply posted")
             docs: list[object] = []
-            deadline = time.time() + 30
-            while time.time() < deadline:
+
+            def registered() -> bool:
+                nonlocal docs
                 call(base, "GET", f"/api/v1/channels/{CHANNEL}/page?limit=10&render=html",
                      WRITE_TOKEN)
                 _, answer = call(base, "GET", "/api/v1/documents?limit=10", READ_TOKEN)
                 found = answer.get("documents")
                 docs = found if isinstance(found, list) else []
-                if len(docs) == 1:
-                    break
-                time.sleep(0.5)
+                return len(docs) == 1
+
+            browser_waits.wait_for_fixture(server, server_log, registered, "the fold to register 1 document",
+                                           detail=lambda: docs)
             check(len(docs) == 1, f"the fold registered {len(docs)} documents, not 1: {docs}")
             with sync_playwright() as pw:
                 browser = pw.chromium.launch()

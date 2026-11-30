@@ -307,15 +307,17 @@ def main() -> int:
             # document in it, so the document count below is untouched.
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE_TOKEN,
                  {"text": LONG_MESSAGE})
-            docs = []
-            deadline = time.time() + 30
-            while time.time() < deadline:
+            docs: list[dict[str, object]] = []
+
+            def registered() -> bool:
+                nonlocal docs
                 call(base, "GET", f"/api/v1/channels/{CHANNEL}/page?limit=10&render=html", WRITE_TOKEN)
                 answer = call(base, "GET", "/api/v1/documents?limit=10", READ_TOKEN)
                 docs = cast(list[dict[str, object]], answer["documents"])
-                if len(docs) == 1:
-                    break
-                time.sleep(0.5)
+                return len(docs) == 1
+
+            browser_waits.wait_for_fixture(server, server_log, registered, "the fold to register 1 document(s)",
+                                           detail=lambda: docs)
             check(len(docs) == 1, f"the fold registered {len(docs)} documents, not 1: {docs}")
 
             with sync_playwright() as pw:

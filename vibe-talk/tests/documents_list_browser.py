@@ -194,15 +194,17 @@ def main() -> int:
                  {"text": f"Proposal: https://github.com/octo/widgets/blob/main/docs/{PROPOSAL}"})
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE_TOKEN,
                  {"text": f"Proposal branch: https://github.com/octo/widgets/blob/feature/docs/{PROPOSAL}"})
-            docs = []
-            deadline = time.time() + 30
-            while time.time() < deadline:
+            docs: list[dict[str, object]] = []
+
+            def registered() -> bool:
+                nonlocal docs
                 call(base, "GET", f"/api/v1/channels/{CHANNEL}/page?limit=30&render=html", WRITE_TOKEN)
                 answer = call(base, "GET", "/api/v1/documents?limit=30", READ_TOKEN)
                 docs = cast(list[dict[str, object]], answer["documents"])
-                if len(docs) == 13:
-                    break
-                time.sleep(0.5)
+                return len(docs) == 13
+
+            browser_waits.wait_for_fixture(server, server_log, registered, "the fold to register 13 document(s)",
+                                           detail=lambda: docs)
             check(len(docs) == 13,
                   f"the fold registered {len(docs)} documents, not 13 (the duplicate is two of them): {docs}")
 

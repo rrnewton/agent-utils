@@ -249,3 +249,24 @@ def wait_for_server(server: subprocess.Popen[bytes], probe: Callable[[], object]
                 raise AssertionError(f"{what} did not answer within the hang backstop ({HANG_BACKSTOP_MS // 1000} s); "
                                      f"its log ends:\n{_log_tail(log)}") from None
             time.sleep(0.25)
+
+
+def wait_for_fixture(server: subprocess.Popen[bytes], log: Path, ready: Callable[[], bool], what: str, *,
+                     detail: Callable[[], object] | None = None) -> None:
+    """The server this walk started reaching a state the walk seeded (`#2569`), such as documents registered from a
+    posted message: poll `ready` every half second under the hang backstop. If the process exits first, fail at once,
+    quoting its log. If the backstop passes, name `what`, the walk's `detail` (what it last saw) and the log's tail.
+    It replaces a fixed 30 s loop over the same condition, which at load could run out before the server caught up."""
+    deadline = time.monotonic() + HANG_BACKSTOP_MS / 1000
+    while True:
+        code = server.poll()
+        if code is not None:
+            raise AssertionError(f"the server exited with {code} while waiting for {what}; its log ends:\n"
+                                 f"{_log_tail(log)}")
+        if ready():
+            return
+        if time.monotonic() >= deadline:
+            seen = f"; it last saw {detail()}" if detail is not None else ""
+            raise AssertionError(f"waiting for {what}: not there after the hang backstop ({HANG_BACKSTOP_MS // 1000} s)"
+                                 f"{seen}; the server's log ends:\n{_log_tail(log)}")
+        time.sleep(0.5)

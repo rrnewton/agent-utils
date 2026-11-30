@@ -153,7 +153,8 @@ def arguments() -> argparse.Namespace:
 def manifest_of(page: Page, session: CDPSession) -> dict[str, object]:
     """What Chromium made of the page's manifest, once it has fetched one."""
     manifest: dict[str, object] = {}
-    deadline = time.monotonic() + 5
+    # `#2569`: Chromium's manifest fetch, waited for under the hang backstop rather than 5 s.
+    deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
     while time.monotonic() < deadline:
         manifest = session.send("Page.getAppManifest")
         if manifest.get("url"):

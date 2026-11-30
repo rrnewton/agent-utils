@@ -127,14 +127,16 @@ def main() -> int:
                           "https://github.com/octo/widgets/blob/main/.minibeads/issues/agent-utils-1176.md and "
                           "https://gist.github.com/octo/0123456789abcdef0123456789abcdef"})
             docs: list[dict[str, object]] = []
-            deadline = time.time() + 30
-            while time.time() < deadline:
+
+            def registered() -> bool:
+                nonlocal docs
                 call(base, "GET", f"/api/v1/channels/{CHANNEL}/page?limit=10&render=html", WRITE_TOKEN)
                 answer = call(base, "GET", "/api/v1/documents?limit=10", READ_TOKEN)
                 docs = cast(list[dict[str, object]], answer["documents"])
-                if len(docs) == 4:
-                    break
-                time.sleep(0.5)
+                return len(docs) == 4
+
+            browser_waits.wait_for_fixture(server, server_log, registered, "the fold to register 4 document(s)",
+                                           detail=lambda: docs)
             check(len(docs) == 4, f"the fold registered {len(docs)} documents, not 4: {docs}")
             kinds = {d["kind"] for d in docs}
             check(kinds == {"paste", "github_markdown", "github_issue", "github_gist"},

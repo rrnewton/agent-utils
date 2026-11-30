@@ -430,14 +430,16 @@ def main() -> int:
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE_TOKEN,
                  {"text": "Report: https://paste.example/control-doc"})
             docs: list[dict[str, object]] = []
-            deadline = time.time() + 30
-            while time.time() < deadline:
+
+            def registered() -> bool:
+                nonlocal docs
                 call(base, "GET", f"/api/v1/channels/{CHANNEL}/page?limit=10&render=html", WRITE_TOKEN)
                 answer = call(base, "GET", "/api/v1/documents?limit=10", READ_TOKEN)
                 docs = cast(list[dict[str, object]], answer["documents"])
-                if len(docs) == 1:
-                    break
-                time.sleep(0.5)
+                return len(docs) == 1
+
+            browser_waits.wait_for_fixture(server, server_log, registered, "the fold to register 1 document(s)",
+                                           detail=lambda: docs)
             check(len(docs) == 1, f"registered {len(docs)} documents, not 1: {docs}")
             mentions = cast(list[dict[str, object]], docs[0].get("mentions") or [])
             check(len(mentions) == 1, f"the document is not mentioned once: {docs}")

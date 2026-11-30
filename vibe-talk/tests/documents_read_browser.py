@@ -1037,15 +1037,17 @@ def main() -> int:
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE_TOKEN,
                  {"text": "Notes: https://paste.example/read-doc and https://paste.example/desk-doc"
                           " and https://paste.example/list-doc"})
-            docs = []
-            deadline = time.time() + 30
-            while time.time() < deadline:
+            docs: list[dict[str, object]] = []
+
+            def registered() -> bool:
+                nonlocal docs
                 call(base, "GET", f"/api/v1/channels/{CHANNEL}/page?limit=10&render=html", WRITE_TOKEN)
                 answer = call(base, "GET", "/api/v1/documents?limit=10", READ_TOKEN)
                 docs = cast(list[dict[str, object]], answer["documents"])
-                if len(docs) == 3:
-                    break
-                time.sleep(0.5)
+                return len(docs) == 3
+
+            browser_waits.wait_for_fixture(server, server_log, registered, "the fold to register 3 document(s)",
+                                           detail=lambda: docs)
             check(len(docs) == 3, f"the fold registered {len(docs)} documents, not 3: {docs}")
 
             with sync_playwright() as pw:
