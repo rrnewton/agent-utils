@@ -3332,13 +3332,23 @@ def _launchers(harness: Harness, report: Report) -> None:
 
 #: A stand-in ``git`` placed first on PATH. herdr-run asks git whether the spool is ignored before
 #: a dry run, so this is a process each edition starts, and it records what it was handed.
+#:
+#: Of the signal state it records only ``SigIgn``. An ignored disposition survives ``exec`` and the
+#: shell keeps it (bash also ignores SIGQUIT by itself, so with bash as ``/bin/sh`` that bit is
+#: always set). A shell cannot report the blocked mask it was handed (#2574
+#: herdr-run-differential-env-leak): ``grep`` reads the shell's ``/proc/$$/status`` while the shell
+#: forks it and waits for it, and bash changes its own mask meanwhile (SIGCHLD blocked while it
+#: waits, SIGINT, SIGTERM and SIGCHLD around the fork, or nothing yet). So a ``SigBlk`` line read
+#: here showed 0x10000, 0x14002 or 0 by scheduling alone, and failed one edition at random under
+#: load. The handed-over mask is checked by :func:`_blocked_signals_not_handed_over`, whose
+#: stand-in is the Python interpreter and reads its own status before anything else runs.
 _PROBE_GIT = """#!/bin/sh
 {
   printf 'argv:'; for argument in "$@"; do printf ' [%s]' "$argument"; done; echo
   echo 'environ:'
   tr '\\0' '\\n' < "/proc/$$/environ"
   echo 'end of environ'
-  grep -E '^Sig(Ign|Blk):' "/proc/$$/status"
+  grep -E '^SigIgn:' "/proc/$$/status"
   for descriptor in 0 1 2 3 4 5 6 7 8 9; do
     if [ -e "/proc/$$/fd/$descriptor" ]; then
       echo "fd $descriptor -> $(readlink "/proc/$$/fd/$descriptor" | sed 's/:\\[[0-9]*\\]/:[N]/')"
