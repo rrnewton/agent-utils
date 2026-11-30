@@ -126,6 +126,24 @@ life-lock fd and outlives its leader is not tracked by the
 leader identity check, and its checkout can retire under it —
 the named process-group containment limit below.
 
+Sweep's threat model is static confusion, not an active
+attacker. A validator runs as the same user with full access
+to the home directory, so a deliberately malicious one could
+delete anything itself; sweep cannot and need not defend
+against it racing sweep (swapping paths mid-sweep, renaming a
+subdirectory out of a tree after the walk opened it, escaped
+`setsid` descendants). What sweep must survive is stale,
+corrupt, buggy or planted state already on disk when it looks
+— symlinks, odd run ids, wrong JSON, FIFOs, huge files,
+half-removed trees, a sidecar naming the wrong repository —
+without turning that into a delete outside
+`<state>/run-checkouts/<id>`, a wrong verdict, a hang under
+the admission lock, or permanent admission blockage.
+`--dry-run` reports identity-proven `would-…` entries without
+executing the walk, so walk-level refusals (a bound, a mount
+crossing, an unsupported openat2) surface only on a real
+sweep.
+
 Every writer-constructed row carries `profile` and
 `selection_mode` at the event top level and inside `legacy_row`,
 so scope filtering never needs to restore the folded row. Each

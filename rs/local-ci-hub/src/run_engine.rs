@@ -196,6 +196,8 @@ struct Layout {
     // canonicalizing a layout path at retire time (a swapped
     // symlink would resolve both sides of that comparison).
     state_dir: PathBuf,
+    state_identity: Option<(u64, u64)>,
+    checkouts_identity: Option<(u64, u64)>,
     runs: PathBuf,
     engine: PathBuf,
     checkouts: PathBuf,
@@ -204,10 +206,21 @@ struct Layout {
     admission_lock: PathBuf,
 }
 
+/// (device, inode) identity of the directory a path resolves
+/// to. Used only to compare against an identity captured at
+/// layout validation time.
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_dir().then_some((meta.dev(), meta.ino()))
+}
+
 impl Layout {
     fn for_state_dir(state_dir: &Path) -> Layout {
         Layout {
             state_dir: state_dir.to_path_buf(),
+            state_identity: None,
+            checkouts_identity: None,
             runs: state_dir.join("runs"),
             engine: state_dir.join("runs-engine"),
             checkouts: state_dir.join("run-checkouts"),
@@ -237,7 +250,8 @@ impl Layout {
                 state_dir.display()
             ));
         }
-        let layout = Self::for_state_dir(&canonical_state);
+        let mut layout = Self::for_state_dir(&canonical_state);
+        layout.state_identity = dir_identity(&canonical_state);
         for (name, dir) in [
             ("runs", &layout.runs),
             ("runs-engine", &layout.engine),
@@ -262,6 +276,9 @@ impl Layout {
                             dir.display()
                         ));
                     }
+                    if name == "run-checkouts" {
+                        layout.checkouts_identity = dir_identity(dir);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
                     // create_dir_all is idempotent when a
@@ -280,6 +297,9 @@ impl Layout {
                             dir.display()
                         ));
                     }
+                    if name == "run-checkouts" {
+                        layout.checkouts_identity = dir_identity(dir);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("cannot stat {}: {e}", dir.display())),
@@ -294,18 +314,40 @@ impl Layout {
 }
 
 /// Write `text` durably at `path` (temp file, fsync, rename).
-/// The temp name carries the writer's pid so two processes can
-/// never share one temp file.
+/// The temp name is unpredictable (pid, nanoseconds and a
+/// per-process sequence), created with `create_new` and
+/// `O_NOFOLLOW`, and removed again on any error after creation:
+/// a planted FIFO or symlink at a guessable temp name can
+/// neither block the writer nor receive its bytes.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut file =
-            File::create(&tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        file.write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("tmp-{}-{nanos:x}-{sequence:x}", std::process::id()));
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename {}: {e}", tmp.display()))
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot rename {}: {e}", tmp.display())
+    })
 }
 
 /// Open a path only if it is a regular file, without following
@@ -507,13 +549,20 @@ fn kept_needs_operator(layout: &Layout, handle: &RunHandle) -> bool {
     if sidecar.get("phase").and_then(|p| p.as_str()) == Some("row-appending") {
         return true;
     }
-    matches!(
-        sidecar
-            .get("sweep")
-            .and_then(|s| s.get("kept_reason"))
-            .and_then(|r| r.as_str()),
-        Some("checkout-gitless-leftover" | "checkout-kind-unknown" | "row-append-unknown")
-    )
+    match sidecar
+        .get("sweep")
+        .and_then(|s| s.get("kept_reason"))
+        .and_then(|r| r.as_str())
+    {
+        Some(reason)
+            if reason.starts_with("checkout-gitless-leftover")
+                || matches!(reason, "checkout-kind-unknown" | "row-append-unknown") =>
+        {
+            true
+        }
+        Some(reason) if reason.contains("bound") => true,
+        _ => false,
+    }
 }
 
 /// Whether `run list`/`run status` should flag this handle as
@@ -1210,6 +1259,17 @@ fn mount_identity(dir: &File) -> Option<(u64, u64)> {
     }
 }
 
+/// Whether a child directory may be descended into: same
+/// mount as the root, proven. An unreported mount id is a
+/// refusal, exactly like a different mount.
+fn same_mount(root_mount: (u64, u64), child_mount: Option<(u64, u64)>) -> Result<(), String> {
+    match child_mount {
+        Some(child) if child == root_mount => Ok(()),
+        Some(_) => Err("checkout crosses a mount boundary".to_owned()),
+        None => Err("checkout mount identity unproven".to_owned()),
+    }
+}
+
 /// Open a directory strictly beneath `parent` with openat2:
 /// no symlink traversal, no escaping the parent, no crossing
 /// a mount boundary. This is the only way sweep opens
@@ -1240,7 +1300,7 @@ fn open_dir_beneath(parent: &File, name: &std::ffi::CStr) -> std::io::Result<Fil
 
 /// Entries of an open directory as raw names, via a dup'd fd
 /// (fdopendir takes ownership of its fd).
-fn list_dir(dir: &File) -> Result<Vec<std::ffi::CString>, String> {
+fn list_dir(dir: &File, budget: &mut u64) -> Result<Vec<std::ffi::CString>, String> {
     use std::os::unix::io::AsRawFd;
     let dup = dir
         .try_clone()
@@ -1271,6 +1331,12 @@ fn list_dir(dir: &File) -> Result<Vec<std::ffi::CString>, String> {
         // SAFETY: d_name is NUL-terminated within the entry.
         let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
         if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            if *budget == 0 {
+                // SAFETY: closing our own directory stream.
+                unsafe { libc::closedir(stream) };
+                return Err("checkout tree exceeds the sweep entry bound".to_owned());
+            }
+            *budget -= 1;
             names.push(name.to_owned());
         }
     }
@@ -1286,20 +1352,39 @@ fn list_dir(dir: &File) -> Result<Vec<std::ffi::CString>, String> {
 /// directories are made owner-writable through their own fd
 /// (fchmod) before descending; special files (FIFO, socket,
 /// device, symlink) are unlinked by name and never opened.
-/// The root directory must sit on the same mount as
+/// One active-race limit remains, as with `rm -rf`: a
+/// subdirectory renamed out of the tree after it was opened is
+/// still emptied through its fd (an actively racing writer is
+/// outside the static threat model in the README). The root directory must sit on the same mount as
 /// run-checkouts itself. An unsupported openat2 (ENOSYS/EINVAL)
 /// is an error the caller keeps pending — there is no
 /// path-based fallback.
-fn remove_tree_at(layout: &Layout, run_id: &str) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
+fn remove_tree_at(
+    layout: &Layout,
+    run_id: &str,
+    expected_root_identity: Option<(u64, u64)>,
+) -> Result<(), String> {
+    remove_tree_bounded(layout, run_id, expected_root_identity, 200_000)
+}
+
+fn remove_tree_bounded(
+    layout: &Layout,
+    run_id: &str,
+    expected_root_identity: Option<(u64, u64)>,
+    max_entries: u64,
+) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
+    if !valid_run_id(run_id) {
+        return Err("run id cannot name a directory".to_owned());
+    }
     const MAX_DEPTH: usize = 64;
-    const MAX_ENTRIES: u64 = 200_000;
     fn walk(
         dir: &File,
         root_mount: (u64, u64),
         depth: usize,
         count: &mut u64,
+        max_entries: u64,
     ) -> Result<(), String> {
         // A read-only directory cannot have its entries
         // unlinked: make it owner-writable through its fd.
@@ -1311,17 +1396,16 @@ fn remove_tree_at(layout: &Layout, run_id: &str) -> Result<(), String> {
             }
             stat.st_mode
         };
-        if mode & 0o200 == 0 {
+        if mode & 0o300 != 0o300 {
             // SAFETY: fchmod on our own directory fd.
             if unsafe { libc::fchmod(dir.as_raw_fd(), (mode | 0o300) as libc::mode_t) } != 0 {
                 return Err("cannot make checkout directory writable".to_owned());
             }
         }
-        for name in list_dir(dir)? {
-            *count += 1;
-            if *count > MAX_ENTRIES {
-                return Err("checkout tree exceeds the sweep entry bound".to_owned());
-            }
+        let mut remaining = max_entries - *count;
+        let names = list_dir(dir, &mut remaining)?;
+        *count = max_entries - remaining;
+        for name in names {
             // SAFETY: fstatat on our own dirfd with a name we
             // just read from it, never following symlinks.
             let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -1342,12 +1426,8 @@ fn remove_tree_at(layout: &Layout, run_id: &str) -> Result<(), String> {
                 }
                 let child = open_dir_beneath(dir, &name)
                     .map_err(|e| format!("cannot open checkout entry: {e}"))?;
-                if let Some(child_mount) = mount_identity(&child) {
-                    if child_mount != root_mount {
-                        return Err("checkout crosses a mount boundary".to_owned());
-                    }
-                }
-                walk(&child, root_mount, depth + 1, count)?;
+                same_mount(root_mount, mount_identity(&child))?;
+                walk(&child, root_mount, depth + 1, count, max_entries)?;
                 // SAFETY: unlinkat relative to our own dirfd.
                 if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
                     != 0
@@ -1371,10 +1451,35 @@ fn remove_tree_at(layout: &Layout, run_id: &str) -> Result<(), String> {
     let checkouts = root_options
         .open(&layout.checkouts)
         .map_err(|e| format!("cannot open run-checkouts: {e}"))?;
+    // The first open above is necessarily by path, so prove on
+    // the opened fd itself that it is still the run-checkouts
+    // directory the layout validated: an ancestor swapped for
+    // a symlink since validation would otherwise let this one
+    // path resolution land the walk in a different tree.
+    if let Some(expected) = layout.checkouts_identity {
+        let actual = checkouts
+            .metadata()
+            .map(|meta| (meta.dev(), meta.ino()))
+            .unwrap_or((0, 0));
+        if actual != expected {
+            return Err("run-checkouts identity changed".to_owned());
+        }
+    }
     let name =
         std::ffi::CString::new(run_id).map_err(|_| "run id cannot name a directory".to_owned())?;
     let root =
         open_dir_beneath(&checkouts, &name).map_err(|e| format!("cannot open checkout: {e}"))?;
+    // The opened root must be the directory the caller just
+    // proved identity on, not a swapped namesake.
+    if let Some(expected) = expected_root_identity {
+        let actual = root
+            .metadata()
+            .map(|meta| (meta.dev(), meta.ino()))
+            .unwrap_or((0, 0));
+        if actual != expected {
+            return Err("checkout root identity changed".to_owned());
+        }
+    }
     let (Some(root_mount), Some(parent_mount)) =
         (mount_identity(&root), mount_identity(&checkouts))
     else {
@@ -1384,7 +1489,7 @@ fn remove_tree_at(layout: &Layout, run_id: &str) -> Result<(), String> {
         return Err("checkout crosses a mount boundary".to_owned());
     }
     let mut count = 0u64;
-    walk(&root, root_mount, 0, &mut count)?;
+    walk(&root, root_mount, 0, &mut count, max_entries)?;
     drop(root);
     // SAFETY: unlinkat relative to our own dirfd.
     if unsafe { libc::unlinkat(checkouts.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
@@ -1449,6 +1554,22 @@ fn retire_journaled_checkout(
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return RetireOutcome::Kept("checkout-not-a-directory".to_owned());
+    }
+    let expected_root_identity = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    // The roots themselves must still be the directories the
+    // layout validated: a swapped state or run-checkouts
+    // directory (same canonical names, different inodes) is
+    // refused before any deletion is contemplated.
+    if layout.state_identity.is_some() && dir_identity(&layout.state_dir) != layout.state_identity {
+        return RetireOutcome::Kept("checkout-path-unproven".to_owned());
+    }
+    if layout.checkouts_identity.is_some()
+        && dir_identity(&layout.checkouts) != layout.checkouts_identity
+    {
+        return RetireOutcome::Kept("checkout-path-unproven".to_owned());
     }
     // Containment is judged against the canonical state root
     // captured when the layout was validated, never by
@@ -1571,9 +1692,14 @@ fn retire_journaled_checkout(
             return RetireOutcome::Retired;
         }
     }
-    match remove_tree_at(layout, &handle.run_id) {
+    match remove_tree_at(layout, &handle.run_id, Some(expected_root_identity)) {
         Ok(()) => RetireOutcome::Retired,
-        Err(_) => RetireOutcome::Kept("checkout-gitless-leftover".to_owned()),
+        // Keep the stable operator class and carry the walk's
+        // own reason after it (a bound, a mount crossing, an
+        // identity change): the class is what admission uses
+        // to keep this debt out of the pending budget, and
+        // the detail is what an operator acts on.
+        Err(reason) => RetireOutcome::Kept(format!("checkout-gitless-leftover: {reason}")),
     }
 }
 
@@ -2108,10 +2234,12 @@ pub fn sweep(
             if dry_run {
                 continue;
             }
-            // Re-read under the lock: act only on the run we
-            // decided on. Anything changed underneath us (the
-            // claim lock makes this ours alone, so a change is
-            // external tampering) is left for the next pass.
+            // Re-read under the lock before writing the
+            // verdict: retirement already happened in phase B
+            // under the claim lock, so this guards the write,
+            // not the deletion. Anything changed underneath us
+            // (the claim lock makes this ours alone, so a change
+            // is external tampering) is left for the next pass.
             let current = read_regular_file_to_string(
                 &layout.runs.join(format!("{run_id}.json")),
                 MAX_STATE_JSON_BYTES,
@@ -3381,6 +3509,17 @@ mod tests {
         let checkout = state.join("run-checkouts/run-walk");
         std::fs::create_dir_all(checkout.join("readonly/sub")).expect("tree dirs");
         std::fs::write(checkout.join("readonly/sub/file.txt"), "x\n").expect("file");
+        // A 0o600 directory has no search bit: descend only
+        // after fchmod adds owner wx through its own fd.
+        std::fs::create_dir_all(checkout.join("nosearch")).expect("nosearch dir");
+        std::fs::write(checkout.join("nosearch/file.txt"), "x\n").expect("nosearch file");
+        {
+            let mut perms = std::fs::metadata(checkout.join("nosearch"))
+                .expect("nosearch meta")
+                .permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o600);
+            std::fs::set_permissions(checkout.join("nosearch"), perms).expect("chmod 600");
+        }
         // A symlink pointing outside, a FIFO, and a socket are
         // unlinked by name, never opened.
         let outside = base.join("outside");
@@ -3393,16 +3532,27 @@ mod tests {
             .expect("mkfifo runs");
         assert!(made.success());
         // Bind via a short relative name in a child: this
-        // worktree's absolute path exceeds SUN_LEN.
-        let mut listener = Command::new("python3")
-            .arg("-c")
-            .arg("import socket,time; s=socket.socket(socket.AF_UNIX); s.bind('sock'); time.sleep(3600)")
-            .current_dir(&checkout)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("socket holder spawns");
+        // worktree's absolute path exceeds SUN_LEN. The guard
+        // kills the holder even if an assertion below panics,
+        // so a failed run never leaks a 3600-second sleeper.
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let listener = KillOnDrop(
+            Command::new("/usr/bin/python3")
+                .arg("-c")
+                .arg("import socket,time; s=socket.socket(socket.AF_UNIX); s.bind('sock'); time.sleep(3600)")
+                .current_dir(&checkout)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("socket holder spawns"),
+        );
         let sock_deadline = Instant::now() + Duration::from_secs(120);
         while !checkout.join("sock").exists() {
             assert!(Instant::now() < sock_deadline, "socket never appeared");
@@ -3415,20 +3565,217 @@ mod tests {
             std::fs::set_permissions(&dir, perms).expect("chmod readonly");
         }
         let layout = Layout::for_state_dir(&state);
-        remove_tree_at(&layout, "run-walk").expect("walk removes the tree");
+        remove_tree_at(&layout, "run-walk", None).expect("walk removes the tree");
         assert!(!checkout.exists());
         assert!(outside.join("keep.txt").exists(), "symlink target intact");
         // The checkout root itself as a symlink is refused,
         // never followed into its target.
         std::os::unix::fs::symlink(&outside, state.join("run-checkouts/run-walk"))
             .expect("root symlink");
-        assert!(remove_tree_at(&layout, "run-walk").is_err());
+        assert!(remove_tree_at(&layout, "run-walk", None).is_err());
         assert!(
             outside.join("keep.txt").exists(),
             "root symlink target intact"
         );
-        let _ = listener.kill();
-        let _ = listener.wait();
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dirfd_walk_identity_guards_refuse() {
+        // A slash in the run id can never name a directory.
+        let layout = Layout::for_state_dir(Path::new("/nonexistent-state"));
+        assert!(remove_tree_at(&layout, "a/b", None).is_err());
+        // An unreported child mount id is a refusal, exactly
+        // like a different mount.
+        assert!(same_mount((1, 2), None).is_err());
+        assert!(same_mount((1, 2), Some((1, 3))).is_err());
+        assert!(same_mount((1, 2), Some((1, 2))).is_ok());
+        // The entry bound fires inside list_dir, before a whole
+        // directory is read into memory, and leaves the tree.
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("walk-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let checkout = base.join("state/run-checkouts/run-bound");
+        std::fs::create_dir_all(&checkout).expect("bound tree");
+        for i in 0..5 {
+            std::fs::write(checkout.join(format!("f{i}.txt")), "x\n").expect("bound file");
+        }
+        let layout = Layout::for_state_dir(&base.join("state"));
+        let err =
+            remove_tree_bounded(&layout, "run-bound", None, 3).expect_err("entry bound refuses");
+        assert!(err.contains("entry bound"), "{err}");
+        assert!(checkout.exists(), "bound refusal leaves the tree");
+        // The opened run-checkouts fd itself must still be the
+        // directory the layout validated: a layout carrying a
+        // different directory's identity refuses before the
+        // walk opens the checkout root.
+        let mut wrong = Layout::for_state_dir(&base.join("state"));
+        wrong.checkouts_identity = dir_identity(&base);
+        let err =
+            remove_tree_at(&wrong, "run-bound", None).expect_err("checkouts identity refuses");
+        assert!(err.contains("identity changed"), "{err}");
+        assert!(checkout.exists(), "identity refusal leaves the tree");
+        // The opened checkout root must be the directory the
+        // caller proved identity on: a different expected
+        // identity refuses and leaves the tree.
+        let err = remove_tree_at(&layout, "run-bound", dir_identity(&base))
+            .expect_err("root identity refuses");
+        assert!(err.contains("root identity changed"), "{err}");
+        assert!(checkout.exists(), "root identity refusal leaves the tree");
+        remove_tree_at(&layout, "run-bound", None).expect("unbounded-enough walk removes it");
+        // A slash run id against a real nested tree: the walk
+        // validates the id itself, so RESOLVE_BENEATH never
+        // gets to accept "a/b" as a two-component path.
+        let nested = base.join("state/run-checkouts/a/b");
+        std::fs::create_dir_all(&nested).expect("nested tree");
+        std::fs::write(nested.join("keep.txt"), "keep\n").expect("nested file");
+        assert!(remove_tree_at(&layout, "a/b", None).is_err());
+        assert!(nested.join("keep.txt").exists(), "slash id deletes nothing");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retire_refuses_swapped_run_checkouts() {
+        // Layout validated against the real dirs; then
+        // run-checkouts is swapped for a symlink to a sentinel
+        // tree. Retirement must refuse on the stored identity,
+        // before any deletion is contemplated.
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state = base.join("state");
+        let layout = Layout::validated(&state, true).expect("layout validates");
+        let sentinel = base.join("sentinel");
+        std::fs::create_dir_all(sentinel.join("run-swap")).expect("sentinel tree");
+        std::fs::write(sentinel.join("run-swap/keep.txt"), "keep\n").expect("sentinel file");
+        std::fs::rename(&layout.checkouts, base.join("real-checkouts")).expect("move real");
+        std::os::unix::fs::symlink(&sentinel, &layout.checkouts).expect("swap in symlink");
+        let handle = RunHandle {
+            schema: SCHEMA.to_owned(),
+            run_id: "run-swap".to_owned(),
+            commit: "a".repeat(40),
+            cell: String::new(),
+            state: RunState::Materializing,
+            cleanup: CleanupState::Pending,
+            outcome: None,
+            exit_code: None,
+            started_at: None,
+            host_limits_path: None,
+        };
+        let outcome = retire_journaled_checkout(&layout, &handle, None, &state, false);
+        assert!(
+            matches!(outcome, RetireOutcome::Kept(ref why) if why == "checkout-path-unproven"),
+            "swapped root must refuse"
+        );
+        assert!(
+            sentinel.join("run-swap/keep.txt").exists(),
+            "sentinel intact"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retire_carries_walk_bound_reason() {
+        // A gitless leftover past the walk's depth bound stays
+        // pending with the walk's own reason carried after the
+        // stable operator class, not a generic label alone.
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("retirebound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state = base.join("state");
+        let layout = Layout::validated(&state, true).expect("layout validates");
+        let checkout = layout.checkouts.join("run-deepbound");
+        let mut deep = checkout.clone();
+        for _ in 0..70 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).expect("deep gitless tree");
+        let handle = RunHandle {
+            schema: SCHEMA.to_owned(),
+            run_id: "run-deepbound".to_owned(),
+            commit: "a".repeat(40),
+            cell: String::new(),
+            state: RunState::Materializing,
+            cleanup: CleanupState::Pending,
+            outcome: None,
+            exit_code: None,
+            started_at: None,
+            host_limits_path: None,
+        };
+        let sidecar = serde_json::json!({
+            "materialization": {
+                "kind": "linked-worktree",
+                "source_repo": layout.state_dir.display().to_string()
+            }
+        });
+        let outcome =
+            retire_journaled_checkout(&layout, &handle, Some(&sidecar), &layout.state_dir, false);
+        assert!(
+            matches!(outcome, RetireOutcome::Kept(ref why)
+                if why.starts_with("checkout-gitless-leftover:") && why.contains("depth bound")),
+            "walk bound reason must reach the operator"
+        );
+        assert!(checkout.exists(), "bound refusal leaves the tree");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_atomic_never_uses_the_predictable_temp_name() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("atomic dir");
+        let target = base.join("handle.json");
+        // Occupy the old predictable temp name with a FIFO: a
+        // writer still using it would block or fail here.
+        let predictable = base.join(format!("handle.tmp-{}", std::process::id()));
+        let made = Command::new("mkfifo")
+            .arg(&predictable)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        write_atomic(&target, "{\"ok\":true}").expect("atomic write succeeds");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("written"),
+            "{\"ok\":true}"
+        );
+        assert!(predictable.exists(), "predictable temp untouched");
+        let leftovers = std::fs::read_dir(&base)
+            .expect("list dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(leftovers, 1, "only the planted FIFO remains");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn find_appended_row_caps_oversized_lines_and_files() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("findrow-{}", std::process::id()));
+        let spool = base.join("spool");
+        let ledger = base.join("ledger");
+        std::fs::create_dir_all(&spool).expect("spool dir");
+        std::fs::create_dir_all(&ledger).expect("ledger dir");
+        // One line past the per-line cap, then the wanted row
+        // in a second file: the search completes and finds it.
+        let big = "a".repeat(17 * 1024 * 1024);
+        std::fs::write(spool.join("big.jsonl"), format!("{big}\n")).expect("big line");
+        std::fs::write(
+            spool.join("row.jsonl"),
+            "{\"event_id\":\"evt-x@h\",\"run_id\":\"run-x\"}\n",
+        )
+        .expect("row line");
+        let sidecar = serde_json::json!({"event_id": "evt-x@h"});
+        assert!(find_appended_row(&spool, &ledger, Some(&sidecar), "run-x"));
+        // With no journaled event id, the run-id fallback does
+        // not match a different run.
+        assert!(!find_appended_row(&spool, &ledger, None, "run-y"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3446,7 +3793,7 @@ mod tests {
         }
         std::fs::create_dir_all(&deep).expect("deep tree");
         let layout = Layout::for_state_dir(&state);
-        let err = remove_tree_at(&layout, "run-deep").expect_err("depth bound refuses");
+        let err = remove_tree_at(&layout, "run-deep", None).expect_err("depth bound refuses");
         assert!(err.contains("depth bound"), "{err}");
         assert!(
             state.join("run-checkouts/run-deep").exists(),
@@ -3546,6 +3893,8 @@ mod tests {
         std::fs::write(&blocker, "not a dir\n").expect("blocker file");
         let layout = Layout {
             state_dir: blocker.clone(),
+            state_identity: None,
+            checkouts_identity: None,
             runs: blocker.join("runs"),
             engine: blocker.join("runs-engine"),
             checkouts: blocker.join("run-checkouts"),
