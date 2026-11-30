@@ -1310,10 +1310,31 @@ fn recorded_identity_alive(identity: &serde_json::Value, pid_key: &str) -> Optio
         Some(_) => {}
         None => return None,
     }
+    // A zombie still has a stat file with its start ticks but
+    // is dead: its fds are closed (the life lock already
+    // reads free) and it will never run again. Counting it
+    // live would stall sweep until its adoptive parent
+    // reaps it, which under load can lag the lock by seconds.
+    if process_is_zombie(pid) {
+        return Some(false);
+    }
     match process_start_ticks(pid) {
         Some(current) => Some(current == ticks),
         None => Some(false),
     }
+}
+
+/// Whether the recorded pid currently sits in zombie (or
+/// dead) state in its own stat file. An unreadable stat is
+/// not a zombie; the start-ticks comparison decides.
+fn process_is_zombie(pid: libc::pid_t) -> bool {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(after_comm) = text.rsplit_once(')').map(|parts| parts.1) else {
+        return false;
+    };
+    matches!(after_comm.split_whitespace().next(), Some("Z" | "X" | "x"))
 }
 
 /// Whether the recorded validator is still live.
@@ -3618,6 +3639,7 @@ fn supervise_admitted(
         .env(RESULT_FILE_ENV, &result_file)
         .env_remove(SUPERVISOR_LIFE_FD_ENV)
         .env_remove(SUPERVISOR_READY_FD_ENV)
+        .env_remove(SUPERVISOR_EXE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
@@ -4732,6 +4754,32 @@ mod tests {
         assert_eq!(recorded_supervisor_alive(&sidecar), Some(true));
         assert_eq!(recorded_validator_alive(&sidecar), Some(true));
         child.kill().expect("kill sleeper");
+        // Killed but not yet reaped by us: a zombie still has
+        // a stat file with its start ticks, but it is dead and
+        // must not read as live (its adoptive parent may lag
+        // reaping under load, and sweep must not stall on it).
+        let backstop = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            // An independent read of the stat state field, not
+            // the helper under test, so a broken helper cannot
+            // make this wait spin into its backstop.
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let state = stat
+                .rsplit_once(')')
+                .map(|parts| parts.1)
+                .and_then(|rest| rest.split_whitespace().next());
+            if matches!(state, Some("Z" | "X" | "x")) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < backstop,
+                "killed sleeper never became a zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(process_is_zombie(pid));
+        assert_eq!(recorded_supervisor_alive(&sidecar), Some(false));
+        assert_eq!(recorded_validator_alive(&sidecar), Some(false));
         child.wait().expect("reap sleeper");
         assert_eq!(recorded_supervisor_alive(&sidecar), Some(false));
         assert_eq!(recorded_validator_alive(&sidecar), Some(false));

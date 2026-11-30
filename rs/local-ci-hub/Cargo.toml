@@ -35,6 +35,11 @@ libc = "0.2"
 name = "local-ci-hub"
 path = "src/main.rs"
 
+[[bin]]
+name = "local-ci-hub-test-seam"
+path = "src/bin/local-ci-hub-test-seam.rs"
+required-features = ["test-supervisor-exe"]
+
 [lib]
 name = "local_ci_hub"
 path = "src/lib.rs"

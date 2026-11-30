@@ -86,6 +86,16 @@ case "$TOY_MODE" in
   breaksidecar)
     state=$(dirname "$(dirname "$LOCAL_CI_HUB_RESULT_FILE")")
     id=$(basename "$LOCAL_CI_HUB_RESULT_FILE" .result.json)
+    # Wait for the engine's validator-identity sidecar write
+    # first: breaking the sidecar before it lands would race
+    # it (its atomic rename can land between the rm and the
+    # mkdir below and recreate the file).
+    i=0
+    while [ $i -lt 600 ]; do
+      grep -q '"validator"' "$state/runs-engine/$id.json" 2>/dev/null && break
+      i=$((i + 1))
+      sleep 0.05
+    done
     rm -f "$state/runs-engine/$id.json"
     mkdir "$state/runs-engine/$id.json"
     printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
@@ -231,6 +241,24 @@ fn hub_in_dir(fx: &Fixture, dir: &Path, mode: &str, extra: &[&str]) -> Output {
         .current_dir(dir)
         .output()
         .expect("hub runs")
+}
+
+fn hub_seam_env(fx: &Fixture, mode: &str, env: &[(&str, &str)], extra: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub-test-seam"));
+    local_ci_hub::store::clear_git_env(&mut command);
+    command.env("TOY_MODE", mode);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
+        .arg("--config")
+        .arg(&fx.config)
+        .arg("--repo")
+        .arg(&fx.ledger)
+        .args(extra)
+        .current_dir(&fx.src)
+        .output()
+        .expect("hub seam runs")
 }
 
 fn stdout(out: &Output) -> String {
@@ -813,7 +841,7 @@ fn supervisor_failure_before_ready_is_a_synchronous_could_not_run() {
     // detached start itself reports supervisor-spawn-failed
     // at 75 with a terminal handle, no checkout, and no row.
     let fx = fixture("detacheof");
-    let out = hub_env(
+    let out = hub_seam_env(
         &fx,
         "pass",
         &[("LOCAL_CI_HUB_SUPERVISOR_EXE", "/bin/false")],
