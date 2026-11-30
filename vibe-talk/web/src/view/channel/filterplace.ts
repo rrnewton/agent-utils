@@ -406,7 +406,16 @@ export function createFilterPlace(deps: FilterPlaceDependencies): FilterPlace {
     }
     const row = held.row;
     const area = deps.el("scroll-area");
-    deps.nudge(area, row.getBoundingClientRect().top - deps.listPlaceTop(area) - held.hold.offset);
+    const delta = row.getBoundingClientRect().top - deps.listPlaceTop(area) - held.hold.offset;
+    // `#2463 search-typing-foot-jump` (owner 370, ui-rules R12): where the place the row is held
+    // at cannot be scrolled to — the reader stands at the foot and the change grew the list above
+    // the row (the settled search pass's seam room, 36 px a standing row) — a bare nudge is
+    // clamped by the browser to the foot and the row falls by the part that could not land
+    // (87 px in the gate traces), the same clamp `placeFilterAnchor` already holds against
+    // (`#2346`). Hold the row with the room the list lacks instead; a place the list can scroll
+    // to is nudged as before.
+    if (deps.holdRowAt && outOfReach(area, delta)) deps.holdRowAt(area, row, delta);
+    else deps.nudge(area, delta);
     filterState().hold = { ...held.hold, row, ids: idsOf(row).length ? idsOf(row) : held.hold.ids, at: area.scrollTop };
     return true;
   }
