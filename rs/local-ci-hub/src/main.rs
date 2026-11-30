@@ -1629,20 +1629,22 @@ fn spool_and_fanout(
     Ok(any_refused)
 }
 
-/// Print one run report as JSON and exit with its code.
+/// Print one run report as JSON and exit with its code. A
+/// closed stdout (a capturing caller that already went away)
+/// must not panic the exit path: the code still carries the
+/// verdict.
 fn print_run_report(report: local_ci_hub::run_engine::RunReport) -> ! {
-    println!(
-        "{}",
-        serde_json::json!({
-            "run_id": report.run_id,
-            "state": report.state,
-            "row_written": report.row_written,
-            "reason": report.reason,
-            "checkout": report.checkout.map(|p| p.display().to_string()),
-            "log": report.log.display().to_string(),
-            "exit_code": report.exit_code,
-        })
-    );
+    use std::io::Write;
+    let line = serde_json::json!({
+        "run_id": report.run_id,
+        "state": report.state,
+        "row_written": report.row_written,
+        "reason": report.reason,
+        "checkout": report.checkout.map(|p| p.display().to_string()),
+        "log": report.log.display().to_string(),
+        "exit_code": report.exit_code,
+    });
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
     std::process::exit(report.exit_code);
 }
 
@@ -1689,10 +1691,14 @@ fn run_start(
             Err(error) => fail(error),
         };
         match spawn_supervisor(cli, &admitted) {
-            Ok((mut child, mut ready_read)) => {
-                use std::io::BufRead;
-                let mut line = String::new();
-                let confirmed = ready_read.read_line(&mut line).is_ok() && line == "ready\n";
+            Ok((mut child, ready_read)) => {
+                // Condition-based handshake (ready byte or
+                // EOF) with a generous backstop only, so a
+                // wedged supervisor cannot hold the admission
+                // locks — and this caller — forever.
+                let confirmed = read_ready_line(&ready_read, std::time::Duration::from_secs(600))
+                    .as_deref()
+                    == Some("ready\n");
                 if confirmed {
                     let report = admitted.started_report();
                     admitted.release_to_supervisor();
@@ -1773,15 +1779,19 @@ fn forwarded_global_args(cli: &Cli) -> Vec<std::ffi::OsString> {
 /// Spawn the detached supervisor for one admitted run. The
 /// child starts a new session, ignores SIGHUP, has exactly
 /// the life-lock and ready-pipe fds (dup'd onto their fixed
-/// numbers, everything else closed), its stdio is the run
-/// log, and its environment is the caller's minus the git
-/// variables `clear_git_env` removes plus the two fd names —
-/// a caller capturing this process's output gets EOF when
-/// `run start` exits, never a hang on the supervisor.
+/// numbers, everything else closed), its stdio is its own
+/// `<id>.supervisor.log` (the validator's log is truncated
+/// and rewritten by supervision, so the supervisor's own
+/// output must not share it), and its environment is the
+/// caller's minus the git variables `clear_git_env` removes
+/// plus the two fd names — a caller capturing this process's
+/// output gets EOF when `run start` exits, never a hang on
+/// the supervisor. `LOCAL_CI_HUB_SUPERVISOR_EXE` overrides
+/// the supervisor binary (an internal test seam).
 fn spawn_supervisor(
     cli: &Cli,
     admitted: &local_ci_hub::run_engine::AdmittedRun,
-) -> Result<(std::process::Child, std::io::BufReader<std::fs::File>), String> {
+) -> Result<(std::process::Child, std::fs::File), String> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
     let mut pipe_fds = [0 as libc::c_int; 2];
@@ -1792,15 +1802,21 @@ fn spawn_supervisor(
     // SAFETY: both fds are fresh pipe ends owned by this call.
     let ready_read = unsafe { std::fs::File::from_raw_fd(pipe_fds[0]) };
     let ready_write = unsafe { std::fs::File::from_raw_fd(pipe_fds[1]) };
+    let supervisor_log = admitted
+        .log_path()
+        .with_file_name(format!("{}.supervisor.log", admitted.run_id()));
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(admitted.log_path())
+        .open(&supervisor_log)
         .map_err(|e| format!("supervisor log: {e}"))?;
     let log_err = log_file
         .try_clone()
         .map_err(|e| format!("supervisor log: {e}"))?;
-    let exe = std::env::current_exe().map_err(|e| format!("supervisor spawn: {e}"))?;
+    let exe = match std::env::var_os("LOCAL_CI_HUB_SUPERVISOR_EXE") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_exe().map_err(|e| format!("supervisor spawn: {e}"))?,
+    };
     let mut command = std::process::Command::new(exe);
     local_ci_hub::store::clear_git_env(&mut command);
     command
@@ -1868,7 +1884,58 @@ fn spawn_supervisor(
         .spawn()
         .map_err(|e| format!("supervisor spawn: {e}"))?;
     drop(ready_write);
-    Ok((child, std::io::BufReader::new(ready_read)))
+    Ok((child, ready_read))
+}
+
+/// Block for the supervisor's ready line: poll the pipe
+/// until a line arrives or it hits EOF (the supervisor died
+/// before confirming). The timeout is a generous backstop
+/// only — the wake condition is always pipe data or EOF,
+/// never the clock — so a wedged supervisor cannot hold the
+/// admission locks (and its caller) forever.
+fn read_ready_line(ready_read: &std::fs::File, timeout: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+    let fd = ready_read.as_raw_fd();
+    // SAFETY: fcntl flag toggle on our own pipe read end.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut received: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 64];
+    loop {
+        match (&*ready_read).read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => {
+                received.extend_from_slice(&chunk[..n]);
+                if received.contains(&b'\n') {
+                    return String::from_utf8(received).ok();
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                let remaining_ms = (deadline - now).as_millis().min(100) as libc::c_int;
+                let mut pollfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: poll on our own pipe fd.
+                let ready = unsafe { libc::poll(&mut pollfd, 1, remaining_ms) };
+                if ready < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// `run supervise` (internal): the detached half of a
@@ -2432,5 +2499,54 @@ fn main() {
         } => run_publish(&cli),
         Command::History { action } => run_history(&eff, &loaded, action),
         Command::Run { action } => run_run(&cli, action),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready_pipe() -> (std::fs::File, std::fs::File) {
+        use std::os::unix::io::FromRawFd;
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        }
+    }
+
+    #[test]
+    fn read_ready_line_reads_ready_and_eof() {
+        use std::io::Write;
+        let (read, mut write) = ready_pipe();
+        write.write_all(b"ready\n").expect("ready writes");
+        assert_eq!(
+            read_ready_line(&read, std::time::Duration::from_secs(5)).as_deref(),
+            Some("ready\n")
+        );
+        let (read, write) = ready_pipe();
+        drop(write);
+        assert_eq!(
+            read_ready_line(&read, std::time::Duration::from_secs(5)),
+            None,
+            "EOF before ready is no confirmation"
+        );
+    }
+
+    #[test]
+    fn read_ready_line_backstop_fires_without_a_writer() {
+        let (read, _write) = ready_pipe();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            read_ready_line(&read, std::time::Duration::from_millis(50)),
+            None
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "backstop must be a backstop, not a hang"
+        );
     }
 }

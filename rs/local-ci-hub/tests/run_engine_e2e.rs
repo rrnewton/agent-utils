@@ -534,6 +534,15 @@ fn detached_start_returns_and_finishes() {
         !fx.state.join("run-checkouts/run-detached").exists(),
         "clone retired"
     );
+    // The supervisor's own output went to its own log, not
+    // the validator's (which supervision truncates).
+    let supervisor_log =
+        std::fs::read_to_string(fx.state.join("run-logs/run-detached.supervisor.log"))
+            .expect("supervisor log written");
+    assert!(
+        supervisor_log.contains("\"state\":\"passed\""),
+        "{supervisor_log}"
+    );
     commit_all(&fx.ledger, "row");
     let verify = hub(&fx, "block", &["receipt", "verify", &fx.c2]);
     assert_eq!(verify.status.code(), Some(0), "{}", stdout(&verify));
@@ -730,8 +739,22 @@ fn detached_supervisor_death_leaves_sweepable_run() {
         ],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
-    let sidecar = std::fs::read_to_string(fx.state.join("runs-engine/run-supdead.json"))
-        .expect("sidecar written");
+    // Kill only once the validator provably exists (running
+    // handle and its journaled identity), never during clone.
+    poll_handle_contains(&fx, "run-supdead", "\"running\"");
+    let backstop = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let sidecar = loop {
+        let text = std::fs::read_to_string(fx.state.join("runs-engine/run-supdead.json"))
+            .expect("sidecar written");
+        if text.contains("\"validator\"") {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < backstop,
+            "validator identity never journaled: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
     let pid_text = sidecar
         .split("\"pid\":")
         .nth(1)
@@ -780,6 +803,42 @@ fn detached_supervisor_death_leaves_sweepable_run() {
         "orphan clone retired"
     );
     assert!(shard_lines(&fx).is_empty(), "no row was appended");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn supervisor_failure_before_ready_is_a_synchronous_could_not_run() {
+    // The EOF path: the supervisor (here /bin/false via the
+    // internal exe seam) dies before the ready handshake, so
+    // detached start itself reports supervisor-spawn-failed
+    // at 75 with a terminal handle, no checkout, and no row.
+    let fx = fixture("detacheof");
+    let out = hub_env(
+        &fx,
+        "pass",
+        &[("LOCAL_CI_HUB_SUPERVISOR_EXE", "/bin/false")],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-eof",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("supervisor-spawn-failed"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(handle_text(&fx, "run-eof").contains("\"could-not-run\""));
+    assert!(
+        !fx.state.join("run-checkouts/run-eof").exists(),
+        "no checkout on EOF refusal"
+    );
+    assert!(shard_lines(&fx).is_empty(), "no row on EOF refusal");
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 

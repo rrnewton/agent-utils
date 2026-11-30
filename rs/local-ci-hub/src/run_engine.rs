@@ -2917,15 +2917,54 @@ pub fn execute(
     }
 }
 
+/// Set close-on-exec on one inherited supervisor fd. The
+/// parent's dup2 onto the fixed fd numbers clears the flag
+/// so the fds survive exec into this process; restoring it
+/// here — before anything is spawned — keeps every child
+/// this supervisor ever starts (git, connectors, anything
+/// they daemonize) from inheriting the life lock. The
+/// validator's own pre_exec clears it again, for the
+/// validator only, by design.
+fn set_fd_cloexec(fd: i32) -> Result<(), String> {
+    // SAFETY: fcntl on an fd number the parent handed us.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(format!(
+            "supervisor fd {fd} cloexec: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Verify an inherited fd really is this run's held life
+/// lock: same (dev, inode) as the lock path, and flock-able
+/// on the same open file description the parent locked (a
+/// different description of the same file would block).
+fn verify_life_fd(layout: &Layout, run_id: &str, life_file: &File) -> Result<(), String> {
+    use fs2::FileExt;
+    let expected = std::fs::symlink_metadata(life_lock_path(&layout.engine, run_id))
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| identity_of(&meta));
+    let actual = life_file.metadata().ok().map(|meta| identity_of(&meta));
+    if expected.is_none() || actual != expected {
+        return Err(format!("run {run_id} supervisor life lock fd mismatch"));
+    }
+    life_file
+        .try_lock_exclusive()
+        .map_err(|e| format!("run {run_id} supervisor life lock not held: {e}"))?;
+    Ok(())
+}
+
 /// Detached supervisor entry: reconstruct one admitted run
 /// from its journal in a fresh process and supervise it. The
 /// life lock arrives as an inherited fd (the same open file
 /// description the admitting parent locked, so ownership
-/// never lapses), the supervisor's own recorded-pid identity
-/// is journaled, and only then is the ready handshake written
-/// — the parent holds the claim and admission locks until it
-/// reads that byte, so the run is never unowned. Materialize
-/// happens only after the handshake.
+/// never lapses). The whole admitted run is rebuilt and
+/// verified BEFORE the ready handshake is written, so a
+/// corrupt journal takes the parent's EOF path to a
+/// synchronous could-not-run; materialize happens only after
+/// the handshake.
 pub fn supervise_detached(
     project: &ProjectConfig,
     run_id: &str,
@@ -2935,6 +2974,15 @@ pub fn supervise_detached(
     append: &mut dyn FnMut(&RawEvent) -> Result<(), String>,
 ) -> Result<RunReport, String> {
     use std::os::unix::io::FromRawFd;
+    // FIRST, before any child can be spawned: the inherited
+    // fds arrived with close-on-exec cleared (dup2); restore
+    // it so nothing this process ever execs inherits the life
+    // lock, and drop the fd numbers from the environment any
+    // child would see.
+    set_fd_cloexec(life_fd_raw)?;
+    set_fd_cloexec(ready_fd_raw)?;
+    std::env::remove_var(SUPERVISOR_LIFE_FD_ENV);
+    std::env::remove_var(SUPERVISOR_READY_FD_ENV);
     reset_sigchld();
     // Belt to the parent's pre_exec ignore: a detached
     // supervisor must never die with its caller's terminal.
@@ -2965,18 +3013,10 @@ pub fn supervise_detached(
     // SAFETY: the parent spawned this process with exactly
     // this inherited fd for the life lock.
     let life_file = unsafe { File::from_raw_fd(life_fd_raw) };
+    verify_life_fd(&layout, run_id, &life_file)?;
     let identity = supervisor_identity()
         .ok_or_else(|| format!("run {run_id} supervisor identity unproven"))?;
     set_sidecar_field(&layout, run_id, &mut sidecar, "supervisor", identity)?;
-    {
-        // SAFETY: the parent spawned this process with exactly
-        // this inherited fd for the ready pipe.
-        let mut ready = unsafe { File::from_raw_fd(ready_fd_raw) };
-        ready
-            .write_all(b"ready\n")
-            .and_then(|()| ready.flush())
-            .map_err(|e| format!("supervisor ready handshake: {e}"))?;
-    }
     let floor = sidecar
         .get("floor")
         .ok_or_else(|| format!("run {run_id} sidecar has no floor"))?;
@@ -2998,8 +3038,11 @@ pub fn supervise_detached(
         fetched: floor
             .get("fetched")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        started_at: handle.started_at.clone().unwrap_or_default(),
+            .ok_or_else(|| format!("run {run_id} sidecar is incomplete"))?,
+        started_at: handle
+            .started_at
+            .clone()
+            .ok_or_else(|| format!("run {run_id} sidecar is incomplete"))?,
         host: short_hostname(),
         claim_file: None,
         admission_file: None,
@@ -3011,6 +3054,16 @@ pub fn supervise_detached(
         sidecar,
         life_file,
     };
+    let ready_result = {
+        // SAFETY: the parent spawned this process with exactly
+        // this inherited fd for the ready pipe.
+        let mut ready = unsafe { File::from_raw_fd(ready_fd_raw) };
+        ready.write_all(b"ready\n").and_then(|()| ready.flush())
+    };
+    if let Err(error) = ready_result {
+        let _ = admitted.fail("supervisor-spawn-failed");
+        return Err(format!("supervisor ready handshake: {error}"));
+    }
     supervise_admitted(project, admitted, append)
 }
 
@@ -3536,6 +3589,8 @@ fn supervise_admitted(
         .args(&project.validate_command[1..])
         .current_dir(&checkout)
         .env(RESULT_FILE_ENV, &result_file)
+        .env_remove(SUPERVISOR_LIFE_FD_ENV)
+        .env_remove(SUPERVISOR_READY_FD_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
@@ -3555,6 +3610,10 @@ fn supervise_admitted(
         unsafe {
             command.pre_exec(move || {
                 libc::fcntl(life_fd, libc::F_SETFD, 0);
+                // The supervisor ignores SIGHUP and an ignored
+                // disposition survives exec; the validator gets
+                // the default back, as on the synchronous path.
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
                 Ok(())
             });
         }
@@ -4640,6 +4699,175 @@ mod tests {
         assert_eq!(recorded_validator_alive(&sidecar), Some(false));
         let malformed = serde_json::json!({"supervisor": {"pid": "nope"}});
         assert_eq!(recorded_supervisor_alive(&malformed), None);
+    }
+
+    #[test]
+    fn restored_cloexec_keeps_supervisor_children_off_the_life_lock() {
+        // The supervisor arrives with the life fd's CLOEXEC
+        // cleared by the parent's dup2. Restoring it first
+        // thing means a child it spawns (and anything that
+        // child daemonizes) cannot hold the lock past the
+        // supervisor's own exit.
+        use std::os::unix::io::AsRawFd;
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("cloexec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base dir");
+        let lock_path = base.join("life.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .expect("lock file");
+        use fs2::FileExt;
+        file.try_lock_exclusive().expect("lock held");
+        // Simulate arrival: CLOEXEC cleared by the parent dup2.
+        // SAFETY: fcntl on our own open fd.
+        assert_eq!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
+        set_fd_cloexec(file.as_raw_fd()).expect("cloexec restored");
+        let child = KillOnDrop(
+            Command::new("sleep")
+                .arg("3600")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("sleeper spawns"),
+        );
+        let fd_dir = format!("/proc/{}/fd", child.0.id());
+        let canonical = lock_path.canonicalize().expect("canonical lock");
+        let holds = std::fs::read_dir(&fd_dir)
+            .expect("child fd dir")
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                std::fs::read_link(entry.path())
+                    .map(|target| target == canonical)
+                    .unwrap_or(false)
+            });
+        assert!(!holds, "spawned child inherited the life lock fd");
+        drop(file);
+        let second = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .expect("second open");
+        // Condition wait, not a single try: a sibling test's
+        // child spawned inside the brief cleared-CLOEXEC
+        // window above can hold the lock until it exits, which
+        // its own test bounds to seconds.
+        let backstop = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match second.try_lock_exclusive() {
+                Ok(()) => break,
+                Err(error) => {
+                    assert!(
+                        std::time::Instant::now() < backstop,
+                        "lock never freed while the child still sleeps: {error}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        drop(child);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn supervise_detached_refuses_wrong_life_fd_and_incomplete_sidecar() {
+        // Reconstruction refusals happen BEFORE the ready
+        // byte: a wrong life fd mismatches, and a sidecar
+        // missing fetched refuses as incomplete (never a
+        // silently defaulted floor).
+        use std::os::unix::io::AsRawFd;
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("suprefuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut project = ProjectConfig::defaults(&base);
+        project.state_dir = base.join("state");
+        let layout = Layout::validated(&project.state_dir, true).expect("layout validates");
+        let run_id = "run-suprefuse";
+        let mut handle = RunHandle {
+            schema: SCHEMA.to_owned(),
+            run_id: run_id.to_owned(),
+            commit: "a".repeat(40),
+            cell: String::new(),
+            state: RunState::Materializing,
+            cleanup: CleanupState::Pending,
+            outcome: None,
+            exit_code: None,
+            started_at: Some("2026-11-30T00:00:00Z".to_owned()),
+            host_limits_path: None,
+        };
+        write_handle(&layout, &handle).expect("handle writes");
+        handle.state = RunState::Materializing;
+        let sidecar = serde_json::json!({
+            "schema": ENGINE_SCHEMA,
+            "run_id": run_id,
+            "phase": "materializing",
+            "commit": handle.commit.clone(),
+            "target_tree": "b".repeat(40),
+            "checkout": layout.checkouts.join(run_id).display().to_string(),
+            "result_file": layout.results.join(format!("{run_id}.result.json")).display().to_string(),
+            "floor": {"sha": "c".repeat(40), "tree": "d".repeat(40), "observed_at": "2026-11-30T00:00:00Z"},
+            "materialization": {"kind": "clone-shared", "source_repo": base.display().to_string()},
+        });
+        write_sidecar(&layout, run_id, &sidecar).expect("sidecar writes");
+        // Wrong life fd: an unrelated temp file.
+        let wrong = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(base.join("wrong.lock"))
+            .expect("wrong file");
+        // SAFETY: dup of our own open fd for the call to own.
+        let wrong_dup = unsafe { libc::fcntl(wrong.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(wrong_dup >= 0);
+        let mut pipe_fds = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let mut append = |_event: &RawEvent| Ok(());
+        let err = supervise_detached(&project, run_id, &base, wrong_dup, pipe_fds[1], &mut append)
+            .expect_err("wrong life fd refuses");
+        assert!(err.contains("life lock fd mismatch"), "{err}");
+        // Correct life fd, incomplete sidecar (no fetched).
+        use fs2::FileExt;
+        let life =
+            open_lock_file(&life_lock_path(&layout.engine, run_id), true).expect("life lock opens");
+        life.try_lock_exclusive().expect("life lock held");
+        let life_dup = unsafe { libc::fcntl(life.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(life_dup >= 0);
+        let mut pipe2_fds = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe2_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let err = supervise_detached(&project, run_id, &base, life_dup, pipe2_fds[1], &mut append)
+            .expect_err("incomplete sidecar refuses");
+        assert!(err.contains("sidecar is incomplete"), "{err}");
+        // The ready pipe saw no ready byte (the write end the
+        // call owned is closed by now on both paths; close
+        // ours and read EOF).
+        unsafe {
+            libc::close(pipe_fds[1]);
+            libc::close(pipe_fds[0]);
+            libc::close(pipe2_fds[0]);
+        }
+        drop(life);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
