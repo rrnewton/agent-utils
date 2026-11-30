@@ -190,6 +190,8 @@ fn free_bytes(path: &Path) -> u64 {
 /// per-run collection in its own directory, never beside the
 /// fixed admission lock at the root).
 struct Layout {
+    // Canonical anchor every layout path was derived from.
+    _state_dir: PathBuf,
     runs: PathBuf,
     engine: PathBuf,
     checkouts: PathBuf,
@@ -201,6 +203,7 @@ struct Layout {
 impl Layout {
     fn for_state_dir(state_dir: &Path) -> Layout {
         Layout {
+            _state_dir: state_dir.to_path_buf(),
             runs: state_dir.join("runs"),
             engine: state_dir.join("runs-engine"),
             checkouts: state_dir.join("run-checkouts"),
@@ -210,19 +213,74 @@ impl Layout {
         }
     }
 
-    fn open(state_dir: &Path) -> Result<Layout, String> {
-        let layout = Self::for_state_dir(state_dir);
-        for dir in [
-            &layout.runs,
-            &layout.engine,
-            &layout.checkouts,
-            &layout.logs,
-            &layout.results,
+    /// Build a layout anchored at the canonical configured
+    /// state root, refusing any layout directory that is a
+    /// symlink or resolves anywhere but exactly
+    /// `<canonical state>/<name>`. Sweep deletes under these
+    /// directories, so a symlinked `run-checkouts` must never
+    /// be able to point retirement at an unrelated tree.
+    fn validated(state_dir: &Path, create: bool) -> Result<Layout, String> {
+        if create {
+            std::fs::create_dir_all(state_dir)
+                .map_err(|e| format!("cannot create {}: {e}", state_dir.display()))?;
+        }
+        let canonical_state = state_dir
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve state dir {}: {e}", state_dir.display()))?;
+        if !canonical_state.is_dir() {
+            return Err(format!(
+                "state dir {} is not a directory",
+                state_dir.display()
+            ));
+        }
+        let layout = Self::for_state_dir(&canonical_state);
+        for (name, dir) in [
+            ("runs", &layout.runs),
+            ("runs-engine", &layout.engine),
+            ("run-checkouts", &layout.checkouts),
+            ("run-logs", &layout.logs),
+            ("run-results", &layout.results),
         ] {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(format!(
+                        "state layout directory {} is not a plain directory",
+                        dir.display()
+                    ));
+                }
+                Ok(_) => {
+                    let canonical = dir
+                        .canonicalize()
+                        .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+                    if canonical != canonical_state.join(name) {
+                        return Err(format!(
+                            "state layout directory {} escapes the state root",
+                            dir.display()
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+                    std::fs::create_dir(dir)
+                        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+                    let canonical = dir
+                        .canonicalize()
+                        .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+                    if canonical != canonical_state.join(name) {
+                        return Err(format!(
+                            "state layout directory {} escapes the state root",
+                            dir.display()
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot stat {}: {e}", dir.display())),
+            }
         }
         Ok(layout)
+    }
+
+    fn open(state_dir: &Path) -> Result<Layout, String> {
+        Self::validated(state_dir, true)
     }
 }
 
@@ -241,6 +299,50 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename {}: {e}", tmp.display()))
 }
 
+/// Open a path only if it is a regular file, without following
+/// a final symlink and without blocking on a FIFO or device.
+fn open_regular_file(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Read a regular file with a byte cap. Every reader that acts
+/// while holding the admission lock goes through here, so a
+/// planted FIFO can neither hang admission nor make it allocate
+/// without bound.
+fn read_regular_file_to_string(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = open_regular_file(path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size cap",
+        ));
+    }
+    let mut text = String::new();
+    file.take(max_bytes + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size cap",
+        ));
+    }
+    Ok(text)
+}
+
+const MAX_STATE_JSON_BYTES: u64 = 1024 * 1024;
+
 /// Persist one handle under `runs/<run_id>.json`.
 fn write_handle(layout: &Layout, handle: &RunHandle) -> Result<(), String> {
     let text = serde_json::to_string_pretty(handle).map_err(|e| format!("handle: {e}"))?;
@@ -255,7 +357,11 @@ fn write_sidecar(layout: &Layout, run_id: &str, sidecar: &serde_json::Value) -> 
 
 /// Read one engine sidecar, when it exists and parses as an object.
 fn read_sidecar(layout: &Layout, run_id: &str) -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(layout.engine.join(format!("{run_id}.json"))).ok()?;
+    let text = read_regular_file_to_string(
+        &layout.engine.join(format!("{run_id}.json")),
+        MAX_STATE_JSON_BYTES,
+    )
+    .ok()?;
     match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(value @ serde_json::Value::Object(_)) => Some(value),
         _ => None,
@@ -413,7 +519,7 @@ fn count_runs(layout: &Layout, exclude_run_id: Option<&str>) -> (u32, u32) {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = read_regular_file_to_string(&path, MAX_STATE_JSON_BYTES) else {
             continue;
         };
         let Ok(handle) = serde_json::from_str::<RunHandle>(&text) else {
@@ -1015,43 +1121,10 @@ enum RetireOutcome {
     Kept(String),
 }
 
-/// Remove a tree without following symlinks and without
-/// crossing a filesystem boundary: symlinks are unlinked as
-/// themselves, and a directory on another device stops the
-/// walk. Used only for gitless leftovers of an interrupted
-/// removal, never as a general recursive delete.
-fn remove_tree_no_follow(root: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    fn walk(path: &Path, root_dev: u64) -> Result<(), String> {
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return std::fs::remove_file(path)
-                .map_err(|e| format!("cannot remove {}: {e}", path.display()));
-        }
-        if meta.dev() != root_dev {
-            return Err(format!("{} crosses a filesystem boundary", path.display()));
-        }
-        for entry in
-            std::fs::read_dir(path).map_err(|e| format!("cannot list {}: {e}", path.display()))?
-        {
-            let entry = entry.map_err(|e| format!("cannot list {}: {e}", path.display()))?;
-            walk(&entry.path(), root_dev)?;
-        }
-        std::fs::remove_dir(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
-    }
-    let meta = std::fs::symlink_metadata(root)
-        .map_err(|e| format!("cannot stat {}: {e}", root.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(format!("{} is not a plain directory", root.display()));
-    }
-    walk(root, meta.dev())
-}
-
 /// The admin directory a linked worktree's `.git` file names,
 /// resolved lexically when relative.
 fn linked_worktree_admin(checkout: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(checkout.join(".git")).ok()?;
+    let text = read_regular_file_to_string(&checkout.join(".git"), 64 * 1024).ok()?;
     let target = text.trim().strip_prefix("gitdir:")?.trim();
     let target = PathBuf::from(target);
     Some(if target.is_absolute() {
@@ -1087,7 +1160,7 @@ fn source_from_admin(admin: &Path) -> Option<PathBuf> {
 /// this slice; any other materialization kind is kept pending
 /// until the slice that writes it teaches sweep to retire it.
 /// A half-removed checkout whose git linkage is already gone
-/// is retirable debt, removed with a no-follow walk.
+/// stays pending in this slice.
 fn retire_journaled_checkout(
     layout: &Layout,
     handle: &RunHandle,
@@ -1191,19 +1264,26 @@ fn retire_journaled_checkout(
         };
     }
     if dry_run {
-        return RetireOutcome::Retired;
+        // Would git retire it, or keep it as gitless debt below?
+        return if source.is_some() {
+            RetireOutcome::Retired
+        } else {
+            RetireOutcome::Kept("checkout-gitless-leftover".to_owned())
+        };
     }
-    // Give git first chance to clean its own registration; the
-    // no-follow walk is only for what git can no longer see.
+    // Give git its chance to clean its own registration. If git
+    // can no longer see the checkout, the leftover stays pending
+    // in this slice: deleting it safely needs a dirfd-relative,
+    // no-follow, one-filesystem walk (openat2 RESOLVE_BENEATH),
+    // which lands with the clone materializer in step 3b. A
+    // path-based recursive delete here could be redirected by
+    // an ancestor swap or cross a bind mount mid-walk.
     if let Some(source) = &source {
         if retire_checkout(source, &checkout) && !checkout.exists() {
             return RetireOutcome::Retired;
         }
     }
-    match remove_tree_no_follow(&actual) {
-        Ok(()) => RetireOutcome::Retired,
-        Err(_) => RetireOutcome::Kept("checkout-remove-failed".to_owned()),
-    }
+    RetireOutcome::Kept("checkout-gitless-leftover".to_owned())
 }
 
 /// Remove a run checkout whose child is known dead.
@@ -1291,10 +1371,13 @@ fn find_appended_row(
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            let Ok(file) = open_regular_file(&path) else {
                 continue;
             };
-            for line in text.lines() {
+            let reader = std::io::BufReader::new(file);
+            for line in std::io::BufRead::lines(reader) {
+                let Ok(line) = line else { continue };
+                let line = line.as_str();
                 let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
                     continue;
                 };
@@ -1348,11 +1431,7 @@ pub fn sweep(
     if !project.state_dir.exists() {
         return Ok(report);
     }
-    let layout = if dry_run {
-        Layout::for_state_dir(&project.state_dir)
-    } else {
-        Layout::open(&project.state_dir)?
-    };
+    let layout = Layout::validated(&project.state_dir, !dry_run)?;
     let lock_admission = |layout: &Layout| -> Result<Option<File>, String> {
         if dry_run && !layout.admission_lock.exists() {
             return Ok(None);
@@ -1397,7 +1476,7 @@ pub fn sweep(
                 });
                 continue;
             }
-            let parsed = std::fs::read_to_string(&path)
+            let parsed = read_regular_file_to_string(&path, MAX_STATE_JSON_BYTES)
                 .ok()
                 .and_then(|text| serde_json::from_str::<RunHandle>(&text).ok());
             match parsed {
@@ -1717,9 +1796,12 @@ pub fn sweep(
             // decided on. Anything changed underneath us (the
             // claim lock makes this ours alone, so a change is
             // external tampering) is left for the next pass.
-            let current = std::fs::read_to_string(layout.runs.join(format!("{run_id}.json")))
-                .ok()
-                .and_then(|text| serde_json::from_str::<RunHandle>(&text).ok());
+            let current = read_regular_file_to_string(
+                &layout.runs.join(format!("{run_id}.json")),
+                MAX_STATE_JSON_BYTES,
+            )
+            .ok()
+            .and_then(|text| serde_json::from_str::<RunHandle>(&text).ok());
             let unchanged = matches!(
                 &current,
                 Some(current)
@@ -2584,29 +2666,49 @@ pub fn execute(
     // append: a crash in between leaves the verdict genuinely
     // unknown, and sweep must search the spool/ledger for this
     // event instead of inventing could-not-run over a real row.
-    if let Some(event_id) = event.get_str("event_id") {
-        let _ = set_sidecar_field(
+    // The journal is fail-closed: if it cannot be written, the
+    // row is NOT appended — a row sweep cannot attribute is
+    // worse than no row.
+    let journaled = (|| -> Result<(), String> {
+        if let Some(event_id) = event.get_str("event_id") {
+            set_sidecar_field(
+                &layout,
+                &run_id,
+                &mut sidecar,
+                "event_id",
+                serde_json::json!(event_id),
+            )?;
+        }
+        set_sidecar_field(
             &layout,
             &run_id,
             &mut sidecar,
-            "event_id",
-            serde_json::json!(event_id),
+            "passed",
+            serde_json::json!(passed),
+        )?;
+        set_sidecar_field(
+            &layout,
+            &run_id,
+            &mut sidecar,
+            "phase",
+            serde_json::json!("row-appending"),
+        )
+    })();
+    if journaled.is_err() {
+        handle.cleanup = if retire_checkout(repo, &checkout) {
+            CleanupState::Done
+        } else {
+            CleanupState::Pending
+        };
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "sidecar-write-failed",
+            Some(checkout),
+            log,
         );
     }
-    let _ = set_sidecar_field(
-        &layout,
-        &run_id,
-        &mut sidecar,
-        "passed",
-        serde_json::json!(passed),
-    );
-    let _ = set_sidecar_field(
-        &layout,
-        &run_id,
-        &mut sidecar,
-        "phase",
-        serde_json::json!("row-appending"),
-    );
     let append_result = append(&event);
     if append_result.is_ok() {
         let _ = set_sidecar_field(
@@ -2900,6 +3002,7 @@ mod tests {
         ));
         std::fs::write(&blocker, "not a dir\n").expect("blocker file");
         let layout = Layout {
+            _state_dir: blocker.clone(),
             runs: blocker.join("runs"),
             engine: blocker.join("runs-engine"),
             checkouts: blocker.join("run-checkouts"),

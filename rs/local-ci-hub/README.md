@@ -99,7 +99,14 @@ they land.
 `run sweep` reconciles retained state after crashes: it
 terminalizes runs nobody owns (a crash between admission and
 materialization leaves exactly such an `admitted` handle) and
-retires their journaled checkouts, oldest debt first. A run
+retires their journaled checkouts, oldest debt first. A
+half-removed checkout whose git linkage is already gone stays
+cleanup-pending until the clone slice lands a dirfd-relative
+removal walk; if a sweep reports `row-append-unknown`, publish
+any spooled row (`ledger publish`) and rerun sweep — it will
+preserve the verdict it then finds — and if no row ever
+surfaces the run stays pending for an operator to resolve
+rather than be rewritten as could-not-run. A run
 whose sidecar proves its row was already appended keeps that
 verdict; every other orphan becomes `could-not-run` with no
 ledger row. Checkouts retire only after identity proofs (the

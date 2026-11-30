@@ -1117,9 +1117,56 @@ fn sweep_refuses_hostile_dotdot_handle_and_retires_gitless_debt() {
         fx.state.join("runs/...json").exists(),
         "hostile handle kept"
     );
-    assert!(!gitless.exists(), "gitless debt retired");
+    // Gitless leftovers stay pending in this slice (no
+    // dirfd-relative walk yet): terminalized, debt named.
+    assert!(
+        stdout(&out).contains("checkout-gitless-leftover"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(gitless.exists(), "gitless debt kept pending until 3b");
     assert!(handle_text(&fx, "run-gitless").contains("\"could-not-run\""));
-    assert!(handle_text(&fx, "run-gitless").contains("\"done\""));
+    assert!(handle_text(&fx, "run-gitless").contains("\"pending\""));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn sweep_refuses_symlinked_run_checkouts_layout() {
+    // The cold review's scenario in a test-owned tree (never a
+    // real home): run-checkouts is a symlink to a sentinel
+    // directory holding a "work" dir, with a matching handle.
+    // Sweep must refuse the layout itself and touch nothing.
+    let fx = fixture("sweepsymlink");
+    std::fs::create_dir_all(&fx.state).expect("state dir");
+    let home_like = fx.base.join("home-like");
+    std::fs::create_dir_all(home_like.join("work")).expect("sentinel work dir");
+    std::fs::write(home_like.join("work/keep.txt"), "keep me\n").expect("sentinel file");
+    std::os::unix::fs::symlink(&home_like, fx.state.join("run-checkouts"))
+        .expect("run-checkouts symlink");
+    let enclosing_head = git(&fx.state, &["rev-parse", "HEAD"]);
+    let runs = fx.state.join("runs");
+    std::fs::create_dir_all(&runs).expect("runs dir");
+    std::fs::write(
+        runs.join("work.json"),
+        format!(
+            "{{\"schema\":\"local-ci-hub/run/v1\",\"run_id\":\"work\",\"commit\":\"{enclosing_head}\",\"cell\":\"\",\"state\":\"materializing\",\"cleanup\":\"pending\",\"outcome\":null,\"exit_code\":null,\"started_at\":\"2026-11-01T00:00:00Z\",\"host_limits_path\":null}}"
+        ),
+    )
+    .expect("handle");
+    let engine = fx.state.join("runs-engine");
+    std::fs::create_dir_all(&engine).expect("engine dir");
+    std::fs::write(
+        engine.join("work.json"),
+        "{\"schema\":\"local-ci-hub/run-engine/v1\",\"run_id\":\"work\",\"phase\":\"materializing\",\"materialization\":{\"kind\":\"clone-shared\"}}",
+    )
+    .expect("sidecar");
+
+    let out = hub(&fx, "pass", &["run", "sweep"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(
+        home_like.join("work/keep.txt").exists(),
+        "symlink target untouched"
+    );
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 
