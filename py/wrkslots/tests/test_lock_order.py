@@ -20,7 +20,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -36,6 +36,18 @@ from wrkslots.tests.test_lifecycle import (
 
 AU_ROOT = Path(__file__).resolve().parents[3]
 PINNED_OLD = "096a8d74"
+
+#: How the old party's interpreter starts (#2611): with the user site off, so a copy of
+#: wrkslots installed for the user can never stand in for the pinned tree. The pinned
+#: wrkslots needs only the standard library.
+_OLD_PYTHON = (sys.executable, "-s")
+
+#: What the old party imports and runs from the pinned tree (#2611); the fixture requires them.
+_OLD_TREE_REQUIRED = (
+    Path("py/wrkslots/__init__.py"),
+    Path("py/wrkslots/cli.py"),
+    Path("py/wrkslots/tests/idle_validation_host.py"),
+)
 
 _FLAGS_FILE = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
 _FLAGS_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
@@ -104,18 +116,11 @@ def _spawn(
     env = source_environment({"WRKSLOTS_LOCK_ORDER_CHECK": "1"})
     if old_tree is not None:
         env["PYTHONPATH"] = str(old_tree / "py")
-        # Prove the old party really imports the pinned tree, never the
-        # current code by accident (#2000).
-        probe = subprocess.run(
-            [sys.executable, "-c", "import wrkslots.cli; print(wrkslots.cli.__file__)"],
-            text=True, capture_output=True, check=False, env=env,
-            cwd=str(old_tree), timeout=60,
-        )
-        assert probe.returncode == 0, probe.stderr
-        assert Path(probe.stdout.strip()).is_relative_to(old_tree), probe.stdout
+        _prove_old_party(env, old_tree)
+    python = _OLD_PYTHON if old_tree is not None else (sys.executable,)
     return subprocess.Popen(
         [
-            sys.executable, "-m", "wrkslots.tests.idle_validation_host",
+            *python, "-m", "wrkslots.tests.idle_validation_host",
             "--project-root", str(project), "--wait-lock", "300", *argv,
         ],
         text=True,
@@ -218,6 +223,47 @@ def test_lock_order_assertion_is_off_without_the_env_flag(
             pass
 
 
+def _archive_problem(data: bytes) -> str | None:
+    """Why ``data`` is not a whole tar stream, or None (#2611).
+
+    tar extracts an archive cut at a member boundary and exits 0 with only the leading
+    members, so a short ``git archive`` stream would leave a partial old tree behind without
+    any error. A whole stream ends with tar's end-of-archive marker, two zero blocks.
+    """
+    if len(data) < 1024 or len(data) % 512:
+        return f"{len(data)} bytes is not a whole number of 512-byte tar blocks"
+    if data[-1024:] != bytes(1024):
+        return "it does not end with tar's end-of-archive marker (two zero blocks)"
+    return None
+
+
+def _missing_from_old_tree(tree: Path) -> list[str]:
+    """The files the old party needs that ``tree`` lacks (#2611)."""
+    return [str(path) for path in _OLD_TREE_REQUIRED if not (tree / path).is_file()]
+
+
+def _prove_old_party(env: Mapping[str, str], old_tree: Path) -> None:
+    """Prove the old party imports the pinned tree, never other code (#2000, #2611).
+
+    The probe starts as the party does, with the user site off. A failure names the
+    interpreter, the path it searched and whether the pinned tree holds the package, so a
+    recurrence says why.
+    """
+    probe = subprocess.run(
+        [*_OLD_PYTHON, "-c", "import sys, wrkslots.cli; print(wrkslots.cli.__file__); print(sys.path)"],
+        text=True, capture_output=True, check=False, env=dict(env),
+        cwd=str(old_tree), timeout=60,
+    )
+    detail = (
+        f"interpreter {' '.join(_OLD_PYTHON)}; PYTHONPATH={env.get('PYTHONPATH')}; "
+        f"missing from the pinned tree: {_missing_from_old_tree(old_tree) or 'nothing'}; "
+        f"stdout: {probe.stdout.strip()}; stderr: {probe.stderr.strip()}"
+    )
+    assert probe.returncode == 0, detail
+    imported = probe.stdout.splitlines()[0].strip() if probe.stdout else ""
+    assert Path(imported).is_relative_to(old_tree), detail
+
+
 @pytest.fixture()
 def old_tree(tmp_path: Path) -> Iterator[Path]:
     probe = subprocess.run(
@@ -240,6 +286,12 @@ def old_tree(tmp_path: Path) -> Iterator[Path]:
             f"cannot materialise pinned revision {PINNED_OLD}: "
             f"{archived.stderr.decode(errors='replace').strip()}"
         )
+    problem = _archive_problem(archived.stdout)
+    if problem is not None:
+        pytest.fail(
+            f"git archive {PINNED_OLD} exited 0 but its stream is short (#2611): {problem}",
+            pytrace=False,
+        )
     extracted = subprocess.run(
         ["tar", "-x", "-C", str(tree)],
         input=archived.stdout, capture_output=True, check=False, timeout=300,
@@ -249,6 +301,11 @@ def old_tree(tmp_path: Path) -> Iterator[Path]:
             f"cannot extract pinned revision {PINNED_OLD}: "
             f"{extracted.stderr.decode(errors='replace').strip()}"
         )
+    missing = _missing_from_old_tree(tree)
+    if missing:
+        pytest.fail(
+            f"the extracted {PINNED_OLD} tree lacks {', '.join(missing)} (#2611)", pytrace=False
+        )
     yield tree
 
 
@@ -256,17 +313,11 @@ def _status_completes(project: Path, *, old_tree: Path | None = None) -> None:
     env = source_environment({"WRKSLOTS_LOCK_ORDER_CHECK": "1"})
     if old_tree is not None:
         env["PYTHONPATH"] = str(old_tree / "py")
-    if old_tree is not None:
-        probe = subprocess.run(
-            [sys.executable, "-c", "import wrkslots.cli; print(wrkslots.cli.__file__)"],
-            text=True, capture_output=True, check=False, env=env,
-            cwd=str(old_tree), timeout=60,
-        )
-        assert probe.returncode == 0, probe.stderr
-        assert Path(probe.stdout.strip()).is_relative_to(old_tree), probe.stdout
+        _prove_old_party(env, old_tree)
+    python = _OLD_PYTHON if old_tree is not None else (sys.executable,)
     result = subprocess.run(
         [
-            sys.executable, "-m", "wrkslots.tests.idle_validation_host",
+            *python, "-m", "wrkslots.tests.idle_validation_host",
             "--project-root", str(project), "--wait-lock", "120", "status",
         ],
         text=True, capture_output=True, check=False, env=env, timeout=300,
@@ -329,6 +380,83 @@ def test_old_and_new_heartbeats_racing_one_registry_both_complete(
         out, err = party.communicate(timeout=300)
         assert party.returncode == 0, err
         assert f"heartbeat slot={slot} generation=1" in out
+
+
+# --- The old party's tree and interpreter (#2611 wrkslots-heartbeat-race-test-imports-user-site) ---
+
+
+def _tar_stream(members: Mapping[str, bytes]) -> bytes:
+    """A whole tar stream of ``members``, as ``git archive`` writes one."""
+    import io
+    import tarfile
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def test_a_tar_stream_cut_at_a_member_boundary_is_refused(tmp_path: Path) -> None:
+    """tar takes a stream cut between members and exits 0; the old tree check does not."""
+    import io
+    import tarfile
+
+    whole = _tar_stream({"a.txt": b"a" * 600, "py/wrkslots/cli.py": b"# cli\n"})
+    assert _archive_problem(whole) is None
+    with tarfile.open(fileobj=io.BytesIO(whole)) as archive:
+        boundary = archive.getmembers()[1].offset
+    cut = whole[:boundary]
+    extracted = subprocess.run(
+        ["tar", "-x", "-C", str(tmp_path)], input=cut, capture_output=True, check=False,
+        timeout=60,
+    )
+    assert extracted.returncode == 0, extracted.stderr
+    assert (tmp_path / "a.txt").is_file()
+    assert not (tmp_path / "py").exists()
+    problem = _archive_problem(cut)
+    assert problem is not None and "end-of-archive marker" in problem
+    assert "512-byte" in (_archive_problem(whole[:700]) or "")
+
+
+def test_an_old_tree_without_its_package_is_named(tmp_path: Path) -> None:
+    """The fixture names every file the old party needs and the tree lacks."""
+    (tmp_path / "py" / "wrkslots").mkdir(parents=True)
+    (tmp_path / "py" / "wrkslots" / "__init__.py").write_text("")
+    assert _missing_from_old_tree(tmp_path) == [
+        "py/wrkslots/cli.py",
+        "py/wrkslots/tests/idle_validation_host.py",
+    ]
+    for path in _OLD_TREE_REQUIRED:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("")
+    assert _missing_from_old_tree(tmp_path) == []
+
+
+def test_the_old_party_probe_never_takes_a_users_installed_copy(tmp_path: Path) -> None:
+    """With the pinned tree's package missing, the probe fails; it never imports a copy of
+    wrkslots installed in the user site, which is what the one red on 2026-11-30 showed."""
+    user_base = tmp_path / "user-base"
+    site = (
+        user_base / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages" / "wrkslots"
+    )
+    site.mkdir(parents=True)
+    (site / "__init__.py").write_text("")
+    (site / "cli.py").write_text("")
+    old = tmp_path / "old-wrkslots"
+    old.mkdir()
+    env = source_environment({"PYTHONUSERBASE": str(user_base)})
+    env["PYTHONPATH"] = str(old / "py")
+    env.pop("PYTHONNOUSERSITE", None)
+    with pytest.raises(AssertionError) as refused:
+        _prove_old_party(env, old)
+    message = str(refused.value)
+    assert "No module named 'wrkslots'" in message, message
+    assert str(user_base) not in message, message
+    assert "py/wrkslots/cli.py" in message, message
 
 
 # --- Newly switched verb families (#2000 cold-review fix) ---
