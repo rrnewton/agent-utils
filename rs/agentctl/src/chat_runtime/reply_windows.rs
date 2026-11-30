@@ -310,7 +310,7 @@ pub(crate) struct WindowSweep {
     pub(crate) retired: u64,
 }
 
-fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     let line = text
         .lines()
         .map(str::trim)

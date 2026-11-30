@@ -534,6 +534,11 @@ pub enum ChatRuntimeError {
     RequestRetired {
         /// When the request retired, in Unix milliseconds.
         retired_at_millis: u64,
+        /// The retired request's first line, when its tombstone recorded
+        /// one (empty for tombstones written before it was recorded).
+        first_line: String,
+        /// The provider thread's permalink, when one builds.
+        thread_link: Option<String>,
     },
 }
 
@@ -560,11 +565,28 @@ impl fmt::Display for ChatRuntimeError {
             Self::SenderScopeChanged => {
                 formatter.write_str("sender grants changed during provider receive")
             }
-            Self::RequestRetired { retired_at_millis } => write!(
-                formatter,
-                "this request was retired on {}; its record is no longer held by this bridge, so read the thread in the chat provider for its text",
-                utc_timestamp(*retired_at_millis)
-            ),
+            Self::RequestRetired {
+                retired_at_millis,
+                first_line,
+                thread_link,
+            } => {
+                write!(
+                    formatter,
+                    "this request was retired on {}",
+                    utc_timestamp(*retired_at_millis)
+                )?;
+                if !first_line.is_empty() {
+                    write!(formatter, "; its first line was \"{first_line}\"")?;
+                }
+                write!(
+                    formatter,
+                    "; its record is no longer held by this bridge, so read the thread in the chat provider for its text"
+                )?;
+                if let Some(link) = thread_link {
+                    write!(formatter, ": {link}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -2177,6 +2199,9 @@ impl LegacyRetirementRecordV1 {
             reply_chunk_count: u32::try_from(chunks.len()).unwrap_or(u32::MAX),
             reply_receipts_digest: retirement_receipts_digest(&self.replies)?,
             evicted_request_key: self.evicted_request_key.clone(),
+            first_line: None,
+            channel_id: None,
+            thread_id: None,
             prepared_at_millis: self.prepared_at_millis,
             retired_at_millis: self.retired_at_millis,
         };
@@ -2259,6 +2284,14 @@ struct RetirementRecord {
     reply_receipts_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evicted_request_key: Option<String>,
+    /// The closed request's first line and thread, for the retired-request
+    /// refusal after its record is gone (#2455). Local state only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
     prepared_at_millis: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retired_at_millis: Option<u64>,
@@ -2326,6 +2359,15 @@ struct RetiredRouteIndex {
     reply_nonce: String,
     admitted_cursor: String,
     retired_at_millis: u64,
+    /// The retired request's first line and thread for the refusal that
+    /// names it (#2455); absent in tombstones written before they were
+    /// recorded. Chat content: local state only, never a fixture.
+    #[serde(default)]
+    first_line: String,
+    #[serde(default)]
+    channel_id: String,
+    #[serde(default)]
+    thread_id: String,
 }
 
 impl RetiredRouteIndex {
@@ -11721,9 +11763,7 @@ and running this, once per reply: {command}{sent}"
             if let Some(wanted) = request {
                 if fs::symlink_metadata(self.request_path(wanted)).is_err() {
                     if let Ok(Some(index)) = self.retired_key(wanted) {
-                        return Err(ChatRuntimeError::RequestRetired {
-                            retired_at_millis: index.retired_at_millis,
-                        });
+                        return Err(self.retired_error(&index));
                     }
                 }
             }
@@ -12871,6 +12911,21 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
         }
     }
 
+    /// The named retirement refusal for a tombstone `index`, with the
+    /// thread's permalink when one builds (#2455).
+    fn retired_error(&self, index: &RetiredRouteIndex) -> ChatRuntimeError {
+        let thread_link = if index.channel_id.is_empty() || index.thread_id.is_empty() {
+            None
+        } else {
+            self.closure_thread_link(&index.channel_id, &index.thread_id)
+        };
+        ChatRuntimeError::RequestRetired {
+            retired_at_millis: index.retired_at_millis,
+            first_line: index.first_line.clone(),
+            thread_link,
+        }
+    }
+
     /// Name `error` as a retirement when `key`'s record is gone but its
     /// tombstone remains (#2455); otherwise keep `error` as it was. Callers
     /// must hold a state snapshot or lock, as `retired_key` reads state.
@@ -12879,9 +12934,7 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
             return error;
         }
         match self.retired_key(key) {
-            Ok(Some(index)) => ChatRuntimeError::RequestRetired {
-                retired_at_millis: index.retired_at_millis,
-            },
+            Ok(Some(index)) => self.retired_error(&index),
             _ => error,
         }
     }
@@ -14391,6 +14444,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 .as_ref()
                 .filter(|route| route.request_key != key)
                 .map(|route| route.request_key.clone()),
+            first_line: Some(reply_windows::first_line(&request.message.text)),
+            channel_id: Some(request.message.channel_id.clone()),
+            thread_id: Some(request.message.thread_id.clone()),
             prepared_at_millis,
             retired_at_millis: None,
         };
@@ -14517,6 +14573,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             reply_nonce: retirement.reply_nonce.clone(),
             admitted_cursor: retirement.admitted_cursor.clone(),
             retired_at_millis: retirement.prepared_at_millis,
+            first_line: retirement.first_line.clone().unwrap_or_default(),
+            channel_id: retirement.channel_id.clone().unwrap_or_default(),
+            thread_id: retirement.thread_id.clone().unwrap_or_default(),
         };
         index.validate()?;
         write_document(&self.retired_key_path(&retirement.request_key), &index)?;
@@ -26346,6 +26405,9 @@ pub(crate) mod tests {
             reply_chunk_count: u32::try_from(chunks.len()).expect("chunk count"),
             reply_receipts_digest: retirement_receipts_digest(&receipts).expect("digest"),
             evicted_request_key: None,
+            first_line: None,
+            channel_id: None,
+            thread_id: None,
             prepared_at_millis: unix_millis(),
             retired_at_millis: None,
         };
@@ -27988,6 +28050,9 @@ pub(crate) mod tests {
                 reply_receipts_digest: retirement_receipts_digest(&receipts)
                     .expect("receipt digest"),
                 evicted_request_key: None,
+                first_line: None,
+                channel_id: None,
+                thread_id: None,
                 prepared_at_millis: unix_millis(),
                 retired_at_millis: None,
             };
@@ -28243,6 +28308,9 @@ pub(crate) mod tests {
             version: STATE_VERSION,
             retirement_sequence: 1,
             request_key: key.clone(),
+            first_line: String::new(),
+            channel_id: String::new(),
+            thread_id: String::new(),
             message_fingerprint: message_fingerprint.clone(),
             reply_nonce: request.reply_nonce.clone(),
             admitted_cursor: admitted_cursor.clone(),

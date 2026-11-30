@@ -51,12 +51,12 @@ impl Scratch {
         let bridge = BridgeState::initialize(
             &state,
             BridgeConfiguration {
-                slack_workspace_url: None,
+                slack_workspace_url: Some("https://example.invalid".to_owned()),
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
                 subscription_environment: Vec::new(),
-                channel_ids: vec!["Cfixture001".to_owned()],
+                channel_ids: vec!["CFIXTURE01".to_owned()],
                 allowed_senders: vec!["Ufixture001".to_owned()],
                 max_grant_seconds: agentctl::chat_runtime::DEFAULT_MAX_GRANT_SECONDS,
                 agent_name: "worker".to_owned(),
@@ -80,7 +80,7 @@ impl Scratch {
         )
         .expect("initialize state");
         let message = InboundMessage::new(
-            ChannelId::new("Cfixture001").expect("channel"),
+            ChannelId::new("CFIXTURE01").expect("channel"),
             MessageId::new("1700000000.000200").expect("message"),
             ThreadId::new("1700000000.000200").expect("thread"),
             SenderId::new("Ufixture001").expect("sender"),
@@ -132,6 +132,9 @@ impl Scratch {
             "reply_nonce": record["reply_nonce"],
             "admitted_cursor": record["admitted_cursor"],
             "retired_at_millis": RETIRED_AT_MILLIS,
+            "first_line": "synthetic request",
+            "channel_id": "CFIXTURE01",
+            "thread_id": "1700000000.000200",
         });
         let tombstone_path = self
             .state
@@ -200,6 +203,20 @@ fn thread_and_sent_name_a_retired_request_and_exit_69() {
     assert_eq!(thread.code, Some(69), "thread stderr: {}", thread.stderr);
     assert!(
         thread.stderr.contains("was retired on"),
+        "thread stderr: {}",
+        thread.stderr
+    );
+    assert!(
+        thread
+            .stderr
+            .contains("its first line was \"synthetic request\""),
+        "thread stderr: {}",
+        thread.stderr
+    );
+    assert!(
+        thread
+            .stderr
+            .contains("https://example.invalid/archives/CFIXTURE01/p1700000000000200"),
         "thread stderr: {}",
         thread.stderr
     );

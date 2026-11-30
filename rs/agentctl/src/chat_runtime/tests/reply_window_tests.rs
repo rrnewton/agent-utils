@@ -1306,3 +1306,57 @@ fn the_summary_names_the_bridge_the_sender_and_the_date_and_cuts_snippets() {
     assert!(body.lines().all(|line| !line.contains('\r')), "{body}");
     fs::remove_dir_all(root).expect("cleanup");
 }
+
+#[test]
+fn a_legacy_reader_still_decodes_new_tombstones_and_journals() {
+    // #2455 rollback asymmetry: an old build's serde ignores fields it does
+    // not know, so it still decodes a tombstone and a retirement journal
+    // written by the new build; what it cannot do is keep the new fields if
+    // it rewrites the journal mid-retirement — the refusal only ever needs
+    // the retirement time, which it keeps.
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct LegacyIndex {
+        version: u32,
+        retirement_sequence: u64,
+        request_key: String,
+        retired_at_millis: u64,
+    }
+    let index = serde_json::json!({
+        "version": 1,
+        "retirement_sequence": 3,
+        "request_key": "a".repeat(64),
+        "message_fingerprint": "b".repeat(64),
+        "reply_nonce": "AAAAAAAAAAAAAAAAAAAAAA",
+        "admitted_cursor": "cursor-fixture",
+        "retired_at_millis": 1790000000000u64,
+        "first_line": "synthetic first line",
+        "channel_id": "Cfixture001",
+        "thread_id": "Tfixture001"
+    });
+    let decoded: LegacyIndex =
+        serde_json::from_value(index).expect("legacy index decodes new tombstone");
+    assert_eq!(decoded.retired_at_millis, 1_790_000_000_000);
+    assert_eq!(decoded.request_key, "a".repeat(64));
+
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct LegacyJournal {
+        version: u32,
+        request_key: String,
+        prepared_at_millis: u64,
+    }
+    let journal = serde_json::json!({
+        "version": 1,
+        "phase": "prepared",
+        "retirement_sequence": 3,
+        "request_key": "a".repeat(64),
+        "prepared_at_millis": 1790000000000u64,
+        "first_line": "synthetic first line",
+        "channel_id": "Cfixture001",
+        "thread_id": "Tfixture001"
+    });
+    let decoded: LegacyJournal =
+        serde_json::from_value(journal).expect("legacy journal decodes new record");
+    assert_eq!(decoded.prepared_at_millis, 1_790_000_000_000);
+}
