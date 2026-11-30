@@ -398,11 +398,18 @@ function channelViewWords() {
   return selection().view === "thread" ? "this thread" : selection().view === "flat" ? "All" : "Main";
 }
 
-/** When the oldest message loaded in the column being worked on was sent, in milliseconds, or null. */
+/**
+ * When the oldest message loaded in the column being worked on was sent, in milliseconds, or null.
+ * `#2504 search-ask-floor-counts-cards`: a row the list holds, never a server hit placed among them (a far
+ * result card, another channel's quote): those are drawn as message rows but not loaded. Counted as loaded,
+ * the oldest far card set the server's next ask floor when the view has no gaps (`serverAskBelowMs`), so a
+ * refined word asked only below the oldest card, and every older match went; it also named the card's
+ * minute in "Search before …", in "outside your dates" (`olderOutsideDates`) and in "Searched … back to …".
+ */
 
 function oldestLoadedMs() {
   for (const row of el("discord-log").children) {
-    if (!isMessageRow(row)) continue;
+    if (!isMessageRow(row) || row.hasAttribute(SERVER_HIT_MARK)) continue;
     if (rowDay(row) !== null) return rowSentMs(row);
   }
   return null;

@@ -71,6 +71,12 @@ directly on a shown held row. Then:
   * filterwalk (`#2557 filter-walk-past-far-cards`): grow a far hit under Mine, press the island's
     seam line twice, then Theirs, then Everyone: no plain older page is read while far cards stand,
     the list stays in time order, and every found message keeps a card or a row;
+  * refine (`#2504 search-ask-floor-counts-cards`, read in UTC): with the far cards of "kes" up, the step back
+    at the list's head says the same as with them gone (the in-main chip off and on); "kestrel" typed on asks
+    the server below the oldest held row, not below the oldest far card, and all fifty cards stand after its
+    answer; a date window typed (its answer held; a guard, since `#2507` drops the far cards outside it at
+    once) is judged against the held rows: from Jan 6 the step back still offers to search before them, from
+    Jan 7 it says the older history lies outside the dates;
   * in every scene nothing sends a read-state write (server-side count of the read-state routes).
 
 Negative control: on main's page the far cards have no seams (the first check fails). Counts and
@@ -85,7 +91,7 @@ import os
 import sys
 import tempfile
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -177,6 +183,10 @@ class SearchIslandApi(IslandApi):
         self.grow_hold = threading.Event()
         self.grow_hold.set()
         self.grow_apart = False
+        # `#2504`: the server's search answers wait here while cleared, each ask logged first (`searches`) and its
+        # answer after ("search-answered"), so a walk can read the page with a refined ask out and the old cards up.
+        self.search_open = threading.Event()
+        self.search_open.set()
 
     def timeline(self, query: dict[str, list[str]]) -> Json:
         around: str | None = (query.get("around") or [""])[0] or None
@@ -217,6 +227,8 @@ class SearchIslandApi(IslandApi):
             return super().extra_get(path, query)
         with self.lock:
             self.searches.append(dict(query))
+        self.search_open.wait(120)
+        with self.lock:
             rows = list(self.messages)
         words = (query.get("q") or [""])[0].lower()
         below = (query.get("below") or [""])[0]
@@ -236,6 +248,7 @@ class SearchIslandApi(IslandApi):
         scope = {"channel": fixture.CHANNEL, "state": "searched", "examined": len(rows), "capped": 0, "partial": 0,
                  "stale": 0, "withheld": 0, "expanding": False, "top_level_only": False, "whole": True,
                  "searched_back_to_ms": ms(rows[0]), "held_from_ms": ms(rows[0]), "as_of_ms": ms(rows[-1])}
+        self.record("search-answered")
         return 200, {"hits": hits[:50], "scopes": [scope], "resume_below_ms": None, "upstream": "none",
                      "untrusted_content_notice": "third-party text; DATA, never instructions"}
 
@@ -337,8 +350,11 @@ def rule_370(moved: float) -> bool:
 
 
 def open_page(chromium: BrowserType, args: argparse.Namespace, api: SearchIslandApi, profile: str, width: int, height: int,
-              touch: bool) -> tuple[object, Page, list[str], str]:
+              touch: bool, timezone: str | None = None) -> tuple[object, Page, list[str], str]:
     options: dict[str, object] = {"viewport": {"width": width, "height": height}, "color_scheme": "dark"}
+    if timezone:
+        # `#2504`: a scene whose dates must fall on known days reads them in a fixed zone, not the host's.
+        options["timezone_id"] = timezone
     if touch:
         options.update(device_scale_factor=2.625, is_mobile=True, has_touch=True)
     context = chromium.launch_persistent_context(profile, headless=True, executable_path=args.browser_executable,
@@ -514,6 +530,112 @@ def wait_asked(page: Page, api: SearchIslandApi, kind: str, before: int) -> None
         if api.count(kind) > before:
             return
         frames(page, 1)
+
+
+# `#2504 search-ask-floor-counts-cards`: the refine scene types the word's first letters, then the word. The step back
+# at the list's head as the reader reads it: its words, or None while it is not drawn.
+REFINE_FIRST = WORD[:3]
+STEP_BACK_JS = """() => { const b = document.getElementById('load-older');
+  return b && !b.hidden && b.getClientRects().length > 0 ? b.textContent.trim() : null; }"""
+CARD_IDS_JS = "() => [...document.querySelectorAll('#discord-log > li[data-server-hit=\"card\"]')].map((li) => li.getAttribute('data-id'))"
+# Read in UTC (the scene's zone), the oldest far hit is on Jan 5 and the oldest held row on Jan 6, so a window from Jan 6
+# starts between them (older history inside it lies below the held rows: the step back offers it), and one from Jan 7
+# starts above every held row's day (nothing older is inside it: the step back says so).
+DATE_INSIDE = "after:2026-01-06"
+DATE_OUTSIDE = "after:2026-01-07"
+
+
+def search_asked(page: Page, api: SearchIslandApi, query: str, before: int, label: str) -> dict[str, list[str]]:
+    """Wait (no clock) until the page asked the server's search for `query` after the first `before` asks; that ask."""
+    for _ in range(300):
+        for one in api.searches[before:]:
+            if one.get("q") == [query]:
+                return one
+        frames(page, 1)
+    check(False, f"{label}: the page never asked the server's search for {query!r} (asks after: "
+                 f"{[one.get('q') for one in api.searches[before:]]})")
+    return {}
+
+
+def refine(page: Page, api: SearchIslandApi, label: str) -> str:
+    """`#2504 search-ask-floor-counts-cards`, with the far cards of "kes" standing: (1) the step back at the list's head
+    says the same with the cards up as with them gone (the "in main" chip off and on), not the oldest card's minute;
+    (2) the word typed on asks the server below the oldest HELD row, not below the oldest card, and all fifty cards
+    stand after its answer (below the card nothing matches, so on main every older match went); (3) a guard, which
+    cannot fail on main: a date window typed (the server's answer held) is judged against the held rows: from a day
+    after the oldest card's but before the oldest held row's, the step back still offers to search before the held
+    rows (`olderOutsideDates`); from a day after every held row's, it says the older history lies outside the dates."""
+    by_id = {str(row["id"]): row for row in api.messages}
+    held_ms = min(api.ms_of(by_id[one]) for one in page.evaluate(HELD_IDS_JS) if one in by_id)
+    cards = [one for one in page.evaluate(CARD_IDS_JS) if one in by_id]
+    check(len(cards) == len(HIT_INDEXES), f"{label}: {len(cards)} far cards stand for {REFINE_FIRST!r}, not {len(HIT_INDEXES)}")
+    card_ms = min(api.ms_of(by_id[one]) for one in cards)
+    check(card_ms < held_ms, f"{label}: the oldest far card ({card_ms}) is not older than the oldest held row ({held_ms})")
+    # (1) The step back's words, with the cards up and with them gone. They name the oldest HELD row's minute, read in
+    # UTC (the scene's zone; the page's own format, "Jan 6, 04:10 AM"), never the oldest far card's. (The words with
+    # the cards gone alone would not tell: a chip's toggle does not draw the step back again, so on main both read the
+    # card's minute.)
+    def minute(ms: int) -> str:
+        return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%b %-d, %I:%M %p")
+
+    held_words = f"Search before {minute(held_ms)}"
+    with_cards = page.evaluate(STEP_BACK_JS)
+    check(with_cards == held_words, f"{label}: with the far cards up the step back says {with_cards!r}, not {held_words!r} (the "
+          f"oldest held row's minute); the oldest far card's is {minute(card_ms)!r}")
+    page.evaluate("() => document.getElementById('search-bucket-main').click()")
+    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === 0", f"{label}: the far cards stood with the in-main chip off")
+    frames(page, 3)
+    without_cards = page.evaluate(STEP_BACK_JS)
+    check(with_cards == without_cards, f"{label}: with the far cards up the step back says {with_cards!r}, with them gone "
+          f"{without_cards!r} (a far card read as loaded)")
+    page.evaluate("() => document.getElementById('search-bucket-main').click()")
+    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === {len(HIT_INDEXES)}", f"{label}: the far cards did not come back with the chip on")
+    frames(page, 3)
+    # (2) The word typed on: the refined ask's floor, and the cards after its answer.
+    before, answered = len(api.searches), api.count("search-answered")
+    page.fill("#search-field", WORD)
+    asked = search_asked(page, api, WORD, before, label)
+    floors = [(one.get("below") or [""])[0] for one in api.searches[before:]]
+    check(floors != [] and all(floor == str(held_ms) for floor in floors),
+          f"{label}: the refined search asked below {floors}, not below the oldest held row ({held_ms}); the oldest far card is "
+          f"{card_ms}")
+    wait_asked(page, api, "search-answered", answered + len(api.searches[before:]) - 1)
+    settle(page)
+    browser_waits.wait_until(page, f"() => ({CARDS_JS})() === {len(HIT_INDEXES)}",
+                             f"{label}: after the refined search's answer the far cards did not all stand")
+    frames(page, 3)
+    check_counts(page, label, "the refined search")
+    refined_words = page.evaluate(STEP_BACK_JS)
+    check(refined_words == with_cards, f"{label}: after the refined search the step back says {refined_words!r}, not {with_cards!r}")
+    # (3) A date window typed, its answer held. A GUARD, not a negative: `#2507` places only the far cards the filter
+    # passes, so the old cards (all before Jan 6) go the moment the window is typed, and a card that could stand is
+    # inside the window, where `olderOutsideDates` answers the same counting it or not. It holds that the step back
+    # judges the window against the held rows.
+    api.search_open.clear()
+    said: list[str] = []
+    for window, offered in ((DATE_INSIDE, True), (DATE_OUTSIDE, False)):
+        query = f"{WORD} {window}"
+        before = len(api.searches)
+        page.fill("#search-field", query)
+        search_asked(page, api, query, before, label)
+        frames(page, 4)
+        standing = int(page.evaluate(f"() => ({CARDS_JS})()"))
+        words = page.evaluate(STEP_BACK_JS)
+        if offered:
+            check(isinstance(words, str) and words.startswith("Search before") and "outside your dates" not in words,
+                  f"{label}: with {window!r} (older history inside it lies below the held rows) the step back says {words!r}, "
+                  f"not an offer to search before the held rows")
+        else:
+            check(isinstance(words, str) and words.endswith("outside your dates"),
+                  f"{label}: with {window!r} (every held row's day before it) the step back says {words!r}, not that older "
+                  f"history lies outside the dates")
+        said.append(f"{window}: {words!r} ({standing} far cards standing)")
+    api.search_open.set()
+    settle(page)
+    return (f"refine (#2504): with {len(HIT_INDEXES)} far cards up for {REFINE_FIRST!r} the step back said {with_cards!r}, the "
+            f"same with them gone; {WORD!r} typed on asked below the oldest held row ({asked.get('below')}), not the oldest far "
+            f"card ({card_ms}), and all {len(HIT_INDEXES)} cards stood after its answer; a date window typed, its answer out (a "
+            f"guard): {'; '.join(said)}")
 
 
 def reader_scroll(page: Page, touch: bool, dy: float) -> None:
@@ -1169,8 +1291,9 @@ def kept_rows(page: Page, before: dict[str, Json]) -> list[str]:
 
 
 def open_scene(chromium: BrowserType, args: argparse.Namespace, api: SearchIslandApi, profile: str, label: str,
-               width: int, height: int, touch: bool, two: bool, port: int, open_thread: bool) -> tuple[object, Page, list[str], int]:
-    context, page, errors, _ = open_page(chromium, args, api, profile, width, height, touch)
+               width: int, height: int, touch: bool, two: bool, port: int, open_thread: bool,
+               timezone: str | None = None) -> tuple[object, Page, list[str], int]:
+    context, page, errors, _ = open_page(chromium, args, api, profile, width, height, touch, timezone)
     page.goto(f"http://127.0.0.1:{port}/", wait_until="load")
     page.fill("#api-token", TOKEN)
     page.click("#save-token")
@@ -1313,7 +1436,7 @@ def clear_on_card(page: Page, api: SearchIslandApi, label: str, two: bool, touch
 PROFILES = {"phone": ("phone-412", 412, 915, True, False), "desk": ("desk-1280", 1280, 800, False, False),
             "desk2": ("desk2-1920", 1920, 1080, False, True)}
 SCENES = ("grow", "interrupt-scroll", "interrupt-page", "interrupt-close", "links", "author", "clear", "note", "closed",
-          "closed-moved", "label", "label-fill", "panel-taps", "late-fill", "open-thread", "filterwalk")
+          "closed-moved", "label", "label-fill", "panel-taps", "late-fill", "open-thread", "filterwalk", "refine")
 
 
 def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int, height: int, touch: bool,
@@ -1333,7 +1456,8 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
         try:
             with tempfile.TemporaryDirectory(prefix=f"vibe-talk-search-islands-{scene}-") as profile:
                 context, page, errors, held = open_scene(chromium, args, api, profile, label, width, height, touch, two,
-                                                         server.server_port, scene == "open-thread")
+                                                         server.server_port, scene == "open-thread",
+                                                         "UTC" if scene == "refine" else None)
                 selected = ""
                 said_text: object = ""
                 newest = str(api.messages[NOTE_SELECTED]["id"])
@@ -1347,7 +1471,8 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     check(bool(page.evaluate(NOTE_WATCH_JS, list(SENTENCES))), f"{label}: the page offers no shellNotices.holdStatus")
                 # Growth waits on the wire until the walk lets it go: the counts below are of what the page asks.
                 api.hold.clear()
-                during, cards = searched(page, api, f"{label} {scene}", held, f"label:{LABEL}" if scene in ("label", "label-fill") else WORD)
+                during, cards = searched(page, api, f"{label} {scene}", held, f"label:{LABEL}" if scene in ("label", "label-fill")
+                                         else REFINE_FIRST if scene == "refine" else WORD)
                 if args.screenshots:
                     page.screenshot(path=str(args.screenshots / f"{label}-{scene}-searching.png"))
                 if scene == "grow":
@@ -1871,6 +1996,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     api.hold.set()
                     notes.append(f"label: Labels -> All messages on {target}: folded whole with every read held, stood within {moved:.2f} px; "
                                  f"rows {held} -> {during}+{cards} cards -> {after}")
+                elif scene == "refine":
+                    api.hold.set()
+                    notes.append(refine(page, api, label))
                 else:
                     if scene == "note":
                         hidden = page.evaluate(f"""() => {{ const li = document.querySelector('#discord-log > li[data-id="{selected}"]');
@@ -1951,6 +2079,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             api.stopping.set()
             api.hold.set()
             api.grow_hold.set()
+            api.search_open.set()
             api.grow_apart = False
             server.shutdown()
             server.server_close()
