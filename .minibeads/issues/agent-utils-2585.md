@@ -1,6 +1,6 @@
 ---
 title: 'autoscroll-follow-walk-red: the autoscroll_follow walk is red on a clean base (row 509 resolved to hidden) and runs in no gate'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - tests
 created_at: 2026-11-29T22:50:00-05:00
-updated_at: 2026-11-29T22:50:00-05:00
+updated_at: 2026-11-30T03:23:00-05:00
 ---
 
 # Description
@@ -45,3 +45,14 @@ No fix before coordb's word.
 # Notes
 
 Found during `#2569` (the setup clocks); its batch (b) leaves this walk out. Assigned to cl-flaketriage after `#2569` (coordb, 2026-11-29).
+
+## Resolution
+
+Fixed and gated in 107cfab20 (2026-11-30, cl-flaketriage; gate pass on 0c47dee24 with 251 steps, test only, no page code changed).
+
+- Cause. `fbd821791` (2026-11-17, `#1781`) made sign-in land on the Channel. It edited this walk for the Welcome screen but left its single view-switch press, which had reached the Channel from the call view. From then on the press went on to Documents, where the channel's rows are hidden. The hidden row 509 (`data-collapsed="true"` in the call log) was seen in those runs. With the press gone, the walk stays on the Channel and row 509 is visible in every run. Not a page regression.
+- A second fault in the walk's own check: it sampled the band geometry while autoplay moved on in real time. It also counted rests from the start-follow before autoplay began, so its pass did not show the autoplay follow at all.
+- Fix: sign-in goes through `browser_waits.sign_in`, and every wait is a condition under the hang backstop. A `scrollend` latch injected by the walk records where each follow comes to rest. The first three follows after autoplay starts must each leave their row centred in the middle third, measured as the page measures its band. The docstring says why not every follow: near the list's foot the scroll clamps and the covers ride up, so even a working page leaves rows 508/509 off-centre.
+- Evidence (CPUQuota 25%, load1 147-161): 10 of 10 passes, phone and desk rows 501-503 centred each time. Two scratch negatives fail on each leg: a follow that scrolls to the wrong place, and a follow with scrollBy disabled.
+- Dag step `vibe-talk.check.autoscroll-follow-browser` (202). It passed in the gate in 13 s, and `read-start-follow-browser`, which imports this walk's fixture, passed too.
+- Not covered: the never-fought pause during autoplay (a manual scroll is left alone). The docstring's claim that it was checked was false and is removed. The missing walk is `#2589`.
