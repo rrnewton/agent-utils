@@ -1174,8 +1174,9 @@ message naming the rerun, such as "rerun with --census-seconds 240 to allow a sl
 A validate slot backed by the worktrees image is deleted subvolume-first: after the census and
 fence, the bind is unmounted, anything sitting underneath it refuses (the bind is restored and
 nothing is deleted), the slot's whole subvolume is deleted with `btrfs subvolume delete` — which
-itself refuses nested subvolumes, so it cannot reach outside the slot — and each checkout's Git
-registration is pruned and its branch deleted. The per-file emptying walks are skipped, so a
+itself refuses nested subvolumes, so it cannot reach outside the slot. No `git worktree prune`
+runs and no branch is deleted (#2392): each checkout's Git registration and branch stay and are
+reported `registration-pending:` / `branch-pending:`. The per-file emptying walks are skipped, so a
 large validation tree goes in one operation instead of file by file. Slots without that backing
 keep the previous path unchanged.
 

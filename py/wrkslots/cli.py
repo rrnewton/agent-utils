@@ -72498,11 +72498,11 @@ def _validate_subvolume_delete_first(
     a slot that cannot take this path is refused as
     ``slot-not-unit-proof-placed`` (private submodule admin is allowed and
     reported pending, shared or embedded refuses); the bind comes down by
-    one unlazy unmount whose ``EBUSY`` refuses
-    (``checkout-in-use-through-host-path``); one bounded pass over the
-    same-UID mount namespaces must find no other mount of the subvolume;
-    and the delete is the existing O(1) privileged ``btrfs subvolume
-    delete``. Inside the supervise scope each of these runs in a killable
+    one unlazy unmount of every host view whose ``EBUSY`` refuses
+    (``checkout-in-use-through-host-path``), with no namespace pass (it was
+    dropped: a private copy of the mount in another mount namespace is the
+    documented residual); and the delete is the existing O(1) privileged
+    ``btrfs subvolume delete``. Inside the supervise scope each of these runs in a killable
     child; after an abandoned helper nothing mount-related follows, so no
     re-bind is attempted (seat B6).
     """
