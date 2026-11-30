@@ -1,0 +1,41 @@
+---
+title: 'agent-teams-health-parallel-flakes: health tests fail intermittently in a full parallel library run'
+status: open
+priority: 2
+issue_type: bug
+labels:
+- agent-teams
+- tests
+- flake-triage
+created_at: 2026-11-30T00:30:00-05:00
+updated_at: 2026-11-30T00:30:00-05:00
+---
+
+# Description
+
+In a full parallel library test run of the team-messaging crate (default thread count), one of the coordinator-health tests intermittently fails, a different one each time. Observed failures include the pinned-designation, pinned-agent, unreachable-orchestrator, healthy-root, and cloud-info tests. The same tests pass:
+
+- every time in isolation (one test at a time),
+- every time as the health subset alone (17 of 17, repeatedly),
+- in a full library run at a reduced thread count (4 threads),
+- inside the portable validation gate on the same commits.
+
+The governing rule is that a test that fails under parallelism gets fixed, not tolerated: no gating verdict may depend on host scheduling.
+
+Candidate shared resources the tests contend on, to be confirmed by whoever picks this up: the health checks read live process and coordinator-index state for the whole test process (one test binary hosts every test, so one test's fixture is visible to another's scan); at least one unrelated test in the same binary changes process-wide state (a umask change); and several fixtures reason about the test process's own ancestry and liveness, which parallel tests mutate by spawning children.
+
+# Design
+
+- Find which shared resource each flaky health test actually reads: a live-process scan, a coordinator index directory, process-global mode state, or its own process ancestry.
+- Isolate it per test (a private index directory and fixture processes whose identities cannot collide), or wait on the condition the test means to assert with a generous hang backstop.
+- No verdict may come from a fixed wall-clock budget, and no test may be disabled without naming this issue and the condition-based replacement.
+
+# Acceptance Criteria
+
+- The full library suite passes repeatedly (at least 10 consecutive runs) at the default thread count, with run count recorded in Notes.
+- Each previously flaky test passes both in the full run and in isolation.
+- The fix names the shared resource that was contended on, in Notes.
+
+# Notes
+
+Observed 2026-11-29 and 2026-11-30 during unrelated team-messaging work: full-suite runs intermittently lost one health test while the focused health subset stayed green, and the portable gate stayed green on the same commits. Filed as its own issue so the flake is fixed rather than carried as a known red.
