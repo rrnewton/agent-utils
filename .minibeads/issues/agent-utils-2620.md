@@ -43,6 +43,12 @@ A target NEWER than the held island can never be found by walking older pages. S
 
 The fix: a link (or any jump by id to a message not held) always lands by the id-based around read, whatever the view holds; the reply-jump walk stays only for what it was for, if anything still needs it.
 
+## Design notes
+
+Added by mu-jumpstay's Step 0 (2026-11-30), from the landing code: in `seekMessage` the around landing is tried only where no older step is in flight (`if (deps.jumpAround && !deps.olderPages().inFlight)`), and `jumpAroundFrom` reports a landing only where the placed stretch reaches the rows the view already holds (`placeStretch` in `vibe-talk/web/src/core/channels/islands.ts` has a below-held, gap and overlapping case, but no case for a stretch that stands disconnected on the newer side). Either gate leaves a newer target to the older-only walk below. The fix is pinned by counting around reads in the walk: the newer leg must take exactly one.
+
+The landing itself goes through the one shared target-landing entry point filed under `#2617` (owner rule, 2026-11-30: one path places a target and arms its stay-put hold, never N copies), so a target landed this way also stays put.
+
 # Acceptance Criteria
 
 - In one profile, with no reload: a link to 400, then 800 (newer), then 600 (between), then 200 (older). Each lands its row with one timeline request (around its id), and the target's top moves at most 0.5 px across its fill (rule 370).
