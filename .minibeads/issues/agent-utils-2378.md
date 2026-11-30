@@ -1,14 +1,15 @@
 ---
 title: 'merge-queue-donor-rebuild-wait-timeout: cli_donor test a_mid_run_root_donor_job_records_the_base_it_was_planned_on gives the stale root 60 s of wall-clock time to rebuild on the new base, and missed it at load1 about 200'
-status: open
+status: closed
 priority: 1
 issue_type: bug
+assignee: cl-flaketriage
 labels:
 - merge-queue
 - validation
 - tests
 created_at: 2026-11-27T08:10:00-05:00
-updated_at: 2026-11-30T15:29:00-05:00
+updated_at: 2026-11-30T18:39:00-05:00
 ---
 
 # Description
@@ -84,3 +85,21 @@ Owner rule 346 forbids wall-clock budgets in gating checks: a gating check waits
 2026-11-30, cl-flaketriage for coordb (liaison 1341): ec36c9875 (landed 2026-11-29) already removed the 60 s budget. The test now waits for the marker line that names the new base, with 600 s hang backstops, and its fake validator polls in 0.5 s sleeps. All four logged reds of this test (11-28 to 11-29) ran on heads without ec36c9875, and no 7-day `rust.merge-queue.test` red is on a head that contains it. The disable proposed in the robust-tests triage was withdrawn on that evidence.
 
 What remains: the fake validator still ends a gated validation by its own timer (360 x 0.5 s, about 180 s, then exit 0), so the verdict does not depend on the gates the test writes. With the final gate writes withheld, main's test still passed (in 371 s, load1 243 to 300). The fix is committed as 96e0a1395 and its gate waits in coordb's queue. In that commit the validator has no timer and ends only on a gate the test writes, a guard releases every gate when the test ends, and the run's finish has a 600 s hang backstop. With the final gates withheld it fails on the backstop, never passes. It passed 20 of 20 alone at load1 254 to 316, both ends of every run at or above 237.
+
+## Resolution
+
+Fixed in two steps, closed 2026-11-30 by cl-flaketriage for coordb.
+- ec36c9875 (2026-11-29, #2524/#2550) removed the 60 s budgets. The test waits for the marker line that names the new base, with 600 s hang backstops instead of 60 s, and its fake validator polls in 0.5 s sleeps. Every logged red of this test ran on a head without it.
+- 8ef59aa98 (2026-11-30) removed the last clock. It landed as 96e0a1395 replayed onto main; the change's one file is identical to the gated one:
+
+    $ git rev-parse 96e0a1395:rs/merge-queue/tests/cli_donor.rs 8ef59aa98:rs/merge-queue/tests/cli_donor.rs
+    2412a745fe20bcf71c35dbc011e34256210e867e
+    2412a745fe20bcf71c35dbc011e34256210e867e
+
+  - The fake validator has no timer and ends only on that set's gate file, or on the ALL gate.
+  - ReleaseGates writes ALL when the test ends, passed or failed.
+  - The run's finish has a 600 s hang backstop (finish_within) that drains the run's pipes while it waits.
+- Gate pass on 96e0a1395: 36 path-selected steps, none failed, incomplete or known-red. In `rust.merge-queue.test` (687 cases, 0 failed) this test ran ok.
+- Red first on main before the fix: with the test's final gate writes withheld, it still passed (371 s, load1 243 to 300), because the validator's own ~180 s timer ended the validations. With the fix and the gates withheld (backstop cut to 60 s for that scratch run), it fails, "the run did not finish within its 60s hang backstop", and never passes.
+- Evidence: the test alone 20/20 on the exact tree, 23 to 30 s each, at load1 254 to 316 with both ends of every run at or above 237, so a hot-host claim. cargo fmt and clippy were clean.
+- The disable proposed in the robust-tests triage was withdrawn once ec36c9875 was found (liaison 1341). The test never left the gating set.
