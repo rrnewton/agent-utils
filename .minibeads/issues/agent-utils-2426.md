@@ -10,7 +10,7 @@ labels:
 - performance
 - scroll
 created_at: 2026-11-27T19:55:00-05:00
-updated_at: 2026-11-27T19:55:00-05:00
+updated_at: 2026-11-30T13:51:00-05:00
 ---
 
 # Description
@@ -85,3 +85,33 @@ Rules every slice keeps:
 Filed by cl-loading at the coordinator's request (2026-11-27), issue file only. This lane takes the program over from the previous client performance lane, which becomes advisory.
 
 Related: #1846 (windowed rendering, superseded as a separate strategy by this program), #2239 (windowed coverage shift), #2292 (windowed composer foot, closed), #2385 (thread placeholder boxes, slice S-t2(a) live), #2422 (search hits pinned, slice 0), #2427 (interim held-rows cap built as the residency layer), #2428 (reply open instant), #2429 (typing lag).
+
+## Progress (R5a, 2026-11-30)
+
+R5a, the channel layout route, landed as f62f975d5. Its owner gate was --all on 0bce0593: 372 of 373 passed. The one red, search-typing-stays (the `#2463` signature), passed its liaison-approved solo rerun. Live since 1:02:28 PM ET on 11-30, with a clean 15-minute watch. The page does not read the route until R5b.
+
+What it is:
+- `GET /api/v1/channels/{id}/layout?view=main|flat&before=<message id>&limit=<n>` (2,000 by default, 5,000 at most).
+- It answers one chunk of the view's messages, newest first, as parallel arrays: ids, creation times as deltas, UTF-16 length, lines, an author index and a 16-bit flag word.
+- The flags are long, attachments, root, done, partial, bot, noise, blank and reacted. Bits 9-15 are reserved as 0; the contract caps a word at 511, and the browser validators refuse more.
+- Beside the chunk come total, total_exact, newer, more_before, reaches_start and an as_of watermark.
+- Held: answered from the server's copy alone, with no provider call begun (`tests/state_sync.rs`). Nothing is written.
+- A copy that may not answer for the view gives total null, never 0.
+- A position that is not of the view gives 404: unknown, another channel's, a reply Main does not list, or a transcript's.
+- Main on every shape. All is a bridge's Flat scope, or every message held for Slack and Discord. Transcript threads are left out of rows and counts.
+- total_exact follows the cache's claims: covered from provider time 0 with the newest end's band listed. On the live instance, which runs a full-history backfill, it turns true per view once the backfill reaches that view's start. An age-limited copy is never exact.
+
+Cost, counted and never stored, in SQLite steps (load-invariant):
+- 5,000 messages: Main total 15,037, newer 7,574; All 15,032 and 7,566.
+- 50,000 messages: Main 150,037 and 75,074; All 150,032 and 75,066.
+
+Post-deploy guard (local, fixtures only), on the deployed binary copied to scratch:
+- A route probe with 1,200 seeded messages (and the fake's own 15): the ids newest first, an exact total, a chunk below message 600 with newer 600, reserved bits zero, and the 404 and 400 cases.
+- The walks: R4, two_column, islands, link_island, residency, reload_place, islands_server and thread_layout_server all rc 0.
+- search-typing-stays went red once (+87.00 px on the same row as the gate's red) and passed on the next run (`#2463`).
+
+Still open:
+- R5b, the page projection: gaps at their real height, boxes on the reader's band only, and the rest as one worded item at its summed height (liaison 1331). It waits for the owner's answer on a scrollbar proportional to the whole history (Q3).
+- R5c, a skeleton-first cold open: Main and All first, as sequencing.
+- When R5c lands: follow-up issues for Documents, the threads list and Discuss (liaison 1331), with the model kept general.
+- R6 (the dataReachBack rename and the trim) goes alone after R5. Related tests: `#2599`, `#2603`.
