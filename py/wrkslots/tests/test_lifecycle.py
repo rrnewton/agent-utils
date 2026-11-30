@@ -52376,7 +52376,9 @@ def test_recover_absent_validate_rows_replays_past_a_refusing_census(
         pass
 
     def interrupt(point: str) -> None:
-        if point == "after-absent-validate-row":
+        # Between the archive append and the removal append (#2571):
+        # the durable half of the one-commit chunk.
+        if point == "after-absent-validate-archive":
             raise Interrupted
 
     monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
@@ -53255,10 +53257,14 @@ def test_absent_validate_batch_resumes_each_durable_boundary(
 def _absent_batch_refused_after_its_archives(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path, object]:
-    """Leave an absent-row batch as production did on 2026-10-14.
+    """Leave an absent-row batch half-applied beside its journal.
 
-    Its archives are durable and its second liveness check refuses before the
-    ACTIVE rows go, so each row is both active and archived beside the journal.
+    Production left this state on 2026-10-14 when its second liveness
+    check refused after the archives were durable.  Since #2571 the
+    batch checks everything before its first append and commits
+    archive plus removal together, so the same durable state is now
+    what a crash between the two appends leaves: archives durable,
+    ACTIVE rows still present, journal still open.
     """
     project, repository, _remote = make_project(tmp_path)
     for slot, agent in (("gone-a", "validate-a"), ("gone-b", "validate-b")):
@@ -53273,27 +53279,17 @@ def _absent_batch_refused_after_its_archives(
         make_validate_row_absent(project, repository, record)
     input_path = write_absent_validate_input(project, records)
     allow_test_host_for_absent_validate_recovery(project, monkeypatch)
-    real_safe = wrkslots._assert_absent_validate_rows_safe
 
-    def refuse_once_archived(
-        config_arg: wrkslots.Config,
-        rows: Sequence[wrkslots.ActiveRecord],
-        *,
-        host_process_census: bool = True,
-    ) -> None:
-        archived = {
-            entry.get("slot") for entry in wrkslots._load_archive(config_arg).records
-        }
-        if any(row.slot in archived for row in rows):
-            raise wrkslots.Refusal(
-                "user-systemd unit population, identity, state, or jobs changed during "
-                "three bounded enumeration attempts"
-            )
-        real_safe(config_arg, rows, host_process_census=host_process_census)
+    real_removed = wrkslots._append_active_rows_removed
 
-    monkeypatch.setattr(wrkslots, "_assert_absent_validate_rows_safe", refuse_once_archived)
+    def crash_between_appends(*_args: object, **_kwargs: object) -> object:
+        raise wrkslots.Refusal("test crash between the archive and removal appends")
+
+    monkeypatch.setattr(
+        wrkslots, "_append_active_rows_removed", crash_between_appends
+    )
     assert run_absent_validate_recovery(project, input_path, apply=True) == 3
-    monkeypatch.setattr(wrkslots, "_assert_absent_validate_rows_safe", real_safe)
+    monkeypatch.setattr(wrkslots, "_append_active_rows_removed", real_removed)
     assert (control_directory(project) / "ACTIVE.testhost.journal").is_file()
     with pytest.raises(wrkslots.StateError, match="is active on testhost and archived on"):
         wrkslots._validate_global_state(config)
@@ -53355,18 +53351,20 @@ def test_a_lockless_reader_waits_out_an_absent_batch_between_its_archive_and_act
             result["error"] = exc
 
     reader = threading.Thread(target=lockless_reader, name="lockless-reader")
-    real_safe = wrkslots._assert_absent_validate_rows_safe
+    real_append = wrkslots._append_active_rows_removed
 
     def read_inside_the_gap(
         config_arg: wrkslots.Config,
-        rows: Sequence[wrkslots.ActiveRecord],
-        *,
-        host_process_census: bool = True,
-    ) -> None:
+        state: wrkslots.ActiveState,
+        slots: Sequence[str],
+        **kwargs: object,
+    ) -> wrkslots.ActiveState:
         archived = {entry.get("slot") for entry in wrkslots._load_archive(config_arg).records}
-        if any(row.slot in archived for row in rows) and reader.ident is None:
-            # The archive is durable and the ACTIVE row is still there: start the
-            # reader and keep the gap open until it has read the overlap.
+        if any(slot in archived for slot in slots) and reader.ident is None:
+            # The archive append is durable and the ACTIVE row is still
+            # there (#2571: the two appends are back to back under the
+            # batch's lock): start the reader and keep the gap open
+            # until it has read the overlap.
             reader.start()
             deadline = time.monotonic() + 20
             while "lockless-reader" not in overlaps:
@@ -53374,9 +53372,9 @@ def test_a_lockless_reader_waits_out_an_absent_batch_between_its_archive_and_act
                 time.sleep(0.01)
             time.sleep(0.2)
             assert result == {}, "the reader finished while the batch held the lock"
-        real_safe(config_arg, rows, host_process_census=host_process_census)
+        return real_append(config_arg, state, slots, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(wrkslots, "_assert_absent_validate_rows_safe", read_inside_the_gap)
+    monkeypatch.setattr(wrkslots, "_append_active_rows_removed", read_inside_the_gap)
     assert run_absent_validate_recovery(project, input_path, apply=True) == 0
     reader.join(30)
     assert not reader.is_alive()

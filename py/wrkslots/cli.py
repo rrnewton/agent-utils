@@ -102754,6 +102754,7 @@ def _recover_absent_validate_rows(
                 evidence_by_slot=evidence_by_slot,
                 event_writer=writer,
             )
+            _interrupt_for_test("after-absent-validate-active-delete")
         index += len(part)
         journal["cursor"] = index
         _write_journal(config, journal, event_writer=writer)
