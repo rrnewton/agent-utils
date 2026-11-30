@@ -22,6 +22,12 @@ export interface ViewGap {
   readonly count: number | null;
   /** Their measured height in CSS px at the width they were drawn at, when known, else null. */
   readonly heightPx: number | null;
+  /**
+   * `#2426` R5b: false when `count` is the server copy's count of what it holds there and the copy may
+   * not hold the view's whole history yet (the stretch may have more): the seam then says "N+". Absent
+   * or true: `count` is exact (the page let those messages go itself, or the copy holds them all).
+   */
+  readonly countExact?: boolean;
 }
 
 /** How far back one view's own pages reached, and what its reads last said. */

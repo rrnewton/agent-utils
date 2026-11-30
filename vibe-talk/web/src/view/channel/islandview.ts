@@ -57,6 +57,12 @@ export interface IslandViewDependencies {
   redraw(): void;
   /** One id-based read of the current view (`around`), or null when it failed. */
   readAround(id: string, below: number, above: number): Promise<TimelineResponse | null>;
+  /**
+   * `#2426` R5b: how many of the current view's messages lie between a gap's edges, from the server's copy
+   * (two layout reads), and whether that is exact; null where it cannot say (an old server, serving off, a
+   * failed read), and the seam then keeps its words with no number. Absent: no gap is counted.
+   */
+  countBetween?(olderId: string, newerId: string): Promise<{ count: number; exact: boolean } | null>;
   /** Fold an around answer into the store, every view, without moving any cover's floor; the view's messages it carried. */
   foldAround(payload: TimelineResponse): Message[];
   /** Let go of these messages from the store (every view). */
@@ -97,6 +103,11 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
   const stalled = new Map<string, number>();
   /** Seams whose last fill failed (an error, or no around answer): they say "· tap to load" (liaison 1126). */
   const failed = new Set<string>();
+  /**
+   * `#2426` R5b: each uncounted gap's count, asked of the server once per view and edge pair (an answer, or
+   * null for one it could not give; a pending ask holds its place), never once per frame or scroll.
+   */
+  const counts = new Map<string, { count: number; exact: boolean } | null | "asking">();
 
   const keyOf = (gap: ViewGap): string => `${gap.olderId}|${gap.newerId}`;
 
@@ -164,6 +175,7 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       if (!wanted.has(node)) node.remove();
     }
     for (const [key, seam] of seams) if (!wanted.has(seam)) seams.delete(key);
+    countNear();
     if (failed.size) {
       const standing = new Set(gapsNow().map(keyOf));
       for (const key of failed) if (!standing.has(key)) failed.delete(key);
@@ -341,7 +353,57 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
    * On scroll: fill a seam the reader is reaching. No frame is asked for (the page's scroll handling
    * asks its one), and nothing is measured while no seam stands, which is nearly always.
    */
+  /**
+   * `#2426` R5b: count the uncounted gaps whose seams stand in or near the band the reader sees (the fill
+   * margin): a seam far off screen is not read, so its count is not asked. Each view's edge pair is asked
+   * once; the answer becomes the gap's count in one hold of the reader's row (the words change; the seam's
+   * height does not, but a longer line could wrap on a narrow screen).
+   */
+  function countNear(): void {
+    if (!deps.countBetween || !deps.budget()) return;
+    const list = deps.list();
+    const area = deps.area();
+    if (!list || !area) return;
+    const standing = seamsIn(list);
+    if (!standing.length) return;
+    const box = area.getBoundingClientRect();
+    const top = box.top - GAP_FILL_MARGIN_PX;
+    const bottom = box.top + (area.clientHeight || 0) + GAP_FILL_MARGIN_PX;
+    const view = deps.viewKey();
+    for (const seam of standing) {
+      const key = seam.getAttribute(GAP_ATTR);
+      const gap = gapsNow().find((one) => keyOf(one) === key);
+      if (!gap || gap.count !== null) continue;
+      const asked = `${view}|${key}`;
+      const known = counts.get(asked);
+      if (known === "asking" || known === null) continue;
+      // Known already (the gap stood uncounted again, after a redraw): put it back after this pass, outside it.
+      if (known) { queueMicrotask(() => applyCount(view, key as string, known)); continue; }
+      const rect = seam.getBoundingClientRect();
+      if (rect.bottom < top || rect.top > bottom) continue;
+      counts.set(asked, "asking");
+      deps.countBetween(gap.olderId, gap.newerId).then((answer) => {
+        counts.set(asked, answer);
+        if (answer) applyCount(view, key as string, answer);
+      }, () => counts.set(asked, null));
+    }
+  }
+
+  /** Give the gap `key` of `view`, while it stands uncounted, its count, and redraw its words. */
+  function applyCount(view: string, key: string, answer: { count: number; exact: boolean }): void {
+    if (deps.viewKey() !== view) return;
+    const gaps = gapsNow();
+    const at = gaps.findIndex((one) => keyOf(one) === key && one.count === null);
+    if (at < 0) return;
+    const counted: ViewGap = { ...(gaps[at] as ViewGap), count: answer.count, countExact: answer.exact };
+    deps.holding(() => {
+      setGaps(gaps.map((one, index) => (index === at ? counted : one)));
+      if (seams.has(key)) seamFor(counted);
+    });
+  }
+
   function onScroll(): void {
+    countNear();
     if (!deps.budget() || (deps.filtering && deps.filtering())) return;
     const list = deps.list();
     const area = deps.area();

@@ -393,6 +393,30 @@ export function seamsBelow(seams: readonly { top: number; count: number | null }
  * is then the way to ask again (liaison 1126).
  */
 export function gapLine(gap: ViewGap, failed = false): string {
-  const words = gap.count === null ? "Messages not loaded" : `${gap.count} ${gap.count === 1 ? "message" : "messages"} not loaded`;
+  const words = gap.count === null ? "Messages not loaded" : gapCountWords(gap.count, gap.countExact !== false);
   return failed ? `${words} · tap to load` : words;
+}
+
+/**
+ * `#2426` R5b (owner 11-30: a COUNT in the messages-not-loaded region; liaison 1348): "N+" when the count is
+ * the server copy's and the copy may not hold the view's whole history yet, so the stretch may hold more;
+ * "N" when it is exact. One switch, so the wording is a one-line change.
+ */
+export const GAP_COUNT_FLOOR_PLUS = true;
+
+/** The seam's words for `count` messages not loaded, exact or a floor. */
+export function gapCountWords(count: number, exact: boolean): string {
+  const floor = !exact && GAP_COUNT_FLOOR_PLUS;
+  return `${count}${floor ? "+" : ""} ${count === 1 && !floor ? "message" : "messages"} not loaded`;
+}
+
+/**
+ * `#2426` R5b: how many of a view's messages lie strictly between a gap's two edges, from the server's layout
+ * answers for each edge (`newer`: how many of the view's messages are at or newer than it). Null for an answer
+ * that cannot be one (not whole numbers, or edges out of order), so the seam keeps its words with no number.
+ */
+export function gapCountFrom(olderEdgeNewer: number, newerEdgeNewer: number): number | null {
+  if (!Number.isInteger(olderEdgeNewer) || !Number.isInteger(newerEdgeNewer)) return null;
+  const count = olderEdgeNewer - newerEdgeNewer - 1;
+  return count >= 0 ? count : null;
 }

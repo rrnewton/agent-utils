@@ -9,7 +9,7 @@
 // passed in. One instance for the whole page: the column is resolved on every call, and captured
 // explicitly across a wait (`columnSteps`), never read ambiently after one.
 
-import type { Message, ThreadSummary, TimelineResponse } from "../../contract/index.ts";
+import type { ChannelLayoutResponse, Message, ThreadSummary, TimelineResponse } from "../../contract/index.ts";
 import {
   answerUnplaced,
   applyDiscard,
@@ -49,6 +49,7 @@ import { cardRunIds, threadCardId } from "./cards.ts";
 import { childByClass } from "../dom/index.ts";
 import { neighbourStayed, rowNeighbours } from "./cardplace.ts";
 import { answeredThread } from "../../core/channels/index.ts";
+import { gapCountFrom } from "../../core/channels/index.ts";
 import { READ_RUN_PEEL_SIZE, isNoise, joinsGroup, readRunText } from "../../present/rows/index.ts";
 import type { CancelSignal, ClockPort } from "../../ports/index.ts";
 
@@ -165,6 +166,11 @@ export interface TimelineViewDependencies {
   knownChannel(channel: string): TimelineResponse["channel"];
   viewKey(view?: string, thread?: string | null): string;
   reader: TimelineReaderLike;
+  /**
+   * `#2426` R5b: the current channel's layout chunk of `view` below message `before`, one entry (the R5a
+   * route, from the server's copy), or null where it has none (an old server, a failed read).
+   */
+  readChannelLayout?(view: string, before: string): Promise<ChannelLayoutResponse | null>;
   timelineDeltaPages: number;
   isCursorRefusal(error: unknown): boolean;
   abandonedReads: {
@@ -572,6 +578,17 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
     redraw: () => {
       islandRedraw();
       if (readRunsSuspended()) applySearch();
+    },
+    // `#2426` R5b: a gap's count from the server's copy: its two edges' places in the view (`newer`, how many
+    // are at or newer than each), so a count costs two reads per edge pair, asked once. Each read is a range
+    // count on the server (about 1.5 SQLite steps per newer message): load-invariant, never per frame.
+    countBetween: async (olderId, newerId) => {
+      const view = selection().view;
+      if (!deps.readChannelLayout || (view !== "main" && view !== "flat")) return null;
+      const [older, newer] = await Promise.all([deps.readChannelLayout(view, olderId), deps.readChannelLayout(view, newerId)]);
+      if (!older || !newer || older.total === null || newer.total === null) return null;
+      const count = gapCountFrom(older.newer, newer.newer);
+      return count === null ? null : { count, exact: older.total_exact && newer.total_exact };
     },
     readAround: async (id, below, above) => {
       const path = `${timelineReader.timelinePath(null, null, "older")}&around=${encodeURIComponent(id)}&below=${below}&above=${above}`;

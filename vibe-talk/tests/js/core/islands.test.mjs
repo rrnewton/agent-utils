@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { moduleForTests } from "../../../web/build.mjs";
 
 const CHANNELS = await moduleForTests("src/core/channels/index.ts");
-const { gapForRun, gapLine, gapPlaces, gapsAboveFloor, narrowGap, placeStretch, planBreakOff, planTopTrim, seamsBelow, typicalRowPx, withGap } = CHANNELS;
+const { GAP_COUNT_FLOOR_PLUS, gapCountFrom, gapCountWords, gapForRun, gapLine, gapPlaces, gapsAboveFloor, narrowGap, placeStretch, planBreakOff, planTopTrim, seamsBelow, typicalRowPx, withGap } = CHANNELS;
 
 const T0 = Date.parse("2026-11-01T00:00:00Z");
 const held = (n) => Array.from({ length: n }, (_, i) => ({ id: String(1000 + i), ms: T0 + i * 60000 }));
@@ -184,4 +184,26 @@ test("`#2426` (B)(a): seams below the reader add their counts; an uncounted one 
   assert.deepStrictEqual(seamsBelow([{ top: 100, count: 50 }, { top: 400, count: 19 }], 300), { count: 19, open: false }, "a seam above the reader is not below");
   assert.deepStrictEqual(seamsBelow([{ top: 400, count: 19 }, { top: 900, count: null }], 300), { count: 19, open: true });
   assert.deepStrictEqual(seamsBelow([{ top: 299.5, count: 7 }], 300), { count: 7, open: false }, "a seam at the reading row's foot is below it");
+});
+
+test("`#2426` R5b: a gap counted from the server's copy says how many, with a + while the copy may hold fewer", () => {
+  const gap = { olderId: "1000", olderMs: T0, newerId: "1300", newerMs: T0 + 300 * 60000, count: null, heightPx: null };
+  assert.equal(GAP_COUNT_FLOOR_PLUS, true, "liaison 1348: N+ while the total is not exact");
+  assert.equal(gapLine({ ...gap, count: 299, countExact: true }), "299 messages not loaded");
+  assert.equal(gapLine({ ...gap, count: 299, countExact: false }), "299+ messages not loaded");
+  assert.equal(gapLine({ ...gap, count: 1, countExact: false }), "1+ messages not loaded", "a floor of one is still messages");
+  assert.equal(gapLine({ ...gap, count: 1, countExact: true }), "1 message not loaded");
+  assert.equal(gapLine({ ...gap, count: 299 }), "299 messages not loaded", "a count the page made itself is exact");
+  assert.equal(gapLine(gap), "Messages not loaded", "no count: no number, never 0 or NaN");
+  assert.equal(gapLine({ ...gap, count: 299, countExact: false }, true), "299+ messages not loaded · tap to load");
+  assert.equal(gapCountWords(0, true), "0 messages not loaded");
+});
+
+test("`#2426` R5b: a gap's count is the older edge's place less the newer edge's, less the edge itself", () => {
+  // newer: how many of the view's messages are at or newer than each edge (the R5a layout route).
+  assert.equal(gapCountFrom(901, 600), 300, "edges at places 900 and 599 from the newest: 300 between");
+  assert.equal(gapCountFrom(601, 600), 0, "adjacent edges: nothing between");
+  assert.equal(gapCountFrom(600, 600), null, "edges out of order are no answer");
+  assert.equal(gapCountFrom(Number.NaN, 600), null);
+  assert.equal(gapCountFrom(900.5, 600), null);
 });

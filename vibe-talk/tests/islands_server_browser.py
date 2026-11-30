@@ -74,6 +74,14 @@ WAIT_S = 90.0
 # The server's walk of the whole history, at 50 reads a minute: the hang backstop for it.
 HISTORY_WAIT_S = 600.0
 TIMELINE = re.compile(r"/api/v1/channels/[^/]+/timeline\?")
+# `#2426` R5b: the channel layout route (R5a), which counts a gap the page could not count itself.
+LAYOUT = re.compile(r"/api/v1/channels/[^/]+/layout\?")
+# Every island seam standing: its edges ("older|newer"), its words, and whether a fill is on its way.
+SEAM_GAPS_JS = """() => [...document.querySelectorAll('#discord-log > li.island-gap')].map((li) => ({
+  key: li.getAttribute('data-island-gap') || '', words: (li.textContent || '').trim(), busy: li.getAttribute('aria-busy') === 'true' }))"""
+# Whether every island seam standing says a number (the count asked of the server has landed), with one at least.
+SEAMS_COUNTED_JS = """() => { const seams = [...document.querySelectorAll('#discord-log > li.island-gap')];
+  return seams.length > 0 && seams.every((li) => /^\\d+\\+? messages? not loaded$/.test((li.textContent || '').trim())); }"""
 
 Json = dict[str, object]
 
@@ -329,9 +337,15 @@ class Walk:
     """One browser corner: every timeline request the page sends, in order, and its around answers;
     an around read can be held at the page while the walk notes the row being read."""
 
-    def __init__(self, page: Page, server: Server, tag: str, shots: Path | None) -> None:
+    def __init__(self, page: Page, server: Server, tag: str, shots: Path | None,
+                 fresh: Callable[[str], tuple[BrowserContext, Page]] | None = None) -> None:
         self.page, self.server, self.tag, self.shots = page, server, tag, shots
+        # `#2426` R5b: a fresh browser profile of the same corner, for a leg that must be a link's first landing
+        # (a second link in one profile can take the reply-jump walk instead, `#2620`).
+        self.fresh = fresh
         self.sent: list[str] = []
+        # `#2426` R5b: every layout request the page sends, in order (the gap counts' reads).
+        self.layout_sent: list[str] = []
         self.finished = 0
         self.answers: list[tuple[str, int, object]] = []
         self.holding = False
@@ -350,6 +364,8 @@ class Walk:
     def on_request(self, request: Request) -> None:
         if TIMELINE.search(request.url):
             self.sent.append(request.url)
+        if LAYOUT.search(request.url):
+            self.layout_sent.append(request.url)
 
     def on_finished(self, request: Request) -> None:
         if TIMELINE.search(request.url):
@@ -388,6 +404,30 @@ class Walk:
     def census(self) -> Census:
         raw = self.page.evaluate(CENSUS_JS)
         return Census([str(one) for one in raw["ids"]], [str(one) for one in raw["seams"]])
+
+    def layout_access(self) -> list[str]:
+        """The server's own access lines for the layout route, oldest first (its log, as the fixture writes it)."""
+        self.server.log.flush()
+        text = (self.server.work / "server.log").read_text(errors="replace")
+        return [line for line in text.splitlines() if "vibe_talk::access" in line and f'/channels/{CHANNEL}/layout"' in line]
+
+    def seams(self, page: Page | None = None) -> list[dict[str, object]]:
+        return list((page or self.page).evaluate(SEAM_GAPS_JS))
+
+    def check_counts(self, label: str) -> list[str]:
+        """`#2426` R5b: every island seam standing says how many messages lie between its edges, exactly as seeded
+        (the copy holds the whole history, so no "+"); a seam with an edge the walk did not seed is left alone."""
+        index = {one: at for at, one in enumerate(self.server.ids)}
+        said = []
+        for seam in self.seams():
+            older, _, newer = str(seam["key"]).partition("|")
+            if older not in index or newer not in index:
+                continue
+            want = index[newer] - index[older] - 1
+            words = f"{want} {'message' if want == 1 else 'messages'} not loaded"
+            check(seam["words"] == words, f"{self.tag}: {label}: the seam {seam['key']} says {seam['words']!r}, not {words!r}")
+            said.append(words)
+        return said
 
     def shot(self, stage: str) -> None:
         if self.shots is not None:
@@ -432,6 +472,9 @@ class Walk:
         index = {one: at for at, one in enumerate(self.server.ids)}
         held_ids = [one for one in census.ids if one in index]
         check([index[one] for one in held_ids] == sorted(index[one] for one in held_ids), f"{tag}: held rows out of order")
+        # `#2426` R5b: the break-off's own count (the page let those messages go) is the seeded number between its edges.
+        broke_said = self.check_counts("break-off")
+        check(len(broke_said) == 1, f"{tag}: the break-off's seam was not checked against the seeded order: {self.seams()}")
         notes.append(f"scroll-back: broke off at step {broke_at}, {len(census.ids)} held (most {most}, limit {limit}), "
                      f"one seam {census.seams[0]!r}")
         self.shot("1-far-back")
@@ -531,7 +574,100 @@ class Walk:
                      f"real route; seam {' -> '.join(str(c) for c in counts)} -> closed, no hole; "
                      f"row being read moved at most {worst:.2f} px on any frame, every read under the probe ({fills} landings)")
         self.shot("3-filled")
+        notes += self.count_legs()
         return [f"{tag}: {note}" for note in notes]
+
+    def link_to(self, target: str, page: Page | None = None) -> None:
+        """Open a link to message `target` of the channel's Main (a page load, as a link from elsewhere is)."""
+        page = page or self.page
+        page.goto(f"{self.server.base}/?c={CHANNEL}&v=main&m=discord:{CHANNEL}:{target}", wait_until="load")
+        browser_waits.wait_until(page, f"() => !!document.querySelector('#discord-log > li[data-id=\"{target}\"]')",
+                                 f"{self.tag}: the link to {target} did not land its row")
+        settle(page)
+
+    def count_legs(self) -> list[str]:
+        """`#2426` R5b: the gaps the page cannot count itself (a link's island, those a reload restores) show the count
+        the server's copy gives, asked once per gap's edges; a gap it cannot count keeps its words with no number."""
+        page, tag = self.page, self.tag
+        notes: list[str] = []
+        # 4. A link to a far message: an island of its own, whose gaps the page never held; counted by the server.
+        before = len(self.layout_sent)
+        served_before = len(self.layout_access())
+        self.link_to(self.server.ids[TOTAL // 3])
+        browser_waits.wait_until(page, SEAMS_COUNTED_JS, f"{tag}: after the link, a seam stayed without a count: {self.seams()}")
+        settle(page)
+        said = self.check_counts("link")
+        reads = self.layout_sent[before:]
+        standing = len(self.seams())
+        check(len(reads) <= 2 * standing, f"{tag}: {len(reads)} layout reads for {standing} seams (at most one per edge)")
+        views = {query_of(one).get("view", ["?"])[0] for one in reads}
+        check(all(query_of(one).get("limit") == ["1"] for one in reads) and len(views) == 1 and views <= {"main", "flat"},
+              f"{tag}: the layout reads were not one entry each, in the one view the link opened: {reads[:2]}")
+        asked = len(self.layout_sent)
+        for delta in (240, -480, 240):
+            page.mouse.wheel(0, delta)
+            frames(page, 4)
+        settle(page)
+        check(len(self.layout_sent) == asked, f"{tag}: scrolling asked {len(self.layout_sent) - asked} more layout reads")
+        # The server's own count of them: one access line per read the page sent, each answered 200.
+        served = self.layout_access()[served_before:]
+        check(len(served) == len(reads), f"{tag}: the server logged {len(served)} layout reads, the page sent {len(reads)}")
+        check(all("status=200" in line for line in served), f"{tag}: a layout read was not answered 200: {served[:2]}")
+        fields = re.findall(r'(served_from|read_reason|read_view|read_cursor)="([^"]*)"', served[0]) if served else []
+        notes.append(f"link: {standing} seams, {said}, from {len(reads)} layout reads (one entry per edge, view={','.join(sorted(views)) or 'none'}), the server's "
+                     f"access log {len(served)} lines, all 200 ({', '.join(f'{k}={v}' for k, v in fields)}), none added by scrolling")
+        self.shot("4-link-counted")
+        # 5. No count to give: a refused layout read (an old server) and a null total (serving off) keep the words.
+        # Each in a fresh profile of this corner, so its link is a first landing (`#2620`: a second link in one
+        # profile can take the reply-jump walk and never land, which is not what this leg is about).
+        assert self.fresh is not None
+        for leg, answer in (("404", {"status": 404, "content_type": "application/json", "body": "{}"}),
+                            ("null total", {"status": 200, "content_type": "application/json", "body": json.dumps({
+                                "channel_id": CHANNEL, "view": "main", "total": None, "total_exact": False, "newer": 0,
+                                "more_before": False, "reaches_start": False, "as_of": None, "authors": [],
+                                "entries": {"ids": [], "created_ms": [], "length_utf16": [], "lines": [], "author": [], "flags": []}})})):
+            hits: list[str] = []
+
+            def refusing(answer: dict[str, object], hits: list[str]) -> Callable[[Route], None]:
+                # One parameter only: Playwright passes (route, request) to a handler that takes two.
+                def refuse(route: Route) -> None:
+                    hits.append(route.request.url)
+                    route.fulfill(**answer)  # type: ignore[arg-type]
+                return refuse
+            refuse = refusing(answer, hits)
+            context, other = self.fresh(leg.replace(" ", "-"))
+            try:
+                other.route(LAYOUT, refuse)
+                self.link_to(self.server.ids[TOTAL // 6 if leg == "404" else TOTAL // 8], other)
+                browser_waits.wait_until(other, "() => document.querySelectorAll('#discord-log > li.island-gap').length > 0",
+                                         f"{tag}: {leg}: no seam stood after the link")
+                pump(other, lambda: len(hits) > 0, f"{tag}: {leg}: no layout read was asked")
+                settle(other)
+                frames(other, 12)
+                seams = self.seams(other)
+                uncounted = [seam for seam in seams if not re.search(r"\d", str(seam["words"]))]
+                check(bool(uncounted), f"{tag}: {leg}: every seam has a number: {seams}")
+                check(all(seam["words"] in ("Messages not loaded", "Loading messages…") for seam in uncounted),
+                      f"{tag}: {leg}: a seam with no count says {[seam['words'] for seam in uncounted]}")
+                check(not any(re.search(r"\b0 messages|NaN|undefined", str(seam["words"])) for seam in seams),
+                      f"{tag}: {leg}: a seam says 0, NaN or undefined: {seams}")
+                if self.shots is not None:
+                    other.screenshot(path=str(self.shots / f"{self.tag}-5-uncounted-{leg.replace(' ', '-')}.png"))
+            finally:
+                context.close()
+            notes.append(f"{leg}: {len(hits)} layout reads refused; the uncounted seams kept {sorted({str(s['words']) for s in uncounted})}")
+        # 6. A reload opens the channel at its newest (the link is not kept in the address), where no gap stands:
+        # nothing restored to count, and no seam with a wrong number.
+        page.reload(wait_until="load")
+        browser_waits.wait_until(page, "() => document.querySelectorAll('#discord-log > li[data-id]').length > 5",
+                                 f"{tag}: the reload did not open the channel")
+        self.landed()
+        frames(page, 20)
+        after = self.seams()
+        self.check_counts("reload")
+        notes.append(f"reload: the channel reopened at its newest with {len(after)} seam(s) standing"
+                     f"{' (' + ', '.join(str(seam['words']) for seam in after) + ')' if after else ''}")
+        return notes
 
 
 def arguments() -> argparse.Namespace:
@@ -563,13 +699,13 @@ def main() -> int:
         try:
             report.append(server.fill_copy())
             for label, (width, height), scheme in (("dark-phone", (412, 915), "dark"), ("light-desk", (1280, 800), "light")):
-                mobile = width < 600
-                context: BrowserContext = pw.chromium.launch_persistent_context(
-                    str(work / f"profile-{label}"), headless=True, executable_path=args.browser_executable,
-                    viewport={"width": width, "height": height}, device_scale_factor=2.625 if mobile else 1,
-                    is_mobile=mobile, has_touch=mobile, color_scheme=scheme,  # type: ignore[arg-type]
-                    timezone_id="America/New_York")
-                try:
+                def open_context(name: str, width: int = width, height: int = height, scheme: str = scheme) -> tuple[BrowserContext, Page]:
+                    mobile = width < 600
+                    context: BrowserContext = pw.chromium.launch_persistent_context(
+                        str(work / f"profile-{name}"), headless=True, executable_path=args.browser_executable,
+                        viewport={"width": width, "height": height}, device_scale_factor=2.625 if mobile else 1,
+                        is_mobile=mobile, has_touch=mobile, color_scheme=scheme,  # type: ignore[arg-type]
+                        timezone_id="America/New_York")
                     browser_waits.hot_host_timeouts(context)
                     page = context.pages[0] if context.pages else context.new_page()
                     page.add_init_script(
@@ -577,7 +713,11 @@ def main() -> int:
                         " localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
                     if args.web_root is not None:
                         serve_page_from(page, args.web_root)
-                    report += Walk(page, server, label, args.screenshots).run()
+                    return context, page
+                context, page = open_context(label)
+                try:
+                    fresh = lambda leg, label=label, opener=open_context: opener(f"{label}-{leg}")  # noqa: E731
+                    report += Walk(page, server, label, args.screenshots, fresh).run()
                 finally:
                     context.close()
         except AssertionError:
