@@ -133,18 +133,8 @@ SHOWN_JS = """() => [...document.querySelectorAll('#discord-log > li[data-id]')]
 
 def walk_through(walk: Walk) -> None:
     page = walk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function(
-            "() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden",
-            timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.evaluate("() => document.getElementById('welcome-start').click()")
-            page.wait_for_function("() => document.getElementById('screen-welcome').hidden", timeout=5_000)
-    except Exception:
-        pass
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
+    page.wait_for_selector("#search-toggle", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     walk.until("() => document.querySelectorAll('#discord-log > li[data-id]').length === 7",
                "the channel did not open with its seven messages")
     # Fold read on: the run names its pin, on two distinct targets.

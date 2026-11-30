@@ -172,16 +172,7 @@ def pick_label(page: Page, selector: str, touch: bool) -> None:
 def sign_in(page: Page, keyboard: bool) -> None:
     if keyboard:
         page.evaluate(f"() => window.__iosKeyboard(window.innerHeight - {clear_walk.KEYBOARD_PX})")
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || "
-                               "!document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781)
-    page.wait_for_selector("#search-toggle", state="visible")
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     until(page, "() => [...document.querySelectorAll('#discord-log > li[data-ids]')]"
           f".reduce((n, li) => n + li.getAttribute('data-ids').split(' ').length, 0) === {place.PAGE_SIZE}",
           "the channel did not open on its newest page")

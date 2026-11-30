@@ -82,14 +82,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             page.add_init_script("localStorage.setItem('vibe-talk.token', %s);" % json.dumps(TOKEN))
             page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
             # `#1781`: a token-seeded first run meets the Welcome; dismiss it onto the Channel.
-            try:
-                page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                    page.click("#welcome-start")
-            except Exception:
-                pass
+            browser_waits.enter_main(page, browser_waits.SetupWatch(page))
             page.wait_for_function("() => !document.getElementById('screen-main').hidden",
-                                   timeout=15_000)
+                                   timeout=browser_waits.HANG_BACKSTOP_MS)
             page.click("#open-settings")
             page.wait_for_selector("#screen-settings", state="visible", timeout=10_000)
             page.evaluate("() => document.getElementById('fold-mark-read').click()")

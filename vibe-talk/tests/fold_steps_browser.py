@@ -550,20 +550,13 @@ def open_desk(browser: Browser, api: FakeApi, storage: dict[str, str]) -> tuple[
     browser_waits.hot_host_timeouts(page)
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(f"{ORIGIN}/", wait_until="load")
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.wait_for_selector("#view-switch", state="visible", timeout=int(STATE_S * 1000))
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
+    page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     # `#1781`: sign-in lands on the channel already.
-    page.wait_for_selector(f'#discord-log > li[data-id="{message_id(ROOT)}"]', timeout=int(STATE_S * 1000))
+    page.wait_for_selector(f'#discord-log > li[data-id="{message_id(ROOT)}"]', timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_function(
         f"() => document.querySelectorAll('#discord-log > li[data-collapsed]').length >= {POSTS}",
-        timeout=int(STATE_S * 1000))
+        timeout=browser_waits.HANG_BACKSTOP_MS)
     return page, errors
 
 

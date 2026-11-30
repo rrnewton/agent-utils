@@ -1794,19 +1794,11 @@ def main() -> int:
             # Sign in and open the channel once, then a real reload: the page comes back on the
             # channel by itself, and nothing on it is touched before the first key.
             page.goto(url, wait_until="load")
-            page.fill("#api-token", TOKEN)
-            page.click("#save-token")
-            try:
-                page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                    page.click("#welcome-start")
-            except Exception:
-                pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-            page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+            browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
             # `#1781`: sign-in lands on the channel already; no switch press opens it.
-            page.wait_for_selector(first_row, state="visible", timeout=10_000)
+            page.wait_for_selector(first_row, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             page.reload(wait_until="load")
-            page.wait_for_selector(first_row, state="visible", timeout=10_000)
+            page.wait_for_selector(first_row, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             page.evaluate(RECORD_KEYS_JS)
             loaded = walk.settled()
             check(loaded["screen"] == "main" and loaded["view"] == "discord",
@@ -1852,10 +1844,10 @@ def main() -> int:
             agent = str(page.evaluate("() => navigator.userAgent"))
             mac_cdp.send("Emulation.setUserAgentOverride", {"userAgent": agent, "platform": "MacIntel"})
             mac.goto(url, wait_until="load")
-            mac.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+            mac.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             if mac.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") != "false":
                 mac.click("#view-switch")
-            mac.wait_for_selector(first_row, state="visible", timeout=10_000)
+            mac.wait_for_selector(first_row, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             check(mac.evaluate("() => navigator.platform") == "MacIntel", "the Mac's platform was not emulated")
             mac.evaluate(RECORD_KEYS_JS)
             mac_walk = Walk(mac, mac_cdp, args.screenshots)
