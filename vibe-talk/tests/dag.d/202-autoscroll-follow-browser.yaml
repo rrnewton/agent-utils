@@ -1,0 +1,19 @@
+steps:
+  # `#2585 autoscroll-follow-walk-red` (`#1587 autoplay-follow-scroll`, owner request 097): under autoplay, as the read
+  # moves on to the next message the list follows so the row being read stands in the middle third of #scroll-area.
+  # The walk had no step and had been red since sign-in began landing on the Channel (#1781); it now gates.
+  - group: check
+    job: autoscroll-follow-browser
+    desc: autoplay read-aloud moving on to a later message keeps the row being read in the middle third of the list (the follow-scroll), against a fake local-voice API at 390x844 and 1280x800 in current Chromium (#1587, #2585)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/autoscroll_follow_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 20
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824

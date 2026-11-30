@@ -5,10 +5,17 @@ Owner UI request 097: autoplay proceeds to the next unread message but the
 screen did not follow the highlighted part. This walk serves the checked-out
 page with a fake local-voice API (the `local_read_aloud_browser.py` pattern),
 seeds ten tall messages, turns Autoplay on, starts a read of the first, and
-asserts — at 390x844 and at desktop size, condition waits only — that as the
-read advances the list scrolls so the row being read sits in the middle third
-of `#scroll-area`, and that a manual scroll does not get fought (the reading
-row is left where the reader put it until the read moves on).
+asserts, at 390x844 and at desktop size with condition waits only, that as
+autoplay moves on the list follows so the row being read is centred in the
+middle third of `#scroll-area`.
+
+`#2585`: what counts is where each follow comes to rest (a `scrollend` latch the
+walk injects), for the first three follows after autoplay starts (rows 501-503),
+and each must leave its row centred: a follow that scrolls to the wrong place
+fails, not only one that does not scroll. Do not tighten this to every follow.
+Near the list's foot the scroll clamps at its end and the reader strip and the
+status line ride up with the content, so even a working page leaves the last
+rows (508 and 509 on desktop, 509 on the phone) resting outside the band.
 
 `#1526`: the port measured is `#scroll-area` as laid out, which already ends
 at a docked Discuss panel's top edge.
@@ -44,8 +51,9 @@ TOKEN = "write-token-browser-autoscroll-check"
 CHANNEL = {"id": "1110000000000000001", "label": "lead team", "writable": True, "alias": None, "added": False}
 EPOCH = datetime(2026, 1, 5, 9, 0, tzinfo=timezone.utc)
 RATE = 24_000
-STATE_S = 30.0
 IDS = [str(500 + i) for i in range(10)]
+# `#2585`: how many follows after autoplay starts must each leave their row centred (rows 2-4 of the 10).
+FOLLOWS = 3
 MESSAGES = {mid: (f"Follow message {i + 1}. " + "This sentence keeps the row tall on a narrow screen. " * 6)
             for i, mid in enumerate(IDS)}
 
@@ -179,48 +187,76 @@ def check(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-BAND_JS = """() => {
-  const area = document.querySelector('#scroll-area');
-  const row = document.querySelector('#discord-log > li[data-reading="true"]');
-  if (!area || !row) return null;
-  const port = area.getBoundingClientRect();
-  const box = row.getBoundingClientRect();
-  const third = (port.bottom - port.top) / 3;
-  return { scrollTop: area.scrollTop, inBand: box.top >= port.top + third - 2 && box.bottom <= port.bottom - third + 2,
-           id: row.getAttribute('data-id') };
-}"""
+# `#2585`: what the follow left, recorded in the page each time a scroll of #scroll-area ends. It holds the row being
+# read and whether its centre stands in the band, the middle third of the port as the page's follow measures it (the
+# port's client box, its foot cut at the reader strip and the status line where they float over it, #1866). The page
+# centres a row that has left the band (followscroll.ts followDelta). A row taller than the band can never sit wholly
+# inside it, so "inside the band" is checked by the centre. A latch, not a window: the walk used to sample the
+# geometry while autoplay moved on in real time, and at load it sampled only rows mid-scroll or a row it could not hold.
+FOLLOW_CHECKS_JS = """(() => {
+  window.__followChecks = [];
+  document.addEventListener('scrollend', (event) => {
+    const area = document.getElementById('scroll-area');
+    if (event.target !== area) return;
+    const row = document.querySelector('#discord-log > li[data-reading="true"]');
+    if (!row) return;
+    const outer = area.getBoundingClientRect();
+    const top = outer.top + (area.clientTop || 0);
+    let bottom = top + area.clientHeight;
+    for (const id of ['read-steer', 'status-line']) {
+      const cover = document.getElementById(id);
+      if (!cover || cover.hidden) continue;
+      const box = cover.getBoundingClientRect();
+      if (box.height > 0 && box.top < bottom && box.bottom > top) bottom = Math.min(bottom, box.top);
+    }
+    const third = (bottom - top) / 3;
+    const box = row.getBoundingClientRect();
+    const centre = (box.top + box.bottom) / 2;
+    window.__followChecks.push({ id: row.getAttribute('data-id'), scrollTop: Math.round(area.scrollTop),
+                                 centred: centre >= top + third && centre <= bottom - third });
+  }, true);
+})();"""
 
 
 def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
+    page.add_init_script(FOLLOW_CHECKS_JS)
     page.goto(url, wait_until="load")
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-    page.click("#view-switch")
-    page.wait_for_selector(f'#discord-log > li[data-id="{IDS[-1]}"]', timeout=int(STATE_S * 1000))
+    # `#2585`: sign-in lands on the Channel (`#1781`). The view-switch press this walk made to reach it from the call
+    # view, before #1781, now went on to Documents, where the channel's rows are hidden: the walk had failed on a
+    # clean base since then, and ran in no gate. Every wait is a condition under the hang backstop (rule 346).
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
+    page.wait_for_selector(f'#discord-log > li[data-id="{IDS[-1]}"]', state="visible",
+                           timeout=browser_waits.HANG_BACKSTOP_MS)
     page.click("#read-aloud")
     viewport = page.viewport_size
     if viewport is not None and viewport["width"] < 600:
         page.tap(f'#discord-log > li[data-id="{IDS[0]}"] .body')
     else:
         page.click(f'#discord-log > li[data-id="{IDS[0]}"] .body')
-    page.wait_for_selector('#discord-log > li[data-reading="true"]', timeout=int(STATE_S * 1000))
+    page.wait_for_selector('#discord-log > li[data-reading="true"]', timeout=browser_waits.HANG_BACKSTOP_MS)
     page.click("#read-autoplay")
     check(page.get_attribute("#read-autoplay", "aria-pressed") == "true", "autoplay did not turn on")
-    # Condition wait: a later message is being read and stands in the middle third.
-    page.wait_for_function(
-        f"() => {{ const s = ({BAND_JS})(); return s && s.id !== '{IDS[0]}' && s.inBand && s.scrollTop > 0; }}",
-        timeout=int(STATE_S * 1000))
-    state = page.evaluate(BAND_JS)
-    check(state and state["inBand"], f"the reading row never stood in the middle third: {state}")
+    # Only what the follow leaves from here counts: a read's start brings its row in too (the start-follow, #1588;
+    # read-aloud starts on a row in view before the walk taps the first one), and this walk is about autoplay moving on.
+    page.evaluate("() => { window.__followChecks = []; }")
+    # Condition wait: autoplay has moved on FOLLOWS times and each time the list followed. Then each of those follows
+    # must have left its row centred, not merely scrolled: a follow that scrolls to the wrong place fails here. Only the
+    # first few: near the list's foot the scroll clamps and the covers ride up with the content, so even a working page
+    # cannot centre the last rows. A failure names the condition and lists what each scroll left.
+    later = f"(window.__followChecks || []).filter((c) => c.id !== '{IDS[0]}')"
+    try:
+        browser_waits.wait_until(
+            page, f"() => {later}.length >= {FOLLOWS}",
+            f"{name}: autoplay to move on {FOLLOWS} times and the list to follow each later message")
+    except AssertionError as error:
+        raise AssertionError(f"{error}; each scroll left: {page.evaluate('() => window.__followChecks')}") from None
+    follows = page.evaluate(f"() => {later}")[:FOLLOWS]
+    check(all(c["centred"] for c in follows),
+          f"{name}: a follow left the row it moved to outside the middle third; each follow left: {follows}")
     if screenshots:
         page.screenshot(path=str(screenshots / f"autoscroll-{name}.png"))
-    print(f"autoscroll follow ({name}): reading row {state['id']} in band at scrollTop {state['scrollTop']}")
+    print(f"autoscroll follow ({name}): rows {', '.join(c['id'] for c in follows)} each centred in the band, "
+          f"at scrollTop {', '.join(str(c['scrollTop']) for c in follows)}")
 
 
 def main() -> int:
