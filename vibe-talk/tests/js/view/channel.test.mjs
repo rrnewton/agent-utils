@@ -5612,6 +5612,48 @@ test("`#2545 scrollkeep-own-write-window`: the keeper's own write is never the r
   }
 });
 
+test("`#2506 right-thread-loses-place-on-left-scroll`: the reader's input on one list is not input on another; a list the keeper never watched has not moved", () => {
+  // Two columns are two lists. The filter place asks, for the column it puts back, whether the reader
+  // moved THAT list since its anchor was taken: a wheel on the left list during a search must not read
+  // as the reader moving the thread on the right, which the clear then left at its top.
+  const { keep, area, els, fakeArea, fire } = handKeeper();
+  const realNow = Date.now;
+  let now = realNow.call(Date);
+  Date.now = () => now;
+  try {
+    const sideListeners = {};
+    const side = fakeArea(sideListeners);
+    const fireSide = (type) => { for (const fn of sideListeners[type] || []) fn({ type, target: side }); };
+    // The keeper watches each list it works in: the right one inside `inColumn(side)` (its `el` then
+    // names the right list), then the left one again.
+    els["scroll-area"] = side;
+    keep.captureScroll();
+    els["scroll-area"] = area;
+    keep.captureScroll();
+    assert.ok((sideListeners.wheel || []).length > 0, "the keeper did not watch the right list once it worked there");
+    // The anchor's mark, as the filter place takes it: the page-wide stamp alone.
+    const mark = { inputAt: keep.inputStamp() };
+    now += 20;
+    fire("wheel");
+    assert.equal(keep.userMovedSince(mark), true, "the page-wide question no longer counts a wheel on the left list");
+    assert.equal(keep.userMovedSinceIn(null, mark), true, "with no list named, any list's input counts");
+    assert.equal(keep.userMovedSinceIn(area, mark), true, "a wheel on the left list did not move the left list");
+    assert.equal(keep.userMovedSinceIn(side, mark), false, "a wheel on the left list read as the reader moving the right one");
+    // A list the keeper never watched (never worked in) has no input of the reader's: it has not moved.
+    const unwatched = fakeArea({});
+    assert.equal(keep.userMovedSinceIn(unwatched, mark), false, "a list never watched read as moved by input on another");
+    // The reader's own hand on the right list is theirs there, and the left list's answer stands.
+    now += 20;
+    fireSide("wheel");
+    assert.equal(keep.userMovedSinceIn(side, mark), true, "a wheel on the right list did not move the right list");
+    const later = { inputAt: keep.inputStamp() };
+    assert.equal(keep.userMovedSinceIn(area, later), false, "a wheel on the right list read as the reader moving the left one");
+    assert.equal(keep.userMovedSinceIn(side, {}), false, "a mark with no stamp read as moved");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test("`#2545`: a touch drag, a scroll key and a press on the scrollbar are the reader's hand, a tap, a press on a row or a key typed in a field is not; a fling's momentum holds through a page write until its scroll settles, the write's own echo never does", () => {
   const { keep, area, rows, listeners, documentListeners, fire, settle } = handKeeper();
   const realNow = Date.now;

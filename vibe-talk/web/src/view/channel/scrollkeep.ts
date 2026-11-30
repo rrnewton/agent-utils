@@ -280,6 +280,10 @@ export interface ScrollKeeping {
   captureScroll(cause?: ScrollCause): ScrollMark;
   /** Whether the reader has scrolled or touched since `mark` was captured (`#1880`): holders outside this owner (the filter anchor's) ask it of their own capture instead of tracking input a second time. */
   userMovedSince(mark: ScrollMark): boolean;
+  /** `#2506`: whether the reader's own input moved the list `area` since `mark` was taken. A list the
+   * reader never gave input on (or one this owner never watched) has not moved; input on another list,
+   * the left one while the thread on the right is placed, does not count. */
+  userMovedSinceIn(area: Element | null, mark: { readonly inputAt?: number }): boolean;
   /** The reader-input stamp alone, cheaply (`#1894`): a `{ inputAt }` mark for `userMovedSince` without a capture's layout reads. */
   inputStamp(): number;
   /** Put the reader back where `captureScroll` found them. */
@@ -347,6 +351,10 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
 
   /** When the reader last scrolled or touched in the view, in `Date.now` terms. */
   let userInputAt = Number.NEGATIVE_INFINITY;
+  /** `#2506 right-thread-loses-place-on-left-scroll`: when the reader last gave input on each list, by its
+   * scroll area (`userInputAt` is any list's). Two columns are two lists: a wheel on the left one is not
+   * the reader moving the thread on the right. */
+  const listInputAt = new WeakMap<Element, number>();
   /** When the reader last wheeled or touched (`#2091`): unambiguous reader input,
    * never a scroll event the shrink's own height change caused. */
   let readerInputAt = Number.NEGATIVE_INFINITY;
@@ -736,7 +744,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
   function watchInput(area: HTMLElement): void {
     if (inputPort === area || typeof area.addEventListener !== "function") return;
     inputPort = area;
-    const stamp = () => { userInputAt = Date.now(); readerInputAt = userInputAt; };
+    const stamp = () => { userInputAt = Date.now(); readerInputAt = userInputAt; listInputAt.set(area, userInputAt); };
     // A hand already on the list keeps what it has scrolled (a drag's next move, a wheel's next notch).
     // A hand on this list itself is the reader's input at once; a scroll key from outside it is stamped
     // only by the scroll it causes here (`handUnstamped`).
@@ -792,7 +800,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
       if (readerHand && !echo) {
         handScrolled = true;
         quietFrames = 0;
-        if (handUnstamped) { handUnstamped = false; stamp(); } else userInputAt = Date.now();
+        if (handUnstamped) { handUnstamped = false; stamp(); } else { userInputAt = Date.now(); listInputAt.set(area, userInputAt); }
         clearFootRoom();
       }
     }, { passive: true });
@@ -801,6 +809,14 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
   /** Whether the reader has given input since `mark` was taken. */
   function userMovedSince(mark: ScrollMark): boolean {
     return mark.inputAt !== undefined && userInputAt > mark.inputAt;
+  }
+
+  function userMovedSinceIn(area: Element | null, mark: { readonly inputAt?: number }): boolean {
+    if (mark.inputAt === undefined) return false;
+    // No list named: any list's input counts, as `userMovedSince` has it.
+    if (!area) return userInputAt > mark.inputAt;
+    const at = listInputAt.get(area);
+    return at !== undefined && at > mark.inputAt;
   }
 
   /**
@@ -1569,6 +1585,6 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     return onScreen;
   }
 
-  return { visibleList, shownChannelList, scrollAnchor, preservingScroll, preservingScrollAt, preservingCollapse, preservingShrink, preservingShrinkAsync, shrinkSettling: () => shrinkActive, shrinkActSettled: () => shrinkActDoneGen === shrinkGen, holdingRows, toFoot, nudge, toPosition, wheelBy, glideTo, intoView, holdingReader, captureScroll, restoreScroll, followIfPinned, rowsOnScreen, userMovedSince, inputStamp: () => userInputAt, userChangeActive, beginUserChange: openUserHold, footRoom, holdsRoom, holdRowAt, clearTapRooms, headRoom,
+  return { visibleList, shownChannelList, scrollAnchor, preservingScroll, preservingScrollAt, preservingCollapse, preservingShrink, preservingShrinkAsync, shrinkSettling: () => shrinkActive, shrinkActSettled: () => shrinkActDoneGen === shrinkGen, holdingRows, toFoot, nudge, toPosition, wheelBy, glideTo, intoView, holdingReader, captureScroll, restoreScroll, followIfPinned, rowsOnScreen, userMovedSince, userMovedSinceIn, inputStamp: () => userInputAt, userChangeActive, beginUserChange: openUserHold, footRoom, holdsRoom, holdRowAt, clearTapRooms, headRoom,
     heldComposerTop: composerBefore, keepComposer: (area: HTMLElement, beforeTop: number) => keepComposerInView(area, beforeTop) };
 }

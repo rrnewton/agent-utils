@@ -64,8 +64,10 @@ directly on a shown held row. Then:
     the stretch to the next card is loaded: what the fill brings is judged by the label;
   * open-thread (two columns): a long thread whose root is older than every far hit is open on the right,
     read mid-thread; the seams still stand (the view's own oldest row decides what is far, not the
-    channel store's); a click chooses a far card on the left and the clear keeps it; every row of the
-    thread on screen mid-thread before the search stands where it stood after the clear;
+    channel store's); the reader scrolls the LEFT list among the far cards by their own wheel, then a click
+    chooses a far card there, and the clear keeps it; every row of the thread on screen mid-thread before
+    the search stands where it stood after the clear (`#2506`: the left list's wheel is not the reader
+    moving the thread on the right);
   * filterwalk (`#2557 filter-walk-past-far-cards`): grow a far hit under Mine, press the island's
     seam line twice, then Theirs, then Everyone: no plain older page is read while far cards stand,
     the list stays in time order, and every found message keeps a card or a row;
@@ -1243,8 +1245,7 @@ def press_escape(page: Page) -> None:
 
 def click_card(page: Page, touch: bool) -> None:
     """At a desk, the reader clicks a far card in the left list, which chooses it (the found message), without
-    scrolling the list: the thread on the right keeps the place the reader left it at (a scroll of the left
-    list during a search loses that place on main too: listed with the evidence)."""
+    scrolling the list."""
     spot = page.evaluate("""() => { const a = document.getElementById('scroll-area').getBoundingClientRect();
       const li = [...document.querySelectorAll('#discord-log > li[data-server-hit="card"]')].find((one) => {
         const r = one.getBoundingClientRect(); return r.top > a.top + 200 && r.bottom < a.bottom - 150; });
@@ -1256,6 +1257,15 @@ def click_card(page: Page, touch: bool) -> None:
     quiet(page)
     check(page.evaluate(SELECTED_JS) == spot[2], f"clicking far card {spot[2]} did not choose it ({page.evaluate(SELECTED_JS)})")
 
+
+
+def scroll_left_then_click(page: Page, touch: bool) -> None:
+    """`#2506 right-thread-loses-place-on-left-scroll`: with a thread open on the right, the reader scrolls the
+    LEFT list among the far cards by their own wheel (`to_middle`), then clicks a far card there. The thread on
+    the right must keep its place through the clear: a wheel on the left list is not the reader moving the
+    right one (the filter place asks each column about its own list, scrollkeep `userMovedSinceIn`)."""
+    to_middle(page, touch)
+    click_card(page, touch)
 
 def clear_on_card(page: Page, api: SearchIslandApi, label: str, two: bool, touch: bool,
                   clear: Callable[[Page], None] = press_escape, before_clear: Callable[[], object] | None = None,
@@ -1879,7 +1889,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         return None
 
                     target, moved, asked_after, side_pre = clear_on_card(page, api, label, two, touch, before_clear=before_clear,
-                                                                         reach=click_card if scene == "open-thread" else to_middle)
+                                                                         reach=scroll_left_then_click if scene == "open-thread" else to_middle)
                     after = int(page.evaluate(ROWS_JS))
                     check(after == held + 1, f"{label}: after the clear the list holds {after} rows, not {held} + the reader's island")
                     side_note = ""
@@ -1894,7 +1904,8 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         side_moved = max(abs(float(side_after[mid]) - float(top)) for mid, top in side_start.items())
                         check(rule_370(side_moved), f"{label}: the thread on the right moved {side_moved:.2f} px through the search and clear")
                         shown_during = len(side_pre) if isinstance(side_pre, dict) else 0
-                        side_note = (f"; the long thread open on the right (root older than the window), read mid-thread, stood within "
+                        side_note = (f"; the long thread open on the right (root older than the window), read mid-thread, through the "
+                                     f"reader's wheel on the left list and the clear, stood within "
                                      f"{side_moved:.2f} px ({len(side_start)} rows on screen; {shown_during} shown just before the clear)")
                     if scene == "note":
                         # R5: the clear shows the selection again (loaded, back in the list), so the sentence saying it

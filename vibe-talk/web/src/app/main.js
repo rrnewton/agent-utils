@@ -2281,7 +2281,10 @@ const filterPlaceOwner = createFilterPlace({
   holdRowAt: (area, row, delta) => scrollKeeping.holdRowAt(area, row, delta),
   clearTapRooms: () => scrollKeeping.clearTapRooms(),
   inputStamp: () => scrollKeeping.inputStamp(),
-  userMovedSince: (mark) => scrollKeeping.userMovedSince(/** @type {any} */ (mark)),
+  // `#2506 right-thread-loses-place-on-left-scroll`: the reader moved THIS column's list since the anchor was
+  // taken (`el` names the column worked on: the right one inside `inColumn(side)`), not any list: a wheel on
+  // the left list during a search left the thread on the right at its top when the search cleared.
+  userMovedSince: (mark) => scrollKeeping.userMovedSinceIn(el("scroll-area"), /** @type {any} */ (mark)),
   renderJumpNewest: () => renderJumpNewest(),
   guardQuietly: (fn) => guardQuietly(fn),
   setStatus: (text, options) => setStatus(text, options),
