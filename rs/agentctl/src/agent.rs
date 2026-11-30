@@ -3854,14 +3854,6 @@ pub fn status<A: AgentApi + ?Sized>(
     status_with_binding_mode(client, target, root, false)
 }
 
-pub(crate) fn status_managed<A: AgentApi + ?Sized>(
-    client: &A,
-    target: &Target,
-    root: &Path,
-) -> AgentResult<QueueStatus> {
-    status_with_binding_mode(client, target, root, true)
-}
-
 /// Repair phase/lane subdirectories a careless creator left group- or
 /// other-readable (0755) — the one safe repair (owned by the caller, not
 /// writable by others) — so a queue with such a subdirectory stays
@@ -3883,10 +3875,37 @@ fn status_with_binding_mode<A: AgentApi + ?Sized>(
     root: &Path,
     allow_legacy_workspace_binding: bool,
 ) -> AgentResult<QueueStatus> {
+    status_with_binding_mode_resolved(client, target, root, allow_legacy_workspace_binding, None)
+}
+
+/// The managed-binding status read with the caller's own resolve of `target`, for a
+/// probe that already resolved it (#2573 agentctl-list-fast): resolving
+/// twice per agent doubled the per-agent Herdr calls, and each resolve
+/// scans every live pane. The binding validation still runs here, before
+/// the pre-resolved pane info is used.
+pub(crate) fn status_managed_resolved<A: AgentApi + ?Sized>(
+    client: &A,
+    target: &Target,
+    root: &Path,
+    resolved: AgentPaneInfo,
+) -> AgentResult<QueueStatus> {
+    status_with_binding_mode_resolved(client, target, root, true, Some(resolved))
+}
+
+fn status_with_binding_mode_resolved<A: AgentApi + ?Sized>(
+    client: &A,
+    target: &Target,
+    root: &Path,
+    allow_legacy_workspace_binding: bool,
+    resolved: Option<AgentPaneInfo>,
+) -> AgentResult<QueueStatus> {
     repair_queue_subdirs(root);
     validate_existing_queue(root)?;
     validate_existing_binding(root, target, allow_legacy_workspace_binding)?;
-    let info = resolve_target(client, target)?;
+    let info = match resolved {
+        Some(info) => info,
+        None => resolve_target(client, target)?,
+    };
     let directories = QueueDirectories::new(root);
     // Surface why an unreadable composer holds its prompts: the recorded
     // `delivery_error` of each pending prompt that carries the kind.

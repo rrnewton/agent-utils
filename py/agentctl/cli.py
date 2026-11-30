@@ -299,6 +299,8 @@ def parser() -> argparse.ArgumentParser:
     list_command = command("list", "List every registered session, including unavailable and failed launches.", "agentctl list")
     list_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in each row's launch spec (default: flag names only, values elided)")
+    list_command.add_argument("--no-probe", action="store_true",
+        help="skip the live probe of every agent: print each agent's registry record only, with no Herdr call (record-only rows carry no live status fields)")
     command("capabilities", "Show the adapters and services available in this installation.", "agentctl capabilities")
     status_command = command("status", "Inspect saved identity, runtime state, and supported operations.", "agentctl status reviewer", named=True)
     status_command.add_argument("--show-argv", action="store_true",
@@ -792,7 +794,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "move":
             result = sessions.move_to_project_workspace(name)
         elif args.command == "list":
-            result = sessions.list(show_argv=args.show_argv)
+            result = sessions.list(show_argv=args.show_argv, no_probe=args.no_probe)
             print(json.dumps(result, indent=2, sort_keys=True))
             return 1 if any(row.get("record_error") is True for row in result) else 0
         elif args.command == "status":

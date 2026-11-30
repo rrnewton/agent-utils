@@ -320,6 +320,13 @@ artifacts. Reusing a name requires stopping its current session first. The tool
 refuses a changed or unverified owner rather than treating a matching directory
 or pane title as proof that it found the same agent.
 
+`agentctl list` probes every agent's live state in parallel (at most 8 at
+once); a probe that takes over 15 seconds reports that agent as `unknown` with
+a `probe_error` naming the timeout instead of delaying the whole listing.
+`agentctl list --no-probe` skips the live probe entirely and prints each
+agent's registry record only, with no Herdr call; those record-only rows
+carry no live status fields.
+
 ### Registry layout
 
 The registry keeps its few fixed files at the top and gives every collection

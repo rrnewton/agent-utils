@@ -1542,6 +1542,26 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         direct_children(&nodes, &registry, agent, false).len()
     }
 
+    /// Every agent's direct-children count from ONE control view, for a
+    /// fleet listing (#2573 agentctl-list-fast): the per-agent
+    /// [`Self::children_count`] re-read every record per agent, which made
+    /// `list` quadratic in the registry size. An unreadable registry
+    /// answers no counts, exactly as the per-agent call answers 0.
+    pub(crate) fn children_counts(&self) -> BTreeMap<String, usize> {
+        let Ok((nodes, _, registry)) = self.control_view() else {
+            return BTreeMap::new();
+        };
+        nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.name.clone(),
+                    direct_children(&nodes, &registry, &node.name, false).len(),
+                )
+            })
+            .collect()
+    }
+
     /// The skip-level header value for a send from registered agent `sender`
     /// to `target` (#1904), computed from the current records; `None` when
     /// the send is direct, peer or unrelated, or either name is unknown.

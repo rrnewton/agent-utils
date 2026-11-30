@@ -2943,15 +2943,22 @@ def _send(
 def status(
     client: HerdrClient, target: Target, root: str, *,
     allow_legacy_workspace_binding: bool = False,
+    resolved: AgentPaneInfo | None = None,
 ) -> dict[str, object]:
-    """Read validated live-agent and queue state without creating or changing queue files."""
+    """Read validated live-agent and queue state without creating or changing queue files.
+
+    `resolved` is the caller's own resolve of `target`, for a probe that
+    already resolved it (#2573 agentctl-list-fast): resolving twice per
+    agent doubled the per-agent Herdr calls. The binding validation
+    still runs here, before the pre-resolved pane info is used.
+    """
 
     _validate_existing_queue(root)
     _validate_existing_binding(
         root, target,
         allow_legacy_workspace_binding=allow_legacy_workspace_binding,
     )
-    info = resolve_target(client, target)
+    info = resolved if resolved is not None else resolve_target(client, target)
     inbox, inflight, _processed, failed = _dirs(root)
 
     def identifiers(path: str) -> list[str]:

@@ -78,6 +78,21 @@ from agentctl.submission import (
 )
 
 _T = TypeVar("_T")
+
+# How many agents one `list` probes at once, and how long one probe may
+# run before its row reports the timeout (#2573 agentctl-list-fast; the
+# Rust edition uses the same bounds and builds the same timeout string).
+LIST_PROBE_WORKERS = 8
+LIST_PROBE_TIMEOUT = 15.0
+
+
+def probe_timeout_message(timeout: float) -> str:
+    """The `probe_error` of a `list` row whose probe passed its deadline."""
+    if timeout >= 1:
+        return f"probe timed out after {int(timeout)}s"
+    return f"probe timed out after {round(timeout * 1000)}ms"
+
+
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
 _JOURNAL_ID = re.compile(r"[0-9a-f]{32}\Z")
 #: Earlier names one record keeps; rename refuses rather than exceed it.
@@ -4904,10 +4919,15 @@ class ManagedAgents:
         except Exception:
             return None
 
-    def status(self, name: str, *, show_argv: bool = False) -> dict[str, object]:
+    def status(self, name: str, *, show_argv: bool = False,
+               children: int | None = None,
+               deadline: float | None = None,
+               timeout: float = LIST_PROBE_TIMEOUT) -> dict[str, object]:
         """Report live state or a visible probe error, preserving every durable record."""
         record = self._load(name)
-        result = self._status_record(record, show_argv=show_argv)
+        result = self._status_record(
+            record, show_argv=show_argv, children=children,
+            deadline=deadline, timeout=timeout)
         # Name a terminal another registry also records (#1683): two registries
         # driving one pane is easy to miss from either side.
         shared_terminals = self._shared_terminal_findings([record])
@@ -5202,15 +5222,52 @@ class ManagedAgents:
                 count += 1
         return count
 
-    def _status_record(self, record: AgentRecord, *, show_argv: bool = False) -> dict[str, object]:
-        """Probe one pinned record without resolving its name a second time."""
+    def _children_counts(self) -> dict[str, int]:
+        """Every agent's direct-children count from one registry pass
+        (#2573 agentctl-list-fast): `_children_count` per agent re-read
+        every record per agent, which made `list` quadratic."""
+        registry = os.path.realpath(self.registry)
+        documents: dict[str, dict[str, object]] = {}
+        for other in self._registered_names():
+            try:
+                document = json.loads(
+                    (self._directory(other) / "agent.json").read_text())
+            except Exception:
+                continue
+            if isinstance(document, dict):
+                documents[other] = document
+        counts: dict[str, int] = {}
+        for name, target_document in documents.items():
+            tokens = {str(target_document.get("token") or "")}
+            former_tokens = target_document.get("former_tokens")
+            if isinstance(former_tokens, list):
+                tokens.update(str(token) for token in former_tokens)
+            count = 0
+            for other, document in documents.items():
+                if other == name:
+                    continue
+                edge = document.get("managed_by")
+                if not isinstance(edge, dict):
+                    continue
+                if os.path.realpath(str(edge.get("registry") or "")) != registry:
+                    continue
+                if str(edge.get("token") or "") in tokens:
+                    count += 1
+            counts[name] = count
+        return counts
+
+    def _record_row(self, record: AgentRecord, *, show_argv: bool = False,
+                    children: int | None = None) -> dict[str, object]:
+        """A `list` row's fields that need no live check: the record, its
+        edges, queue and goal (the Rust edition's `record_row`)."""
         name = record.name
         result: dict[str, object] = record.to_document()
         if not show_argv:
             # Human-facing rows never carry launch values (#1937); the
             # persisted record and revive replay keep the exact vector.
             result = launch_spec.redact_document(result)
-        result["children_count"] = self._children_count(name)
+        result["children_count"] = (
+            self._children_count(name) if children is None else children)
         result["launch_env_keys"] = self._launch_env_keys(record)
         result["queue"] = self._queue(name)
         result["output"] = str(self._directory(name) / "output.json")
@@ -5257,6 +5314,20 @@ class ManagedAgents:
             else "none" if not record.masked_paths else "record"
         )
         result["masked_paths_override"] = record.masked_paths_override
+        return result
+
+    def _status_record(self, record: AgentRecord, *, show_argv: bool = False,
+                       children: int | None = None,
+                       deadline: float | None = None,
+                       timeout: float = LIST_PROBE_TIMEOUT) -> dict[str, object]:
+        """Probe one pinned record without resolving its name a second time.
+
+        Under a fleet listing (`deadline` set, #2573), the deadline is
+        checked between the probe's Herdr stages and the resolve is
+        reused instead of resolved again inside the status read.
+        """
+        name = record.name
+        result = self._record_row(record, show_argv=show_argv, children=children)
         try:
             destination = self._pending_move_destination(record)
             if destination is not None:
@@ -5273,10 +5344,14 @@ class ManagedAgents:
                 HerdrClient,
                 _WorkspaceClient(self.client, record, check_prompt=False),
             )
-            agent.resolve_target(client, self._target(record))
+            if deadline is not None and time.monotonic() >= deadline:
+                raise HerdrRunError(probe_timeout_message(timeout))
+            resolved = agent.resolve_target(client, self._target(record))
+            if deadline is not None and time.monotonic() >= deadline:
+                raise HerdrRunError(probe_timeout_message(timeout))
             result.update(agent.status(
                 client, self._target(record), self._queue(name),
-                allow_legacy_workspace_binding=True,
+                allow_legacy_workspace_binding=True, resolved=resolved,
             ))
             if result.get("herdr_agent_status") not in (None, result.get("agent_status")):
                 result["status_disagreement"] = True
@@ -5306,34 +5381,105 @@ class ManagedAgents:
                     "--new-conversation (add --deliver-pending or --cancel-pending if prompts wait)"),
         }
 
-    def list(self, *, show_argv: bool = False) -> list[dict[str, object]]:
-        """List each row independently; one malformed row cannot hide the fleet."""
+    def list(self, *, show_argv: bool = False, no_probe: bool = False,
+             workers: int = LIST_PROBE_WORKERS,
+             timeout: float = LIST_PROBE_TIMEOUT) -> list[dict[str, object]]:
+        """List each row independently; one malformed row cannot hide the fleet.
+
+        Live probes run on `workers` threads, each bounded by `timeout`
+        (#2573 agentctl-list-fast); before this they ran one agent at a
+        time, so a registry of ~175 agents took ~150 s. A probe that
+        passes its deadline is reported as its record row with
+        `agent_status: "unknown"` and a `probe_error` naming the timeout,
+        never as a hang: the probe holds no lifecycle lock (it only reads
+        panes and queue files), and every Herdr call it makes is a
+        subprocess the client itself bounds. With `no_probe`, every row
+        is its record row only and no Herdr call is made.
+        """
         if not self.registry.exists():
             return []
         agent._validate_private_directory(str(self.registry), "agent registry")
-        rows: list[dict[str, object]] = []
         # A directory under agents/ with no record (restore's old report
         # directory, #1359) is not an agent and is skipped; a record that
         # exists but cannot be read still gets its own error row below.
-        for other_name in self._registered_names():
-            if not registry_layout.record_directories(self.registry, other_name):
-                continue
+        names = [
+            other_name for other_name in self._registered_names()
+            if registry_layout.record_directories(self.registry, other_name)
+        ]
+        counts = self._children_counts()
+        if no_probe:
+            rows: list[dict[str, object]] = []
+            for other_name in names:
+                try:
+                    row = self._record_row(
+                        self._load(other_name), show_argv=show_argv,
+                        children=counts.get(other_name, 0))
+                except HerdrRunError as exc:
+                    row = {
+                        "name": other_name,
+                        "agent_status": "unknown",
+                        "probe_error": str(exc),
+                        "record_error": True,
+                        "children_count": counts.get(other_name, 0),
+                    }
+                rows.append(row)
+            return rows
+
+        def probe(other_name: str) -> dict[str, object]:
+            deadline = time.monotonic() + timeout
             try:
-                row = self.status(other_name, show_argv=show_argv)
+                row = self.status(
+                    other_name, show_argv=show_argv,
+                    children=counts.get(other_name, 0),
+                    deadline=deadline, timeout=timeout)
                 # The missing-session flag belongs to a single status,
                 # not to fleet rows (the Rust list omits it too) (#948).
                 row.pop("native_session_missing", None)
-                rows.append(row)
+                return row
             except HerdrRunError as exc:
-                rows.append({
+                return {
                     "name": other_name,
                     "agent_status": "unknown",
                     "probe_error": str(exc),
                     "record_error": True,
                     # As the Rust list adds to every row (#1904).
-                    "children_count": self._children_count(other_name),
-                })
-        return rows
+                    "children_count": counts.get(other_name, 0),
+                }
+
+        from concurrent.futures import ThreadPoolExecutor
+        executor = ThreadPoolExecutor(max_workers=max(1, workers))
+        try:
+            futures = {name: executor.submit(probe, name) for name in names}
+            rows = []
+            for other_name in names:
+                try:
+                    rows.append(futures[other_name].result(timeout=timeout))
+                except TimeoutError:
+                    rows.append(self._list_timeout_row(
+                        other_name, counts, show_argv, timeout))
+            return rows
+        finally:
+            # A timed-out probe keeps running only until its current
+            # Herdr subprocess call returns; it holds no lock, so not
+            # joining it here leaves nothing behind.
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def _list_timeout_row(self, name: str, counts: dict[str, int],
+                          show_argv: bool, timeout: float) -> dict[str, object]:
+        """The `list` row of an agent whose probe passed its deadline:
+        the record row (or the bare unknown row when the record cannot
+        be read), marked unknown with the timeout named."""
+        message = probe_timeout_message(timeout)
+        try:
+            row = self._record_row(
+                self._load(name), show_argv=show_argv,
+                children=counts.get(name, 0))
+        except HerdrRunError:
+            row = {"name": name, "agent_status": "unknown",
+                   "children_count": counts.get(name, 0)}
+        row["agent_status"] = "unknown"
+        row["probe_error"] = message
+        return row
 
     def _auto_repin_resumed(self, name: str) -> None:
         """Re-pin a hand-restarted harness without an operator (R1b): only when

@@ -75,6 +75,25 @@ const MAX_AGENT_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 /// Visible rows read to find a running turn and the input queued behind it.
 const TURN_SCREEN_LINES: usize = 200;
+/// How many agents one `list` probes at once (#2573 agentctl-list-fast):
+/// the same cap the watcher's pass uses, so a loaded Herdr never faces
+/// more concurrent probe subprocesses from a listing than from a watch.
+pub(crate) const LIST_PROBE_WORKERS: usize = 8;
+/// How long one agent's `list` probe may run before its row reports the
+/// timeout instead of its answer (#2573 agentctl-list-fast): generous
+/// next to the ~1 s a healthy probe takes, far below the fleet-scan
+/// bounds a slow probe used to blow through one agent at a time.
+pub(crate) const LIST_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The `probe_error` of a `list` row whose probe passed its deadline.
+/// The Python edition builds the same string.
+pub(crate) fn probe_timeout_message(timeout: Duration) -> String {
+    if timeout >= Duration::from_secs(1) {
+        format!("probe timed out after {}s", timeout.as_secs())
+    } else {
+        format!("probe timed out after {}ms", timeout.as_millis())
+    }
+}
 /// How long an interrupted turn is given to stop, and a submitted input box to empty.
 const INTERRUPT_SETTLE: Duration = Duration::from_secs(30);
 /// The longest [`ManagedAgents::send_once_with_runtime`] waits for a queue's delivery lock to take
@@ -13461,6 +13480,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         record: &AgentRecord,
         fleet: &mut cloud::FleetCache,
         show_argv: bool,
+        deadline: Option<(Instant, Duration)>,
+        children: Option<usize>,
     ) -> Result<Value> {
         if record.is_cloud() {
             let result = self.cloud_status_record(record, fleet)?;
@@ -13470,7 +13491,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 launch_spec::redact_document(&result)
             })
         } else {
-            self.status_record_showing(record, show_argv)
+            self.status_record_showing_bounded(record, show_argv, deadline, children)
         }
     }
 
@@ -13819,10 +13840,27 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     }
 
     fn status_record_showing(&self, record: &AgentRecord, show_argv: bool) -> Result<Value> {
+        self.status_record_showing_bounded(record, show_argv, None, None)
+    }
+
+    /// [`Self::status_record_showing`] under a fleet listing's bounds
+    /// (#2573 agentctl-list-fast): `deadline` bounds the live probe, and
+    /// `children` is the count from the pass's one control view instead
+    /// of a per-agent registry re-read.
+    fn status_record_showing_bounded(
+        &self,
+        record: &AgentRecord,
+        show_argv: bool,
+        deadline: Option<(Instant, Duration)>,
+        children: Option<usize>,
+    ) -> Result<Value> {
         // Every status-shaped row carries children_count (#1904), so the
         // editions agree on start/adopt/status/list outputs alike.
-        let mut result = self.status_record_viewing_showing(record, true, show_argv)?;
-        result["children_count"] = json!(self.children_count(&record.name));
+        let mut result = self.status_record_viewing_showing(record, true, show_argv, deadline)?;
+        result["children_count"] = json!(match children {
+            Some(count) => count,
+            None => self.children_count(&record.name),
+        });
         Ok(result)
     }
 
@@ -13904,7 +13942,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// [`Self::status_record`], with the running-turn view (a screen read of its own) only when
     /// `turn` is set.
     fn status_record_viewing(&self, record: &AgentRecord, turn: bool) -> Result<Value> {
-        self.status_record_viewing_showing(record, turn, false)
+        self.status_record_viewing_showing(record, turn, false, None)
     }
 
     fn status_record_viewing_showing(
@@ -13912,6 +13950,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         record: &AgentRecord,
         turn: bool,
         show_argv: bool,
+        deadline: Option<(Instant, Duration)>,
     ) -> Result<Value> {
         if record.is_cloud() {
             let result = self.cloud_status_record(record, &mut cloud::FleetCache::new())?;
@@ -13958,9 +13997,29 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             expected_workspace: None,
             readback: None,
         };
+        // A fleet listing bounds each probe (#2573 agentctl-list-fast):
+        // the deadline is checked between the probe's Herdr stages, and
+        // the resolve is reused instead of resolved again inside the
+        // status read. A single caller's probe (deadline `None`) is
+        // unbounded and unchanged.
+        let expired = |deadline: Option<(Instant, Duration)>| {
+            deadline.is_some_and(|(at, _)| Instant::now() >= at)
+        };
+        let timeout_error = |deadline: Option<(Instant, Duration)>| {
+            fail(probe_timeout_message(
+                deadline.map_or(LIST_PROBE_TIMEOUT, |(_, timeout)| timeout),
+            ))
+        };
         let probe = self.target(record).and_then(|target| {
-            agent::resolve_target(&client, &target)
-                .and_then(|_| agent::status_managed(&client, &target, &self.queue(agent_name)?))
+            if expired(deadline) {
+                return Err(timeout_error(deadline));
+            }
+            agent::resolve_target(&client, &target).and_then(|info| {
+                if expired(deadline) {
+                    return Err(timeout_error(deadline));
+                }
+                agent::status_managed_resolved(&client, &target, &self.queue(agent_name)?, info)
+            })
         });
         match probe {
             Ok(status) => {
@@ -13989,7 +14048,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 {
                     result["blank_working"] = blank_working;
                 }
-                if let Some(view) = turn.then(|| self.turn_view(record, &pane)).flatten() {
+                if let Some(view) = (turn && !expired(deadline))
+                    .then(|| self.turn_view(record, &pane))
+                    .flatten()
+                {
                     result["turn"] = view;
                 }
             }
@@ -14152,26 +14214,134 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// [`Self::list`], optionally with full launch argument values (#1937).
     pub fn list_showing(&self, show_argv: bool) -> Result<Vec<Value>> {
-        // One non-attaching agentcloud listing serves every cloud agent in this pass.
-        let mut fleet = cloud::FleetCache::new();
+        self.list_probed(show_argv, false)
+    }
+
+    /// [`Self::list_showing`] with no live probe (#2573 agentctl-list-fast):
+    /// every row is its record row only, and no Herdr call is made.
+    pub fn list_showing_no_probe(&self, show_argv: bool) -> Result<Vec<Value>> {
+        self.list_probed(show_argv, true)
+    }
+
+    /// The fleet listing behind `list`: live probes run on
+    /// [`LIST_PROBE_WORKERS`] workers, each bounded by
+    /// [`LIST_PROBE_TIMEOUT`] (#2573 agentctl-list-fast). Before this the
+    /// probes ran one agent at a time, so a registry of ~175 agents took
+    /// ~150 s and timed out fleet scans. A probe that passes its deadline
+    /// -- checked between its Herdr stages, and again when it returns --
+    /// is reported as its record row with `agent_status: "unknown"` and a
+    /// `probe_error` naming the timeout, never as a hang: the probe holds
+    /// no lifecycle lock (it only reads panes and queue files), and every
+    /// Herdr call it makes is a subprocess the client itself bounds and
+    /// kills (30 s control timeout), so a discarded late result leaves
+    /// nothing behind. Children counts come from one control view for the
+    /// whole pass, not one registry re-read per agent.
+    fn list_probed(&self, show_argv: bool, no_probe: bool) -> Result<Vec<Value>> {
+        self.list_bounded(show_argv, no_probe, LIST_PROBE_WORKERS, LIST_PROBE_TIMEOUT)
+    }
+
+    /// [`Self::list_probed`] with the bounds named, so tests drive the
+    /// deadline and the worker cap directly.
+    pub(crate) fn list_bounded(
+        &self,
+        show_argv: bool,
+        no_probe: bool,
+        workers: usize,
+        timeout: Duration,
+    ) -> Result<Vec<Value>> {
+        let names = self.listed_names()?;
+        let counts = self.children_counts();
+        if no_probe {
+            return Ok(names
+                .iter()
+                .map(|name| {
+                    let mut row = self
+                        .load(name)
+                        .and_then(|record| self.record_row_showing(&record, show_argv))
+                        .unwrap_or_else(|error| Self::record_error_row(name, &error));
+                    row["children_count"] = json!(counts.get(name).copied().unwrap_or(0));
+                    row
+                })
+                .collect());
+        }
         // Each row stands alone: a record this build cannot read is reported as its own error row
         // instead of hiding every other agent in the registry.
-        Ok(self
-            .listed_names()?
-            .iter()
-            .map(|name| {
-                let mut row = self
-                    .load(name)
-                    .and_then(|record| {
-                        self.status_record_listed_showing(&record, &mut fleet, show_argv)
-                    })
-                    .unwrap_or_else(|error| Self::record_error_row(name, &error));
-                // Direct children in this registry (#1904), beside the
-                // managed_by edge each row already carries.
-                row["children_count"] = json!(self.children_count(name));
-                row
+        let slots: Vec<Mutex<Option<Value>>> = names.iter().map(|_| Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers.clamp(1, names.len().max(1)) {
+                scope.spawn(|| {
+                    // One non-attaching agentcloud listing serves every
+                    // cloud agent this worker probes in this pass.
+                    let mut fleet = cloud::FleetCache::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(name) = names.get(index) else {
+                            break;
+                        };
+                        let started = Instant::now();
+                        let deadline = started + timeout;
+                        let mut row = self
+                            .load(name)
+                            .and_then(|record| {
+                                self.status_record_listed_showing(
+                                    &record,
+                                    &mut fleet,
+                                    show_argv,
+                                    Some((deadline, timeout)),
+                                    counts.get(name).copied(),
+                                )
+                            })
+                            .unwrap_or_else(|error| Self::record_error_row(name, &error));
+                        // A probe that returned only after its deadline
+                        // reports the timeout, not its late answer.
+                        if started.elapsed() > timeout
+                            && row.get("record_error").is_none()
+                            && row["probe_error"].is_null()
+                        {
+                            row = self.list_timeout_row(name, &counts, timeout);
+                        }
+                        if row.get("children_count").is_none() {
+                            row["children_count"] = json!(counts.get(name).copied().unwrap_or(0));
+                        }
+                        *slots[index].lock().expect("list row lock poisoned") = Some(row);
+                    }
+                });
+            }
+        });
+        Ok(slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .expect("list row lock poisoned")
+                    .expect("every listed agent was probed")
             })
             .collect())
+    }
+
+    /// The `list` row of an agent whose probe passed its deadline: the
+    /// record row (or the record error row when the record cannot be
+    /// read), marked unknown with the timeout named.
+    fn list_timeout_row(
+        &self,
+        name: &str,
+        counts: &BTreeMap<String, usize>,
+        timeout: Duration,
+    ) -> Value {
+        let message = probe_timeout_message(timeout);
+        let mut row = self
+            .load(name)
+            .and_then(|record| self.record_row_showing(&record, false))
+            .unwrap_or_else(|_| {
+                json!({
+                    "name": name,
+                    "agent_status": "unknown",
+                })
+            });
+        row["agent_status"] = json!("unknown");
+        row["probe_error"] = json!(message);
+        row["children_count"] = json!(counts.get(name).copied().unwrap_or(0));
+        row
     }
 
     /// Every registered agent's `list` row with no live check, for `agentctl watch-agents` (#571
@@ -18880,6 +19050,9 @@ pub(crate) mod tests {
                     closed: Mutex::new(Vec::new()),
                     focused: Mutex::new(Vec::new()),
                     fail_panes: AtomicBool::new(false),
+                    probe_gate_armed: AtomicBool::new(false),
+                    probe_gate_target: AtomicU64::new(0),
+                    probe_gate: Arc::new((Mutex::new(ProbeGate::default()), std::sync::Condvar::new())),
                     fail_pane_info_once: Arc::new(AtomicBool::new(false)),
                     add_sibling_on_read: AtomicBool::new(false),
                     require_start_lock: AtomicBool::new(false),
@@ -19336,6 +19509,17 @@ pub(crate) mod tests {
             let _ = fs::remove_dir_all(&self.root);
         }
     }
+    /// State of [`Fake`]'s probe gate: how many gated `pane_info` calls
+    /// are in flight, the most seen at once, and whether the test has
+    /// released them.
+    #[derive(Default)]
+    pub(crate) struct ProbeGate {
+        pub(crate) in_flight: usize,
+        pub(crate) entered: usize,
+        pub(crate) max_in_flight: usize,
+        pub(crate) released: bool,
+    }
+
     pub(crate) struct Fake {
         root: PathBuf,
         panes: Mutex<Vec<Pane>>,
@@ -19362,6 +19546,13 @@ pub(crate) mod tests {
         focused: Mutex<Vec<String>>,
         /// Whether every `panes` and `pane_info` call fails.
         pub(crate) fail_panes: AtomicBool,
+        /// Probe gate for the fleet-listing tests (#2573): while armed, a
+        /// `pane_info` call waits until `probe_gate_target` probes are in
+        /// flight at once or the gate is released, so a test proves probes
+        /// overlap by condition, never by duration.
+        pub(crate) probe_gate_armed: AtomicBool,
+        pub(crate) probe_gate_target: AtomicU64,
+        pub(crate) probe_gate: Arc<(Mutex<ProbeGate>, std::sync::Condvar)>,
         /// Whether the next `pane_info` call fails, which clears it. An `Arc`, so a stand-in for
         /// Herdr's server can set it from its own thread.
         pub(crate) fail_pane_info_once: Arc<AtomicBool>,
@@ -19739,6 +19930,29 @@ pub(crate) mod tests {
         }
         fn pane_info(&self, pane: &str) -> AdapterResult<AgentPaneInfo> {
             self.pane_info_calls.fetch_add(1, Ordering::Relaxed);
+            if self.probe_gate_armed.load(Ordering::SeqCst) {
+                // Wait until enough probes are in flight at once (the
+                // condition the listing tests assert) or the test
+                // releases the gate. The timed wait is only a safety
+                // release so a serial caller fails its assertion instead
+                // of hanging; no assertion reads a duration.
+                let (lock, released) = &*self.probe_gate;
+                let mut gate = lock.lock().unwrap();
+                gate.in_flight += 1;
+                gate.entered += 1;
+                gate.max_in_flight = gate.max_in_flight.max(gate.in_flight);
+                released.notify_all();
+                while !gate.released
+                    && (gate.entered as u64) < self.probe_gate_target.load(Ordering::SeqCst)
+                {
+                    let (waited, _) = released
+                        .wait_timeout(gate, Duration::from_secs(10))
+                        .unwrap();
+                    gate = waited;
+                }
+                gate.in_flight -= 1;
+                released.notify_all();
+            }
             if self.herdr_closed.lock().unwrap().contains(pane) {
                 return Err(AdapterError::unavailable(format!(
                     r#"pane get: {{"error": {{"code": "pane_not_found", "message": "pane {pane} not found"}}}}"#
@@ -25127,6 +25341,165 @@ fi
         let rows = fixture.manager().watch_rows().unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["name"], "foreign");
+    }
+
+    /// Adopt one codex agent per name on its own pane, for the fleet
+    /// listing tests.
+    fn adopt_fleet(fixture: &Fixture, names: &[&str]) {
+        fixture.client.started.store(true, Ordering::Relaxed);
+        for (index, name) in names.iter().enumerate() {
+            let pane = format!("fleet-{index}");
+            fixture
+                .client
+                .panes
+                .lock()
+                .unwrap()
+                .push(Fake::pane(&pane));
+            // Each pane resumes its own session, as real panes do;
+            // without this every pane reports the fake's default
+            // session and a resolve finds the fleet ambiguous.
+            fixture.client.launches.lock().unwrap().insert(
+                pane.clone(),
+                (
+                    "codex".to_owned(),
+                    vec![
+                        "--session-id".to_owned(),
+                        format!("fleet-thread-{index}"),
+                    ],
+                ),
+            );
+            let mut options = fixture.adopt_options();
+            options.pane_id = pane;
+            fixture.manager().adopt(name, options).unwrap();
+        }
+    }
+
+    #[test]
+    fn list_probes_agents_in_parallel() {
+        // #2573: probes overlap up to the worker cap. The fake's gate
+        // holds every probe until three are in flight at once; a serial
+        // listing never reaches three and fails the count below.
+        let fixture = Fixture::new();
+        adopt_fleet(&fixture, &["fleet-a", "fleet-b", "fleet-c", "fleet-d"]);
+        fixture
+            .client
+            .probe_gate_target
+            .store(3, Ordering::SeqCst);
+        fixture
+            .client
+            .probe_gate_armed
+            .store(true, Ordering::SeqCst);
+        let rows = fixture.manager().list().unwrap();
+        fixture
+            .client
+            .probe_gate_armed
+            .store(false, Ordering::SeqCst);
+        {
+            let (lock, _) = &*fixture.client.probe_gate;
+            let mut gate = lock.lock().unwrap();
+            gate.released = true;
+            assert!(
+                gate.max_in_flight >= 3,
+                "probes overlapped {} at once",
+                gate.max_in_flight
+            );
+        }
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows
+            .iter()
+            .all(|row| row["probe_error"].is_null()), "{rows:?}");
+    }
+
+    #[test]
+    fn list_reports_a_probe_past_its_deadline_as_timed_out() {
+        // #2573: with the deadline already passed, the probe makes no
+        // Herdr call and its row names the timeout instead of hanging.
+        let fixture = Fixture::new();
+        fixture.adopt();
+        let before = fixture.client.pane_info_calls.load(Ordering::Relaxed);
+        let rows = fixture
+            .manager()
+            .list_bounded(false, false, 2, Duration::ZERO)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["agent_status"], "unknown");
+        assert_eq!(rows[0]["probe_error"], "probe timed out after 0ms");
+        assert_eq!(
+            fixture.client.pane_info_calls.load(Ordering::Relaxed),
+            before,
+            "a probe past its deadline called Herdr"
+        );
+    }
+
+    #[test]
+    fn list_no_probe_reads_the_registry_only() {
+        // #2573: the fast path makes no Herdr call and carries the
+        // record fields without live status fields.
+        let fixture = Fixture::new();
+        fixture.adopt();
+        let panes_before = fixture.client.panes_calls.load(Ordering::Relaxed);
+        let infos_before = fixture.client.pane_info_calls.load(Ordering::Relaxed);
+        let rows = fixture.manager().list_showing_no_probe(false).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["name"], "foreign");
+        assert_eq!(rows[0]["children_count"], 0);
+        assert!(rows[0].get("lifecycle").is_some(), "{rows:?}");
+        assert!(rows[0].get("agent_status").is_none(), "{rows:?}");
+        assert_eq!(
+            fixture.client.panes_calls.load(Ordering::Relaxed),
+            panes_before,
+            "the fast path listed panes"
+        );
+        assert_eq!(
+            fixture.client.pane_info_calls.load(Ordering::Relaxed),
+            infos_before,
+            "the fast path probed a pane"
+        );
+    }
+
+    #[test]
+    fn list_children_counts_match_the_per_agent_counts() {
+        // #2573: the listing's one-pass counts must equal the per-agent
+        // count every status row used before, edges included.
+        let fixture = Fixture::new();
+        adopt_fleet(&fixture, &["fleet-a", "fleet-b", "fleet-c"]);
+        let manager = fixture.manager();
+        manager
+            .manage("fleet-b", ManageAction::By("fleet-a".to_owned()))
+            .unwrap();
+        manager
+            .manage("fleet-c", ManageAction::By("fleet-a".to_owned()))
+            .unwrap();
+        let counts = manager.children_counts();
+        for name in ["fleet-a", "fleet-b", "fleet-c"] {
+            assert_eq!(
+                counts.get(name).copied().unwrap_or(0),
+                manager.children_count(name),
+                "{name}"
+            );
+        }
+        assert_eq!(counts["fleet-a"], 2);
+        let rows = manager.list().unwrap();
+        let by_name: std::collections::BTreeMap<&str, &Value> = rows
+            .iter()
+            .map(|row| (row["name"].as_str().unwrap(), row))
+            .collect();
+        assert_eq!(by_name["fleet-a"]["children_count"], 2);
+        assert_eq!(by_name["fleet-b"]["children_count"], 0);
+    }
+
+    #[test]
+    fn list_output_matches_the_serial_rows() {
+        // #2573: parallel probing and the one-pass children counts must
+        // not change a single field of the rows the serial listing made.
+        let fixture = Fixture::new();
+        adopt_fleet(&fixture, &["fleet-a", "fleet-b", "fleet-c"]);
+        let parallel = fixture.manager().list().unwrap();
+        let serial = fixture
+            .manager()
+            .list_bounded(false, false, 1, LIST_PROBE_TIMEOUT)
+            .unwrap();
+        assert_eq!(parallel, serial);
     }
 
     #[test]

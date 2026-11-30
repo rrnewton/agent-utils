@@ -479,6 +479,9 @@ struct ListArgs {
     /// Show full launch argument values in each row's launch spec (default: flag names only, values elided)
     #[arg(long)]
     show_argv: bool,
+    /// Skip the live probe of every agent: print each agent's registry record only, with no Herdr call (record-only rows carry no live status fields)
+    #[arg(long)]
+    no_probe: bool,
 }
 
 #[derive(Args)]
@@ -6767,7 +6770,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             let caller = std::env::var("AGENTCTL_AGENT").unwrap_or_default();
             manager.shutdown_team(&caller, Duration::from_secs_f64(value.wait))?
         }
-        Commands::List(value) => json!(manager.list_showing(value.show_argv)?),
+        Commands::List(value) => json!(if value.no_probe {
+            manager.list_showing_no_probe(value.show_argv)?
+        } else {
+            manager.list_showing(value.show_argv)?
+        }),
         Commands::Status(value) => manager.status_showing(&value.name, value.show_argv)?,
         Commands::Prompts(value) => manager.prompts(&value.name, None, false)?,
         Commands::Answer(value) => manager.prompts(
@@ -10999,6 +11006,7 @@ fn ordinary_session_control_does_not_discover_plugins() {
     assert!(plugin_discovery_required(&Commands::Capabilities));
     assert!(!plugin_discovery_required(&Commands::List(ListArgs {
         show_argv: false,
+        no_probe: false,
     })));
     assert!(!plugin_discovery_required(&Commands::Status(StatusArgs {
         name: "worker".to_owned(),
