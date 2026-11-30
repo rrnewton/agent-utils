@@ -3971,7 +3971,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn wait_gone(pid: i64) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // A hang backstop, never a verdict on speed (#2593): it returns as soon as the
+        // process is gone.
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             if process_gone(pid) {
                 return true;
@@ -4166,7 +4168,8 @@ mod tests {
             .spawn()
             .expect("spawn tree leader");
         let mut pids = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Wait for the tree to publish its PIDs; the bound only reports a hang (#2593).
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             if let Ok(text) = std::fs::read_to_string(&out) {
                 pids = text
@@ -4184,8 +4187,12 @@ mod tests {
         let leader_identity = identity_of(pids[0]);
         let session = read_stat(pids[0]).unwrap().unwrap().session;
         let record = harness_record(leader_identity, session, TREE_GEN);
+        // #2593 foreign-cleanup-census-deadline-flake: the census gets half the bound, and
+        // with 5 s its first full /proc scan sometimes outlasted 2.5 s in a parallel library
+        // run, so `converged` reported host speed. The bound is a hang backstop here; the
+        // verdict is that the census stops finding members and every member is gone.
         let report =
-            kill_harness_tree(&record, None, false, false, Some(Duration::from_secs(5))).unwrap();
+            kill_harness_tree(&record, None, false, false, Some(Duration::from_secs(600))).unwrap();
         assert!(
             report.complete() && report.converged,
             "{}",
