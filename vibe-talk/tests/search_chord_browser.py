@@ -474,16 +474,8 @@ def main() -> int:
             walk = Walk(page, cdp, args.screenshots)
 
             page.goto(url, wait_until="load")
-            page.fill("#api-token", TOKEN)
-            page.click("#save-token")
-            try:
-                page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-                if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                    page.click("#welcome-start")
-            except Exception:
-                pass  # no first-run Welcome on this path (#1781: a returning reader, a refusal, or a saved choice)
-            page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
-            page.wait_for_selector(FIRST_ROW, state="visible", timeout=10_000)
+            browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
+            page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             page.evaluate(kb.RECORD_KEYS_JS)
             walk.settled()
             walk.shot("loaded")
@@ -508,13 +500,13 @@ def main() -> int:
             agent = str(page.evaluate("() => navigator.userAgent"))
             mac_cdp.send("Emulation.setUserAgentOverride", {"userAgent": agent, "platform": "MacIntel"})
             mac_page.goto(url, wait_until="load")
-            mac_page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+            mac_page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             # `#1781`: the page now opens on the Channel; press only until it is showing.
             for _press in range(3):
                 if mac_page.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") == "false":
                     break
                 mac_page.click("#view-switch")
-            mac_page.wait_for_selector(FIRST_ROW, state="visible", timeout=10_000)
+            mac_page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             check(mac_page.evaluate("() => navigator.platform") == "MacIntel", "the Mac's platform was not emulated")
             mac_page.evaluate(kb.RECORD_KEYS_JS)
             mac_walk = Walk(mac_page, mac_cdp, args.screenshots)

@@ -323,9 +323,7 @@ class Walk:
 
 def refresh_replaces_walk(walk: Walk, api: FakeApi, width: int, height: int) -> None:
     page = walk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     walk.wait_for("() => document.querySelectorAll('#discord-log > li').length >= 10",
                   "the channel did not draw its rows")
     page.evaluate(COUNT_JS)

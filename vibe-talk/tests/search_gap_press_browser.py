@@ -221,14 +221,7 @@ def press_line(page: Page, label: str, touch: bool, below: bool, shots: Path | N
 
 
 def walk(page: Page, label: str, touch: bool, shots: Path | None) -> list[str]:
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function("() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
     page.wait_for_selector("#search-toggle", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     browser_waits.wait_until(page, f"() => document.querySelectorAll('#discord-log > li[data-id]').length === {TOTAL}",
                              f"{label}: the channel did not open with its {TOTAL} messages")

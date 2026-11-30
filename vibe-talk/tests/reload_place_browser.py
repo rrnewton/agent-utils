@@ -76,20 +76,12 @@ def call(base: str, method: str, path: str, token: str,
 
 def walk(page: Page, base: str, label: str) -> None:
     page.goto(base + "/", wait_until="load")
-    try:
-        page.wait_for_function(
-            "() => !document.getElementById('screen-welcome').hidden || "
-            "!document.getElementById('screen-main').hidden", timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass
-    page.wait_for_selector("#screen-main:not([hidden])", timeout=20_000)
+    browser_waits.enter_main(page, browser_waits.SetupWatch(page))
     page.click("#view-switch")
     page.click("#view-switch")
-    page.wait_for_selector("#pane-voice:not([hidden])", timeout=20_000)
+    page.wait_for_selector("#pane-voice:not([hidden])", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.click("#view-switch")
-    page.wait_for_selector("#pane-discord:not([hidden])", timeout=20_000)
+    page.wait_for_selector("#pane-discord:not([hidden])", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_function(
         "() => document.getElementById('discord-log').children.length >= 10",
         timeout=20_000)

@@ -103,12 +103,7 @@ def main() -> int:
                     page.add_init_script(
                         f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE)}); }} catch(e) {{}}")
                     page.goto(base + "/", wait_until="load")
-                    try:
-                        page.wait_for_selector("#welcome-start", state="visible", timeout=5_000)
-                        page.click("#welcome-start")
-                    except Exception:
-                        pass
-                    page.wait_for_selector("#channel-compose-text", state="visible", timeout=20_000)
+                    browser_waits.enter_main(page, browser_waits.SetupWatch(page), ready="#channel-compose-text")
                     box = page.locator("#channel-compose-text")
                     box.click()
                     box.fill(LONG_LINE)
@@ -150,12 +145,7 @@ def main() -> int:
                 page.add_init_script(
                     f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE)}); }} catch(e) {{}}")
                 page.goto(base + "/", wait_until="load")
-                try:
-                    page.wait_for_selector("#welcome-start", state="visible", timeout=5_000)
-                    page.click("#welcome-start")
-                except Exception:
-                    pass
-                page.wait_for_selector("#channel-compose-text", state="visible", timeout=20_000)
+                browser_waits.enter_main(page, browser_waits.SetupWatch(page), ready="#channel-compose-text")
                 box = page.locator("#channel-compose-text")
                 box.click()
                 box.fill(LONG_LINE)

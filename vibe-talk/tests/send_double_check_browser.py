@@ -71,7 +71,7 @@ def main() -> int:
             desk = Desk(page, args.screenshots, "send-double-check", WIDTH, HEIGHT)
             page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
             sign_in(desk)
-            page.wait_for_selector("#channel-compose-text", state="visible", timeout=10_000)
+            page.wait_for_selector("#channel-compose-text", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             page.fill("#channel-compose-text", "A message held mid-send for the ticks.")
             page.click("#channel-send")
             desk.wait_for("() => [...document.querySelectorAll('.outgoing-message .send-tick')]"

@@ -192,17 +192,7 @@ class Walk:
 
 def walk_through(walk: Walk, keyboard: bool) -> None:
     page = walk.page
-    page.fill("#api-token", TOKEN)
-    page.click("#save-token")
-    try:
-        page.wait_for_function(
-            "() => !document.getElementById('screen-welcome').hidden || !document.getElementById('screen-main').hidden",
-            timeout=3_000)
-        if page.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-            page.click("#welcome-start")
-    except Exception:
-        pass
-    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
     walk.until("() => document.querySelectorAll('#discord-log > li[data-id]').length > 20",
                "the channel did not open with its loaded messages")
     if keyboard:
