@@ -4106,3 +4106,73 @@ fn around_replies_prove_a_threads_newest_replies_or_say_they_cannot() {
     );
     assert_eq!(ask("t", Some(6), 20), AroundReplies::Unproven);
 }
+
+#[test]
+fn a_close_waits_for_a_held_inner_handle_and_the_reopen_sees_the_owed_drop() {
+    let dir = crate::testing::TempDir::new("cache-close-held-inner");
+    let clock = Arc::new(ManualClock(AtomicI64::new(T0 + 7 * STEP)));
+    let marked = ChanKey::new("p", "C2");
+    let cache = fixtures::open(&dir, &clock, Limits::default());
+    cache.retain_only(RouteSnapshot::new([marked.clone()], ["p".to_owned()]));
+    assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+    let stamp = cache.stamp(&marked);
+    cache.offer(
+        marked.clone(),
+        stamp,
+        Observation::Listing(Listing {
+            scope: Scope::Main,
+            rows: (1..=3).map(|i| Incoming::new(m(i), Scope::Main)).collect(),
+            observed_ms: T0 + 7 * STEP,
+            proof: Some(newest_proof(ListStart::At(T0 + STEP))),
+        }),
+    );
+    assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+    let (release, locker) = hold_write_lock(&cache);
+    clock.set(T0 + 7 * STEP + 10);
+    let steps = cache.stats().steps;
+    cache.mark_suspect(&marked);
+    wait_for("the owed drop record was tried again, and failed", || {
+        cache.stats().steps > steps
+    });
+    release.send(()).expect("release");
+    locker.join().expect("locker");
+    // A handle on the writer, held across the close by another thread until told to let go.
+    let held = cache.current().expect("a writer handle");
+    let (let_go, let_go_rx) = mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _ = let_go_rx.recv();
+        drop(held);
+    });
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let closer = std::thread::spawn(move || {
+        let result = cache.close();
+        let _ = closed_tx.send(result);
+    });
+    let_go.send(()).expect("let go");
+    closed_rx
+        .recv()
+        .expect("the close finished")
+        .expect("the cache closes");
+    closer.join().expect("closer");
+    holder.join().expect("holder");
+    let cache = fixtures::open(&dir, &clock, Limits::default());
+    cache.retain_only(RouteSnapshot::new([marked.clone()], ["p".to_owned()]));
+    assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+    assert!(
+        cache.is_suspect(&marked),
+        "the drop owed when the writer stopped was never written"
+    );
+}
+
+#[test]
+fn a_restart_after_close_never_sees_the_file_locked() {
+    let dir = crate::testing::TempDir::new("cache-close-restart");
+    let clock = Arc::new(ManualClock(AtomicI64::new(T0)));
+    let cache = Arc::new(fixtures::open(&dir, &clock, Limits::default()));
+    let round = Arc::clone(&cache);
+    cache.close().expect("the cache closes");
+    assert!(!round.is_open(), "a closed cache serves nothing");
+    // The reopen meets no lock, though `round` still holds the old cache.
+    let _reopened = fixtures::open(&dir, &clock, Limits::default());
+    drop(round);
+}

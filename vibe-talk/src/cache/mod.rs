@@ -1454,7 +1454,7 @@ pub struct MessageCache {
     /// Held across the whole of a file erase, reopening included: two at once (the owner's
     /// "off" racing a purge) must not unlink the file the other has just opened.
     erase_lock: Mutex<()>,
-    _lock: file::PathLock,
+    _lock: Mutex<Option<file::PathLock>>,
 }
 
 impl std::fmt::Debug for MessageCache {
@@ -1534,7 +1534,7 @@ impl MessageCache {
             inner: RwLock::new(Some(Arc::new(inner))),
             path,
             erase_lock: Mutex::new(()),
-            _lock: lock,
+            _lock: Mutex::new(Some(lock)),
         })
     }
 
@@ -3029,14 +3029,67 @@ impl MessageCache {
     }
 }
 
-impl Drop for MessageCache {
-    fn drop(&mut self) {
+/// How long [`MessageCache::close`] waits for handles on the writer to go away before it
+/// fails loudly instead of waiting for ever. A hang backstop only: the wait itself is on the
+/// handles reaching none, never on this duration.
+const CLOSE_BACKSTOP: Duration = Duration::from_secs(30);
+
+impl MessageCache {
+    /// Close this cache: stop its writer and release the file lock, before returning.
+    ///
+    /// Reads in flight are interrupted at once and again every [`ERASE_GRACE`] while one is
+    /// still running, as in [`MessageCache::erase_file`]; the wait is then on every handle
+    /// taken from `current()` being dropped, however long the holders take. No handle from
+    /// `current()` escapes a public call — each is held only for the length of that call — so
+    /// a caller never waits on itself; a holder on another thread ends its read (served or
+    /// interrupted) and drops its handle, and the close completes. If a handle is still held
+    /// after [`CLOSE_BACKSTOP`], the close fails naming how many, and the cache is left
+    /// stopped: a later drop releases the lock without joining the writer.
+    ///
+    /// Closing is idempotent, and a closed cache serves nothing: its other handles read as
+    /// off. Dropping a cache closes it the same way, reporting a failed close as a warning.
+    ///
+    /// # Errors
+    ///
+    /// [`CacheError::Filesystem`] when a writer handle outlives the backstop.
+    pub fn close(&self) -> Result<(), CacheError> {
         let taken = self
             .inner
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        drop(taken);
+        if let Some(inner) = taken {
+            inner.readers.interrupt_all();
+            let started = Instant::now();
+            let mut last_interrupt = Instant::now();
+            while Arc::strong_count(&inner) > 1 {
+                if started.elapsed() >= CLOSE_BACKSTOP {
+                    return Err(CacheError::Filesystem(format!(
+                        "the message cache at {} did not close: {} handle(s) still hold \
+                         its writer after {}s",
+                        self.path.display(),
+                        Arc::strong_count(&inner) - 1,
+                        CLOSE_BACKSTOP.as_secs(),
+                    )));
+                }
+                if last_interrupt.elapsed() >= ERASE_GRACE {
+                    inner.readers.interrupt_all();
+                    last_interrupt = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(inner);
+        }
+        drop(lock(&self._lock).take());
+        Ok(())
+    }
+}
+
+impl Drop for MessageCache {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            tracing::warn!(%error, "the message cache did not close cleanly when dropped");
+        }
     }
 }
 

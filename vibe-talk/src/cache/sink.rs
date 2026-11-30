@@ -2145,7 +2145,7 @@ impl Sink {
 
     /// Take the cache out from behind the sink, leaving it empty, and stop listening to the
     /// providers' access signals. The cache itself is closed when the last handle on it is
-    /// dropped.
+    /// dropped, or at once by [`MessageCache::close`], handles or not.
     pub fn uninstall(&self) -> Option<Arc<MessageCache>> {
         let taken = {
             let _routes = self.state.routes();

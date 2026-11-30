@@ -370,7 +370,17 @@ impl Lifecycle {
             .unwrap_or_else(|_| Err("the erase did not finish".to_owned()));
             match erased {
                 Ok(bytes) => {
-                    drop(sink.uninstall());
+                    // Close the old cache completely — writer joined, file lock released —
+                    // before `switched` below opens a fresh one on the same path, so the
+                    // reopen can never meet the old cache's lock (#2581).
+                    if let Some(cache) = sink.uninstall() {
+                        if let Err(error) = cache.close() {
+                            tracing::warn!(
+                                %error,
+                                "the message cache did not close before a fresh one is opened"
+                            );
+                        }
+                    }
                     self.off.store(true, Ordering::SeqCst);
                     self.set_trouble(None);
                     tracing::info!(
