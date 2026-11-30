@@ -1,6 +1,6 @@
 ---
 title: 'walk-boot-signin-stall: page boot and sign-in under heavy load stall the walks (rule 346)'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: unassigned
@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - hot-host
 created_at: 2026-11-29T12:30:00-05:00
-updated_at: 2026-11-29T22:46:00-05:00
+updated_at: 2026-11-30T01:24:00-05:00
 ---
 
 # Description
@@ -67,3 +67,49 @@ Excluded, with why:
 - `autoscroll_follow_browser.py`: red on a clean base, at row 509 "resolved to hidden". It is not a gate step (read_start_follow imports it only for its fixture), so it is left for a separate fix.
 
 Listed rather than stretched: the 5 s view-switch probes inside retry loops.
+
+## Resolution
+
+Fixed for every walk outside the exclusions below. Each walk's setup (boot, sign-in, the first rows, the walk's own server start, the fixture it seeds) now waits on its condition under the hang backstop, never on a short clock. Setup waits only: no assertion, in-test wait or scene changed.
+
+Landed, in order:
+- the start-act guard dbad6fad (live), the setup helper bd0e6869 (`browser_waits.SetupWatch`, `sign_in`), R10 eeb061fd;
+- gate 1: 85b04cf5e (a), 613e52532 (b);
+- gate 2: 4ab0643a5 (c), 70ccb4b94 (d);
+- gate 3: 6f95fd4c8 (e), 31437769b (f), ec982f480 (the walks' server start), 1b49d6e0f (readerbar_overlap);
+- gate 4: 6d78fef6e (g), a84884992 (h), fe518dac3 (i, the last misses);
+- gate 5: 22c0bb4bf (the fixture-readiness loops).
+Every gate was green: 250 steps, none failed, incomplete or known-red.
+
+What changed:
+- `browser_waits.pass_welcome` replaces the copied 3 s "is the Welcome shown?" probe that was swallowed on a timeout. It races the two real outcomes (the Welcome or the main screen) under the backstop, so a load without a Welcome never sits, and a late Welcome is still met. `sign_in`, `enter_main` (the token already kept) and `sign_in_if_asked` all use it. `sign_in_if_asked` replaces two `is_visible()`/offsetParent checks of the sign-in field made right after a load, which a slow boot answers "no" before the field is drawn.
+- `browser_waits.wait_for_server` replaces 30 fixed server-start loops, which never looked at the process and sent its output to /dev/null. It fails at once with the exit code and the log's tail (now kept in the walk's temp dir) if the server exits first. Ports: every one of these walks already asked the OS (bind 127.0.0.1:0, read and release). The log now names an "Address already in use" race if one ever happens.
+- `browser_waits.wait_for_fixture` replaces the 30 s loops waiting for the server to register seeded documents (documents walks, page_update_reload, github_helper). It fails at once, quoting the log, if the server died.
+- readerbar_overlap no longer picks Channel from a cards row that hides 600 ms after the press. A/B at CPUQuota 25%: main's walk 3/5, the fix 5/5.
+- Every batch has a before/after table (rc, wall time, and setup time from a page's first goto to its first scene action) at CPUQuota 25% and unloaded. Setup did not grow beyond load differences. Where one phase ran at higher load, an alternating A/B at equal load showed the same setup.
+
+The acceptance criteria:
+- No walk's setup waits on a fixed clock shorter than the backstop, outside the exclusions. The final inventory finds setup waits by what they wait for and where, over every walk, and counts 0 such clocks. It still flags 64 waits, each classified:
+  - 11 are 5 s view-switch probes inside retry loops (listed, not stretched): cmd_d, discuss, discuss_link, discuss_new_summary, discuss_readjump, discuss_split, discuss_strike_live, discuss_uncovered, documents_read, slack_origin, summary_link.
+  - 53 are scene steps or the walk's own assertion: firstrun's and pairing_link's Welcome (their subject), the documents walks' counts after a filter or star and their landing checks, keyboard's view_keys, the reaction strips, linked_expand's opening, and so on.
+- read_start_follow and desktop_layout passed 5 of 5 at CPUQuota 10% with no setup timeout. load1 ranged 173-292 across those runs, so not every run was above 237; the quota provided the starvation.
+- The boot stall did not reproduce in 21 runs. It is bounded: a stalled setup now names the page's state, a failed script request or a page error (SetupWatch), and the start-act guard names an act that throws.
+
+Excluded, each with the owner that converts it when its work lands:
+- search_typing_stays, search_clear_stays, bookmark: mu-typingstays (`#2463`).
+- search_hits_islands: cl-loading (`#2548`; still unlanded in two of its worktrees).
+- far_jump: the farjump worktree (uncommitted work).
+- inline_reply, quote_still, read_pause_reply, reply_continuity: the dockcap worktree (unlanded commits).
+- archive_single_row, scroll_layout, thread_reader_resume: mu-clientperf (unlanded commits).
+- offline_cache: the optionc worktree (unlanded commits).
+- search_typing_fast: the reveal worktree (an unlanded commit).
+- colour_themes, theme_editor: the darkbg/darkbg2 worktrees (unlanded).
+- short_refs: mu-shortref (`#2579`).
+- stale_live_read: mu-stalewords (`#2582`).
+- autoscroll_follow: `#2585` (red on a clean base at row 509, and not a gate step).
+A follow-up pass under this issue covers any of these whose owner lands without converting it.
+
+Out of scope:
+- send_flash, the quarantined disabled-optin step (`#2077`). It is red before and after this work alike.
+- server_hits' "fetching pill or Discuss pane not drawn", pre-existing at the same rate on main: `#2587`.
+- documents_read's 20 s wait for the server voice to be asked, a scene step.
