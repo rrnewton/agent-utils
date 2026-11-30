@@ -8,7 +8,7 @@ labels:
 - validation
 - tests
 created_at: 2026-11-27T08:10:00-05:00
-updated_at: 2026-11-28T01:38:00-05:00
+updated_at: 2026-11-30T15:29:00-05:00
 ---
 
 # Description
@@ -80,3 +80,7 @@ Owner rule 346 forbids wall-clock budgets in gating checks: a gating check waits
 - A third failure shape: `item_status` panicked at `:174` on `Option::unwrap()` of `None`, 7 s in.
   - The panic came while the test waited for change 1 to land: `list --all --json` returned no entry for change 1 at that moment.
   - Either the helper should treat a missing entry as "not yet" and keep waiting, or `list` read the queue state while it was being rewritten. The second would be a product bug, so check which one it is first.
+
+2026-11-30, cl-flaketriage for coordb (liaison 1341): ec36c9875 (landed 2026-11-29) already removed the 60 s budget. The test now waits for the marker line that names the new base, with 600 s hang backstops, and its fake validator polls in 0.5 s sleeps. All four logged reds of this test (11-28 to 11-29) ran on heads without ec36c9875, and no 7-day `rust.merge-queue.test` red is on a head that contains it. The disable proposed in the robust-tests triage was withdrawn on that evidence.
+
+What remains: the fake validator still ends a gated validation by its own timer (360 x 0.5 s, about 180 s, then exit 0), so the verdict does not depend on the gates the test writes. With the final gate writes withheld, main's test still passed (in 371 s, load1 243 to 300). The fix is committed as 96e0a1395 and its gate waits in coordb's queue. In that commit the validator has no timer and ends only on a gate the test writes, a guard releases every gate when the test ends, and the run's finish has a 600 s hang backstop. With the final gates withheld it fails on the backstop, never passes. It passed 20 of 20 alone at load1 254 to 316, both ends of every run at or above 237.
