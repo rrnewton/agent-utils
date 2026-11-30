@@ -65,7 +65,7 @@ import {DISMISSED_SENDS_DAYS,
   sentReceiptRetires as receiptRetires,
   underDraft,
   unsentText,} from "../core/outbox/index.ts";
-import {DEFAULT_COLLAPSED_LINES, DEFAULT_DISCUSS_WIDTH, DEFAULT_TWO_COLUMN_SPLIT, DEVICE_SETTINGS, IDENTITY_KEY, MAX_COLLAPSED_LINES, MIN_COLLAPSED_LINES, clampDiscussWidth, clampTwoColumnSplit, createCardMaxLines, createCollapsedLines, createEnterSends, createInAppLinks, createKeptSwitch, createMarkReadFirstPercent, createMarkReadLongWords, createQuoteReadPercent, createSettingsSync, residencyBudget} from "../core/settings/index.ts";
+import {DEFAULT_COLLAPSED_LINES, DEFAULT_DISCUSS_WIDTH, DEFAULT_TWO_COLUMN_SPLIT, DEVICE_SETTINGS, IDENTITY_KEY, MAX_COLLAPSED_LINES, MIN_COLLAPSED_LINES, captureSettingsAtLoad, clampDiscussWidth, clampTwoColumnSplit, createCardMaxLines, createCollapsedLines, createEnterSends, createInAppLinks, createKeptSwitch, createMarkReadFirstPercent, createMarkReadLongWords, createQuoteReadPercent, createSettingsSync, residencyBudget} from "../core/settings/index.ts";
 import {childByClass,
   createGeometry,
   createOncePerFrame,
@@ -383,6 +383,17 @@ const serverAccess = createServerAccess({
   selectedChannelId: () => selectedChannelId(),
 });
 const { browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage, deviceSettings, credentialStore, token, signedOutByRename, theServer, api, apiDecoded, within } = serverAccess;
+
+// `#2577 settings-reload-loses-change`. The synced settings as this load found them, and this device's record of
+// what it last agreed with the server, taken here, before the sign-in reads any stored value as this page reads it:
+// the first read tells a change the reader made just before a reload from the server's older value with these.
+const settingsAtLoad = (() => {
+  try {
+    return captureSettingsAtLoad(deviceStorage());
+  } catch (_error) {
+    return undefined;
+  }
+})();
 
 // --- what held the main thread, for the log --------------------------------------------------------------------------
 //
@@ -9032,6 +9043,9 @@ const { markSave } = saveTokenButton;
 const settingsSyncGlue = createSettingsSyncGlue({
   createSync: (apply, status) => createSettingsSync({
     storage: deviceStorage(),
+    atLoad: settingsAtLoad,
+    // `#2577`: the record is this server's and this account's: the page's origin and the token name both.
+    recordScope: () => `${window.location.origin}\n${token()}`,
     clock: browserPorts().clock,
     decoded: apiDecoded,
     token,

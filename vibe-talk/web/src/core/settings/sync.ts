@@ -33,6 +33,78 @@ const SETTINGS_VALUE_MAX = 64 * 1024;
  * minute at `SETTINGS_SYNC_MS`, the backstop behind the stream. */
 const SETTINGS_REREAD_PASSES = 34;
 
+/**
+ * `#2577 settings-reload-loses-change`. Where this device records, per synced key, the server's stamp and a hash
+ * of the value it last agreed, for the first read after the next load. A device record, never synced: written
+ * only where the archive changes, and read only by the first read.
+ */
+export const SETTINGS_RECORD_KEY = "vibe-talk.settings-sync.record";
+
+/** The record's format. A record in another format is an older page's: ignored and cleared. */
+const SETTINGS_RECORD_VERSION = 1;
+
+/** What a page found in this device's storage as it loaded (`#2577`), before the sign-in rewrote any value. */
+export interface SettingsAtLoad {
+  /** Each synced key's value at load, null for none. */
+  readonly values: ReadonlyMap<string, string | null>;
+  /** The record as it was stored at load, unread; null for none. */
+  readonly record: string | null;
+}
+
+/**
+ * Take what this device holds as the page loads (`#2577`): called once, before the sign-in, whose own writes
+ * (a stored value read as this page reads it) are not the reader's changes. Storage that refuses gives nothing
+ * back, and the first read keeps the rule it had before the record.
+ */
+export function captureSettingsAtLoad(storage: StoragePort): SettingsAtLoad {
+  try {
+    const values = new Map<string, string | null>();
+    for (const key of SYNCED_SETTING_KEYS) values.set(key, storage.getItem(key));
+    return { values, record: storage.getItem(SETTINGS_RECORD_KEY) };
+  } catch (_error) {
+    return { values: new Map(), record: null };
+  }
+}
+
+/** A value's 32-bit FNV-1a hash in hex, "-" for none: the record needs only equality of it (`#2577`). */
+function valueHash(value: string | null): string {
+  if (value === null) return "-";
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+/** One key's line in the record: the server's stamp and the agreed value's hash. */
+interface RecordedSetting {
+  readonly updatedMs: number;
+  readonly hash: string;
+}
+
+/** The record's keys, when `text` is a record in this format under `scope`; null for anything else. */
+function readRecord(text: string | null, scope: string): Map<string, RecordedSetting> | null {
+  if (text === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object") return null;
+    const record = parsed as { v?: unknown; scope?: unknown; keys?: unknown };
+    if (record.v !== SETTINGS_RECORD_VERSION || record.scope !== scope || !record.keys || typeof record.keys !== "object") {
+      return null;
+    }
+    const keys = new Map<string, RecordedSetting>();
+    for (const [key, line] of Object.entries(record.keys)) {
+      if (Array.isArray(line) && typeof line[0] === "number" && typeof line[1] === "string") {
+        keys.set(key, { updatedMs: line[0], hash: line[1] });
+      }
+    }
+    return keys;
+  } catch (_error) {
+    return null;
+  }
+}
+
 /** What this page and the server last agreed for one key: the value (null for none held) and the
  * server's stamp for it. */
 export interface AgreedSetting {
@@ -47,6 +119,10 @@ type ServerEntry = ClientSettings["settings"][number];
 export interface SettingsSyncDependencies {
   /** The device's storage: the replica. */
   readonly storage: StoragePort;
+  /** `#2577`: what the page found as it loaded (`captureSettingsAtLoad`). Without it, the first read keeps the snapshot rule alone. */
+  readonly atLoad?: SettingsAtLoad;
+  /** `#2577`: names the server and the account the record belongs to (the page passes its origin and token); the token alone without it. */
+  recordScope?(): string;
   readonly clock: ClockPort;
   /** A request to the server, decoded against the contract (web/src/core/api `decoded`). */
   decoded<K extends keyof Contract>(
@@ -142,6 +218,62 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
    */
   const sentInFlight = new Map<string, string | null>();
 
+  /** `#2577`: the record this load found, by key, once `start` has checked its scope; read only by the first read. */
+  let recordAtLoad: Map<string, RecordedSetting> | null = null;
+
+  /** Whom the record belongs to: this server and this account, as a hash; the token itself is never kept. */
+  function recordScope(): string {
+    try {
+      return valueHash(deps.recordScope ? deps.recordScope() : deps.token());
+    } catch (_error) {
+      // No origin or token to name: a scope no stored record carries, so none is applied.
+      return valueHash("");
+    }
+  }
+
+  /**
+   * Write the record from the archive (`#2577`), at the end of each archive update: never on its own path or timer.
+   * Two tabs of one device share it, so a key another tab recorded at a newer stamp keeps that line: a tab with an
+   * older view never moves a key's agreement back.
+   */
+  function persistRecord(): void {
+    const scope = recordScope();
+    let stored: string | null = null;
+    try {
+      stored = deps.storage.getItem(SETTINGS_RECORD_KEY);
+    } catch (_error) {
+      return;
+    }
+    const lines = new Map<string, readonly [number, string]>();
+    for (const [key, held] of readRecord(stored, scope) ?? []) lines.set(key, [held.updatedMs, held.hash]);
+    for (const [key, agreed] of syncedArchive) {
+      const held = lines.get(key);
+      if (held && held[0] > agreed.updatedMs) continue;
+      lines.set(key, [agreed.updatedMs, valueHash(agreed.value)]);
+    }
+    const keys = Object.fromEntries([...lines].sort(([one], [two]) => (one < two ? -1 : one > two ? 1 : 0)));
+    const text = JSON.stringify({ v: SETTINGS_RECORD_VERSION, scope, keys });
+    if (text === stored) return;
+    try {
+      deps.storage.setItem(SETTINGS_RECORD_KEY, text);
+    } catch (_error) {
+      // A browser that refuses storage keeps no record: the next load's first read keeps the snapshot rule.
+    }
+  }
+
+  /**
+   * `#2577`. On the first read, whether the reader changed this key before the page loaded, after the last
+   * agreement this device recorded, with nothing written to it since: the recorded stamp is still the server's,
+   * and the value found at load (before the sign-in rewrote any) is not the one agreed. A newer stamp means another
+   * write landed first, and the server's value wins, as it did before there was a record.
+   */
+  function changedBeforeLoad(entry: ServerEntry): boolean {
+    const recorded = recordAtLoad?.get(entry.key);
+    const values = deps.atLoad?.values;
+    if (!recorded || !values || !values.has(entry.key) || recorded.updatedMs !== entry.updated_ms) return false;
+    return valueHash(values.get(entry.key) ?? null) !== recorded.hash;
+  }
+
   /** This device's kept value for a synced key, or null where it holds none. */
   function localSettingValue(key: string): string | null {
     try {
@@ -197,7 +329,7 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
       const sent = sentInFlight.get(entry.key);
       const pendingLocal = (agreed
         ? local !== agreed.value
-        : settingsAtStart.has(entry.key) && local !== settingsAtStart.get(entry.key))
+        : (settingsAtStart.has(entry.key) && local !== settingsAtStart.get(entry.key)) || changedBeforeLoad(entry))
         || (sent !== undefined && local !== sent);
       syncedArchive.set(entry.key, { value: entry.value, updatedMs: entry.updated_ms });
       if (pendingLocal || local === entry.value) continue;
@@ -240,6 +372,7 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         adoptAppliedSetting(key, null, agreed.updatedMs);
       }
     }
+    persistRecord();
     deps.landed();
   }
 
@@ -261,6 +394,7 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
       deps.apply(key);
       adoptAppliedSetting(key, agreed.value, agreed.updatedMs);
     }
+    persistRecord();
   }
 
   async function syncSettingsOnce(): Promise<void> {
@@ -271,6 +405,7 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
         const held = await deps.decoded("ClientSettings", "/api/v1/client-settings");
         takeServerSettings(held.settings, true);
         settingsSyncReady = true;
+        recordAtLoad = null;
         // The one-time migration: this device's values, offered only where the server holds
         // none. Seeds ride the first push below as their own list, never as sets.
         const seed: ServerEntry[] = [];
@@ -383,6 +518,13 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
       settingsSyncSupported = false;
       syncedArchive.clear();
       settingsAtStart.clear();
+      // `#2577`: the record was agreed under this credential; the next one starts without it.
+      recordAtLoad = null;
+      try {
+        deps.storage.removeItem(SETTINGS_RECORD_KEY);
+      } catch (_error) {
+        // Storage that refuses kept no record.
+      }
     },
     start() {
       settingsSyncProven = true;
@@ -392,6 +534,16 @@ export function createSettingsSync(deps: SettingsSyncDependencies): SettingsSync
       }
       settingsSyncStarted = true;
       for (const key of SYNCED_SETTING_KEYS) settingsAtStart.set(key, localSettingValue(key));
+      // `#2577`: the record found at load counts only if it is this server's and this account's. Any other — another
+      // server's, another token's, an older page's, or unreadable — is ignored and cleared, never applied.
+      const scope = recordScope();
+      recordAtLoad = readRecord(deps.atLoad?.record ?? null, scope);
+      try {
+        const stored = deps.storage.getItem(SETTINGS_RECORD_KEY);
+        if (stored !== null && readRecord(stored, scope) === null) deps.storage.removeItem(SETTINGS_RECORD_KEY);
+      } catch (_error) {
+        // Storage that refuses holds no record to clear.
+      }
       return true;
     },
     keepPassing() {

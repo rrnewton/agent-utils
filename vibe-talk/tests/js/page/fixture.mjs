@@ -6534,6 +6534,11 @@ const TUNING_BANDS = {
     "settings passes between whole re-reads of the server's settings document while nothing " +
     "local moved. Under ten the document is re-read far oftener than a missed stream frame " +
     "needs; past two hundred a change whose frame was missed can sit unseen for minutes"],
+  // `#2577 settings-reload-loses-change`. The device's record of what it last agreed with the server.
+  SETTINGS_RECORD_VERSION: [1, 1,
+    "the record's shape. Changing it makes every device ignore and clear the record it kept, so the " +
+    "first read after the next load falls back to the snapshot rule once: the right answer to a new " +
+    "shape, and a decision a test must see"],
   THREAD_HUE_RECENT: [2, 4,
     "threads most recently given a colour whose colours a new one avoids. Under two, a view drawing " +
     "new threads in its own order can still put two alike side by side; past four the same crowding"],

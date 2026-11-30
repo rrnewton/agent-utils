@@ -4,8 +4,8 @@
 export { createCredentials } from "./credentials.ts";
 export type { Credentials } from "./credentials.ts";
 export { IDENTITY_KEY, SYNCED_SETTING_KEYS } from "./keys.ts";
-export { createSettingsSync, mergedIdentities } from "./sync.ts";
-export type { AgreedSetting, SettingsSync, SettingsSyncDependencies } from "./sync.ts";
+export { SETTINGS_RECORD_KEY, captureSettingsAtLoad, createSettingsSync, mergedIdentities } from "./sync.ts";
+export type { AgreedSetting, SettingsAtLoad, SettingsSync, SettingsSyncDependencies } from "./sync.ts";
 export { DEVICE_SETTINGS, createDeviceSettings } from "./device.ts";
 export type { AfterDone, Appearance, ColourTheme, DeviceSetting, DeviceSettings, DiscussPanelState, DocumentsReactPolicy, ReadAudioSource, SteerOffset } from "./device.ts";
 export { THEME_TOKENS, appearanceOf, effectiveTheme, themeColorFor } from "./appearance.ts";
