@@ -4049,6 +4049,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut record = self.read_record(agent_name)?;
         record.lifecycle = "running".to_owned();
         self.save(&record)?;
+        // Reviving an archived record is an explicit start: a stop recorded before the
+        // retire that archived it must not make the revived wrapper exit at once (#2695).
+        if record.is_headless() {
+            crate::headless::control::clear_stop_marker(&destination);
+        }
         self.revive(agent_name, dry_run, expected_token, startup_timeout)
     }
 

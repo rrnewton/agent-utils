@@ -627,6 +627,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// Start the wrapper again: its systemd unit when it ran in one, otherwise detached.
     fn start_wrapper_again(&self, agent_name: &str, unit: Option<&str>) -> Result<Value> {
+        // A turnover is an explicit relaunch: clear any recorded stop first, or the
+        // unit-started wrapper would honor it and exit at once (#2695). (A wrapper
+        // that completed the turnover's own stop already cleared it; this covers a
+        // stop it accepted and died holding, and older wrappers.)
+        hcontrol::clear_stop_marker(&self.directory(agent_name)?);
         let mut unit_error = None;
         if let Some(unit) = unit {
             match std::process::Command::new(crate::restore::systemctl_program())

@@ -57,6 +57,51 @@ const SPEC_SCHEMA: &str = "agentctl-headless/v1";
 const STOP_WAIT: Duration = Duration::from_secs(150);
 /// How long a control request may take.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
+/// One stop attempt's wait for an answer (#2695): an unanswered stop is asked again
+/// within [`STOP_ASK_WAIT`], never reported as refused on the first timeout.
+const STOP_ASK_ATTEMPT: Duration = Duration::from_secs(5);
+/// How long asking a wrapper to stop keeps retrying an unanswered request (#2695).
+const STOP_ASK_WAIT: Duration = Duration::from_secs(60);
+
+/// The outcome of asking a wrapper to stop, retrying while it does not answer (#2695).
+enum StopAsk {
+    /// The wrapper answered (its `ok` says whether it accepted).
+    Answered(Value),
+    /// No wrapper listens (between generations): record the stop instead.
+    NotRunning(String),
+    /// A wrapper is there but never answered within the wait.
+    Unreachable(String),
+}
+
+/// Ask the wrapper at `socket` to stop. A wrapper inside harness exit handling may not
+/// answer an attempt (#2695); that is retried until `deadline`, never read as a refusal.
+fn ask_stop(socket: &Path, attempt: Duration, deadline: Instant) -> StopAsk {
+    loop {
+        let unanswered = match hcontrol::request(socket, &json!({"op": "stop"}), attempt) {
+            Ok(answer)
+                if answer["ok"] == true
+                    || !(answer["retryable"] == true
+                        || answer["error"] == "the wrapper did not answer in time") =>
+            {
+                // The error-string arm covers wrappers from older snapshots, whose
+                // unanswered reply carries no `retryable` field.
+                return StopAsk::Answered(answer);
+            }
+            Ok(answer) => answer["error"]
+                .as_str()
+                .unwrap_or("the wrapper did not answer in time")
+                .to_owned(),
+            Err(hcontrol::ClientError::NotRunning(detail)) => {
+                return StopAsk::NotRunning(detail);
+            }
+            Err(hcontrol::ClientError::Unreachable(detail)) => detail,
+        };
+        if Instant::now() >= deadline {
+            return StopAsk::Unreachable(unanswered);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
 /// How often the wrapper re-ensures its own console tab (#1973): at startup, when
 /// Herdr (re)appears, and after a viewer is killed, without ever blocking the agent.
 const VIEWER_ENSURE_INTERVAL: Duration = Duration::from_secs(15);
@@ -632,6 +677,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// detached launch its start used. Existing unit-run agents therefore
     /// keep their supervisor untouched until a deliberate turnover (#1879).
     fn launch_wrapper(&self, agent_name: &str) -> Result<u32> {
+        // An explicit (re)launch supersedes a recorded stop (#2695).
+        hcontrol::clear_stop_marker(&self.directory(agent_name)?);
         let unit_installed = systemd_user_dir()
             .map(|dir| {
                 dir.join(format!("agentctl-headless-{agent_name}.service"))
@@ -1122,7 +1169,44 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 record.adapter
             )));
         }
-        let socket = hcontrol::socket_path(&self.directory(agent_name)?);
+        let directory = self.directory(agent_name)?;
+        let socket = hcontrol::socket_path(&directory);
+        if op == "stop" {
+            // No CLI verb routes a bare stop here today (`agentctl stop` retires
+            // through retire_headless, which shares ask_stop); this branch keeps the
+            // API's bare control stop on the same rules.
+            // #2695: a stop is never lost or read as refused because the wrapper was
+            // between generations or busy in exit handling. Answered stops return as
+            // before; with no wrapper listening the stop is recorded durably and the
+            // caller gets a definite answer; an unanswered stop is retried, and only
+            // the final silence is an error, named as such.
+            return match ask_stop(&socket, STOP_ASK_ATTEMPT, Instant::now() + STOP_ASK_WAIT) {
+                StopAsk::Answered(answer) if answer["ok"] == true => {
+                    Ok(json!({"name": agent_name, "op": op, "answer": answer}))
+                }
+                StopAsk::Answered(answer) => Err(fail(format!(
+                    "{agent_name}: the wrapper refused stop: {}",
+                    answer["error"].as_str().unwrap_or("no reason given")
+                ))),
+                StopAsk::NotRunning(detail) => {
+                    hcontrol::write_stop_marker(&directory, "stop-request").map_err(|error| {
+                        fail(format!("{agent_name}: record the stop: {error}"))
+                    })?;
+                    Ok(json!({
+                        "name": agent_name,
+                        "op": op,
+                        "answer": {"ok": true, "stopping": true, "recorded": true},
+                        "note": format!(
+                            "the wrapper is not running ({detail}); the stop is recorded and the next wrapper start will honor it without launching the harness; an explicit start clears it"
+                        ),
+                    }))
+                }
+                StopAsk::Unreachable(detail) => Err(fail(format!(
+                    "{agent_name}: the wrapper did not answer a stop within {} s ({detail}); it may still be stopping — check agentctl status {agent_name}",
+                    STOP_ASK_WAIT.as_secs()
+                ))),
+            };
+        }
         let answer = hcontrol::request(&socket, &json!({"op": op}), CONTROL_TIMEOUT)
             .map_err(|error| fail(format!("{agent_name}: {error}")))?;
         if answer["ok"] != true {
@@ -1654,6 +1738,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut result = self.record_row_showing(record, show_argv)?;
         result["launch_env_keys"] = json!(self.launch_env_keys(record));
         let directory = self.directory(&record.name)?;
+        if hcontrol::stop_marker_present(&directory) {
+            result["stop_requested"] = json!(true);
+        }
         let socket = hcontrol::socket_path(&directory);
         let (agent_status, wrapper) = if record.lifecycle != "running" {
             ("stopped", Value::Null)
@@ -1771,7 +1858,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         }
-        let asked = hcontrol::request(&socket, &json!({"op": "stop"}), CONTROL_TIMEOUT).is_ok();
+        // #2695: an unanswered stop is retried, and with no wrapper listening the stop
+        // is recorded so a wrapper started later (e.g. by its unit) cannot relaunch the
+        // harness of an agent being retired.
+        let (asked, recorded) =
+            match ask_stop(&socket, STOP_ASK_ATTEMPT, Instant::now() + STOP_ASK_WAIT) {
+                StopAsk::Answered(answer) => (answer["ok"] == true, false),
+                StopAsk::NotRunning(_) => (
+                    false,
+                    hcontrol::write_stop_marker(&directory, "stop-request").is_ok(),
+                ),
+                StopAsk::Unreachable(_) => (false, false),
+            };
         let deadline = Instant::now() + STOP_WAIT;
         let lock = loop {
             if let Some(lock) = wrapper::try_lock(&directory)? {
@@ -1808,6 +1906,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "name": name,
             "archive": destination,
             "wrapper_asked_to_stop": asked,
+            "stop_recorded": recorded,
             "session": stopped.headless_session().ok(),
             "pane_closed": false,
             "tab_closed": false,

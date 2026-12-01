@@ -337,8 +337,10 @@ impl Fixture {
 
     /// Start a wrapper on a thread once it holds the lock. Another test of this binary that
     /// forks without exec can briefly inherit the previous wrapper's lock descriptor, so a start
-    /// refused with [`EXIT_LOCKED`] is retried.
+    /// refused with [`EXIT_LOCKED`] is retried. This models an explicit start, which clears
+    /// a recorded stop (#2695), as the real launcher does.
     fn start(&self) -> thread::JoinHandle<Result<i32>> {
+        control::clear_stop_marker(&self.agent_directory);
         let deadline = Instant::now() + Duration::from_secs(30);
         let handle = loop {
             let config = self.config.clone();
@@ -1343,6 +1345,8 @@ impl Fixture {
     }
 
     fn start_pinned(&self, hooks: &Arc<PinHooks>) -> thread::JoinHandle<Result<i32>> {
+        // An explicit start, like `start`: clears a recorded stop (#2695).
+        control::clear_stop_marker(&self.agent_directory);
         let hooks = Arc::clone(hooks);
         let config = self.config.clone();
         let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &*hooks));
@@ -2315,4 +2319,173 @@ fn a_muse_serve_launch_names_the_arguments_it_left_off() {
     });
     assert!(!fixture.has_event("lifecycle.harness_exited", |_| true));
     fixture.stop(handle);
+}
+
+#[test]
+fn a_recorded_stop_is_honored_at_wrapper_start_and_no_harness_runs() {
+    // #2695 window (a): a stop recorded while no wrapper listened (between generations)
+    // must survive to the next wrapper start instead of the harness relaunching.
+    let fixture = Fixture::new("stopmarker", "normal");
+    control::write_stop_marker(&fixture.agent_directory, "stop-request").unwrap();
+    let config = fixture.config.clone();
+    let code = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &NoHooks))
+        .join()
+        .unwrap()
+        .unwrap();
+    assert_eq!(code, 0, "honoring a recorded stop is a clean exit");
+    assert!(
+        fixture.has_event("lifecycle.stopped", |data| {
+            data["cause"] == "stop-request" && data["honored_stop_marker"] == true
+        }),
+        "{:?}",
+        fixture.kinds()
+    );
+    assert!(!fixture.has_event("lifecycle.harness_spawned", |_| true));
+    assert!(
+        !fixture.root.join("args.log").exists(),
+        "the harness ran despite the recorded stop"
+    );
+    assert!(
+        !control::stop_marker_present(&fixture.agent_directory),
+        "honoring consumes the marker: the stop has been effected"
+    );
+    // A further start is a fresh decision and runs normally. A stop the wrapper
+    // completes clears its own marker: the record exists only to carry a stop the
+    // wrapper could not carry out.
+    let handle = fixture.start();
+    fixture.stop(handle);
+    assert!(
+        !control::stop_marker_present(&fixture.agent_directory),
+        "a completed stop clears its marker"
+    );
+}
+
+#[test]
+fn a_stop_raced_against_a_harness_exit_is_answered_and_nothing_relaunches() {
+    // #2695 window (b): the stop lands while the harness is exiting and its exit handling
+    // runs; it is answered ok and the wrapper stops instead of restarting the harness.
+    let mut fixture = Fixture::new("stopcrash", "crash");
+    fixture.config.max_restarts = 5;
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &NoHooks));
+    fixture.wait("idle", || {
+        fixture.has_event("status", |data| data["status"] == "idle")
+    });
+    fixture.enqueue("boom", "anything", json!({}));
+    let answer = fixture.request("stop");
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(handle.join().unwrap().unwrap(), 0);
+    assert!(fixture.has_event("lifecycle.stopped", |data| data["cause"] == "stop-request"));
+    let spawns = fixture
+        .events()
+        .iter()
+        .filter(|event| event.kind == "lifecycle.harness_spawned")
+        .count();
+    assert_eq!(
+        spawns,
+        1,
+        "no relaunch after the stop: {:?}",
+        fixture.kinds()
+    );
+    assert!(
+        !control::stop_marker_present(&fixture.agent_directory),
+        "the completed stop cleared its marker"
+    );
+}
+
+#[test]
+fn a_completed_stop_then_a_supervisor_relaunch_runs_the_harness() {
+    // The exact #2695 review failure, at the seam a systemd unit exercises: a wrapper
+    // completes a control stop, then its unit starts it again (ExecStart is exactly
+    // this `run`, with no client-side clearing anywhere). The relaunched wrapper must
+    // RUN. With a marker that outlives a completed stop it instead honored the stale
+    // record and exited 0, leaving a turnover/handback agent down.
+    let fixture = Fixture::new("unitrelaunch", "normal");
+    let handle = fixture.start();
+    fixture.enqueue("m1", "hello", json!({}));
+    fixture.wait("m1 processed", || {
+        fixture.state("m1") == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+    assert!(
+        !control::stop_marker_present(&fixture.agent_directory),
+        "a completed stop leaves no marker for the relaunch to honor"
+    );
+    // The unit relaunch: a bare wrapper start, deliberately NOT through the fixture's
+    // explicit-start helper.
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &NoHooks));
+    fixture.wait("socket", || {
+        control::socket_path(&fixture.agent_directory).exists()
+    });
+    fixture.wait("relaunched harness", || {
+        fixture
+            .events()
+            .iter()
+            .filter(|event| event.kind == "lifecycle.harness_spawned")
+            .count()
+            == 2
+    });
+    fixture.stop(handle);
+}
+
+/// Hooks that hold harness exit handling open until the test releases it (#2695):
+/// the gate runs after the harness is reaped, before the restart/stop decision.
+struct ExitGateHooks {
+    entered: Arc<AtomicBool>,
+    release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Hooks for ExitGateHooks {
+    fn harness_spawned(&self, _pid: u32) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn harness_exit_gate(&self) {
+        self.entered.store(true, Ordering::SeqCst);
+        let (lock, released) = &*self.release;
+        let mut open = lock.lock().unwrap();
+        while !*open {
+            open = released.wait(open).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_stop_answered_during_exit_handling_wins_over_the_restart_limit() {
+    // Deterministic window (b): exit handling is held at the gate with the restart
+    // limit already reached, so only the recorded stop can save the run from a
+    // restart-limit exit (1). The stop is answered while the loop is provably inside
+    // exit handling, and the wrapper then exits 0 as a stop-request stop.
+    let mut fixture = Fixture::new("exitgate", "crash");
+    fixture.config.max_restarts = 0;
+    let hooks = Arc::new(ExitGateHooks {
+        entered: Arc::new(AtomicBool::new(false)),
+        release: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+    });
+    let entered = Arc::clone(&hooks.entered);
+    let config = fixture.config.clone();
+    let run_hooks = Arc::clone(&hooks);
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &*run_hooks));
+    fixture.wait("idle", || {
+        fixture.has_event("status", |data| data["status"] == "idle")
+    });
+    fixture.enqueue("boom", "anything", json!({}));
+    fixture.wait("exit handling held", || entered.load(Ordering::SeqCst));
+    let answer = fixture.request("stop");
+    assert_eq!(answer["ok"], true, "{answer}");
+    {
+        let (lock, released) = &*hooks.release;
+        *lock.lock().unwrap() = true;
+        released.notify_all();
+    }
+    assert_eq!(handle.join().unwrap().unwrap(), 0);
+    assert!(fixture.has_event("lifecycle.stopped", |data| data["cause"] == "stop-request"));
+    let spawns = fixture
+        .events()
+        .iter()
+        .filter(|event| event.kind == "lifecycle.harness_spawned")
+        .count();
+    assert_eq!(spawns, 1, "no relaunch after the stop");
+    assert!(!control::stop_marker_present(&fixture.agent_directory));
 }

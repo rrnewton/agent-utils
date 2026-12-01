@@ -455,3 +455,68 @@ fn a_raw_bridge_send_to_a_headless_agent_keeps_its_raw_mark() {
     assert_eq!(item["raw"], shared["raw"]);
     assert_eq!(item["text"], shared["text"]);
 }
+
+#[test]
+fn a_stop_with_no_wrapper_running_is_recorded_and_definite() {
+    // #2695 window (a): between wrapper generations there is no socket; the stop is
+    // recorded as a marker the next wrapper start honors, and the caller gets a definite
+    // answer instead of "not running".
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    let directory = manager.directory("lead").unwrap();
+    assert!(!crate::headless::control::stop_marker_present(&directory));
+    let answer = manager.headless_control("lead", "stop").unwrap();
+    assert_eq!(answer["answer"]["ok"], true, "{answer}");
+    assert_eq!(answer["answer"]["stopping"], true, "{answer}");
+    assert_eq!(answer["answer"]["recorded"], true, "{answer}");
+    assert!(
+        crate::headless::control::stop_marker_present(&directory),
+        "the stop is durable for the next wrapper start"
+    );
+    let status = manager.status("lead").unwrap();
+    assert_eq!(status["stop_requested"], true, "{status}");
+}
+
+#[test]
+fn a_stop_the_wrapper_does_not_answer_is_retried_within_its_deadline() {
+    // #2695 window (b), client side: the first request is never answered (its reply
+    // channel is dropped, as when the run loop is inside exit handling); the stop must be
+    // asked again instead of reporting a refusal.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    let directory = manager.directory("lead").unwrap();
+    let (sender, receiver) = crate::headless::control::channel();
+    crate::headless::control::serve(
+        &crate::headless::control::socket_path(&directory),
+        sender,
+        |request| request,
+    )
+    .unwrap();
+    let seen = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for request in receiver {
+            match counted.fetch_add(1, Ordering::SeqCst) {
+                // An older wrapper's unanswered reply: no `retryable` field.
+                0 => {
+                    let _ = request
+                        .reply
+                        .send(json!({"ok": false, "error": "the wrapper did not answer in time"}));
+                }
+                // Never answered at all: the reply sender drops with the request and
+                // the server synthesizes its retryable reply.
+                1 => continue,
+                _ => {
+                    let _ = request.reply.send(json!({"ok": true, "stopping": true}));
+                }
+            }
+        }
+    });
+    let answer = manager.headless_control("lead", "stop").unwrap();
+    assert_eq!(answer["answer"]["ok"], true, "{answer}");
+    assert!(
+        seen.load(Ordering::SeqCst) >= 3,
+        "the stop was asked again after each non-answer"
+    );
+}

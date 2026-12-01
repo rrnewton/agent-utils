@@ -7,14 +7,21 @@
 //! permission prompts) and `{"op": "approval", ...}` (answer one: see [`super::approval`]). Every
 //! response has `ok`; a refused request has `ok: false` and `error`. Each request carries the
 //! peer's process ID (`SO_PEERCRED`), which the wrapper checks before it accepts an answer.
+//!
+//! A `stop` is also recorded as `stop-requested.json` in the agent directory (#2695), so a
+//! stop accepted now, or attempted while no wrapper listens between generations, is honored
+//! by the next wrapper start instead of being lost; an explicit start clears the marker.
 
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -44,12 +51,91 @@ pub fn socket_path(agent_directory: &Path) -> PathBuf {
     agent_directory.join(SOCKET)
 }
 
+/// File name of the recorded-stop marker inside the agent directory (#2695).
+pub const STOP_MARKER: &str = "stop-requested.json";
+
+/// The recorded-stop marker path of the agent whose directory is `agent_directory`.
+#[must_use]
+pub fn stop_marker_path(agent_directory: &Path) -> PathBuf {
+    agent_directory.join(STOP_MARKER)
+}
+
+/// Whether a recorded stop for the agent is in effect.
+#[must_use]
+pub fn stop_marker_present(agent_directory: &Path) -> bool {
+    stop_marker_path(agent_directory).symlink_metadata().is_ok()
+}
+
+/// Record a stop for the agent: the next wrapper start honors it (and consumes it)
+/// instead of launching the harness, and an explicit start clears it without the extra
+/// exit. Written when a wrapper accepts a stop and by a stop client that found no
+/// wrapper listening (between generations); a wrapper that completes the stop clears
+/// it again, so it outlives only a stop no wrapper carried out. The write is a
+/// no-follow temp file renamed into place, mode 0600.
+pub fn write_stop_marker(agent_directory: &Path, cause: &str) -> io::Result<()> {
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let document = json!({"cause": cause, "at": at, "pid": std::process::id()});
+    let mut bytes = serde_json::to_vec(&document)?;
+    bytes.push(b'\n');
+    // Per-process-unique temp name: connection threads and the run loop can record a
+    // stop concurrently, and a shared temp makes the second rename lose with ENOENT.
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = agent_directory.join(format!(
+        ".{STOP_MARKER}.tmp-{}-{}",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, stop_marker_path(agent_directory)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
+/// Clear a recorded stop (an explicit start supersedes it).
+pub fn clear_stop_marker(agent_directory: &Path) {
+    let _ = std::fs::remove_file(stop_marker_path(agent_directory));
+}
+
 /// Bind the socket (replacing a stale one; the caller holds the headless lock) and serve it on a
 /// background thread, handing each request to `sink`. Returns the bound path.
 pub fn serve<T: Send + 'static>(
     path: &Path,
     sink: Sender<T>,
     wrap: fn(Request) -> T,
+) -> io::Result<PathBuf> {
+    serve_inner(path, sink, wrap, None)
+}
+
+/// Like [`serve`], but a `stop` request is answered by the connection thread itself:
+/// it records the stop marker, sets `stop_requested` for the run loop to observe, and
+/// answers at once. Exit handling can keep the run loop busy past [`ANSWER_WAIT`]
+/// (#2695), so a stop must never wait in its channel.
+pub fn serve_stoppable<T: Send + 'static>(
+    path: &Path,
+    sink: Sender<T>,
+    wrap: fn(Request) -> T,
+    stop_requested: Arc<AtomicBool>,
+) -> io::Result<PathBuf> {
+    serve_inner(path, sink, wrap, Some(stop_requested))
+}
+
+fn serve_inner<T: Send + 'static>(
+    path: &Path,
+    sink: Sender<T>,
+    wrap: fn(Request) -> T,
+    stop_requested: Option<Arc<AtomicBool>>,
 ) -> io::Result<PathBuf> {
     if path.as_os_str().len() >= 108 {
         return Err(io::Error::other(format!(
@@ -65,23 +151,38 @@ pub fn serve<T: Send + 'static>(
     }
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let marker_directory = path.parent().map(Path::to_path_buf);
     thread::Builder::new()
         .name("headless-control".to_owned())
         .spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let sink = sink.clone();
+                let stop_requested = stop_requested.clone();
+                let marker_directory = marker_directory.clone();
                 let _ = thread::Builder::new()
                     .name("headless-control-conn".to_owned())
                     .spawn(move || {
-                        let _ = handle(stream, &sink, wrap);
+                        let _ = handle(
+                            stream,
+                            &sink,
+                            wrap,
+                            stop_requested.as_ref(),
+                            marker_directory.as_deref(),
+                        );
                     });
             }
         })?;
     Ok(path.to_path_buf())
 }
 
-fn handle<T>(stream: UnixStream, sink: &Sender<T>, wrap: fn(Request) -> T) -> io::Result<()> {
+fn handle<T>(
+    stream: UnixStream,
+    sink: &Sender<T>,
+    wrap: fn(Request) -> T,
+    stop_requested: Option<&Arc<AtomicBool>>,
+    marker_directory: Option<&Path>,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let (peer, peer_uid) = match super::approval::peer_credentials(&stream) {
@@ -94,6 +195,23 @@ fn handle<T>(stream: UnixStream, sink: &Sender<T>, wrap: fn(Request) -> T) -> io
         reader.read_line(&mut line)?;
     }
     let response = match serde_json::from_str::<Value>(line.trim()) {
+        Ok(body)
+            if body.get("op").and_then(Value::as_str) == Some("stop")
+                && stop_requested.is_some() =>
+        {
+            // Answered here, never queued behind the run loop (#2695): record the stop
+            // durably first (the loop records it again when it observes the flag), then
+            // flag it. `recorded` tells the caller whether the durable record landed;
+            // the flag alone still stops this wrapper.
+            let recorded = match marker_directory {
+                Some(directory) => write_stop_marker(directory, "stop-request").is_ok(),
+                None => false,
+            };
+            if let Some(flag) = stop_requested {
+                flag.store(true, Ordering::SeqCst);
+            }
+            json!({"ok": true, "stopping": true, "recorded": recorded})
+        }
         Ok(body) if body.get("op").and_then(Value::as_str).is_some() => {
             let (reply, answer) = mpsc::sync_channel(1);
             if sink
@@ -107,9 +225,9 @@ fn handle<T>(stream: UnixStream, sink: &Sender<T>, wrap: fn(Request) -> T) -> io
             {
                 json!({"ok": false, "error": "the wrapper is shutting down"})
             } else {
-                answer.recv_timeout(ANSWER_WAIT).unwrap_or_else(
-                    |_| json!({"ok": false, "error": "the wrapper did not answer in time"}),
-                )
+                answer.recv_timeout(ANSWER_WAIT).unwrap_or_else(|_| {
+                    json!({"ok": false, "error": "the wrapper did not answer in time", "retryable": true})
+                })
             }
         }
         _ => json!({"ok": false, "error": "a request is one JSON object with an \"op\" string"}),
@@ -211,6 +329,85 @@ mod tests {
             serde_json::from_str::<Value>(&line).unwrap()
         };
         assert_eq!(answer["ok"], false);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stop_is_answered_without_the_run_loop_and_records_a_marker() {
+        // #2695: exit handling can keep the run loop busy past the answer wait, so a stop
+        // must not wait for it. Nothing here ever drains the request channel.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let dir =
+            std::env::temp_dir().join(format!("agentctl-control-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = socket_path(&dir);
+        let (sender, receiver) = channel();
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        serve_stoppable(
+            &path,
+            sender,
+            |request| request,
+            Arc::clone(&stop_requested),
+        )
+        .unwrap();
+        let answer = request(&path, &json!({"op": "stop"}), Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            answer,
+            json!({"ok": true, "stopping": true, "recorded": true})
+        );
+        assert!(
+            stop_requested.load(Ordering::SeqCst),
+            "the loop sees the stop"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "the stop never waited in the run loop's channel"
+        );
+        assert!(
+            stop_marker_present(&dir),
+            "an accepted stop is durable across a wrapper restart"
+        );
+        // Other ops still go through the channel.
+        let server = thread::spawn(move || {
+            let request = receiver.recv().unwrap();
+            assert_eq!(request.body["op"], "status");
+            request.reply.send(json!({"ok": true})).unwrap();
+        });
+        let answer = request(&path, &json!({"op": "status"}), Duration::from_secs(5)).unwrap();
+        assert_eq!(answer["ok"], true);
+        server.join().unwrap();
+        clear_stop_marker(&dir);
+        assert!(!stop_marker_present(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stop_whose_marker_cannot_be_written_says_so() {
+        // The flag still stops this wrapper, but the caller must not be told the stop
+        // is durable when the record did not land (#2695).
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let dir =
+            std::env::temp_dir().join(format!("agentctl-control-stop-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = socket_path(&dir);
+        let (sender, _receiver) = channel();
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        serve_stoppable(
+            &path,
+            sender,
+            |request| request,
+            Arc::clone(&stop_requested),
+        )
+        .unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let answer = request(&path, &json!({"op": "stop"}), Duration::from_secs(5)).unwrap();
+        assert_eq!(answer["ok"], true);
+        assert_eq!(answer["recorded"], false, "{answer}");
+        assert!(stop_requested.load(Ordering::SeqCst));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

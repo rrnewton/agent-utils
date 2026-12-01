@@ -754,6 +754,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .is_some_and(|tab| self.client.close_tab(tab).is_ok());
         self.change_marker(agent_name, &record.token, &token, |_| false)?;
         drop(lock);
+        // A handback is an explicit relaunch: clear any recorded stop first, or the
+        // unit-started wrapper would honor it and exit at once (#2695).
+        hcontrol::clear_stop_marker(&directory);
         let unit = marker["systemd_unit"].as_str().map(str::to_owned);
         let mut unit_error = None;
         if let Some(unit) = &unit {

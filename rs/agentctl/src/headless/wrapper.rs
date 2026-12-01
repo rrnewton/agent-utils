@@ -175,6 +175,10 @@ pub trait Hooks {
     fn harness_initialized(&self, pid: u32) -> std::result::Result<(), String> {
         self.harness_spawned(pid)
     }
+    /// Called inside harness exit handling, after the process is reaped and before the
+    /// restart/stop decision. The default does nothing; tests block here to act while
+    /// exit handling is provably in progress (#2695).
+    fn harness_exit_gate(&self) {}
 }
 
 /// Hooks that record nothing.
@@ -455,6 +459,10 @@ struct Wrapper {
     pending_controls: HashMap<String, SyncSender<Value>>,
     next_request: u64,
     interrupt_requested: bool,
+    /// Set by the control threads when a stop is answered there (#2695); folded into
+    /// `stopping` at the loop top and inside exit handling, so an answered stop can
+    /// never lose to a restart-limit give-up in the same handling.
+    stop_requested: Arc<AtomicBool>,
     stopping: Option<String>,
     stop_deadline: Option<Instant>,
     /// Deliver nothing until released (a takeover holds deliveries while it waits for the turn
@@ -1931,10 +1939,17 @@ impl Wrapper {
                 }
             }
             "stop" => {
+                // Socket stops are answered by the connection thread (serve_stoppable)
+                // and arrive here only through a direct channel; same recording either
+                // way, so an accepted stop survives this wrapper (#2695).
+                let mut recorded = true;
                 if self.stopping.is_none() {
                     self.stopping = Some("stop-request".to_owned());
+                    recorded =
+                        control::write_stop_marker(&self.config.agent_directory, "stop-request")
+                            .is_ok();
                 }
-                json!({"ok": true, "stopping": true})
+                json!({"ok": true, "stopping": true, "recorded": recorded})
             }
             "hold" => {
                 self.held = true;
@@ -2525,12 +2540,13 @@ impl Wrapper {
     }
 
     /// The harness's output ended: reap it, then restart it or give up.
-    fn harness_exited(&mut self) -> Result<Option<i32>> {
+    fn harness_exited(&mut self, hooks: &dyn Hooks) -> Result<Option<i32>> {
         let Some(mut harness) = self.harness.take() else {
             return Ok(None);
         };
         drop(harness.input.take());
         let status = wait_bounded(&mut harness.child, Duration::from_secs(10));
+        hooks.harness_exit_gate();
         let code = status.and_then(|status| status.code());
         // A launcher can exit while its real harness, in the same process group, keeps the
         // session open; nothing of the group may outlive the harness record.
@@ -2579,6 +2595,9 @@ impl Wrapper {
         for (_, reply) in self.pending_controls.drain() {
             let _ = reply.try_send(json!({"ok": false, "error": "the harness exited"}));
         }
+        // A stop answered while this exit was being handled must win over the
+        // restart-limit give-up below (#2695): it was already told "stopping".
+        self.observe_recorded_stop();
         if let Some(cause) = self.stopping.clone() {
             self.emit(
                 "lifecycle.harness_exited",
@@ -2703,10 +2722,25 @@ impl Wrapper {
             .is_some_and(|at| at.elapsed() > Duration::from_secs(5))
     }
 
+    /// Fold any stop recorded outside the loop into `stopping`: a control stop answered
+    /// by its connection thread (#2695), or a marker a client recorded when it found no
+    /// socket (possibly racing this wrapper's own start). The marker write here covers
+    /// a failed best-effort write on the answering thread.
+    fn observe_recorded_stop(&mut self) {
+        if self.stopping.is_none()
+            && (self.stop_requested.load(Ordering::SeqCst)
+                || control::stop_marker_present(&self.config.agent_directory))
+        {
+            self.stopping = Some("stop-request".to_owned());
+            let _ = control::write_stop_marker(&self.config.agent_directory, "stop-request");
+        }
+    }
+
     fn begin_stop_if_requested(&mut self, terminate: &AtomicBool) {
         if terminate.load(Ordering::SeqCst) && self.stopping.is_none() {
             self.stopping = Some("signal".to_owned());
         }
+        self.observe_recorded_stop();
         if self.stopping.is_some() && self.stop_deadline.is_none() {
             self.stop_deadline = Some(Instant::now() + self.config.stop_timeout);
             if let Some(harness) = self.harness.as_mut() {
@@ -3156,11 +3190,34 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
     let mut writer = EventWriter::open(&events_dir, &config.agent)
         .map_err(|error| io_fail("open event log", error))?;
     writer.set_session(Some(config.session.clone()));
+    // #2695: a stop recorded while no wrapper listened (or accepted by a previous
+    // wrapper that died before stopping) is honored here, before any harness launches.
+    // Honoring consumes the marker: the stop has been effected, and a further start is
+    // a fresh decision that runs normally. Exit 0: this is a clean, requested stop.
+    if control::stop_marker_present(&config.agent_directory) {
+        writer
+            .append(
+                "lifecycle.stopped",
+                None,
+                json!({"cause": "stop-request", "honored_stop_marker": true}),
+            )
+            .map_err(|error| io_fail("write event log", error))?;
+        control::clear_stop_marker(&config.agent_directory);
+        eprintln!(
+            "agentctl run-headless: a stop was recorded for {}; not starting the harness (the recorded stop is now consumed; a further start runs normally)",
+            config.agent
+        );
+        return Ok(0);
+    }
     let (sender, receiver): (Sender<Message>, Receiver<Message>) = mpsc::channel();
-    control::serve(
+    // Set by the control threads when a stop arrives, so the stop is answered even
+    // while this loop is inside harness exit handling (#2695).
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    control::serve_stoppable(
         &control::socket_path(&config.agent_directory),
         sender.clone(),
         control_message,
+        Arc::clone(&stop_requested),
     )
     .map_err(|error| io_fail("serve control socket", error))?;
     let generation = writer.generation();
@@ -3184,6 +3241,7 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         pending_controls: HashMap::new(),
         next_request: 0,
         interrupt_requested: false,
+        stop_requested: Arc::clone(&stop_requested),
         stopping: None,
         stop_deadline: None,
         held: false,
@@ -3226,8 +3284,13 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         let text = wrapper.restart_text("Your headless wrapper restarted after an unclean stop");
         wrapper.enqueue_notice(&format!("restart-g{generation}"), &text)?;
     }
-    wrapper.spawn_harness(hooks)?;
-    wrapper.set_status("idle")?;
+    // A stop recorded after the startup check (a client that raced the socket bind)
+    // must not be followed by a spawn (#2695): the loop's first tick ends the run.
+    wrapper.observe_recorded_stop();
+    if wrapper.stopping.is_none() {
+        wrapper.spawn_harness(hooks)?;
+        wrapper.set_status("idle")?;
+    }
     let exit = loop {
         wrapper.begin_stop_if_requested(&terminate);
         match receiver.recv_timeout(Duration::from_millis(250)) {
@@ -3246,7 +3309,7 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
                     .as_ref()
                     .is_some_and(|harness| harness.instance == instance)
                 {
-                    if let Some(code) = wrapper.harness_exited()? {
+                    if let Some(code) = wrapper.harness_exited(hooks)? {
                         break code;
                     }
                 }
@@ -3256,7 +3319,7 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
             Err(RecvTimeoutError::Disconnected) => break 1,
         }
         if wrapper.harness_gone_without_eof() {
-            if let Some(code) = wrapper.harness_exited()? {
+            if let Some(code) = wrapper.harness_exited(hooks)? {
                 break code;
             }
         }
@@ -3277,15 +3340,26 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         wrapper.check_ack_deadline()?;
         wrapper.check_approval_deadlines()?;
         wrapper.enforce_stop_deadline();
+        // A stop answered during this tick's receive must be seen before the exit and
+        // restart decisions below, not one tick later (#2695).
+        wrapper.observe_recorded_stop();
         if wrapper.harness.is_none() && wrapper.stopping.is_some() {
             wrapper.set_status("stopped")?;
             let cause = wrapper.stopping.clone();
             wrapper.emit("lifecycle.stopped", None, json!({"cause": cause}))?;
             break 0;
         }
-        if wrapper.harness.is_none() && wrapper.restart_at.is_some_and(|at| Instant::now() >= at) {
+        if wrapper.harness.is_none()
+            && wrapper.stopping.is_none()
+            && wrapper.restart_at.is_some_and(|at| Instant::now() >= at)
+        {
             wrapper.restart_at = None;
             wrapper.recover(false)?;
+            // And not during recovery either: no spawn follows a recorded stop.
+            wrapper.observe_recorded_stop();
+            if wrapper.stopping.is_some() {
+                continue;
+            }
             wrapper.spawn_harness(hooks)?;
             wrapper.idle_since = Instant::now();
             wrapper.set_status("idle")?;
@@ -3301,6 +3375,14 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
             wrapper.maybe_deliver()?;
         }
     };
+    // A completed stop-request stop clears its own marker (#2695): the marker exists to
+    // carry a stop across a wrapper that could not carry it out (died, or none ran), so
+    // a supervisor starting this wrapper again (a unit start after turnover/handback)
+    // must run, not honor a stale record. Cleared before the socket goes, so a stop
+    // arriving during shutdown records a fresh marker instead of racing this clear.
+    if exit == 0 && wrapper.stopping.as_deref() == Some("stop-request") {
+        control::clear_stop_marker(&wrapper.config.agent_directory);
+    }
     let _ = std::fs::remove_file(control::socket_path(&wrapper.config.agent_directory));
     drop(wrapper);
     drop(lock);
