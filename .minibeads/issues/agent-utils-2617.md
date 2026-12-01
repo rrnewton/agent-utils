@@ -48,4 +48,4 @@ Evidence is local fixtures only, never the live page.
 
 Number allocated by coordb on 2026-11-30; owner fast-track. Filed by mu-jumpstay, issue file only.
 
-Related: `#2620 vibe-talk-second-link-never-lands` (separate landing failure), `#2423` (the found-message hold), `#2426` R3/R4 (link landings and passive seams), `#2503`/`#2504` (passive seam growth), ui-rules R12.
+Related: `#2620 vibe-talk-second-link-never-lands` (separate landing failure), `#2654 vibe-talk-search-hit-landing-shared-path` (the one remaining landing path outside `landOnTarget`), `#2423` (the found-message hold), `#2426` R3/R4 (link landings and passive seams), `#2503`/`#2504` (passive seam growth), ui-rules R12.
