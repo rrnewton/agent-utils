@@ -22,13 +22,21 @@ const AUTOPLAY_WORDS = Object.freeze({ on: "Autoplay", off: "Autoplay" } as cons
 const AUTOPLAY_HISTORY_LIMIT = 10;
 
 /**
- * `#2623`. One finished read on the trail: the messages it read (`parts`, as the
- * read named them) and the index of its last segment — the chunk Back lands on,
- * so the previous message is rejoined where it ended, as one connected stream.
+ * `#2623`. Where a finished read ended, as the read itself names it: its final
+ * segment's `part` and `block` (a cloud read), or its final `chunk` (the device
+ * voice). Back restarts the read there, so the previous message is rejoined at
+ * its last chunk, as one connected stream.
  */
+export interface AutoplayResume {
+  readonly part: number;
+  readonly block: number | null;
+  readonly chunk: number | null;
+}
+
+/** `#2623`. One finished read on the trail: the messages it read (`parts`, as the read named them) and where it ended. */
 export interface AutoplayTrailEntry {
   readonly parts: readonly string[];
-  readonly segment: number;
+  readonly at: AutoplayResume;
 }
 
 export interface AutoplayDependencies<Pane> {
@@ -74,12 +82,12 @@ export interface Autoplay {
   /** The read of message `id`, in progress, goes on to nothing when it ends (Hang up); null forgets a halt (Stop). */
   halt(id: string | null): void;
   /**
-   * `#2623`. A read of `parts` heard to its end, with `segment` the index of its
-   * last segment: put it on the trail Back walks, newest last, the oldest dropped
-   * past `AUTOPLAY_HISTORY_LIMIT`. Only an advance leaves a trail — the caller
-   * calls this where autoplay goes on — and with autoplay off nothing is kept.
+   * `#2623`. A read of `parts` heard to its end, ending at `at`: put it on the
+   * trail Back walks, newest last, the oldest dropped past
+   * `AUTOPLAY_HISTORY_LIMIT`. Only an advance leaves a trail — the caller calls
+   * this where autoplay goes on — and with autoplay off nothing is kept.
    */
-  rememberFinished(parts: readonly string[], segment: number): void;
+  rememberFinished(parts: readonly string[], at: AutoplayResume): void;
   /**
    * `#2623`. Take the newest read off the trail for Back to land on, or null
    * where the trail is empty (Back then keeps its old meaning: the read it is
@@ -160,9 +168,13 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
     halt(id) {
       halted = id;
     },
-    rememberFinished(parts, segment) {
+    rememberFinished(parts, at) {
       if (!on() || parts.length === 0) return;
-      trail.push({ parts: [...parts], segment: Math.max(0, Math.floor(segment) || 0) });
+      const whole = (value: number | null) => (value === null ? null : Math.max(0, Math.floor(value) || 0));
+      trail.push({
+        parts: [...parts],
+        at: { part: Math.max(0, Math.floor(at.part) || 0), block: whole(at.block), chunk: whole(at.chunk) },
+      });
       if (trail.length > AUTOPLAY_HISTORY_LIMIT) trail.splice(0, trail.length - AUTOPLAY_HISTORY_LIMIT);
     },
     takePrevious() {

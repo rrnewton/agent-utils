@@ -211,6 +211,19 @@ export interface ReadAloudDependencies<Column = unknown> {
   drawnTop?(row: HTMLElement): number;
   /** Move the list by `delta` through the one scroll owner (`#1251`). */
   nudge?(area: HTMLElement, delta: number): void;
+  /**
+   * `#2623 vibe-talk-autoplay-back-to-previous-message`. A read of `parts` heard to its end, ending at
+   * `at` (its final segment's part and block, or its device chunk): kept on the trail Back walks.
+   */
+  rememberFinishedRead?(parts: string[], at: { part: number; block: number | null; chunk: number | null }): void;
+  /** `#2623`. Take the newest finished read off the trail for Back, or null where there is none. */
+  takePreviousRead?(): { parts: readonly string[]; at: { part: number; block: number | null; chunk: number | null } } | null;
+  /**
+   * `#2623`. Make the message `parts` stands for reachable and landed on (its folded run opened, the
+   * row placed and held through the one target landing): true where a row was landed on. Reading it
+   * stays this owner's; the page only places the row.
+   */
+  landOnPreviousRead?(parts: readonly string[]): boolean;
   readonly currentView: string;
   selectedChannelId(): string;
   shownChannelList(): HTMLOListElement;
@@ -925,6 +938,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
           endReadGoingOn(false);
           setReadState("ready");
         } else {
+          // `#2623`: this read, heard to its end, is kept for Back before anything goes on.
+          rememberFinished(parts, nowPlaying ? nowPlaying.segments : undefined, nowPlaying ? nowPlaying.chunk : undefined);
           // `#886 voice-page-autoplay`: what reads next is found before the archive can redraw the list.
           const next = deps.nextAfterRead ? deps.nextAfterRead(parts) : null;
           endReadGoingOn(next !== null);
@@ -3643,6 +3658,21 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   }
 
   /**
+   * `#2623 vibe-talk-autoplay-back-to-previous-message`. Keep a message read heard to its end on the
+   * trail Back walks, at the place it ended: a cloud read's final segment, a device read's final
+   * chunk. Only the three heard-to-its-end paths call this; a document never reaches one.
+   */
+  function rememberFinished(parts: string[], segments: readonly SpeechSegment[] | undefined, chunk: number | undefined) {
+    if (!deps.rememberFinishedRead) return;
+    const last = segments && segments.length > 0 ? segments[segments.length - 1]! : null;
+    deps.rememberFinishedRead(parts, {
+      part: last ? last.part : 0,
+      block: last ? last.block : null,
+      chunk: typeof chunk === "number" ? chunk : null,
+    });
+  }
+
+  /**
    * `#886 voice-page-autoplay`. A read heard to its end, stopped: where autoplay may go on (`goingOn`), as a jump
    * does, keeping the media keys and the audio output, which the next read, started from no gesture (a locked
    * phone, a steering wheel), could not take back.
@@ -3734,6 +3764,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   /** Previous (-1) or Next (+1). Previous on the first block starts it again. */
   function stepReading(delta: number) {
     const playing = effectivePlaying();
+    // `#2623`: a device read has no segments to step, but its first chunk still goes back.
+    if (playing !== null && !playing.segments) {
+      return delta < 0 && playing.chunk === 0 ? goBackToPrevious() : false;
+    }
     if (playing === null || !playing.segments) return false;
     // `#2266`: on a document the thin arrows step visible chunks — one
     // model block a press, so every step changes the lit chunk (a
@@ -3761,12 +3795,41 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       // Next on the last block finishes the message, exactly as hearing it out
       // does (owner reply 205): stop, and archive it as read. Autoplay's next
       // read is consulted the same way, so with Autoplay on the read goes on.
+      rememberFinished(playing.parts, playing.segments, playing.chunk);
       const next = deps.nextAfterRead ? deps.nextAfterRead(playing.parts) : null;
       endReadGoingOn(next !== null);
       goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: playing.parts }))());
       return true;
     }
+    // `#2623 vibe-talk-autoplay-back-to-previous-message`. Previous on the first chunk goes back to
+    // the last chunk of the message read before this one, where the trail has one, as though the two
+    // were one connected stream: the page opens and lands its row (through the one target landing),
+    // and this owner reads it where it ended, held where this read is held. Back archives nothing,
+    // marks nothing read and starts nothing by itself afterwards; with an empty trail, or no row to
+    // land on, Previous keeps its old meaning and the chunk starts again.
+    if (delta < 0 && (playing.segment === undefined || playing.segment === 0) &&
+        (typeof playing.chunk !== "number" || playing.chunk === 0) && goBackToPrevious()) {
+      return true;
+    }
     return jumpReading(playing.segment! + delta);
+  }
+
+  /**
+   * `#2623`. The reader's Back to the message read before this one: take it off the trail, have the
+   * page land its row, and read it where it ended. False where the trail is empty or no row stands
+   * for it, and the caller keeps Previous's old meaning. A device read has no segments to step, so
+   * its caller reaches here on its chunk alone.
+   */
+  function goBackToPrevious(): boolean {
+    if (!deps.takePreviousRead || !deps.landOnPreviousRead) return false;
+    const entry = deps.takePreviousRead();
+    if (entry === null || entry.parts.length === 0 || !deps.landOnPreviousRead(entry.parts)) return false;
+    const hold = readingPaused();
+    deps.guardQuietly(() => readAloud([...entry.parts], {
+      part: entry.at.part, block: entry.at.block,
+      ...(entry.at.chunk !== null ? { chunk: entry.at.chunk } : {}), hold,
+    }))();
+    return true;
   }
 
   /**
@@ -4881,6 +4944,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       // A jump made while held cues its block up held (`#434 read-aloud-pause`).
       hold: from !== null && from.hold === true,
       onEnded: () => {
+        // `#2623`: this read, heard to its end, is kept for Back before anything goes on.
+        rememberFinished(parts, segments, undefined);
         // `#886 voice-page-autoplay`: what reads next is found before the archive can redraw the list.
         const next = deps.nextAfterRead ? deps.nextAfterRead(parts) : null;
         endReadGoingOn(next !== null);

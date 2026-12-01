@@ -1464,6 +1464,156 @@ test("`#1035 read-next-finish`: the right-arrow key steps the read and finishes 
   assert.equal(page.el("read-steer").hidden, true, "the strip outlived the read the arrow finished");
 });
 
+// --- `#2623 vibe-talk-autoplay-back-to-previous-message`: Back rejoins the message read before ----
+
+/** A page with Autoplay on and three messages of three blocks each, in Read. */
+async function trailRead() {
+  const page = newPage(new Map([["vibe-talk.voice.autoplay", "1"]]));
+  page.enableStreamedAudio();
+  page.enableAbort();
+  const ids = ["1000000000000000001", "1000000000000000002", "1000000000000000003"];
+  for (const id of ids) page.speechBlocks[id] = BLOCKED_KINDS;
+  await signIn(page);
+  const rows = await inReadingMode(page, ids.map((id, at) => message({
+    id, author_id: `100000000000000001${at}`,
+    content: "The run finished.\n\n- the budget landed\n- the rewrite is a draft",
+    content_html: BLOCKED_HTML, timestamp: `2026-08-19T05:3${at}:00.000Z`,
+  })));
+  return { page, rows, ids };
+}
+
+/** The messages streamed so far, in order, consecutive blocks of one read counted once. */
+const streamedMessages = (page) => page.audioStreams
+  .map((stream) => (/ticket-for-([^/?]+)/.exec(String(stream.url)) || [])[1])
+  .filter((id, at, all) => id && (at === 0 || all[at - 1] !== id));
+
+/** Hear the read in progress out, block by block, until Autoplay has gone on. */
+async function hearOut(page, fromStream) {
+  let at = fromStream;
+  for (let block = 0; block < 3; block += 1) {
+    const stream = page.audioStreams[at];
+    at += 1;
+    stream.controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(100).fill(0x2000))));
+    await page.settle();
+    stream.controller.drop();
+    await page.settle();
+  }
+  // The scheduled blocks end, as a listener's ear would end them, and the read is heard out.
+  for (const source of [...page.audio.sources]) if (source.onended) source.onended();
+  await page.settle();
+  return at;
+}
+
+/** Finish the read in progress from its strip: Next through its blocks, the last finishing it. */
+async function finishFromStrip(page) {
+  await page.el("read-next").click();
+  await page.settle();
+  await page.el("read-next").click();
+  await page.settle();
+  await page.el("read-next").click();
+  await page.settle();
+}
+
+test("`#2623 vibe-talk-autoplay-back-to-previous-message`: after Autoplay advances, Previous on the first chunk reads the previous message from its last chunk, archiving nothing more", async () => {
+  const { page, rows, ids } = await trailRead();
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  // Hear the first message out; Autoplay goes on to the second, at its first chunk.
+  await hearOut(page, 0);
+  assert.equal(page.el("read-steer-count").text(), "1 of 3", "Autoplay did not go on to the second message");
+  assert.deepEqual(page.dismissCalls, [{ messages: [ids[0]] }]);
+  // Back: the first message again, from its last chunk, still archived, nothing more archived.
+  await page.el("read-prev").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "3 of 3", "Back did not land on the previous message's last chunk");
+  assert.equal(litBlock(page.el("discord-log").children[0]), "li:the rewrite is a draft", "Back did not light the last chunk");
+  assert.equal(blockOf(page.audioStreams.at(-1).url), "2", "Back did not read the last chunk");
+  assert.deepEqual(page.dismissCalls, [{ messages: [ids[0]] }], "Back archived or marked something read");
+  assert.equal(rowState(page, 0).archived, "true", "the message Back returned to was un-archived");
+  // Nothing goes on by itself after Back: the read stands where Back put it.
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "3 of 3", "the read moved on by itself after Back");
+});
+
+test("`#2623 vibe-talk-autoplay-back-to-previous-message`: the trail walks back more than one message, newest first", async () => {
+  const { page, rows, ids } = await trailRead();
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  // Previous with an empty trail keeps its old meaning: the first chunk starts again.
+  await page.el("read-prev").click();
+  await page.settle();
+  assert.equal(blockOf(page.audioStreams.at(-1).url), "0", "Previous on the first chunk with no trail did not start it again");
+  assert.deepEqual(streamedMessages(page), [ids[0]]);
+  await finishFromStrip(page);
+  assert.deepEqual(streamedMessages(page), [ids[0], ids[1]], "Autoplay did not go on to the second message");
+  await finishFromStrip(page);
+  assert.deepEqual(streamedMessages(page), [ids[0], ids[1], ids[2]], "Autoplay did not go on to the third message");
+  assert.deepEqual(page.dismissCalls.map((call) => call.messages[0]), [ids[0], ids[1]]);
+  // Back to the second message's last chunk, then through it to its first, then Back to the first's last.
+  await page.el("read-prev").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "3 of 3", "Back did not land on the second message's last chunk");
+  assert.equal(litBlock(page.el("discord-log").children[1]), "li:the rewrite is a draft");
+  await page.el("read-prev").click();
+  await page.settle();
+  await page.el("read-prev").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+  await page.el("read-prev").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "3 of 3", "the second Back did not reach the first message's last chunk");
+  assert.equal(litBlock(page.el("discord-log").children[0]), "li:the rewrite is a draft");
+  assert.deepEqual(page.dismissCalls.map((call) => call.messages[0]), [ids[0], ids[1]], "the walk back archived something");
+});
+
+test("`#2623 vibe-talk-autoplay-back-to-previous-message`: under Fold read, Back unfolds the archived message in place and lands on its last chunk", async () => {
+  const { page, rows, ids } = await trailRead();
+  await chooseReadMode(page, "Fold read");
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  await finishFromStrip(page);
+  await finishFromStrip(page);
+  assert.deepEqual(streamedMessages(page), [ids[0], ids[1], ids[2]]);
+  const folded = [...page.el("discord-log").children];
+  assert.equal(folded[1].getAttribute("data-read-run"), "member", "the second message was not folded away");
+  assert.equal(folded[1].hidden, true, "the folded message still stands open");
+  await page.el("read-prev").click();
+  await page.settle();
+  const landed = page.el("discord-log").children[1];
+  assert.equal(landed.hidden, false, "Back left the folded message hidden");
+  assert.notEqual(landed.getAttribute("data-read-run"), "member", "Back left the message in its folded run");
+  assert.equal(page.el("read-steer-count").text(), "3 of 3", "Back did not land on its last chunk");
+  assert.equal(litBlock(landed), "li:the rewrite is a draft");
+  assert.equal(rowState(page, 1).archived, "true", "Back un-archived the message it returned to");
+  assert.deepEqual(page.dismissCalls.map((call) => call.messages[0]), [ids[0], ids[1]], "Back archived something more");
+});
+
+test("`#2623 vibe-talk-autoplay-back-to-previous-message`: the device voice goes back too, to the last chunk it spoke", async () => {
+  const page = devicePage(undefined, new Map([["vibe-talk.voice.autoplay", "1"]]));
+  await signIn(page);
+  const first = "First message opens here. " + "It keeps talking through several short sentences as it goes. ".repeat(3) + "First message ends with this tail.";
+  const second = "Second message opens here. " + "It also keeps talking for a while in short sentences. ".repeat(3) + "Second message ends with this tail.";
+  const rows = await inReadingMode(page, [
+    message({ id: "1000000000000000001", author_id: "1000000000000000010", content: first, timestamp: "2026-08-19T05:30:00.000Z" }),
+    message({ id: "1000000000000000002", author_id: "1000000000000000011", content: second, timestamp: "2026-08-19T05:40:00.000Z" }),
+  ]);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  for (let at = 0; at < 20 && !String(page.deviceSpeech.utterances.at(-1).text).includes("Second message"); at += 1) {
+    page.deviceSpeech.utterances.at(-1).end();
+    await page.settle();
+  }
+  assert.match(String(page.deviceSpeech.utterances.at(-1).text), /Second message/, "Autoplay did not go on with the device voice");
+  assert.equal(page.dismissCalls.length, 1, "the first message was not archived as it finished");
+  const spoken = page.deviceSpeech.utterances.length;
+  await page.el("read-prev").click();
+  await page.settle();
+  assert.match(String(page.deviceSpeech.utterances.at(-1).text), /First message ends with this tail/,
+    "Back did not speak the first message's last chunk");
+  assert.equal(page.dismissCalls.length, 1, "Back archived something more");
+  assert.equal(page.deviceSpeech.utterances.length, spoken + 1, "something else was read after Back");
+});
+
 // --- `#2624 vibe-talk-nested-chunk-navigator` (was `#627 scrubber-thumb-arrows`, revised `#2266`): the big arrows jump groups, the small ones step chunks -------------
 
 /** A message of two sections under headings: h2, p, p, h2, p. Sections begin at blocks 0 and 3. */

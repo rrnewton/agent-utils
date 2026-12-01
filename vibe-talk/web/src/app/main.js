@@ -1065,6 +1065,10 @@ function readAloudOwner() {
     floatingClearance: (area) => floatingClearance(area),
     drawnTop: (row) => drawnTop(row),
     nudge: (area, delta) => scrollKeeping.nudge(area, delta),
+    // `#2623 vibe-talk-autoplay-back-to-previous-message`. The trail Back walks, and its landing.
+    rememberFinishedRead: (parts, at) => autoplay.rememberFinished(parts, at),
+    takePreviousRead: () => autoplay.takePrevious(),
+    landOnPreviousRead: (parts) => landOnPreviousRead(parts),
     get currentView() { return screens.view(); },
     get selectedChannelId() { return selectedChannelId; },
     get shownChannelList() { return /** @type {() => HTMLOListElement} */ (shownChannelList); },
@@ -4407,6 +4411,37 @@ const autoplay = createAutoplay({
     : guardQuietly(() => readAloudOwner().readAloud(idsOf(row), null, "autoplay"))()),
   setStatus: (text) => setStatus(text),
 });
+
+/**
+ * `#2623 vibe-talk-autoplay-back-to-previous-message`. Whether Back also un-archives the message
+ * it returns to. The liaison's default is no: it stays archived (Done) while it stands visible and
+ * focused. The owner's word on thread 435 flips only this switch.
+ */
+const BACK_UNARCHIVES = false;
+
+/**
+ * `#2623`. Back to the message read before the one playing: find its row in the panes a read can
+ * be in (a folded run's hidden member included), open its run where it is folded into one, and
+ * land on it through the one target landing (`#2617`), which opens it whole, places it and arms
+ * its stay-put hold — no hold is armed here. False where no row stands for it (Hide read draws
+ * none), and Back then keeps its old meaning. Reading it stays the read owner's.
+ *
+ * @param {readonly string[]} parts
+ */
+function landOnPreviousRead(parts) {
+  const id = String(parts[0] || "");
+  if (!id) return false;
+  for (const pane of [...new Set([activePane(), ...KEY_PANES].filter(Boolean))]) {
+    const row = paneRows(pane).find((/** @type {HTMLElement} */ one) => idsOf(one).includes(id)) ||
+      paneRowFor(pane, id, false) || paneRowFor(pane, id, true);
+    if (!row) continue;
+    if (row.hasAttribute("data-read-run")) openReadRun(row);
+    if (!landOnTarget(row, id, (/** @type {HTMLElement} */ landed) => revealRow(landed))) return false;
+    if (BACK_UNARCHIVES) void restoreMessages(parts.map(String));
+    return true;
+  }
+  return false;
+}
 
 // --- the server ------------------------------------------------------------------------------
 
