@@ -370,33 +370,46 @@ const HISTORY_RECHECK_ATTEMPTS: usize = 3;
 /// ARCHIVED revision) plus the on-disk journal names (#2125).
 type HistoryProof = (Vec<(String, u64, String, i64, i64)>, Vec<String>);
 
+/// One machine's event-index tip, proven to be its last event: the
+/// index names it, the sequence-addressed event file holds that
+/// digest, and no event file exists past it. The index is advisory
+/// (an index write after an append can fail, and builds older than
+/// the index keep none), so an event past the tip, or any doubt
+/// reading for one, makes this `None` (#2678). Returns the index
+/// with the tip's sequence and digest.
+fn proven_index_tip(control: &Path, machine: &str) -> Option<(Value, u64, String)> {
+    let directory = control.join(format!("EVENTS.{machine}"));
+    let index_text =
+        std::fs::read_to_string(control.join(format!("EVENT-INDEX.{machine}.json"))).ok()?;
+    let index: Value = serde_json::from_str(&index_text).ok()?;
+    if index.get("schema").and_then(Value::as_i64) != Some(1)
+        || index.get("machine").and_then(Value::as_str) != Some(machine)
+    {
+        return None;
+    }
+    let tip = index.get("tip")?;
+    let sequence = tip.get("sequence").and_then(Value::as_i64)?;
+    let digest = tip.get("sha256").and_then(Value::as_str)?.to_string();
+    if sequence < 1 {
+        return None;
+    }
+    let last_text = std::fs::read_to_string(directory.join(format!("{sequence:020}.json"))).ok()?;
+    let last: Value = serde_json::from_str(&last_text).ok()?;
+    if last.get("sha256").and_then(Value::as_str) != Some(digest.as_str()) {
+        return None;
+    }
+    match std::fs::symlink_metadata(directory.join(format!("{:020}.json", sequence + 1))) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    Some((index, sequence as u64, digest))
+}
+
 fn history_proof(root: Option<&Path>, cfg: &Cfg) -> Option<HistoryProof> {
     let machines = crate::global_state::discover_machines(&cfg.control).ok()?;
     let mut proof = Vec::new();
     for machine in &machines {
-        let directory = cfg.control.join(format!("EVENTS.{machine}"));
-        let index_text =
-            std::fs::read_to_string(cfg.control.join(format!("EVENT-INDEX.{machine}.json")))
-                .ok()?;
-        let index: Value = serde_json::from_str(&index_text).ok()?;
-        if index.get("schema").and_then(Value::as_i64) != Some(1)
-            || index.get("machine").and_then(Value::as_str) != Some(machine.as_str())
-        {
-            return None;
-        }
-        let tip = index.get("tip")?;
-        let sequence = tip.get("sequence").and_then(Value::as_i64)?;
-        let digest = tip.get("sha256").and_then(Value::as_str)?;
-        if sequence < 1 {
-            return None;
-        }
-        let last_text =
-            std::fs::read_to_string(directory.join(format!("{sequence:020}.json"))).ok()?;
-        let last: Value = serde_json::from_str(&last_text).ok()?;
-        if last.get("sha256").and_then(Value::as_str) != Some(digest) {
-            return None;
-        }
-        let (count, tip) = (sequence as u64, digest.to_string());
+        let (index, count, tip) = proven_index_tip(&cfg.control, machine)?;
         let (active, _order) =
             crate::active_state::parse_state_ordered(root, Some(machine)).ok()?;
         let active_revision = active.get("revision").and_then(Value::as_i64)?;
@@ -540,16 +553,11 @@ fn scoped_hold_exists(
     selected: &str,
     slots: &[String],
 ) -> Result<Option<(String, String)>> {
-    // Try the O(1) scoped path first.
-    let index_path = cfg.control.join(format!("EVENT-INDEX.{selected}.json"));
+    // Try the O(1) scoped path first, only on an index whose tip is
+    // proven to be the last event: a hold appended without an index
+    // note is not in the index's slot entries (#2678).
     let scoped = (|| -> Option<Vec<(String, Option<Value>)>> {
-        let text = std::fs::read_to_string(&index_path).ok()?;
-        let index: Value = serde_json::from_str(&text).ok()?;
-        if index.get("schema").and_then(Value::as_i64) != Some(1)
-            || index.get("machine").and_then(Value::as_str) != Some(selected)
-        {
-            return None;
-        }
+        let (index, _sequence, _digest) = proven_index_tip(&cfg.control, selected)?;
         let slots_index = index.get("slots")?.as_object()?;
         let mut out = Vec::new();
         for slot in slots {
@@ -1627,8 +1635,9 @@ fn recover_absent_validate_rows_classed(
 #[cfg(test)]
 mod tests {
     use super::{
-        history_proof_matches, mountinfo_covers_deleted_bind, refuse_apply_census_unavailable,
-        refuse_uncovered_write, scoped_hold_exists, with_lock_seconds, HistoryProof, Planned, Row,
+        history_proof_matches, mountinfo_covers_deleted_bind, proven_index_tip,
+        refuse_apply_census_unavailable, refuse_uncovered_write, scoped_hold_exists,
+        with_lock_seconds, HistoryProof, Planned, Row,
     };
     use crate::active_state::Cfg;
     use crate::canonical::canonical_sha256;
@@ -1808,6 +1817,99 @@ mod tests {
         assert_eq!(
             scoped_hold_exists(None, &cfg, "node-a", &["slot-a".to_string()]).unwrap(),
             Some(("slot-a".to_string(), "streamed hold".to_string()))
+        );
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[test]
+    fn an_event_past_the_index_tip_leaves_the_tip_unproven() {
+        // #2678: the index note after an append is advisory, so a hold
+        // appended without one (a failed index write, or a build that
+        // keeps no index) must make the tip unproven, not leave it equal.
+        let control = temp_control("unindexed");
+        let cfg = test_cfg(control.clone());
+        let zeros = "0".repeat(64);
+        let first = write_event(
+            &cfg,
+            "node-a",
+            1,
+            &zeros,
+            "state-imported",
+            json!({"active": {"revision": 0}, "holds": []}),
+        );
+        let write_index = |sequence: i64, digest: &str| {
+            std::fs::write(
+                control.join("EVENT-INDEX.node-a.json"),
+                serde_json::to_string(&json!({
+                    "schema": 1, "machine": "node-a",
+                    "tip": {"sequence": sequence, "sha256": digest},
+                    "active_revision": 0, "slots": {},
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_index(1, &first);
+        let (_index, sequence, digest) = proven_index_tip(&control, "node-a").unwrap();
+        assert_eq!((sequence, digest.as_str()), (1, first.as_str()));
+
+        let held = write_event(
+            &cfg,
+            "node-a",
+            2,
+            &first,
+            "slot-held",
+            json!({"slot": "slot-a", "reason": "unindexed hold"}),
+        );
+        assert!(proven_index_tip(&control, "node-a").is_none());
+
+        write_index(2, &held);
+        let (_index, sequence, _digest) = proven_index_tip(&control, "node-a").unwrap();
+        assert_eq!(sequence, 2);
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[test]
+    fn an_unindexed_hold_takes_the_streamed_path() {
+        // #2678: the slot is in the index with no hold, then a hold is
+        // appended without an index note; the scoped read would miss it.
+        let control = temp_control("unindexed-hold");
+        let cfg = test_cfg(control.clone());
+        let zeros = "0".repeat(64);
+        let first = write_event(
+            &cfg,
+            "node-a",
+            1,
+            &zeros,
+            "state-imported",
+            json!({"active": {"revision": 0}, "holds": []}),
+        );
+        std::fs::write(
+            control.join("EVENT-INDEX.node-a.json"),
+            serde_json::to_string(&json!({
+                "schema": 1, "machine": "node-a",
+                "tip": {"sequence": 1, "sha256": first},
+                "active_revision": 0,
+                "slots": {"slot-a": {"imported": 1}},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            scoped_hold_exists(None, &cfg, "node-a", &["slot-a".to_string()]).unwrap(),
+            None
+        );
+        write_event(
+            &cfg,
+            "node-a",
+            2,
+            &first,
+            "slot-held",
+            json!({"slot": "slot-a", "reason": "unindexed hold"}),
+        );
+        assert_eq!(
+            scoped_hold_exists(None, &cfg, "node-a", &["slot-a".to_string()]).unwrap(),
+            Some(("slot-a".to_string(), "unindexed hold".to_string()))
         );
         let _ = std::fs::remove_dir_all(&control);
     }
