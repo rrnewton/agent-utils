@@ -14075,6 +14075,63 @@ def _helper_key(item: Mapping[str, object]) -> object:
     return item.get("token")
 
 
+#: The key every recorded helper lives under (``x.removal_policy.abandoned``):
+#: a finish journal whose bytes never name it records no helper (#2676).
+_REMOVAL_POLICY_KEY_BYTES = b'"removal_policy"'
+
+
+class _FinishJournalOverBound(Refusal):
+    """A finish journal over the journal bound that names a removal policy (#2676)."""
+
+
+def _finish_journal_for_helpers(path: Path) -> Mapping[str, object] | None:
+    """The finish journal FILE, read for its recorded helpers (#2676).
+
+    Read at the general journal bound (``_JOURNAL_BYTES_LIMIT``, as every
+    other journal reader), never the old 1 MiB bound: a size failure there
+    read as "a helper is recorded", so a completed finish journal holding a
+    long salvage list was kept by every recover and jammed every write.
+    Size alone never decides. A journal over the bound is scanned in chunks
+    for the removal-policy key that holds every helper record: absent, it
+    records no helper (None); present, it raises _FinishJournalOverBound,
+    which names the file. Unreadable or unparsable CONTENT raises as before
+    (Refusal, StateError, OSError or ValueError) and callers fail closed.
+    """
+
+    try:
+        return _strict_json_object(
+            _read_bounded_regular_file(path, "finish journal", _JOURNAL_BYTES_LIMIT),
+            "finish journal",
+        )
+    except Refusal as exc:
+        if "safety bound" not in str(exc):
+            raise
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise Refusal(f"finish journal is not a regular file: {path}")
+        keep = len(_REMOVAL_POLICY_KEY_BYTES) - 1
+        tail = b""
+        while True:
+            chunk = os.read(descriptor, 1 << 20)
+            if not chunk:
+                return None
+            window = tail + chunk
+            if _REMOVAL_POLICY_KEY_BYTES in window:
+                raise _FinishJournalOverBound(
+                    f"journal-over-bound: {path.name} is {metadata.st_size} bytes, over the "
+                    f"{_JOURNAL_BYTES_LIMIT}-byte journal bound, and names a removal policy, so "
+                    "its recorded helpers cannot be read; state: the journal and the slot's hold "
+                    "stay, nothing was changed. remedy: inspect its x.removal_policy.abandoned "
+                    "entries by hand and report them; diagnosis alone authorizes no mutation"
+                )
+            tail = window[-keep:]
+    finally:
+        os.close(descriptor)
+
+
 def _carry_recorded_helpers(selected_path: Path, payload: Mapping[str, object]) -> Mapping[str, object]:
     """``payload`` with the helpers the journal FILE records (#2392 seats N2/R2).
 
@@ -14099,10 +14156,14 @@ def _carry_recorded_helpers(selected_path: Path, payload: Mapping[str, object]) 
             f"recorded helpers ({exc}); nothing was written"
         ) from exc
     try:
-        existing = _strict_json_object(
-            _read_bounded_regular_file(selected_path, "finish journal", 1 << 20), "finish journal"
-        )
+        existing = _finish_journal_for_helpers(selected_path)
+        if existing is None:
+            # #2676: over the journal bound with no removal policy anywhere in
+            # its bytes, the file records no helper to carry.
+            return payload
         old_policy = _journal_removal_policy(selected_path, existing)
+    except _FinishJournalOverBound:
+        raise
     except (Refusal, StateError, OSError, ValueError) as exc:
         raise Refusal(
             f"{selected_path.name}: the finish journal could not be read to carry its "
@@ -14193,7 +14254,13 @@ class _HelperJournal(_HelperRecorder):
 
 
 def _journal_file_records_helpers(path: Path) -> bool:
-    """Whether the finish journal FILE records any helper; unreadable counts as yes."""
+    """Whether the finish journal FILE records any helper.
+
+    Unreadable or unparsable CONTENT counts as yes (fail closed). Size never
+    does (#2676): the file is read at the general journal bound, and one over
+    it either names no removal policy (no helper) or is refused by name
+    (_FinishJournalOverBound propagates), never silently kept.
+    """
 
     try:
         os.lstat(path)
@@ -14202,10 +14269,12 @@ def _journal_file_records_helpers(path: Path) -> bool:
     except OSError:
         return True
     try:
-        existing = _strict_json_object(
-            _read_bounded_regular_file(path, "finish journal", 1 << 20), "finish journal"
-        )
+        existing = _finish_journal_for_helpers(path)
+        if existing is None:
+            return False
         policy = _journal_removal_policy(path, existing)
+    except _FinishJournalOverBound:
+        raise
     except (Refusal, StateError, OSError, ValueError):
         return True
     return bool((policy or {}).get("abandoned"))
@@ -43360,6 +43429,22 @@ def _salvage_agent_slot(
                     receipt["ignored_summary"] = _ignored_summary_obj(summary)
                 else:
                     receipt["ignored_files"] = entries
+                    if len(entries) > _IGNORED_EVIDENCE_INLINE_LIMIT:
+                        # #2676: below level 3 the whole list goes into the
+                        # finish journal and the archive entry (older readers
+                        # need that form); one such journal held 14,307
+                        # entries (3.9 MB). Say why, and the deliberate fix.
+                        print(
+                            f"wrkslots: WARNING: ignored-evidence-inline: {len(entries)} "
+                            f"ignored files of checkout {name} are kept inline in the finish "
+                            "journal and the archive entry, because this project's "
+                            f"writer_ceiling is {_writer_ceiling(config)}; level 3 (#1772) "
+                            f"keeps {_IGNORED_EVIDENCE_INLINE_LIMIT} inline and the rest in a "
+                            "manifest. remedy: raise reader_floor and writer_ceiling to 3 "
+                            "with 'wrkslots init --repair' once every reader that must keep "
+                            "working understands level 3",
+                            file=sys.stderr,
+                        )
                 if name in ignored_archives:
                     receipt["ignored_archive"] = ignored_archives[name]
     prepared_facts = {
