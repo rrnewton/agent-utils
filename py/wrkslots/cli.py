@@ -97427,6 +97427,7 @@ def _recover_ownerless_validation(
             journal["phase"] = "fenced"
             _write_journal(config, journal)
             _interrupt_for_test("after-ownerless-validate-path-fence")
+        verdict_route: str | None = None
         if (
             authorization.target_kind == "cargo-home"
             and "exclusion" not in journal
@@ -97436,8 +97437,10 @@ def _recover_ownerless_validation(
             # before the recheck census below (#2597): a home both
             # routes refuse refuses here, with the fence rolled back
             # exactly as a refusal at exclusion begin rolled it back.
+            # The route judged here is the one the removing phase
+            # reuses; it is not re-judged after the census.
             try:
-                _validation_exclusion_route(
+                verdict_route = _validation_exclusion_route(
                     config, fenced, fenced, target_kind=authorization.target_kind
                 )
             except Refusal as verdict_refusal:
@@ -97491,13 +97494,33 @@ def _recover_ownerless_validation(
             _interrupt_for_test("after-ownerless-validation-proof-recheck")
         route = _recorded_validation_exclusion_route(journal)
         if route is None:
-            route = (
-                _validation_exclusion_route(
-                    config, fenced, fenced, target_kind=authorization.target_kind
-                )
-                if authorization.target_kind == "cargo-home"
-                else "root-sticky"
-            )
+            if verdict_route is not None:
+                route = verdict_route
+            else:
+                # No verdict was judged in this process (a journal an
+                # older reader left at the fence): judge now, with the
+                # fence rolled back on refusal as above.
+                try:
+                    route = (
+                        _validation_exclusion_route(
+                            config,
+                            fenced,
+                            fenced,
+                            target_kind=authorization.target_kind,
+                        )
+                        if authorization.target_kind == "cargo-home"
+                        else "root-sticky"
+                    )
+                except Refusal as exc:
+                    try:
+                        _rollback_validation_fence(
+                            config, target, fenced, authorization, repository, journal
+                        )
+                    except Refusal as rollback:
+                        raise Refusal(
+                            f"{exc}; fence rollback failed: {rollback}"
+                        ) from exc
+                    raise
             if authorization.target_kind == "cargo-home":
                 extension = journal.get("x")
                 extension = (
@@ -115235,6 +115258,10 @@ def _refuse_unremovable_cargo_home_before_lock(config: Config) -> None:
             else None
         )
         if active is None or active.is_symlink() or not active.is_dir():
+            return
+        if active == fenced:
+            # A resumed fenced journal keeps to the locked path: only
+            # it rolls the fence back when the verdict refuses.
             return
         if _open_directory_identity(active, "validation path") != authorization.identity:
             return

@@ -7112,6 +7112,144 @@ def test_recover_refuses_rejected_cargo_home_before_lock_and_census(
     assert target.is_dir()
 
 
+def test_recover_reuses_the_verdict_judged_at_the_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _repository, _remote = make_project(tmp_path)
+    target = project / "ignored" / "validate" / "cargo-homes" / "validate-cargo-old"
+    target.mkdir(parents=True)
+    target.chmod(0o700)
+    (target / "cache-entry").write_text("regenerable\n", encoding="utf-8")
+    record = prepare_terminal_validation_record(project, target, field="cargo_home")
+    monkeypatch.setattr(
+        wrkslots, "_OWNERLESS_VALIDATION_EXCLUSION_ROOTS", (tmp_path / "missing",)
+    )
+    _fake_home_mount_records(monkeypatch, project)
+    monkeypatch.setattr(
+        wrkslots,
+        "_capture_same_uid_process_path_census",
+        lambda paths, **_kwargs: wrkslots._ProcessPathCensus((), ()),
+    )
+    real_route = wrkslots._validation_exclusion_route
+    calls: list[int] = []
+
+    def flipping_route(
+        config: wrkslots.Config | None,
+        fenced: Path,
+        active: Path,
+        *,
+        target_kind: str,
+        roots: Sequence[Path] | None = None,
+    ) -> str:
+        calls.append(1)
+        if len(calls) > 1:
+            raise wrkslots.Refusal("verdict flipped after the census")
+        return real_route(config, fenced, active, target_kind=target_kind, roots=roots)
+
+    monkeypatch.setattr(wrkslots, "_validation_exclusion_route", flipping_route)
+    recovered = _in_process_main(
+        project,
+        (
+            "recover",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--ownerless-validate-cargo-home",
+            target.relative_to(project).as_posix(),
+            "--completed-record",
+            record.relative_to(project).as_posix(),
+        ),
+    )
+    assert recovered.returncode == 0, recovered.stderr
+    assert not target.exists()
+    # The removing phase reuses the route judged as the fence stood;
+    # a verdict that flips during the census cannot strand the fence.
+    assert len(calls) == 1
+
+
+def test_recover_resumed_fenced_journal_refuses_on_the_locked_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _repository, _remote = make_project(tmp_path)
+    target = project / "ignored" / "validate" / "cargo-homes" / "validate-cargo-old"
+    target.mkdir(parents=True)
+    target.chmod(0o700)
+    (target / "cache-entry").write_text("regenerable\n", encoding="utf-8")
+    record = prepare_terminal_validation_record(project, target, field="cargo_home")
+    monkeypatch.setattr(
+        wrkslots, "_OWNERLESS_VALIDATION_EXCLUSION_ROOTS", (tmp_path / "missing",)
+    )
+    _fake_home_mount_records(monkeypatch, project)
+    argv = validation_exclusion_command_arguments(
+        project,
+        (
+            "recover",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--ownerless-validate-cargo-home",
+            target.relative_to(project).as_posix(),
+            "--completed-record",
+            record.relative_to(project).as_posix(),
+        ),
+        add_coordinator_authorization=True,
+    )
+    child = os.fork()
+    if child == 0:
+        os.environ["WRKSLOTS_TEST_INTERRUPT"] = "after-ownerless-validate-path-fence"
+        try:
+            wrkslots.main(argv)
+        except BaseException:
+            os._exit(255)
+        os._exit(0)
+    _pid, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 86
+    journal_path = control_directory(project) / "ACTIVE.testhost.journal"
+    fenced = project / json.loads(journal_path.read_text())["fenced"]
+    assert fenced.is_dir()
+    assert not target.exists()
+    # Both routes now refuse: a group-writable ancestor appeared.
+    (project / "ignored" / "validate").chmod(0o775)
+    monkeypatch.setattr(
+        wrkslots,
+        "_capture_same_uid_process_path_census",
+        lambda paths, **_kwargs: wrkslots._ProcessPathCensus((), ()),
+    )
+    real_locks = wrkslots._mutation_locks
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def tracking_locks(
+        config: wrkslots.Config,
+        wait_seconds: float,
+        *,
+        deadline: float | None = None,
+        shared: bool = False,
+        release_config_after_check: bool = False,
+    ) -> Iterator[None]:
+        events.append("lock")
+        with real_locks(
+            config,
+            wait_seconds,
+            deadline=deadline,
+            shared=shared,
+            release_config_after_check=release_config_after_check,
+        ):
+            yield
+
+    monkeypatch.setattr(wrkslots, "_mutation_locks", tracking_locks)
+    refused = _in_process_main(
+        project,
+        ("recover", "--coordinator-pid", str(os.getpid())),
+        coordinator_authorized=False,
+    )
+    assert refused.returncode == 3, refused.stderr
+    assert "validation exclusion found no trusted" in refused.stderr
+    # The pre-lock pass falls through for a fenced journal, so the
+    # locked path refuses and rolls the fence back (base behaviour).
+    assert events[0] == "lock"
+    assert target.is_dir()
+    assert not fenced.exists()
+
+
 def test_validation_exclusion_fixture_is_selected_only_in_process(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

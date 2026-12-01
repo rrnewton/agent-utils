@@ -421,7 +421,7 @@ pub(crate) fn exclusion_route(
     target_kind: &str,
     roots: &[PathBuf],
 ) -> Result<ExclusionRoute> {
-    let verdict = same_user_private_home_verdict(active, rustix::process::getuid().as_raw());
+    let verdict = same_user_private_home_verdict(active, rustix::process::geteuid().as_raw());
     exclusion_route_with_verdict(fenced, target_kind, roots, verdict)
 }
 
@@ -514,6 +514,11 @@ pub(crate) fn refuse_unremovable_cargo_home_before_lock(cfg: &Cfg) -> Result<()>
     if active.is_symlink() || !active.is_dir() {
         return Ok(());
     }
+    if active == fenced.as_path() {
+        // A resumed fenced journal keeps to the locked path: only
+        // it rolls the fence back when the verdict refuses.
+        return Ok(());
+    }
     if crate::validation_recovery::open_directory_identity(active, "validation path").ok()
         != Some(authorization.identity)
     {
@@ -524,12 +529,13 @@ pub(crate) fn refuse_unremovable_cargo_home_before_lock(cfg: &Cfg) -> Result<()>
     // with the fence rolled back; that refusal keeps to the locked
     // path. Only a home proven unused here is refused on the verdict.
     let census_paths = [active.to_path_buf()];
-    if let Ok(snapshot) =
+    let Ok(snapshot) =
         crate::remove_write::capture_process_snapshot(i64::from(std::process::id()), &census_paths)
-    {
-        if snapshot.assert_unused_paths(&census_paths).is_err() {
-            return Ok(());
-        }
+    else {
+        return Ok(());
+    };
+    if snapshot.assert_unused_paths(&census_paths).is_err() {
+        return Ok(());
     }
     exclusion_route(&fenced, active, "cargo-home", &exclusion_roots(cfg))?;
     Ok(())
@@ -623,7 +629,7 @@ fn open_same_user_home_at(
             fenced.display()
         ));
     }
-    if same_user_verdict_from_mount(fenced, rustix::process::getuid().as_raw(), mount_point)
+    if same_user_verdict_from_mount(fenced, rustix::process::geteuid().as_raw(), mount_point)
         != Some(expected_identity)
     {
         return Err(format!(
@@ -1973,13 +1979,19 @@ pub(crate) fn execute_ownerless_validation(
         // before the recheck census below (#2597): a home both
         // routes refuse refuses here, with the fence rolled back
         // exactly as a refusal at exclusion begin rolled it back.
+        // The route judged here is the one the removing phase
+        // reuses; it is not re-judged after the census.
+        let mut verdict_route: Option<ExclusionRoute> = None;
         if authorization.target_kind == "cargo-home"
             && journal.get("exclusion").is_none()
             && recorded_route(journal).is_none()
         {
-            if let Err(error) = exclusion_route(&fenced, &fenced, "cargo-home", roots) {
-                let _ = rollback_validation_fence(cfg, journal);
-                return Err(error);
+            match exclusion_route(&fenced, &fenced, "cargo-home", roots) {
+                Ok(judged) => verdict_route = Some(judged),
+                Err(error) => {
+                    let _ = rollback_validation_fence(cfg, journal);
+                    return Err(error);
+                }
             }
         }
         let rechecked = ownerless_validation_inputs(cfg, config, journal, true);
@@ -1998,8 +2010,20 @@ pub(crate) fn execute_ownerless_validation(
         let route = match recorded_route(journal) {
             Some(recorded) => recorded,
             None => {
-                let selected = if authorization.target_kind == "cargo-home" {
-                    exclusion_route(&fenced, &fenced, "cargo-home", roots)?
+                // Reuse the verdict judged as the fence stood; only
+                // a journal this process never judged (an older
+                // reader's) is judged here, with the fence rolled
+                // back on refusal as at exclusion begin.
+                let selected = if let Some(judged) = verdict_route {
+                    judged
+                } else if authorization.target_kind == "cargo-home" {
+                    match exclusion_route(&fenced, &fenced, "cargo-home", roots) {
+                        Ok(judged) => judged,
+                        Err(error) => {
+                            let _ = rollback_validation_fence(cfg, journal);
+                            return Err(error);
+                        }
+                    }
                 } else {
                     ExclusionRoute::RootSticky
                 };
@@ -2386,7 +2410,7 @@ mod tests {
         // seam): every ancestor it visits is test-owned and 0755.
         let base = temp_base("accept");
         let home = same_user_home(&base);
-        let euid = rustix::process::getuid().as_raw();
+        let euid = rustix::process::geteuid().as_raw();
         let identity = same_user_verdict_from_mount(&home, euid, &base).expect("identity");
         let metadata = home.metadata().expect("home metadata");
         assert_eq!((identity.0, identity.1), (metadata.dev(), metadata.ino()));
@@ -2397,7 +2421,7 @@ mod tests {
     fn same_user_verdict_refuses_group_writable_and_other_uid() {
         let base = temp_base("refuse");
         let home = same_user_home(&base);
-        let euid = rustix::process::getuid().as_raw();
+        let euid = rustix::process::geteuid().as_raw();
         // The check seam: judge as a different effective uid, never sudo.
         assert_eq!(same_user_verdict_from_mount(&home, euid + 1, &base), None);
         let validate = base.join("project/ignored/validate");
@@ -2416,7 +2440,7 @@ mod tests {
     fn same_user_verdict_refuses_symlinked_home_and_parent() {
         let base = temp_base("links");
         let home = same_user_home(&base);
-        let euid = rustix::process::getuid().as_raw();
+        let euid = rustix::process::geteuid().as_raw();
         let real_home = home.with_file_name("real-home");
         std::fs::rename(&home, &real_home).expect("rename home");
         std::os::unix::fs::symlink(&real_home, &home).expect("home link");
@@ -2468,7 +2492,7 @@ mod tests {
         let base = temp_base("route");
         let home = same_user_home(&base);
         let missing = base.join("missing-root");
-        let euid = rustix::process::getuid().as_raw();
+        let euid = rustix::process::geteuid().as_raw();
         assert_eq!(
             exclusion_route_with_verdict(
                 &home,
