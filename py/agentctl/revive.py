@@ -89,6 +89,7 @@ def journals(manager: ManagedAgents) -> list[dict[str, object]]:
                 or not isinstance(proof, dict) or not _PROOF_KEYS <= set(proof)):
             raise AgentDeliveryError("invalid revive journal")
         _validate_proof(cast(dict[str, object], proof))
+        cast(dict[str, object], proof).setdefault("gone_entry", False)
         found.append(journal)
     if len({journal["name"] for journal in found}) != len(found):
         raise AgentDeliveryError("multiple revive journals claim one name")
@@ -97,6 +98,7 @@ def journals(manager: ManagedAgents) -> list[dict[str, object]]:
 
 def _validate_proof(proof: dict[str, object]) -> None:
     if (proof["kind"] not in ("idle_shell", "missing")
+            or not isinstance(proof.get("gone_entry", False), bool)
             or any(not isinstance(proof[key], str) or not proof[key] or "\0" in cast(str, proof[key])
                    for key in ("pane_id", "tab_id", "workspace_id", "cwd"))
             or not Path(cast(str, proof["cwd"])).is_absolute()
@@ -110,6 +112,8 @@ def _validate_proof(proof: dict[str, object]) -> None:
         if any(proof[key] is not None for key in ("terminal_id", "reported_agent", "reported_session_agent", "reported_session_value", "shell", "shell_executable")):
             raise AgentDeliveryError("invalid missing revive presentation proof")
     else:
+        if proof.get("gone_entry") is True:
+            raise AgentDeliveryError("invalid revive shell proof")
         shell = proof["shell"]
         if not isinstance(shell, dict) or not {"version", "boot_id", "pid", "starttime_ticks", "executable_device", "executable_inode"} <= set(shell):
             raise AgentDeliveryError("invalid revive shell proof")
@@ -603,10 +607,64 @@ def _journal_candidate_pane(manager: ManagedAgents, record: AgentRecord) -> str 
     return None
 
 
+def _journal_proof(manager: ManagedAgents, name: str) -> dict[str, object] | None:
+    """The recorded proof of the open revive journal for ``name``."""
+    for journal in journals(manager):
+        if journal["name"] == name:
+            return cast(dict[str, object], journal["proof"])
+    return None
+
+
+def _journal_recorded_gone_entry(manager: ManagedAgents, record: AgentRecord) -> bool:
+    proof = _journal_proof(manager, record.name)
+    return proof is not None and proof.get("gone_entry") is True
+
+
+def _journal_gone_entry_applies(manager: ManagedAgents, record: AgentRecord) -> bool:
+    """The journal recorded the old pane gone at preflight (#2662 review).
+
+    After launch the name sits on this revive's candidate, so the entry can
+    no longer prove itself by name. Re-prove by pane on every call: previous
+    boot, the process lookup still answers pane_not_found, the old pane's
+    census presentation is unchanged with no sibling in its tab, and the
+    name now sits on this journal's candidate pane.
+    """
+    proof = _journal_proof(manager, record.name)
+    if proof is None or proof.get("gone_entry") is not True:
+        return False
+    if not manager._previous_boot_proven_dead(record) or not record.pane_id:
+        return False
+    try:
+        if not manager.client.pane_process_missing(record.pane_id):
+            return False
+    except Exception:
+        return False
+    candidate = _journal_candidate_pane(manager, record)
+    try:
+        named = manager.client.agent_pane(record.name)
+    except Exception:
+        return False
+    if candidate is None or named != candidate:
+        return False
+    try:
+        panes = _census(manager)
+    except Exception:
+        return False
+    occupants = [pane for pane in panes if pane.tab_id == proof["tab_id"]]
+    return (
+        len(occupants) == 1
+        and occupants[0].pane_id == record.pane_id
+        and occupants[0].workspace_id == proof["workspace_id"]
+    )
+
+
 def _proof(manager: ManagedAgents, record: AgentRecord) -> dict[str, object]:
     # Previous-boot proof (#1944): boot change proves death; a missing pane
     # plus a stale Herdr agent object cannot block revive.
-    override, message = manager._boot_override(record)
+    if _journal_gone_entry_applies(manager, record):
+        override, message = "applies", None
+    else:
+        override, message = manager._boot_override(record)
     if override == "refuse":
         candidate = _journal_candidate_pane(manager, record)
         try:
@@ -634,12 +692,14 @@ def _proof(manager: ManagedAgents, record: AgentRecord) -> dict[str, object]:
         if not record.pane_id or not record.tab_id or not record.workspace_id:
             raise AgentDeliveryError("record lacks its owned pane, tab, or workspace")
         # Keep the validated, repeated census (F4). A restored entry proved
-        # gone (#2662) still sits in it: that pane alone is not an appearance.
-        gone_entry = manager._recorded_pane_gone_entry(record)
+        # gone (#2662) still sits in it: exactly that pane item, in its
+        # recorded tab, is not an appearance. After launch the live proof
+        # is gone with the name; the journal recorded it at preflight.
+        gone_entry = manager._recorded_pane_gone_entry(record) or _journal_recorded_gone_entry(manager, record)
         for panes in (_census(manager), _census(manager)):
             if any(
-                (pane.pane_id == record.pane_id and not gone_entry)
-                or (pane.tab_id == record.tab_id and pane.pane_id != record.pane_id)
+                (pane.pane_id == record.pane_id or pane.tab_id == record.tab_id)
+                and not (gone_entry and pane.pane_id == record.pane_id and pane.tab_id == record.tab_id)
                 for pane in panes
             ):
                 raise AgentDeliveryError("recorded presentation changed during the missing-pane proof")
@@ -647,7 +707,7 @@ def _proof(manager: ManagedAgents, record: AgentRecord) -> dict[str, object]:
             "kind": "missing", "pane_id": record.pane_id, "tab_id": record.tab_id,
             "workspace_id": record.workspace_id, "cwd": record.cwd, "terminal_id": None,
             "reported_agent": None, "reported_session_agent": None, "reported_session_value": None,
-            "shell": None, "shell_executable": None,
+            "shell": None, "shell_executable": None, "gone_entry": gone_entry,
         }
     if manager.client.process_liveness(_old_process(record)) != "dead":
         raise AgentDeliveryError(f"recorded harness is still alive or its process death cannot be proved; a missing pane in the current boot is not proof of death — remedy: retire this generation with `agentctl stop {record.name} --retire-dead-native --expected-token {record.token} --expected-record-sha256 <sha256-of-agent.json>` once its harness process is gone, then start a fresh agent")
@@ -659,7 +719,7 @@ def _proof(manager: ManagedAgents, record: AgentRecord) -> dict[str, object]:
         "kind": "missing", "pane_id": record.pane_id, "tab_id": record.tab_id,
         "workspace_id": record.workspace_id, "cwd": record.cwd, "terminal_id": None,
         "reported_agent": None, "reported_session_agent": None, "reported_session_value": None,
-        "shell": None, "shell_executable": None,
+        "shell": None, "shell_executable": None, "gone_entry": False,
     }
     if not matches:
         if any(pane.tab_id == record.tab_id for pane in panes):

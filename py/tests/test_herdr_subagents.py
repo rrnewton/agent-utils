@@ -319,6 +319,14 @@ class FakeManagedClient:
         return matches[-1]
 
     def agent_entry_gone(self, name: str, pane_id: str) -> bool:
+        # Keyed on the name, as real Herdr is: once a launch moves the
+        # name to a new pane this proof is gone with it (#2662 review).
+        try:
+            return self.agent_pane(name) == pane_id and pane_id in self.gone_entries
+        except Exception:
+            return False
+
+    def pane_process_missing(self, pane_id: str) -> bool:
         return pane_id in self.gone_entries
 
     def pane_info(self, pane_id: str) -> AgentPaneInfo:

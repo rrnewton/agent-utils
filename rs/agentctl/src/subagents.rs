@@ -1116,6 +1116,13 @@ pub trait ManagedApi: AgentApi {
     fn agent_entry_gone(&self, _name: &str, _pane: &str) -> crate::error::Result<bool> {
         Ok(false)
     }
+    /// Whether Herdr's pane process lookup positively answers
+    /// `pane_not_found` for `pane`, by pane alone (the name may already
+    /// have moved to a revive candidate, #2662 review). Any other
+    /// answer proves nothing.
+    fn pane_process_missing(&self, _pane: &str) -> crate::error::Result<bool> {
+        Ok(false)
+    }
     /// The workspace this client's own process runs in, when it knows one.
     fn inherited_workspace(&self) -> Option<String> {
         std::env::var("HERDR_WORKSPACE_ID")
@@ -1698,6 +1705,9 @@ impl ManagedApi for HerdrClient {
             && entry.revision == 0
             && entry.state_change_seq == 0
             && HerdrClient::pane_process_missing(self, pane))
+    }
+    fn pane_process_missing(&self, pane: &str) -> crate::error::Result<bool> {
+        Ok(HerdrClient::pane_process_missing(self, pane))
     }
     fn pretrust_muse_hooks(
         &self,
@@ -20350,8 +20360,15 @@ pub(crate) mod tests {
         }
     }
     impl ManagedApi for Fake {
-        fn agent_entry_gone(&self, _name: &str, pane: &str) -> AdapterResult<bool> {
-            Ok(self.gone_entries.lock().unwrap().contains(pane))
+        fn agent_entry_gone(&self, name: &str, pane: &str) -> AdapterResult<bool> {
+            // Keyed on the name, as real Herdr is: once a launch moves the
+            // name to a new pane this proof is gone with it (#2662 review).
+            Ok(self.agent_pane(name).ok().as_deref() == Some(pane)
+                && self.gone_entries.lock().unwrap().contains(pane))
+        }
+        fn pane_process_missing(&self, pane: &str) -> AdapterResult<bool> {
+            Ok(self.gone_entries.lock().unwrap().contains(pane)
+                || self.herdr_closed.lock().unwrap().contains(pane))
         }
         fn pretrust_muse_hooks(
             &self,

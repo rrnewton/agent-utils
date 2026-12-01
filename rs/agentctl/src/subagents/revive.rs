@@ -1173,6 +1173,13 @@ struct Proof {
     reported_session_value: Option<String>,
     shell: Option<CustomProcessIdentity>,
     shell_executable: Option<String>,
+    /// The recorded pane is a Herdr entry restored with no process behind it
+    /// (#2662), proved at preflight while the name still pointed at it. After
+    /// launch the name sits on the candidate and the entry can no longer
+    /// prove itself by name; this recorded fact is what later proofs re-check
+    /// by pane alone.
+    #[serde(default)]
+    gone_entry: bool,
     /// Keys a newer agentctl added, kept when this record is written back (#809
     /// chat-bridge-json-forward-compat).
     #[serde(flatten)]
@@ -1224,7 +1231,12 @@ impl<A: ManagedApi + ?Sized, D: AgentApi + ?Sized> AgentApi for RecoveryRouting<
         let old_present = panes
             .iter()
             .any(|pane| pane.pane_id == self.exclusion.proof.pane_id);
-        if (self.exclusion.proof.kind == "missing" && old_present)
+        // A restored entry proved gone (#2662) stays present as a dead object:
+        // its presence is the proven state, not a change. The changed-check
+        // below still pins its tab and workspace.
+        if (self.exclusion.proof.kind == "missing"
+            && old_present
+            && !self.exclusion.proof.gone_entry)
             || (self.exclusion.proof.kind == "idle_shell"
                 && self
                     .workspace_scope
@@ -1320,9 +1332,11 @@ impl Proof {
                         && self.shell_executable.is_none()
                 }
                 "idle_shell" => {
-                    self.shell
-                        .as_ref()
-                        .is_some_and(CustomProcessIdentity::valid)
+                    !self.gone_entry
+                        && self
+                            .shell
+                            .as_ref()
+                            .is_some_and(CustomProcessIdentity::valid)
                         && self.shell_executable.as_deref().is_some_and(|path| {
                             valid_metadata_text(path) && Path::new(path).is_absolute()
                         })
@@ -2823,29 +2837,92 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         })
     }
 
+    /// The recorded proof of the open revive journal for `name`, when one is open.
+    fn journal_proof(&self, name: &str) -> Option<Proof> {
+        journals(&self.registry)
+            .ok()?
+            .into_iter()
+            .find(|journal| journal.name == name)
+            .map(|journal| journal.proof)
+    }
+
+    /// Whether the open journal for this record recorded its pane gone at
+    /// preflight (#2662).
+    fn journal_recorded_gone_entry(&self, record: &AgentRecord) -> bool {
+        self.journal_proof(&record.name)
+            .is_some_and(|proof| proof.gone_entry)
+    }
+
+    /// This revive's own candidate pane while its journal is open: the staged
+    /// new record's pane, or the already-published active record's.
+    fn journal_candidate_pane(&self, record: &AgentRecord) -> Option<String> {
+        journals(&self.registry).ok().and_then(|all| {
+            let journal = all.iter().find(|journal| journal.name == record.name)?;
+            let stage = operation_directory(&self.registry, journal).join("new");
+            if let Ok((_, candidate, _)) = read_record_at(&stage, &journal.name) {
+                return candidate.pane_id;
+            }
+            // The candidate may already be published as the active
+            // record (its revived_from names the old token).
+            let active = self.read_record(&journal.name).ok()?;
+            (active.token != journal.old_token
+                && active.extra.get("revived_from") == Some(&json!(journal.old_token)))
+            .then_some(active.pane_id)
+            .flatten()
+        })
+    }
+
+    /// The journal recorded the old pane gone at preflight (#2662 review):
+    /// after launch the name sits on this revive's candidate, so the entry
+    /// can no longer prove itself by name. Re-prove by pane on every call:
+    /// previous boot, the process lookup still answers pane_not_found, the
+    /// old pane's census presentation is unchanged with no sibling in its
+    /// tab, and the name now sits on this journal's candidate pane.
+    fn journal_gone_entry_applies(&self, record: &AgentRecord) -> bool {
+        let Some(proof) = self.journal_proof(&record.name) else {
+            return false;
+        };
+        if !proof.gone_entry || !Self::previous_boot_proven_dead(record) {
+            return false;
+        }
+        let Some(pane) = record.pane_id.as_deref() else {
+            return false;
+        };
+        if !self.client.pane_process_missing(pane).unwrap_or(false) {
+            return false;
+        }
+        let candidate = self.journal_candidate_pane(record);
+        if candidate.is_none() || self.client.agent_pane(&record.name).ok() != candidate {
+            return false;
+        }
+        let Ok(panes) = self.client.panes() else {
+            return false;
+        };
+        if validate_census(&panes).is_err() {
+            return false;
+        }
+        let occupants: Vec<&Pane> = panes
+            .iter()
+            .filter(|item| item.tab_id == proof.tab_id)
+            .collect();
+        occupants.len() == 1
+            && occupants[0].pane_id == pane
+            && occupants[0].workspace_id == proof.workspace_id
+    }
+
     /// `boot_override` for revive: while a revive journal for this name is
     /// open, the name may legitimately point at this revive's own candidate
     /// pane, so a Refuse there is the candidate, not a foreign pane (F1).
     fn revive_boot_override(&self, record: &AgentRecord) -> BootOverride {
+        if self.journal_gone_entry_applies(record) {
+            return BootOverride::Applies;
+        }
         match self.boot_override(record) {
             BootOverride::Refuse(message) => {
                 // Only this revive's own candidate pane is exempt, and only
                 // while its journal is open: compare the pane, not just the
                 // journal's existence (re-review item 2).
-                let candidate_pane = journals(&self.registry).ok().and_then(|all| {
-                    let journal = all.iter().find(|journal| journal.name == record.name)?;
-                    let stage = operation_directory(&self.registry, journal).join("new");
-                    if let Ok((_, candidate, _)) = read_record_at(&stage, &journal.name) {
-                        return candidate.pane_id;
-                    }
-                    // The candidate may already be published as the active
-                    // record (its revived_from names the old token).
-                    let active = self.read_record(&journal.name).ok()?;
-                    (active.token != journal.old_token
-                        && active.extra.get("revived_from") == Some(&json!(journal.old_token)))
-                    .then_some(active.pane_id)
-                    .flatten()
-                });
+                let candidate_pane = self.journal_candidate_pane(record);
                 let named = self.client.agent_pane(&record.name).ok();
                 // Or the named pane is this revive's candidate reporting
                 // the recorded session — only while its journal is open,
@@ -2936,17 +3013,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let BootOverride::Refuse(message) = &boot_override {
             return Err(fail(message.clone()));
         }
+        // Live at preflight; after launch the name has moved and only the
+        // journal still records it.
+        let gone_entry =
+            self.recorded_pane_gone_entry(record) || self.journal_recorded_gone_entry(record);
         if matches!(boot_override, BootOverride::Applies) {
             if let Some(refusal) = self.revive_holder_refusal(record) {
                 return Err(fail(refusal));
             }
             // A restored entry proved gone (#2662) still sits in the census: excuse
-            // exactly that pane item. Any other pane in the recorded tab still refuses.
-            let gone_entry = self.recorded_pane_gone_entry(record);
+            // exactly that pane item, in its recorded tab. Any other appearance —
+            // the pane under a different tab, a sibling in the tab — still refuses.
             let appears = |panes: &[Pane]| {
                 panes.iter().any(|item| {
-                    (item.pane_id == pane && !gone_entry)
-                        || (item.tab_id == tab && item.pane_id != pane)
+                    (item.pane_id == pane || item.tab_id == tab)
+                        && !(gone_entry && item.pane_id == pane && item.tab_id == tab)
                 })
             };
             let panes = self.client.panes()?;
@@ -2978,6 +3059,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 reported_session_value: None,
                 shell: None,
                 shell_executable: None,
+                gone_entry,
             });
         }
         let missing = || -> Result<Option<Proof>> {
@@ -3078,6 +3160,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                                             .executable_path
                                             .to_str()
                                             .map(str::to_owned),
+                                        gone_entry: false,
                                     }));
                                 }
                             }
@@ -3094,6 +3177,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                                 reported_session_value: None,
                                 shell: None,
                                 shell_executable: None,
+                                gone_entry: false,
                             }))
                         }
                         _ => Err(fail("missing pane changed during recovery proof")),
@@ -3184,6 +3268,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .ok_or_else(|| fail("idle shell executable path is not UTF-8"))?
                     .to_owned(),
             ),
+            gone_entry: false,
         };
         if !proof.valid() {
             return Err(fail("invalid idle shell proof"));
@@ -5872,13 +5957,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let panes = self.client.panes()?;
         validate_census(&panes)?;
         // A restored entry proved gone (#2662) leaves its pane and tab objects in the
-        // census with no process behind them: that pane alone does not count as the
-        // tab reappearing (lifecycle paths close panes, never whole tabs). Any other
-        // pane in the recorded tab still does.
-        let gone_entry = self.recorded_pane_gone_entry(old);
+        // census with no process behind them: exactly that pane item, in its recorded
+        // tab, does not count as the tab reappearing (lifecycle paths close panes,
+        // never whole tabs). Any other appearance — the pane under a different tab, a
+        // sibling in the tab — still does. By cleanup the name sits on the candidate,
+        // so the live proof is gone with it; the journal recorded it at preflight.
+        let gone_entry = journal.proof.gone_entry || self.recorded_pane_gone_entry(old);
         let tab_closed = !panes.iter().any(|pane| {
             pane.tab_id == journal.proof.tab_id
-                && !(gone_entry && pane.pane_id == journal.proof.pane_id)
+                && !(gone_entry
+                    && pane.pane_id == journal.proof.pane_id
+                    && pane.tab_id == journal.proof.tab_id)
         });
         if !tab_closed && !keep_pane {
             return Err(fail(

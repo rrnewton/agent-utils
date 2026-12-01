@@ -5329,6 +5329,14 @@ elif args[:2] == ["pane", "send-keys"]:
             fs::set_permissions(self.root.join("herdr"), fs::Permissions::from_mode(0o700))
                 .unwrap();
         }
+        /// Replace the fake's dispatch body (after the standard args-recording
+        /// header) for multi-command scenarios (#2662).
+        fn set_script(&self, body: &str) {
+            let script = format!("#!/usr/bin/python3\nimport json, pathlib, sys\npathlib.Path(__file__).with_name('args').write_text(json.dumps(sys.argv[1:]))\n{body}\n");
+            fs::write(self.root.join("herdr"), script).unwrap();
+            fs::set_permissions(self.root.join("herdr"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         fn client(&self) -> HerdrClient {
             HerdrClient::with_executable("direct", &self.root.join("herdr")).unwrap()
         }
@@ -6914,6 +6922,103 @@ elif args[:2] == ["pane", "send-keys"]:
         executable.set_response("capabilities: events");
         assert!(client.input_expect_supported().unwrap(), "cached");
         assert!(!executable.client().input_expect_supported().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_entry_gone_needs_zero_counters_and_a_missing_process() {
+        // #2662: the real Herdr answers behind the gone-entry proof.
+        use crate::subagents::ManagedApi as _;
+        let executable = FakeExecutable::new("");
+        let agent_doc = |pane: &str, revision: u64, seq: u64| {
+            format!(
+                r#"{{"result":{{"agent":{{"name":"worker","pane_id":{pane:?},"revision":{revision},"state_change_seq":{seq}}}}}}}"#
+            )
+        };
+        let missing =
+            "{\"error\": {\"code\": \"pane_not_found\", \"message\": \"pane not found\"}}\n";
+        let live = r#"{"result":{"process_info":{"pane_id":"w1:p1"}}}"#;
+        let script = |agent: &str, process_out: &str, process_err: &str, process_exit: i32| {
+            [
+                "args = sys.argv[1:]".to_owned(),
+                "if args[:2] == ['agent', 'get']:".to_owned(),
+                format!("    print({agent:?})"),
+                "elif args[:2] == ['pane', 'process-info']:".to_owned(),
+                format!("    sys.stdout.write({process_out:?})"),
+                format!("    sys.stderr.write({process_err:?})"),
+                format!("    sys.exit({process_exit})"),
+            ]
+            .join("\n")
+        };
+        executable.set_script(&script(&agent_doc("w1:p1", 0, 0), "", missing, 1));
+        let client = executable.client();
+        assert_eq!(
+            client.agent_entry("worker").unwrap(),
+            AgentEntry {
+                pane_id: "w1:p1".to_owned(),
+                revision: 0,
+                state_change_seq: 0,
+            }
+        );
+        assert!(client.pane_process_missing("w1:p1"));
+        assert_eq!(
+            executable.arguments(),
+            serde_json::json!(["pane", "process-info", "--pane", "w1:p1"])
+        );
+        assert!(client.agent_entry_gone("worker", "w1:p1").unwrap());
+        // A live process, a revised entry, a moved entry, another error code:
+        // each alone defeats the proof.
+        executable.set_script(&script(&agent_doc("w1:p1", 0, 0), live, "", 0));
+        assert!(!executable.client().pane_process_missing("w1:p1"));
+        assert!(!executable
+            .client()
+            .agent_entry_gone("worker", "w1:p1")
+            .unwrap());
+        executable.set_script(&script(&agent_doc("w1:p1", 1, 0), "", missing, 1));
+        assert!(!executable
+            .client()
+            .agent_entry_gone("worker", "w1:p1")
+            .unwrap());
+        executable.set_script(&script(&agent_doc("w1:p1", 0, 2), "", missing, 1));
+        assert!(!executable
+            .client()
+            .agent_entry_gone("worker", "w1:p1")
+            .unwrap());
+        executable.set_script(&script(&agent_doc("w1:other", 0, 0), "", missing, 1));
+        assert!(!executable
+            .client()
+            .agent_entry_gone("worker", "w1:p1")
+            .unwrap());
+        executable.set_script(&script(
+            &agent_doc("w1:p1", 0, 0),
+            "",
+            "{\"error\": {\"code\": \"server_unavailable\", \"message\": \"down\"}}\n",
+            1,
+        ));
+        assert!(!executable.client().pane_process_missing("w1:p1"));
+        assert!(!executable
+            .client()
+            .agent_entry_gone("worker", "w1:p1")
+            .unwrap());
+        // No counters reported, or a different agent name: unproven, never gone.
+        executable.set_script(&script(
+            r#"{"result":{"agent":{"name":"worker","pane_id":"w1:p1"}}}"#,
+            "",
+            missing,
+            1,
+        ));
+        assert!(executable.client().agent_entry("worker").is_err());
+        assert!(executable
+            .client()
+            .agent_entry_gone("worker", "w1:p1")
+            .is_err());
+        executable.set_script(&script(
+            r#"{"result":{"agent":{"name":"other","pane_id":"w1:p1","revision":0,"state_change_seq":0}}}"#,
+            "",
+            missing,
+            1,
+        ));
+        assert!(executable.client().agent_entry("worker").is_err());
     }
 
     #[cfg(target_os = "linux")]

@@ -1211,6 +1211,60 @@ fn revive_previous_boot_restored_entry_revives() {
 }
 
 #[test]
+fn revive_restored_entry_with_a_sibling_in_the_tab_refuses() {
+    // #2662: the census excuse covers exactly the proven-gone pane item; any
+    // other pane in the recorded tab is a changed presentation, not a restore.
+    let (fixture, mut old) = recoverable("claude", false);
+    let pane = old.pane_id.clone().unwrap();
+    old.harness_identity.as_mut().unwrap().boot_id =
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned();
+    fixture.manager().save(&old).unwrap();
+    fixture.client.gone_entries.lock().unwrap().insert(pane);
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .push(crate::client::Pane {
+            pane_id: "sibling".to_owned(),
+            tab_id: old.tab_id.clone().unwrap(),
+            workspace_id: old.workspace_id.clone().unwrap(),
+        });
+    let error = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("still appears in the pane census"),
+        "{error}"
+    );
+    assert!(!journal_path(&fixture, &old).exists());
+}
+
+#[test]
+fn revive_same_boot_restored_entry_refuses_with_remedy() {
+    // #2662: a gone entry alone is never proof in the current boot (#1944's rule).
+    let (fixture, mut old) = recoverable("claude", false);
+    let pane = old.pane_id.clone().unwrap();
+    old.harness_identity.as_mut().unwrap().boot_id =
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .to_owned();
+    fixture.manager().save(&old).unwrap();
+    fixture.client.gone_entries.lock().unwrap().insert(pane);
+    let error = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap_err();
+    assert!(error.to_string().contains("remedy"), "{error}");
+    assert!(error.to_string().contains("current boot"), "{error}");
+    assert!(!journal_path(&fixture, &old).exists());
+}
+
+#[test]
 fn revive_same_boot_missing_pane_refuses_with_remedy() {
     // #1944: same boot + missing pane is not proof; the refusal names the remedy.
     let (fixture, mut old) = recoverable("claude", false);

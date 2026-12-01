@@ -164,6 +164,37 @@ def test_revive_previous_boot_restored_entry_revives(
     assert result["revived"] is True
 
 
+def test_revive_same_boot_restored_entry_refuses_with_remedy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2662: a gone entry alone is never proof in the current boot (#1944's rule).
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch, harness="claude")
+    assert old.pane_id is not None and old.harness_anchor is not None
+    object.__setattr__(old.harness_anchor, "boot_id", _current_boot())
+    manager._save(old)
+    fake.gone_entries.add(old.pane_id)
+    monkeypatch.setattr(fake, "process_liveness", lambda _expected: "alive", raising=False)
+    with pytest.raises(AgentDeliveryError, match="remedy"):
+        manager.revive("worker", expected_token=old.token)
+
+
+def test_revive_restored_entry_with_a_sibling_in_the_tab_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2662: the census excuse covers exactly the proven-gone pane item; any
+    # other pane in the recorded tab is a changed presentation.
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch, harness="claude")
+    assert old.pane_id is not None and old.harness_anchor is not None
+    object.__setattr__(old.harness_anchor, "boot_id", OLD_BOOT)
+    manager._save(old)
+    fake.gone_entries.add(old.pane_id)
+    from agentctl.client import Pane
+
+    fake.presentations.append(Pane("w9:sibling", old.tab_id or "w1:t9", old.workspace_id or "w1"))
+    with pytest.raises(AgentDeliveryError, match="recorded presentation changed"):
+        manager.revive("worker", expected_token=old.token)
+
+
 def test_retire_name_at_other_live_pane_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

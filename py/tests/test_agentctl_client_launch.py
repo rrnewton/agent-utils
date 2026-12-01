@@ -18,7 +18,7 @@ from pathlib import Path
 
 import agentctl.client as client_module
 from agentctl.client import (
-    AgentIdentity, AgentPaneInfo, CustomProcessIdentity, Pane,
+    AgentEntry, AgentIdentity, AgentPaneInfo, CustomProcessIdentity, Pane,
     HerdrClient,
     ProcessInfo,
     muse_auto_review_idle_composer,
@@ -105,6 +105,57 @@ def test_workspace_creation_passes_literal_environment_before_launch() -> None:
         "--cwd", "/work/project", "--env", _ENVIRONMENT[0],
         "--env", _ENVIRONMENT[1], "--no-focus",
     ]]
+
+
+class _GoneEntryRunner:
+    """Dispatch agent get vs pane process-info answers (#2662)."""
+
+    def __init__(
+        self, agent: dict[str, object], process: subprocess.CompletedProcess[str],
+    ) -> None:
+        self.agent = agent
+        self.process = process
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(command))
+        if list(command[1:3]) == ["agent", "get"]:
+            return subprocess.CompletedProcess(
+                command, 0, json.dumps({"result": {"agent": self.agent}}), "",
+            )
+        return self.process
+
+
+def test_agent_entry_gone_needs_zero_counters_and_a_missing_process() -> None:
+    # #2662: the real Herdr answers behind the gone-entry proof.
+    missing = subprocess.CompletedProcess(
+        [], 1, "", '{"error": {"code": "pane_not_found", "message": "pane not found"}}')
+    live = subprocess.CompletedProcess(
+        [], 0, json.dumps({"result": {"process_info": {"pane_id": "w1:p1"}}}), "")
+    other = subprocess.CompletedProcess(
+        [], 1, "", '{"error": {"code": "server_unavailable", "message": "down"}}')
+    base: dict[str, object] = {
+        "name": "worker", "pane_id": "w1:p1", "revision": 0, "state_change_seq": 0,
+    }
+
+    def client(
+        agent: dict[str, object], process: subprocess.CompletedProcess[str],
+    ) -> HerdrClient:
+        return HerdrClient(herdr_bin="fixture-herdr", run=_GoneEntryRunner(agent, process))
+
+    assert client(base, missing).agent_entry("worker") == AgentEntry("w1:p1", 0, 0)
+    assert client(base, missing).pane_process_missing("w1:p1") is True
+    assert client(base, missing).agent_entry_gone("worker", "w1:p1") is True
+    assert client(base, live).agent_entry_gone("worker", "w1:p1") is False
+    assert client({**base, "revision": 1}, missing).agent_entry_gone("worker", "w1:p1") is False
+    assert client({**base, "state_change_seq": 2}, missing).agent_entry_gone("worker", "w1:p1") is False
+    assert client({**base, "pane_id": "w1:other"}, missing).agent_entry_gone("worker", "w1:p1") is False
+    assert client(base, other).pane_process_missing("w1:p1") is False
+    assert client(base, other).agent_entry_gone("worker", "w1:p1") is False
+    with pytest.raises(HerdrUnavailable):
+        client({"name": "worker", "pane_id": "w1:p1"}, missing).agent_entry("worker")
+    with pytest.raises(HerdrUnavailable):
+        client({**base, "name": "other"}, missing).agent_entry("worker")
 
 
 def test_tab_creation_passes_literal_environment_before_launch() -> None:
