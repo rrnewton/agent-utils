@@ -4,7 +4,7 @@
 // timing are as they were in the script. What the store holds of every thread's replies stays
 // core/channels' (`replyTallyOf`).
 
-import { allReachesThread, emptyTally, exactReplyCount, forgetRepliesLeftOut, replyTallyOf, repliesLeftOut, tallyRecord, threadOf, unseenRepliesIn } from "../../core/channels/index.ts";
+import { allReachesThread, emptyTally, exactReplyCount, forgetRepliesLeftOut, replyTallyOf, repliesLeftOut, tallyRecord, threadOf, threadUnreadOf, unseenRepliesIn } from "../../core/channels/index.ts";
 import type { ChannelCanon, ReplyTally } from "../../core/channels/index.ts";
 import { countOf, filedThreadSlug, firstLineOf, replyMarkerName } from "../../present/rows/index.ts";
 import { childByClass, replyRowOf } from "../../view/dom/index.ts";
@@ -91,6 +91,8 @@ export interface ReplyCounts {
   storeLacksReplies(id: unknown, summary?: unknown): boolean;
   repliesPartlyHeld(id: unknown, message: Message | null, held: number, tally: ReplyTally): boolean;
   rootReplyState(message: Message, tally: ReplyTally): { id: string | null; unread: number; unseen: number };
+  /** The one unread fold (`#2632`), for the cards and the thread-list total. */
+  threadUnread(id: string, message: Message | null, tally: ReplyTally, summary?: unknown): { unread: number; unseen: number; serverExact: boolean | null };
   holdsUnreadReplies(message: Message, tally: ReplyTally): boolean;
   readFilterKeeps(thread?: unknown): (message: Message) => boolean;
   unpackFilter: { empty(message: Message): boolean; hiding(): boolean; keeps(choice: unknown): (message: Message) => boolean; toDo(message: Message, done: unknown): boolean };
@@ -412,26 +414,22 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
    */
   function rootReplyState(message: Message, tally: ReplyTally) {
     const id = deps.selection().view === "main" ? rootThreadOf(message, tally) : null;
-    if (id === null) return { id: null, unread: 0, unseen: 0, server: null as { count: number; exact: boolean } | null };
-    const entry = tally.threads.get(id);
-    // `#1986 vibe-talk-one-page-complete-rows`: a server-counted unread stands over any count
-    // of the replies this page happens to hold; absent (older server, or a thread it cannot
-    // count) the held count below is the answer, as before. Slice 2: the root's own record on
-    // the messages page carries it first; the thread list's summary is the same count by
-    // another route.
-    const record = tallyRecord(message, tally);
-    const counted = tally.summaries.get(id);
-    const server = record && typeof record.unread_count === "number"
-      ? { count: record.unread_count, exact: record.unread_exact !== false }
-      : counted && typeof counted.unread_count === "number"
-        ? { count: counted.unread_count, exact: counted.unread_exact !== false } : null;
-    return { id, unread: entry ? entry.unread : 0, unseen: unseenReplies(id, message, tally), server };
+    if (id === null) return { id: null, unread: 0, unseen: 0, serverExact: null as boolean | null };
+    // `#2632`: the one fold (`threadUnreadOf`), as the cards read it; `#1986`'s server count is
+    // its reconciled input where nothing is held, never a second answer beside it.
+    const fold = threadUnreadOf(deps.channelStore().current(), id, message, tally);
+    return { id, unread: fold.unread, unseen: fold.unseen, serverExact: fold.serverExact };
+  }
+
+  /** The one unread fold over the store (`threadUnreadOf`, `#2632`), for any surface. */
+  function threadUnread(id: string, message: Message | null, tally: ReplyTally, summary: unknown = null) {
+    return threadUnreadOf(deps.channelStore().current(), id, message, tally, summary as never);
   }
 
   /** Whether `message` is a root on Main whose thread holds an unread reply, or may (`rootReplyState`). */
   function holdsUnreadReplies(message: Message, tally: ReplyTally) {
-    const { unread, unseen, server } = rootReplyState(message, tally);
-    return (server ? server.count : unread) > 0 || unseen > 0;
+    const { unread, unseen } = rootReplyState(message, tally);
+    return unread > 0 || unseen > 0;
   }
 
   /**
@@ -527,12 +525,9 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
     // shows why. `#222 unread-replies`.
     const state = inMain ? rootReplyState(message, tally) : null;
     const id = state && state.id !== null && (own === null || state.id === own) ? state.id : null;
-    // `#1986`: the server's count, when the summary carries one, replaces the held count and
-    // the not-yet-loaded estimate together; its exactness replaces the floor rule below.
-    const server = id !== null && state ? state.server : null;
-    const [unread, unseen] = server
-      ? [server.count, 0]
-      : id !== null && state ? [state.unread, state.unseen] : [0, 0];
+    // `#2632`: the one fold's numbers, as the cards read them; where the server's count stood
+    // (nothing held), its exactness replaces the floor rule below, as `#1986` had it.
+    const [unread, unseen] = id !== null && state ? [state.unread, state.unseen] : [0, 0];
     let chip = childByClass(row, "thread-unread");
     let preview = childByClass(row, "thread-unread-preview");
     if (id === null || (unread === 0 && unseen === 0)) {
@@ -555,7 +550,7 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
     // held, the replies reported but not yet brought, "1 new": not known to be unread, but nothing has
     // said they are read either. In words for a screen reader: "3+" is a glyph, read "three plus".
     const entry = tally.threads.get(id);
-    const floor = server ? !server.exact : repliesPartlyHeld(id, message, entry ? entry.held : 0, tally);
+    const floor = state && state.serverExact !== null ? !state.serverExact : repliesPartlyHeld(id, message, entry ? entry.held : 0, tally);
     const replyWord = (count: number) => (count === 1 ? "reply" : "replies");
     const [words, label] = unread > 0
       ? [`${unread}${floor ? "+" : ""} unread`, `${floor ? "at least " : ""}${unread} unread ${replyWord(unread)}`]
@@ -989,7 +984,7 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
   return {
     REPLY_BUTTON_TITLE, unansweredRoot, paintThreadBadge, startThread, unansweredThread,
     heldUnansweredRoot, replyTally, rootThreadOf, unseenReplies, threadOutrunsStore, unseenReplyCount,
-    storeLacksReplies, repliesPartlyHeld, rootReplyState, holdsUnreadReplies, readFilterKeeps,
+    storeLacksReplies, repliesPartlyHeld, rootReplyState, threadUnread, holdsUnreadReplies, readFilterKeeps,
     unpackFilter, drawThreadChips, heldReplies, labelReplyButton, drawReplyLabel,
     renderReplyCounts, labelReplyMarker, replyMarker, jumpToReply, landOnReply,
   };

@@ -3880,3 +3880,53 @@ test("`#934 voice-page-reply-parent-arrow`: a reply and a quote-reply inside a t
   await page.settle();
   assert.equal(rowWithId(page, "204").getAttribute("data-landed"), "true", "the arrow did not jump to what the reply answers");
 });
+
+test("`#2632 vibe-talk-thread-unread-count-one-fold`: marking a thread's replies read inside it updates its card, header and Main chip from the local fold, with no request between the mark and the card", async () => {
+  // The owner's walk: a thread holding 2 unread, its server counts saying so; drill in, mark
+  // both read (one by 'e', one by the row's Done button), Escape back to the thread list.
+  const thread = { id: "spaces/A/threads/one", root_message_id: "301", is_root: true,
+    reply_count: 2, reply_count_exact: true, unread_count: 2, unread_exact: true };
+  const root = message({ id: "301", content: "thread root", thread });
+  const replies = ["302", "303"].map((id) => message({ id, content: `reply ${id}`,
+    thread: { ...thread, is_root: false } }));
+  const summary = { id: thread.id, root, title: "One thread", reply_count: 2, reply_count_exact: true,
+    unread_count: 2, unread_exact: true, updated_at: replies[1].timestamp };
+  const page = newPage();
+  page.threadingSupported = true;
+  page.discussAvailable = true;
+  page.threads = [summary];
+  await signIn(page);
+  await showDiscord(page, [message({ id: "300", content: "main channel announcement" }), root, ...replies]);
+  // Into the thread list: the card says the 2 unread the fold holds.
+  await pickThread(page, "threads");
+  assert.match(listCardSays(page, thread.id).count, /2 unread/, "the premise: the card does not say 2 unread");
+  // Drill into the thread and mark both replies read.
+  await pickThread(page, `thread:${thread.id}`);
+  assert.equal(wideCard(page).unread, "2 unread", "the premise: the header does not say 2 unread");
+  // 'e' on the first reply, selected as a reader selects it.
+  await mouseOnto(page, rowWithId(page, "302"));
+  await pressHere(page, "e");
+  await page.settle();
+  assert.equal(wideCard(page).unread, "1 unread", "the header does not follow the 'e' mark at once");
+  await doneButton(rowWithId(page, "303")).click();
+  await page.settle();
+  assert.equal(wideCard(page).unread, "", "the header still counts a reply marked read inside the thread");
+  // Escape back out: the card is re-read from the fold at once, and no count-bearing request
+  // is made for it (a view switch's own drafts read is not one).
+  const readsBefore = page.timelineCalls.length;
+  await press(page, focused(page) || page.el("scroll-area"), "Escape");
+  await page.settle();
+  assert.equal(page.timelineCalls.length, readsBefore,
+    `the card's update spent a timeline read: ${page.timelineCalls.slice(readsBefore).join("; ")}`);
+  assert.doesNotMatch(listCardSays(page, thread.id).count, /unread|new/, "the card still says unread after Escape");
+  // Main's chip for the root agrees, from the same fold.
+  await pickThread(page, "main");
+  const chip = rowWithId(page, "301").descendants().find((node) => node.className === "thread-unread");
+  assert.ok(!chip || chip.hidden, "Main's chip still counts the thread's replies unread");
+  // Discuss open over the same state changes none of it.
+  await page.el("discuss-open").click();
+  await page.settle();
+  assert.equal(page.el("discuss-panel").hidden, false, "fixture: Discuss did not open");
+  const chipAgain = rowWithId(page, "301").descendants().find((node) => node.className === "thread-unread");
+  assert.ok(!chipAgain || chipAgain.hidden, "Main's chip counts again with Discuss open");
+});

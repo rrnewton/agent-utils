@@ -493,6 +493,41 @@ test("`#624 voice-page-modularity`: what a store holds of every thread's replies
   assert.equal(replyTallyOf(canon, () => true).threads.has("t"), false);
 });
 
+test("`#2632 vibe-talk-thread-unread-count-one-fold`: the one unread fold is seeded by the server's count and moved by local held flips since", () => {
+  const { emptyCanon, replyTallyOf, threadUnreadOf } = CHANNELS;
+  const canon = emptyCanon("c");
+  const root = { id: "r", thread: { id: "t", is_root: true, reply_count: 2, reply_count_exact: true, unread_count: 2, unread_exact: true } };
+  const reply = (id) => ({ id, thread: { id: "t", is_root: false } });
+  canon.messages = [root, reply("1"), reply("2")];
+  canon.threads = [{ id: "t", reply_count: 2, reply_count_exact: true, unread_count: 2, unread_exact: true, root: { id: "r" } }];
+  const tallyOf = () => replyTallyOf(canon, (message, done) => !done.has(String(message.id)));
+  // Both held and unread: the fold says 2, as the server's count does.
+  assert.deepStrictEqual(threadUnreadOf(canon, "t", root, tallyOf()), { unread: 2, unseen: 0, serverExact: true });
+  // Marked read locally, with no fold of any page since: the fold follows at once, though the
+  // server's count on the root and the summary still says 2.
+  canon.dismissed = new Set(["1", "2"]);
+  assert.deepStrictEqual(threadUnreadOf(canon, "t", root, tallyOf()), { unread: 0, unseen: 0, serverExact: true });
+
+  // The server counts replies the page does not hold: 7 unread of 120, 2 held and unread.
+  // Marking both held replies read moves the fold to 5 at once — the unheld 5 stay counted.
+  const big = emptyCanon("c");
+  const bigRoot = { id: "r", thread: { id: "t", is_root: true, reply_count: 120, reply_count_exact: true, unread_count: 7, unread_exact: true } };
+  big.messages = [bigRoot, reply("1"), reply("2")];
+  big.threads = [{ id: "t", reply_count: 120, reply_count_exact: true, unread_count: 7, unread_exact: true, root: { id: "r" } }];
+  big.replyGaps.set("t", 118);
+  const bigTallyOf = () => replyTallyOf(big, (message, done) => !done.has(String(message.id)));
+  assert.deepStrictEqual(threadUnreadOf(big, "t", bigRoot, bigTallyOf()), { unread: 7, unseen: 0, serverExact: true });
+  big.dismissed = new Set(["1", "2"]);
+  assert.deepStrictEqual(threadUnreadOf(big, "t", bigRoot, bigTallyOf()), { unread: 5, unseen: 0, serverExact: true });
+  // A store that holds none of the replies: the server's count stands, with its exactness.
+  const cold = emptyCanon("c");
+  cold.messages = [bigRoot];
+  cold.threads = big.threads;
+  assert.deepStrictEqual(threadUnreadOf(cold, "t", bigRoot,
+    replyTallyOf(cold, (message, done) => !done.has(String(message.id)))),
+    { unread: 7, unseen: 120, serverExact: true });
+});
+
 test("`#624 voice-page-modularity`: the channel store's owner opens a channel afresh and answers the current store", () => {
   const { createChannelStore } = CHANNELS;
   const store = createChannelStore();

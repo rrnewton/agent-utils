@@ -410,10 +410,9 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     if (deps.threading()) {
       options.push(["flat", "All"]);
       if (deps.threadListOffered()) {
-        // `#1986`: the server's unread sum over the threads it counted, on the label itself.
-        const unread = channelSummarySeen && typeof channelSummarySeen.unread_reply_count === "number"
-          ? channelSummarySeen.unread_reply_count : 0;
-        options.push(["threads", unread > 0 ? `Thread list (${unread} unread)` : "Thread list"]);
+        // The label stays plain (`#2632`, liaison 1456): the unread count lives on the cards,
+        // the header and Main's chip, not on the picker's words for the list itself.
+        options.push(["threads", "Thread list"]);
         if (deps.layoutFit()) options.push(["columns", "Two columns"]);
       }
       // `#1608 agent-transcripts-timeline`: Transcripts, with the views,

@@ -3543,6 +3543,11 @@ test("`#624 voice-page-modularity`: a card says its thread's replies and unread 
     sideColumn: () => ({}),
     inColumn: (_c, act) => act(),
     unseenReplies: () => 0,
+    // `#2632`: the one fold over the tally handed in, as the page wires it.
+    threadUnread: (id, _root, handed) => {
+      const entry = handed.threads.get(id);
+      return { unread: entry ? entry.unread : 0, unseen: 0, serverExact: null };
+    },
     repliesPartlyHeld: () => false,
     exactReplyCount: () => 2,
     pendingInto: () => 0,

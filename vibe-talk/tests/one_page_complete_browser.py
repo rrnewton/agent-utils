@@ -146,8 +146,13 @@ def walk_through(walk: Walk, api: OnePageApi) -> None:
     walk.until("""() => document.body.textContent.includes('last by grace')
       && document.body.textContent.includes('grace, ada')""",
                "the thread card does not say its last reply or participants")
-    walk.until("() => document.querySelector('#thread-select')?.textContent.includes('7 unread') || document.body.textContent.includes('Thread list (7 unread)')",
-               "the picker does not carry the channel summary's unread")
+    # The picker's words for the list stay plain (`#2632`, liaison 1456/1593): the count
+    # lives on the card and the chip above, not on the label — no "(N unread)" there.
+    walk.until("""() => { const picker = document.querySelector('#thread-select');
+      return !!picker && [...picker.options].some((option) => option.textContent.trim() === 'Thread list'); }""",
+               "the picker does not offer the plain Thread list")
+    walk.check("Thread list (" not in (page.evaluate("() => document.querySelector('#thread-select')?.textContent") or ""),
+               "the picker label carries an unread count")
     reads = api.reads()
     walk.check(not any("before=" in read for read in reads),
                f"a step back was spent on the thread list: {reads}")

@@ -2198,6 +2198,7 @@ const sideCards = createSideCards({
   sideColumn: () => columns.side,
   inColumn: (column, act) => inColumn(/** @type {any} */ (column), act),
   unseenReplies: (id, root, tally, summary) => unseenReplies(id, /** @type {any} */ (root), /** @type {any} */ (tally), /** @type {any} */ (summary)),
+  threadUnread: (id, root, tally, summary) => threadUnread(id, /** @type {any} */ (root), /** @type {any} */ (tally), /** @type {any} */ (summary)),
   repliesPartlyHeld: (id, root, held, tally) => repliesPartlyHeld(id, /** @type {any} */ (root), held, /** @type {any} */ (tally)),
   exactReplyCount: (id, root, tally, summary) => exactReplyCount(id, /** @type {any} */ (root), /** @type {any} */ (tally), /** @type {any} */ (summary)),
   pendingInto: (id) => pendingInto(id),
@@ -2650,7 +2651,7 @@ const replyCounts = createReplyCounts({
   toggleReplyGather: (parent, row) => toggleDotGather(String(parent), row),
   gatheredReplyParent: () => gatheredParent(),
 });
-const { REPLY_BUTTON_TITLE, unansweredRoot, paintThreadBadge, startThread, unansweredThread, heldUnansweredRoot, replyTally: replyTallyPass, rootThreadOf, unseenReplies, threadOutrunsStore, storeLacksReplies, repliesPartlyHeld, rootReplyState, holdsUnreadReplies, readFilterKeeps, unpackFilter, drawThreadChips, heldReplies, labelReplyButton, drawReplyLabel, renderReplyCounts, labelReplyMarker, replyMarker, jumpToReply, landOnReply } = replyCounts;
+const { REPLY_BUTTON_TITLE, unansweredRoot, paintThreadBadge, startThread, unansweredThread, heldUnansweredRoot, replyTally: replyTallyPass, rootThreadOf, unseenReplies, threadUnread, threadOutrunsStore, storeLacksReplies, repliesPartlyHeld, rootReplyState, holdsUnreadReplies, readFilterKeeps, unpackFilter, drawThreadChips, heldReplies, labelReplyButton, drawReplyLabel, renderReplyCounts, labelReplyMarker, replyMarker, jumpToReply, landOnReply } = replyCounts;
 // The reply tally, as the client debug mode's span (`#2276`, `#2282` section 9 item 1).
 const replyTally = clientDebug.spanned("reply-tally", replyTallyPass);
 
@@ -5326,6 +5327,9 @@ const threadStripOwner = createThreadStrip({
   canonChannel: () => channelStore.current().channel,
   timelineMessages: () => timelineRows().messages,
   renderThreadSelect: () => refreshOpenPicker(),
+  renderThreadCards: () => {
+    if (selection().view === "threads") el("thread-list").replaceChildren(...threadCards(timelineRows().threads));
+  },
 });
 const {
   allThreadSelected, drawingAll, markListView, paintThreadStrip, paintAllThreadFocus,

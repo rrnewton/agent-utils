@@ -42,6 +42,8 @@ export interface ThreadStripDependencies {
   timelineMessages(): Message[];
   /** Redraw the thread picker/select, whose rows carry thread unread badges (`#1906`). Optional. */
   renderThreadSelect?(): void;
+  /** Rebuild the thread list's cards from the store (`#2632`: their unread counts follow a local mark). Optional. */
+  renderThreadCards?(): void;
 }
 
 /** The strip's commands and questions. */
@@ -174,7 +176,19 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
   }
 
   function syncUnreadReplies(): void {
-    if (!deps.threading() || deps.selection().view !== "main" || deps.canonChannel() !== String(deps.selectedChannelId())) return;
+    if (!deps.threading() || deps.canonChannel() !== String(deps.selectedChannelId())) return;
+    // `#2632`: in the thread list the cards and the picker read the same fold as Main's chips,
+    // so a local read-state change rebuilds them there — the return (Escape from a thread)
+    // restores held card DOM this is the re-read for. No request is made. Only the list's own
+    // cards: the side column's cards are redrawn by their own paths, and redrawing them here
+    // would paint a highlight the Threads list lit onto them (`thread-card-focus`). Other
+    // views keep their early return, as before.
+    if (deps.selection().view === "threads") {
+      if (deps.renderThreadCards) deps.renderThreadCards();
+      if (deps.renderThreadSelect) deps.renderThreadSelect();
+      return;
+    }
+    if (deps.selection().view !== "main") return;
     if (deps.hidingRead()) {
       const keeps = deps.readFilterKeeps();
       const wanted = deps.timelineMessages().filter((message) => !deps.hiddenEmpty(message) && keeps(message))

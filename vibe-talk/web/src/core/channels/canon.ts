@@ -120,6 +120,14 @@ export interface ChannelCanon {
    * it Done's, lowered): putting the root back takes it back (`unsettleReplies`).
    */
   settledByDone: Map<string, number>;
+  /**
+   * `#2632 vibe-talk-thread-unread-count-one-fold`. By thread id, the server's unread count as
+   * last folded in, with how many held replies were unread at that moment (`threadUnreadOf`'s
+   * seed): the fold moves the server's count by local held flips since, so unheld unread stays
+   * counted while a local mark moves every surface at once. Not saved: a restored store seeds
+   * again from the counts it holds.
+   */
+  unreadSeeds: Map<string, { count: number; held: number; exact: boolean }>;
 }
 
 /** An empty store for `channel`. */
@@ -133,6 +141,7 @@ export function emptyCanon(channel: unknown = ""): ChannelCanon {
     replyGaps: new Map(),
     passedOver: new Set(),
     settledByDone: new Map(),
+    unreadSeeds: new Map(),
   };
 }
 

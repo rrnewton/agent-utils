@@ -70,6 +70,8 @@ export interface SideCardsDependencies {
   sideColumn(): unknown;
   inColumn<T>(column: unknown, act: () => T): T;
   unseenReplies(id: string, root: Message | null | undefined, tally: SideTally, summary: SideChoice["summary"]): number;
+  /** The one unread fold (`#2632`), as Main's chip reads it. */
+  threadUnread(id: string, root: Message | null | undefined, tally: SideTally, summary: SideChoice["summary"]): { unread: number; unseen: number; serverExact: boolean | null };
   repliesPartlyHeld(id: string, root: Message | null | undefined, held: number, tally: SideTally): boolean;
   exactReplyCount(id: string, root: Message | null | undefined, tally: SideTally, summary?: SideChoice["summary"]): number | null;
   pendingInto(id: string): number;
@@ -208,22 +210,17 @@ export function createSideCards(deps: SideCardsDependencies): SideCards {
 
   /** What a card says of its thread's unread replies, as a root on Main says it ("3 unread", "1 new"), or "". */
   function sideCardUnread(choice: SideChoice, tally: SideTally): string {
-    // `#1986 vibe-talk-one-page-complete-rows`: the server's count, when a record carries one,
-    // stands over the held count; absent, the held count below as before. Slice 2: the root's
-    // own record on the messages page first, then the thread list's summary.
-    const rootCount = choice.root && choice.root.thread ? choice.root.thread.unread_count : undefined;
-    if (typeof rootCount === "number") {
-      return rootCount > 0 ? `${rootCount}${choice.root?.thread?.unread_exact === false ? "+" : ""} unread` : "";
+    // `#2632`: the one fold (`threadUnreadOf`), as Main's chip reads it: the server's count
+    // (`#1986`) seeds it and local held flips move it, so a mark inside the thread moves the
+    // card at once while unheld replies stay counted.
+    const fold = deps.threadUnread(choice.id, choice.root, tally, choice.summary);
+    if (fold.unread > 0) {
+      const entry = tally.threads.get(choice.id);
+      const floor = fold.serverExact !== null ? !fold.serverExact
+        : deps.repliesPartlyHeld(choice.id, choice.root, entry ? entry.held : 0, tally);
+      return `${fold.unread}${floor ? "+" : ""} unread`;
     }
-    if (choice.summary && typeof choice.summary.unread_count === "number") {
-      const counted = choice.summary.unread_count;
-      return counted > 0 ? `${counted}${choice.summary.unread_exact === false ? "+" : ""} unread` : "";
-    }
-    const entry = tally.threads.get(choice.id);
-    const unread = entry ? entry.unread : 0;
-    const unseen = deps.unseenReplies(choice.id, choice.root, tally, choice.summary);
-    if (unread > 0) return `${unread}${deps.repliesPartlyHeld(choice.id, choice.root, entry ? entry.held : 0, tally) ? "+" : ""} unread`;
-    return unseen > 0 ? `${unseen} new` : "";
+    return fold.unseen > 0 ? `${fold.unseen} new` : "";
   }
 
   /**

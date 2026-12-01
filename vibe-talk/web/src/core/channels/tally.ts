@@ -109,3 +109,56 @@ export function unseenRepliesIn(
   const entry = tally.threads.get(id);
   return Math.max(0, count - (entry ? entry.held : 0) - (canon.replyGaps.get(id) || 0));
 }
+
+/** One thread's unread, as every surface that shows it reads it (`#2632 vibe-talk-thread-unread-count-one-fold`). */
+export interface ThreadUnread {
+  /** Replies held and unread, or the server's count where none is held. */
+  readonly unread: number;
+  /** Replies reported but not held, which may be unread. */
+  readonly unseen: number;
+  /** Whether the server's count seeding the fold is exact; null where no count seeds it. */
+  readonly serverExact: boolean | null;
+}
+
+/**
+ * The one fold a thread's "N unread" is: over the store's own read state, by `tally` (`#2632`).
+ * The server's `unread_count` (on the root's record, or its summary, `#1986`) seeds it: the
+ * store keeps the count as last folded in with how many held replies were unread then
+ * (`canon.unreadSeeds`), and the fold moves that seed by local held flips since — the held
+ * count where no server count exists, the server's count where nothing has flipped, and
+ * between them the server's count of unheld replies plus what is held and unread now. So a
+ * local mark moves every surface at once with no round trip, while replies the page does
+ * not hold stay counted as the server counted them (`#1986`'s first-render count). A server
+ * count that changes with no local flip since is a refresh and re-seeds. Every surface —
+ * the thread-list card, the side card, the thread header card, Main's chip and the picker
+ * badges — reads this and nothing else.
+ */
+export function threadUnreadOf(
+  canon: ChannelCanon,
+  id: string,
+  message: Message | null,
+  tally: ReplyTally,
+  summary: ThreadSummary | null = null,
+): ThreadUnread {
+  const entry = tally.threads.get(id);
+  const heldUnread = entry ? entry.unread : 0;
+  const record = message ? tallyRecord(message, tally) : null;
+  const counted = tally.summaries.get(id);
+  const server = record && typeof record.unread_count === "number"
+    ? { count: record.unread_count, exact: record.unread_exact !== false }
+    : counted && typeof counted.unread_count === "number"
+      ? { count: counted.unread_count, exact: counted.unread_exact !== false }
+      : summary && typeof summary.unread_count === "number"
+        ? { count: summary.unread_count, exact: summary.unread_exact !== false } : null;
+  if (!server) {
+    return { unread: heldUnread, unseen: unseenRepliesIn(canon, id, message, tally, summary), serverExact: null };
+  }
+  const seeds = canon.unreadSeeds ?? (canon.unreadSeeds = new Map());
+  let seed = seeds.get(id);
+  if (!seed || (server.count !== seed.count && heldUnread === seed.held)) {
+    seed = { count: server.count, held: heldUnread, exact: server.exact };
+    seeds.set(id, seed);
+  }
+  const unread = Math.max(0, seed.count + (heldUnread - seed.held));
+  return { unread, unseen: unseenRepliesIn(canon, id, message, tally, summary), serverExact: seed.exact };
+}
