@@ -248,14 +248,23 @@ def main() -> int:
                 "() => document.querySelectorAll('#discord-log > li').length")
 
             # Scrollback: to the head, so an older page is asked for and lands.
+            # Keep scrolling there, as a reader does: one scroll event sent
+            # while the Newest settle is still landing is swallowed by it, and
+            # only a later one is answered with the older ask.
             scrollback_began = float(page.evaluate("() => performance.now()"))
             requests_before_scrollback = len(api.requests)
-            page.evaluate("""() => { const area = document.getElementById('scroll-area');
-                area.scrollTop = 0; area.dispatchEvent(new Event('scroll', {bubbles: true})); }""")
-            try:
-                until(page, f"() => document.querySelectorAll('#discord-log > li').length > {rows_after_newest}",
-                      "scrollback never loaded an older page")
-            except AssertionError:
+            deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
+            grown = False
+            while time.monotonic() < deadline and not grown:
+                page.evaluate("""() => { const area = document.getElementById('scroll-area');
+                    area.scrollTop = 0; area.dispatchEvent(new Event('scroll', {bubbles: true})); }""")
+                try:
+                    until(page, f"() => document.querySelectorAll('#discord-log > li').length > {rows_after_newest}",
+                          "scrollback never loaded an older page", seconds=2)
+                    grown = True
+                except AssertionError:
+                    pass
+            if not grown:
                 shapes = []
                 for request in api.requests[requests_before_scrollback:]:
                     if "/timeline?" not in request:
