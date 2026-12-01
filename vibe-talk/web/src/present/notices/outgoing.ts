@@ -80,7 +80,7 @@ export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: Outgoin
     return `${prefix}Sending… ${cause} Retrying in ${seconds} s.`.replace(/\s+/g, " ");
   }
   if (entry.outcomeUnknown) {
-    return `${prefix}May have posted. Check the thread, then Retry or Discard.`;
+    return `${prefix}May have posted. Check the thread, then Retry or Dismiss.`;
   }
   if (entry.state === "unconfirmed") {
     return canRetry
