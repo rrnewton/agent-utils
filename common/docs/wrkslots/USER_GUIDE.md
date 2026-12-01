@@ -1184,7 +1184,10 @@ of an interrupted removal does the same once the checkout is proven gone. With a
 loop device backed by the project's image file; in the direct layout, the validate directory bound
 from the image), and that the slot's subvolume is absent from it. A lookup of that place must reach
 the image mount itself (the topmost mount there by the mount-id chain, with no other mount laid
-over it or over one of its parents). Otherwise recover refuses
+over it or over one of its parents); the directory that holds the slot is opened and must be on
+that same mount, and the slot's names are looked up through that open directory. A mount at the
+slot path itself counts only if it is the slot's own storage (its bind of the image subvolume, or
+its per-slot image) and is what a lookup of the path reaches. Otherwise recover refuses
 `checkout-not-proven-deleted` and changes no lock or registration. The per-file emptying walks are skipped, so a
 large validation tree goes in one operation instead of file by file. Slots without that backing
 (per-slot disk images, plain directories, and image slots with initialized submodules) keep the
@@ -1200,7 +1203,8 @@ error) moves it back; retirements in one repository take turns. If its name was 
 `.git/wrkslots-retired-worktrees/`, which wrkslots reports and never deletes. A retirement deletes
 the directory only after writing a proof marker (`<name>.<hex>.proven`, its device and inode)
 once every check after the move passed. A leftover from an interrupted retirement is deleted later
-only when that marker names it, it is unlocked, and its path is still missing. Anything else goes
+only when that marker names it, no veto (`<name>.<hex>.veto`, written when a marker cannot be
+removed) stands beside it, it is unlocked, and its path is still missing. Anything else goes
 back to `.git/worktrees/`, so the next retirement proves it again. No removal route runs a repository-wide
 `git worktree prune`, which would also drop other slots' unlocked registrations whose paths are
 unavailable at that moment (an unmounted image). `reap-stray-worktrees` is not a removal route

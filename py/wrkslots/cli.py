@@ -6143,9 +6143,26 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
     """
 
     canonical = _slot_directory(config, record.slot, record.slot_type)
-    visible = any(_mount_entry_at(path) is not None for path in (fenced_slot, canonical))
-    if visible:
-        return None
+    try:
+        table = slotimage.mount_table()
+    except slotimage.ImageError as exc:
+        return f"the mount table cannot be read ({exc})"
+    for path in (fenced_slot, canonical):
+        target = Path(os.path.abspath(path))
+        if not any(entry.mount_point == target for entry in table):
+            continue
+        # A mount listed at the slot path decides (the storage is here and the
+        # checkout is gone from it) only when its topmost layer is what a
+        # lookup of the path reaches AND is provably this slot's own storage;
+        # anything else (a tmpfs over the live bind, or alone) refuses
+        # (follow-up 3 cold check SHOULD-A).
+        top, why = _topmost_mount_at(table, path)
+        if top is None:
+            return why
+        hidden = _mount_visible_at(top, path)
+        if hidden is not None:
+            return hidden
+        return _slot_storage_mismatch(config, record, path, top)
     for path in (fenced_slot, canonical):
         bind = _worktrees_bind_slot(config, path)
         if bind is not None:
@@ -6181,14 +6198,106 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
             hidden = _mount_visible_at(bound, external)
             if hidden is not None:
                 return hidden
-        for path in (fenced_slot, canonical):
-            if os.path.lexists(path):
-                return f"its slot subvolume {path} still exists in the mounted image"
+            layer = bound
+        else:
+            layer = image_entry
+        for parent in dict.fromkeys((fenced_slot.parent, canonical.parent)):
+            names = [p.name for p in (fenced_slot, canonical) if p.parent == parent]
+            absent = _absent_beneath(parent, names, layer)
+            if absent is not None:
+                return absent
         return None
-    subvolume = worktreesimage.image_mount_dir(config.control) / record.slot
-    if os.path.lexists(subvolume):
-        return f"its slot subvolume {subvolume} still exists in the mounted image"
+    return _absent_beneath(worktreesimage.image_mount_dir(config.control), [record.slot], image_entry)
+
+
+def _absent_beneath(parent: Path, names: Sequence[str], layer: slotimage.MountEntry) -> str | None:
+    """None when ``parent`` is reached on exactly ``layer`` and no name in ``names`` exists in it.
+
+    Follow-up 3 cold check SHOULD-B and NIT1: the directory between the image
+    point and the slot path is checked too (a tmpfs over ``<slots>/validate``
+    would hide the slot's subvolume while the image point itself still
+    checks out), and the existence test runs through the very descriptor
+    whose mount was checked (``fstatat``), so a mount placed between a check
+    and a separate path walk cannot be missed.
+    """
+
+    if layer.mount_id is None:
+        return f"the mount expected beneath {parent} has no mount id to compare"
+    try:
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError as exc:
+        return f"{parent} cannot be opened to check the slot's absence ({exc})"
+    try:
+        reached = _fd_mount_id(fd, str(parent))
+        if reached != layer.mount_id:
+            return (
+                f"{parent} reaches mount {reached}, not the image's mount {layer.mount_id}: "
+                "another mount covers it or one of its parents"
+            )
+        for name in names:
+            try:
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                return f"{parent / name} cannot be checked ({exc})"
+            return f"its slot subvolume {parent / name} still exists in the mounted image"
+        return None
+    except Refusal as exc:
+        return str(exc)
+    finally:
+        os.close(fd)
+
+
+def _loop_backing_mismatch(source: str, image_file: Path, point: Path) -> str | None:
+    """None when ``source`` is a whole loop device backed by ``image_file`` (same dev+ino)."""
+
+    name = os.path.basename(source)
+    if not (source == f"/dev/{name}" and name.startswith("loop") and name[4:].isdigit()):
+        return f"the mount at {point} comes from {source}, not a loop device"
+    try:
+        backing = (slotimage.SYS_BLOCK / name / "loop" / "backing_file").read_text(
+            encoding="utf-8", errors="surrogateescape"
+        ).removesuffix("\n")
+        held, image = os.stat(backing), os.stat(image_file)
+    except OSError as exc:
+        return f"the backing file of {source} at {point} cannot be compared ({exc})"
+    if (held.st_dev, held.st_ino) != (image.st_dev, image.st_ino):
+        return f"the mount at {point} is backed by {backing}, not by {image_file}"
     return None
+
+
+def _slot_storage_mismatch(
+    config: Config, record: ActiveRecord, path: Path, top: slotimage.MountEntry
+) -> str | None:
+    """None when the mount ``top`` at ``path`` is provably this slot's own storage."""
+
+    image = _slot_image_at(config, path)
+    if image is not None:
+        return _loop_backing_mismatch(top.source, image.slot_image, path)
+    settings = config.worktrees_image
+    if settings is not None and not settings.direct:
+        image_entry, not_mounted = _configured_image_mount(config, settings)
+        if image_entry is None:
+            return f"a mount covers {path}, but {not_mounted}, so it cannot be identified as the slot's bind"
+        bind = _worktrees_bind_slot(config, path)
+        subvolume = record.slot
+        if bind is not None:
+            try:
+                subvolume = worktreesimage.load_bind_records(config.control)[bind].subvolume
+            except (worktreesimage.WorktreesImageError, KeyError) as exc:
+                return f"the bind record of {path} cannot be read ({exc})"
+        wanted = posixpath.join(image_entry.root, subvolume)
+        if top.device != image_entry.device or posixpath.normpath(top.root) != wanted:
+            return (
+                f"the mount at {path} is not the slot's own bind of the image subvolume "
+                f"(device {top.device}, root {top.root}; expected {image_entry.device}, {wanted})"
+            )
+        return None
+    return (
+        f"a mount at {path} ({top.fstype} from {top.source}) is not this slot's storage, "
+        "so the missing checkout proves nothing"
+    )
 
 
 def _topmost_mount_at(
@@ -6270,21 +6379,9 @@ def _configured_image_mount(
         return None, why
     if top.fstype != "btrfs":
         return None, f"the mount at {point} is {top.fstype}, not the btrfs worktrees image"
-    name = os.path.basename(top.source)
-    if not (top.source == f"/dev/{name}" and name.startswith("loop") and name[4:].isdigit()):
-        return None, f"the mount at {point} comes from {top.source}, not a loop device"
-    try:
-        backing = (slotimage.SYS_BLOCK / name / "loop" / "backing_file").read_text(
-            encoding="utf-8", errors="surrogateescape"
-        ).removesuffix("\n")
-        held, image = os.stat(backing), os.stat(settings.image_file(config.root))
-    except OSError as exc:
-        return None, f"the backing file of {top.source} at {point} cannot be compared ({exc})"
-    if (held.st_dev, held.st_ino) != (image.st_dev, image.st_ino):
-        return None, (
-            f"the mount at {point} is backed by {backing}, not by this project's image "
-            f"{settings.image_file(config.root)}"
-        )
+    mismatch = _loop_backing_mismatch(top.source, settings.image_file(config.root), point)
+    if mismatch is not None:
+        return None, mismatch.replace(", not by ", ", not by this project's image ")
     hidden = _mount_visible_at(top, point)
     if hidden is not None:
         return None, hidden
@@ -72799,6 +72896,9 @@ RETIRED_KEPT_SUFFIX = ".kept"
 #: after every post-move check passed, so an interrupted retirement is
 #: finished by the leftover pass only when it was already proven.
 RETIRED_PROVEN_SUFFIX = ".proven"
+#: A veto beside a moved directory whose proof marker could not be removed: the
+#: leftover pass never deletes a vetoed directory (follow-up 3 cold check NIT2).
+RETIRED_VETO_SUFFIX = ".veto"
 _GITDIR_FILE_LIMIT = 64 * 1024
 
 
@@ -72997,12 +73097,14 @@ def _retire_one(
                 _write_retirement_proof(retired_fd, moved, identity)
         except BaseException as exc:
             # A marker written before the failure must not outlive it: a later
-            # pass would take it for a proven retirement (follow-up NIT1).
-            _drop_retirement_proof(retired_fd, moved)
+            # pass would take it for a proven retirement (follow-up NIT1/NIT2).
+            remains = _drop_retirement_proof(retired_fd, moved)
             if not isinstance(exc, Exception):
                 _put_back_or_park(retired_fd, moved, admin_root_fd, name, admin, retired_dir, "interrupted")
                 raise
             why = f"kept: it could not be re-checked after the move ({exc})"
+            if remains is not None:
+                why = f"{why}; {remains}"
         if why is not None:
             return _put_back_or_park(retired_fd, moved, admin_root_fd, name, admin, retired_dir, why)
         _remove_tree_at(retired_fd, moved, base, retired_dir / moved, expect=identity)
@@ -73037,9 +73139,35 @@ def _lock_retired_dir(retired_fd: int, shown: Path) -> None:
             time.sleep(0.05)
 
 
-def _drop_retirement_proof(retired_fd: int, moved: str) -> None:
-    with contextlib.suppress(OSError):
+def _drop_retirement_proof(retired_fd: int, moved: str) -> str | None:
+    """Remove ``moved``'s proof marker; None when no marker remains, else what stays.
+
+    Follow-up 3 cold check NIT2: a marker that cannot be removed must never
+    let a later pass finish the retirement, so a veto (``<moved>.veto``) is
+    written beside it, which the leftover pass honours by never deleting.
+    """
+
+    try:
         os.unlink(f"{moved}{RETIRED_PROVEN_SUFFIX}", dir_fd=retired_fd)
+        return None
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        unlink_error = exc
+    try:
+        fd = os.open(
+            f"{moved}{RETIRED_VETO_SUFFIX}",
+            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=retired_fd,
+        )
+        os.close(fd)
+    except OSError as exc:
+        return (
+            f"its proof marker could not be removed ({unlink_error}) and no veto could be "
+            f"written ({exc}): a later pass may finish this retirement, whose checks had passed"
+        )
+    return f"its proof marker could not be removed ({unlink_error}); a veto keeps any pass from deleting it"
 
 
 def _write_retirement_proof(retired_fd: int, moved: str, identity: tuple[int, int]) -> None:
@@ -73057,6 +73185,18 @@ def _write_retirement_proof(retired_fd: int, moved: str, identity: tuple[int, in
     finally:
         os.close(fd)
     os.fsync(retired_fd)
+
+
+def _retirement_vetoed(retired_fd: int, moved: str) -> bool:
+    """Whether ``moved`` carries a veto; an unreadable state counts as vetoed."""
+
+    try:
+        os.lstat(f"{moved}{RETIRED_VETO_SUFFIX}", dir_fd=retired_fd)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _retirement_proof(retired_fd: int, moved: str) -> tuple[int, int] | None:
@@ -73098,10 +73238,16 @@ def _put_back_or_park(
     try:
         _renameat_noreplace(retired_fd, moved, retired_fd, parked, f"park registration {admin}")
     except (Refusal, OSError) as exc:
-        return (
-            f"{why}; {put_back_error}; {exc}; left at {retired_dir / moved} with no proof "
-            "marker, so the leftover pass never deletes it (it tries to put it back)"
+        marker = _retirement_proof(retired_fd, moved) is not None
+        vetoed = _retirement_vetoed(retired_fd, moved)
+        state = (
+            "with no proof marker, so the leftover pass never deletes it (it tries to put it back)"
+            if not marker
+            else "with a veto beside its proof marker, so no pass deletes it"
+            if vetoed
+            else "with its proof marker and no veto: a later pass may finish this retirement"
         )
+        return f"{why}; {put_back_error}; {exc}; left at {retired_dir / moved} {state}"
     return f"{why}; {put_back_error}; left at {retired_dir / parked}"
 
 
@@ -73129,9 +73275,10 @@ def _finish_retired_leftovers(
             entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in listing]
         names = sorted(name for name, is_dir in entries if is_dir)
         for marker, is_dir in entries:
-            if not is_dir and marker.endswith(RETIRED_PROVEN_SUFFIX) and marker[: -len(RETIRED_PROVEN_SUFFIX)] not in names:
-                with contextlib.suppress(OSError):
-                    os.unlink(marker, dir_fd=retired_fd)  # its directory is already gone
+            for suffix in (RETIRED_PROVEN_SUFFIX, RETIRED_VETO_SUFFIX):
+                if not is_dir and marker.endswith(suffix) and marker[: -len(suffix)] not in names:
+                    with contextlib.suppress(OSError):
+                        os.unlink(marker, dir_fd=retired_fd)  # its directory is already gone
         for moved in names:
             shown = common / RETIRED_REGISTRATIONS_DIR / moved
             if moved.endswith(RETIRED_KEPT_SUFFIX):
@@ -73162,15 +73309,19 @@ def _finish_retired_leftovers(
                 )
                 continue
             try:
-                proven = _retirement_proof(retired_fd, moved) == (held.st_dev, held.st_ino)
+                proven = (
+                    _retirement_proof(retired_fd, moved) == (held.st_dev, held.st_ino)
+                    and not _retirement_vetoed(retired_fd, moved)
+                )
                 if proven and registered is not None and not os.path.lexists(registered):
                     _remove_tree_at(retired_fd, moved, base, shown, expect=(held.st_dev, held.st_ino))
                     os.unlink(f"{moved}{RETIRED_PROVEN_SUFFIX}", dir_fd=retired_fd)
                     continue
                 original = moved.rsplit(".", 1)[0]
                 _renameat_noreplace(retired_fd, moved, admin_root_fd, original, f"put back registration {shown}")
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(f"{moved}{RETIRED_PROVEN_SUFFIX}", dir_fd=retired_fd)
+                for suffix in (RETIRED_PROVEN_SUFFIX, RETIRED_VETO_SUFFIX):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(f"{moved}{suffix}", dir_fd=retired_fd)
             except (Refusal, OSError) as exc:
                 print(f"wrkslots: registration-pending: {repository} {shown} (kept: {exc})", file=sys.stderr)
     finally:

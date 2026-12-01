@@ -4373,6 +4373,81 @@ def test_a_marker_written_before_a_failure_never_outlives_it(
     )
 
 
+def test_an_unremovable_marker_gets_a_veto_and_is_never_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 follow-up 3 cold check NIT2: the marker is written, its fsync fails, the marker
+    cannot be unlinked, and the put-back and the park both refuse. A veto is written beside
+    it, so a later pass never finishes that retirement (on 50f3b006 the swallowed unlink left
+    a valid marker and the later pass deleted the registration)."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    (entry,) = list((repository / ".git" / "worktrees").iterdir())
+    real_write = wrkslots._write_retirement_proof
+    real_rename = wrkslots._renameat_noreplace
+    real_unlink = os.unlink
+    stuck: list[str] = []
+
+    def write_then_fail(retired_fd: int, moved: str, identity: tuple[int, int]) -> None:
+        real_write(retired_fd, moved, identity)
+        stuck.append(f"{moved}{wrkslots.RETIRED_PROVEN_SUFFIX}")
+        raise OSError(errno.EIO, "fsync failed after the marker was written")
+
+    def renameat(src_fd: int, src_name: str, dst_fd: int, dst_name: str, label: str) -> None:
+        if label.startswith(("put back registration", "park registration")):
+            raise wrkslots.Refusal(f"cannot {label}: the test refused it")
+        real_rename(src_fd, src_name, dst_fd, dst_name, label)
+
+    def unlink(path: object, *, dir_fd: int | None = None) -> None:
+        if path in stuck:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        real_unlink(path, dir_fd=dir_fd)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots, "_write_retirement_proof", write_then_fail)
+    monkeypatch.setattr(wrkslots, "_renameat_noreplace", renameat)
+    monkeypatch.setattr(os, "unlink", unlink)
+    rows = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    monkeypatch.undo()
+    retired = repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR
+    wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [])  # a later pass
+    assert (entry / "gitdir").is_file(), (
+        f"a later pass finished a retirement whose marker could not be removed; retired dir now "
+        f"{sorted(p.name for p in retired.iterdir())}"
+    )
+    ((_repo, _path, result),) = rows
+    assert "a veto keeps any pass from deleting it" in result, result
+
+
+def test_a_retirement_itself_waits_for_the_retired_directory_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 follow-up 3 cold check NIT3: with the leftover pass out of the way, the
+    retirement of one registration still takes the lock: held by someone else past the
+    backstop, it keeps the registration and says so."""
+
+    import fcntl as _fcntl
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    retired = repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR
+    retired.mkdir()
+    monkeypatch.setattr(wrkslots, "_RETIRED_LOCK_BACKSTOP_SECONDS", 0.3)
+    monkeypatch.setattr(wrkslots, "_finish_retired_leftovers", lambda *_a, **_k: None)
+    holder = os.open(retired, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _fcntl.flock(holder, _fcntl.LOCK_EX)
+        rows = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    finally:
+        os.close(holder)
+    assert [(item[1], item[2]) for item in rows] == [
+        (target, f"kept: {retired} is locked by another retirement; kept")
+    ], rows
+    assert f"worktree {target}\n" in _listed(repository)
+
+
 def test_retirements_in_one_repository_take_turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -4800,6 +4875,91 @@ def test_a_mount_stacked_on_the_image_point_decides_by_its_topmost_layer(
         monkeypatch.setattr(slotimage, "mount_table", lambda table=table: list(table))
         why = wrkslots._checkout_deletion_unproven(config, record, fenced)
         assert why is not None and "is tmpfs, not the btrfs worktrees image" in why, why
+
+
+@pytest.mark.parametrize("case", ("tmpfs-over-the-live-bind", "tmpfs-alone", "the-slots-own-bind"))
+def test_a_mount_at_the_slot_path_decides_only_as_the_slots_own_visible_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """#2392 follow-up 3 cold check SHOULD-A (bind layout): a mount listed at the slot path
+    used to mean "the storage is here, so the missing checkout is gone", whatever the mount
+    was. An empty tmpfs stacked over the slot's LIVE bind, or a tmpfs alone, now refuses. Only
+    the slot's own bind of <image>/<slot>, as what a lookup reaches, decides (the control).
+    On 50f3b006 both tmpfs cases were proven deleted."""
+
+    import dataclasses as _dataclasses
+
+    config = _image_config(tmp_path, direct=False)
+    config = _dataclasses.replace(config, worktrees=config.control / "slots")
+    assert config.worktrees_image is not None
+    image = config.worktrees_image.image_file(config.root)
+    image.write_bytes(b"")
+    point = worktreesimage.image_mount_dir(config.control)
+    record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
+    reached = _real_mount_id(canonical)
+    image_mount = slotimage.MountEntry(mount_point=point, fstype="btrfs", source="/dev/loop7", device="0:77",
+                                       root="/", mount_id=_real_mount_id(point), parent_id=1)
+    live_bind = slotimage.MountEntry(mount_point=canonical, fstype="btrfs", source="/dev/loop7", device="0:77",
+                                     root="/val1", mount_id=reached if case == "the-slots-own-bind" else reached + 9,
+                                     parent_id=2)
+    tmpfs = slotimage.MountEntry(mount_point=canonical, fstype="tmpfs", source="tmpfs", device="0:88", root="/",
+                                 mount_id=reached, parent_id=live_bind.mount_id if case == "tmpfs-over-the-live-bind" else 3)
+    entries = [image_mount] + {
+        "tmpfs-over-the-live-bind": [live_bind, tmpfs], "tmpfs-alone": [tmpfs], "the-slots-own-bind": [live_bind],
+    }[case]
+    sysblock = tmp_path / "sysblock"
+    (sysblock / "loop7" / "loop").mkdir(parents=True)
+    (sysblock / "loop7" / "loop" / "backing_file").write_text(f"{image}\n", encoding="utf-8")
+    monkeypatch.setattr(slotimage, "SYS_BLOCK", sysblock)
+    monkeypatch.setattr(slotimage, "mount_table", lambda: list(entries))
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced)
+    if case == "the-slots-own-bind":
+        assert why is None, why
+    else:
+        assert why is not None and "is not the slot's own bind of the image subvolume" in why, why
+
+
+def test_a_mount_over_the_directory_between_the_image_and_the_slot_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 follow-up 3 cold check SHOULD-B (direct layout, slots directory NOT named
+    'slots', so the validate directory is inside the image and no bind is checked): a tmpfs
+    over <slots>/validate hides the slot's subvolume while the image point itself checks out.
+    The absence check now opens that parent and compares its mount id with the image's, and
+    reads the names through that descriptor. On 50f3b006 this was proven deleted."""
+
+    import dataclasses as _dataclasses
+
+    config = _image_config(tmp_path, direct=True)
+    config = _dataclasses.replace(config, worktrees=config.control / "worktree-root")
+    assert config.worktrees_image is not None
+    assert worktreesimage.validate_external_dir(config.worktrees) == worktreesimage.validate_image_dir(config.worktrees)
+    image = config.worktrees_image.image_file(config.root)
+    image.write_bytes(b"")
+    record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    real = _real_mount_id(config.worktrees)
+    entries = [slotimage.MountEntry(mount_point=config.worktrees, fstype="btrfs", source="/dev/loop7",
+                                    device="0:77", root="/", mount_id=real, parent_id=1)]
+    sysblock = tmp_path / "sysblock"
+    (sysblock / "loop7" / "loop").mkdir(parents=True)
+    (sysblock / "loop7" / "loop" / "backing_file").write_text(f"{image}\n", encoding="utf-8")
+    monkeypatch.setattr(slotimage, "SYS_BLOCK", sysblock)
+    monkeypatch.setattr(slotimage, "mount_table", lambda: list(entries))
+    assert wrkslots._checkout_deletion_unproven(config, record, fenced) is None  # control: nothing covers it
+    real_fd_mount_id = wrkslots._fd_mount_id
+    covered = str(canonical.parent)
+
+    def covering(fd: int, label: str) -> int:  # a tmpfs mounted over <slots>/validate
+        return real + 5 if label == covered else real_fd_mount_id(fd, label)
+
+    monkeypatch.setattr(wrkslots, "_fd_mount_id", covering)
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced)
+    assert why is not None and "another mount covers it or one of its parents" in why, why
 
 
 def test_recovery_reads_the_deletion_proof_again_right_before_the_retirement(
