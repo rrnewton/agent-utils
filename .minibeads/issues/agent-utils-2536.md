@@ -9,7 +9,7 @@ labels:
 - known-red
 - flake-triage
 created_at: 2026-11-28T20:46:00-05:00
-updated_at: 2026-12-01T04:30:00-05:00
+updated_at: 2026-12-01T10:14:00-05:00
 ---
 
 # Description
@@ -82,3 +82,5 @@ The screenshots walk-timeout form that fails under concurrent gates but never on
 2026-12-01 (cl-flaketriage): landed as acf78340b (the signature check and the migration, the list left empty). A follow-up (94f21360f: expressions that match the empty string refused, CPU-timeout forms matched only in the run journal, a signature never covering a step where other tests failed) and a second follow-up (a log naming no failing test is never covered, unrecognised failure markers and summary counts count as other failures, CPU-timeout forms also check the log for other failures and the in-flight tests, too-broad expressions and test globs refused, culprit matched whole) close the fail-open paths the cold checks found. CONDITION (coordb, from those checks): validation/known-red.toml stays EMPTY, and no entry is added by anyone, until the second follow-up has landed. This issue stays open until then.
 
 2026-12-01 (cl-flaketriage): the first two follow-ups landed as aa9847a32 and e8787f569. The third and fourth (case_timings test markers; exact steps and exact failing test ids; the signature matched inside each failing test's own failure block or a walk's final error line; the whole log read; the CPU form's culprit compared as an exact string) are gated as one. CONDITION, unchanged: the list stays EMPTY until that pair has landed and its cold check is READY.
+
+2026-12-01 (cl-flaketriage): the third and fourth follow-ups landed as df9919257 and 5b96ed514. Their gate on the gated pair had two reds in components the pair does not touch (#2680 and #2681); a rerun of exactly those two steps on the same tree was green, and the liaison waived both. The pair's cold check was not READY, so a fifth follow-up comes after #2655's walks: a crashed or leftover test binary (an unbalanced test start, "fatal runtime error", "has overflowed its stack", a test binary still running after the suite) and a pytest session-level failure count as unattributed failures, as does any nonzero exit the named failures do not explain; a signature that matches only boilerplate is refused (boilerplate joins the passing corpus); failure blocks are keyed by the full test id, or a collision is refused; the real pytest -q summary line is recognised; the walk form also refuses unattributed failures. CONDITION (coordb): validation/known-red.toml stays EMPTY, and no entry is added by anyone, until the fifth follow-up has landed and its cold check is READY. This issue stays open until then.

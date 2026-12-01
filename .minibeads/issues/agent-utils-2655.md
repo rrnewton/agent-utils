@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T01:30:00-05:00
-updated_at: 2026-12-01T07:50:00-05:00
+updated_at: 2026-12-01T10:14:00-05:00
 ---
 
 # Description
@@ -47,3 +47,9 @@ From reading the code (inference): scene 82 scrolls once and waits for the jump 
 Plan: instrument the failing waits (name each one, record the page state, save a failure screenshot); run the focused scenes 20-30 times solo, under CPU quotas, and concurrently; fix the scene waits where a setup reproduces it.
 
 2026-12-01 (cl-flaketriage): this issue is the umbrella for the concurrency and CPU-box question and for the harness instrumentation (91661067c: a failed scene names its last wait, records the page state, and saves a failure screenshot). The scene-wait fixes go under the scene issues, now assigned to cl-flaketriage: #2535 (82-agent-replies-jump timeout) and #2540 (153/154-label-longpress detached). The focused walks run after the instrumentation lands. A solo run is truly solo, and load1 is recorded per run; under CPU quotas when the host is busy.
+
+2026-12-01 (cl-flaketriage): the instrumentation landed as 4de54989c (a failing walk prints its last wait, the page's state and a failure screenshot). This issue is the umbrella; the scene fixes go under #2535 (82-agent-replies-jump) and #2540 (153 and 154, the label long-press scenes). Focused walks on main 9a8346c98 (desk: laptop-1280, scenes 81 and 82; phone: android-412, scenes 150 to 154):
+- one desk and one phone walk in turn under a CPU quota of 100%, 50% and 25%: 60 of 60 green (load1 at start 149 to 233);
+- desk, desk and phone at once, unconfined: 29 of 30 green; the red was 154-label-longpress-picker, "Element is not attached to the DOM" after the rows-loaded wait (the #2540 race);
+- the same three at once in one 100% CPU scope: 30 of 30 green.
+So slowness alone does not produce it (quota runs up to four times slower all passed); the red needs concurrent walks. The solo walks come next.
