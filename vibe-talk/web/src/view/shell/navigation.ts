@@ -401,11 +401,10 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   renderScrollTools(): void;
   revealRow(row: HTMLElement, center: boolean): void;
   /**
-   * Note the row a jump just landed on as the scroll anchor (`#1224 mention-jump-in-view`):
-   * what arrives above it afterwards holds it, not the first row on screen. Optional where
-   * a host does not wire the anchor; the landing itself is unchanged there.
+   * The one target landing (`#2617`, view/channel `createTargetLanding`): places the row and
+   * arms its stay-put hold. Optional where a host does not wire it; the placement alone then.
    */
-  noteJumpAnchor?(row: HTMLElement, id: string): void;
+  landOnTarget?(row: HTMLElement, id: string, place: (row: HTMLElement) => void): boolean;
   /**
    * Back undid the jump that made the landing in the column being worked on
    * (`#2261 vibe-talk-summary-link-back-race`): end that landing — its flash and
@@ -1119,13 +1118,11 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     if (String(row.className).split(/\s+/).includes("search-hidden")) deps.setSearchOpen(false);
     deps.openReadRun(row as HTMLElement);
     deps.setLinkedMark(String(deps.selectedChannelId()), String(id));
-    deps.revealRow((deps.rowHolding(id) || row) as HTMLElement, center);
-    // `#1224 mention-jump-in-view`. The landed row is the reader's place now: what arrives
-    // above it after this (live turns, summaries, a page of older history) holds this row.
-    if (deps.noteJumpAnchor) {
-      const landed = (deps.rowHolding(id) || row) as HTMLElement;
-      deps.noteJumpAnchor(landed, String(id));
-    }
+    // `#2617`: through the one target landing, which places the row and arms its stay-put
+    // hold (`#1224`): what arrives above it after this holds this row, not the first on screen.
+    const landed = (deps.rowHolding(id) || row) as HTMLElement;
+    if (deps.landOnTarget) deps.landOnTarget(landed, String(id), (r) => deps.revealRow(r, center));
+    else deps.revealRow(landed, center);
     deps.renderScrollTools();
     deps.setStatus("Here is the linked message.");
     return true;

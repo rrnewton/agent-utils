@@ -159,6 +159,8 @@ export interface ReadingBookmarkDependencies {
   replyLandingGapPx(): number;
   threadListOnScreen(): boolean;
   readerActed(): void;
+  /** The one target landing (`#2617`, `createTargetLanding`): places the row and arms its stay-put hold. Optional in doubles. */
+  landOnTarget?(row: HTMLElement, id: string, place: (row: HTMLElement) => void): boolean;
   seekMessage(id: string, land: () => boolean, miss: () => boolean): Promise<void>;
   guardQuietly<T>(fn: () => T): (...args: unknown[]) => Promise<unknown>;
   channelOnScreen(): boolean;
@@ -395,12 +397,20 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
     if (deps.side()) return deps.inColumn(deps.mainColumn(), landOnBookmark);
     const target = bookmarkDrawn.main;
     if (!target || !target.row.bookmarkLine || target.row.parentNode !== el("discord-log")) return false;
-    // `#1585 linked-message-always-expanded`. A jump shows its message in full.
-    expandLandedRow(target.row);
+    // `#2617`: through the one target landing, which opens the row whole (`#1585`), places it
+    // at the bookmark's line and arms its stay-put hold, so loads above or below afterwards
+    // fill in around it and never move it (rule 370).
     const area = el("scroll-area");
-    const line = target.row.bookmarkLine;
-    deps.nudge(area, line.getBoundingClientRect().top - deps.paneHead() - deps.replyLandingGapPx());
-    deps.takeRow(deps.channelPane(), target.row, true);
+    const place = (row: BookmarkedRow): void => {
+      const line = row.bookmarkLine as HTMLElement;
+      deps.nudge(area, line.getBoundingClientRect().top - deps.paneHead() - deps.replyLandingGapPx());
+      deps.takeRow(deps.channelPane(), row, true);
+    };
+    const anchor = bookmarkAnchor();
+    const targetId = anchor && anchor.message_id !== undefined && anchor.message_id !== null
+      ? String(anchor.message_id) : (idsOf(target.row)[0] || "");
+    if (deps.landOnTarget) deps.landOnTarget(target.row, targetId, place as (row: HTMLElement) => void);
+    else { expandLandedRow(target.row); place(target.row); }
     deps.renderScrollTools();
     deps.setStatus(target.place === "below" ? "Bookmark: below the newest message." : "Back at your bookmark.");
     return true;

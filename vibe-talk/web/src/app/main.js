@@ -98,7 +98,7 @@ import {KEYBOARD_SEND_PARTS,
 import {briefAge, fullLocalAt, stamp} from "../present/time/index.ts";
 import {doneReadWords, failureWords, localReadWords, messagesWords, reachBackWords, reachClause, readableCause, refusalSentence, refusalWords, searchMomentWords, serviceReadWords} from "../present/notices/index.ts";
 import {LINK_KINDS_KEY, READ_MODE_KEY, READ_MODE_SAID, THREADS_UNPACKED_KEY, THREAD_CARD_STATES_KEY, THREAD_ORDERS, THREAD_ORDER_KEY, THREAD_ORDER_NAMES, cardGapWords, combinedContent, countOf, createCardPacking, createLinkKinds, createReadMode, editedDrawn, gapWords, inThreadOrder, isNoise, mainRunsAmong, messageLook, quoteBlock, rawTextOf, reactionsDrawn, renderedHtmlOf, savedReadMode, undoLabel, undoName, upstreamUrlOf} from "../present/rows/index.ts";
-import {PULL_WAIT_MS, REPLY_LANDING_GAP_PX, anchorOfRow, authorPasses, createCardFlight, createCardPlaces, createColumnSplitter, createColumnReplies, createColumnWork, createColumnStateAccess, createColumns, createElementLookup, createFootRooms, createLayoutShown, createJumpAnchor, createLinkedMark, createPackSlides, screenMotionMs, createPullToRefresh, createQuoting, createReadingColumn, createReplyArrows, createSentRead, createReplyGathering, createReplySession, createChannelViews, createChannelScope, createChannelLoading, createDayTap, createMessageDetails, createNoiseActs, createRichHeaders, createStartsRead, createFilterPlace, createFreshRead, createHeldDone, createReadState, createPendingSends, createPendingReplies, createOlderPages, createOpeningView, createPlacing, createReplyCounts, createDoneAct, createLiveState, createSideCards, createThreadEntry, createTwoColumns, createRowDrawing, createRowGestures, createScrollKeeping, createAnchorDebug, createUnderLists, createUnpackWatch, FOLLOW_REST_PX, fillCardText, freshenDayTitle, freshComposerState, freshEntryState, freshDoneState, freshLoadState, freshOlderPages, freshPinsView, freshScrollPlace, freshScrollTools, freshSelection, freshTimelineRows, freshFilterState, freshGatherState, freshListState, freshReplyArrows, fromGatheredThread, idsOf, markCardLayout, messageTop, mountChannelViewControls, mountColumnSplitterControls, mountTextSelection, createLabelsFilter, mountFilterChips, mountKeptSends, mountListControls, mountListGestures, mountListKeepers, mountListWatch, mountReadingJumps, mountReplyBox, mountSideControls, mountSideListControls, notNoiseButtonOf, quoteLabelFits, renderedText, rowIn, rowMessages, rowShown, rowTimeTabStop, sameCardPlace, shownRowFor, createChannelHead,
+import {PULL_WAIT_MS, REPLY_LANDING_GAP_PX, anchorOfRow, authorPasses, createCardFlight, createCardPlaces, createColumnSplitter, createColumnReplies, createColumnWork, createColumnStateAccess, createColumns, createElementLookup, createFootRooms, createLayoutShown, createJumpAnchor, createTargetLanding, expandLandedRow, createLinkedMark, createPackSlides, screenMotionMs, createPullToRefresh, createQuoting, createReadingColumn, createReplyArrows, createSentRead, createReplyGathering, createReplySession, createChannelViews, createChannelScope, createChannelLoading, createDayTap, createMessageDetails, createNoiseActs, createRichHeaders, createStartsRead, createFilterPlace, createFreshRead, createHeldDone, createReadState, createPendingSends, createPendingReplies, createOlderPages, createOpeningView, createPlacing, createReplyCounts, createDoneAct, createLiveState, createSideCards, createThreadEntry, createTwoColumns, createRowDrawing, createRowGestures, createScrollKeeping, createAnchorDebug, createUnderLists, createUnpackWatch, FOLLOW_REST_PX, fillCardText, freshenDayTitle, freshComposerState, freshEntryState, freshDoneState, freshLoadState, freshOlderPages, freshPinsView, freshScrollPlace, freshScrollTools, freshSelection, freshTimelineRows, freshFilterState, freshGatherState, freshListState, freshReplyArrows, fromGatheredThread, idsOf, markCardLayout, messageTop, mountChannelViewControls, mountColumnSplitterControls, mountTextSelection, createLabelsFilter, mountFilterChips, mountKeptSends, mountListControls, mountListGestures, mountListKeepers, mountListWatch, mountReadingJumps, mountReplyBox, mountSideControls, mountSideListControls, notNoiseButtonOf, quoteLabelFits, renderedText, rowIn, rowMessages, rowShown, rowTimeTabStop, sameCardPlace, shownRowFor, createChannelHead,
   createSearchOpenControl,
   createSearchDates,
   createServiceWords,
@@ -1219,7 +1219,7 @@ const shellNavigation = createPageNavigation({
   // `#2270 vibe-talk-linked-bubble-follows-back`: Back puts the mark back as the spot had it.
   linkedMark: () => linkedMark.linked(),
   putOutLinkedMark: () => { linkedMark.clear(); },
-  noteJumpAnchor: (row, id) => jumpAnchor.note(/** @type {HTMLElement} */ (row), id),
+  landOnTarget: (row, id, place) => landOnTarget(row, id, place),
   // `#2261 vibe-talk-summary-link-back-race`: Back ends the landing it undoes (flash and
   // per-frame re-assert) and the jump's hold on the row it leaves.
   leaveLanding: () => {
@@ -1348,6 +1348,15 @@ const jumpAnchor = createJumpAnchor({
   nudge: (area, delta) => scrollKeeping.nudge(area, delta),
   noteJumpLost: (id) => scrollTrace.noteJumpLost(id),
 });
+
+// `#2617 vibe-talk-jump-target-stays-put`: the one target landing every jump goes through
+// (view/channel `createTargetLanding`): it opens the row whole, places it, and only there is
+// the jump anchor's stay-put hold armed.
+const targetLanding = createTargetLanding({
+  expand: (row) => expandLandedRow(/** @type {HTMLElement} */ (row)),
+  note: (row, id) => jumpAnchor.note(/** @type {HTMLElement} */ (row), id),
+});
+const landOnTarget = (row, id, place) => targetLanding.landOnTarget(/** @type {HTMLElement} */ (row), id, place);
 
 /**
  * Whether a link to a message opens it here: ON unless the reader has turned it off, kept on the device and
@@ -2477,6 +2486,7 @@ const { columnReplies, unseenReplies: unseenColumnReplies, reportColumnReply, un
 /** The arrow in a reply's gutter, the jump to what it answers and the way back are
  * web/src/view/channel's now (`createReplyArrows`, `#624 voice-page-modularity`). */
 const replyArrowsOwner = createReplyArrows({
+  landOnTarget: (row, id, place) => landOnTarget(row, id, place),
   el: (id) => el(id),
   leftEl: (id) => leftEl(id),
   inThisColumn,
@@ -2625,6 +2635,7 @@ const { doneState, noteArchived, dismissalName, drawUndoLabel, renderTodoControl
 /** @typedef {import("../core/channels/index.ts").ReplyTally} ReplyTally */
 /** Reply counts and the way down to them: web/src/view/channel's now (`createReplyCounts`, `#624`). */
 const replyCounts = createReplyCounts({
+  landOnTarget: (row, id, place) => landOnTarget(row, id, place),
   answeredElsewhere: (target) => answeredElsewhere(target), cardSplit: (choice) => cardSplit(/** @type {any} */ (choice)),
   el: (id) => el(id), focusMinimally: (box) => focusMinimally(/** @type {any} */ (box)),
   gatherCount: (id, message, held) => gatherCount(id, message, held), guardQuietly: (fn) => guardQuietly(fn),
@@ -5873,6 +5884,7 @@ const { noteSelfAuthor, messageChannel } = speakers;
 // The reading bookmark is web/src/view/channel's now (`createReadingBookmark`, `#624
 // voice-page-modularity`): each channel's line, its chip, its slides on a Done, and its Undo.
 const readingBookmark = createReadingBookmark({
+  landOnTarget: (row, id, place) => landOnTarget(row, id, place),
   byId: (id) => /** @type {any} */ (el(id)),
   leftById: (id) => /** @type {any} */ (leftEl(id)),
   bumpEpoch: () => readLedger.bump(),

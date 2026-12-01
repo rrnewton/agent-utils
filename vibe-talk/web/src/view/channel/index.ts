@@ -188,6 +188,8 @@ export { LINKED_MARK_WORDS, createLinkedMark } from "./linkedmark.ts";
 export type { LinkedMark, LinkedMarkDependencies, LinkedMessage } from "./linkedmark.ts";
 export { JUMP_LOST_CHECK_MS, JUMP_LOST_WINDOW_MS, createJumpAnchor } from "./jumpanchor.ts";
 export type { JumpAnchor, JumpAnchorDependencies } from "./jumpanchor.ts";
+export { createTargetLanding } from "./targetlanding.ts";
+export type { TargetLanding, TargetLandingDependencies } from "./targetlanding.ts";
 export { createTimelineView } from "./readcore.ts";
 export type { TimelineAbandonedRead, TimelineColumn, TimelineColumnSteps, TimelineEntryState, TimelineFoldRead, TimelineLoadState, TimelineOlderPages, TimelineReadOptions, TimelineReaderLike, TimelineRows, TimelineSelection, TimelineView, TimelineViewDependencies } from "./readcore.ts";
 export { COLLAPSE_OVER_CHARS, FOLD_LESS, FOLD_LISTS, FOLD_MORE, SCROLLBACK_PX, SUMMARY_LOOKAHEAD_PX, createFolding } from "./folding.ts";

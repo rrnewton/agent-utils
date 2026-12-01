@@ -41,6 +41,8 @@ export interface ReplyCountsDependencies {
   renderScrollTools(): void;
   replyArrows(): { countsDrawn: boolean };
   revealRow(row: Row): void;
+  /** The one target landing (`#2617`, `createTargetLanding`). Optional in doubles. */
+  landOnTarget?(row: Row, id: string, place: (row: Row) => void): boolean;
   rootInward(choice: unknown): boolean;
   rowHolding(id: string): Row | null;
   rowMessages(row: unknown): Message[];
@@ -974,7 +976,9 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
     if (!row) return false;
     if (String(row.className).split(/\s+/).includes("search-hidden")) deps.setSearchOpen(false);
     deps.openReadRun(row);
-    deps.revealRow(row);
+    // `#2617`: through the one target landing, as every jump target.
+    if (deps.landOnTarget) deps.landOnTarget(row, target, (r) => deps.revealRow(r));
+    else deps.revealRow(row);
     deps.renderScrollTools();
     deps.setStatus(of === 1 ? "Here is the reply to it." : `Here is reply ${at} of ${of} to it.`);
     return true;

@@ -75,6 +75,8 @@ export interface ReplyArrowsDependencies {
    * of the view (readcore `jumpAround`). True when the target is now held. Absent: the walk alone.
    */
   jumpAround?(target: string, place?: (box: HTMLElement) => void): Promise<boolean>;
+  /** The one target landing (`#2617`, `createTargetLanding`): places the row and arms its stay-put hold. Optional in doubles. */
+  landOnTarget?(row: HTMLElement, id: string, place: (row: HTMLElement) => void): boolean;
   walkCursorOwed(): boolean;
   hidingRead(): boolean;
   timelineMessages(): readonly { id: unknown }[];
@@ -539,9 +541,12 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
   /** "Back to reply": where the jump started, lit as the landing was. */
   function backToReply(): void {
     const row = replyReturnRow();
+    const backId = replyArrows().back ? replyArrows().back.id : "";
     replyArrows().back = null;
     if (row) {
-      revealRow(row);
+      // `#2617`: through the one target landing, as every jump target.
+      if (deps.landOnTarget) deps.landOnTarget(row, backId, (r) => revealRow(r as ReplyArrowRow));
+      else revealRow(row);
       deps.setStatus("Back at the reply.");
     }
     deps.renderScrollTools();
@@ -560,7 +565,9 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
     if (String(row.className).split(/\s+/).includes("search-hidden")) deps.setSearchOpen(false);
     // ...and a run of read messages it is collapsed into is opened, for the same reason. `#221 read-modes`.
     deps.openReadRun(row);
-    revealRow(row);
+    // `#2617`: through the one target landing, as every jump target.
+    if (deps.landOnTarget) deps.landOnTarget(row, target, (r) => revealRow(r as ReplyArrowRow));
+    else revealRow(row);
     const reply = rowHolding(from);
     replyArrows().back = reply && reply !== row && !rowOnScreen(reply) ? { id: from, context: deps.channelContextKey() } : null;
     deps.renderScrollTools();
