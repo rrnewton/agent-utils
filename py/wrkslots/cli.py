@@ -6130,6 +6130,15 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
     mount is visible at the slot's fenced or canonical path, may be storage
     mounted in another mount namespace. Plain directory slots have no such
     storage: their missing path is the deletion.
+
+    With a worktrees image (#2392 round-3 review SHOULD1) the slot's
+    storage is its subvolume, so a missing path proves nothing unless the
+    image is mounted here (read live) AND that subvolume is absent from it:
+    in the bind layout ``<image>/<slot>`` (``bind_slot`` names it after the
+    slot), which also covers a remover that dropped the bind record before
+    its delete; in the direct layout the slot's fenced and canonical paths
+    inside the mounted image, through the image's validate bind when the
+    layout has one. An unmounted image shows only the empty host directory.
     """
 
     canonical = _slot_directory(config, record.slot, record.slot_type)
@@ -6144,6 +6153,30 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
         image = _slot_image_at(config, path)
         if image is not None and os.path.lexists(image.slot_image):
             return f"its per-slot image {image.slot_image} still exists"
+    settings = config.worktrees_image
+    if settings is None:
+        return None
+    state = worktreesimage.current_state(config.root, config.worktrees, settings)
+    if state != worktreesimage.MOUNTED:
+        return (
+            f"the worktrees image is not mounted here ({state}), so its slot "
+            "subvolume cannot be seen"
+        )
+    if settings.direct:
+        external = worktreesimage.validate_external_dir(config.worktrees)
+        if (
+            record.slot_type == "validate"
+            and external != worktreesimage.validate_image_dir(config.worktrees)
+            and _mount_entry_at(external) is None
+        ):
+            return f"the image's validate directory is not bound at {external}"
+        for path in (fenced_slot, canonical):
+            if os.path.lexists(path):
+                return f"its slot subvolume {path} still exists in the mounted image"
+        return None
+    subvolume = worktreesimage.image_mount_dir(config.control) / record.slot
+    if os.path.lexists(subvolume):
+        return f"its slot subvolume {subvolume} still exists in the mounted image"
     return None
 
 

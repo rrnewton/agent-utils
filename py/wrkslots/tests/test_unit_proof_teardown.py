@@ -4161,6 +4161,77 @@ def test_recover_never_treats_a_checkout_hidden_by_its_storage_as_deleted(
     assert (fenced_checkout / ".git").is_file()  # the checkout itself was never touched
 
 
+# ---------------- #2392 round-3 review SHOULD1: a missing checkout in a worktrees image
+
+
+def _image_config(tmp_path: Path, *, direct: bool) -> wrkslots.Config:
+    """A fixture project's config with a worktrees-image section (no real image) and a
+    slots directory named ``slots``, so the direct layout has a separate validate bind."""
+
+    import dataclasses as _dataclasses
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    slots = tmp_path / "managed" / "slots"
+    slots.mkdir(parents=True)
+    settings = worktreesimage.WorktreesImageSettings(
+        relative_path="worktrees.img",
+        size_bytes=1 << 30,
+        mount_at=worktreesimage.MOUNT_AT_WORKTREES_DIR if direct else worktreesimage.MOUNT_AT_BINDS,
+    )
+    return _dataclasses.replace(config, worktrees=slots, worktrees_image=settings)
+
+
+@pytest.mark.parametrize(
+    ("direct", "state", "present", "validate_bound", "expected"),
+    (
+        (False, worktreesimage.NOT_MOUNTED, False, True, "the worktrees image is not mounted here (not-mounted)"),
+        (False, worktreesimage.MOUNTED, True, True, "still exists in the mounted image"),
+        (False, worktreesimage.MOUNTED, False, True, None),
+        (True, worktreesimage.NOT_MOUNTED, False, True, "the worktrees image is not mounted here (not-mounted)"),
+        (True, worktreesimage.MOUNTED, False, False, "validate directory is not bound"),
+        (True, worktreesimage.MOUNTED, True, True, "still exists in the mounted image"),
+        (True, worktreesimage.MOUNTED, False, True, None),
+    ),
+    ids=(
+        "binds-unmounted", "binds-subvolume-still-there", "binds-proven",
+        "direct-unmounted", "direct-validate-bind-missing", "direct-subvolume-still-there",
+        "direct-proven",
+    ),
+)
+def test_a_missing_image_checkout_is_proven_deleted_only_when_the_mounted_image_lacks_its_subvolume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct: bool, state: str, present: bool,
+    validate_bound: bool, expected: str | None,
+) -> None:
+    """#2392 round-3 review SHOULD1. In the direct layout there is no bind record, so an
+    unmounted image used to leave a missing checkout "proven deleted" (its own lock dropped,
+    its registration retired, its subvolume orphaned); in the bind layout a remover that
+    drops the record before its delete left the same window. Now the image must be
+    mounted (read live) and the slot's subvolume absent from it; the two ``proven``
+    cases are the controls."""
+
+    config = _image_config(tmp_path, direct=direct)
+    record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
+    external = worktreesimage.validate_external_dir(config.worktrees)
+    assert external != worktreesimage.validate_image_dir(config.worktrees)
+    if present:
+        subvolume = canonical if direct else worktreesimage.image_mount_dir(config.control) / "val1"
+        subvolume.mkdir(parents=True)
+    monkeypatch.setattr(worktreesimage, "current_state", lambda *_a: state)
+    bound = cast("slotimage.MountEntry", object())
+    monkeypatch.setattr(
+        wrkslots, "_mount_entry_at",
+        lambda path: bound if validate_bound and path == external else None,
+    )
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced)
+    if expected is None:
+        assert why is None
+    else:
+        assert why is not None and expected in why, why
+
+
 # ---------------- #2392 F1 on the default route (cold review MUST2): the state home
 
 
