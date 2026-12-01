@@ -222,7 +222,7 @@ def turn(first):
                 control(message)
                 interrupted = True
                 break
-            if mode == "defermid":
+            if mode.startswith("defermid"):
                 life(message["uuid"], "queued")
                 record(message["uuid"])
                 deferred.append(message)
@@ -256,6 +256,10 @@ def turn(first):
         life(item["uuid"], "completed")
 while True:
     if deferred:
+        if mode == "defermidgated":
+            gate = os.environ.get("FAKE_START_GATE", "")
+            while gate and not os.path.exists(gate):
+                time.sleep(0.05)
         turn(deferred.pop(0))
         continue
     message = inputs.get()
@@ -317,6 +321,7 @@ impl Fixture {
             "env".to_owned(),
             format!("FAKE_MODE={mode}"),
             format!("FAKE_ARGS_LOG={}", root.join("args.log").display()),
+            format!("FAKE_START_GATE={}", root.join("start-gate").display()),
             format!(
                 "FAKE_SOCKET={}",
                 control::socket_path(&agent_directory).display()
@@ -837,12 +842,12 @@ fn an_aged_normal_that_starts_discharges_the_fairness_debt() {
 
 #[test]
 fn an_owner_urgent_goes_before_the_aged_normal() {
-    // #2590 SHOULD4: fairness is already due (the urgent starter's
-    // boundary counted urgent-only while the normal waited) BEFORE the
-    // owner item arrives in the next turn; while it is pending, the aged
-    // normal must not take the harness first. Removing the owner check
-    // makes the aged normal queue first in that same scan and fails here.
-    let fixture = Fixture::new("owner-first", "defermid");
+    // #2590 SHOULD4: fairness is due from the urgent starter's boundary,
+    // and the owner item is provably pending before the due turn's first
+    // scan (the gated fake holds the turn while both items land). While
+    // it is pending, the aged normal must not take the harness first;
+    // removing the owner check queues the aged normal first here.
+    let fixture = Fixture::new("owner-first", "defermidgated");
     let handle = fixture.start();
     fixture.enqueue(
         "start1",
@@ -858,8 +863,8 @@ fn an_owner_urgent_goes_before_the_aged_normal() {
         "SLOW urgent one",
         json!({"priority": "urgent", "deliver": "now"}),
     );
-    fixture.wait("u1 started", || {
-        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    fixture.wait("u1 queued", || {
+        fixture.has_event("input.queued", |data| data["queue_id"] == "u1")
     });
     fixture.enqueue(
         "own1",
@@ -871,6 +876,7 @@ fn an_owner_urgent_goes_before_the_aged_normal() {
         "SLOW urgent two",
         json!({"priority": "urgent", "deliver": "now"}),
     );
+    fs::write(fixture.root.join("start-gate"), "").unwrap();
     fixture.wait("both queued", || {
         fixture.has_event("input.queued", |data| data["queue_id"] == "own1")
             && fixture.has_event("input.queued", |data| data["queue_id"] == "n1")
@@ -890,9 +896,10 @@ fn an_owner_urgent_goes_before_the_aged_normal() {
 #[test]
 fn an_owner_console_line_goes_before_the_aged_normal() {
     // #2590: a console line (from "console:<user>", urgent+now, no chat
-    // id or human@ header) is an owner item for the fairness check:
-    // fairness is already due when it arrives, and it goes first.
-    let fixture = Fixture::new("console-first", "defermid");
+    // id or human@ header) is an owner item for the fairness check. The
+    // gated fake holds the due turn while the line lands, so it is
+    // provably pending at the due scan and must go first.
+    let fixture = Fixture::new("console-first", "defermidgated");
     let handle = fixture.start();
     fixture.enqueue(
         "start1",
@@ -908,8 +915,8 @@ fn an_owner_console_line_goes_before_the_aged_normal() {
         "SLOW urgent one",
         json!({"priority": "urgent", "deliver": "now"}),
     );
-    fixture.wait("u1 started", || {
-        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    fixture.wait("u1 queued", || {
+        fixture.has_event("input.queued", |data| data["queue_id"] == "u1")
     });
     let answer = control::request(
         &control::socket_path(&fixture.agent_directory),
@@ -924,6 +931,7 @@ fn an_owner_console_line_goes_before_the_aged_normal() {
         "SLOW urgent two",
         json!({"priority": "urgent", "deliver": "now"}),
     );
+    fs::write(fixture.root.join("start-gate"), "").unwrap();
     fixture.wait("both queued", || {
         fixture.has_event("input.queued", |data| data["queue_id"] == console_id)
             && fixture.has_event("input.queued", |data| data["queue_id"] == "n1")
