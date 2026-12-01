@@ -181,6 +181,7 @@ WATCH_JS = """async ({id, ms}) => {
     const nextId = next.getAttribute('data-id');
     const nextCard = () => document.querySelector(`#side-cards > li[data-card][data-id='${nextId}']`);
     const before = {card: card().getBoundingClientRect().top, next: next.getBoundingClientRect().top};
+    window.__packSlide = null;
     card().querySelector('.side-card').click();
     const start = performance.now();
     const frames = [{t: 0, card: card().getBoundingClientRect().top, next: nextCard().getBoundingClientRect().top}];
@@ -188,12 +189,38 @@ WATCH_JS = """async ({id, ms}) => {
         const step = () => {
             const t = performance.now() - start;
             frames.push({t, card: card().getBoundingClientRect().top, next: nextCard().getBoundingClientRect().top});
+            // `#2700`: keep the slide the card after the thread runs, to judge it from its own timeline.
+            if (!window.__packSlide) {
+                window.__packSlide = nextCard().getAnimations()
+                    .find((motion) => motion.effect && motion.effect.getKeyframes().some((k) => k.transform && k.transform !== 'none')) || null;
+            }
             const slid = before.next - nextCard().getBoundingClientRect().top > 20;
             if ((!slid || frames.length < 12) && frames.length < 2400) requestAnimationFrame(step); else done();
         };
         requestAnimationFrame(step);
     });
     return {before, frames};
+}"""
+
+# `#2700`: the slide WATCH_JS kept, seeked to the middle of its slide (after the hold) and measured there,
+# then finished: where the card stood at that moment, where it rests, and the shift it slid from. A slide
+# judged from the animation's own timeline, not from however many frames a loaded page drew.
+SLIDE_MIDDLE_JS = r"""() => {
+    const motion = window.__packSlide;
+    window.__packSlide = null;
+    if (!motion || !motion.effect || !motion.effect.target || !motion.effect.target.isConnected) return null;
+    const target = motion.effect.target;
+    const timing = motion.effect.getComputedTiming();
+    const keys = motion.effect.getKeyframes();
+    const hold = keys.length === 3 ? keys[1].computedOffset * timing.duration : 0;
+    const middle = hold + (timing.duration - hold) / 2;
+    const shift = parseFloat(((keys[0].transform || '').match(/translateY\(([-\d.]+)px\)/) || [0, 'NaN'])[1]);
+    motion.pause();
+    motion.currentTime = middle;
+    const at = target.getBoundingClientRect().top;
+    motion.finish();
+    const rest = target.getBoundingClientRect().top;
+    return {at, rest, shift, middle, duration: timing.duration};
 }"""
 
 # Every running animation held at `t` ms, for a frame to be kept; or let go again with `t` null.
@@ -349,7 +376,14 @@ def still_walk(desk: Desk, api: StillApi, touch: bool) -> None:
     desk.check(all(b <= a + 0.5 for a, b in zip(tops, tops[1:], strict=False)), f"the card after it did not move only up: {tops}")
     final = tops[-1]
     desk.check(final < num(before["next"]) - 20, f"the card after it never came up into the gap: {before['next']} -> {final}")
-    desk.check(any(final + 1 < t < num(before["next"]) - 1 for t in tops), f"the card after it jumped rather than slid: {tops}")
+    slide = page.evaluate(SLIDE_MIDDLE_JS)
+    desk.check(isinstance(slide, dict) and num(slide["shift"]) > 20,
+               f"no slide up ran on the card after it (it jumped): {slide}; frames {tops}")
+    assert isinstance(slide, dict)
+    desk.check(num(slide["rest"]) + 1 < num(slide["at"]) < num(slide["rest"]) + num(slide["shift"]) - 1,
+               f"the card after it jumped rather than slid: at the middle of its slide it stood at {num(slide['at']):.1f}, "
+               f"not between where it started ({num(slide['rest']) + num(slide['shift']):.1f}) and where it rests "
+               f"({num(slide['rest']):.1f}): {slide}")
     # Frames for the owner's eye: packed again from the start, held at the hold and mid-slide.
     page.evaluate("(id) => document.querySelector(`#side-cards > li[data-card][data-id='${id}'] .side-card`).click()", card)
     page.evaluate("(id) => document.querySelector(`#side-cards > li[data-card][data-id='${id}'] .side-card`).click()", card)
@@ -462,8 +496,15 @@ def still_walk(desk: Desk, api: StillApi, touch: bool) -> None:
     tops = [num(f["next"]) for f in frames]
     desk.check(abs(tops[0] - num(before["next"])) <= 1, f"the first frame drew the card after it at {tops[0]}, not {before['next']}")
     desk.check(all(b >= a - 0.5 for a, b in zip(tops, tops[1:], strict=False)), f"the card after it did not move only down: {tops}")
-    desk.check(tops[-1] > num(before["next"]) + 20 and any(tops[0] + 1 < t < tops[-1] - 1 for t in tops),
-               f"the card after it did not slide down off the rows: {tops}")
+    desk.check(tops[-1] > num(before["next"]) + 20, f"the card after it did not come down off the rows: {tops}")
+    slide = page.evaluate(SLIDE_MIDDLE_JS)
+    desk.check(isinstance(slide, dict) and num(slide["shift"]) < -20,
+               f"no slide down ran on the card after it (it jumped): {slide}; frames {tops}")
+    assert isinstance(slide, dict)
+    desk.check(num(slide["rest"]) + num(slide["shift"]) + 1 < num(slide["at"]) < num(slide["rest"]) - 1,
+               f"the card after it did not slide down off the rows: at the middle of its slide it stood at "
+               f"{num(slide['at']):.1f}, not between where it started ({num(slide['rest']) + num(slide['shift']):.1f}) and "
+               f"where it rests ({num(slide['rest']):.1f}): {slide}")
     desk.check(num(opened["room"]) == 0, f"unpacked from inside the room, {opened['room']}px of it is left")
     desk.shot("6-unpacked")
     if not touch:

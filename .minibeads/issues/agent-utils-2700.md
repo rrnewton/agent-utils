@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T16:19:00-05:00
-updated_at: 2026-12-01T16:19:00-05:00
+updated_at: 2026-12-01T17:10:00-05:00
 ---
 
 # Description
@@ -31,3 +31,5 @@ Sighting: the gate of #2674's head 1284ee404 (2026-12-01, a change to another wa
 # Notes
 
 Filed 2026-12-01 by cl-flaketriage for coordb; the number is from coordb. Related: #1765, #2674, owner rule 346.
+
+2026-12-01 (cl-flaketriage): the slide is a Web Animation (web/src/view/channel/packslide.ts `slideIntoPlace`: `item.animate()` with a translateY keyframe held for --pack-gap-hold, then eased home over --pack-slide). Design: the walk keeps the animation it sees on the card after the thread while it watches the frames, then seeks that animation to the middle of its slide (pause, currentTime, measure, finish) and checks the card stood strictly between where it started and where it rests at that moment: a slide, judged from the animation's own timeline, whatever frames the page drew. The same applies to the unpack path's "slide down off the rows" check, which samples frames the same way. The frame checks that judge positions the walk can wait for (the gap held, only-up or only-down motion, the final place) stay.
