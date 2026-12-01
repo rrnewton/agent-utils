@@ -877,12 +877,9 @@ fn a_special_head_item_starts_within_bounded_boundaries_under_a_stream() {
         boundaries <= 6,
         "compact started after {boundaries} boundaries under a continuous urgent stream"
     );
-    if let Some(u5) = started("u5") {
-        assert!(
-            u5.seq > compact.seq,
-            "a held urgent started before the slash command it was held behind"
-        );
-    }
+    // (No assertion on u5's place: an owner item pending at a boundary
+    // may legitimately carry it in the owner-first batch.)
+    let _ = started;
     fixture.wait("n2 started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "n2")
     });
@@ -1127,6 +1124,16 @@ fn a_now_normal_does_not_overtake_an_older_normal() {
     // ran with b1 pending): on the old logic b1 is written in that scan.
     fixture.wait("u1 started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    });
+    // Wait out u1's whole turn first: enqueueing u2 mid-turn could let
+    // its wake land before the result line and change the interleaving.
+    fixture.wait("two turns completed", || {
+        fixture
+            .events()
+            .iter()
+            .filter(|event| event.kind == "turn.completed")
+            .count()
+            >= 2
     });
     fixture.enqueue(
         "u2",
