@@ -1,13 +1,13 @@
 ---
 title: 'freshness-pill-blames-provider: the freshness pill says the chat service is slow when only the server copy is old'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: mu-stalewords
 labels:
 - vibe-talk
 created_at: 2026-11-29T20:52:00-05:00
-updated_at: 2026-11-29T20:52:00-05:00
+updated_at: 2026-12-01T02:31:00-05:00
 ---
 
 # Description
@@ -35,3 +35,7 @@ Design note first; no code before the coordinator's word.
 # Notes
 
 Owner fast track (owner via liaison, 2026-11-29). Assigned to mu-stalewords.
+
+Closed 2026-12-01: landed on main as `ec62aacfb` (gated `6d82f4048`, owner-priority gate green). The server now reports `stale_reason` on timeline pages and the pill blames the provider only on a stated timeout or refusal; otherwise it says the fact, reason first. Deployment is the coordinator's, after the liaison's OK on the range.
+
+Follow-up: with the keyboard up, the floating pill can sit over message text. That is pre-existing on main (the same scene on `b852e8566` covers the same line, wider and truncated) and is tracked as `#2648 vibe-talk-pill-covers-text-keyboard-up`, not here.
