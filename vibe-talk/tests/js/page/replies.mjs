@@ -3102,8 +3102,8 @@ test("THE CIRCLE is on a message a reply further down answers: a button, named f
   assert.equal(question.children.at(-1), marker, "the circle is not the last thing in the row");
   assert.equal(marker.text(), "", "the circle is a typed glyph");
   // The first tap goes to the earliest reply the arrow does not already join to it: the second of three.
-  assert.equal(marker.getAttribute("aria-label"), "Jump to reply 2 of 3 to this message");
-  assert.equal(marker.getAttribute("title"), "Jump to reply 2 of 3 to this message. Each tap goes on to the next.");
+  assert.equal(marker.getAttribute("aria-label"), "Gather its 3 replies under it");
+  assert.equal(marker.getAttribute("title"), "Gather its 3 replies under it");
   assert.equal(replyLabel(question), "Reply (3)");
   // No other row has one: nothing answers them.
   assert.deepStrictEqual(page.el("discord-log").children.filter((li) => replyMarkerOf(li)).map((li) => li.getAttribute("data-id")),
@@ -3200,62 +3200,43 @@ test("A CIRCLE AND AN ARROW AT ONE CORNER step aside for each other: the head ra
   assert.ok(/^[ \t]*const REPLY_HUB_CLEAR_REM = 1\.1;$/m.test(PAGE_CODE), "the head's clearance from the circle has changed");
 });
 
-test("TAPPING THE CIRCLE lands on the reply, lit, the way the arrow lands on what it answers", async () => {
-  const page = newPage();
-  await signIn(page);
-  await showDiscord(page, [
-    message({ id: "1000000000000000001", content: longMessage("is the runner wedged?") }),
-    ...Array.from({ length: 8 }, (_unused, i) =>
-      message({ id: `10000000000000000${10 + i}`, content: longMessage(`filler ${i}`), ...(i % 2 ? CODER : {}) })),
-    message({ id: "1000000000000000099", content: longMessage("restarted it"), reply_to: "1000000000000000001", ...ALICE }),
-    // Enough after it that the reply can come to the head of the list.
-    ...Array.from({ length: 4 }, (_unused, i) =>
-      message({ id: `10000000000000001${10 + i}`, content: longMessage(`later ${i}`), ...(i % 2 ? {} : CODER) })),
-  ]);
-  const area = page.el("scroll-area");
-  const question = rowWithId(page, "1000000000000000001");
-  const reply = rowWithId(page, "1000000000000000099");
-  area.scrollTop = 0;
-  await area.dispatch("scroll");
-  assert.ok(reply.getBoundingClientRect().top > area.clientHeight, "the reply was already on screen");
-  assert.equal(replyMarkerOf(question).getAttribute("aria-label"), "Jump to the reply to this message");
-  assert.equal(replyMarkerOf(question).getAttribute("title"), "Jump to the reply to this message");
-
-  await tapMarker(page, question);
-  const top = reply.getBoundingClientRect().top;
-  assert.ok(top >= 0 && top <= 3 * LINE_PX, `the reply landed at ${top}px, not at the head of the list`);
-  assert.equal(reply.getAttribute("data-landed"), "true", "nothing says which row the jump was for");
-  assert.equal(statusText(page), "Here is the reply to it.");
-  assert.equal(page.expireTimers(REPLY_LANDED_MS), 1, "the light was never timed to go out");
-  assert.equal(reply.getAttribute("data-landed"), null);
-  // ...and the reply's own arrow is the way back up.
-  await tapArrow(page, reply);
-  assert.equal(question.getAttribute("data-landed"), "true");
-});
-
-test("...with several, each tap goes on to the next in time order, round to the first", async () => {
+test("TAPPING THE CIRCLE gathers the replies under the message, in time order, and a second tap puts them back (#2618)", async () => {
   const page = newPage();
   await signIn(page);
   await showDiscord(page, answeredThreeTimes());
   const question = () => rowWithId(page, "1000000000000000001");
-  const landed = () => page.el("discord-log").children.filter((li) => li.getAttribute("data-landed") === "true")
-    .map((li) => li.getAttribute("data-id"));
-  // The reply already joined to it from below is not where the first tap goes: it is in view.
+  const before = shownIds(page);
+  assert.equal(replyMarkerOf(question()).getAttribute("aria-label"), "Gather its 3 replies under it");
   await tapMarker(page, question());
-  assert.deepStrictEqual(landed(), ["1000000000000000098"]);
-  assert.equal(statusText(page), "Here is reply 2 of 3 to it.");
-  assert.equal(replyMarkerOf(question()).getAttribute("aria-label"), "Jump to reply 3 of 3 to this message");
+  // All three replies, the one from directly below included, under the question in time order.
+  assert.deepStrictEqual(shownIds(page).slice(0, 4),
+    ["1000000000000000001", "1000000000000000002", "1000000000000000098", "1000000000000000099"]);
+  assert.equal(statusText(page), "Gathered 3 replies under it.");
+  assert.ok(page.el("discord-log").children.every((li) => li.getAttribute("data-landed") !== "true"),
+    "gathering landed or lit a row");
+  // The dot stays on the gathered parent, named for putting the replies back.
+  assert.equal(replyMarkerOf(question()).getAttribute("aria-label"), "Show replies in time order");
+  assert.equal(replyMarkerOf(question()).getAttribute("aria-pressed"), "true");
   await tapMarker(page, question());
-  assert.deepStrictEqual(landed(), ["1000000000000000099"]);
-  assert.equal(statusText(page), "Here is reply 3 of 3 to it.");
-  await tapMarker(page, question());
-  assert.deepStrictEqual(landed(), ["1000000000000000002"], "the taps did not go round to the first");
-  assert.equal(statusText(page), "Here is reply 1 of 3 to it.");
-  // A redraw does not start the round again.
-  await reReadChannel(page);
-  assert.equal(replyMarkerOf(question()).getAttribute("aria-label"), "Jump to reply 2 of 3 to this message");
-  await tapMarker(page, question());
-  assert.deepStrictEqual(landed(), ["1000000000000000098"]);
+  assert.deepStrictEqual(shownIds(page), before, "the second tap did not restore the previous layout");
+  assert.equal(replyMarkerOf(question()).getAttribute("aria-label"), "Gather its 3 replies under it");
+});
+
+test("...with a reply to a reply, the whole chain gathers under the root (#2618)", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, [
+    message({ id: "1000000000000000001", content: "is the runner wedged?" }),
+    message({ id: "1000000000000000050", content: "in between" }),
+    message({ id: "1000000000000000002", content: "which runner?", reply_to: "1000000000000000001", ...ALICE }),
+    message({ id: "1000000000000000060", content: "also in between" }),
+    message({ id: "1000000000000000003", content: "the one that wedged", reply_to: "1000000000000000002", ...CODER }),
+  ]);
+  await tapMarker(page, rowWithId(page, "1000000000000000001"));
+  assert.deepStrictEqual(shownIds(page).slice(0, 3),
+    ["1000000000000000001", "1000000000000000002", "1000000000000000003"],
+    "the reply-to-reply was not gathered under the root in time order");
+  assert.equal(statusText(page), "Gathered 2 replies under it.");
 });
 
 test("...and the tap is the circle's: it neither folds the row nor reads it, nor starts a swipe or a hold", async () => {
@@ -3283,44 +3264,20 @@ test("...and the tap is the circle's: it neither folds the row nor reads it, nor
   assert.deepEqual(page.dismissCalls, [], "a drag that began on the circle archived the row");
 });
 
-test("...it opens a run of read messages the reply is collapsed into, and closes a search that hides it", async () => {
-  const page = newPage();
-  page.threadingSupported = true;
-  const messages = [
-    message({ id: "301", content: "is the runner wedged?" }),
-    message({ id: "302", content: "already dealt with" }),
-    message({ id: "303", content: "restarted it", reply_to: "301", ...ALICE }),
-    message({ id: "304", content: "dealt with too" }),
-    message({ id: "305", content: "still to read" }),
-  ];
-  for (const id of ["302", "303", "304"]) page.dealtWith.add(id);
-  await signIn(page);
-  await showDiscord(page, messages);
-  await chooseReadMode(page, "Fold read");
-  const reply = () => rowWithId(page, "303");
-  assert.equal(reply().getAttribute("data-read-run"), "member", "the reply is not collapsed, so this proves nothing");
-  const question = rowWithId(page, "301");
-  assert.equal(replyMarkerOf(question).getAttribute("aria-label"), "Jump to the reply to this message",
-    "a reply collapsed into a run has no way down to it");
-  await tapMarker(page, question);
-  assert.equal(reply().hidden, false, "the run the reply is in was not opened");
-  assert.equal(reply().getAttribute("data-landed"), "true");
-
+test("...and it closes a search that hides a reply, gathering as the chip does", async () => {
   const searched = newPage();
   await signIn(searched);
   await showDiscord(searched, answeredThreeTimes());
   await search(searched, "wedged");
-  // The reply directly under the question is hidden as well, so nothing joins it to the question:
-  // the first tap is for it.
   assert.ok(rowWithId(searched, "1000000000000000002").hasClass("search-hidden"), "the search did not hide the reply");
-  assert.equal(replyMarkerOf(rowWithId(searched, "1000000000000000001")).getAttribute("aria-label"),
-    "Jump to reply 1 of 3 to this message", "a reply the search hides was taken as joined to the question");
   await tapMarker(searched, rowWithId(searched, "1000000000000000001"));
   assert.equal(searched.el("search-field").hidden, true, "the search hiding the reply was left open");
-  assert.equal(rowWithId(searched, "1000000000000000002").getAttribute("data-landed"), "true");
+  assert.deepStrictEqual(shownIds(searched).slice(0, 4),
+    ["1000000000000000001", "1000000000000000002", "1000000000000000098", "1000000000000000099"],
+    "the search-hidden reply was not gathered under its message");
 });
 
-test("IN MAIN, the circle on a message answered from inside a thread opens All and lands there", async () => {
+test("IN MAIN, the circle on a message answered from inside a thread opens All and gathers there (#2618)", async () => {
   const page = newPage();
   const data = threadData();
   // The second thread's answer answers the main channel's announcement, which Main shows.
@@ -3333,32 +3290,36 @@ test("IN MAIN, the circle on a message answered from inside a thread opens All a
   assert.deepStrictEqual(shownIds(page), ["200", "201", "203"], "Main is not what this test assumes");
   const announcement = rowWithId(page, "200");
   assert.equal(replyLabel(announcement), "Reply (1)", "a reply Main does not show, but the page holds, was not counted");
-  assert.ok(replyMarkerOf(announcement), "a reply in another view has no way down to it");
+  assert.ok(replyMarkerOf(announcement), "a reply in another view has no way to gather it");
 
   await tapMarker(page, announcement);
-  assert.equal(page.el("thread-select").value, "flat", "the jump did not open All");
-  assert.equal(rowWithId(page, "204").getAttribute("data-landed"), "true", "All opened and the reply was not shown");
-  assert.equal(statusText(page), "Here is the reply to it.");
-  // In All the reply is two rows below, its arrow disconnected: the circle is still there.
+  assert.equal(page.el("thread-select").value, "flat", "the gather did not open All");
+  assert.equal(rowWithId(page, "204").getAttribute("data-stack-under") !== null, true,
+    "All opened and the reply was not gathered under the announcement");
   assert.ok(replyMarkerOf(rowWithId(page, "200")));
 });
 
-test("GATHERED, the stack under its message is the connection: no circle on the parent or in it", async () => {
+test("GATHERED, the stack under its message is the connection: the parent keeps its circle, the stack none (#2618)", async () => {
   const page = await scatteredPage();
   // 601's replies by pointer: 602 from directly below, 607 from far below. 604 and 606 are the
   // thread's, which its chips count.
   assert.equal(replyLabel(rowWithId(page, "601")), "Reply (2)");
   assert.equal(gatherChip(page, "601").textContent, "2 replies");
-  assert.equal(replyMarkerOf(rowWithId(page, "601")).getAttribute("aria-label"), "Jump to reply 2 of 2 to this message");
+  assert.equal(replyMarkerOf(rowWithId(page, "601")).getAttribute("aria-label"), "Gather its 2 replies under it");
   assert.equal(replyLabel(rowWithId(page, "602")), "Reply (1)");
   assert.equal(replyMarkerOf(rowWithId(page, "602")), undefined, "603 answers it from directly below");
   await gatherChip(page, "601").click();
   await page.settle();
   assert.deepStrictEqual(shownIds(page), GATHERED);
-  assert.ok(page.el("discord-log").children.every((li) => !replyMarkerOf(li)), "a circle in a gathered conversation");
+  assert.equal(replyMarkerOf(rowWithId(page, "601")).getAttribute("aria-label"), "Show replies in time order",
+    "the gathered parent lost the circle its second tap ungathers with");
+  for (const li of page.el("discord-log").children) {
+    if (li.getAttribute("data-id") !== "601") assert.equal(replyMarkerOf(li), undefined, "a circle in a gathered stack");
+  }
   assert.equal(replyLabel(rowWithId(page, "601")), "Reply (2)", "gathering changed the count");
   await gutterChild(rowWithId(page, "602"), "reply-ungather").dispatch("click", { stopPropagation() {} });
-  assert.ok(replyMarkerOf(rowWithId(page, "601")), "putting the replies back left no way down to them");
+  assert.equal(replyMarkerOf(rowWithId(page, "601")).getAttribute("aria-label"), "Gather its 2 replies under it",
+    "putting the replies back left the circle named for ungathering");
 });
 
 test("NOT IN THE PINNED LIST: there Reply is Reply, and there is no circle", async () => {

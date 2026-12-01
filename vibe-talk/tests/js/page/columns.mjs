@@ -477,6 +477,38 @@ test("`#229 desktop-two-column`: every way into a thread selects it on the right
   assert.ok(second);
 });
 
+test("`#2618 vibe-talk-reply-dot-gathers`: in two columns the dot gathers under its message, and the chip still selects on the right", async () => {
+  const page = newPage();
+  const data = threadData();
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  const messages = [...data.messages,
+    message({ id: "210", content: "a root with replies" }),
+    message({ id: "211", content: "in between" }),
+    message({ id: "212", content: "first answer", reply_to: "210" }),
+    message({ id: "213", content: "answer to the answer", reply_to: "212" })];
+  await signIn(page);
+  await showDiscord(page, messages);
+  await twoColumns(page);
+  // The chip's desk2 rule is untouched: N replies on a thread root selects it on the right.
+  await threadButton(rowWithId(page, "201")).click();
+  await page.settle();
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "the chip no longer selects the thread on the right");
+  await page.el("side-close").click();
+  await page.settle();
+  const markerOf = (li) => li.children.find((node) => node.hasClass("reply-marker"));
+  const root = () => rowWithId(page, "210");
+  assert.ok(markerOf(root()), "the root has no dot in two columns");
+  assert.equal(markerOf(root()).getAttribute("aria-label"), "Gather the reply to this message under it");
+  await markerOf(root()).dispatch("click", { target: markerOf(root()), stopPropagation() {} });
+  await page.settle();
+  // Both the reply and the reply-to-reply stand under the root in the left column, in time order.
+  const ids = shownIds(page);
+  assert.deepStrictEqual(ids.slice(ids.indexOf("210"), ids.indexOf("210") + 3), ["210", "212", "213"],
+    "the dot did not gather the replies under the root in two columns");
+  assert.ok(rowWithId(page, "212").hasAttribute("data-stack-under"), "the gathered reply is not bridged under the root");
+});
+
 test("`#229 desktop-two-column`: the right column's composer posts into its thread, and the left column's into Main", async () => {
   const page = await threadPage();
   // The server's answer to a post in a thread carries the thread, as a provider's does.

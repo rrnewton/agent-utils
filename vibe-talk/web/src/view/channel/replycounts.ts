@@ -68,6 +68,10 @@ export interface ReplyCountsDependencies {
   outbox(): { values(): Iterable<{ channel: string; replyTo: string | null; parts: { reply_to?: unknown; id?: unknown; thread?: { is_root?: unknown; root_message_id?: unknown } | null }[]; state: string; id: string; postedCount: number; postToMain?: boolean; text: string; createdAt: number }> };
   outboxDispatch(): { retryPending(id: string): boolean };
   quoteOwner(): { held(): { button: unknown } | null };
+  /** Gather `parent`'s replies under its row, or put them back when gathered (`#2618`). */
+  toggleReplyGather(parent: string, row: Row): unknown;
+  /** The message whose replies are gathered in this list, or null (`#2618`). */
+  gatheredReplyParent(): string | null;
 }
 
 /** The reply counts: tallies, chips, labels and the way down. */
@@ -95,7 +99,6 @@ export interface ReplyCounts {
   labelReplyButton(button: ReplyButton | null | undefined, count: number): void;
   drawReplyLabel(button: ReplyButton): void;
   renderReplyCounts(): void;
-  nextReplyTarget(marker: HTMLElement): number;
   labelReplyMarker(marker: HTMLElement): void;
   replyMarker(row: Row): unknown;
   jumpToReply(target: string, at: number, of: number): Promise<void>;
@@ -661,20 +664,22 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
   //     (`data-reply-hub`, `data-reply-lift`, web/voice.css), so neither is drawn over the other and
   //     a press on either is that one's.
   //   * GATHERED (`#215 reply-coalesce`), the conversation is the stack under its parent, joined by
-  //     the bridge: neither the parent nor a reply in the stack has a circle.
-  //   * One the reader CAN be taken to: on a row of this list, shown, filtered out by the search or
+  //     the bridge: a reply in the stack has no circle, and the parent keeps its own, named for
+  //     putting the replies back, so a second tap ungathers as the bridge's X does.
+  //   * One the reader CAN gather: on a row of this list, shown, filtered out by the search or
   //     collapsed into a run of read messages; or, from Main or a thread, a message another view
   //     shows, which All draws — unless Hide read leaves it out there as well. A circle whose every tap
   //     answered "Hide read is hiding that message" would be a control that looks broken. The button
   //     still counts that reply: it was written.
   //
-  // A TAP goes to the reply the way a tap on an arrow goes to what it answers (`seekMessage`): All is
-  // opened for a reply this view does not show, a collapsed run is opened and a search that hides it
-  // closed, and the reply lands at the head of the list, lit. With several, the first tap goes to the
-  // earliest reply NOT joined to the row — the one the circle is there for, rather than the one already
-  // in view under it — and each tap after that to the next in time order, round to the first after the
-  // last. Which comes next is kept by the row's message (`replyMarkerVisited`), so a redraw does not
-  // start it again, and the circle's name says where the next tap goes.
+  // A TAP gathers the message's replies under it, as the "N replies" chip does (`toggleReplyGather`,
+  // into gathering.ts): replies and replies-to-replies in time order under one bridge, nothing read
+  // or archived, the message staying put; a second tap, or the bridge's X, puts them back. This
+  // replaces the `#228 reply-visible` rule (commit ac7b8e4f1) under which each tap jumped to the
+  // next reply in turn (`nextReplyTarget` / `replyMarkerVisited`, "Each tap goes on to the next"):
+  // the owner found the alternating jump unreadable with several children (`#2618
+  // vibe-talk-reply-dot-gathers`). The jump functions (`jumpToReply` / `landOnReply`) stay for
+  // their other callers; only the circle's click path changed.
   //
   // NOT IN THE PINNED LIST, which is drawn without the reply gutter (`#206 pin-message`): there Reply
   // is "Reply", and there is no circle.
@@ -682,10 +687,14 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
   /** Reply's tooltip on a message nobody has answered. No channel data, for the reason in `discordNode`. */
   const REPLY_BUTTON_TITLE = "Reply to this message";
 
-  /** By the id of a row's first message, the reply its circle last took the reader to. */
-  const replyMarkerVisited = new Map();
+  /**
+   * Whether replies gather without a tap (`#2618`, owner question 434): 0 gathers on the dot's
+   * press (the owner's default), 1 keeps every answered message gathered. One-line switch.
+   */
+  const REPLY_DOT_ALWAYS_GATHERED = 0;
+  let autoGatherAttemptedFor = "";
 
-  /** What each circle can take the reader to: the replies' ids in time order, and which are joined. */
+  /** What each circle gathers: its message's id, the replies' ids in time order, and whether gathered. */
   const replyMarkerTargets = new WeakMap();
 
   // Whether any Reply on the list says a count, or any row has a circle: a pass then has something to undo. Kept per column: `deps.replyArrows().countsDrawn` (`freshReplyArrows`, `#624 voice-page-modularity`).
@@ -868,6 +877,7 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
         row.getAttribute("data-read-run") !== "head" && arrow.getAttribute("data-reply-style") === "adjacent";
     };
     let shown = false;
+    let autoCandidate: { parent: string; row: Row } | null = null;
     // The replies joined to a row with a circle, whose arrows arrive at that row's corner too.
     const hubs = new Set();
     for (const row of rows) {
@@ -882,18 +892,20 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
       }
       labelReplyButton(row.replyButton, answers.size);
       if (answers.size > 0) shown = true;
-      const gathered = row.hasAttribute("data-stack-under") || row.getAttribute("data-coalesce") === "parent";
+      const inStack = row.hasAttribute("data-stack-under");
+      const isGatheredParent = deps.gatheredReplyParent() !== null && deps.gatheredReplyParent() === ids[0];
       const order = (at: number) => (Number.isFinite(at) ? at : Infinity);
-      const targets = gathered ? [] : [...answers].filter(([child]) => reachable(child))
+      const targets = inStack && !isGatheredParent ? [] : [...answers].filter(([child]) => reachable(child))
         .sort((a, b) => order(a[1]) - order(b[1])).map(([child]) => child);
       const together = new Set(targets.filter(joined));
       let marker = row.replyMarker || null;
-      if (targets.length > together.size) {
+      if (isGatheredParent || targets.length > together.size) {
         if (!marker) marker = replyMarker(row);
-        replyMarkerTargets.set(marker, { parent: ids[0], ids: targets, joined: together });
+        replyMarkerTargets.set(marker, { parent: ids[0], ids: targets, gathered: isGatheredParent });
         labelReplyMarker(marker);
         if (row.getAttribute("data-reply-marker") !== "true") row.setAttribute("data-reply-marker", "true");
         for (const child of together) hubs.add(child);
+        if (!isGatheredParent && autoCandidate === null) autoCandidate = { parent: ids[0] as string, row };
         shown = true;
       } else if (marker) {
         row.removeChild(marker);
@@ -915,29 +927,24 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
         else arrow.removeAttribute("data-reply-hub");
       }
     }
+    if (REPLY_DOT_ALWAYS_GATHERED && autoCandidate !== null && deps.gatheredReplyParent() === null
+      && autoGatherAttemptedFor !== autoCandidate.parent) {
+      autoGatherAttemptedFor = autoCandidate.parent;
+      deps.guardQuietly(() => deps.toggleReplyGather(autoCandidate!.parent, autoCandidate!.row))();
+    }
+    if (deps.gatheredReplyParent() !== null) autoGatherAttemptedFor = "";
     deps.replyArrows().countsDrawn = shown;
   }
 
-  /** Which of a circle's replies the next tap goes to, as an index into them. */
-  function nextReplyTarget(marker: HTMLElement) {
-    const held = replyMarkerTargets.get(marker);
-    if (!held || held.ids.length === 0) return -1;
-    const last = replyMarkerVisited.get(held.parent);
-    const at = last === undefined ? -1 : held.ids.indexOf(last);
-    if (at >= 0) return (at + 1) % held.ids.length;
-    const first = held.ids.findIndex((id: string) => !held.joined.has(id));
-    return first < 0 ? 0 : first;
-  }
-
-  /** Name a circle for where its next tap goes, and how many replies there are to go to. */
+  /** Name a circle for what its tap does: gather the replies, or put gathered replies back. */
   function labelReplyMarker(marker: HTMLElement) {
     const held = replyMarkerTargets.get(marker);
-    const next = nextReplyTarget(marker);
-    if (!held || next < 0) return;
-    const name = replyMarkerName(next + 1, held.ids.length);
+    if (!held) return;
+    const name = replyMarkerName(held.ids.length, held.gathered === true);
     if (marker.getAttribute("aria-label") !== name) marker.setAttribute("aria-label", name);
-    const title = held.ids.length === 1 ? name : `${name}. Each tap goes on to the next.`;
-    if (marker.getAttribute("title") !== title) marker.setAttribute("title", title);
+    if (marker.getAttribute("title") !== name) marker.setAttribute("title", name);
+    const pressed = held.gathered === true ? "true" : "false";
+    if (marker.getAttribute("aria-pressed") !== pressed) marker.setAttribute("aria-pressed", pressed);
   }
 
   /**
@@ -952,12 +959,8 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
       // The row's own tap would fold it or read it aloud: this tap is the circle's.
       if (event && typeof (event as { stopPropagation?: unknown }).stopPropagation === "function") (event as { stopPropagation(): void }).stopPropagation();
       const held = replyMarkerTargets.get(marker);
-      const next = nextReplyTarget(marker);
-      if (!held || next < 0) return;
-      const target = held.ids[next];
-      replyMarkerVisited.set(held.parent, target);
-      labelReplyMarker(marker);
-      deps.guardQuietly(() => jumpToReply(target, next + 1, held.ids.length))();
+      if (!held) return;
+      deps.guardQuietly(() => deps.toggleReplyGather(held.parent, row))();
     }));
     row.append(marker);
     row.replyMarker = marker;
@@ -988,6 +991,6 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
     heldUnansweredRoot, replyTally, rootThreadOf, unseenReplies, threadOutrunsStore, unseenReplyCount,
     storeLacksReplies, repliesPartlyHeld, rootReplyState, holdsUnreadReplies, readFilterKeeps,
     unpackFilter, drawThreadChips, heldReplies, labelReplyButton, drawReplyLabel,
-    renderReplyCounts, nextReplyTarget, labelReplyMarker, replyMarker, jumpToReply, landOnReply,
+    renderReplyCounts, labelReplyMarker, replyMarker, jumpToReply, landOnReply,
   };
 }

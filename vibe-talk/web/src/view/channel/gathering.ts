@@ -124,6 +124,7 @@ export interface Gathering {
   arrangeChannelRows(): void;
   gatherFromReply(reply: HTMLElement): Promise<void> | undefined;
   toggleGathered(parent: string, row: HTMLElement): Promise<void> | undefined;
+  toggleDotGather(parent: string, row: HTMLElement): Promise<void> | undefined;
   gatherReplies(parent: string, from: HTMLElement, headOf?: (id: string) => string | null): Promise<void>;
   gatherNow(parent: string, anchor: string, anchorTop: number): void;
   gatherReport(parent: string): { gathered: number; hidden: number; missing: number };
@@ -492,6 +493,26 @@ export function createReplyGathering(deps: GatheringDependencies): Gathering {
   }
 
   /**
+   * The blue dot on `row` (`#2618 vibe-talk-reply-dot-gathers`): the same toggle as the chip, in
+   * every view — on desk2 a thread root included, where the chip's own rule (select on the right)
+   * is untouched. Outside a gathering view (Main, a thread, two columns) the replies this list
+   * already draws gather in place under the message (`byReply`, as a Reply gather stands there),
+   * rather than opening All first.
+   */
+  function toggleDotGather(parent: string, row: HTMLElement): Promise<void> | undefined {
+    if (gatheredParent() === String(parent)) {
+      scatterReplies();
+      return undefined;
+    }
+    if (gatheringView() || !deps.layoutColumns()) return gatherReplies(String(parent), row);
+    const anchor = String(row.getAttribute("data-id") || parent);
+    const anchorTop = row.getBoundingClientRect().top;
+    if (deps.searchOpen()) deps.setSearchOpen(false);
+    gatherNow(String(parent), anchor, anchorTop, true);
+    return undefined;
+  }
+
+  /**
    * Find message `parent` and gather a group under the message `headOf` names for it once it is in the
    * list: by default the parent itself, while its row is drawn; for two taps on an arrow, the head of
    * its conversation. Null from `headOf` is "not found yet", and the walk goes on looking. `from` is the
@@ -514,14 +535,14 @@ export function createReplyGathering(deps: GatheringDependencies): Gathering {
     }, () => deps.threading() && deps.selection().view !== "flat");
   }
 
-  /** The gathering itself, once the parent's row is in the list. */
-  function gatherNow(parent: string, anchor: string, anchorTop: number): void {
+  /** The gathering itself, once the parent's row is in the list; `inPlace` stands it in a list that is not a gathering view (`byReply`). */
+  function gatherNow(parent: string, anchor: string, anchorTop: number, inPlace = false): void {
     const report = gatherReport(parent);
     if (report.gathered === 0) {
       deps.setStatus(report.hidden > 0 ? "Hide read is hiding its replies." : "No replies to it are loaded.");
       return;
     }
-    gatherState().gathered = { parent, context: deps.channelContextKey() };
+    gatherState().gathered = inPlace ? { parent, context: deps.channelContextKey(), byReply: true } : { parent, context: deps.channelContextKey() };
     deps.renderChannelRows();
     deps.renderScrollTools();
     keepOnScreen(anchor, anchorTop);
@@ -768,7 +789,7 @@ export function createReplyGathering(deps: GatheringDependencies): Gathering {
 
   return {
     gatherState, listState, gatheredParent, gatheredThread, heldMessagesById, replyLinks, repliesTo,
-    conversationHead, gatheredRows, listedMessages, arrangeChannelRows, gatherFromReply, toggleGathered,
+    conversationHead, gatheredRows, listedMessages, arrangeChannelRows, gatherFromReply, toggleGathered, toggleDotGather,
     gatherReplies, gatherNow, gatherReport, keepOnScreen, scatterReplies, putRepliesBack, renderReplyLinks,
     bridgeTop, glideToBridgeTop, headOfList, bridgePiece, ungatherButton,
   };

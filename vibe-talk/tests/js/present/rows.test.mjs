@@ -232,8 +232,8 @@ test("`#1819 vibe-talk-thread-button-shows-slug`: a filed thread slug is two to 
 test("`#624 voice-page-modularity`: what replies are called, from the module alone", () => {
   const { countOf, replyMarkerName } = ROWS;
   assert.deepStrictEqual([countOf(1), countOf(3)], ["1 reply", "3 replies"]);
-  assert.deepStrictEqual([replyMarkerName(1, 1), replyMarkerName(2, 5)],
-    ["Jump to the reply to this message", "Jump to reply 2 of 5 to this message"]);
+  assert.deepStrictEqual([replyMarkerName(1, false), replyMarkerName(5, false), replyMarkerName(5, true)],
+    ["Gather the reply to this message under it", "Gather its 5 replies under it", "Show replies in time order"]);
 });
 
 test("`#624 voice-page-modularity`: Main's messages cut into the runs before each card, from the module alone", () => {

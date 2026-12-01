@@ -2563,7 +2563,7 @@ const gatheringOwner = createReplyGathering({
   activeGather: () => columnWork.active().gather,
   activeList: () => columnWork.active().list,
 });
-const { gatherState, listState, gatheredParent, gatheredThread, heldMessagesById, replyLinks, repliesTo, conversationHead, gatheredRows, listedMessages, arrangeChannelRows, gatherFromReply, toggleGathered, gatherReplies, gatherNow, gatherReport, keepOnScreen, scatterReplies, putRepliesBack, renderReplyLinks, bridgeTop, glideToBridgeTop, headOfList, bridgePiece, ungatherButton } = gatheringOwner;
+const { gatherState, listState, gatheredParent, gatheredThread, heldMessagesById, replyLinks, repliesTo, conversationHead, gatheredRows, listedMessages, arrangeChannelRows, gatherFromReply, toggleGathered, toggleDotGather, gatherReplies, gatherNow, gatherReport, keepOnScreen, scatterReplies, putRepliesBack, renderReplyLinks, bridgeTop, glideToBridgeTop, headOfList, bridgePiece, ungatherButton } = gatheringOwner;
 
 /** Done's own act and its put back: web/src/view/channel's now (`createDoneAct`, `#624`). */
 const doneAct = createDoneAct({
@@ -2639,8 +2639,10 @@ const replyCounts = createReplyCounts({
   channelStore: () => channelStore, providerFacts, broadcastSupported: () => providerFacts.broadcastSupported(),
   columns: () => columns, layoutShown: () => layoutShown, outbox: () => outbox, outboxDispatch: () => outboxDispatch,
   quoteOwner: () => quoteOwner,
+  toggleReplyGather: (parent, row) => toggleDotGather(String(parent), row),
+  gatheredReplyParent: () => gatheredParent(),
 });
-const { REPLY_BUTTON_TITLE, unansweredRoot, paintThreadBadge, startThread, unansweredThread, heldUnansweredRoot, replyTally: replyTallyPass, rootThreadOf, unseenReplies, threadOutrunsStore, storeLacksReplies, repliesPartlyHeld, rootReplyState, holdsUnreadReplies, readFilterKeeps, unpackFilter, drawThreadChips, heldReplies, labelReplyButton, drawReplyLabel, renderReplyCounts, nextReplyTarget, labelReplyMarker, replyMarker, jumpToReply, landOnReply } = replyCounts;
+const { REPLY_BUTTON_TITLE, unansweredRoot, paintThreadBadge, startThread, unansweredThread, heldUnansweredRoot, replyTally: replyTallyPass, rootThreadOf, unseenReplies, threadOutrunsStore, storeLacksReplies, repliesPartlyHeld, rootReplyState, holdsUnreadReplies, readFilterKeeps, unpackFilter, drawThreadChips, heldReplies, labelReplyButton, drawReplyLabel, renderReplyCounts, labelReplyMarker, replyMarker, jumpToReply, landOnReply } = replyCounts;
 // The reply tally, as the client debug mode's span (`#2276`, `#2282` section 9 item 1).
 const replyTally = clientDebug.spanned("reply-tally", replyTallyPass);
 
