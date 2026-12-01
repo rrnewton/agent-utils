@@ -553,8 +553,14 @@ EXPECT_WAIT_S = 5.0
 KEYBOARD_PX = 336
 
 
+# The condition the last `wait_for_function` on a page waited on, by page: a scene that times out
+# names its wait from it (#2655), since Playwright's TimeoutError says only how long it waited.
+_LAST_WAIT: dict[int, str] = {}
+
+
 def _patient_waits(page: Page) -> None:
-    """Stretch every explicit `wait_for_function` deadline on `page` by `WAIT_PATIENCE`."""
+    """Stretch every explicit `wait_for_function` deadline on `page` by `WAIT_PATIENCE`, and
+    remember the condition of each wait, so a scene that times out can say which wait it was."""
     wait = page.wait_for_function
 
     def patient(
@@ -564,10 +570,61 @@ def _patient_waits(page: Page) -> None:
         timeout: float | None = None,
         polling: float | Literal["raf"] | None = None,
     ) -> object:
+        _LAST_WAIT[id(page)] = " ".join(str(expression).split())[:300]
         stretched = None if timeout is None else timeout * WAIT_PATIENCE
         return wait(expression, arg=arg, timeout=stretched, polling=polling)
 
     setattr(page, "wait_for_function", patient)
+
+
+# What a failed scene's page looked like (#2655): the reading list's scroll metrics and rows, the
+# jump chip, the selected thread, the loading indicator and the read mode, so a red names the state
+# the walk was in, not only the line it failed on.
+_FAILURE_STATE_JS = """() => {
+  const list = document.getElementById('discord-log');
+  let scroller = list;
+  while (scroller && scroller !== document.body && scroller.scrollHeight <= scroller.clientHeight) {
+    scroller = scroller.parentElement;
+  }
+  const chip = document.getElementById('jump-unread');
+  const loading = document.querySelector('.loading, #loading, [data-loading="true"]');
+  const shown = (el) => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden';
+  return {
+    rows: list ? list.querySelectorAll('li[data-id]').length : null,
+    last_row: list && list.querySelector('li[data-id]:last-of-type')
+      ? list.querySelector('li[data-id]:last-of-type').getAttribute('data-id') : null,
+    scroll_top: scroller ? Math.round(scroller.scrollTop) : null,
+    scroll_height: scroller ? scroller.scrollHeight : null,
+    client_height: scroller ? scroller.clientHeight : null,
+    jump_chip: chip ? (shown(chip) ? 'shown' : 'hidden') : 'absent',
+    selected: (document.querySelector('[aria-selected="true"][data-id], li.selected[data-id]') || {}).dataset?.id ?? null,
+    loading: loading ? shown(loading) : false,
+    read_mode: document.body.dataset.readMode ?? document.body.className,
+    url: location.search,
+  };
+}"""
+
+
+def _failure_report(driver: "Driver", scene: "Scene") -> str:
+    """The wait a failed scene was in, the page's state, and the path of a screenshot of it, for
+    the Unreachable detail (#2655). Best effort: a page that is gone reports what it can."""
+    parts: list[str] = []
+    waited = _LAST_WAIT.get(id(driver.page))
+    if waited:
+        parts.append(f"last wait: {waited}")
+    try:
+        parts.append(f"page: {json.dumps(driver.page.evaluate(_FAILURE_STATE_JS), sort_keys=True)}")
+    except Exception as error:  # the page may be closed or navigating
+        parts.append(f"page state unreadable: {type(error).__name__}")
+    try:
+        failures = driver.out_dir / "failures"
+        failures.mkdir(parents=True, exist_ok=True)
+        path = failures / f"{driver.theme}--{driver.profile.name}--{scene.name}.png"
+        path.write_bytes(driver.page.screenshot(timeout=10_000))
+        parts.append(f"screenshot: {path}")
+    except Exception as error:
+        parts.append(f"no failure screenshot: {type(error).__name__}")
+    return "; ".join(parts)
 
 
 class Unreachable(Exception):
@@ -12539,10 +12596,13 @@ def walk_profile(driver: Driver, profile: Profile, scenes: list[Scene]) -> None:
         except Exception as error:
             if isinstance(error, (Unreachable, TrivialCapture)):
                 raise
+            first = str(error).strip().splitlines()[0] if str(error).strip() else ""
+            report = _failure_report(driver, scene)
+            print(f"  FAIL  {scene.name:<30} {first}\n        {report}", flush=True)
             raise Unreachable(
                 scene.name,
                 f"the walk into it did not complete ({type(error).__name__})",
-                str(error).strip().splitlines()[0] if str(error).strip() else "",
+                f"{first}; {report}" if first else report,
             ) from error
         driver.capture(scene)
         if scene.after is not None:
@@ -13560,6 +13620,7 @@ def check_stub_controls() -> list[str]:
 
 
 SELF_TEST_CHECKS = (
+    "a scene that fails names its last wait, the page's state and a failure screenshot (#2655)",
     "the PNG decoder reconstructs all five row filters correctly",
     "the pop-out's dim check fails a control drawn bright, dimmed twice or moved, and passes one dimmed once",
     "the pill-over-the-pop-out check fails a pill drawn over the pop-out or not reaching it, and passes one under",
@@ -13625,6 +13686,47 @@ SELF_TEST_CHECKS = (
     "the keyboard shrink re-proves its field's focus after the resize, naming what held it",
     "a focused field a fraction past the shrunk foot passes, and two pixels past fails",
 )
+
+
+def check_failure_report_controls(tmp: Path) -> list[str]:
+    """A scene that fails in the walk must say which wait it was in, what the page looked like
+    and where its failure screenshot is (#2655): a red that names only "Timeout 45000ms exceeded"
+    cannot tell a slow page from a scene that waits on the wrong thing."""
+    problems: list[str] = []
+
+    class FakePage:
+        def wait_for_function(self, expression: str, *, arg: object = None, timeout: float | None = None,
+                              polling: object = None) -> object:
+            raise RuntimeError("Page.wait_for_function: Timeout 45000ms exceeded.")
+
+        def evaluate(self, script: str) -> dict[str, object]:
+            return {"rows": 41, "jump_chip": "hidden"}
+
+        def screenshot(self, timeout: float | None = None) -> bytes:
+            return b"\x89PNG control"
+
+    from types import SimpleNamespace
+
+    page = FakePage()
+    _patient_waits(cast("Page", page))
+    driver = cast(Driver, SimpleNamespace(page=page, out_dir=tmp, theme="dark",
+                                          profile=SimpleNamespace(name="laptop-1280")))
+    def act(d: Driver) -> None:
+        d.page.wait_for_function("() => window.__chipShown", timeout=15_000)
+
+    scene = Scene("82-control", "a scene whose wait times out", act, (("never", "false"),))
+    profile = cast(Profile, SimpleNamespace(name="laptop-1280", opt_in=False))
+    try:
+        walk_profile(driver, profile, [scene])
+        problems.append("a scene whose wait timed out was not reported unreachable")
+    except Unreachable as error:
+        text = str(error)
+        for needed in ("last wait: () => window.__chipShown", '"jump_chip": "hidden"', "failures/"):
+            if needed not in text:
+                problems.append(f"a failed scene's report lacks {needed!r}: {text[:300]}")
+    if not (tmp / "failures" / "dark--laptop-1280--82-control.png").exists():
+        problems.append("a failed scene left no failure screenshot")
+    return problems
 
 
 def check_keyboard_controls() -> list[str]:
@@ -13698,6 +13800,7 @@ def run_self_test(tmp: Path) -> int:
         + check_popout_dim_controls()
         + check_popout_covered_controls()
         + check_keyboard_controls()
+        + check_failure_report_controls(tmp)
     )
     if problems:
         for problem in problems:
