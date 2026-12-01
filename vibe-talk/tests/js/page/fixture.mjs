@@ -7050,7 +7050,9 @@ async function tapArrow(page, li) {
   await arrow.dispatch("click", event);
   if (!stopped) await li.dispatch("click", event);
   // `#215 reply-coalesce`. A single tap waits to learn that no second one is coming, and then jumps.
-  assert.equal(page.expireTimers(REPLY_DOUBLE_TAP_MS), 1, "a tap on the arrow did not wait for a second");
+  // `#2617`: the landing now arms the stay-put hold, whose lost-jump watch shares this 250 ms
+  // cadence (jumpanchor), so more than the tap's own timer can be due; the wait is what is pinned.
+  assert.ok(page.expireTimers(REPLY_DOUBLE_TAP_MS) >= 1, "a tap on the arrow did not wait for a second");
   // A walk back is a read per page, each its own round of promises.
   for (let i = 0; i < 4 * REPLY_JUMP_PAGES; i += 1) await page.settle();
 }
