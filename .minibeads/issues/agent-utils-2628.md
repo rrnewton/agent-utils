@@ -1,6 +1,6 @@
 ---
 title: 'gate-known-red-signature-match: known-red entries match by step name only, so any red of a listed step, even a new assertion, is labelled known-red'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: unassigned
@@ -9,7 +9,7 @@ labels:
 - validation
 - flake-triage
 created_at: 2026-11-30T18:25:00-05:00
-updated_at: 2026-11-30T18:25:00-05:00
+updated_at: 2026-11-30T23:40:00-05:00
 ---
 
 # Description
@@ -51,3 +51,7 @@ Decided by the liaison (1363), relayed by coordb: this is its own issue, to be f
 # Notes
 
 Filed 2026-11-30 by cl-flaketriage for coordb; the number is from coordb. coordb added #2625's SIGNATURE line to the team-tick known-red file by hand, for now. Related: #2114 (the known-red list and labels), #2077, #2625.
+
+## Resolution
+
+Closed as a duplicate of #2536 known-red-by-signature (2026-11-30, cl-flaketriage). #2536 was filed on 2026-11-28 for the same defect and was missed when this issue was filed. The liaison chose #2536's strict design: every entry carries a signature, a main control and an expiry at most 14 days ahead, and an entry without traceable main-control evidence is dropped, not kept unsigned. Two test cases from this issue carry over to #2536's Notes: two entries for one step with different signatures pick the one that matches; a malformed signature makes the list malformed, which labels nothing.

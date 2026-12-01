@@ -9,7 +9,7 @@ labels:
 - known-red
 - flake-triage
 created_at: 2026-11-28T20:46:00-05:00
-updated_at: 2026-11-28T20:46:00-05:00
+updated_at: 2026-11-30T23:40:00-05:00
 ---
 
 # Description
@@ -60,3 +60,7 @@ Files:
 - the coordinator's landing tool and team tick, outside this repository. The tick side is already done.
 
 Related: #2114 (the known-red list), #2409 (red-step evidence, the source of failure text when the log directory is pruned), #2534 and #2535.
+
+2026-11-30 (cl-flaketriage): #2628 duplicated this issue and is closed into it. Decisions relayed by coordb from the liaison: this strict design is the one to implement; main-control evidence for the migration is (a) a main-tip gate row with the step red and the same signature, (b) a recorded solo run on main that reproduced it, with a log path, or (c) a comment naming a main run only when that run is traceable (a ledger row id or a log path that still exists); any other entry is dropped. Before the migration lands, a dry-run list (each entry kept with its evidence and signature, or dropped, with its 7-day red count) goes to the liaison for an OK. Test cases carried over from #2628:
+- two entries for one step with different signatures pick the one whose signature matches;
+- a malformed signature makes the list malformed, which labels nothing.
