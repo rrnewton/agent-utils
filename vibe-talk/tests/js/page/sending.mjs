@@ -469,7 +469,7 @@ test("`#2614 vibe-talk-send-auto-retry`: an unknown outcome never re-posts on it
   page.outcomeResponse = async () => json(404, { error: "post_unknown", detail: "no record of that post" });
   await sendChannel(page, "lost, maybe posted");
   const lost = outgoingRows(page)[0];
-  assert.match(lost.text(), /May have posted\. Check the thread, then Retry or Discard\./,
+  assert.match(lost.text(), /May have posted\. Check the thread, then Retry or Dismiss\./,
     "an unknown outcome was armed to post the same words twice");
   postedAsSent(page);
   await sendBehind(page, "behind the lost one");
@@ -937,7 +937,7 @@ test("`#448 send-dedupe`: Retry of a send the server has no record of carries th
   await sendChannel(page, "the same words");
   const row = outgoingRows(page)[0];
   assert.equal(row.getAttribute("data-send-state"), "unconfirmed");
-  assert.match(row.text(), /May have posted\. Check the thread, then Retry or Discard\./);
+  assert.match(row.text(), /May have posted\. Check the thread, then Retry or Dismiss\./);
   assert.equal(page.outcomeAsks.length, 1, "the page did not ask before leaving it to the reader");
   page.expireTimers(60000);
   await settleSend(page);

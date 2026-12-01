@@ -2789,7 +2789,7 @@ test("a send timeout stops spinning and a late acknowledgement cannot silently r
   await page.settle();
   assert.equal(outgoingRows(page)[0].getAttribute("data-send-state"), "unconfirmed");
   assert.equal(outgoingSpinner(outgoingRows(page)[0]), undefined);
-  assert.match(outgoingRows(page)[0].text(), /May have posted\. Check the thread, then Retry or Discard\./);
+  assert.match(outgoingRows(page)[0].text(), /May have posted\. Check the thread, then Retry or Dismiss\./);
   finish(json(200, { posted: message({ id: "9201", content: "mobile connection stalled" }) }));
   await page.settle();
   assert.equal(page.repliesPosted.length, 1);
@@ -3082,7 +3082,7 @@ test("...not once it has failed, and still while it is waiting to go again on it
   lost.el("reply-text").value = "on it";
   await lost.el("reply-send").click();
   await lost.settle();
-  assert.match(outgoingRows(lost)[0].text(), /May have posted\. Check the thread, then Retry or Discard\./);
+  assert.match(outgoingRows(lost)[0].text(), /May have posted\. Check the thread, then Retry or Dismiss\./);
   assert.equal(replyLabel(rowWithId(lost, "1000000000000000003")), "Reply", "a send nobody knows arrived was counted");
 
   const retrying = newPage();
