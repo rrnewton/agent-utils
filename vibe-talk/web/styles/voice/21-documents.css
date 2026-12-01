@@ -626,6 +626,18 @@
   min-width: 8px;
   padding: 2px 1px;
 }
+/* `#2624 vibe-talk-nested-chunk-navigator`: one thin outline around each
+   big group (one section's chunks) in the chunk row, the small chunks
+   boxed inside it as before. Spacing stays on the 4/8 scale. */
+.doc-nav-group {
+  display: flex;
+  flex: 1 1 0;
+  gap: 3px;
+  min-width: 0;
+  padding: 2px;
+  border: 1px solid color-mix(in srgb, var(--muted) 60%, transparent);
+  border-radius: 0.4rem;
+}
 .doc-nav-unit[data-heard],
 .doc-nav-chunk[data-heard] {
   background: color-mix(in srgb, var(--warn) 35%, var(--panel));

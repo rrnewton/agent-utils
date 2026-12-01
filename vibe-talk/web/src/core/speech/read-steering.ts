@@ -77,6 +77,39 @@ export function readSectionStarts(playing: { segments: readonly SpeechSegment[];
 
 
 /**
+ * `#2624 vibe-talk-nested-chunk-navigator`. The group containing segment
+ * `at`: the index into `starts` of the last start at or before it, or -1
+ * where `starts` is empty or `at` precedes the first start. Pure over the
+ * starts `readSectionStarts` (or a document's section tree) already gives.
+ */
+export function readGroupIndex(starts: readonly number[], at: number): number {
+  let group = -1;
+  for (let index = 0; index < starts.length; index += 1) {
+    if ((starts[index] as number) <= at) group = index;
+  }
+  return group;
+}
+
+/**
+ * `#2624 vibe-talk-nested-chunk-navigator`. Where a big-arrow press lands:
+ * the first small chunk of the next group (`delta > 0`) or of the previous
+ * group (`delta < 0`), as a segment index, or -1 at the last or first group
+ * (the press then asks for nothing and its arrow stands disabled). This
+ * replaces the `#627 scrubber-thumb-arrows` rule as revised by `#2266`,
+ * where big Previous went to the current group's start first and only a
+ * second press left the group: big arrows now always change group.
+ */
+export function readGroupTarget(starts: readonly number[], at: number, delta: number): number {
+  if (delta > 0) {
+    for (const start of starts) if (start > at) return start;
+    return -1;
+  }
+  const group = readGroupIndex(starts, at);
+  if (group <= 0) return -1;
+  return starts[group - 1] as number;
+}
+
+/**
  * `#2266 vibe-talk-doc-reader-navigator-campaign`. One drawn block's prepared
  * pieces together: consecutive listed blocks sharing one server `element`
  * (a table's rows, a long block's sentence pieces). A server from before

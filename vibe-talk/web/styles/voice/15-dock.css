@@ -232,6 +232,24 @@
   margin-inline-start: -0.1rem;
 }
 
+/* `#2624 vibe-talk-nested-chunk-navigator`: one thin outline around each
+   big group of small chunks, so the line reads as chunks nested in the
+   groups the big arrows jump between. The wrap takes its chunks' share
+   of the line (`--block-weight` on each chunk, as before). */
+.read-timeline-group {
+  display: flex;
+  flex: 1 1 0;
+  gap: 0.2rem;
+  min-width: 0;
+  padding: 2px;
+  border: 1px solid color-mix(in srgb, var(--muted) 60%, transparent);
+  border-radius: 0.4rem;
+}
+
+.read-timeline-group .read-timeline-block {
+  flex: var(--block-weight, 1) 1 0;
+}
+
 .read-timeline-block[data-heard] {
   background: color-mix(in srgb, var(--warn) 35%, var(--panel));
 }

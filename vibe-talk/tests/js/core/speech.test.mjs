@@ -186,3 +186,26 @@ test("`#2266 vibe-talk-doc-reader-navigator-campaign`: model blocks and prepared
   assert.equal(documentListedBlockForModel(plain, kinds, 4), 4);
   assert.equal(documentModelBlockForListed(plain, kinds, 4), 4);
 });
+
+test("`#2624 vibe-talk-nested-chunk-navigator`: big arrows land on the first chunk of the next or previous group", () => {
+  const { readGroupIndex, readGroupTarget } = SPEECH_PIECES;
+  const starts = [0, 3, 7];
+  // Next: from a group's first chunk, from inside it, and at the last group.
+  assert.equal(readGroupTarget(starts, 0, 1), 3);
+  assert.equal(readGroupTarget(starts, 2, 1), 3, "next from inside a group skipped its first chunk");
+  assert.equal(readGroupTarget(starts, 6, 1), 7);
+  assert.equal(readGroupTarget(starts, 7, 1), -1, "next in the last group landed somewhere");
+  assert.equal(readGroupTarget(starts, 9, 1), -1);
+  // Previous: always the previous group's first, never the current start
+  // (the `#627`/`#2266` landing this replaces).
+  assert.equal(readGroupTarget(starts, 7, -1), 3);
+  assert.equal(readGroupTarget(starts, 5, -1), 0, "previous from inside a group landed on its own start");
+  assert.equal(readGroupTarget(starts, 3, -1), 0);
+  assert.equal(readGroupTarget(starts, 2, -1), -1, "previous in the first group landed somewhere");
+  assert.equal(readGroupTarget(starts, 0, -1), -1);
+  // One group: neither direction lands.
+  assert.equal(readGroupTarget([0], 0, 1), -1);
+  assert.equal(readGroupTarget([0], 4, -1), -1);
+  assert.equal(readGroupIndex(starts, 5), 1);
+  assert.equal(readGroupIndex([], 0), -1);
+});

@@ -1,5 +1,5 @@
 // Read-aloud transport and its controls, owned together (`#624 voice-page-modularity`).
-import { browserSpeechChunks, chunkStartSilenceMs, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, isRecoverableReadFailure, joinBytes, readClock, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, sentenceEnds, silenceFrameCount, silentBefore, speechElapsedMs, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
+import { browserSpeechChunks, chunkStartSilenceMs, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, sentenceEnds, silenceFrameCount, silentBefore, speechElapsedMs, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
 import { READ_NO_SPEECH_MS, cloudFailureText } from "../../present/call/index.ts";
 import { DEVICE_SETTINGS, DEFAULT_READ_STEER_WIDTH_PX, MAX_READ_SPEED, MIN_READ_SPEED, clampReadSpeed, clampReadSteerWidth } from "../../core/settings/index.ts";
 import { cardRootOf, idsOf, rowMessages, rowSeen } from "../../view/channel/index.ts";
@@ -3088,8 +3088,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // reader on the last block with the button, the media key and the arrow disagreeing.
     deps.el("read-next").disabled = false;
     // `#2058`: mid-jump the strip counts from the paint; the rebuilt read recounts on arrival.
+    // `#2624`: the big arrows stand disabled in the first and last group,
+    // where their press would ask for nothing (same painted position).
     const steer = effectivePlaying()!;
-    deps.el("read-section-next").disabled = !sectionStartsOf(steer).some((start) => start > steer.segment!);
+    const steerStarts = sectionStartsOf(steer);
+    const steerGroup = readGroupIndex(steerStarts, steer.segment!);
+    deps.el("read-section-prev").disabled = steerGroup <= 0;
+    deps.el("read-section-next").disabled = steerGroup < 0 || steerGroup >= steerStarts.length - 1;
     if (wasHidden) placeReadSteer();
   }
 
@@ -3321,6 +3326,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * reads from there, as a tap on the block itself does. Built once a read, then only marked.
    */
   let readTimelineOf: SpeechSegment[] | null = null;
+  /** `#2624`: the timeline's chunk buttons in segment order, inside their group wraps. */
+  let readTimelineButtons: HTMLElement[] = [];
 
   function renderReadTimeline() {
     const line = deps.el("read-timeline");
@@ -3330,6 +3337,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (playing === null || !playing.segments || playing.segments!.length < 2) {
       if (readTimelineOf !== null) line.replaceChildren();
       readTimelineOf = null;
+      readTimelineButtons = [];
       return;
     }
     if (readTimelineOf !== playing.segments!) {
@@ -3340,7 +3348,21 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         const listed = listedOf(segment);
         return Number(listed && listed.chars) || 1;
       }));
-      line.replaceChildren(...playing.segments!.map((segment, index) => {
+      // `#2624 vibe-talk-nested-chunk-navigator`: small chunks nested in
+      // their big groups — every chunk boxed as before, one thin outline
+      // (`.read-timeline-group` in the stylesheet) wrapped around each
+      // group the big arrows jump between (`sectionStartsOf`).
+      const starts = sectionStartsOf(playing);
+      readTimelineButtons = [];
+      const groups: HTMLElement[] = [];
+      playing.segments!.forEach((segment, index) => {
+        if (index === 0 || starts.includes(index)) {
+          const wrap = document.createElement("span");
+          wrap.className = "read-timeline-group";
+          wrap.setAttribute("role", "group");
+          wrap.setAttribute("aria-label", `Group ${groups.length + 1} of ${starts.length}`);
+          groups.push(wrap as unknown as HTMLElement);
+        }
         const button = document.createElement("button");
         button.type = "button";
         button.className = "read-timeline-block";
@@ -3352,10 +3374,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         if (listed && Number.isInteger(listed.piece) && (listed.piece as number) > 0) button.setAttribute("data-continues", "");
         button.setAttribute("aria-label", `Read from block ${index + 1} of ${playing.segments!.length}`);
         button.addEventListener("click", () => { jumpReading(index); });
-        return button;
-      }));
+        readTimelineButtons.push(button as unknown as HTMLElement);
+        (groups[groups.length - 1] as unknown as HTMLElement).appendChild(button);
+      });
+      line.replaceChildren(...groups);
     }
-    [...line.children].forEach((button, index) => {
+    readTimelineButtons.forEach((button, index) => {
       button.setAttribute("aria-current", index === playing.segment! ? "true" : "false");
       button.toggleAttribute("data-heard", index < playing.segment!);
     });
@@ -3531,21 +3555,22 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   }
 
   /**
-   * `#627 scrubber-thumb-arrows`. Previous (-1) or Next (+1) section. Previous goes to where the section
-   * being read began, and from its first block to where the one before began, as a player's Previous
-   * chapter does; on the first section it starts it again, as Previous on the first block does.
+   * `#2624 vibe-talk-nested-chunk-navigator`, replacing the `#627
+   * scrubber-thumb-arrows` rule as revised by `#2266` (big Previous went
+   * to the current group's start first, then the previous group's; big
+   * Next to the next start). The big arrows now always change group:
+   * Next lands on the first small chunk of the next group, Previous on
+   * the first small chunk of the previous group, from anywhere in the
+   * group; at the last or first group the press asks for nothing and
+   * its arrow stands disabled (`renderReadSteer`). The small arrows
+   * (`stepReading`) keep stepping one inner chunk across group borders,
+   * and the count keeps naming small chunks ("k of K").
    */
   function stepSection(delta: number) {
     const playing = effectivePlaying();
     if (playing === null || !playing.segments) return false;
-    const starts = sectionStartsOf(playing);
-    const at = playing.segment!;
-    if (delta > 0) {
-      const next = starts.find((start) => start > at);
-      return next === undefined ? false : jumpReading(next);
-    }
-    const before = starts.filter((start) => start < at);
-    return jumpReading(before.length > 0 ? before[before.length - 1]! : 0);
+    const target = readGroupTarget(sectionStartsOf(playing), playing.segment!, delta);
+    return target === -1 ? false : jumpReading(target);
   }
 
   /**

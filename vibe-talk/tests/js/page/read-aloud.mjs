@@ -1455,16 +1455,16 @@ test("`#1035 read-next-finish`: the right-arrow key steps the read and finishes 
   assert.equal(page.el("read-steer").hidden, true, "the strip outlived the read the arrow finished");
 });
 
-// --- `#627 scrubber-thumb-arrows`: the fat arrows step a section, the thin ones a block -------------
+// --- `#2624 vibe-talk-nested-chunk-navigator` (was `#627 scrubber-thumb-arrows`, revised `#2266`): the big arrows jump groups, the small ones step chunks -------------
 
 /** A message of two sections under headings: h2, p, p, h2, p. Sections begin at blocks 0 and 3. */
 const SECTIONED_HTML = "<h2>Done</h2>\n<p>The run finished.</p>\n<p>The budget landed.</p>\n<h2>Open</h2>\n<p>The rewrite is a draft.</p>\n";
 const SECTIONED_KINDS = ["heading", "paragraph", "paragraph", "heading", "paragraph"].map((kind) => ({ kind, spoken: true }));
 const SECTIONED_CONTENT = "## Done\n\nThe run finished.\n\nThe budget landed.\n\n## Open\n\nThe rewrite is a draft.";
 
-test("`#627 scrubber-thumb-arrows`: four arrows, each a 44px target with its own name, the thin pair stepping blocks as Previous and Next did", () => {
-  for (const [id, label, weight] of [["read-section-prev", "Previous section", "fat"], ["read-section-next", "Next section", "fat"],
-    ["read-prev", "Previous block", "thin"], ["read-next", "Next block", "thin"]]) {
+test("`#2624 vibe-talk-nested-chunk-navigator`: four arrows, each a 44px target with its own name, the fat pair jumping groups and the thin pair stepping chunks", () => {
+  for (const [id, label, weight] of [["read-section-prev", "Previous group", "fat"], ["read-section-next", "Next group", "fat"],
+    ["read-prev", "Previous chunk", "thin"], ["read-next", "Next chunk", "thin"]]) {
     const tag = HTML_CODE.match(new RegExp(`<button id="${id}"[^>]*>`))[0];
     assert.match(tag, new RegExp(`aria-label="${label}"`), `${id} is not named ${label}`);
     assert.match(tag, new RegExp(`data-weight="${weight}"`), `${id} is not a ${weight} arrow`);
@@ -1482,59 +1482,72 @@ test("`#627 scrubber-thumb-arrows`: four arrows, each a 44px target with its own
   assert.doesNotMatch(phone + row, /space-between/, "on a phone the arrows are still spread to the two edges");
 });
 
-test("`#627 scrubber-thumb-arrows`: the fat arrows jump between the sections a message's headings begin", async () => {
+test("`#2624 vibe-talk-nested-chunk-navigator`: the big arrows jump to the first chunk of the next or previous group; the small ones step chunks across borders", async () => {
   const { page, rows } = await blockedRead({ html: SECTIONED_HTML, kinds: SECTIONED_KINDS, content: SECTIONED_CONTENT });
   await rows[0].dispatch("click", {});
   await page.settle();
   assert.equal(page.el("read-steer-count").text(), "1 of 5");
-  assert.equal(page.el("read-section-next").disabled, false, "Next section is not offered before the second heading");
+  // Nested visual: two outlined groups holding 3 and 2 boxed chunks.
+  const wraps = page.el("read-timeline").descendants().filter((node) => node.className === "read-timeline-group");
+  assert.deepEqual(wraps.map((wrap) => wrap.children.length), [3, 2], "the timeline does not nest 3 + 2 chunks in two groups");
+  assert.equal(page.el("read-section-prev").disabled, true, "Previous group is offered in the first group");
+  assert.equal(page.el("read-section-next").disabled, false, "Next group is not offered before the second heading");
   await page.el("read-section-next").click();
   await page.settle();
-  assert.equal(page.el("read-steer-count").text(), "4 of 5", "Next section did not land on the second heading");
+  assert.equal(page.el("read-steer-count").text(), "4 of 5", "Next group did not land on the second heading");
   assert.equal(blockOf(page.audioStreams.at(-1).url), "3");
-  assert.equal(page.el("read-section-next").disabled, true, "Next section is offered in the last section");
+  assert.equal(page.el("read-section-next").disabled, true, "Next group is offered in the last group");
   const before = page.audioStreams.length;
   await page.el("read-section-next").click();
   await page.settle();
-  assert.equal(page.audioStreams.length, before, "Next section in the last section asked for something");
-  // Previous section from a section's first block: the one before. From inside one: its own start.
+  assert.equal(page.audioStreams.length, before, "Next group in the last group asked for something");
+  // The small arrows cross the border both ways, one chunk a press.
+  await page.el("read-prev").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "3 of 5", "the small Previous did not cross into the previous group");
+  await page.el("read-next").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "4 of 5", "the small Next did not cross into the next group");
+  // Big Previous from a group's first chunk: the previous group's first.
   await page.el("read-section-prev").click();
   await page.settle();
-  assert.equal(page.el("read-steer-count").text(), "1 of 5", "Previous section from the second heading did not go to the first");
+  assert.equal(page.el("read-steer-count").text(), "1 of 5", "Previous group from the second heading did not go to the first");
   await page.el("read-next").click();
   await page.settle();
   await page.el("read-next").click();
   await page.settle();
-  assert.equal(page.el("read-steer-count").text(), "3 of 5", "the thin Next did not step one block");
+  assert.equal(page.el("read-steer-count").text(), "3 of 5", "the small Next did not step one chunk");
+  // Big Previous inside the FIRST group asks for nothing (never the current
+  // group's start, the `#627` rule as revised by `#2266` this replaces).
+  assert.equal(page.el("read-section-prev").disabled, true, "Previous group is offered inside the first group");
+  const inside = page.audioStreams.length;
   await page.el("read-section-prev").click();
   await page.settle();
-  assert.equal(page.el("read-steer-count").text(), "1 of 5", "Previous section inside a section did not go to its start");
-  // On the first section it starts it again, as Previous on the first block does.
-  await page.el("read-section-prev").click();
-  await page.settle();
-  assert.equal(page.el("read-steer-count").text(), "1 of 5");
-  assert.equal(blockOf(page.audioStreams.at(-1).url), "0", "Previous section on the first section did not start it again");
+  assert.equal(page.audioStreams.length, inside, "Previous group inside the first group asked for something");
+  assert.equal(page.el("read-steer-count").text(), "3 of 5", "Previous group inside the first group moved the read");
 });
 
-test("`#627 scrubber-thumb-arrows`: with no headings a section is a block whole, a list of items one section", async () => {
-  // The three-block fixture: a paragraph, then a list of two items. Its sections: the paragraph, the list.
+test("`#2624 vibe-talk-nested-chunk-navigator`: with no headings a group is a block whole, a list of items one group", async () => {
+  // The three-block fixture: a paragraph, then a list of two items. Its groups: the paragraph, the list.
   const { page, rows } = await blockedRead();
   await rows[0].dispatch("click", {});
   await page.settle();
   await page.el("read-section-next").click();
   await page.settle();
-  assert.equal(page.el("read-steer-count").text(), "2 of 3", "Next section did not go to the list");
-  assert.equal(page.el("read-section-next").disabled, true, "the list's second item was taken for a section of its own");
+  assert.equal(page.el("read-steer-count").text(), "2 of 3", "Next group did not go to the list");
+  assert.equal(page.el("read-section-next").disabled, true, "the list's second item was taken for a group of its own");
   await page.el("read-next").click();
   await page.settle();
   assert.equal(page.el("read-steer-count").text(), "3 of 3");
+  // Big Previous from inside the list: the previous group's first chunk,
+  // not the list's own start (the replaced `#627`/`#2266` landing).
   await page.el("read-section-prev").click();
   await page.settle();
-  assert.equal(page.el("read-steer-count").text(), "2 of 3", "Previous section inside the list did not go to the list's start");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3", "Previous group inside the list did not go to the paragraph");
 });
 
-test("`#627 scrubber-thumb-arrows`: a paragraph's pieces are one section, and the media keys still step one block", async () => {
-  // A long paragraph read in two pieces, then a paragraph: sections at 0 and 2.
+test("`#2624 vibe-talk-nested-chunk-navigator`: a paragraph's pieces are one group, and the media keys still step one chunk", async () => {
+  // A long paragraph read in two pieces, then a paragraph: groups at 0 and 2.
   const kinds = [{ kind: "paragraph", spoken: true, element: 0, piece: 0, pieces: 2 },
     { kind: "paragraph", spoken: true, element: 0, piece: 1, pieces: 2 }, { kind: "paragraph", spoken: true, element: 1 }];
   const { page, rows } = await blockedRead({ mediaSession: true, kinds,
@@ -1544,10 +1557,43 @@ test("`#627 scrubber-thumb-arrows`: a paragraph's pieces are one section, and th
   await page.settle();
   await page.el("read-section-next").click();
   await page.settle();
-  assert.equal(page.el("read-steer-count").text(), "3 of 3", "Next section stopped at a paragraph's second piece");
+  assert.equal(page.el("read-steer-count").text(), "3 of 3", "Next group stopped at a paragraph's second piece");
   page.mediaSession.handlers.previoustrack();
   await page.settle();
-  assert.equal(page.el("read-steer-count").text(), "2 of 3", "the media key's previous did not step one block");
+  assert.equal(page.el("read-steer-count").text(), "2 of 3", "the media key's previous did not step one chunk");
+  // Chunk 2 is the first group's second piece: big Previous is disabled there.
+  assert.equal(page.el("read-section-prev").disabled, true, "Previous group is offered inside the first group");
+  await page.el("read-next").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "3 of 3");
+  // Big Previous from the second group lands on chunk 1, the first chunk
+  // of the previous group.
+  await page.el("read-section-prev").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "1 of 3", "Previous group did not land on the first group's first chunk");
+});
+
+test("`#2624 vibe-talk-nested-chunk-navigator`: a one-group message disables both big arrows and the small ones still step", async () => {
+  // One paragraph in two pieces: two small chunks, one big group.
+  const kinds = [{ kind: "paragraph", spoken: true, element: 0, piece: 0, pieces: 2 },
+    { kind: "paragraph", spoken: true, element: 0, piece: 1, pieces: 2 }];
+  const { page, rows } = await blockedRead({ kinds,
+    html: "<p>The run finished. The budget landed.</p>\n",
+    content: "The run finished. The budget landed." });
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "1 of 2");
+  const wraps = page.el("read-timeline").descendants().filter((node) => node.className === "read-timeline-group");
+  assert.deepEqual(wraps.map((wrap) => wrap.children.length), [2], "a one-group read does not show one outlined group of two chunks");
+  assert.equal(page.el("read-section-prev").disabled, true, "Previous group is offered in a one-group read");
+  assert.equal(page.el("read-section-next").disabled, true, "Next group is offered in a one-group read");
+  const before = page.audioStreams.length;
+  await page.el("read-section-next").click();
+  await page.settle();
+  assert.equal(page.audioStreams.length, before, "Next group in a one-group read asked for something");
+  await page.el("read-next").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "2 of 2", "the small Next did not step within the one group");
 });
 
 test("THE MEDIA KEYS move the read: previoustrack, nexttrack, pause and play, kept by a silent element", async () => {
@@ -1820,7 +1866,7 @@ test("`#442 read-strip-order`: the strip reads its arrows and k of n in the mark
   // the lower bar. We don't need to redundantly have it. We can just have the next and previous".
   const strip = HTML_CODE.slice(HTML_CODE.indexOf('id="read-steer"'), HTML_CODE.indexOf('id="read-timeline"'));
   const ids = [...strip.matchAll(/\bid="(read-[\w-]+)"/g)].map((match) => match[1]);
-  // `#627 scrubber-thumb-arrows`: the fat Previous and Next section, the count, the thin Previous and Next block.
+  // `#627 scrubber-thumb-arrows`, renamed by `#2624`: the fat Previous and Next group, the count, the thin Previous and Next chunk.
   // `#819 voice-page-quoted-reply-and-draft-chip`: and Quote reply, a line of its own over the blocks.
   // `#821 voice-page-read-aloud-react`: React, at the right of the arrows' row, before it. `#828
   // voice-page-read-nav-center`: the row a box of its own, opening on the balance that holds the grip.
@@ -2715,8 +2761,12 @@ test("THE TIMELINE shows the read's longer blocks wider, marks where the read is
     { kind: "item", spoken: true, chars: 10 }, { kind: "item", spoken: true, chars: 20 }] });
   await rows[0].dispatch("click", {});
   await page.settle();
-  const line = () => page.el("read-timeline").children;
+  // `#2624`: chunks stand boxed inside their outlined groups (a paragraph
+  // alone, then the list's two items together); the line's chunks are its blocks.
+  const line = () => page.el("read-timeline").descendants().filter((node) => node.className === "read-timeline-block");
   assert.equal(line().length, 3, "the timeline does not show the read's three blocks");
+  assert.deepEqual(page.el("read-timeline").children.map((wrap) => wrap.children.length), [1, 2],
+    "the timeline does not nest the paragraph and the list in two groups");
   // `read-chunk-balance`: by the square root of how long each is (`readTimelineWeights`).
   assert.deepEqual(line().map((button) => button.getAttribute("style")),
     ["--block-weight: 5.477", "--block-weight: 3.162", "--block-weight: 4.472"], "the longer blocks are not drawn wider");

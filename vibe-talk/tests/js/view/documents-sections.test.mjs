@@ -206,3 +206,21 @@ test("scrubber: a document without headings is one Introduction over all its chu
   assert.equal(nav.chunks.length, 80, "every chunk stands in the row");
   assert.ok(nav.chunks.some((c) => c.current && c.block === 40));
 });
+
+test("scrubber: chunks nest in one group a section, tiling the document (`#2624`)", () => {
+  const { blocks, model: built } = model(bigDocument());
+  const nav = SECTIONS.buildScrubberNav(blocks, built, 40);
+  // One group per section with chunks, in section order, no chunk twice.
+  assert.deepEqual(nav.groups.map((g) => g.sectionIndex),
+    built.sections.map((s, i) => i).filter((i) => {
+      const range = SECTIONS.sectionChunkRange(built, i);
+      return range.end > range.start;
+    }), "groups are not the sections with chunks, in order");
+  const flat = nav.groups.flatMap((g) => g.chunks.map((c) => c.block));
+  assert.equal(new Set(flat).size, flat.length, "a chunk stands in two groups");
+  assert.deepEqual(flat, [...flat].sort((a, b) => a - b), "grouped chunks leave document order");
+  // The current section's flat row is its group's row, unchanged.
+  const current = nav.groups.find((g) => g.sectionIndex === nav.currentSection);
+  assert.deepEqual(nav.chunks.map((c) => c.block), current.chunks.map((c) => c.block),
+    "the current section's chunks differ inside and outside their group");
+});

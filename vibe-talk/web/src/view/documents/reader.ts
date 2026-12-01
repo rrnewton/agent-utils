@@ -955,21 +955,33 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       }
     }
     nav.appendChild(sectionsLine);
-    if (built.chunks.length > 0) {
+    // `#2624 vibe-talk-nested-chunk-navigator`: the chunk row nested —
+    // every section's chunks in document order, each small chunk boxed
+    // as before, one thin outline (`.doc-nav-group`) around each big
+    // group, replacing the current-section-only row of `#2266`.
+    if (built.groups.length > 0) {
       const chunksLine = document.createElement("div");
       chunksLine.className = "doc-nav-row doc-nav-chunks";
       chunksLine.setAttribute("role", "group");
-      chunksLine.setAttribute("aria-label", "Chunks of the current section");
-      for (const cell of built.chunks) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "doc-nav-chunk";
-        button.setAttribute("data-start", String(cell.block));
-        button.setAttribute("aria-label", cell.address !== "" ? `Read from ${cell.address}` : "Read from here");
-        if (button.style && typeof button.style.setProperty === "function") {
-          button.style.setProperty("flex-grow", String(Math.max(1, cell.weight)));
+      chunksLine.setAttribute("aria-label", "Chunks of the document, grouped by section");
+      for (const group of built.groups) {
+        const wrap = document.createElement("span");
+        wrap.className = "doc-nav-group";
+        wrap.setAttribute("role", "group");
+        const section = built.sections[group.sectionIndex];
+        wrap.setAttribute("aria-label", section ? `Section ${section.number} chunks` : "Chunks");
+        for (const cell of group.chunks) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "doc-nav-chunk";
+          button.setAttribute("data-start", String(cell.block));
+          button.setAttribute("aria-label", cell.address !== "" ? `Read from ${cell.address}` : "Read from here");
+          if (button.style && typeof button.style.setProperty === "function") {
+            button.style.setProperty("flex-grow", String(Math.max(1, cell.weight)));
+          }
+          wrap.appendChild(button);
         }
-        chunksLine.appendChild(button);
+        chunksLine.appendChild(wrap);
       }
       nav.appendChild(chunksLine);
     }
@@ -1005,7 +1017,9 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       });
     }
     const chunkButtons = nav.querySelectorAll(".doc-nav-chunk");
-    built.chunks.forEach((cell, at) => {
+    // `#2624`: chunk buttons stand in their group wraps, in the same
+    // document order as the nested model's flat cells.
+    built.groups.flatMap((group) => group.chunks).forEach((cell, at) => {
       const button = chunkButtons[at];
       if (button !== undefined) {
         mark(button, cell.current, cell.heard);
@@ -1013,7 +1027,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       }
     });
     for (const current of [currentSectionButton, currentChunkButton]) {
-      const row = current?.parentNode as HTMLElement | null | undefined;
+      // `#2624`: a chunk's parent is its group wrap; its row stands above it.
+      const row = current === undefined ? null : navRowOf(current);
       if (current !== undefined && row) scrollCellIntoRow(row, current as HTMLElement);
     }
     nav.querySelectorAll(".doc-nav-row").forEach((row) => updateRowClip(row as HTMLElement));
@@ -1039,7 +1054,9 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       return;
     }
     nav.hidden = false;
-    const key = `${readKey}|${built.currentSection}`;
+    // `#2624`: the chunk row holds every group, so the navigator is
+    // built once per document, not again at each section boundary.
+    const key = `${readKey}`;
     if (key !== navBuiltKey) {
       buildNavigatorDom(nav, built);
       navBuiltKey = key;

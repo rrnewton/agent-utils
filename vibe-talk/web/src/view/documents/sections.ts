@@ -295,12 +295,28 @@ export interface ScrubChunkCell {
   address: string;
 }
 
+/** One big group of the chunk row: one section's own chunks (`#2624`). */
+export interface ScrubChunkGroup {
+  /** Index into `SectionModel.sections`. */
+  sectionIndex: number;
+  /** The section's own chunks, in document order. */
+  chunks: ScrubChunkCell[];
+}
+
 /** The scrubber's two rows at one reading position. */
 export interface ScrubberNavModel {
   /** Row one: every section, flat in document order. */
   sections: ScrubSectionCell[];
   /** Row two: the current section's own chunks, every one present. */
   chunks: ScrubChunkCell[];
+  /**
+   * `#2624 vibe-talk-nested-chunk-navigator`: row two nested — every
+   * section's own chunks in document order, one group a section, so the
+   * row can draw a thin outline around each big group of small chunks.
+   * The deepest sections' ranges tile the document (a parent's own
+   * chunks end at its first subsection), so no chunk appears twice.
+   */
+  groups: ScrubChunkGroup[];
   /** Section holding the reading position, or -1 with no sections. */
   currentSection: number;
   /** Where the reading position sits: `3.2 ¶ 4`. */
@@ -351,15 +367,21 @@ export function buildScrubberNav(
   const chunkRange = currentSection >= 0
     ? sectionChunkRange(model, currentSection)
     : { start: 0, end: blocks.length };
+  const cellOf = (block: number): ScrubChunkCell => ({
+    block,
+    weight: Math.max(1, (blocks[block] as DocumentReadBlock).text.length),
+    current: block === currentBlock,
+    heard: block < currentBlock,
+    address: blockAddress(model, block),
+  });
   const chunks: ScrubChunkCell[] = [];
-  for (let block = chunkRange.start; block < chunkRange.end; block += 1) {
-    chunks.push({
-      block,
-      weight: Math.max(1, (blocks[block] as DocumentReadBlock).text.length),
-      current: block === currentBlock,
-      heard: block < currentBlock,
-      address: blockAddress(model, block),
-    });
-  }
-  return { sections, chunks, currentSection, address };
+  for (let block = chunkRange.start; block < chunkRange.end; block += 1) chunks.push(cellOf(block));
+  // `#2624`: every section's own chunks, grouped (see ScrubberNavModel).
+  const groups: ScrubChunkGroup[] = model.sections.map((_section, sectionIndex) => {
+    const range = sectionChunkRange(model, sectionIndex);
+    const cells: ScrubChunkCell[] = [];
+    for (let block = range.start; block < range.end; block += 1) cells.push(cellOf(block));
+    return { sectionIndex, chunks: cells };
+  }).filter((group) => group.chunks.length > 0);
+  return { sections, chunks, groups, currentSection, address };
 }
