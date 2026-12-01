@@ -5973,6 +5973,27 @@ fn load_tab_hygiene_state(
 /// first pass after it close those shells at once.
 const TAB_HYGIENE_CLOCK_MAX_AGE: f64 = 600.0;
 
+/// Take the tab-hygiene pass lock (`.tab-hygiene.lock`) without waiting: `None` when another
+/// pass holds it. The guard unlocks explicitly when dropped, before its file closes (#2594): a
+/// flock belongs to the open file description, so a lock released by close alone stays held
+/// until any child that another thread forked meanwhile execs, and the next pass, which never
+/// waits, would be skipped as if another pass held it.
+fn take_tab_hygiene_lock(registry: &Path) -> Result<Option<agent_queue::fsio::HeldLock>> {
+    let lock_path = registry.join(".tab-hygiene.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|error| fail(format!("cannot open the tab-hygiene lock: {error}")))?;
+    if lock.try_lock_exclusive().is_err() {
+        return Ok(None);
+    }
+    Ok(Some(agent_queue::fsio::HeldLock::unregistered(lock)))
+}
+
 /// Run one hygiene pass with the standalone persisted grace clocks and
 /// save them back (#1971): what `agentctl tabs --apply` and the run at
 /// the end of `restore` both do, so a scheduled timer pass and a boot
@@ -5997,22 +6018,13 @@ pub fn tabs_apply<A: ManagedApi + ?Sized>(
     host: &dyn Host,
     socket: Option<&Path>,
 ) -> Result<Value> {
-    let lock_path = registry.join(".tab-hygiene.lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|error| fail(format!("cannot open the tab-hygiene lock: {error}")))?;
-    if lock.try_lock_exclusive().is_err() {
+    let Some(_lock) = take_tab_hygiene_lock(registry)? else {
         return Ok(json!({
             "applied": false,
             "skipped": "another tab-hygiene pass holds the lock",
             "state": registry.join(TAB_HYGIENE_STATE_FILE),
         }));
-    }
+    };
     let (mut bare_since, mut tab_since, mut closed) = load_tab_hygiene_state(registry);
     // Drop stale clocks (#1971 cold review): another boot, or a
     // checked_at more than about two passes ago.
@@ -6865,6 +6877,110 @@ mod tests {
             assert_eq!(fact.foreground, "muse");
             assert_eq!(fact.cwd, "/work/slot");
         }
+    }
+
+    /// Lets a child parked between fork and exec go on to exec (and exit) when dropped, so a
+    /// failing assertion never leaves it holding a copy of the lock's description. It owns the
+    /// write end of the child's go pipe.
+    struct ReleaseParkedChild(std::os::fd::OwnedFd);
+
+    impl Drop for ReleaseParkedChild {
+        fn drop(&mut self) {
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: a plain write of one byte to a pipe this guard owns.
+            unsafe {
+                libc::write(self.0.as_raw_fd(), [1_u8].as_ptr().cast(), 1);
+            }
+        }
+    }
+
+    /// The pipe ends the spawning thread hands to the parked child, closed in this process once
+    /// the spawn returns, however it returns, so a failed spawn ends the parent's read at once.
+    struct ParkedChildEnds([libc::c_int; 2]);
+
+    impl Drop for ParkedChildEnds {
+        fn drop(&mut self) {
+            // SAFETY: closing descriptors only this guard closes.
+            unsafe {
+                for descriptor in self.0 {
+                    libc::close(descriptor);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_released_tab_hygiene_lock_is_free_at_once_while_a_forked_child_has_not_execd() {
+        // #2594 tab-hygiene-clocks-reset-flake: tabs_apply never waits for its lock, and a
+        // second pass right after the first found it busy while another thread's child sat
+        // between fork and exec holding a copy of the first pass's lock description. The child
+        // here parks in pre_exec on a pipe, so the window stays open with no clock.
+        use std::os::unix::process::CommandExt as _;
+        let directory = std::env::temp_dir().join(format!(
+            "agentctl-tab-hygiene-fork-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = directory.join("registry");
+        fs::create_dir_all(&registry).unwrap();
+        let held = take_tab_hygiene_lock(&registry)
+            .unwrap()
+            .expect("nothing else holds the tab-hygiene lock");
+        let mut ready = [0 as libc::c_int; 2];
+        let mut go = [0 as libc::c_int; 2];
+        // SAFETY: pipe(2) fills two descriptors this test owns.
+        unsafe {
+            assert_eq!(libc::pipe(ready.as_mut_ptr()), 0);
+            assert_eq!(libc::pipe(go.as_mut_ptr()), 0);
+        }
+        let (ready_read, ready_write, go_read, go_write) = (ready[0], ready[1], go[0], go[1]);
+        // SAFETY: each descriptor was just made by pipe(2) and is owned here alone.
+        let (ready_read, release) = unsafe {
+            use std::os::fd::FromRawFd as _;
+            (
+                std::os::fd::OwnedFd::from_raw_fd(ready_read),
+                ReleaseParkedChild(std::os::fd::OwnedFd::from_raw_fd(go_write)),
+            )
+        };
+        let spawner = std::thread::spawn(move || {
+            let _child_ends = ParkedChildEnds([ready_write, go_read]);
+            let mut command = Command::new("true");
+            // SAFETY: the closure makes only async-signal-safe calls (write and read on pipes)
+            // and allocates nothing.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::write(ready_write, [1_u8].as_ptr().cast(), 1);
+                    let mut byte = [0_u8; 1];
+                    libc::read(go_read, byte.as_mut_ptr().cast(), 1);
+                    Ok(())
+                });
+            }
+            command.status()
+        });
+        let mut byte = [0_u8; 1];
+        // SAFETY: a plain read of one byte from a pipe this test owns; a failed spawn closes
+        // the write end, so this returns 0 instead of blocking.
+        let readied = unsafe {
+            use std::os::fd::AsRawFd as _;
+            libc::read(ready_read.as_raw_fd(), byte.as_mut_ptr().cast(), 1)
+        };
+        assert_eq!(readied, 1, "the child reached pre_exec");
+        // The child now holds copies of every descriptor, the tab-hygiene lock's included.
+        drop(held);
+        let retaken = take_tab_hygiene_lock(&registry).unwrap();
+        let freed = retaken.is_some();
+        drop(retaken);
+        drop(release);
+        let status = spawner.join().unwrap().unwrap();
+        assert!(status.success(), "{status}");
+        fs::remove_dir_all(&directory).unwrap();
+        assert!(
+            freed,
+            "the released tab-hygiene lock stayed held by a child between fork and exec"
+        );
     }
 
     #[test]
