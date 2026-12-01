@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-list-fast: make agentctl list bounded and fast on large registries'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 created_at: 2026-11-29T20:36:00.000000000+00:00
@@ -65,3 +65,13 @@ gating tests.
 Reported 2026-11-29. The measurement must never read or run against another
 team's registry; only the local registry (read-only) and synthetic registries
 are in scope.
+
+Closed 2026-12-01: landed on main as 3b25be1dc (bounded parallel probes,
+15 s per-agent deadline with probe_timed_out / probe_late rows,
+`list --no-probe` record-only rows, one-pass children counts, resolve
+reuse; both editions). Gate on f9ffbe2ed was red only on two untouched
+vibe-talk browser steps; the solo rerun 1796132758159354801 passed both
+on the exact head and the landing carried the liaison's STEP-WAIVER
+lines for them. Python list rows carry profile_drift (from status)
+while Rust list rows never have; that predates this change. The watcher
+census (restore.rs) follow-up stays separate, as agreed.
