@@ -854,6 +854,7 @@ pub fn publish_tagged(
         thread_id,
         body,
         request_id,
+        metadata: None,
     });
     if let Some(reply) = reply.as_ref() {
         chat_runtime::validate_reply_submission(reply)?;

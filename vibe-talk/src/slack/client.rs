@@ -2291,6 +2291,22 @@ mod tests {
         );
     }
 
+    // #2629: a bridge reply carrying only `reply_to` (no operation key) reads
+    // back as a reply, stays inert for op matching, and classes as no
+    // transcript, exactly as an unmarked reply does.
+    #[test]
+    fn a_bridge_reply_to_only_metadata_reads_as_a_reply_and_classes_as_before() {
+        let value = serde_json::json!({"metadata": {
+            "event_type": OP_KEY_EVENT_TYPE,
+            "event_payload": {"reply_to": "1174109840998400100"}}});
+        assert_eq!(
+            reply_to_of(&value),
+            Some(MessageId("1174109840998400100".to_owned()))
+        );
+        assert_eq!(op_key_of(&value), None);
+        assert_eq!(crate::transcripts::class_of_metadata(&value), None);
+    }
+
     #[test]
     fn a_raw_post_marks_its_metadata_beside_key_and_parent_and_readers_ignore_it() {
         // `#1136 raw-message-bridge`. The marker is one more key inside the same

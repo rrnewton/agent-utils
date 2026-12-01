@@ -293,3 +293,24 @@ pub fn parse_source(source: &str) -> Option<(String, Option<String>)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // #2629 shared vectors: agentctl pins the same pairs in
+    // `chat_links::message_id_from_ts` tests naming this copy. A change to
+    // either formula must red the other's vectors, never drift silently.
+    #[test]
+    fn reply_to_vectors_match_agentctl() {
+        assert_eq!(
+            message_id_from_ts("1700000000.000100"),
+            Some(MessageId("1174109840998400100".to_owned()))
+        );
+        assert_eq!(
+            message_id_from_ts("1794772223.198289"),
+            Some(MessageId("1571613355846664481".to_owned()))
+        );
+        assert_eq!(message_id_from_ts("soon"), None);
+    }
+}

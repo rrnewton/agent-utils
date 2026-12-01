@@ -58,6 +58,7 @@ fn bridge_requests_round_trip_through_the_slack_helper() {
         thread_id: &thread,
         body: "[coordinator] done",
         request_id: "0b7e4f6a-1c2d-4e5f-8a9b-0c1d2e3f4a5b",
+        metadata: None,
     };
     let response = exchange(&config, &fake, &encode_send_request(&reply).unwrap());
     let message_id = decode_send_response(&response, &reply).expect("bridge accepts the receipt");
@@ -115,6 +116,7 @@ fn a_refusal_without_an_app_decodes_as_not_applied() {
         thread_id: &thread,
         body: "hello",
         request_id: "0b7e4f6a-1c2d-4e5f-8a9b-0c1d2e3f4a5b",
+        metadata: None,
     };
     let response = exchange(&config, &fake, &encode_send_request(&reply).unwrap());
     let failure = decode_send_response(&response, &reply).expect_err("refused");

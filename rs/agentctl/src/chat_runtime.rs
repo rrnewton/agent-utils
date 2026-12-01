@@ -4152,6 +4152,24 @@ impl ReplyRecord {
     }
 }
 
+/// The Slack `event_type` a reply's reply-to metadata is filed under
+/// (#2629 chat-reply-carries-reply-to): vibe-talk's own op-key type, whose
+/// `reply_to` reader the page arrow already uses. Replies carry no
+/// `agentctl_trace` metadata, so the two never collide on one message.
+pub const REPLY_TO_EVENT_TYPE: &str = "vibe_talk_op_key";
+
+/// Slack message metadata naming the message a reply answers (#2629), or
+/// `None` when the answered message's stored id names no Slack `ts` in its
+/// channel: the post then carries no metadata at all, exactly as before.
+#[must_use]
+pub fn reply_to_metadata(channel_id: &str, message_id: &str) -> Option<serde_json::Value> {
+    let reply_to = crate::chat_links::reply_to_message_id(channel_id, message_id)?;
+    Some(serde_json::json!({
+        "event_type": REPLY_TO_EVENT_TYPE,
+        "event_payload": {"reply_to": reply_to},
+    }))
+}
+
 /// One outbound provider request. `request_id` remains stable across uncertain retries.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplySubmission<'a> {
@@ -4163,6 +4181,9 @@ pub struct ReplySubmission<'a> {
     pub body: &'a str,
     /// Stable idempotency key retained across uncertain retries.
     pub request_id: &'a str,
+    /// Slack message metadata for this post alone (#2629), taking precedence
+    /// over the transport's standing post metadata; `None` for none.
+    pub metadata: Option<&'a serde_json::Value>,
 }
 
 /// Request/response transport kept separate from the inbound subscription trait.
@@ -4847,7 +4868,7 @@ impl ReplyTransport for CommandOutboundTransport {
         let request = encode_send_request_with_metadata(
             &submission,
             format,
-            self.post_metadata.as_ref(),
+            submission.metadata.or(self.post_metadata.as_ref()),
             self.long_markdown_route,
         )?;
         let response = self.exchange(&request)?;
@@ -4875,7 +4896,7 @@ impl ReplyTransport for CommandOutboundTransport {
         let request = encode_root_message_request_with_metadata(
             &root,
             format,
-            self.post_metadata.as_ref(),
+            submission.metadata.or(self.post_metadata.as_ref()),
             self.long_markdown_route,
         )?;
         let response = self.exchange(&request)?;
@@ -4927,6 +4948,7 @@ impl RootMessageTransport for CommandOutboundTransport {
                 thread_id,
                 body: submission.body,
                 request_id: submission.request_id,
+                metadata: None,
             },
         )
     }
@@ -8743,6 +8765,7 @@ impl BridgeState {
                                         thread_id: &message.thread_id,
                                         body: text,
                                         request_id: &operation_id,
+                                        metadata: None,
                                     };
                                     match transport.send(submission) {
                                         Ok(_) => receipt_posted = true,
@@ -15513,6 +15536,12 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             _ => linked_body,
         };
         let body_text = outbound_text(&self.config.agent_label, &linked_body);
+        // #2629: every reply post names the message it answers, where that
+        // message's stored id gives a Slack `ts`; never a reason to fail.
+        let reply_metadata = reply_to_metadata(
+            &request_snapshot.message.channel_id,
+            &request_snapshot.message.message_id,
+        );
         let mut fallback = reply.send_fallback_request_id.is_some();
         let mut active_request_id = reply
             .send_fallback_request_id
@@ -15524,6 +15553,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 thread_id: &request_snapshot.message.thread_id,
                 body: &body_text,
                 request_id: &active_request_id,
+                metadata: reply_metadata.as_ref(),
             };
             let sent = if fallback {
                 transport.send_top_level(submission)
@@ -16136,6 +16166,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 thread_id: &post.thread_id,
                 body: &post.body,
                 request_id: &post.operation_id,
+                metadata: None,
             };
             transport
                 .send(submission)
@@ -22549,6 +22580,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct FakeReplyTransport {
         submissions: Vec<(String, String, String, String)>,
+        metadatas: Vec<Option<String>>,
         fail_once: bool,
     }
 
@@ -22563,6 +22595,8 @@ pub(crate) mod tests {
                 submission.body.to_owned(),
                 submission.request_id.to_owned(),
             ));
+            self.metadatas
+                .push(submission.metadata.map(ToString::to_string));
             if std::mem::take(&mut self.fail_once) {
                 return Err(OutboundFailure {
                     code: "fixture_unknown".to_owned(),
@@ -22815,6 +22849,69 @@ pub(crate) mod tests {
         assert_eq!(
             status["requests"][0]["thread_permalink"],
             json!("https://acme.slack.com/archives/C0123ABCD/p1700000000000100")
+        );
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// #2629 chat-reply-carries-reply-to: a reply post names the message it
+    /// answers in `vibe_talk_op_key` metadata, encoded as vibe-talk keys the
+    /// row; a target with no Slack `ts` posts with no metadata at all.
+    #[test]
+    fn a_reply_post_carries_its_reply_to() {
+        let root = temporary("reply-to");
+        let mut configuration = config_without_reaction();
+        configuration.channel_ids = vec!["C0123ABCD".to_owned()];
+        let state = BridgeState::initialize(&root, configuration).expect("initialize state");
+        let message = InboundMessage::new(
+            ChannelId::new("C0123ABCD").expect("channel"),
+            MessageId::new("1700000000.000100").expect("message"),
+            ThreadId::new("1700000000.000100").expect("thread"),
+            SenderId::new("users/owner").expect("sender"),
+            "please look",
+            "2026-09-21T12:00:00Z",
+            false,
+        )
+        .expect("normalized message");
+        let batch = DeliveryBatch::new(
+            EventSequence::new(1).expect("sequence"),
+            ProviderCursor::new("cursor-1").expect("cursor"),
+            DeliveryId::new("delivery-1").expect("delivery"),
+            vec![CommittableEvent::message_created(message)],
+        )
+        .expect("delivery");
+        let key = state
+            .admit_batch(&batch)
+            .expect("admission")
+            .new_request_keys
+            .into_iter()
+            .next()
+            .expect("key");
+        let _prompt = state.prompt(&key, "").expect("prompt");
+        state
+            .set_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("mark delivered");
+        state.next_reply_route(&key).expect("route").expect("open");
+        state
+            .capture_replies(&key, "<CHAT_REPLY_001>\non it\n</CHAT_REPLY_001>")
+            .expect("capture reply");
+        let mut transport = FakeReplyTransport::default();
+        assert!(state
+            .publish_one(&key, &mut transport)
+            .expect("sent")
+            .is_some());
+        let metadata: Value =
+            serde_json::from_str(transport.metadatas[0].as_deref().expect("metadata"))
+                .expect("metadata JSON");
+        assert_eq!(metadata["event_type"], json!(REPLY_TO_EVENT_TYPE));
+        assert_eq!(
+            metadata["event_payload"]["reply_to"],
+            json!("1174109840998400100")
+        );
+        // No Slack `ts`, no metadata: the post is exactly as before.
+        assert_eq!(reply_to_metadata("C0123ABCD", "spaces/x/messages/y"), None);
+        assert_eq!(
+            reply_to_metadata("spaces/example", "spaces/example/messages/abc"),
+            None
         );
         fs::remove_dir_all(&root).expect("cleanup");
     }
@@ -42171,6 +42268,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             thread_id: "spaces/example/threads/one",
             body: "hello",
             request_id: "123e4567-e89b-42d3-a456-426614174000",
+            metadata: None,
         };
         let root = RootMessageSubmission {
             channel_id: "spaces/example",
@@ -42221,6 +42319,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             thread_id: "spaces/example/threads/one",
             body: "hello",
             request_id: "123e4567-e89b-42d3-a456-426614174000",
+            metadata: None,
         };
         // The default keeps the v1 wire shape exactly; converted names itself.
         let plain: Value =
@@ -42269,6 +42368,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             thread_id: "spaces/example/threads/one",
             body: "hello",
             request_id: "123e4567-e89b-42d3-a456-426614174000",
+            metadata: None,
         };
         let encoded = encode_send_request(&send).expect("encode send");
         assert!(encoded.ends_with(b"\n"));
@@ -42418,6 +42518,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             thread_id: "spaces/example/threads/one",
             body: "hello",
             request_id: "123e4567-e89b-42d3-a456-426614174000",
+            metadata: None,
         };
         let failure = br#"{"version":1,"id":"123e4567-e89b-42d3-a456-426614174000","action":"send","ok":false,"error":{"code":"quota","detail":"try later","outcome":"not_applied","retryable":true}}"#;
         assert_eq!(
@@ -42466,6 +42567,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
                     thread_id: "spaces/example/threads/one",
                     body: "hello",
                     request_id: "123e4567-e89b-42d3-a456-426614174000",
+                    metadata: None,
                 })
                 .expect("send through helper"),
             "spaces/example/messages/reply"
@@ -42535,6 +42637,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
                 thread_id: "spaces/example/threads/one",
                 body: "hello",
                 request_id: "123e4567-e89b-42d3-a456-426614174000",
+                metadata: None,
             })
             .expect("send");
         let sent = records();
@@ -42600,6 +42703,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
                         thread_id: "spaces/example/threads/one",
                         body: "hello",
                         request_id: "123e4567-e89b-42d3-a456-426614174000",
+                        metadata: None,
                     })
                     .expect("execute sealed generation image"),
                 "spaces/example/messages/pinned"

@@ -3049,6 +3049,12 @@ struct ChatPublish {
     /// and AGENTCTL_SLACK_FORMAT for this publish only (Slack helper only)
     #[arg(long, value_name = "FORMAT", value_parser = slack_format_value)]
     slack_format: Option<crate::chat_runtime::SlackFormat>,
+    /// Message this post answers, as the bridge stores it (<channel>/messages/<ts> or a
+    /// bare Slack ts): the post carries reply-to metadata naming it (#2629), as a
+    /// `chat reply` post names its request's message. Refused when it names no Slack
+    /// message of --channel-id (Slack helper only)
+    #[arg(long, value_name = "MESSAGE_ID", allow_hyphen_values = true)]
+    reply_to: Option<String>,
     /// Post even when the text is a near-duplicate of a recent post in the same channel
     /// and thread (without it, a match of 99% or more from the last 30 minutes is refused)
     #[arg(long)]
@@ -8271,6 +8277,20 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 None => None,
             };
             let body = value.read_message().map_err(Failure::Usage)?;
+            let metadata = match &value.reply_to {
+                Some(target) => Some(
+                    crate::chat_runtime::reply_to_metadata(&value.channel_id, target).ok_or_else(
+                        || {
+                            Failure::Usage(
+                                "chat publish --reply-to must name a Slack message of \
+                                 --channel-id, as <channel>/messages/<ts> or a bare ts"
+                                    .to_owned(),
+                            )
+                        },
+                    )?,
+                ),
+                None => None,
+            };
             let result = crate::chat_service::publish_checked(
                 &value.state.dir(&registry),
                 &value.channel_id,
@@ -8278,7 +8298,7 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 &value.request_id,
                 &body,
                 value.slack_format,
-                None,
+                metadata,
                 value.allow_duplicates,
             )
             .map_err(Failure::Chat)?;

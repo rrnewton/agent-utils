@@ -100,6 +100,39 @@ pub fn bare_ts(id: &str, conversation: &str) -> Option<String> {
     })
 }
 
+/// Encode a Slack `ts` as the snowflake-shaped message id vibe-talk keys
+/// that row by (#2629 chat-reply-carries-reply-to): `((ms - 1420070400000)
+/// << 22) | (micros % 1000)`. Mirrors vibe-talk's
+/// `slack::ids::message_id_from_ts`; the two must agree, and each side pins
+/// the shared vectors in its tests naming the other, so a change to one
+/// formula reds the other's vectors. `None` for a malformed `ts` or an
+/// instant before 2015-01-01, which the encoding cannot hold.
+#[must_use]
+pub fn message_id_from_ts(ts: &str) -> Option<String> {
+    let canonical = canonical_ts(ts)?;
+    let (secs, frac) = canonical.split_once('.')?;
+    let secs: i64 = secs.parse().ok()?;
+    let micros_frac: i64 = frac.parse().ok()?;
+    let micros = secs.checked_mul(1_000_000)?.checked_add(micros_frac)?;
+    let ms = micros.div_euclid(1000);
+    let low = micros.rem_euclid(1000);
+    let since = ms.checked_sub(1_420_070_400_000)?;
+    if !(0..(1_i64 << 42)).contains(&since) {
+        return None;
+    }
+    Some((((since as u64) << 22) | (low as u64)).to_string())
+}
+
+/// The `reply_to` value a reply to the stored message `message_id` in
+/// `channel_id` carries (#2629): the bare `ts` the stored id names
+/// ([`bare_ts`]), encoded as vibe-talk keys the row ([`message_id_from_ts`]).
+/// `None` when the stored id names no Slack `ts` in that channel: the reply
+/// then carries no reply-to at all, never a value that matches no row.
+#[must_use]
+pub fn reply_to_message_id(channel_id: &str, message_id: &str) -> Option<String> {
+    message_id_from_ts(&bare_ts(message_id, channel_id)?)
+}
+
 /// The permalink segment a `ts` names: its ten second digits and six
 /// microsecond digits, or `None` for any other shape — nothing Slack resolves.
 fn permalink_segment(ts: &str) -> Option<String> {
@@ -790,6 +823,41 @@ mod tests {
         assert_eq!(bare_ts("C0CC755QYSK/threads/soon", conversation), None);
         assert_eq!(bare_ts("threads/1794772223.198289", conversation), None);
         assert_eq!(bare_ts("", conversation), None);
+    }
+
+    // #2629 shared vectors: vibe-talk pins the same pairs in
+    // `slack::ids::message_id_from_ts` tests naming this copy. A change to
+    // either formula must red the other's vectors, never drift silently.
+    #[test]
+    fn reply_to_id_matches_vibe_talk_row_keys() {
+        assert_eq!(
+            message_id_from_ts("1700000000.000100").as_deref(),
+            Some("1174109840998400100")
+        );
+        assert_eq!(
+            message_id_from_ts("1794772223.198289").as_deref(),
+            Some("1571613355846664481")
+        );
+        assert_eq!(message_id_from_ts("soon"), None);
+        assert_eq!(message_id_from_ts("1400000000.000000"), None);
+        // Stored qualified and bare shapes name the same row; another
+        // conversation's id names none.
+        assert_eq!(
+            reply_to_message_id("C0CC755QYSK", "C0CC755QYSK/messages/1794772223.198289").as_deref(),
+            Some("1571613355846664481")
+        );
+        assert_eq!(
+            reply_to_message_id("C0CC755QYSK", "1794772223.198289").as_deref(),
+            Some("1571613355846664481")
+        );
+        assert_eq!(
+            reply_to_message_id("C0CC755QYSK", "C999999999/messages/1794772223.198289"),
+            None
+        );
+        assert_eq!(
+            reply_to_message_id("C0CC755QYSK", "spaces/x/messages/y"),
+            None
+        );
     }
 
     #[test]

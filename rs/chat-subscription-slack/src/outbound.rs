@@ -1801,6 +1801,27 @@ fn send(
 mod tests {
     use super::*;
 
+    // #2629: a reply-to post's metadata passes; oversize and wrong shapes refuse.
+    #[test]
+    fn reply_to_metadata_is_accepted_within_the_cap() {
+        let value = serde_json::json!({
+            "event_type": "vibe_talk_op_key",
+            "event_payload": {"reply_to": "1571613355846664481"}
+        });
+        let compact = validate_metadata(&value).expect("reply-to metadata");
+        assert!(compact.len() <= MAX_METADATA_BYTES, "{compact}");
+        let oversize = serde_json::json!({
+            "event_type": "vibe_talk_op_key",
+            "event_payload": {"reply_to": "x".repeat(MAX_METADATA_BYTES)}
+        });
+        assert!(validate_metadata(&oversize).is_err());
+        let wrong_type = serde_json::json!({
+            "event_type": "Vibe Talk",
+            "event_payload": {"reply_to": "1"}
+        });
+        assert!(validate_metadata(&wrong_type).is_err());
+    }
+
     #[test]
     fn converted_chunks_route_long_bodies_to_markdown_only_when_switched_on() {
         // #1712: ~6.5 KB of Markdown whose converted form exceeds 4,000.
