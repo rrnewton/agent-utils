@@ -557,7 +557,7 @@
 }
 .doc-nav-row {
   display: flex;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
   margin-bottom: 3px;
   overflow-x: auto;
@@ -634,7 +634,7 @@
   /* Grow to share spare width, never shrink below the chunks inside:
      a squeezed wrap would stand over its own chunks and take their taps. */
   flex: 1 0 auto;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
   padding: 2px;
   border: 1px solid color-mix(in srgb, var(--muted) 60%, transparent);

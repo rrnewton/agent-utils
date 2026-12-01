@@ -239,7 +239,7 @@
 .read-timeline-group {
   display: flex;
   flex: 1 1 0;
-  gap: 0.2rem;
+  gap: 4px;
   min-width: 0;
   padding: 2px;
   border: 1px solid color-mix(in srgb, var(--muted) 60%, transparent);
