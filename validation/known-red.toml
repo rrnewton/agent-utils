@@ -15,12 +15,21 @@
 #                 re.search (multiline) against the last 64 KiB of the
 #                 failed step's log; none may match the empty string;
 #   tests         (optional) the failing tests this form covers, names or
-#                 fnmatch globs: when the log names failing tests, every
-#                 one must be covered, and without `tests` at most one may
-#                 fail, so a new failure beside a known one is never known;
+#                 fnmatch globs (none matching every test name; [ ] is a
+#                 character class, so write [[] for a literal bracket): every
+#                 failing test the log names must be covered, without
+#                 `tests` exactly one may fail, and a log naming no failing
+#                 test, or showing a failure no test accounts for (a panic
+#                 on another thread, a traceback, a summary counting more),
+#                 is never covered;
+#   no_tests      (optional) true for a step that reports no tests (a
+#                 browser walk): no failing test may be named, and at most
+#                 one failure is shown;
 #                 or, for a CPU-time form, instead of `signature`:
 #   cpu_timeout   true: matched only in the run journal, when the step ran
-#                 out of CPU time and the journal's culprit test matches
+#                 out of CPU time, the journal's culprit test matches
+#                 `culprit` whole, at most one test was in flight (or every
+#                 one matches), and the log shows no other failure;
 #   culprit       a regular expression for that test (text in the log can
 #                 never stand in for the journal);
 #   main_control  how the failure was shown on main: a main-tip gate row
@@ -30,8 +39,9 @@
 #                 stops matching the day after it, and an expired entry
 #                 that still names a failure is reported for renewal.
 # A list with any entry missing one of these, or with an expression that
-# does not compile or matches the empty string, labels nothing and is
-# reported in the gate log.
+# does not compile or matches a trivial text (the empty string, one
+# character, a word boundary), labels nothing and is reported in the gate
+# log.
 #
 # No entry has main-control evidence as of 2026-12-01. The seventeen
 # entries listed before then were dropped on that date; why each was

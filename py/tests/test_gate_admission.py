@@ -3122,9 +3122,11 @@ def _known_red_file(tmp_path: Path, body: str) -> Path:
 
 
 def _known_red_entry(step: str, issue: str = "#1", expires: str = "2026-12-10",
-                     signature: str = "the known form", **extra: str) -> str:
+                     signature: str = "the known form", no_tests: bool = True, **extra: str) -> str:
+    """One entry; `no_tests` (the default here) for a step whose log names no tests."""
     lines = [f'step = "{step}"', f'issue = "{issue}"', f'expires = "{expires}"',
              f"signature = '{signature}'", 'main_control = "main-tip gate row 1"']
+    lines += ["no_tests = true"] if no_tests else []
     lines += [f'{key} = "{value}"' for key, value in extra.items()]
     return "[[known-red]]\n" + "\n".join(lines) + "\n"
 
@@ -3207,36 +3209,110 @@ def _cpu_entry(step: str, issue: str, culprit: str) -> str:
             f"cpu_timeout = true\nculprit = '{culprit}'\nmain_control = \"main-tip gate row 1\"\n")
 
 
-def _journal(logs: Path, step: str, cpu_timed_out: str, culprit: str = "") -> None:
-    (logs / "journal.jsonl").write_text("[1, 2]\n" + json.dumps({
-        "event": "step_end", "step": step, "ok": False, "cpu_timed_out": cpu_timed_out,
-        "cpu_limit_s": "1200", "culprit_test": culprit}) + "\n")
+def _journal(logs: Path, step: str, cpu_timed_out: str, culprit: str = "",
+             in_flight: tuple[str, ...] = ()) -> None:
+    """The run journal: a non-object line, the step's cpu_timeout boundary event (when it
+    timed out) and its step_end."""
+    lines = ["[1, 2]"]
+    if cpu_timed_out == "true":
+        lines.append(json.dumps({
+            "event": "cpu_timeout", "step": step, "culprit_test": culprit,
+            "in_flight_count": str(len(in_flight)),
+            "in_flight_tests": ",".join(f"{name}@12.5s" for name in in_flight)}))
+    lines.append(json.dumps({"event": "step_end", "step": step, "ok": False,
+                             "cpu_timed_out": cpu_timed_out, "cpu_limit_s": "1200",
+                             "culprit_test": culprit}))
+    (logs / "journal.jsonl").write_text("\n".join(lines) + "\n")
 
 
 def test_known_red_cpu_timeout_form_is_matched_only_in_the_run_journal(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
     """#2536: a CPU-timeout form is matched in the run journal: the step ran out of CPU time
-    AND the journal's culprit test is the expected one. Text in the log cannot forge it, and
-    a different culprit (a test that now hangs) is a new form. A non-object journal line is
-    skipped."""
+    AND the boundary event's culprit test is the expected one, matched whole. Text in the log
+    cannot forge it, and a different culprit (a test that now hangs) is a new form. A
+    non-object journal line is skipped."""
     gate = _gate_module()
+    slow = "sandbox_exec::tests::slow_case"
     monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(
-        tmp_path, _cpu_entry("w.debug", "#2065", r"^sandbox_exec::tests::slow_case$"))))
+        tmp_path, _cpu_entry("w.debug", "#2065", r"sandbox_exec::tests::slow_case"))))
     logs = _step_logs(tmp_path, {"w.debug": "running 812 tests\nCPU-TIMEOUT >1200s cpu\n"})
     _journal(logs, "w.debug", "false")
     assert gate.known_red_decide({"w.debug"}, log_dir=logs).match["w.debug"]["verdict"] \
         == "new-signature"
-    _journal(logs, "w.debug", "true", "sandbox_exec::tests::slow_case")
+    _journal(logs, "w.debug", "true", slow, (slow,))
     assert gate.known_red_decide({"w.debug"}, log_dir=logs).match["w.debug"] \
         == {"verdict": "matched", "issue": "#2065"}
-    _journal(logs, "w.debug", "true", "image_status::tests::new_hang")
+    _journal(logs, "w.debug", "true", "image_status::tests::new_hang", ("image_status::tests::new_hang",))
     assert gate.known_red_decide({"w.debug"}, log_dir=logs).known == []
     _journal(logs, "w.debug", "true", "")
     assert gate.known_red_decide({"w.debug"}, log_dir=logs).known == []
-    # The log is not needed: the journal decides.
-    _journal(logs, "w.debug", "true", "sandbox_exec::tests::slow_case")
-    (logs / "w.debug.log").unlink()
+
+
+def test_known_red_cpu_timeout_form_checks_the_log_and_the_tests_in_flight(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
+    """#2536 second follow-up: a CPU-timeout match needs the log readable and free of other
+    failures (a test that failed before the known hang), at most one test in flight unless
+    every one in flight matches the culprit (dagrun's culprit is a guess when several run),
+    and the culprit matched WHOLE."""
+    gate = _gate_module()
+    slow = "sandbox_exec::tests::slow_case"
+    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(
+        tmp_path, _cpu_entry("w.debug", "#2065", r"sandbox_exec::tests::slow_case(_[0-9])?"))))
+    logs = _step_logs(tmp_path, {"w.debug": "test image_status::new ... FAILED\nrunning\n"})
+    _journal(logs, "w.debug", "true", slow, (slow,))
+    verdict = gate.known_red_decide({"w.debug"}, log_dir=logs)
+    assert verdict.known == [] and "image_status::new" in verdict.match["w.debug"]["line"]
+    logs = _step_logs(tmp_path, {"w.debug": "running 812 tests\n"})
+    _journal(logs, "w.debug", "true", slow, (slow, "other::busy"))
+    verdict = gate.known_red_decide({"w.debug"}, log_dir=logs)
+    assert verdict.known == [] and "other::busy" in verdict.match["w.debug"]["line"]
+    _journal(logs, "w.debug", "true", slow, (slow, slow + "_2"))
     assert gate.known_red_decide({"w.debug"}, log_dir=logs).known == ["w.debug"]
+    _journal(logs, "w.debug", "true", "x::" + slow, ("x::" + slow,))
+    assert gate.known_red_decide({"w.debug"}, log_dir=logs).known == []
+    (logs / "w.debug.log").unlink()
+    _journal(logs, "w.debug", "true", slow, (slow,))
+    assert gate.known_red_decide({"w.debug"}, log_dir=logs).known == []
+
+
+def test_known_red_never_covers_a_log_without_a_recognised_failing_test(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
+    """#2536 second follow-up: a form that reports tests needs a recognised failing test; a log
+    where none is named (an aborted binary, a runner the parser does not know) is never
+    covered. Unrecognised failure markers and summary counts count as other failures, and
+    every runner's failing-test lines are read (node --test TAP and spec, unittest, pytest
+    ERROR, ids and doctest names with spaces)."""
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(tmp_path, (
+        _known_red_entry("t.step", "#1", signature="the known form", no_tests=False)
+        + 'tests = ["known::flaky", "src/lib.rs - f (line 3)", "tests/x.py::test_y*"]\n'
+        + _known_red_entry("w.walk", "#2", signature="the known form")))))
+
+    def decide(step: str, text: str) -> dict[str, str]:
+        verdict: dict[str, str] = gate.known_red_decide(
+            {step}, log_dir=_step_logs(tmp_path, {step: text})).match[step]
+        return verdict
+
+    covered = "test known::flaky ... FAILED\nthe known form\n"
+    assert decide("t.step", covered) == {"verdict": "matched", "issue": "#1"}
+    assert decide("t.step", "the known form\nerror: process didn't exit successfully\n")["verdict"] \
+        == "new-signature"
+    for extra in ("not ok 3 - timeline renders\n", "✖ timeline renders (12.3ms)\n",
+                  "FAIL: test_renders (pkg.TestTimeline)\n", "ERROR tests/y.py::test_z\n",
+                  "thread 'main' panicked at src/x.rs:1:2:\n",
+                  "Traceback (most recent call last):\n",
+                  "test result: FAILED. 10 passed; 3 failed; 0 ignored\n"):
+        assert decide("t.step", covered + extra)["verdict"] == "new-signature", extra
+    assert decide("t.step", "test src/lib.rs - f (line 3) ... FAILED\nthe known form\n")["verdict"] \
+        == "matched"
+    assert decide("t.step", "the known form\nFAILED tests/x.py::test_y[a b] - AssertionError\n"
+                  )["verdict"] == "matched"
+    # A walk (no_tests): one failure is covered; a named failing test or a second one is not.
+    assert decide("w.walk", "Traceback (most recent call last):\nAssertionError: the known form\n") \
+        == {"verdict": "matched", "issue": "#2"}
+    assert decide("w.walk", "Traceback (most recent call last):\nthe known form\n"
+                  "Traceback (most recent call last):\n")["verdict"] == "new-signature"
+    assert decide("w.walk", "the known form\ntest a::b ... FAILED\n")["verdict"] == "new-signature"
 
 
 def test_known_red_signature_does_not_cover_other_failing_tests(
@@ -3247,8 +3323,8 @@ def test_known_red_signature_does_not_cover_other_failing_tests(
     gate = _gate_module()
     monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(tmp_path, "".join([
         _known_red_entry("r.libtest", "#1", signature="the collision was not observed",
-                         ) + 'tests = ["resource_caps_shared::*collide*"]\n',
-        _known_red_entry("r.bare", "#2", signature="a dead monitor must be audible"),
+                         no_tests=False) + 'tests = ["resource_caps_shared::*collide*"]\n',
+        _known_red_entry("r.bare", "#2", signature="a dead monitor must be audible", no_tests=False),
     ]))))
     one = ("test resource_caps_shared::two_processes_collide ... FAILED\n"
            "the collision was not observed and handled\n"
@@ -3260,7 +3336,7 @@ def test_known_red_signature_does_not_cover_other_failing_tests(
     verdict = gate.known_red_decide({"r.libtest"}, log_dir=logs)
     assert verdict.known == []
     assert verdict.match["r.libtest"]["verdict"] == "new-signature"
-    assert "other tests failed too: sched::new_regression" in verdict.match["r.libtest"]["line"]
+    assert "failures it does not cover: sched::new_regression" in verdict.match["r.libtest"]["line"]
     # Without `tests`: one failing test is fine, two are not (nextest and pytest summaries).
     logs = _step_logs(tmp_path, {"r.bare": "        FAIL [   0.1s] sched::dead_monitor\n"
                                            "a dead monitor must be audible exactly once\n"})
@@ -3291,15 +3367,25 @@ def test_known_red_reads_the_step_log_under_dagruns_file_name(
     ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = []\nmain_control = "row 1"\n',
      "signature"),
     ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = ".*"\nmain_control = "row 1"\n',
-     "matches the empty string"),
+     "matches ''"),
     ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = ["real form", "x|"]\n'
-     'main_control = "row 1"\n', "matches the empty string"),
+     'main_control = "row 1"\n', "matches ''"),
     ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\ncpu_timeout = true\nmain_control = "row 1"\n',
      "needs culprit"),
     ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\ncpu_timeout = true\nculprit = "t"\n'
      'signature = "x"\nmain_control = "row 1"\n', "not by a signature"),
     ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\ncpu_timeout = true\nculprit = "^"\n'
-     'main_control = "row 1"\n', "matches the empty string"),
+     'main_control = "row 1"\n', "matches"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = "."\nmain_control = "row 1"\n',
+     "almost any text"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = \'\\b\'\nmain_control = "row 1"\n',
+     "almost any text"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\ncpu_timeout = true\nculprit = \'\\w\'\n'
+     'main_control = "row 1"\n', "almost any text"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = "x y z"\ntests = ["*"]\n'
+     'main_control = "row 1"\n', "matches any test name"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = "x y z"\ntests = ["**"]\n'
+     'main_control = "row 1"\n', "matches any test name"),
 ])
 def test_known_red_list_with_an_incomplete_entry_labels_nothing(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None,
@@ -3333,7 +3419,8 @@ def test_known_red_list_accepts_a_list_of_signatures(
     gate = _gate_module()
     monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(tmp_path, (
         '[[known-red]]\nstep = "s"\nissue = "#5"\nexpires = "2026-12-15"\n'
-        'main_control = "solo main run, log kept"\nsignature = ["first form", "second form"]\n'))))
+        'main_control = "solo main run, log kept"\nsignature = ["first form", "second form"]\n'
+        'no_tests = true\n'))))
     logs = _step_logs(tmp_path, {"s": "... second form ...\n"})
     assert gate.known_red_decide({"s"}, log_dir=logs).known == ["s"]
 

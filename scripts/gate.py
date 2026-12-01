@@ -1874,21 +1874,32 @@ def _known_red_patterns(entry: dict[str, object], key: str, what: str) -> list[r
             pattern = re.compile(one, re.MULTILINE)
         except re.error as exc:
             raise ValueError(f"its {key} {one!r} is not a regular expression: {exc}") from exc
-        if pattern.search("") is not None:
-            raise ValueError(f"its {key} {one!r} matches the empty string, so any text would match")
+        probe = next((text for text in _TOO_BROAD_PROBES if pattern.search(text) is not None), None)
+        if probe is not None:
+            raise ValueError(f"its {key} {one!r} matches {probe!r}, so almost any text would match")
         patterns.append(pattern)
     return patterns
+
+
+# Short texts that no real failure form matches: an expression that matches one of them (the empty
+# string, any character, a word boundary, a digit) would match nearly any log or test name.
+_TOO_BROAD_PROBES = ("", "a", " ", "x1", "\n", "_")
+# Test names of every shape a step reports: a `tests` glob that matches all of them covers any test.
+_TEST_NAME_PROBES = ("a", "x::y", "tests/x.py::test_y", "some test name", "mod.Case.test_1 (pkg.mod)",
+                     "src/lib.rs - f (line 3)")
 
 
 @dataclasses.dataclass(frozen=True)
 class _KnownRedForm:
     """One loaded known-red entry: either a log form (`signatures`, and the
-    failing tests it covers in `tests`) or a CPU-timeout form (`culprit`,
-    matched against the run journal)."""
+    failing tests it covers in `tests`, or `no_tests` for a step that reports
+    no tests) or a CPU-timeout form (`culprit`, matched against the run
+    journal)."""
     entry: dict[str, object]
     signatures: list[re.Pattern[str]]
     culprit: list[re.Pattern[str]]
     tests: list[str]
+    no_tests: bool
 
 
 def _known_red_form(entry: dict[str, object]) -> _KnownRedForm:
@@ -1898,14 +1909,23 @@ def _known_red_form(entry: dict[str, object]) -> _KnownRedForm:
     tests = entry.get("tests", [])
     if not isinstance(tests, list) or not all(isinstance(one, str) and one for one in tests):
         raise ValueError("tests must be a list of test names or fnmatch globs")
+    broad = [one for one in tests
+             if all(fnmatch.fnmatchcase(name, one) for name in _TEST_NAME_PROBES)]
+    if broad:
+        raise ValueError(f"its tests glob {broad[0]!r} matches any test name")
+    no_tests = entry.get("no_tests", False)
+    if not isinstance(no_tests, bool):
+        raise ValueError("no_tests must be true or false")
+    if no_tests and tests:
+        raise ValueError("an entry with no_tests names no tests")
     if cpu:
-        if "signature" in entry:
+        if "signature" in entry or no_tests:
             raise ValueError("a cpu_timeout entry is matched in the run journal, not by a signature")
         culprit = _known_red_patterns(entry, "culprit", "matched against the test the run "
                                       "journal names as running when the step ran out of CPU time")
-        return _KnownRedForm(entry, [], culprit, tests)
+        return _KnownRedForm(entry, [], culprit, tests, False)
     signatures = _known_red_patterns(entry, "signature", "matched against the failed step's log tail")
-    return _KnownRedForm(entry, signatures, [], tests)
+    return _KnownRedForm(entry, signatures, [], tests, no_tests)
 
 
 def known_red_entries() -> tuple[list[dict[str, object]], str | None]:
@@ -1979,21 +1999,23 @@ def _step_failure_text(log_dir: Path | None, step: str) -> str | None:
         return None
 
 
-def _step_end_event(log_dir: Path | None, step: str) -> dict[str, object] | None:
-    """The run journal's last step_end event for `step`, or None."""
+def _step_end_event(log_dir: Path | None, step: str,
+                    kind: str = "step_end") -> dict[str, object] | None:
+    """The run journal's last `kind` event (step_end, cpu_timeout) for
+    `step`, or None."""
     if log_dir is None:
         return None
     found: dict[str, object] | None = None
     try:
         with open(log_dir / "journal.jsonl", encoding="utf-8", errors="replace") as journal:
             for line in journal:
-                if '"step_end"' not in line:
+                if f'"{kind}"' not in line:
                     continue
                 try:
                     event = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(event, dict) and event.get("event") == "step_end" \
+                if isinstance(event, dict) and event.get("event") == kind \
                         and event.get("step") == step:
                     found = event
     except OSError:
@@ -2001,25 +2023,73 @@ def _step_end_event(log_dir: Path | None, step: str) -> dict[str, object] | None
     return found
 
 
-# The failing tests a step log names: libtest's "test X ... FAILED" and its closing "failures:" list,
-# nextest's "FAIL [time] X", and pytest's short summary "FAILED X".
+# The failing tests a step log names, by runner: libtest's "test X ... FAILED" (doctest names have
+# spaces), nextest's "FAIL [t] X", pytest's short summary "FAILED X" and "ERROR X" (ids may have
+# spaces; the message follows " - "), node --test's TAP "not ok N - X" and spec "✖ X", and
+# unittest's "FAIL: X" and "ERROR: X".
 _FAILING_TEST_LINES = (
-    re.compile(r"^test (\S+) \.\.\. FAILED\b", re.MULTILINE),
+    re.compile(r"^test (.+?) \.\.\. FAILED\b", re.MULTILINE),
     re.compile(r"^\s*FAIL \[[^\]]*\]\s+(\S.*?)\s*$", re.MULTILINE),
-    re.compile(r"^FAILED (\S+?)(?: - .*)?$", re.MULTILINE),
+    re.compile(r"^(?:FAILED|ERROR) (.+?)(?: - .*)?$", re.MULTILINE),
+    re.compile(r"^\s*not ok \d+ - (.+?)\s*$", re.MULTILINE),
+    re.compile(r"^\s*\u2716 (.+?)(?: \([0-9.]+m?s\))?\s*$", re.MULTILINE),
+    re.compile(r"^(?:FAIL|ERROR): (.+?)\s*$", re.MULTILINE),
 )
+# Summary lines that count failures, so failures cut off above the tail still count.
+_FAILURE_COUNTS = (
+    re.compile(r"^test result: FAILED\. \d+ passed; (\d+) failed", re.MULTILINE),
+    re.compile(r"^=+ .*?\b(\d+) failed\b", re.MULTILINE),
+    re.compile(r"^(?:# fail|\u2139 fail) (\d+)\s*$", re.MULTILINE),
+)
+_PANIC = re.compile(r"^thread '([^']+)'(?: \(\d+\))? panicked at", re.MULTILINE)
 
 
-def _failing_tests(text: str) -> set[str]:
-    failing = {match.group(1) for pattern in _FAILING_TEST_LINES for match in pattern.finditer(text)}
+@dataclasses.dataclass(frozen=True)
+class _Failures:
+    """What a log tail shows failing: the tests it names, and the failures it
+    does not attribute to a named test (a panic on another thread, a Python
+    traceback, a summary count above the tests named)."""
+    named: set[str]
+    unattributed: list[str]
+
+
+def _failures(text: str) -> _Failures:
+    named = {match.group(1) for pattern in _FAILING_TEST_LINES for match in pattern.finditer(text)}
     lines = text.splitlines()
     for at, line in enumerate(lines):
         if line == "failures:":
             for listed in lines[at + 1:]:
-                if not listed.startswith("    ") or not listed.strip() or " " in listed.strip():
+                if not listed.startswith("    ") or not listed.strip():
                     break
-                failing.add(listed.strip())
-    return failing
+                named.add(listed.strip())
+    other = [f"a panic on thread {thread}" for thread in _PANIC.findall(text) if thread not in named]
+    other += ["a Python traceback"] * text.count("Traceback (most recent call last):")
+    counted = max((int(n) for pattern in _FAILURE_COUNTS for n in pattern.findall(text)), default=0)
+    if counted > len(named):
+        other.append(f"a summary counting {counted} failed where {len(named)} are named")
+    return _Failures(named, other)
+
+
+def _other_failures(form: _KnownRedForm, text: str) -> list[str]:
+    """The failures in `text` that `form` does not cover; empty when the log
+    shows exactly the form's failure. A form covers the failing tests its
+    `tests` name (without `tests`, a single failing test); a `no_tests` form
+    covers no named test and at most one unattributed failure. A form that
+    reports tests needs at least one named failing test: a log where none is
+    recognised (a runner this parser does not know, an aborted binary) is
+    never covered."""
+    found = _failures(text)
+    if form.no_tests:
+        return (sorted(found.named) + found.unattributed[1:]) if found.named \
+            else found.unattributed[1:]
+    if not found.named:
+        return ["no failing test is recognised in the log"] + found.unattributed
+    if form.tests:
+        other = sorted(t for t in found.named
+                       if not any(fnmatch.fnmatchcase(t, one) for one in form.tests))
+    else:
+        other = sorted(found.named) if len(found.named) > 1 else []
+    return other + found.unattributed
 
 
 def _failure_line(text: str) -> str:
@@ -2031,38 +2101,55 @@ def _failure_line(text: str) -> str:
     return lines[-1][:300] if lines else ""
 
 
+def _in_flight_names(event: dict[str, object]) -> list[str]:
+    raw = str(event.get("in_flight_tests") or "")
+    return re.findall(r"(.+?)@[0-9]+(?:\.[0-9]+)?s(?:,|$)", raw)
+
+
 def _known_red_hit(
     live: list[_KnownRedForm], text: str | None, end: dict[str, object] | None,
+    boundary: dict[str, object] | None = None,
 ) -> tuple[_KnownRedForm | None, str]:
     """The first of a step's live entries whose form the failure shows, and,
-    when none does, why a signature that matched was not enough.
+    when none does, why a form that matched was not enough.
 
-    A CPU-timeout form matches only the run journal: the step's step_end
-    says cpu_timed_out and names a culprit test the entry expects; text in
-    the log can never stand in for it. A log form matches when one of its
-    signatures matches the log tail AND the tail names no failing test the
-    form does not cover: every failing test must match the entry's `tests`,
-    or, without `tests`, at most one test may fail, so a known flake beside
-    a new failure in the same step is not known-red."""
+    A CPU-timeout form matches the run journal: the step's step_end says
+    cpu_timed_out; its cpu_timeout event names a culprit test the entry's
+    `culprit` matches whole, and at most one test was in flight then (or
+    every one in flight matches `culprit`), since dagrun's culprit is a guess
+    when several tests run at once; and the log shows no other failure, so a
+    test that failed before the hang is not excused. Text in the log never
+    stands in for the journal. A log form matches when one of its signatures
+    matches the log tail and the tail shows no failure the form does not
+    cover (`_other_failures`)."""
     why = ""
     for form in live:
         if form.culprit:
-            if end is None or str(end.get("cpu_timed_out")).lower() != "true":
+            if end is None or str(end.get("cpu_timed_out")).lower() != "true" or boundary is None:
                 continue
-            culprit = str(end.get("culprit_test") or "")
-            if culprit and any(p.search(culprit) for p in form.culprit):
-                return form, ""
-            continue
+            culprit = str(boundary.get("culprit_test") or "")
+            if not culprit or not any(p.fullmatch(culprit) for p in form.culprit):
+                continue
+            in_flight = _in_flight_names(boundary)
+            if int(str(boundary.get("in_flight_count") or 0)) > 1 and not all(
+                    any(p.fullmatch(name) for p in form.culprit) for name in in_flight):
+                why = f"its culprit matched, but other tests were in flight: {', '.join(in_flight)[:250]}"
+                continue
+            if text is None:
+                why = "its culprit matched, but the log cannot be read to rule out other failures"
+                continue
+            found = _failures(text)
+            other = sorted(found.named) + found.unattributed
+            if other:
+                why = f"its culprit matched, but the log shows other failures: {', '.join(other)[:250]}"
+                continue
+            return form, ""
         if text is None or not any(p.search(text) for p in form.signatures):
             continue
-        failing = _failing_tests(text)
-        if form.tests:
-            other = sorted(t for t in failing
-                           if not any(fnmatch.fnmatchcase(t, one) for one in form.tests))
-        else:
-            other = sorted(failing) if len(failing) > 1 else []
+        other = _other_failures(form, text)
         if other:
-            why = f"its signature matched, but other tests failed too: {', '.join(other)[:250]}"
+            why = f"its signature matched, but the log shows failures it does not cover: " \
+                  f"{', '.join(other)[:250]}"
             continue
         return form, ""
     return None, why
@@ -2106,7 +2193,8 @@ def known_red_decide(
             continue
         text = _step_failure_text(log_dir, step)
         end = _step_end_event(log_dir, step)
-        hit, why = _known_red_hit(live, text, end)
+        boundary = _step_end_event(log_dir, step, "cpu_timeout")
+        hit, why = _known_red_hit(live, text, end, boundary)
         if hit is not None:
             match[step] = {"verdict": "matched", "issue": str(hit.entry["issue"])}
             known.append(step)
