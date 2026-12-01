@@ -22,9 +22,10 @@
 #                 test, or showing a failure no test accounts for (a panic
 #                 on another thread, a traceback, a summary counting more),
 #                 is never covered;
-#   no_tests      (optional) true for a step that reports no tests (a
-#                 browser walk): no failing test may be named, and at most
-#                 one failure is shown;
+#   no_tests      (optional) true only for a browser walk or screenshots
+#                 step (a name ending -browser, or vibe-talk.shots.*): the
+#                 log must show no test boundaries and exactly one walk
+#                 failure (an unreached state or a traceback);
 #                 or, for a CPU-time form, instead of `signature`:
 #   cpu_timeout   true: matched only in the run journal, when the step ran
 #                 out of CPU time, the journal's culprit test matches
@@ -41,7 +42,11 @@
 # A list with any entry missing one of these, or with an expression that
 # does not compile or matches a trivial text (the empty string, one
 # character, a word boundary), labels nothing and is reported in the gate
-# log.
+# log. So does a form too broad to name one failure: a signature without
+# 12 literal characters, a culprit or tests glob without 8, a signature
+# that matches the failures of more than one step in gate.py's corpus of
+# real failures, or a culprit or glob that matches more than one test
+# there.
 #
 # No entry has main-control evidence as of 2026-12-01. The seventeen
 # entries listed before then were dropped on that date; why each was
