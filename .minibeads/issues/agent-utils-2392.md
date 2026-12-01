@@ -9,7 +9,7 @@ labels:
 - validate
 - reclamation
 created_at: 2026-11-27T11:58:00-05:00
-updated_at: 2026-11-30T20:52:00-05:00
+updated_at: 2026-11-30T21:20:00-05:00
 ---
 
 # Description
@@ -81,7 +81,7 @@ Dependency: the consumer's `--slice` reland (outer bounds) must launch validatio
 Related: #2376 (named census causes, parked), #1883, #2379, #2380.
 
 [opus 5] cl-census, 2026-11-30 (#2392 cold review on the rebased slice, ab8219823..66c17d24 and its follow-ups): the design text above still describes the namespace pass, which was dropped (slice 8); it is rewritten at the Resolution. Changes since, all on the unit-proof slice:
-- No removal route runs `git worktree prune` any more (F2 on every route): the file-by-file validate route retires exactly this checkout's registrations in every registering repository (the admin directory whose gitdir names its fenced or recorded path, moved out of `.git/worktrees/` and deleted after re-checking the path). The subvolume route and recovery keep and report (D3); branches stay branch-pending (C10, #2406).
+- No removal route runs `git worktree prune` any more (F2 on every route): the file-by-file validate route retires exactly this checkout's registrations in every registering repository (the admin directory whose gitdir names its fenced or recorded path, moved out of `.git/worktrees/` and deleted after re-checking the path). The subvolume route and recovery first kept and reported (D3); that is superseded by the lead's reversal below (exact retirement there too). Branches stay branch-pending (C10, #2406).
 - The slot-state home is retired by identity on every route (F1 on the default route): checks and an identity-checked rename under the locks, a descriptor-relative deletion on one mount after them.
 - Recover refuses `checkout-not-proven-deleted` while the slot's storage (a worktrees-image bind record, a per-slot image) may hide a missing checkout.
 - The kill step refuses `slice-has-child-slices` (new result name) when the slot's slice nests other slices.
@@ -100,3 +100,13 @@ Related: #2376 (named census causes, parked), #1883, #2379, #2380.
   - all of (3): it needs a new privileged read (`btrfs subvolume list -d`, or `btrfs subvolume sync` with a backstop), and naming what pins it needs the namespace scan that slice 8 dropped.
 - The user guide's worktrees-image `binds` bullet says a namespace that starts later "does not inherit a copy". That is wrong for a namespace cloned while the bind exists: it gets a copy at clone time, and a later unmount in the host does not reach a private copy. #2392 leaves that sentence alone; #2619 corrects it with the probe's outcome.
 - Correction to the slot-state home line above: "every route" means every route that deletes the home (the ordinary remove tail and `reclaim-orphan-state`). The unit-proof teardown keeps the home and reports `state-home-kept`.
+
+[opus 5] cl-census, 2026-11-30 (round-3 cold review of 66c17d24..76e7d2d3; fixed forward on new commits):
+- SHOULD1: with a worktrees image, a missing validate checkout is proven deleted only when the image is mounted here (read live) and the slot's subvolume is absent from it (`<image>/<slot>` in the bind layout; the slot's paths inside the image in the direct layout, through its validate bind). Before, the direct layout (no bind record) after a failed image mount, and the bind layout's window where a remover drops the record before its delete, counted as proven: the own lock was dropped, the registration retired, and the subvolume orphaned.
+- SHOULD2: exact retirement keeps the inspected admin directory open through the move. The moved entry must be that very directory, and its `gitdir` and `locked` are read again from it; on any mismatch it is moved back. If its name was taken again, it is parked as `<moved>.kept` in `wrkslots-retired-worktrees/`, which wrkslots reports and never deletes. The delete refuses unless it opens that same directory.
+- SHOULD3: an OS error in the retirement after a proven delete (making the retired directory, a lstat other than ENOENT, opening the common directory) keeps the registration and is named; it no longer escapes as a raw OSError.
+- NITs fixed: private submodule admin counts as retired with its registration only when every own-repository admin naming the checkout was removed; the state-home mount check also compares the canonical control path (defence in depth: `_load_config` already canonicalises it).
+- NITs noted, not changed: (a) the private-submodule sizing and "retired with it" lines come only from the unit-proof recovery. The delete-first route skips private submodules silently once the own admin is removed, and census-mode recovery retires without the complete-inventory condition. (b) A child slice created between the kill step's child-slice check and its `cgroup.kill` write is killed with the slot's slice; the refusal's "nothing was killed" covers only slices present at the check.
+- Follow-ups from the MUST3 starved runs (each de-timed test, old and new, in its own user scope with `systemd-run --user --scope -p CPUQuota=N%`). Both are in the slice's supervise code and its tests, unchanged by round 3, and appear only far beyond a hot host:
+  - At 1% CPU, `test_b6_the_command_returns_within_its_bound_when_the_kill_step_hangs_unkillably` fails before its kill step in both versions. The seal phase's supervised mountinfo read (`_seal_validate_batch_targets` -> `_assert_proc_consistent` -> `read_self_mountinfo`) went past its own bound, and its helper was abandoned (scope tainted). The next read then raised `supervise.Tainted` out of `main`: an uncaught exception, not a named refusal. Nothing had been deleted. Follow-up: turn a `SupervisedFailure` that escapes the seal phase into a named refusal, with a test.
+  - At 3% and 1% CPU, `test_b6_an_unkillable_child_is_abandoned_by_pid_and_start_and_taints_the_scope` fails in both versions at `helper.start == _start_ticks(helper.pid)`. The starved child did not report its identity within the test's 0.3 s timeout, so the record carries `start=0`, the documented "never reported" value (treated as alive). That is a timing assumption in the test. Follow-up (test-only): let the child report before the deadline starts, or assert the start only when it was reported.

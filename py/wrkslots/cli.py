@@ -57960,8 +57960,12 @@ def _quarantine_slot_state_home(config: Config, slot_type: str, slot: str) -> st
             os.lstat(slot, dir_fd=type_fd)
         except FileNotFoundError:
             return None
+        # The mount table names canonical paths; config.control already is one
+        # after _load_config, and the descriptor chain above refused any
+        # symlink below it, so both spellings are checked (round-3 NIT).
+        homes = {home, Path(os.path.realpath(config.control)) / "slot-state" / slot_type / slot}
         for entry in slotimage.mount_table():
-            if entry.mount_point == home or home in entry.mount_point.parents:
+            if any(entry.mount_point == form or form in entry.mount_point.parents for form in homes):
                 raise Refusal(f"{entry.mount_point} is a mount point at or beneath {home}")
         home_fd = _open_dir_on_mount(type_fd, slot, base, home)
         fds.append(home_fd)
@@ -73291,9 +73295,10 @@ def _validate_subvolume_delete_first(
             [row for row in retired_rows if row[2] == "removed"], slot=record.slot
         )
         registration_removed += sum(1 for row in retired_rows if row[2] == "removed")
-        own_admin_removed = any(
-            row[2] == "removed" and Path(row[0]) == Path(repository) for row in retired_rows
-        )
+        # Every own-repository admin naming this checkout must be gone: one kept
+        # (locked, say) still holds its private submodule admin (round-3 NIT).
+        own_rows = [row for row in retired_rows if Path(row[0]) == Path(repository)]
+        own_admin_removed = bool(own_rows) and all(row[2] == "removed" for row in own_rows)
         for registering in dict.fromkeys(
             [repository, *registration_repositories[checkout.name]]
         ):
