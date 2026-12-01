@@ -10,7 +10,7 @@ labels:
 - flake-triage
 - hot-host
 created_at: 2026-11-28T21:47:00-05:00
-updated_at: 2026-12-01T07:50:00-05:00
+updated_at: 2026-12-01T12:03:00-05:00
 ---
 
 # Description
@@ -49,3 +49,5 @@ updated_at: 2026-12-01T07:50:00-05:00
 Filed by `cl-rule346` at the lead coordinator's request (2026-11-28; number pre-assigned), from the nightly main-tip gate on 0dbaf822. Issue only, no code. Related: #2175 (browser-load family), #2535 (scene 82, a different signature), #2531 (the still-list wait pattern), #2279 (the label long-press feature these states show).
 
 2026-12-01 (cl-flaketriage): taken under #2655. Kept reds fail about 2 s after the previous capture with "Element is not attached to the DOM" (a race, not a timeout). One was on a main-tip gate (0dbaf8220, state 153). From reading the code (inference): the scene calls scroll_into_view_if_needed once on the last row, with no retry, and a re-render right after load detaches it. Next: the instrumented focused walks, then a locator that re-resolves and retries.
+
+2026-12-01 (cl-flaketriage): cause found and fixed. A fresh page draws the row 152 labelled twice: from the first timeline read, then again when the labels list that read's moved `labels_revision` asks for (`GET .../message-labels`, `app/postfactolabels.ts` noteRead and applyList) lands. The scenes settled on "rows and no loading line", which holds while that read is out, so the scroll and press could hold a node the page then replaced. Evidence: with a Playwright route holding the labels read (no timer), the old settle passed with it out and releasing it replaced the row, in 3 of 3 runs; with the fix the settle did not resolve while the read was held and resolved only after the row was replaced, then 153 and 154 were captured, 3 of 3. The fix: a shared settle in `vibe-talk/tests/browser_waits.py` (channel reads counted until their body arrives, settled at two task boundaries, the hang backstop the only clock), and a press that finds, scrolls and presses the row in one evaluation and presses again only when the pressed row left the page. Focused walks with the fix: three walks at once 30 of 30 (load1 136 to 150), the phone walk alone 10 of 10 (load1 126 to 138); none of these runs reached the load1 >= 237 bar of the acceptance criteria.

@@ -82,6 +82,75 @@ def click_when_clear(page: Page, selector: str, *, seconds: float = HANG_BACKSTO
             page.wait_for_timeout(int(_POLL_S * 1000))
 
 
+# --- the channel reads a page has out (`#2540 screenshots-label-longpress-detached`) ----------------------------------
+
+CHANNEL_READS_JS = r"""(() => {
+  if (window.__channelReadsOpen) return;
+  const reads = {open: 0, log: [], waiters: []};
+  Object.defineProperty(window, '__channelReadsOpen', {value: reads});
+  const watched = /^\/api\/v1\/channels\/[^/]+\/([a-z-]+)$/;
+  const send = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+    let url = null;
+    try { url = new URL(String((input && input.url) || input), location.href); } catch (error) { url = null; }
+    const found = url && method === 'GET' && watched.exec(url.pathname);
+    if (!found || found[1] === 'stream') return send(input, init);
+    reads.open += 1;
+    reads.log.push(found[1]);
+    if (reads.log.length > 32) reads.log.shift();
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      reads.open -= 1;
+      for (const wake of reads.waiters.splice(0)) wake();
+    };
+    return send(input, init).then((response) => {
+      response.clone().arrayBuffer().then(finish, finish);
+      return response;
+    }, (error) => { finish(); throw error; });
+  };
+})();"""
+"""An init script (add it to the page or context BEFORE the page loads; installing it twice is harmless) that counts
+the channel reads the page has out: every GET of `/api/v1/channels/<id>/<route>` except the live stream, the timeline
+and the labels list (`message-labels`) included. A read counts as open until its BODY has arrived, not just its
+headers: the page draws a read's rows only after the body, and only then starts the reads that draw follows, such as
+the labels list a moved `labels_revision` asks for. `window.__channelReadsOpen` is `{open, log}`."""
+
+CHANNEL_READS_SETTLED_JS = """(backstopMs) => new Promise((resolve, reject) => {
+  const reads = window.__channelReadsOpen;
+  if (!reads) { reject(new Error('the channel-read counter is not installed (CHANNEL_READS_JS)')); return; }
+  const backstop = setTimeout(() => reject(new Error(
+    'channel reads still out after the hang backstop: ' + reads.open + ' open; last routes '
+    + reads.log.slice(-6).join(', '))), backstopMs);
+  const channel = new MessageChannel();
+  let quiet = 0;
+  const step = () => {
+    if (reads.open > 0) { quiet = 0; reads.waiters.push(step); return; }
+    quiet += 1;
+    if (quiet >= 2) { clearTimeout(backstop); resolve(true); return; }
+    channel.port2.postMessage(0);
+  };
+  channel.port1.onmessage = step;
+  step();
+})"""
+"""Resolves once no counted read is out at two task boundaries in a row (MessageChannel tasks, never a timer), so a
+read that leads the page straight on to another is seen; while reads are out it sleeps until one finishes instead of
+spinning. The only clock is the hang backstop, passed in milliseconds."""
+
+
+def wait_channel_reads_settled(page: Page, what: str, *, seconds: float = HANG_BACKSTOP_MS / 1000) -> None:
+    """Wait until the page has no channel read out (`CHANNEL_READS_JS` must be installed before the page loaded). A walk
+    that acts on a row while a read is still landing acts on a node the read may replace (`#2540`: the labels list,
+    read after the first timeline read, redrew the row the long press held). Failing, it names `what` and the reads
+    still out, at the hang backstop."""
+    try:
+        page.evaluate(CHANNEL_READS_SETTLED_JS, int(seconds * 1000))
+    except Exception as error:  # noqa: BLE001 - name the wait, whatever stopped it
+        raise AssertionError(f"waiting for {what}: {str(error).splitlines()[0]}") from None
+
+
 # --- a walk's setup: open, sign in, first rows (`#2569 walk-boot-signin-stall`) ---------------------------------------
 
 SCREEN_STATE_JS = """() => ({ ready: document.readyState,

@@ -119,6 +119,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 if TYPE_CHECKING:
+    from types import ModuleType
+
     from playwright.sync_api import Browser, Page, Playwright, Route
 
 EXIT_OK = 0
@@ -557,6 +559,26 @@ KEYBOARD_PX = 336
 # names its wait from it (#2655), since Playwright's TimeoutError says only how long it waited.
 _LAST_WAIT: dict[int, str] = {}
 
+_BROWSER_WAITS: dict[str, object] = {}
+
+
+def _browser_waits() -> "ModuleType":
+    """`vibe-talk/tests/browser_waits.py`, the browser walks' shared hot-host waits, loaded by path so this
+    script and the walks wait on one helper (`#2540`: the channel-read settle the label scenes need is the
+    one the walks need too)."""
+    module = _BROWSER_WAITS.get("module")
+    if module is None:
+        import importlib.util
+
+        path = Path(__file__).resolve().parent.parent / "tests" / "browser_waits.py"
+        spec = importlib.util.spec_from_file_location("browser_waits", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load the shared browser waits from {path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _BROWSER_WAITS["module"] = module
+    return cast("ModuleType", module)
+
 
 def _patient_waits(page: Page) -> None:
     """Stretch every explicit `wait_for_function` deadline on `page` by `WAIT_PATIENCE`, and
@@ -579,7 +601,9 @@ def _patient_waits(page: Page) -> None:
 
 # What a failed scene's page looked like (#2655): the reading list's scroll metrics and rows, the
 # jump chip, the selected thread, the loading indicator and the read mode, so a red names the state
-# the walk was in, not only the line it failed on.
+# the walk was in, not only the line it failed on. `#2540` adds the channel reads still out (the
+# counter `Driver.load` installs) and the freshness pill's words, which say "refreshing…" while a
+# read is on the wire behind rows already drawn.
 _FAILURE_STATE_JS = """() => {
   const list = document.getElementById('discord-log');
   let scroller = list;
@@ -601,6 +625,10 @@ _FAILURE_STATE_JS = """() => {
     loading: loading ? shown(loading) : false,
     read_mode: document.body.dataset.readMode ?? document.body.className,
     url: location.search,
+    reads_open: window.__channelReadsOpen ? window.__channelReadsOpen.open : null,
+    reads_last: window.__channelReadsOpen ? window.__channelReadsOpen.log.slice(-6) : null,
+    freshness: (document.getElementById('channel-freshness') || {}).textContent ?? null,
+    refreshing: /refreshing/.test((document.getElementById('channel-freshness') || {}).textContent || ''),
   };
 }"""
 
@@ -1307,6 +1335,9 @@ class Driver:
                 + json.dumps(placement)
                 + "); } catch (e) {}\n"
             )
+        # `#2540`: count the channel reads the page has out, so a scene can wait for the reads its
+        # load started to land (`browser_waits.wait_channel_reads_settled`) before it acts on a row.
+        script += "\n" + str(_browser_waits().CHANNEL_READS_JS) + "\n"
         self.page.add_init_script(script)
         self.page.goto(f"{self.base_url}/", wait_until="load")
 
@@ -7321,34 +7352,66 @@ def _act_label_added(driver: Driver) -> None:
     driver.page.wait_for_function("() => !window.__visible('label-picker')", timeout=10_000)
 
 
+# `#2540 screenshots-label-longpress-detached`. The row the long press holds is the one 152 labelled,
+# and a fresh page draws it twice: from the first timeline read, then again when the labels list that
+# read's moved `labels_revision` asks for lands. A press that resolved the row before that second draw
+# held a node the page then replaced ("Element is not attached to the DOM"). So the walk waits for the
+# channel's reads to land, then finds, scrolls and presses the row in ONE evaluation, holding no node
+# across a round trip, and marks the row it pressed: a sheet that opens on that row is the press
+# landing; that row gone from the page is a redraw under the press, and only then is it pressed again.
+_LABEL_PRESS_JS = (
+    "(() => { const row = document.querySelector('" + LABEL_ROW + "'); "
+    "const body = row && row.querySelector('.body'); if (!body) return false; "
+    "if (row.scrollIntoViewIfNeeded) row.scrollIntoViewIfNeeded(true); else row.scrollIntoView({block: 'center'}); "
+    "const r = body.getBoundingClientRect(); window.__labelPressed = row; "
+    # A finger, not a mouse: the page's hold answers touch pointers only (gestures.ts).
+    "body.dispatchEvent(new PointerEvent('pointerdown', {pointerType: 'touch', pointerId: 7, "
+    "isPrimary: true, bubbles: true, clientX: r.left + r.width / 2, clientY: r.top + 6})); return true; })()"
+)
+_LABEL_LIFT_JS = (
+    "(() => { const row = window.__labelPressed; if (!row || !document.contains(row)) return false; "
+    "row.querySelector('.body').dispatchEvent(new PointerEvent('pointerup', {pointerType: 'touch', "
+    "pointerId: 7, isPrimary: true, bubbles: true})); return true; })()"
+)
+
+
+def _label_press_outcome(driver: Driver, part: str) -> str:
+    """Wait until the pressed row shows `part` ("sheet" or "label") or has left the page ("replaced")."""
+    selector = ".msg-details" if part == "sheet" else ".msg-details-label"
+    handle = driver.page.wait_for_function(
+        "() => { const row = window.__labelPressed; if (!row || !document.contains(row)) return 'replaced'; "
+        f"return row.querySelector('{selector}') ? 'shown' : false; }}",
+        timeout=10_000,
+    )
+    return str(handle.json_value())
+
+
+def _label_longpress(driver: Driver, scene: str) -> None:
+    """The long press on the labelled row, from a load, its sheet open with Label… in it (`#2540`)."""
+    _glossary_channel(driver)
+    for _attempt in range(5):
+        _browser_waits().wait_channel_reads_settled(
+            driver.page, f"{scene}: the channel's reads, the labels list included, to land")
+        if not driver.js(_LABEL_PRESS_JS):
+            raise AssertionError(f"{scene}: the labelled row is not on the page")
+        if _label_press_outcome(driver, "sheet") == "replaced":
+            continue
+        if not driver.js(_LABEL_LIFT_JS) or _label_press_outcome(driver, "label") == "replaced":
+            continue
+        return
+    # A plain error, so the walk's failure report (the wait, the page's state, the reads still out)
+    # goes with it (`walk_profile`).
+    raise AssertionError(f"{scene}: the page redrew the labelled row under the long press five times")
+
+
 def _act_label_longpress_sheet(driver: Driver) -> None:
     """`#2279`: the phone's long press opens the details sheet, Label… beside the bookmark."""
-    _glossary_channel(driver)
-    row = driver.page.locator(LABEL_ROW)
-    row.scroll_into_view_if_needed()
-    # A finger, not a mouse: the page's hold answers touch pointers only (gestures.ts).
-    driver.js(
-        "(() => { const body = document.querySelector('" + LABEL_ROW + " .body'); "
-        "const r = body.getBoundingClientRect(); "
-        "body.dispatchEvent(new PointerEvent('pointerdown', {pointerType: 'touch', pointerId: 7, "
-        "isPrimary: true, bubbles: true, clientX: r.left + r.width / 2, clientY: r.top + 6})); })()"
-    )
-    driver.page.wait_for_function(
-        "() => !!document.querySelector('" + LABEL_ROW + " .msg-details')", timeout=10_000
-    )
-    driver.js(
-        "(() => { const body = document.querySelector('" + LABEL_ROW + " .body'); "
-        "body.dispatchEvent(new PointerEvent('pointerup', {pointerType: 'touch', pointerId: 7, "
-        "isPrimary: true, bubbles: true})); })()"
-    )
-    driver.page.wait_for_function(
-        "() => !!document.querySelector('" + LABEL_ROW + " .msg-details-label')", timeout=10_000
-    )
+    _label_longpress(driver, "153-label-longpress-sheet")
 
 
 def _act_label_longpress_picker(driver: Driver) -> None:
     """`#2279`: Label… in the long-press sheet opens the same picker."""
-    _act_label_longpress_sheet(driver)
+    _label_longpress(driver, "154-label-longpress-picker")
     driver.page.locator(LABEL_ROW + " .msg-details-label").click()
     driver.page.wait_for_function("() => window.__visible('label-picker')", timeout=10_000)
 
@@ -13751,6 +13814,7 @@ def check_stub_controls() -> list[str]:
 
 SELF_TEST_CHECKS = (
     "a scene that fails names its last wait, the page's state and a failure screenshot (#2655)",
+    "the label long press settles the channel's reads before every press and presses again only on a redraw (#2540)",
     "the PNG decoder reconstructs all five row filters correctly",
     "the pop-out's dim check fails a control drawn bright, dimmed twice or moved, and passes one dimmed once",
     "the pill-over-the-pop-out check fails a pill drawn over the pop-out or not reaching it, and passes one under",
@@ -13859,6 +13923,66 @@ def check_failure_report_controls(tmp: Path) -> list[str]:
     return problems
 
 
+def check_label_longpress_controls() -> list[str]:
+    """The label long press waits for the channel's reads before EVERY press, presses again only when
+    the page replaced the pressed row, and fails by name when it never stops replacing it (#2540)."""
+    problems: list[str] = []
+
+    class FakeHandle:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def json_value(self) -> str:
+            return self.value
+
+    class FakePage:
+        def __init__(self, outcomes: list[str]) -> None:
+            self.outcomes = outcomes
+            self.calls: list[str] = []
+
+        def evaluate(self, script: str, arg: object = None) -> object:
+            self.calls.append("settle")
+            return True
+
+        def wait_for_function(self, expression: str, *, arg: object = None, timeout: float | None = None,
+                              polling: object = None) -> FakeHandle:
+            self.calls.append("wait")
+            return FakeHandle(self.outcomes.pop(0) if self.outcomes else "shown")
+
+    class FakeDriver:
+        def __init__(self, outcomes: list[str]) -> None:
+            self.page = FakePage(outcomes)
+
+        def js(self, expression: str) -> object:
+            self.page.calls.append("press" if expression == _LABEL_PRESS_JS else "lift")
+            return True
+
+    # driver.js evaluates its argument as an EXPRESSION: a bare arrow function would be returned,
+    # never called, and the press would silently not happen.
+    for name, script in (("press", _LABEL_PRESS_JS), ("lift", _LABEL_LIFT_JS)):
+        if not (script.startswith("(() => {") and script.endswith("})()")):
+            problems.append(f"the {name} helper is not an expression that runs: {script[:40]}...")
+    global _glossary_channel
+    loaded = _glossary_channel
+    _glossary_channel = lambda driver: None  # noqa: E731 - the load is not the subject here
+    try:
+        once = FakeDriver(["replaced", "shown", "shown"])
+        _label_longpress(cast(Driver, once), "153-control")
+        if once.page.calls != ["settle", "press", "wait", "settle", "press", "wait", "lift", "wait"]:
+            problems.append(f"a press redrawn once is not settled and pressed again: {once.page.calls}")
+        never = FakeDriver(["replaced"] * 5)
+        try:
+            _label_longpress(cast(Driver, never), "153-control")
+            problems.append("a row redrawn under every press was not reported")
+        except AssertionError as error:
+            if "153-control" not in str(error) or never.page.calls.count("settle") != 5:
+                problems.append(f"a row redrawn under every press is reported wrongly: {error}; "
+                                f"{never.page.calls}")
+    finally:
+        _glossary_channel = loaded
+    return problems
+
+
 def check_keyboard_controls() -> list[str]:
     """`#1855`: the keyboard check must go red on the shot lanes kept producing, and the
     matrix scenes must still call the one shared helper and settle before capture."""
@@ -13931,6 +14055,7 @@ def run_self_test(tmp: Path) -> int:
         + check_popout_covered_controls()
         + check_keyboard_controls()
         + check_failure_report_controls(tmp)
+        + check_label_longpress_controls()
     )
     if problems:
         for problem in problems:
