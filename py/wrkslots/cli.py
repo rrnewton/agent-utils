@@ -68697,6 +68697,9 @@ def _history_tip_proof(
     95,000-event history. Returns None when any machine's index
     cannot prove its snapshot current; the caller then takes the
     ordinary locked path, exactly as before #2125.
+
+    The index tip is advisory (an index write can fail; old builds keep
+    no index), so an event file past the tip makes the proof None.
     """
 
     try:
@@ -68737,6 +68740,8 @@ def _history_tip_proof(
             return None
         if last_digest != digest:
             return None
+        if os.path.lexists(directory / f"{sequence + 1:020d}.json"):
+            return None  # an event the index does not record yet
         if snapshot.revision != index.get("active_revision"):
             return None
         proof.append((machine, sequence, digest, snapshot.revision, archive.revision))
@@ -98159,8 +98164,20 @@ def _eden_backing_repository(raw: str) -> Path:
 
 
 def _assert_absent_validate_rows_storage(
-    config: Config, records: Sequence[ActiveRecord]
+    config: Config,
+    records: Sequence[ActiveRecord],
+    *,
+    registered: list[_StaleRegistration] | None = None,
 ) -> tuple[tuple[ActiveRecord, tuple[Path, ...]], ...]:
+    """Prove every row's storage absent and its checkouts unregistered.
+
+    With ``registered`` (``--prune-own-registration``, #2497), a checkout
+    its recorded repository still registers, under the recorded spelling or
+    any other spelling of the same path (a symlinked directory), is
+    collected there instead of refusing; every other storage check refuses
+    exactly as before.
+    """
+
     rows: list[tuple[ActiveRecord, tuple[Path, ...]]] = []
     for record in records:
         _assert_record_paths(config, record)
@@ -98230,6 +98247,14 @@ def _assert_absent_validate_rows_storage(
         repository: set(vcs.listed_worktrees(repository))
         for repository in repositories
     }
+    spellings_by_repository: dict[Path, set[str]] = {}
+    if registered is not None:
+        spellings_by_repository = {
+            repository: {
+                form for listed in paths for form in _path_forms(listed)
+            }
+            for repository, paths in listed_by_repository.items()
+        }
     for record in records:
         for checkout in record.checkouts:
             if checkout.vcs == "eden":
@@ -98241,6 +98266,14 @@ def _assert_absent_validate_rows_storage(
             path = _stored_path(
                 config, checkout.path, "validation checkout path"
             ).absolute()
+            if registered is not None and (
+                path in listed_by_repository[repository]
+                or _path_forms(path) & spellings_by_repository[repository]
+            ):
+                registered.append(
+                    _StaleRegistration(record, checkout, repository, path)
+                )
+                continue
             if path in listed_by_repository[repository]:
                 raise Refusal(
                     f"Git still registers absent validation checkout {checkout.name} "
@@ -98248,6 +98281,531 @@ def _assert_absent_validate_rows_storage(
                     refusal_class="row",
                 )
     return tuple(rows)
+
+
+#: Refusals of the exact registration retirement behind
+#: ``recover-absent-validate-rows --prune-own-registration`` (#2497 R2a).
+#: Each message starts with its name, and the name fixes its refusal class
+#: (#2104). Stable names: add, never rename.
+REGISTRATION_PATH_UNPROVEN = "registration-path-unproven"
+REGISTRATION_FOREIGN_LOCK = "registration-foreign-lock"
+REGISTRATION_AMBIGUOUS = "registration-ambiguous"
+REGISTRATION_PRUNE_FAILED = "registration-prune-failed"
+REGISTRATION_SUBMODULES_UNKNOWN = "registration-submodules-unknown"
+_REGISTRATION_REFUSAL_CLASSES = {
+    # The slot's storage may be mounted where this command cannot see it;
+    # clears when that host state moves on.
+    REGISTRATION_PATH_UNPROVEN: "moment",
+    # Somebody else's lock: an operator unlocks it in that repository.
+    REGISTRATION_FOREIGN_LOCK: "operator",
+    # Git's administrative state disagrees with itself or cannot be read:
+    # inspect it.
+    REGISTRATION_AMBIGUOUS: "operator",
+    # The retirement kept the entry (a path that reappeared, an OS error).
+    REGISTRATION_PRUNE_FAILED: "moment",
+    # The private submodule repositories inside the registration could not
+    # be counted completely (a bound or the helper's deadline on a hot host).
+    REGISTRATION_SUBMODULES_UNKNOWN: "moment",
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class _StaleRegistration:
+    """A requested validation row's absent checkout that Git still registers."""
+
+    record: ActiveRecord
+    checkout: Checkout
+    repository: Path
+    path: Path
+
+
+@dataclasses.dataclass(frozen=True)
+class _RetirementPlan:
+    """One registration proven retirable, before anything is changed (#2497)."""
+
+    stale: _StaleRegistration
+    #: The spelling Git lists for the path (the recorded one, or another
+    #: spelling of the same path, such as through a symlinked directory).
+    registered: Path
+    admin: str
+    lock: str | None
+    head: str
+    #: Private submodule repositories inside the registration:
+    #: (submodule, its Git directory, allocated bytes or "unknown").
+    submodules: tuple[tuple[str, Path, str], ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class _PrunedRegistration:
+    """What one exact registration retirement removed (#2497 R2a)."""
+
+    slot: str
+    generation: int
+    checkout: str
+    repository: Path
+    path: Path
+    registered: Path
+    admin: str
+    lock: str | None
+    head: str
+    submodules: tuple[tuple[str, Path, str], ...] = ()
+
+    def to_obj(self) -> dict[str, object]:
+        return {
+            "slot": self.slot,
+            "generation": self.generation,
+            "checkout": self.checkout,
+            "repository": str(self.repository),
+            "path": str(self.path),
+            "registered_path": str(self.registered),
+            "admin": self.admin,
+            "lock": self.lock,
+            "head": self.head,
+            "submodule_admin": [
+                {"submodule": name, "git_dir": str(git_dir), "bytes": size}
+                for name, git_dir, size in self.submodules
+            ],
+        }
+
+    def lines(self) -> list[str]:
+        lines = [
+            f"wrkslots: registration-pruned: repository={self.repository} "
+            f"path={self.path} registered={self.registered} admin={self.admin} "
+            f"lock={json.dumps(self.lock)} head={self.head} "
+            f"(checkout {self.checkout} of validation row {self.slot} "
+            f"generation {self.generation}; exactly this registration; "
+            "no git worktree prune runs)"
+        ]
+        lines.extend(
+            f"wrkslots: submodule-admin-retired: {git_dir} bytes={size} (submodule "
+            f"{name}, inside the registration of checkout {self.checkout} of "
+            f"validation row {self.slot}; retired with it)"
+            for name, git_dir, size in self.submodules
+        )
+        return lines
+
+
+def _registration_refusal(name: str, detail: str) -> Refusal:
+    return Refusal(f"{name}: {detail}", refusal_class=_REGISTRATION_REFUSAL_CLASSES[name])
+
+
+def _registration_admin_entries(
+    common: Path,
+) -> dict[str, tuple[Path, str | None, str]]:
+    """Every linked-worktree admin directory: name -> (checkout, lock, HEAD).
+
+    Read-only. The checkout is what the directory's ``gitdir`` names, read
+    exactly as the exact retirement reads it (``_registered_checkout``).
+    Fail-closed: an entry that cannot be read (other than one that vanished
+    while this ran, or a plain file Git ignores) refuses as
+    ``registration-ambiguous``, so a second entry naming the path is never
+    missed because it was unreadable.
+    """
+
+    def unreadable(what: Path, exc: OSError) -> Refusal:
+        return _registration_refusal(
+            REGISTRATION_AMBIGUOUS,
+            f"cannot read {what} to count the registrations of the path ({exc}); "
+            "nothing was changed",
+        )
+
+    entries: dict[str, tuple[Path, str | None, str]] = {}
+    root = common / "worktrees"
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return entries
+    except OSError as exc:
+        raise unreadable(root, exc) from exc
+    for name in names:
+        admin = root / name
+        try:
+            admin_fd = os.open(admin, _ONE_MOUNT_DIR_FLAGS)
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError:
+            continue
+        except OSError as exc:
+            raise unreadable(admin, exc) from exc
+        try:
+            checkout = _registered_checkout(admin_fd, admin)
+            if checkout is None:
+                try:
+                    os.lstat("gitdir", dir_fd=admin_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise unreadable(admin / "gitdir", exc) from exc
+                raise unreadable(
+                    admin / "gitdir", OSError(errno.EINVAL, "not a readable gitdir file")
+                )
+            texts: dict[str, str | None] = {}
+            for field in ("locked", "HEAD"):
+                try:
+                    texts[field] = (admin / field).read_text(encoding="utf-8").strip()
+                except FileNotFoundError:
+                    texts[field] = None
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise unreadable(
+                        admin / field,
+                        exc if isinstance(exc, OSError) else OSError(errno.EILSEQ, str(exc)),
+                    ) from exc
+        finally:
+            os.close(admin_fd)
+        entries[name] = (checkout, texts["locked"], texts["HEAD"] or "")
+    return entries
+
+
+def _plan_registration_retirement(
+    config: Config, stale: _StaleRegistration, vcs: _GitVcs
+) -> _RetirementPlan | None:
+    """Prove one stale registration retirable without changing anything (#2497).
+
+    The checkout must be proven deleted by the proof the removal routes use
+    (``_checkout_deletion_unproven``, #2392): a missing path proves nothing
+    while the slot's storage may be mounted where this command cannot see
+    it. Exactly one listed spelling and exactly one administrative directory
+    may name the path, and Git's lock state must agree with that directory;
+    a lock with any reason but wrkslots' own refuses; the private submodule
+    repositories inside the registration must be counted completely (as the
+    unit-proof teardown requires before it retires one). Returns None when
+    Git no longer registers the path.
+    """
+
+    record, checkout, repository, path = (
+        stale.record,
+        stale.checkout,
+        stale.repository,
+        stale.path,
+    )
+    canonical = _slot_directory(config, record.slot, record.slot_type)
+    unproven = _checkout_deletion_unproven(config, record, canonical, path)
+    if unproven is not None:
+        raise _registration_refusal(
+            REGISTRATION_PATH_UNPROVEN,
+            f"checkout {checkout.name} of validation row {record.slot} is not "
+            f"visible at {path}, but {unproven}; it may be mounted where this "
+            "command cannot see it, so its registration and lock are kept and "
+            "nothing was changed",
+        )
+    forms = _path_forms(path)
+
+    def spellings() -> list[Path]:
+        return [
+            listed
+            for listed in vcs.listed_worktrees(repository)
+            if _path_forms(listed) & forms
+        ]
+
+    listed = spellings()
+    if not listed:
+        return None
+    if len(listed) != 1:
+        raise _registration_refusal(
+            REGISTRATION_AMBIGUOUS,
+            f"Git lists {len(listed)} spellings of {path} in {repository} "
+            f"({', '.join(map(str, listed))}); expected exactly one; nothing was changed",
+        )
+    registered = listed[0]
+    common = vcs.common_directory(repository)
+    matches = [
+        (name, entry)
+        for name, entry in _registration_admin_entries(common).items()
+        if _path_forms(entry[0]) & forms
+    ]
+    if not matches and not spellings():
+        return None  # retired by somebody else since the listing
+    if len(matches) != 1:
+        raise _registration_refusal(
+            REGISTRATION_AMBIGUOUS,
+            f"{len(matches)} admin directories under {common / 'worktrees'} name "
+            f"{path}; expected exactly one; nothing was changed",
+        )
+    admin, (_named, lock, head) = matches[0]
+    state = vcs.worktree_lock_state(repository, registered)
+    if state is None or state[0] != (lock is not None) or (
+        lock is not None and (state[1] or "") != lock
+    ):
+        raise _registration_refusal(
+            REGISTRATION_AMBIGUOUS,
+            f"Git's lock state for {registered} disagrees with its admin directory "
+            f"{admin}; nothing was changed",
+        )
+    if lock is not None and lock != WORKTREES_IMAGE_LOCK_REASON:
+        raise _registration_refusal(
+            REGISTRATION_FOREIGN_LOCK,
+            f"{registered} is locked in {repository} ({lock or 'no reason given'}); "
+            f"only wrkslots' own lock ({WORKTREES_IMAGE_LOCK_REASON!r}) is ever "
+            "dropped; nothing was changed",
+        )
+    inventory = _retained_private_admin(repository, tuple(dict.fromkeys((path, registered))))
+    if not inventory.complete:
+        raise _registration_refusal(
+            REGISTRATION_SUBMODULES_UNKNOWN,
+            f"the private submodule repositories inside the registration of checkout "
+            f"{checkout.name} of validation row {record.slot} cannot be counted: "
+            + "; ".join(inventory.reasons)
+            + "; the registration and everything in it are kept; nothing was changed",
+        )
+    return _RetirementPlan(
+        stale=stale,
+        registered=registered,
+        admin=admin,
+        lock=lock,
+        head=head,
+        submodules=tuple(
+            (name, git_dir, _bounded_tree_bytes(git_dir)) for name, git_dir in inventory.modules
+        ),
+    )
+
+
+def _absent_validate_fenced_sibling(config: Config, record: ActiveRecord) -> Path | None:
+    """A possible fenced path of exactly this row, as the storage check finds one."""
+
+    root = _validate_slots_directory(config)
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise Refusal(
+            f"cannot enumerate possible fenced validation paths: {exc}",
+            refusal_class="moment",
+        ) from exc
+    fenced = f".{record.slot}.fenced.{record.generation}."
+    ownerless = f".{record.slot}.ownerless-validate."
+    for name in names:
+        if name.startswith(fenced) or name.startswith(ownerless):
+            return root / name
+    return None
+
+
+def _recheck_planned_rows(
+    config: Config,
+    plans: Sequence[_RetirementPlan],
+    items: Mapping[str, AbsentValidateRow],
+) -> dict[str, str | None]:
+    """Re-prove every planned row as the plan proved it (#2497 R2a).
+
+    Linear in the history (journals, the ACTIVE snapshot), so it runs
+    outside the registry locks and is validated under them by
+    ``_history_tip_proof``, or under them as the fallback. Returns, per
+    slot, why its retirement is skipped (the row was archived, replaced by
+    a new generation, or changed since the plan, as an adopt changes it) or
+    None. A row that is held now or whose owner is live again, an
+    interrupted mutation, or a fenced path refuses the batch by name.
+    """
+
+    try:
+        journals = _outstanding_journals(config, stream_events=True)
+    except (OSError, ValueError) as exc:
+        raise StateError(
+            f"cannot read the interrupted-mutation journals ({exc}); nothing more was pruned"
+        ) from exc
+    if journals:
+        raise Refusal(
+            f"an interrupted mutation is recorded in {journals[0]} since the retirements "
+            "were planned; run 'wrkslots recover'; nothing more was pruned",
+            refusal_class="operator",
+        )
+    wanted = [items[plan.stale.record.slot] for plan in plans]
+    try:
+        current = _absent_validate_snapshot_rows(config, wanted)
+    except (OSError, Refusal, StateError, ValueError):
+        current = None
+    if current is None:
+        snapshot = _load_active_snapshot(config, require_repository=False)
+        current = {
+            record.slot: record
+            for item in wanted
+            for record in snapshot.slots
+            if record.slot == item.slot and record.generation == item.generation
+        }
+    skips: dict[str, str | None] = {}
+    for plan in plans:
+        planned = plan.stale.record
+        record = current.get(planned.slot)
+        if record is None:
+            skips[planned.slot] = (
+                f"validation row {planned.slot} generation {planned.generation} is no "
+                "longer in ACTIVE (archived, or replaced by a new generation)"
+            )
+            continue
+        _assert_absent_validate_rows_not_held(config, [record])
+        if record != planned or _record_sha256(record) != items[planned.slot].record_sha256:
+            skips[planned.slot] = (
+                f"validation row {planned.slot} changed since the retirements were "
+                "planned (a new owner or another mutation)"
+            )
+            continue
+        _assert_absent_validate_owners_dead([record])
+        skips[planned.slot] = None
+    return skips
+
+
+def _retire_under_locks(
+    config: Config, plan: _RetirementPlan, vcs: _GitVcs, skip: str | None
+) -> list[tuple[Path, Path, str]] | None:
+    """The constant-time steps of one retirement, holding the registry locks.
+
+    Partial state and validation-batch seals are refused again (a
+    remove-validate-batch writes its seal under these locks and may keep a
+    registration on purpose); a row the re-check skips, or that Git no longer
+    lists, is left alone; a fenced path of the row refuses; the deletion
+    proof is read again while wrkslots' own lock is still in place, so a
+    failed proof changes nothing; then the own lock is dropped (a lock that
+    appeared since the plan refuses by name) and exactly that entry is
+    retired. Returns the retirement's rows, or None when nothing was done.
+    """
+
+    stale = plan.stale
+    record, checkout, repository, path = (
+        stale.record,
+        stale.checkout,
+        stale.repository,
+        stale.path,
+    )
+    _refuse_partial_state(config)
+    if skip is not None:
+        print(
+            f"wrkslots: registration-kept: {repository} {plan.registered} ({skip}; "
+            "nothing was changed; no git worktree prune runs)",
+            file=sys.stderr,
+        )
+        return None
+    fenced = _absent_validate_fenced_sibling(config, record)
+    if fenced is not None:
+        raise Refusal(
+            f"validation row {record.slot} has a possible fenced path: {fenced}",
+            refusal_class="row",
+        )
+    if plan.registered not in vcs.listed_worktrees(repository):
+        return None
+    canonical = _slot_directory(config, record.slot, record.slot_type)
+    again = _checkout_deletion_unproven(config, record, canonical, path)
+    if again is not None:
+        raise _registration_refusal(
+            REGISTRATION_PATH_UNPROVEN,
+            f"just before its retirement, checkout {checkout.name} of validation row "
+            f"{record.slot} is no longer proven deleted ({again}); its registration "
+            "and lock are kept and nothing was changed",
+        )
+    try:
+        _unlock_own_registration_locks(
+            config,
+            record,
+            checkout,
+            vcs,
+            moved_path=plan.registered,
+            canonical=path,
+            repositories=[repository],
+            already_deleted=True,
+        )
+    except Refusal as exc:
+        raise _registration_refusal(
+            REGISTRATION_FOREIGN_LOCK,
+            f"{plan.registered} in {repository} gained a lock that is not "
+            f"wrkslots' own since it was planned ({exc}); nothing was changed",
+        ) from exc
+    return _retire_exact_registrations(
+        vcs, [repository], list(dict.fromkeys((path, plan.registered)))
+    )
+
+
+def _retirement_result(
+    plan: _RetirementPlan, rows: Sequence[tuple[Path, Path, str]], vcs: _GitVcs
+) -> _PrunedRegistration:
+    """Read one retirement back; an entry it kept refuses by name."""
+
+    stale = plan.stale
+    record, repository = stale.record, stale.repository
+    common = vcs.common_directory(repository)
+    if (
+        not any(row[2] == "removed" for row in rows)
+        or os.path.lexists(common / "worktrees" / plan.admin)
+        or plan.registered in vcs.listed_worktrees(repository)
+    ):
+        outcomes = "; ".join(row[2] for row in rows) or "no entry was retired"
+        state = vcs.worktree_lock_state(repository, plan.registered)
+        if state is None:
+            now = "Git no longer lists it, but its admin directory remains"
+        elif state[0]:
+            now = f"it is locked ({state[1] or 'no reason given'})"
+        elif plan.lock is not None:
+            now = "it is unlocked: wrkslots' own lock was dropped for the retirement"
+        else:
+            now = "it is unlocked, as it was found"
+        raise _registration_refusal(
+            REGISTRATION_PRUNE_FAILED,
+            f"the retirement kept {plan.registered} in {repository} ({outcomes}); the "
+            f"entry {plan.admin} stays registered (registration-pending) and {now}; "
+            "no git worktree prune runs",
+        )
+    return _PrunedRegistration(
+        slot=record.slot,
+        generation=record.generation,
+        checkout=stale.checkout.name,
+        repository=repository,
+        path=stale.path,
+        registered=plan.registered,
+        admin=plan.admin,
+        lock=plan.lock,
+        head=plan.head,
+        submodules=plan.submodules,
+    )
+
+
+def _retire_planned_registrations(
+    config: Config,
+    plans: Sequence[_RetirementPlan],
+    items: Mapping[str, AbsentValidateRow],
+    vcs: _GitVcs,
+    wait_lock: float,
+    pruned: list[_PrunedRegistration],
+) -> None:
+    """Retire every planned registration, one row at a time (#2497 R2a).
+
+    Prove-then-recheck (#2125): the rows are re-proven
+    (``_recheck_planned_rows``: hold, exact ACTIVE identity, dead owner,
+    journals) outside the registry locks, and each row's constant-time
+    retirement steps (``_retire_under_locks``) run under them only while
+    ``_history_tip_proof`` shows nothing changed since; a hold, an adopt, a
+    journal or any other event moves the tip, and the re-check is redone.
+    A retirement itself appends no event, so one re-check serves every row
+    until somebody else writes. An unprovable tip, or one still moving after
+    the bounded rounds, re-checks the row under the locks instead. Never
+    ``git worktree prune``; no Git command that deletes files.
+    """
+
+    checked_at: object = None
+    skips: dict[str, str | None] = {}
+    for plan in plans:
+        slot = plan.stale.record.slot
+        rows: list[tuple[Path, Path, str]] | None = None
+        done = False
+        for _round in range(_HISTORY_RECHECK_ATTEMPTS):
+            if checked_at is None:
+                checked_at = _history_tip_proof(config)
+                if checked_at is None:
+                    break
+                skips = _recheck_planned_rows(config, plans, items)
+            with _mutation_locks(config, wait_lock):
+                if _history_tip_proof(config) != checked_at:
+                    checked_at = None
+                    continue
+                rows = _retire_under_locks(config, plan, vcs, skips[slot])
+                done = True
+            break
+        if not done:
+            with _mutation_locks(config, wait_lock):
+                skip = _recheck_planned_rows(config, [plan], items)[slot]
+                rows = _retire_under_locks(config, plan, vcs, skip)
+        if rows is None:
+            continue
+        result = _retirement_result(plan, rows, vcs)
+        for line in result.lines():
+            print(line, file=sys.stderr)
+        pruned.append(result)
 
 
 def _retained_handle_path(config: Config, value: str, label: str) -> str:
@@ -106028,11 +106586,12 @@ def _assert_absent_validate_rows_safe(
     records: Sequence[ActiveRecord],
     *,
     host_process_census: bool = True,
+    registered: list[_StaleRegistration] | None = None,
 ) -> None:
     if not records:
         return
     _assert_absent_validate_rows_not_held(config, records)
-    rows = _assert_absent_validate_rows_storage(config, records)
+    rows = _assert_absent_validate_rows_storage(config, records, registered=registered)
     _assert_absent_validate_owners_dead(records)
     bindings = _retained_handles_for_absent_rows(config, rows)
     _assert_retained_handle_processes_dead(bindings)
@@ -106736,12 +107295,104 @@ def _recover_absent_validate_rows(
     return tuple(item for item, _record, _entry in items)
 
 
+def _prune_requested_absent_registrations(
+    config: Config,
+    requested: Sequence[AbsentValidateRow],
+    pruned: list[_PrunedRegistration],
+    *,
+    input_sha256: str,
+    wait_lock: float,
+) -> None:
+    """``--prune-own-registration`` (#2497 R2a), before the ordinary recovery.
+
+    Every check that makes the ordinary path refuse before any change runs
+    first, for the whole batch, fail-closed: partial atomic updates and
+    validation-batch seals, interrupted mutation journals, each row's exact
+    record identity and local host, no hold, storage absent apart from the
+    registration itself, dead owners, retained validation handles whose
+    processes are dead, and the host process census. Then every retirement
+    is planned (``_plan_registration_retirement``); any refusal so far
+    changes nothing. Only then is each planned registration retired, one
+    row at a time (``_retire_planned_registrations``): the hold, the exact
+    ACTIVE identity, the dead owner and the journals are re-proven right
+    before each retirement, validated under the registry locks by the
+    history tip proof, and each retirement is appended to ``pruned`` as it
+    happens, so a later failure still reports what was retired. A row no longer in ACTIVE (already archived) is skipped, and
+    this command's own interrupted batch is left to its resume. Retiring is
+    idempotent: an interruption leaves an unregistered absent row that the
+    next run recovers. The ordinary recovery that follows re-proves every
+    check, under its locks where it always did.
+    """
+
+    _refuse_partial_state(config)
+    try:
+        journals = _outstanding_journals(config, stream_events=True)
+    except (OSError, ValueError) as exc:
+        raise StateError(
+            f"cannot read the interrupted-mutation journals ({exc}); nothing was pruned"
+        ) from exc
+    if len(journals) > 1:
+        raise StateError("multiple interrupted mutations require inspection")
+    if journals:
+        if journals != [_journal_path(config)]:
+            raise Refusal(
+                f"another interrupted mutation is recorded in {journals[0]}; "
+                "run 'wrkslots recover'; nothing was pruned",
+                refusal_class="operator",
+            )
+        path, raw = _load_journal(config)
+        if raw.get("kind") != "recover-absent-validate-rows":
+            raise Refusal(
+                f"another interrupted mutation is recorded in {path}; "
+                "run 'wrkslots recover'; nothing was pruned",
+                refusal_class="operator",
+            )
+        if raw.get("input_sha256") != input_sha256:
+            raise Refusal(
+                "absent-validation-row input differs from the interrupted batch; "
+                "nothing was pruned",
+                refusal_class="row",
+            )
+        return  # this command's own interrupted batch: its resume decides
+    try:
+        snapshot_rows = _absent_validate_snapshot_rows(config, requested)
+    except (OSError, Refusal, StateError, ValueError):
+        snapshot_rows = None
+    if snapshot_rows is None:
+        snapshot = _load_active_snapshot(config, require_repository=False)
+        snapshot_rows = {
+            record.slot: record
+            for item in requested
+            if item.machine == config.machine
+            for record in snapshot.slots
+            if record.slot == item.slot and record.generation == item.generation
+        }
+    items = {item.slot: item for item in requested if item.machine == config.machine}
+    records: list[ActiveRecord] = []
+    for slot, record in sorted(snapshot_rows.items()):
+        _validate_absent_validate_row(record, items[slot])
+        _assert_absent_validate_row_is_local(record)
+        records.append(record)
+    if not records:
+        return
+    stale: list[_StaleRegistration] = []
+    _assert_absent_validate_rows_safe(config, records, registered=stale)
+    vcs = _GitVcs()
+    plans = [
+        plan
+        for item in stale
+        if (plan := _plan_registration_retirement(config, item, vcs)) is not None
+    ]
+    _retire_planned_registrations(config, plans, items, vcs, wait_lock, pruned)
+
+
 def _emit_absent_validate_outcomes(
     rows: Sequence[tuple[AbsentValidateRow, str, str]],
     output_format: str,
     *,
     lock_seconds: float | None = None,
     refusal: Refusal | None = None,
+    pruned: Sequence[_PrunedRegistration] | None = None,
 ) -> None:
     refusal_class: str | None = None
     if refusal is not None:
@@ -106782,6 +107433,10 @@ def _emit_absent_validate_outcomes(
         # hold stalls every other wrkslots command on the host,
         # so it is reported, not just endured.
         payload["lock_seconds"] = round(lock_seconds, 3)
+    if pruned is not None:
+        # Only with --prune-own-registration (#2497): the exact registrations
+        # this run removed, before any refusal it then reports.
+        payload["pruned_registrations"] = [item.to_obj() for item in pruned]
     if output_format == "json":
         print(json.dumps(payload, indent=2, sort_keys=True))
         return
@@ -106792,6 +107447,14 @@ def _emit_absent_validate_outcomes(
             f"ROW machine={row['machine']} slot={row['slot']} "
             f"generation={row['generation']} outcome={row['outcome']} "
             f"detail={json.dumps(row['detail'])}"
+        )
+    for entry in pruned or ():
+        print(
+            f"PRUNED slot={entry.slot} generation={entry.generation} "
+            f"checkout={entry.checkout} repository={json.dumps(str(entry.repository))} "
+            f"path={json.dumps(str(entry.path))} "
+            f"registered={json.dumps(str(entry.registered))} admin={entry.admin} "
+            f"lock={json.dumps(entry.lock)} head={entry.head}"
         )
 
 
@@ -106821,6 +107484,11 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
     config = _load_config(args.project_root, args.machine)
     input_sha256, requested = _read_absent_validate_rows_input(config, args.input)
     already_recovered_keys: set[tuple[str, str, int]] = set()
+    prune = bool(getattr(args, "prune_own_registration", False))
+    pruned: list[_PrunedRegistration] = []
+    emit = functools.partial(
+        _emit_absent_validate_outcomes, pruned=pruned if prune else None
+    )
     try:
         local_machine = _short_hostname()
         if config.machine != local_machine:
@@ -106838,6 +107506,20 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
             coordinator = _capture_caller_process(args.coordinator_pid, "coordinator")
         else:
             coordinator = None
+        if prune:
+            # #2497 R2a: retire the requested rows' own stale registrations,
+            # one exact entry each, only after every check that makes the
+            # ordinary path refuse before a change has passed for the whole
+            # batch; the ordinary recovery then re-proves everything unchanged.
+            if not args.apply:
+                raise Refusal("--prune-own-registration requires --apply")
+            _prune_requested_absent_registrations(
+                config,
+                requested,
+                pruned,
+                input_sha256=input_sha256,
+                wait_lock=args.wait_lock,
+            )
         # Cheap refusal pre-check (#2088): the cheap validation refusal
         # checks run BEFORE the registry locks, from the event-index
         # snapshot (proven current; the locked path re-runs every check
@@ -107000,7 +107682,7 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                     continue
                 _refuse_partial_state(config)
                 if not args.apply:
-                    _emit_absent_validate_outcomes(
+                    emit(
                         [
                             (
                                 item,
@@ -107052,7 +107734,7 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                         ):
                             _clear_journal(config, journal)
                         raise
-                _emit_absent_validate_outcomes(
+                emit(
                     [
                         (
                             item,
@@ -107117,7 +107799,7 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                         refusal_class="row",
                     )
                 if not args.apply:
-                    _emit_absent_validate_outcomes(
+                    emit(
                         [
                             (
                                 item,
@@ -107141,7 +107823,7 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                 _recover_absent_validate_rows(
                     config, path, raw, coordinator, census_prechecked=census_prechecked
                 )
-                _emit_absent_validate_outcomes(
+                emit(
                     [
                         (
                             item,
@@ -107172,7 +107854,7 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                 (item.machine, item.slot, item.generation) for item, _record, _entry in planned
             }
             if not args.apply:
-                _emit_absent_validate_outcomes(
+                emit(
                     [
                         (
                             item,
@@ -107237,7 +107919,7 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                     if key[2] not in target_slots
                 } != {key: value for key, value in before.items() if key[2] not in target_slots}:
                     raise StateError("absent-validation-row recovery changed an unrelated row")
-            _emit_absent_validate_outcomes(
+            emit(
                 [
                     (
                         item,
@@ -107258,7 +107940,7 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                 lock_seconds=time.monotonic() - lock_started,
             )
     except Refusal as exc:
-        _emit_absent_validate_outcomes(
+        emit(
             [
                 (
                     item,
@@ -107282,6 +107964,36 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
         )
         exc.absent_rows_emitted = True
         raise
+    except Exception as exc:
+        if not pruned:
+            raise
+        # #2497: registrations were already retired; report them with the
+        # error instead of losing them behind a traceback.
+        wrapped = StateError(f"absent-validation-row recovery failed: {type(exc).__name__}: {exc}")
+        emit(
+            [
+                (
+                    item,
+                    (
+                        "already-recovered"
+                        if (item.machine, item.slot, item.generation)
+                        in already_recovered_keys
+                        else "refused"
+                    ),
+                    (
+                        "exact archive already exists"
+                        if (item.machine, item.slot, item.generation)
+                        in already_recovered_keys
+                        else str(wrapped)
+                    ),
+                )
+                for item in requested
+            ],
+            args.format,
+            refusal=wrapped,
+        )
+        wrapped.absent_rows_emitted = True
+        raise wrapped from exc
     return 0
 
 
@@ -112231,6 +112943,18 @@ usage or audit gate unknown, 3 fail-closed refusal.
         help="typed per-row outcome format (default: human); with json, every refused "
         "row and a whole-command abort carry refusal_class (busy, moment, owner, "
         "operator, row) and retryable (false only for row)",
+    )
+    recover_absent.add_argument(
+        "--prune-own-registration",
+        action="store_true",
+        help=(
+            "with --apply: when a requested row's only storage obstacle is a Git "
+            "registration of its absent checkout, retire exactly that one registration "
+            "(never 'git worktree prune', no git command that deletes files) after the "
+            "removal routes' proof that the checkout is deleted; only an unlocked entry "
+            "or one with wrkslots' own image lock is retired, and each retirement is "
+            "reported (#2497)"
+        ),
     )
     recover_absent.set_defaults(handler=_cmd_recover_absent_validate_rows)
 

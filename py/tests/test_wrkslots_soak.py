@@ -316,6 +316,26 @@ def test_recover_batch_both_formats_run_in_rust(tmp_path: Path) -> None:
     assert "cmd=classify-ownerless-validate-batch edition=rust rc=0" in log.read_text()
 
 
+def test_prune_own_registration_is_served_by_python(tmp_path: Path) -> None:
+    """#2497 A1: only the Python edition prunes; soak must not reach Rust.
+
+    The stub's help mirrors the real command's (pinned against the real
+    binary in py/wrkslots/tests/test_absent_registration_prune_rust.py).
+    """
+
+    root, log = _sandbox(tmp_path)
+    result = _run(
+        root, log, "recover-absent-validate-rows", "--input", "rows.json",
+        "--apply", "--coordinator-authorized", "--coordinator-pid", "1",
+        "--prune-own-registration",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("PY wrkslots recover-absent-validate-rows --input rows.json")
+    assert "--prune-own-registration" in result.stdout
+    assert "python (not yet in Rust)" in result.stderr
+    assert "cmd=recover-absent-validate-rows edition=python rc=0" in log.read_text()
+
+
 def test_abbreviated_flag_falls_back_to_python(tmp_path: Path) -> None:
     root, log = _sandbox(tmp_path)
     result = _run(root, log, "heartbeat", "slot1", "--agen", "a")

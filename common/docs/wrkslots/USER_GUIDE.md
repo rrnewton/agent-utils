@@ -2801,6 +2801,60 @@ records physical storage as removed (its disposition at archive time), and state
 outcome remains unknown. Rerunning the same command or plain `wrkslots recover --coordinator-pid
 PID` resumes safely. Do not infer a validation result or run number from this registry repair.
 
+A row whose checkout directory is gone while its source repository still registers it refuses
+with "Git still registers absent validation checkout". Never clear that with `git worktree prune`:
+it is repository-wide, and it also drops the registration of every other worktree whose
+directory is momentarily absent (an unmounted image, a bind that is down). Add
+`--prune-own-registration` to the `--apply` run instead. It retires exactly the requested rows'
+own registrations, each in the row's recorded repository, before the recovery runs.
+
+First, for the whole batch, every check that makes the recovery refuse before a change runs:
+partial atomic updates and validation-batch seals (a running `remove-validate-batch` may keep a
+registration on purpose), interrupted mutation journals, each row's exact identity and local host,
+no hold, no storage left apart from the registration, dead owners, retained validation handles
+whose processes are dead, and the host process census. Then every retirement is prepared and
+checked; a refusal in any row of the batch changes nothing in any row:
+
+- the checkout is proven deleted by the proof the removal routes use: a missing path proves
+  nothing while the slot's storage (a worktrees-image subvolume or bind record, a per-slot image,
+  a mount at the slot path) may be mounted where this command cannot see it; otherwise it refuses
+  `registration-path-unproven` (refusal class `moment`);
+- Git must list exactly one spelling of the path (the recorded one, or the same path through a
+  symlinked directory), exactly one admin directory under the repository's `worktrees/` must name
+  it, every admin directory must be readable, and Git's lock state must agree
+  (`registration-ambiguous`, class `operator`, otherwise);
+- a lock with any reason but wrkslots' own `in worktrees image` refuses
+  `registration-foreign-lock` (class `operator`);
+- the private submodule repositories inside the registration (`worktrees/<id>/modules/`) must be
+  counted completely, as the unit-proof teardown requires (`registration-submodules-unknown`,
+  class `moment`, otherwise).
+
+Then each prepared registration is retired, one row at a time. Right before each retirement the
+row is proven again as the plan proved it (no hold, the exact ACTIVE record and generation, a dead
+owner, no interrupted mutation), outside the registry locks and validated under them by the
+history tip, as every prove-then-recheck command is (#2125): a hold, an adopt or any other write
+in between moves the tip and the proof is redone. Holding the locks only for a few constant-time
+steps, seals, partial updates and a fenced path of the row are refused again, and the deletion
+proof is read again while wrkslots' own lock is still in place (`registration-path-unproven`
+changes nothing). Only then is the own lock dropped (a lock that appeared since the plan refuses
+`registration-foreign-lock` and changes nothing) and exactly that admin directory retired the way
+a removal retires it after a proven delete: moved out of `worktrees/`, the path checked again,
+then deleted. A row archived, replaced by a new generation or changed since the plan is skipped
+with a `wrkslots: registration-kept:` line and left to the recovery. No Git command that can
+delete files runs. An entry the retirement keeps (the path reappeared, an OS error) stays
+registered and refuses `registration-prune-failed` (class `moment`), naming its lock state as it
+is now.
+
+Each retirement is reported on stderr as a `wrkslots: registration-pruned:` line (and one
+`wrkslots: submodule-admin-retired:` line with its bytes per private submodule repository), as
+`PRUNED` lines in human output, and as `pruned_registrations` in `--format json` (repository,
+recorded and registered path, admin directory, lock, HEAD, submodule admin), on every exit,
+including a later refusal or error. Nothing else records it. The refusal names are a stable
+interface: names are added, never renamed. The branch ref stays. Retiring is idempotent, so an
+interrupted run leaves an unregistered absent row that the next run recovers. A row refused for any
+other reason, or in a batch where any row refuses before the retirements, is not touched; another
+repository that also registers the path is not touched either.
+
 Archive readers tolerate newer record shapes (#1582): an archived record whose checkout is
 contained in its slot but uses a VCS or layout this build does not know is quarantined and
 reported (`quarantined_records`), and the rest of the archive still loads. A Git checkout
