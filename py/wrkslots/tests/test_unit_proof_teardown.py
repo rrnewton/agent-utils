@@ -3808,8 +3808,7 @@ class _FixtureWaiters:
     def adopt(self, pid: int, argv: list[str]) -> None:
         fd = os.pidfd_open(pid)
         try:
-            with open(f"/proc/{pid}/cmdline", "rb") as handle:
-                seen = handle.read().rstrip(b"\0").split(b"\0")
+            seen = self._cmdline_once_published(pid, fd)
             signal.pidfd_send_signal(fd, 0)  # still alive after the read: same process
         except BaseException:
             os.close(fd)
@@ -3818,6 +3817,30 @@ class _FixtureWaiters:
             os.close(fd)
             raise AssertionError(f"pid {pid} is not the fixture's {argv}: {seen!r}")
         self._fds[pid] = fd
+
+    @staticmethod
+    def _cmdline_once_published(pid: int, fd: int) -> list[bytes]:
+        """The command line, once the kernel shows one (#2392 gate red on 311a1f05).
+
+        Popen returns when the child's close-on-exec pipe closes, and the kernel closes
+        it in begin_new_exec, BEFORE the new image's argument area is published
+        (create_elf_tables sets mm->arg_start/arg_end later): a read in that window is
+        EMPTY. An empty read is never compared: it is waited out, by condition (the
+        pidfd turning readable means the process exited instead, which fails at once;
+        the bound is a hang backstop only). A non-empty read is compared exactly."""
+
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        deadline = time.monotonic() + 600.0
+        while True:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                raw = handle.read()
+            if raw:
+                return raw.rstrip(b"\0").split(b"\0")
+            if poller.poll(10):
+                raise AssertionError(f"pid {pid} exited before its command line was published")
+            if time.monotonic() > deadline:
+                raise AssertionError(f"pid {pid} published no command line within the hang backstop")
 
     def wait_gone(self, pid: int, seconds: float) -> bool:
         poller = select.poll()
@@ -3868,6 +3891,53 @@ def _stopped_not_killed(pid: int) -> bool:
     os.kill(pid, signal.SIGSTOP)
     _, status = os.waitpid(pid, os.WUNTRACED)
     return os.WIFSTOPPED(status)
+
+
+def test_fixture_waiters_wait_out_the_exec_window_and_never_compare_an_empty_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2392 gate red on 311a1f05 (python.wrkslots.shard-3): adopt read /proc/PID/cmdline
+    right after Popen returned and got [b''] -- the child was inside exec, past the
+    close-on-exec pipe but before the kernel published its new argument area. Forced
+    here: the first read returns empty. The handle waits for the command line and then
+    compares it (on 311a1f05 it raised "is not the fixture's ... [b'']"); a process that
+    exits instead fails at once, not at the backstop."""
+
+    import builtins
+    import io
+
+    _require_pidfds()
+    marker = f"3600.{os.getpid() % 100000}{time.monotonic_ns() % 1000}3"
+    argv = ["sleep", marker]
+    child = subprocess.Popen(argv)
+    waiters = _FixtureWaiters()
+    real_open = builtins.open
+    empty_reads: list[str] = []
+
+    def first_read_empty(file: object, *args: object, **kwargs: object) -> object:
+        if file == f"/proc/{child.pid}/cmdline" and not empty_reads:
+            empty_reads.append(str(file))
+            return io.BytesIO(b"")
+        return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
+
+    try:
+        monkeypatch.setattr(builtins, "open", first_read_empty)
+        waiters.adopt(child.pid, argv)
+        monkeypatch.undo()
+        assert empty_reads == [f"/proc/{child.pid}/cmdline"]
+        assert waiters.pids() == [child.pid]
+    finally:
+        monkeypatch.undo()
+        waiters.close()
+        child.kill()
+        child.wait()
+    exited = subprocess.Popen(["true"])
+    try:
+        os.waitid(os.P_PID, exited.pid, os.WEXITED | os.WNOWAIT)  # exited, not reaped
+        with pytest.raises(AssertionError, match="exited before its command line was published"):
+            _FixtureWaiters().adopt(exited.pid, ["true"])
+    finally:
+        exited.wait()
 
 
 def test_fixture_waiters_never_signal_a_gone_or_replaced_waiter(
