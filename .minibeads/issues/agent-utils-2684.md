@@ -1,0 +1,33 @@
+---
+title: 'wrkviz-model-token-usage: keep per-turn model and token counts at ingest and report them counts-only'
+status: open
+priority: 2
+issue_type: feature
+assignee: mu-vizusage
+labels:
+- wrkviz
+created_at: 2026-12-01T12:45:00-05:00
+updated_at: 2026-12-01T12:45:00-05:00
+---
+
+# Description
+
+Standing model-usage footnote in weekly reports: each model's share of tokens for the week and for the project to date, per host. wrkviz cannot produce it today because ingest drops token counts. Codex per-turn `token_count` records are dropped (the `token-count` rule in the losslessness inventory, py and rs editions), Claude's `message.usage` is stripped during de-duplication (the streaming-fields exclusion in the Claude importer) and never read into the model, and the Muse importer has no token handling at all. No subcommand outputs counts by model or token type. agent-usage is not a substitute: it is host-wide, keeps about 25 hours, has no Muse source and no per-model split.
+
+# Design
+
+- At ingest, keep each turn's model id and its token counters by named field (input, output, cache read, cache creation) for Claude, Codex and Muse wherever the transcript carries them, in both the Python and Rust editions. Codex takes the per-turn (last) usage, never the cumulative total. Claude takes usage from the final (stop-reason-bearing) copy when de-duplication sees partial and final copies of one record.
+- A source without counters is reported as a named gap, never as zero: the stored turn carries no usage object, and the query names the gap (for example a Muse source with no usage fields, a Codex turn with no token-count row, or an archive ingested before this change).
+- Stored counters are emitted only when present, so archives written before this change stay byte-identical until re-ingested; re-ingest re-parses from the retained source snapshots. The losslessness `token-count` rule flips from dropped to kept once ingest holds the rows.
+- A counts-only query, `wrkviz query usage --by team,model,day --since D --until D`, prints only counts and coverage (sessions read, turns with and without usage fields, named gaps) and never transcript content. It runs per host against that host's archive, so each host gives its own table and the tables add up.
+
+# Acceptance Criteria
+
+- Ingest keeps each turn's model id and named token counters (input, output, cache read, cache creation) for Claude, Codex and Muse wherever the transcript carries them; a source without them is reported as a named gap, never as zero. Tests use synthetic or sanitized fixtures only.
+- `wrkviz query usage --by team,model,day --since D --until D` prints only counts and coverage (sessions read, sessions without usage fields) and never transcript content; a test proves fixture transcript strings do not appear in the output.
+- The query runs per host against the local archive, so each host gives its own table and the tables add up; an archive ingested before this change reports its turns under a named gap until re-ingested, not as zero.
+- The losslessness inventory (both editions) no longer declares the Codex token-count rows dropped once ingest keeps them.
+
+# Notes
+
+Owner ask via the lead coordinator (weekly-report footnote: per-model token share for the week and project to date). Pre-assigned to mu-vizusage. Step 0 is a read-only design note to the coordinator; code starts after the coordinator's OK. Real transcripts may be read only to learn field shapes and only into lane scratch; nothing from them is committed.
