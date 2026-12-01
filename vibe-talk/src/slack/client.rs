@@ -2389,6 +2389,38 @@ mod tests {
         assert_eq!(crate::transcripts::class_of_metadata(&value), None);
     }
 
+    #[tokio::test]
+    async fn a_relay_reply_carries_only_reply_to_and_reads_back_as_that_reply() {
+        // `#2630 vibe-talk-reply-to-back-arrow` / `#2629`: a relay reply files exactly
+        // {event_type: vibe_talk_op_key, event_payload: {reply_to}} — no operation key —
+        // and the read surfaces it as the reply's parent, inert for key matching and
+        // transcript classing, so the page draws the back-arrow (`#204`).
+        let read = Raw::parse(serde_json::json!({
+            "ts": "1700000001.000200", "thread_ts": "1700000000.000100", "user": "U0ADA",
+            "text": "on it", "user_profile": {"display_name": "Ada"},
+            "metadata": {"event_type": OP_KEY_EVENT_TYPE,
+                "event_payload": {"reply_to": "1174109840998400100"}},
+        }))
+        .expect("raw");
+        let channel = ChannelId("C0123ABCDE".to_owned());
+        let messages = client()
+            .messages(&channel, std::slice::from_ref(&read))
+            .await;
+        assert_eq!(
+            messages[0].reply_to,
+            Some(MessageId("1174109840998400100".to_owned()))
+        );
+        assert_eq!(messages[0].op_key, None);
+        assert_eq!(
+            crate::transcripts::class_of_metadata(&serde_json::json!({
+                "metadata": {"event_type": OP_KEY_EVENT_TYPE,
+                    "event_payload": {"reply_to": "1174109840998400100"}}
+            })),
+            None,
+            "transcript classing changed for a relay reply"
+        );
+    }
+
     #[test]
     fn a_raw_post_marks_its_metadata_beside_key_and_parent_and_readers_ignore_it() {
         // `#1136 raw-message-bridge`. The marker is one more key inside the same

@@ -2834,6 +2834,55 @@ test("`#624 voice-page-modularity`: a column's reply arrows start fresh, and a l
   assert.equal(freshReplyArrows().countsDrawn, false, "a fresh column shared its arrows record");
 });
 
+test("`#2630 vibe-talk-reply-to-back-arrow`: a relay reply's tap lands through the one target landing, walking older pages in a long thread", async () => {
+  const { createReplyArrows, freshReplyArrows } = CHANNEL_VIEW;
+  const active = freshReplyArrows();
+  const log = [];
+  const rows = new Map();
+  const landed = [];
+  let moreAbove = true;
+  let viewNow = "thread";
+  const area = { hidden: false, children: [], scrollTop: 0, clientHeight: 100, getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) };
+  const owner = createReplyArrows({
+    el: (id) => (id === "discord-log" ? { children: [...rows.values()] } : id === "scroll-area" ? area : { hidden: true, children: [] }),
+    leftEl: () => ({ hidden: true, getBoundingClientRect: () => ({ top: 0, bottom: 0, height: 0 }) }),
+    inThisColumn: (fn) => fn,
+    guardQuietly: (fn) => fn,
+    gatherFromReply: () => {},
+    filterState: () => ({ hold: null }),
+    endFilterWalk: () => {}, endSearchWalks: () => {},
+    selectLanded: () => {}, setSearchOpen: () => {}, openReadRun: () => {},
+    renderScrollTools: () => {}, nudge: () => {},
+    setStatus: (text) => log.push(text),
+    channelContextKey: () => "ctx",
+    heldMessage: () => null, inView: () => true,
+    selection: () => ({ view: viewNow, threadId: "t1" }),
+    threading: () => true,
+    olderPages: () => ({ moreAbove, cursor: moreAbove ? "c1" : null }),
+    viewKey: () => viewNow,
+    channelCanon: () => ({ views: new Map([["flat", {}]]) }),
+    selectedChannelId: () => "C1",
+    changeChannelView: async () => { viewNow = "flat"; },
+    channelReadsBusy: () => false,
+    loadOlder: async () => {
+      moreAbove = false;
+      const parent = { getAttribute: (k) => (k === "data-ids" ? "p1" : k === "data-id" ? "p1" : null), setAttribute: () => {}, removeAttribute: () => {}, className: "", children: [], getBoundingClientRect: () => ({ top: 10, bottom: 30, left: 0 }) };
+      rows.set("p1", parent);
+    },
+    walkCursorOwed: () => false, hidingRead: () => false,
+    timelineMessages: () => [], hiddenEmpty: () => false, readHiding: () => false,
+    layoutColumns: () => false,
+    columnSteps: () => ({ pause: () => {}, resume: () => {} }),
+    activeArrows: () => active,
+    replyJumpTicket: () => { let n = 0; return { current: () => n, bump: () => { n += 1; } }; },
+    landOnTarget: (row, id, place) => { landed.push(id); place(row); return true; },
+  });
+  const reply = { getAttribute: (k) => (k === "data-reply-to" ? "p1" : k === "data-id" ? "r1" : k === "data-ids" ? "r1" : null), setAttribute: () => {}, removeAttribute: () => {}, className: "", children: [], getBoundingClientRect: () => ({ top: 10, bottom: 30, left: 0 }) };
+  rows.set("r1", reply);
+  await owner.jumpToAnswered(reply);
+  assert.deepStrictEqual(landed, ["p1"], "the tap did not land on the answered message through the one target landing");
+});
+
 test("#1820 vibe-talk-summary-strikethrough-live: a landing moved off screen by late layout is brought back on the next frames", () => {
   const { createReplyArrows, freshReplyArrows } = CHANNEL_VIEW;
   const active = freshReplyArrows();
