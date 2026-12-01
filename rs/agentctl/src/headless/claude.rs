@@ -845,16 +845,19 @@ pub fn transcript_received(path: &Path, uuid: &str) -> bool {
     false
 }
 
-/// What the transcript proves about input `uuid`, in one scan
-/// (#2668). Absence is stricter than [`transcript_received`]'s turn
-/// matching on purpose: any record naming the input, even a lone
-/// queue operation, defeats it, because a resumed harness might
-/// still surface it. A missing transcript proves absence: its path
-/// is deterministic for the session, the wrapper refuses a second
-/// writer on the session, and only a harness that started a turn
-/// creates the file. Any other read error proves nothing.
+/// What the transcript proves about input `uuid` with queue `text`, in
+/// one scan (#2668). Absence is stricter than [`transcript_received`]'s
+/// turn matching on purpose: any record naming the input id defeats it,
+/// and so does a `queue-operation` `enqueue` record carrying the input
+/// text — real enqueue records carry `{timestamp, sessionId, content}`
+/// with no input id at all (only `remove` carries `commandUuid`), so an
+/// input Claude read and queued but never started is visible only by
+/// its text, combined batch text included. A missing transcript proves
+/// absence: its path is deterministic for the session, the wrapper
+/// refuses a second writer on the session, and only a harness that
+/// started a turn creates the file. Any other read error proves nothing.
 #[must_use]
-pub fn transcript_verdict(path: &Path, uuid: &str) -> TranscriptVerdict {
+pub fn transcript_verdict(path: &Path, uuid: &str, text: &str) -> TranscriptVerdict {
     if uuid.is_empty() {
         return TranscriptVerdict::Unknown;
     }
@@ -865,18 +868,44 @@ pub fn transcript_verdict(path: &Path, uuid: &str) -> TranscriptVerdict {
         }
         Err(_) => return TranscriptVerdict::Unknown,
     };
+    let escaped = serde_json::to_string(text).unwrap_or_default();
+    let escaped_inner = escaped
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or_default();
+    let carries_text =
+        |line: &str| !text.is_empty() && (line.contains(text) || line.contains(escaped_inner));
     let mut mentioned = false;
     for line in BufReader::new(file).lines() {
         let Ok(line) = line else {
             return TranscriptVerdict::Unknown;
         };
-        if !line.contains(uuid) {
+        let names_id = line.contains(uuid);
+        if !names_id && !line.contains("queue-operation") {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            // A torn record naming the id, or carrying the queued text,
+            // proves nothing either way.
+            if names_id || carries_text(&line) {
+                return TranscriptVerdict::Unknown;
+            }
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) == Some("queue-operation")
+            && entry.get("operation").and_then(Value::as_str) == Some("enqueue")
+            && entry
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|content| !text.is_empty() && content.contains(text))
+        {
+            mentioned = true;
+            continue;
+        }
+        if !names_id {
             continue;
         }
         mentioned = true;
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
-            return TranscriptVerdict::Unknown;
-        };
         let user = entry.get("type").and_then(Value::as_str) == Some("user")
             && entry.get("uuid").and_then(Value::as_str) == Some(uuid);
         let attachment = entry.get("attachment");
@@ -895,10 +924,11 @@ pub fn transcript_verdict(path: &Path, uuid: &str) -> TranscriptVerdict {
     }
 }
 
-/// Whether the transcript proves no turn ever began for input `uuid`.
+/// Whether the transcript proves no turn ever began for input `uuid`
+/// with queue `text`.
 #[must_use]
-pub fn transcript_proves_absent(path: &Path, uuid: &str) -> bool {
-    transcript_verdict(path, uuid) == TranscriptVerdict::Absent
+pub fn transcript_proves_absent(path: &Path, uuid: &str, text: &str) -> bool {
+    transcript_verdict(path, uuid, text) == TranscriptVerdict::Absent
 }
 
 /// A `--claude-bin` resolved to the real harness binary (#1221).
@@ -1145,12 +1175,12 @@ impl super::adapter::HarnessAdapter for ClaudeHarness {
         transcript_received(transcript, uuid)
     }
 
-    fn transcript_proves_absent(&self, transcript: &Path, uuid: &str, _text: &str) -> bool {
-        transcript_proves_absent(transcript, uuid)
+    fn transcript_proves_absent(&self, transcript: &Path, uuid: &str, text: &str) -> bool {
+        transcript_proves_absent(transcript, uuid, text)
     }
 
-    fn transcript_verdict(&self, transcript: &Path, uuid: &str, _text: &str) -> TranscriptVerdict {
-        transcript_verdict(transcript, uuid)
+    fn transcript_verdict(&self, transcript: &Path, uuid: &str, text: &str) -> TranscriptVerdict {
+        transcript_verdict(transcript, uuid, text)
     }
 
     fn transcript_proof_names_input_id(&self) -> bool {
@@ -1577,7 +1607,10 @@ mod tests {
         std::fs::write(
             &path,
             [
-                json!({"type": "queue-operation", "operation": "enqueue", "content": "u-lone"}).to_string(),
+                // Sanitized real queue-operation shapes: enqueue carries the queued
+                // text and no input id; only remove carries commandUuid.
+                json!({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-01T00:00:00.000Z", "sessionId": "s-test", "content": "lone text"}).to_string(),
+                json!({"type": "queue-operation", "operation": "remove", "timestamp": "2026-12-01T00:00:01.000Z", "sessionId": "s-test", "commandUuid": "u-removed", "deliveryId": "d-test", "reason": "cancelled", "content": "removed text"}).to_string(),
                 json!({"type": "user", "uuid": "u-idle"}).to_string(),
                 json!({"type": "attachment", "attachment": {"type": "queued_command", "source_uuid": "u-mid"}}).to_string(),
             ]
@@ -1586,32 +1619,34 @@ mod tests {
         .unwrap();
         assert!(transcript_received(&path, "u-idle"));
         assert!(transcript_received(&path, "u-mid"));
-        assert!(!transcript_received(&path, "u-lone"));
+        assert!(!transcript_received(&path, "u-removed"));
         assert!(!transcript_received(&dir.join("absent.jsonl"), "u-idle"));
-        // #2668 absence is stricter: any mention of the id — even the lone queue operation
-        // that does not prove receipt — defeats it; a missing transcript proves it.
-        assert!(transcript_proves_absent(&path, "u-never"));
-        assert!(!transcript_proves_absent(&path, "u-idle"));
-        assert!(!transcript_proves_absent(&path, "u-lone"));
+        // #2668 absence: an enqueue carrying the text (no id in the record) and a
+        // remove naming the id both defeat it; a missing transcript proves it.
+        assert!(transcript_proves_absent(&path, "u-never", "never sent"));
+        assert!(!transcript_proves_absent(&path, "u-idle", "x"));
+        assert!(!transcript_proves_absent(&path, "u-other", "lone text"));
+        assert!(!transcript_proves_absent(&path, "u-removed", "x"));
         assert!(transcript_proves_absent(
             &dir.join("absent.jsonl"),
-            "u-idle"
+            "u-idle",
+            "x"
         ));
-        assert!(!transcript_proves_absent(&path, ""));
+        assert!(!transcript_proves_absent(&path, "", "x"));
         assert_eq!(
-            transcript_verdict(&path, "u-idle"),
+            transcript_verdict(&path, "u-idle", "x"),
             TranscriptVerdict::Received
         );
         assert_eq!(
-            transcript_verdict(&path, "u-lone"),
+            transcript_verdict(&path, "u-other", "lone text"),
             TranscriptVerdict::Unknown
         );
         assert_eq!(
-            transcript_verdict(&path, "u-never"),
+            transcript_verdict(&path, "u-never", "never sent"),
             TranscriptVerdict::Absent
         );
         assert_eq!(
-            transcript_verdict(&dir.join("absent.jsonl"), "u-idle"),
+            transcript_verdict(&dir.join("absent.jsonl"), "u-idle", "x"),
             TranscriptVerdict::Absent
         );
         assert_eq!(

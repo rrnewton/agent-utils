@@ -738,9 +738,10 @@ impl Wrapper {
         };
         // Groups no member may be returned for: a queued stamp anywhere inflight (only a
         // batch head is stamped when the harness queues the combined input), or a member
-        // already settled to processed/ — Started moves the head first, so an interrupted
-        // settlement must not strand the rest into a second delivery when the transcript
-        // proof cannot see members one by one (#2668 review).
+        // already settled to processed/ or quarantined to failed/ — Started and the ack
+        // deadline both settle the head first, so an interrupted settlement must not
+        // strand the rest into a second delivery when the transcript proof cannot see
+        // members one by one (#2668 review).
         let mut settled_groups: HashSet<String> = items
             .iter()
             .filter(|(_, document)| document.contains_key("harness_queued_at"))
@@ -756,13 +757,49 @@ impl Wrapper {
             })
             .collect();
         if !inflight_batches.is_empty() {
-            for path in queue::json_paths(&self.directories.processed)? {
-                let Ok(document) = queue::load_message(&path) else {
-                    continue;
-                };
-                if let Some(group) = group_of(&document) {
-                    if inflight_batches.contains(&group) {
-                        settled_groups.insert(group);
+            // Bound the settled scan (#2668 review): a settled or quarantined head was
+            // written no earlier than its members were claimed, so older files cannot
+            // name an inflight batch. Without a usable claim stamp on every batch
+            // item, scan everything. Metadata doubt includes the file.
+            let batch_items: Vec<&Map<String, Value>> = items
+                .iter()
+                .map(|(_, document)| document)
+                .filter(|document| document.contains_key("batch_id"))
+                .collect();
+            let settled_since = if batch_items.iter().all(|document| {
+                document
+                    .get("inflight_at")
+                    .and_then(Value::as_f64)
+                    .is_some()
+            }) {
+                batch_items
+                    .iter()
+                    .filter_map(|document| document.get("inflight_at").and_then(Value::as_f64))
+                    .reduce(f64::min)
+                    .map(|seconds| std::time::UNIX_EPOCH + Duration::from_secs_f64(seconds))
+            } else {
+                None
+            };
+            // Processed (Started settled the head first) and failed (the ack deadline
+            // quarantined the head) both settle a group.
+            for directory in [&self.directories.processed, &self.directories.failed] {
+                for path in queue::json_paths(directory)? {
+                    if let Some(since) = settled_since {
+                        if let Ok(modified) =
+                            std::fs::metadata(&path).and_then(|metadata| metadata.modified())
+                        {
+                            if modified < since {
+                                continue;
+                            }
+                        }
+                    }
+                    let Ok(document) = queue::load_message(&path) else {
+                        continue;
+                    };
+                    if let Some(group) = group_of(&document) {
+                        if inflight_batches.contains(&group) {
+                            settled_groups.insert(group);
+                        }
                     }
                 }
             }
@@ -2444,12 +2481,40 @@ impl Wrapper {
             let failed = self.directories.failed.join(filename);
             transition(&current.inflight, &failed)?;
             queue::failed_metadata(&failed, "possibly_submitted", &error)?;
+            // The whole group shares the head's fate (#2668 review): members left
+            // inflight would look provably unread to recovery although the group was
+            // written as one combined input.
+            for member in &mut current.batch {
+                strip_stamps(&mut member.document);
+                member
+                    .document
+                    .insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
+                member
+                    .document
+                    .insert("delivery_error".to_owned(), json!(error));
+                atomic_json(&member.inflight, &Value::Object(member.document.clone()))?;
+                let name = member
+                    .inflight
+                    .file_name()
+                    .expect("inflight path has a file name")
+                    .to_owned();
+                let failed = self.directories.failed.join(name);
+                transition(&member.inflight, &failed)?;
+                queue::failed_metadata(&failed, "possibly_submitted", &error)?;
+            }
         }
         self.emit(
             "error",
             Some(&current.queue_id),
             json!({"class": "possibly_submitted", "queue_id": current.queue_id, "message": error}),
         )?;
+        for member in &current.batch {
+            self.emit(
+                "error",
+                Some(&member.queue_id),
+                json!({"class": "possibly_submitted", "queue_id": member.queue_id, "message": error}),
+            )?;
+        }
         Ok(())
     }
 

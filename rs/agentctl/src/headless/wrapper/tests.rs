@@ -955,6 +955,12 @@ fn recovery_never_repends_a_batch_member_whose_group_was_queued_or_settled() {
                           "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000020"}),
         ),
         (
+            "f-member",
+            json!({"paste_tracking": true, "inflight_from": "inbox.v2", "paste_started_at": 1.0,
+                          "batch_id": "0e0e0e0e-0000-4000-8000-000000000040",
+                          "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000040"}),
+        ),
+        (
             "solo",
             json!({"paste_tracking": true, "inflight_from": "inbox.v2", "paste_started_at": 1.0,
                           "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000030"}),
@@ -976,11 +982,22 @@ fn recovery_never_repends_a_batch_member_whose_group_was_queued_or_settled() {
                 "delivery_state": "processed"}),
     )
     .unwrap();
+    // The quarantined head of the third group, as the ack deadline leaves it while a
+    // member survived inflight (pre-fix records included).
+    atomic_json(
+        &fixture.queue().join("failed/f-head.json"),
+        &json!({"id": "f-head", "text": "item f-head", "queued_at": 1.0,
+                "batch_id": "0e0e0e0e-0000-4000-8000-000000000040",
+                "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000040",
+                "delivery_state": "inflight", "delivery_failed_at": 1.0,
+                "delivery_error": "the harness did not acknowledge the input"}),
+    )
+    .unwrap();
     let handle = fixture.start();
     fixture.wait("solo delivered", || {
         fixture.state("solo") == Some(queue::MessageState::Processed)
     });
-    for id in ["q-head", "q-member", "s-member"] {
+    for id in ["q-head", "q-member", "s-member", "f-member"] {
         assert_eq!(
             fixture.state(id),
             Some(queue::MessageState::Failed),
@@ -1180,6 +1197,51 @@ fn an_unacknowledged_input_is_quarantined_after_the_deadline() {
     });
     let sidecar = fs::read_to_string(fixture.queue().join("failed/lost.json.error")).unwrap();
     assert!(sidecar.contains("possibly_submitted"), "{sidecar}");
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_unacknowledged_batch_is_quarantined_together() {
+    // #2668 review: the ack deadline quarantines the whole combined input, never
+    // just its head — members left inflight would look provably unread to recovery.
+    let mut fixture = Fixture::new("silentbatch", "silent");
+    fixture.config.ack_deadline = Duration::from_millis(300);
+    let handle = fixture.start();
+    fixture.stop(handle);
+    for id in ["b-a", "b-b"] {
+        queue::enqueue_into(
+            &fixture.queue(),
+            queue::Lane::InboxV2,
+            Some(id),
+            true,
+            &Blocking,
+            |identifier| {
+                json!({"id": identifier, "text": "anything", "queued_at": unix_seconds(),
+                       "delivery_attempts": 0})
+            },
+        )
+        .unwrap();
+    }
+    let handle = fixture.start();
+    for id in ["b-a", "b-b"] {
+        fixture.wait("quarantined", || {
+            fixture
+                .queue()
+                .join(format!("failed/{id}.json.error"))
+                .exists()
+        });
+        assert_eq!(
+            fixture.state(id),
+            Some(queue::MessageState::Failed),
+            "{id} was not quarantined with its group"
+        );
+    }
+    let head = queue::load_message(&fixture.queue().join("failed/b-a.json")).unwrap();
+    let member = queue::load_message(&fixture.queue().join("failed/b-b.json")).unwrap();
+    assert!(
+        head.get("batch_id").is_some() && head["batch_id"] == member["batch_id"],
+        "the two were not one combined input: {head:?} vs {member:?}"
+    );
     fixture.stop(handle);
 }
 
