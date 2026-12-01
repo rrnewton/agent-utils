@@ -15891,6 +15891,24 @@ esac
         (hz > 0).then(|| ticks as f64 / hz as f64)
     }
 
+    /// What the owner loop's thread is doing right now, from its own task entry: its scheduler
+    /// state and the kernel wait channel it sleeps in (for example a flock wait), for the hang
+    /// guard's report (#2563). Best effort: an unreadable entry reads "unknown".
+    fn loop_thread_wait(tid: u64) -> String {
+        let state = fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.split_whitespace().next().map(str::to_owned))
+            })
+            .unwrap_or_else(|| "unknown".to_owned());
+        let wchan = fs::read_to_string(format!("/proc/self/task/{tid}/wchan"))
+            .ok()
+            .filter(|wchan| !wchan.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
+        format!("state {state}, wait channel {wchan}")
+    }
+
     /// Fail the test unless [`run_owner_loop`] ended without an error. A stop ends the loop that
     /// way, as it ends `chat run`, including when it cancels a Herdr call the loop is making
     /// (#291 stop-lost-wakeup), so any error is a failure.
@@ -15977,13 +15995,27 @@ esac
                 let wall_deadline = started + limit * 12;
                 let cpu_started = thread_cpu_seconds(loop_tid);
                 while !done(&notify, &overflow) {
-                    if Instant::now() >= wall_deadline {
+                    // #2563: when a guard ends the loop, say which one, how far the loop got
+                    // (its thread's CPU) and what its thread is waiting in, so a red that follows
+                    // names the stall instead of reading as the assertion it falls through to.
+                    let cpu_used = cpu_started
+                        .zip(thread_cpu_seconds(loop_tid))
+                        .map(|(start, now)| now - start);
+                    let tripped = if Instant::now() >= wall_deadline {
+                        Some(format!("WALL guard ({:?})", limit * 12))
+                    } else if cpu_used.is_some_and(|used| used >= (limit * 6).as_secs_f64()) {
+                        Some(format!("CPU guard ({:?} of loop-thread CPU)", limit * 6))
+                    } else {
+                        None
+                    };
+                    if let Some(guard) = tripped {
+                        eprintln!(
+                            "owner-loop test harness: the {guard} stopped the loop before `done`, \
+after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}",
+                            started.elapsed(),
+                            loop_thread_wait(loop_tid)
+                        );
                         break;
-                    }
-                    if let (Some(start), Some(now)) = (cpu_started, thread_cpu_seconds(loop_tid)) {
-                        if now - start >= (limit * 6).as_secs_f64() {
-                            break;
-                        }
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
