@@ -18,6 +18,7 @@ Judge from event order instead of a single-shot read: the pin for the second gen
 
 # Acceptance Criteria
 
+- Fixed AND un-ignored AND 20/20 on a hot host. Until then the test is quarantined with `#[ignore]` (liaison 1454, rule 346): it still compiles and still runs on demand with `--ignored`, but a gate never waits on its load race.
 - The test no longer contains a single-shot liveness assert after a condition wait; the repin verdict follows from recorded event/hook order or a condition wait on liveness itself.
 - The test still fails if repinning never happens (mutate by pinning the stale identity: red), and still proves the launcher stayed in the spawn path.
 - Repeated local runs under module parallelism stay green at the same rate as the surrounding wrapper suite.

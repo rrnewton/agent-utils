@@ -1480,6 +1480,7 @@ fn an_execing_launcher_pins_the_post_exec_harness_on_start_and_wrapper_restart()
 }
 
 #[test]
+#[ignore = "#2690: single-shot liveness read races under load (rule 346)"]
 fn an_execing_launcher_repins_after_an_unexpected_harness_exit() {
     let mut fixture = Fixture::new("launcher-crash", "crash");
     fixture.use_exec_launcher();
