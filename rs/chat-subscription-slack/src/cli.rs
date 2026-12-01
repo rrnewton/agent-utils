@@ -1363,9 +1363,19 @@ struct BlocksFile {
     path: PathBuf,
 }
 
+/// This process's effective uid.
+#[allow(unsafe_code)]
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// The directory a [`BlocksFile`] is written in (#2629): `<HOME>/.agentctl-slack-tmp`
 /// (mode 0700, created here) for an absolute HOME, else the system temp dir.
-fn blocks_directory(home: Option<&std::path::Path>) -> PathBuf {
+fn blocks_directory(
+    home: Option<&std::path::Path>,
+    diagnostics: &crate::diag::Diagnostics,
+) -> PathBuf {
     use std::os::unix::fs::DirBuilderExt;
     let Some(home) = home.filter(|home| home.is_absolute()) else {
         return std::env::temp_dir();
@@ -1387,8 +1397,7 @@ fn blocks_directory(home: Option<&std::path::Path>) -> PathBuf {
     let usable = created.is_ok()
         && std::fs::metadata(&directory).is_ok_and(|metadata| {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            // SAFETY: geteuid takes no arguments and cannot fail.
-            let euid = unsafe { libc::geteuid() };
+            let euid = effective_uid();
             metadata.is_dir()
                 && metadata.permissions().mode() & 0o777 == 0o700
                 && metadata.uid() == euid
@@ -1397,7 +1406,7 @@ fn blocks_directory(home: Option<&std::path::Path>) -> PathBuf {
         directory
     } else {
         if existed {
-            crate::diag::Diagnostics::new(None, "slack-outbound").log(
+            diagnostics.log(
                 "the HOME-based temp path failed its private-directory check; \
                  temp files go to the system temp dir",
             );
@@ -1407,16 +1416,23 @@ fn blocks_directory(home: Option<&std::path::Path>) -> PathBuf {
 }
 
 impl BlocksFile {
-    fn create(kind: &str, content: &str) -> io::Result<Self> {
+    fn create(
+        kind: &str,
+        content: &str,
+        diagnostics: &crate::diag::Diagnostics,
+    ) -> io::Result<Self> {
         // Beside the helper's own state (HOME-based) where HOME names one
         // (#2629); the system temp dir only when it does not. A write that
         // fails in the HOME directory retries in the temp dir: a blocks or
         // metadata file must never hold a post hostage (no holds).
-        let directory = blocks_directory(std::env::var_os("HOME").map(PathBuf::from).as_deref());
+        let directory = blocks_directory(
+            std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            diagnostics,
+        );
         match Self::create_in(&directory, kind, content) {
             Ok(file) => Ok(file),
             Err(error) if directory != std::env::temp_dir() => {
-                crate::diag::Diagnostics::new(None, "slack-outbound").log(&format!(
+                diagnostics.log(&format!(
                     "temp file write failed in the HOME-based dir ({error}); retrying in the system temp dir"
                 ));
                 Self::create_in(&std::env::temp_dir(), kind, content)
@@ -1511,11 +1527,13 @@ impl SlackTransport for CliTransport {
     }
 
     fn post_message(&mut self, post: &PostMessage<'_>) -> Result<String, TransportError> {
+        let diagnostics =
+            crate::diag::Diagnostics::new(self.options.diagnostics_log.clone(), "slack-outbound");
         // Standard input carries the body, so the blocks go in a private file of their own,
         // removed when the run ends. Neither is ever an argument a process listing shows.
         let blocks_file = post
             .blocks
-            .map(|blocks| BlocksFile::create("blocks", blocks))
+            .map(|blocks| BlocksFile::create("blocks", blocks, &diagnostics))
             .transpose()
             .map_err(|error| {
                 TransportError::not_applied(
@@ -1529,15 +1547,11 @@ impl SlackTransport for CliTransport {
         // and posts plain, rather than stalling the post as retryable.
         let metadata_file = match post
             .metadata
-            .map(|metadata| BlocksFile::create("metadata", metadata))
+            .map(|metadata| BlocksFile::create("metadata", metadata, &diagnostics))
         {
             Some(Ok(file)) => Some(file),
             Some(Err(error)) => {
-                crate::diag::Diagnostics::new(
-                    self.options.diagnostics_log.clone(),
-                    "slack-outbound",
-                )
-                .log(&format!(
+                diagnostics.log(&format!(
                     "metadata file failed ({error}); posting without metadata"
                 ));
                 None
@@ -1896,7 +1910,8 @@ mod tests {
             .join(format!("agentctl-slack-home-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).expect("scratch home");
-        let directory = blocks_directory(Some(&scratch));
+        let directory =
+            blocks_directory(Some(&scratch), &crate::diag::Diagnostics::new(None, "test"));
         assert_eq!(directory, scratch.join(".agentctl-slack-tmp"));
         let mode = std::fs::metadata(&directory)
             .expect("directory")
@@ -1905,16 +1920,28 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o700);
         // No absolute HOME names no private directory.
-        assert_eq!(blocks_directory(None), std::env::temp_dir());
         assert_eq!(
-            blocks_directory(Some(std::path::Path::new("relative"))),
+            blocks_directory(None, &crate::diag::Diagnostics::new(None, "test")),
+            std::env::temp_dir()
+        );
+        assert_eq!(
+            blocks_directory(
+                Some(std::path::Path::new("relative")),
+                &crate::diag::Diagnostics::new(None, "test")
+            ),
             std::env::temp_dir()
         );
         // A HOME whose private path cannot be created falls back, never fails.
         let blocked = scratch.join("blocked");
         std::fs::write(&blocked, "file").expect("blocking file");
         let blocked_home = blocked.join("home");
-        assert_eq!(blocks_directory(Some(&blocked_home)), std::env::temp_dir());
+        assert_eq!(
+            blocks_directory(
+                Some(&blocked_home),
+                &crate::diag::Diagnostics::new(None, "test")
+            ),
+            std::env::temp_dir()
+        );
         // An existing private path of the wrong mode falls back too.
         let wrong = scratch.join("wrong-home");
         std::fs::create_dir_all(wrong.join(".agentctl-slack-tmp")).expect("wrong-mode dir");
@@ -1923,7 +1950,10 @@ mod tests {
             std::fs::Permissions::from_mode(0o755),
         )
         .expect("wrong mode");
-        assert_eq!(blocks_directory(Some(&wrong)), std::env::temp_dir());
+        assert_eq!(
+            blocks_directory(Some(&wrong), &crate::diag::Diagnostics::new(None, "test")),
+            std::env::temp_dir()
+        );
         // A write in a good directory lands private; a blocked one errors
         // here and retries in the temp dir at the create call site.
         let file = BlocksFile::create_in(&scratch, "metadata", "{}").expect("temp file");
