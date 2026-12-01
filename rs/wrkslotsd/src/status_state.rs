@@ -671,9 +671,10 @@ pub(crate) fn process_state(identity: Option<&Identity>) -> (String, String) {
 /// (#2466), as the Python edition's `_OWNER_ARGV_DISPLAY_LIMIT`.
 const OWNER_ARGV_DISPLAY_LIMIT: usize = 300;
 
-/// The words every output uses for a row with no bound owner (#2645), as
-/// the Python edition's `UNBOUND_OWNER_TEXT`.
-pub(crate) const UNBOUND_OWNER_TEXT: &str = "unbound (not dead)";
+/// What every output says about a row with no bound owner (#2645), as the
+/// Python edition's `UNBOUND_OWNER_TEXT`: the owner PROCESS is unknown, and
+/// liveness_state, never the null owner, decides whether the slot is dead.
+pub(crate) const UNBOUND_OWNER_TEXT: &str = "unbound: the owner process is unknown (never bound); a null owner is not evidence of death; liveness_state decides whether the slot is live or dead";
 
 /// Whether a stored or status row is an agent slot whose owner is unbound
 /// (#2645): its `owner` key is present and null. Validate rows never are:
@@ -699,9 +700,7 @@ fn insert_owner_binding(object: &mut Map<String, Value>) {
         object.insert("owner_binding".to_string(), json!("unbound"));
         object.insert(
             "owner_binding_detail".to_string(),
-            json!(format!(
-                "{UNBOUND_OWNER_TEXT}: no owner process is recorded; the slot was created and its agent has not bound itself with 'wrkslots adopt'. Treat it as unknown, never as dead"
-            )),
+            json!(UNBOUND_OWNER_TEXT),
         );
     }
 }

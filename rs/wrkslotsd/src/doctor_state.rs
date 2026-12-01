@@ -346,9 +346,10 @@ const UNBOUND_OWNER_FINDING_SECONDS: i64 = 15 * 60;
 
 /// Python `_unbound_owner_finding`: an `unbound-owner` note for an agent
 /// slot whose owner is still unbound more than
-/// [`UNBOUND_OWNER_FINDING_SECONDS`] after create, with the exact `adopt`
-/// command. The detail carries no live age, so both editions print the
-/// same words at any time.
+/// [`UNBOUND_OWNER_FINDING_SECONDS`] after create. The words depend only on
+/// the stored row (no live age, no liveness probe), so both editions and
+/// both doctor forms print the same finding. adopt is offered only for a
+/// slot whose liveness_state is live, and never once a handoff is recorded.
 fn unbound_owner(record: &Value, slot: Option<&str>, machine: Option<&str>) -> Option<Value> {
     if !crate::status_state::owner_unbound(record) {
         return None;
@@ -363,30 +364,48 @@ fn unbound_owner(record: &Value, slot: Option<&str>, machine: Option<&str>) -> O
     if age <= UNBOUND_OWNER_FINDING_SECONDS as f64 {
         return None;
     }
-    let adopt = format!(
-        "wrkslots adopt {} --agent {} --owner-pid \"$PPID\" --expected-generation {}",
-        slot.unwrap_or_default(),
-        record
-            .get("agent")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        record
-            .get("generation")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
+    let head = format!(
+        "owner unbound more than {UNBOUND_OWNER_FINDING_SECONDS}s after create (created {created_at}): the owner process is unknown (never bound); a null owner is not evidence of death; liveness_state decides"
     );
-    let mut finding = note(
-        "unbound-owner",
-        slot,
-        machine,
-        format!(
-            "owner {} more than {UNBOUND_OWNER_FINDING_SECONDS}s after create (created {created_at}): its agent never bound itself, so nothing can prove it alive or dead and sweeps must treat the slot as unknown; bind it from the agent's own tool shell with: {adopt}",
-            crate::status_state::UNBOUND_OWNER_TEXT,
-        ),
-    );
-    finding["remedy"] = json!(format!(
-        "from the agent's own tool shell ($PPID is its harness process): {adopt}; if the agent has exited, see 'wrkslots recover-unbound-owner --help'; diagnosis alone authorizes no mutation"
-    ));
+    let handoff_recorded_at = record
+        .get("handoff")
+        .filter(|handoff| !handoff.is_null())
+        .map(|handoff| {
+            handoff
+                .get("recorded_at")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        });
+    let (detail, remedy) = if let Some(recorded_at) = handoff_recorded_at {
+        (
+            format!("{head}; handoff pending (recorded {recorded_at}): the slot awaits removal"),
+            "a handoff is recorded, so the slot awaits removal (see 'wrkslots remove --help'); do not adopt it, which would bind a live owner and block that removal; diagnosis alone authorizes no mutation".to_string(),
+        )
+    } else {
+        let adopt = format!(
+            "wrkslots adopt {} --agent {} --owner-pid \"$PPID\" --expected-generation {}",
+            slot.unwrap_or_default(),
+            record
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            record
+                .get("generation")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        );
+        (
+            format!(
+                "{head}; if 'wrkslots status' shows liveness_state live, bind it from the agent's own tool shell with: {adopt}"
+            ),
+            format!(
+                "if liveness_state is live, from the agent's own tool shell ($PPID is its harness process): {adopt}; if it is dead, never adopt: see 'wrkslots recover-unbound-owner --help'; diagnosis alone authorizes no mutation"
+            ),
+        )
+    };
+    let mut finding = note("unbound-owner", slot, machine, detail);
+    finding["remedy"] = json!(remedy);
     Some(finding)
 }
 

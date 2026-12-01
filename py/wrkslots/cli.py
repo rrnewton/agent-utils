@@ -31331,12 +31331,17 @@ def _owner_live_heartbeat_expired_finding(
 #: An agent slot whose owner is still unbound this long after its create is
 #: flagged by doctor (#2645). ``create`` leaves the owner unbound by design:
 #: the coordinator creates, and the agent binds itself with ``wrkslots adopt``
-#: from its own process. A launch that skipped adopt leaves a row that nothing
-#: can prove alive or dead, and a sweep must never read it as dead.
+#: from its own process. A launch that skipped adopt leaves a row whose owner
+#: process is unknown; a null owner is no evidence of death either way.
 _UNBOUND_OWNER_FINDING_SECONDS = 15 * 60
 
-#: The words every output uses for a row with no bound owner (#2645).
-UNBOUND_OWNER_TEXT = "unbound (not dead)"
+#: What every output says about a row with no bound owner (#2645). The owner
+#: PROCESS is unknown; liveness_state (the registered liveness authority)
+#: decides whether the slot is live or dead, never the null owner.
+UNBOUND_OWNER_TEXT = (
+    "unbound: the owner process is unknown (never bound); a null owner is not "
+    "evidence of death; liveness_state decides whether the slot is live or dead"
+)
 
 
 def _with_owner_binding(value: dict[str, object]) -> dict[str, object]:
@@ -31354,15 +31359,7 @@ def _with_owner_binding(value: dict[str, object]) -> dict[str, object]:
         or value.get("slot_type", "agent") != "agent"
     ):
         return value
-    return {
-        **value,
-        "owner_binding": "unbound",
-        "owner_binding_detail": (
-            f"{UNBOUND_OWNER_TEXT}: no owner process is recorded; the slot was created "
-            "and its agent has not bound itself with 'wrkslots adopt'. Treat it as "
-            "unknown, never as dead"
-        ),
-    }
+    return {**value, "owner_binding": "unbound", "owner_binding_detail": UNBOUND_OWNER_TEXT}
 
 
 def _adopt_command(record: ActiveRecord) -> str:
@@ -31377,7 +31374,14 @@ def _adopt_command(record: ActiveRecord) -> str:
 def _unbound_owner_finding(
     record: ActiveRecord, machine: str, *, now: dt.datetime | None = None
 ) -> dict[str, object] | None:
-    """Doctor's finding for an agent slot still unbound past the threshold (#2645), or None."""
+    """Doctor's finding for an agent slot still unbound past the threshold (#2645), or None.
+
+    The words depend only on the stored row (never on a live age or a
+    liveness probe), so both editions, and the full and quick doctor, print
+    the same finding. adopt is offered only for a slot whose liveness_state
+    is live, and never once a handoff is recorded: adopting then would bind a
+    live owner to a slot that awaits removal and block that removal.
+    """
 
     if record.owner is not None or record.slot_type != "agent":
         return None
@@ -31386,24 +31390,33 @@ def _unbound_owner_finding(
     age = (current - created).total_seconds()
     if age <= _UNBOUND_OWNER_FINDING_SECONDS:
         return None
-    finding = _operational_finding(
-        "unbound-owner",
-        record.slot,
-        machine,
-        # No live age in the detail: consumers relay details into posts, and
-        # the Rust edition must print the same words (as for the
-        # owner-live-heartbeat-expired finding).
-        f"owner {UNBOUND_OWNER_TEXT} more than {_UNBOUND_OWNER_FINDING_SECONDS}s "
-        f"after create (created {record.created_at}): "
-        "its agent never bound itself, so nothing can prove it alive or dead and "
-        "sweeps must treat the slot as unknown; bind it from the agent's own tool "
-        f"shell with: {_adopt_command(record)}",
+    head = (
+        f"owner unbound more than {_UNBOUND_OWNER_FINDING_SECONDS}s after create "
+        f"(created {record.created_at}): the owner process is unknown (never bound); "
+        "a null owner is not evidence of death; liveness_state decides"
     )
-    finding["remedy"] = (
-        f"from the agent's own tool shell ($PPID is its harness process): "
-        f"{_adopt_command(record)}; if the agent has exited, see "
-        "'wrkslots recover-unbound-owner --help'; diagnosis alone authorizes no mutation"
-    )
+    if record.handoff is not None:
+        detail = (
+            f"{head}; handoff pending (recorded {record.handoff.recorded_at}): "
+            "the slot awaits removal"
+        )
+        remedy = (
+            "a handoff is recorded, so the slot awaits removal (see 'wrkslots remove "
+            "--help'); do not adopt it, which would bind a live owner and block that "
+            "removal; diagnosis alone authorizes no mutation"
+        )
+    else:
+        detail = (
+            f"{head}; if 'wrkslots status' shows liveness_state live, bind it from the "
+            f"agent's own tool shell with: {_adopt_command(record)}"
+        )
+        remedy = (
+            "if liveness_state is live, from the agent's own tool shell ($PPID is its "
+            f"harness process): {_adopt_command(record)}; if it is dead, never adopt: see "
+            "'wrkslots recover-unbound-owner --help'; diagnosis alone authorizes no mutation"
+        )
+    finding = _operational_finding("unbound-owner", record.slot, machine, detail)
+    finding["remedy"] = remedy
     return finding
 
 

@@ -1,15 +1,17 @@
-"""#2645 wrkslots-slot-created-with-null-owner: an unbound owner is reported as unbound, never as dead.
+"""#2645 wrkslots-slot-created-with-null-owner: an unbound owner is reported as unbound, not as dead.
 
 ``create`` without ``--owner-pid`` leaves the owner unbound by design (the agent binds itself with
 ``adopt``). A consumer's sweep once read that ``owner: null`` as a dead owner. These tests pin the
 explicit, output-only answer: ``status`` and ``audit`` JSON rows carry ``owner_binding: "unbound"``
-(bound rows carry no such key, and the existing fields keep their meanings), ``status`` text says
-``unbound (not dead)``, and ``doctor`` flags an agent slot still unbound 15 minutes after create
-with the exact ``adopt`` command.
+(bound and validate rows carry no such key, and the existing fields keep their meanings), the words
+say the owner PROCESS is unknown and liveness_state decides, and ``doctor`` flags an agent slot
+still unbound 15 minutes after create: with the exact ``adopt`` command only when liveness_state is
+live, and with no ``adopt`` at all once a handoff is recorded.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 from pathlib import Path
@@ -60,8 +62,10 @@ def test_status_says_an_unbound_owner_is_unbound_not_dead(
     assert unbound["owner_detail"] == "no owner process generation is recorded"
     # The new, explicit answer.
     assert unbound["owner_binding"] == "unbound"
-    assert str(unbound["owner_binding_detail"]).startswith("unbound (not dead): ")
-    assert "never as dead" in str(unbound["owner_binding_detail"])
+    assert unbound["owner_binding_detail"] == cli.UNBOUND_OWNER_TEXT == (
+        "unbound: the owner process is unknown (never bound); a null owner is not "
+        "evidence of death; liveness_state decides whether the slot is live or dead"
+    )
     # A bound row carries no owner_binding, as rows from older wrkslots do not.
     assert "owner_binding" not in bound and "owner_binding_detail" not in bound
     code, text = _run(project, capsys, "status")
@@ -69,7 +73,7 @@ def test_status_says_an_unbound_owner_is_unbound_not_dead(
     lines = text.splitlines()
     row_index = next(i for i, line in enumerate(lines) if line.startswith("testhost/unbound1: "))
     assert "owner=indeterminate" in lines[row_index]  # the row line itself is unchanged
-    assert lines[row_index + 1].startswith("  owner: unbound (not dead): ")
+    assert lines[row_index + 1] == f"  owner: {cli.UNBOUND_OWNER_TEXT}"
     bound_index = next(i for i, line in enumerate(lines) if line.startswith("testhost/bound1: "))
     assert not lines[bound_index + 1].startswith("  owner: unbound")
 
@@ -105,20 +109,43 @@ def test_the_unbound_owner_threshold_and_message_are_pinned(tmp_path: Path) -> N
     assert finding["kind"] == "unbound-owner"
     assert finding["slot"] == "unbound1"
     detail = str(finding["detail"])
-    assert detail.startswith(
-        f"owner unbound (not dead) more than 900s after create (created {unbound.created_at}): "
+    adopt = 'wrkslots adopt unbound1 --agent codex-2 --owner-pid "$PPID" --expected-generation 1'
+    assert detail == (
+        f"owner unbound more than 900s after create (created {unbound.created_at}): the owner "
+        "process is unknown (never bound); a null owner is not evidence of death; liveness_state "
+        f"decides; if 'wrkslots status' shows liveness_state live, bind it from the agent's own "
+        f"tool shell with: {adopt}"
+    )
+    assert finding["remedy"] == (
+        "if liveness_state is live, from the agent's own tool shell ($PPID is its harness "
+        f"process): {adopt}; if it is dead, never adopt: see 'wrkslots recover-unbound-owner "
+        "--help'; diagnosis alone authorizes no mutation"
     )
     # No live age in the words: the detail is the same at any later time.
     later = cli._unbound_owner_finding(
         unbound, "testhost", now=at_threshold + dt.timedelta(days=3)
     )
     assert later is not None and later["detail"] == finding["detail"]
-    assert (
-        'wrkslots adopt unbound1 --agent codex-2 --owner-pid "$PPID" --expected-generation 1'
-        in detail
+    # Once a handoff is recorded (recover-unbound-owner keeps the owner null),
+    # the finding offers no adopt: that would bind a live owner and block the removal.
+    handed_off = dataclasses.replace(
+        unbound,
+        handoff=cli.Handoff(
+            recorded_at="2026-11-30T12:00:00Z",
+            validation=("checked by hand",),
+            limitations=(),
+            continuation="remove after review",
+        ),
     )
-    assert "sweeps must treat the slot as unknown" in detail
-    assert "wrkslots recover-unbound-owner --help" in str(finding["remedy"])
+    pending = cli._unbound_owner_finding(handed_off, "testhost", now=at_threshold + dt.timedelta(seconds=1))
+    assert pending is not None
+    assert str(pending["detail"]) == (
+        f"owner unbound more than 900s after create (created {unbound.created_at}): the owner "
+        "process is unknown (never bound); a null owner is not evidence of death; liveness_state "
+        "decides; handoff pending (recorded 2026-11-30T12:00:00Z): the slot awaits removal"
+    )
+    assert "wrkslots adopt" not in str(pending["remedy"])
+    assert "do not adopt it" in str(pending["remedy"])
     # A bound owner is never flagged, however old.
     bound = _record(project, "bound1")
     assert cli._unbound_owner_finding(
@@ -127,7 +154,7 @@ def test_the_unbound_owner_threshold_and_message_are_pinned(tmp_path: Path) -> N
 
 
 def test_an_ownerless_validate_row_is_not_flagged(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project, _repository, _remote = make_project(tmp_path)
     made = create(project, slot="val1", slot_type="validate", branch=None, bind_owner=False)
@@ -142,6 +169,18 @@ def test_an_ownerless_validate_row_is_not_flagged(
     assert code == 0
     row = _rows(json.loads(out), "active")["val1"]
     assert row["owner"] is None and "owner_binding" not in row
+    # Absent from audit JSON and from the doctor CLI too, however old the row.
+    code, out = _run(project, capsys, "audit", "--format", "json")
+    assert code in (0, 1), out
+    document = json.loads(out)
+    audit_rows = _rows(document, "slots" if "slots" in document else "rows")
+    assert "owner_binding" not in audit_rows["val1"]
+    monkeypatch.setattr(cli, "_UNBOUND_OWNER_FINDING_SECONDS", -1)
+    for extra in ([], ["--quick"]):
+        code, out = _run(project, capsys, "doctor", *extra, "--format", "json")
+        assert code == 0
+        findings = cast("list[dict[str, object]]", json.loads(out)["findings"])
+        assert not [item for item in findings if item["kind"] == "unbound-owner"], extra
 
 
 @pytest.mark.parametrize("quick", (False, True))
@@ -173,6 +212,6 @@ def test_doctor_reports_an_unbound_owner_past_the_threshold(
         assert any(line.split() == ["1", "unbound-owner"] for line in text.splitlines()), text
     else:
         assert any(
-            line.startswith("unbound-owner: unbound1: owner unbound (not dead) ")
+            line.startswith("unbound-owner: unbound1: owner unbound more than ")
             for line in text.splitlines()
         ), text
