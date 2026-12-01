@@ -124,8 +124,12 @@ THREAD_PAGE = 8
 FLAT_PAGE = 60
 # How far a row may move and still be said to have stood still: sub-pixel layout, never a jump.
 STILL_PX = 1.0
-# The most the fake server holds a thread's older page for the check (#998); it bounds only a failure.
-HOLD_LIMIT_S = 30.0
+# How long the check waits for the page to ask for a thread's older page, and the most the fake server
+# holds that page for the check (#998), and the bound on a drawn batch that never settles: a hang
+# backstop only (`#2639 vibe-talk-scroll-stability-older-held-wallclock`, owner rule 346). Each is a wait
+# on a condition that returns as soon as it holds; on a crowded host the page can take far longer than
+# a quiet one to ask, which a short bound would report as a page that never asked.
+HOLD_LIMIT_S = browser_waits.HANG_BACKSTOP_MS / 1000
 # A step is held until its drawn batch settles (`Reader.watch_settled`), however long
 # that takes on this host: no held window is a verdict (`#1250 vibe-talk-timing-robust`).
 
