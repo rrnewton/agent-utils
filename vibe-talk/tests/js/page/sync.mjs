@@ -1833,7 +1833,7 @@ test("a send the chat service was too slow to confirm goes again on its own, und
   assert.equal(shownIds(page).filter((shown) => shown === "9194000000000000001").length, 1);
 });
 
-test("automatic retries wait 3, 6 and 12 seconds, then 20 at most, then stop and leave Retry to the reader", async () => {
+test("automatic retries wait 3, 6 and 12 seconds, then 20 at most, and never stop on their own", async () => {
   // `#277 send-order`: 5, 15 and 45 seconds had the owner reading "Retrying in 45 s" after a
   // failure that took a moment, with the messages he wrote after it waiting just as long.
   assert.deepEqual([0, 1, 2, 3, 4, 5].map(retryWait), [3000, 6000, 12000, 20000, 20000, 20000],
@@ -1849,20 +1849,19 @@ test("automatic retries wait 3, 6 and 12 seconds, then 20 at most, then stop and
     assert.equal(page.repliesPosted.length, attempt + 2, `the retry after ${wait} ms did not go out`);
   }
   const row = outgoingRows(page)[0];
-  assert.equal(row.getAttribute("data-send-state"), "unconfirmed", "the retries never stopped");
-  assert.doesNotMatch(row.text(), /Retrying in/);
-  assert.match(row.text(), /Delivery unconfirmed\. Retrying cannot post it twice\./);
-  assert.equal(outgoingRetry(row).textContent, "Retry");
+  assert.equal(row.getAttribute("data-send-state"), "retrying", "the retries stopped at a count");
+  assert.match(row.text(), new RegExp(`Retrying in ${retryWait(RETRY_ATTEMPTS) / 1000} s\\.`));
+  assert.equal(outgoingRetry(row).textContent, "Retry now");
   page.expireTimers(retryWait(RETRY_ATTEMPTS));
   await settleSend(page);
-  assert.equal(page.repliesPosted.length, RETRY_ATTEMPTS + 1, "a retry went out after the last one");
+  assert.equal(page.repliesPosted.length, RETRY_ATTEMPTS + 2, "no retry went out after the old last one");
   assert.ok(posted(page).every((body) => body.idempotency_key === posted(page)[0].idempotency_key),
     "an attempt went out under another key");
 
   // A person tapping Retry starts the schedule again, should that attempt fail too.
   await outgoingRetry(row).click();
   await settleSend(page);
-  assert.equal(page.repliesPosted.length, RETRY_ATTEMPTS + 2);
+  assert.equal(page.repliesPosted.length, RETRY_ATTEMPTS + 3);
   assert.match(outgoingRows(page)[0].text(), retryingFirst());
 });
 
@@ -1931,10 +1930,11 @@ test("a refusal the server is sure of is Not sent, says why in plain words, and 
   assert.equal(outgoingEdit(partial), undefined, "Edit was offered for a send partly in the channel");
 });
 
-test("where no provider promises one post per key, a lost send waits for the reader, carrying its key for the server", async () => {
-  // `#448 send-dedupe`. The key goes to every provider now: the server itself answers a repeat of a
-  // post that landed, or is landing, with that post. It cannot vouch for a part whose own answer was
-  // lost, which only the provider could recognise, so nothing here goes again on its own.
+test("where no provider promises one post per key, a send the server answers not posted goes again, carrying its key for the server", async () => {
+  // `#448 send-dedupe`, `#2614 vibe-talk-send-auto-retry`. The key goes to every provider now: the
+  // server itself answers a repeat of a post that landed, or is landing, with that post. Where it
+  // positively answers that nothing was posted and the rest repeats as the same request, the page
+  // goes again on its own; an answer that was simply lost still waits (below, and in sending).
   const page = newPage();
   page.chatProviderName = "Example Chat";
   await signIn(page);
@@ -1946,12 +1946,12 @@ test("where no provider promises one post per key, a lost send waits for the rea
   await sendChannel(page, "maybe delivered");
   assert.deepEqual(posted(page).map(sentWithoutKey), [{ text: "maybe delivered" }]);
   const row = outgoingRows(page)[0];
-  assert.equal(row.getAttribute("data-send-state"), "unconfirmed");
-  assert.match(row.text(), /Check history before retrying/);
-  assert.match(row.text(), /Example Chat could not be reached right now\./);
+  assert.equal(row.getAttribute("data-send-state"), "retrying");
+  page.replyResponse = sentOk;
   page.expireTimers(RETRY_FIRST_MS);
   await settleSend(page);
-  assert.equal(page.repliesPosted.length, 1, "an ambiguous send was retried without a guarantee");
+  assert.equal(page.repliesPosted.length, 2, "a positively not-posted send did not go again");
+  assert.equal(posted(page)[1].idempotency_key, posted(page)[0].idempotency_key);
 
   // Several providers: only the channel whose own provider promises it is retried on its own.
   const multi = newPage();
@@ -1983,14 +1983,17 @@ test("where no provider promises one post per key, a lost send waits for the rea
   await multi.el("discord-channel").dispatch("change");
   await multi.settle();
   await sendChannel(multi, "to the space");
-  // Both carry their keys (`#448 send-dedupe`); only the promising provider's goes again on its own.
+  // Both carry their keys (`#448 send-dedupe`), and both go again: the promising provider by its
+  // key, the other on the server's own not-posted answer (`#2614`).
   assert.ok(posted(multi)[0].idempotency_key, "the team's send carried no key");
   assert.ok(posted(multi)[1].idempotency_key, "the promising provider's channel sent no key");
   assert.match(outgoingRows(multi)[0].text(), retryingFirst());
   multi.expireTimers(RETRY_FIRST_MS);
   await settleSend(multi);
-  assert.deepEqual(posted(multi).map((body) => body.text), ["to the team", "to the space", "to the space"],
-    "the other provider's guarantee was borrowed");
+  await settleSend(multi);
+  assert.deepEqual(posted(multi).map((body) => body.text),
+    ["to the team", "to the space", "to the team", "to the space"],
+    "a server-answered failure on the other provider waited for a tap");
 });
 
 test("`#2730 offline-send`: a message written while the browser says offline is sent, not held", async () => {

@@ -772,9 +772,13 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         // older server does not say, and its 207 is left to the reader.
         transient = payload.retryable === true && Boolean(entry.remaining);
         // The 207 itself proves what landed; the unsent remainder is positively not posted.
-        // Where the remainder is not resumable as the same request, only a keyed provider's
-        // guarantee can carry it (`#2614`).
-        proof = payload.resumable === true ? "not-posted" : "keyed";
+        // Only where the server says that remainder repeats as the same request, and it does
+        // not start with the reply target (which would make it a different request): a
+        // remainder the server cannot resend, or does not say it can, waits for the reader
+        // (`#2614`, as `retriesItself` has always held for a reply's remainder).
+        proof = payload.resumable === true &&
+            !((entry.postedCount as number) > 0 && entry.replyTo && !entry.continueIn)
+          ? "not-posted" : "unknown";
         // Also the server's to say: whether sending the unsent text again repeats the part that
         // failed as the same request, under the words and key it had. Where it does not — a code
         // block cut across that part, a part repeated among those posted — no later attempt can be
@@ -892,8 +896,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         if (armed) {
           entry.retryingSince = entry.retryingSince || startedAt;
           entry.outcomeUnknown = false;
-        } else if (proof === "unknown") {
-          // `#2614`. Unknown never re-posts on its own; only this send's thread waits.
+        } else if (proof === "unknown" && !(entry.postedCount > 0)) {
+          // `#2614`. Unknown never re-posts on its own; only this send's thread waits. A post
+          // already confirmed in part keeps its own words for the rest.
           entry.outcomeUnknown = true;
           entry.retryingSince = undefined;
         }
