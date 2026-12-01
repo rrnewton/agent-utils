@@ -223,6 +223,51 @@ test("`#886 voice-page-autoplay`: off by default and kept; on, a read heard to i
   assert.deepStrictEqual([kept, toggle.attributes["aria-pressed"], label.textContent], [[true, false], "false", "Autoplay"]);
 });
 
+test("`#2623 vibe-talk-autoplay-back-to-previous-message`: the trail keeps finished reads newest-last for Back, capped, and only while autoplay is on", () => {
+  const { createAutoplay, AUTOPLAY_HISTORY_LIMIT } = VIEW_VOICE;
+  const toggle = { attributes: {}, getAttribute(name) { return this.attributes[name] ?? null; }, setAttribute(name, value) { this.attributes[name] = value; } };
+  const autoplay = createAutoplay({
+    byId: (id) => ({ "read-autoplay": toggle, "autoplay-toggle-label": { textContent: "" } })[id],
+    stored: () => false,
+    keep: () => {},
+    panes: () => [],
+    paneRows: () => [],
+    idsOf: () => [],
+    rowIsRead: () => true,
+    paneRowFor: () => null,
+    read: () => {},
+    setStatus: () => {},
+  });
+  // Off, nothing is kept: only an autoplay advance leaves a trail.
+  autoplay.rememberFinished(["1"], 3);
+  assert.equal(autoplay.takePrevious(), null, "with autoplay off a finished read was kept");
+  autoplay.setOn(true);
+  // Newest last, taken newest first, each with the last chunk it ended on.
+  const first = ["1"];
+  autoplay.rememberFinished(first, 3);
+  autoplay.rememberFinished(["2", "3"], 0);
+  first.push("mutated");
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["2", "3"], segment: 0 });
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["1"], segment: 3 }, "the kept read changed with its caller's array");
+  assert.equal(autoplay.takePrevious(), null, "an empty trail gave Back somewhere to go");
+  // A segment is a whole chunk, never before the first; an empty read is no step.
+  autoplay.rememberFinished([], 5);
+  autoplay.rememberFinished(["4"], -2);
+  autoplay.rememberFinished(["5"], 2.9);
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["5"], segment: 2 });
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["4"], segment: 0 });
+  // Nothing but Back and the cap shortens the trail: a halt leaves it standing.
+  autoplay.rememberFinished(["6"], 1);
+  autoplay.halt("6");
+  assert.deepStrictEqual(autoplay.takePrevious(), { parts: ["6"], segment: 1 }, "a halt cleared the trail");
+  // Past the cap the oldest falls off; the walk back is the newest `AUTOPLAY_HISTORY_LIMIT`.
+  for (let at = 0; at < AUTOPLAY_HISTORY_LIMIT + 3; at += 1) autoplay.rememberFinished([`m${at}`], at);
+  const walked = [];
+  for (let entry = autoplay.takePrevious(); entry !== null; entry = autoplay.takePrevious()) walked.push(entry.parts[0]);
+  assert.deepStrictEqual(walked, Array.from({ length: AUTOPLAY_HISTORY_LIMIT }, (_, at) => `m${AUTOPLAY_HISTORY_LIMIT + 2 - at}`),
+    "the trail kept more than its cap, or dropped the newest");
+});
+
 test("`#624 voice-page-modularity`: the read-aloud controls reach the act each names in the page's order, Read is Pause, Stop or the mode by the read's state, and come down again", () => {
   const { mountReadControls } = VIEW_VOICE;
   const log = [];

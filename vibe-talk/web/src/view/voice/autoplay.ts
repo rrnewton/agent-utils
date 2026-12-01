@@ -3,13 +3,33 @@
 // owner works down a channel by ear. Off by default and kept on this device. Its toggle at the read strip's left
 // and its line in the action menu say the same state. A read stopped, hung up on or replaced never ends, so it
 // never goes on; a read the reader starts goes on from where it is. Reading, marking read, the panes and their
-// rows are the page's.
+// rows are the page's. `#2623 vibe-talk-autoplay-back-to-previous-message`: the reads autoplay went on from are
+// kept on a short trail (`rememberFinished`/`takePrevious`), so the reader's Back at the next read's first chunk
+// can rejoin the last one at its last chunk, as one connected stream.
 
 import { cardRootOf } from "../channel/index.ts";
 import type { ElementById } from "../dom/index.ts";
 
 /** The menu item's word for each state. */
 const AUTOPLAY_WORDS = Object.freeze({ on: "Autoplay", off: "Autoplay" } as const);
+
+/**
+ * `#2623 vibe-talk-autoplay-back-to-previous-message`. How many finished reads the
+ * autoplay trail keeps for Back to walk through: a short walk back over what was
+ * just heard, not the sitting's whole history. Each entry is a read's message ids
+ * and a segment number, so the cap costs little whatever it is.
+ */
+const AUTOPLAY_HISTORY_LIMIT = 10;
+
+/**
+ * `#2623`. One finished read on the trail: the messages it read (`parts`, as the
+ * read named them) and the index of its last segment — the chunk Back lands on,
+ * so the previous message is rejoined where it ended, as one connected stream.
+ */
+export interface AutoplayTrailEntry {
+  readonly parts: readonly string[];
+  readonly segment: number;
+}
 
 export interface AutoplayDependencies<Pane> {
   byId<K extends keyof ElementById>(id: K): ElementById[K];
@@ -53,6 +73,20 @@ export interface Autoplay {
   nextAfter(parts: readonly string[]): ((archived: Promise<unknown>) => boolean) | null;
   /** The read of message `id`, in progress, goes on to nothing when it ends (Hang up); null forgets a halt (Stop). */
   halt(id: string | null): void;
+  /**
+   * `#2623`. A read of `parts` heard to its end, with `segment` the index of its
+   * last segment: put it on the trail Back walks, newest last, the oldest dropped
+   * past `AUTOPLAY_HISTORY_LIMIT`. Only an advance leaves a trail — the caller
+   * calls this where autoplay goes on — and with autoplay off nothing is kept.
+   */
+  rememberFinished(parts: readonly string[], segment: number): void;
+  /**
+   * `#2623`. Take the newest read off the trail for Back to land on, or null
+   * where the trail is empty (Back then keeps its old meaning: the read it is
+   * in starts again). Taking is the landing's own act: a later Back takes the
+   * next one back, so the walk runs newest to oldest.
+   */
+  takePrevious(): AutoplayTrailEntry | null;
 }
 
 /** Off unless kept on. */
@@ -61,6 +95,10 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
   let chosen: boolean | null = null;
   const on = (): boolean => (chosen === null ? (chosen = deps.stored()) : chosen);
   let halted: string | null = null;
+  // `#2623`: the finished reads Back can walk, oldest first. It outlives any one
+  // read (that is its point), and nothing but Back and the cap shortens it: a
+  // read the reader starts goes on from where it is (`#886`), over the same trail.
+  const trail: AutoplayTrailEntry[] = [];
 
   function render(): void {
     const pressed = on() ? "true" : "false";
@@ -122,8 +160,16 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
     halt(id) {
       halted = id;
     },
+    rememberFinished(parts, segment) {
+      if (!on() || parts.length === 0) return;
+      trail.push({ parts: [...parts], segment: Math.max(0, Math.floor(segment) || 0) });
+      if (trail.length > AUTOPLAY_HISTORY_LIMIT) trail.splice(0, trail.length - AUTOPLAY_HISTORY_LIMIT);
+    },
+    takePrevious() {
+      return trail.pop() ?? null;
+    },
   };
 }
 
 // What the page and the tests use of it.
-export { AUTOPLAY_WORDS };
+export { AUTOPLAY_WORDS, AUTOPLAY_HISTORY_LIMIT };

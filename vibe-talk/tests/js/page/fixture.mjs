@@ -6091,6 +6091,10 @@ const TUNING_BANDS = {
   READ_SPEED_SETTLE_MS: [200, 1500,
     "how long the pace rests before a read in progress is taken up at it (#567 pace-stepper): shorter " +
     "restarts the sentence for every press, longer makes a change heard late"],
+  AUTOPLAY_HISTORY_LIMIT: [2, 32,
+    "finished reads Back can walk through after autoplay advances (#2623 " +
+    "vibe-talk-autoplay-back-to-previous-message): one is no walk at all, and a far larger " +
+    "trail makes stepping back through a whole day of reads the job itself"],
   READ_NO_SPEECH_MS: [2500, 10000,
     "how long a part of a cloud read may go with no speech before it is stopped (#548 " +
     "cloud-read-failures): speech follows the first frame by under a second, so less stops a slow but " +
