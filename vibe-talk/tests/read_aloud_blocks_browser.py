@@ -1121,17 +1121,20 @@ def main() -> int:
                          "the read before the jump was left open")
                 shot("3-jumped")
 
-                # 3b. The timeline: a tap on its fifth block reads from the quote. `#380`.
-                count = page.evaluate("() => document.getElementById('read-timeline').children.length")
+                # 3b. The timeline: a tap on its fifth block reads from the quote. `#380`;
+                # `#2624`: blocks stand boxed inside their outlined groups.
+                count = page.evaluate("() => document.querySelectorAll('#read-timeline .read-timeline-block').length")
                 check(count == len(LONG_BLOCKS), f"the timeline shows {count} blocks, not {len(LONG_BLOCKS)}")
-                press(page, "#read-timeline > button:nth-child(5)", True)
+                groups = page.evaluate("() => [...document.querySelectorAll('#read-timeline .read-timeline-group')].map((g) => g.children.length)")
+                check(groups == [1, 3, 1, 1, 1], f"the timeline groups are {groups}, not the paragraph, list, quote, code, paragraph")
+                press(page, "#read-timeline .read-timeline-block >> nth=4", True)
                 wait_position(page, "5 of 7")
                 check(lit_element(page).startswith("blockquote:"), f"the timeline's tap lit {lit_element(page)!r}")
                 current = page.evaluate(
-                    "() => [...document.querySelectorAll('#read-timeline > button')]"
+                    "() => [...document.querySelectorAll('#read-timeline .read-timeline-block')]"
                     ".findIndex((b) => b.getAttribute('aria-current') === 'true')")
                 check(current == 4, f"the timeline marks block {current}, not the fifth")
-                press(page, "#read-timeline > button:nth-child(6)", True)
+                press(page, "#read-timeline .read-timeline-block >> nth=5", True)
                 wait_position(page, "6 of 7")
                 shot("3b-timeline")
 
@@ -1378,13 +1381,16 @@ def main() -> int:
                 bar393 = check_bar_stop(page, "393x852")
                 if args.screenshots:
                     page.screenshot(path=str(args.screenshots / "9-phone-393.png"))
-                # `#627`: by thumb, the fat Next to the list, the thin Next a block on, the fat
-                # Previous back to the list's start.
+                # `#2624` (was `#627`): by thumb, the big Next to the list, the small Next a
+                # chunk on, the big Previous to the first chunk of the previous group (the
+                # paragraph), never the current group's start.
                 press(page, "#read-section-next", True)
                 wait_position(page, "2 of 7")
                 press(page, "#read-next", True)
                 wait_position(page, "3 of 7")
                 press(page, "#read-section-prev", True)
+                wait_position(page, "1 of 7")
+                press(page, "#read-next", True)
                 wait_position(page, "2 of 7")
                 press(page, "#read-aloud", True)
                 wait_for(lambda: page.evaluate("() => readAloudOwner().readAloudContext.state") == "suspended", 2,

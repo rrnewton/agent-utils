@@ -631,12 +631,20 @@
    boxed inside it as before. Spacing stays on the 4/8 scale. */
 .doc-nav-group {
   display: flex;
-  flex: 1 1 0;
+  /* Grow to share spare width, never shrink below the chunks inside:
+     a squeezed wrap would stand over its own chunks and take their taps. */
+  flex: 1 0 auto;
   gap: 3px;
   min-width: 0;
   padding: 2px;
   border: 1px solid color-mix(in srgb, var(--muted) 60%, transparent);
   border-radius: 0.4rem;
+}
+/* Chunks inside a group keep their 8px floor as their basis and never
+   shrink under it: the row scrolls instead, as it did before nesting. */
+.doc-nav-group .doc-nav-chunk {
+  flex-basis: 8px;
+  flex-shrink: 0;
 }
 .doc-nav-unit[data-heard],
 .doc-nav-chunk[data-heard] {
