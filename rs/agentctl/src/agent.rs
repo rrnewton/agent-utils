@@ -1709,12 +1709,42 @@ pub(crate) fn resolve_target_with_runtime<A: AgentApi + ?Sized>(
     target: &Target,
     runtime: &dyn AgentRuntime,
 ) -> AgentResult<AgentPaneInfo> {
+    resolve_target_bounded(client, target, runtime, None)
+}
+
+/// [`resolve_target_with_runtime`] under a fleet-listing deadline
+/// (#2573 agentctl-list-fast): the deadline is checked before every
+/// pane read of the session scan, so the scan itself is bounded, not
+/// only the stages around it. One pane read already in flight can add
+/// its own bound (the client's 30 s control timeout) past the deadline.
+pub(crate) fn resolve_target_with_deadline<A: AgentApi + ?Sized>(
+    client: &A,
+    target: &Target,
+    deadline: (Instant, Duration),
+) -> AgentResult<AgentPaneInfo> {
+    resolve_target_bounded(client, target, &SystemRuntime::default(), Some(deadline))
+}
+
+fn resolve_target_bounded<A: AgentApi + ?Sized>(
+    client: &A,
+    target: &Target,
+    runtime: &dyn AgentRuntime,
+    deadline: Option<(Instant, Duration)>,
+) -> AgentResult<AgentPaneInfo> {
+    let expired = |deadline: Option<(Instant, Duration)>| {
+        deadline.is_some_and(|(at, _)| Instant::now() >= at)
+    };
     validate_target_authority(target)?;
     let asserted_pane = target.pane_id.as_deref();
     let mut pane_id = target.pane_id.clone();
     if let Some(session_value) = target.session_value.as_deref() {
         let mut matches = Vec::new();
         for pane in client.panes_with_runtime(runtime).map_err(client_error)? {
+            if expired(deadline) {
+                return Err(AgentError::delivery(
+                    crate::subagents::probe_timeout_message(deadline.expect("checked expired").1),
+                ));
+            }
             let info = client
                 .pane_info_with_runtime(&pane.pane_id, runtime)
                 .map_err(client_error)?;
@@ -1756,6 +1786,11 @@ pub(crate) fn resolve_target_with_runtime<A: AgentApi + ?Sized>(
     }
     let pane_id = pane_id
         .ok_or_else(|| AgentError::delivery("target needs --pane or a stable session value"))?;
+    if expired(deadline) {
+        return Err(AgentError::delivery(
+            crate::subagents::probe_timeout_message(deadline.expect("checked expired").1),
+        ));
+    }
     let info = client
         .pane_info_with_runtime(&pane_id, runtime)
         .map_err(client_error)?;

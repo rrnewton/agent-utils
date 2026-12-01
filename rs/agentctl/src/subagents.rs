@@ -13478,13 +13478,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     fn status_record_listed_showing(
         &self,
         record: &AgentRecord,
-        fleet: &mut cloud::FleetCache,
+        fleet: &Mutex<cloud::FleetCache>,
         show_argv: bool,
         deadline: Option<(Instant, Duration)>,
         children: Option<usize>,
     ) -> Result<Value> {
         if record.is_cloud() {
-            let result = self.cloud_status_record(record, fleet)?;
+            let mut fleet = fleet.lock().expect("fleet cache lock poisoned");
+            let result = self.cloud_status_record(record, &mut fleet)?;
             Ok(if show_argv {
                 result
             } else {
@@ -14014,7 +14015,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             if expired(deadline) {
                 return Err(timeout_error(deadline));
             }
-            agent::resolve_target(&client, &target).and_then(|info| {
+            let resolved = match deadline {
+                Some(deadline) => agent::resolve_target_with_deadline(&client, &target, deadline),
+                None => agent::resolve_target(&client, &target),
+            };
+            resolved.and_then(|info| {
                 if expired(deadline) {
                     return Err(timeout_error(deadline));
                 }
@@ -14227,15 +14232,19 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// [`LIST_PROBE_WORKERS`] workers, each bounded by
     /// [`LIST_PROBE_TIMEOUT`] (#2573 agentctl-list-fast). Before this the
     /// probes ran one agent at a time, so a registry of ~175 agents took
-    /// ~150 s and timed out fleet scans. A probe that passes its deadline
-    /// -- checked between its Herdr stages, and again when it returns --
-    /// is reported as its record row with `agent_status: "unknown"` and a
-    /// `probe_error` naming the timeout, never as a hang: the probe holds
-    /// no lifecycle lock (it only reads panes and queue files), and every
-    /// Herdr call it makes is a subprocess the client itself bounds and
-    /// kills (30 s control timeout), so a discarded late result leaves
-    /// nothing behind. Children counts come from one control view for the
-    /// whole pass, not one registry re-read per agent.
+    /// ~150 s and timed out fleet scans. The deadline is checked between
+    /// the probe's Herdr stages and before every pane read of its
+    /// session scan; a probe stopped that way reports `agent_status:
+    /// "unknown"`, a `probe_error` naming the timeout, and
+    /// `probe_timed_out: true`. One Herdr call already in flight can add
+    /// its own bound (the client's 30 s control timeout, which kills the
+    /// subprocess) past the deadline, so the true per-agent worst case
+    /// is the deadline plus one call. A probe that finishes late keeps
+    /// its real answer, marked `probe_late: true`. The probe holds no
+    /// lifecycle lock (it only reads panes and queue files), so a
+    /// timed-out probe leaves nothing behind. Children counts come from
+    /// one control view for the whole pass, not one registry re-read
+    /// per agent.
     fn list_probed(&self, show_argv: bool, no_probe: bool) -> Result<Vec<Value>> {
         self.list_bounded(show_argv, no_probe, LIST_PROBE_WORKERS, LIST_PROBE_TIMEOUT)
     }
@@ -14257,9 +14266,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .map(|name| {
                     let mut row = self
                         .load(name)
-                        .and_then(|record| self.record_row_showing(&record, show_argv))
+                        .and_then(|record| {
+                            let mut row = self.record_row_showing(&record, show_argv)?;
+                            row["launch_env_keys"] = json!(self.launch_env_keys(&record));
+                            row["queued_archived_undelivered"] =
+                                json!(self.queued_archived_undelivered(&record));
+                            Ok(row)
+                        })
                         .unwrap_or_else(|error| Self::record_error_row(name, &error));
                     row["children_count"] = json!(counts.get(name).copied().unwrap_or(0));
+                    row["probe"] = json!("skipped");
                     row
                 })
                 .collect());
@@ -14268,12 +14284,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // instead of hiding every other agent in the registry.
         let slots: Vec<Mutex<Option<Value>>> = names.iter().map(|_| Mutex::new(None)).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
+        // One non-attaching agentcloud listing serves every cloud agent
+        // in this pass, shared by all workers.
+        let fleet = Mutex::new(cloud::FleetCache::new());
         std::thread::scope(|scope| {
             for _ in 0..workers.clamp(1, names.len().max(1)) {
                 scope.spawn(|| {
-                    // One non-attaching agentcloud listing serves every
-                    // cloud agent this worker probes in this pass.
-                    let mut fleet = cloud::FleetCache::new();
+                    let fleet = &fleet;
                     loop {
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(name) = names.get(index) else {
@@ -14286,20 +14303,24 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                             .and_then(|record| {
                                 self.status_record_listed_showing(
                                     &record,
-                                    &mut fleet,
+                                    fleet,
                                     show_argv,
                                     Some((deadline, timeout)),
                                     counts.get(name).copied(),
                                 )
                             })
                             .unwrap_or_else(|error| Self::record_error_row(name, &error));
-                        // A probe that returned only after its deadline
-                        // reports the timeout, not its late answer.
+                        // A probe that finished only after its deadline
+                        // keeps its real answer, marked late; only a
+                        // probe that never finished reports the timeout.
                         if started.elapsed() > timeout
                             && row.get("record_error").is_none()
                             && row["probe_error"].is_null()
                         {
-                            row = self.list_timeout_row(name, &counts, timeout, show_argv);
+                            row["probe_late"] = json!(true);
+                        }
+                        if row["probe_error"].as_str() == Some(&probe_timeout_message(timeout)) {
+                            row["probe_timed_out"] = json!(true);
                         }
                         if row.get("children_count").is_none() {
                             row["children_count"] = json!(counts.get(name).copied().unwrap_or(0));
@@ -14317,32 +14338,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .expect("every listed agent was probed")
             })
             .collect())
-    }
-
-    /// The `list` row of an agent whose probe passed its deadline: the
-    /// record row (or the record error row when the record cannot be
-    /// read), marked unknown with the timeout named.
-    fn list_timeout_row(
-        &self,
-        name: &str,
-        counts: &BTreeMap<String, usize>,
-        timeout: Duration,
-        show_argv: bool,
-    ) -> Value {
-        let message = probe_timeout_message(timeout);
-        let mut row = self
-            .load(name)
-            .and_then(|record| self.record_row_showing(&record, show_argv))
-            .unwrap_or_else(|_| {
-                json!({
-                    "name": name,
-                    "agent_status": "unknown",
-                })
-            });
-        row["agent_status"] = json!("unknown");
-        row["probe_error"] = json!(message);
-        row["children_count"] = json!(counts.get(name).copied().unwrap_or(0));
-        row
     }
 
     /// Every registered agent's `list` row with no live check, for `agentctl watch-agents` (#571
@@ -19051,6 +19046,7 @@ pub(crate) mod tests {
                     closed: Mutex::new(Vec::new()),
                     focused: Mutex::new(Vec::new()),
                     fail_panes: AtomicBool::new(false),
+                    read_delay_ms: AtomicU64::new(0),
                     probe_gate_armed: AtomicBool::new(false),
                     probe_gate_target: AtomicU64::new(0),
                     probe_gate: Arc::new((
@@ -19550,6 +19546,9 @@ pub(crate) mod tests {
         focused: Mutex<Vec<String>>,
         /// Whether every `panes` and `pane_info` call fails.
         pub(crate) fail_panes: AtomicBool,
+        /// Simulated Herdr latency of one screen read, in milliseconds,
+        /// for the fleet-listing deadline tests (#2573).
+        pub(crate) read_delay_ms: AtomicU64,
         /// Probe gate for the fleet-listing tests (#2573): while armed, a
         /// `pane_info` call waits until `probe_gate_target` probes are in
         /// flight at once or the gate is released, so a test proves probes
@@ -20136,6 +20135,10 @@ pub(crate) mod tests {
             // Counted on drop, so the read counts as completed on every
             // exit path once its text has been chosen.
             let _read_completion = ReadCompletion(&self.reads_completed);
+            let delay = self.read_delay_ms.load(Ordering::Relaxed);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
             self.read_sources.lock().unwrap().push(source.to_owned());
             self.read_instants.lock().unwrap().push(Instant::now());
             if self.fail_read.load(Ordering::Relaxed) {
@@ -25418,11 +25421,31 @@ fi
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["agent_status"], "unknown");
         assert_eq!(rows[0]["probe_error"], "probe timed out after 0ms");
+        assert_eq!(rows[0]["probe_timed_out"], true);
         assert_eq!(
             fixture.client.pane_info_calls.load(Ordering::Relaxed),
             before,
             "a probe past its deadline called Herdr"
         );
+    }
+
+    #[test]
+    fn list_keeps_a_late_answer_and_marks_it() {
+        // #2573: the fake's screen read takes 300 ms (fixture latency,
+        // six times the 50 ms deadline); every deadline check sits
+        // before that read, so the probe finishes late with a complete
+        // answer, which the row keeps, marked late.
+        let fixture = Fixture::new();
+        fixture.adopt();
+        fixture.client.read_delay_ms.store(300, Ordering::Relaxed);
+        let rows = fixture
+            .manager()
+            .list_bounded(false, false, 2, Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["probe_late"], true, "{rows:?}");
+        assert!(rows[0]["probe_error"].is_null(), "{rows:?}");
+        assert_ne!(rows[0]["agent_status"], "unknown", "{rows:?}");
     }
 
     #[test]
@@ -25437,6 +25460,12 @@ fi
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["name"], "foreign");
         assert_eq!(rows[0]["children_count"], 0);
+        assert_eq!(rows[0]["probe"], "skipped");
+        assert!(rows[0].get("launch_env_keys").is_some(), "{rows:?}");
+        assert!(
+            rows[0].get("queued_archived_undelivered").is_some(),
+            "{rows:?}"
+        );
         assert!(rows[0].get("lifecycle").is_some(), "{rows:?}");
         assert!(rows[0].get("agent_status").is_none(), "{rows:?}");
         assert_eq!(
@@ -25483,9 +25512,12 @@ fi
     }
 
     #[test]
-    fn list_output_matches_the_serial_rows() {
+    fn list_output_matches_across_worker_counts() {
         // #2573: parallel probing and the one-pass children counts must
-        // not change a single field of the rows the serial listing made.
+        // not change a single field between a one-worker and an
+        // eight-worker pass over the same fixture. (Parity with the
+        // pre-change serial listing itself was measured against the
+        // base binary on the synthetic registry, not in this test.)
         let fixture = Fixture::new();
         adopt_fleet(&fixture, &["fleet-a", "fleet-b", "fleet-c"]);
         let parallel = fixture.manager().list().unwrap();

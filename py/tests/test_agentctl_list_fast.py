@@ -48,6 +48,8 @@ def test_no_probe_reads_the_registry_only(
     assert [row["name"] for row in rows] == ["fleet-a", "fleet-b"]
     assert all("lifecycle" in row for row in rows)
     assert all("agent_status" not in row for row in rows)
+    assert all(row["probe"] == "skipped" for row in rows)
+    assert all("launch_env_keys" in row for row in rows)
     assert all(row["children_count"] == 0 for row in rows)
     assert fake.panes_calls == panes_before, "the fast path listed panes"
     assert fake.pane_info_calls == infos_before, "the fast path probed a pane"
@@ -89,57 +91,109 @@ def test_list_probes_agents_in_parallel(
     assert all(row["probe_error"] is None for row in rows)
 
 
-def test_list_reports_a_blocked_probe_as_timed_out(
+def test_list_reports_a_probe_past_its_deadline_as_timed_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Session-less records resolve by pane alone, so blocking one pane
-    # stalls only its own agent's probe; a session resolve would scan
-    # (and stall on) every pane.
-    sessions, fake, panes = _fleet(
-        tmp_path, monkeypatch, ["fleet-a", "fleet-b"], native=False)
-    original = fake.pane_info
-    entered = threading.Event()
-    release = threading.Event()
-    slow_pane = panes["fleet-a"]
+    """With the deadline already passed (timeout=0, as the Rust test
+    uses Duration::ZERO), the probe makes no Herdr call and its row
+    names the timeout. No duration is ever asserted."""
+    sessions, fake, _panes = _fleet(tmp_path, monkeypatch, ["fleet-a"])
+    infos_before = fake.pane_info_calls
+    rows = sessions.list(timeout=0)
+    assert len(rows) == 1
+    assert rows[0]["agent_status"] == "unknown"
+    assert rows[0]["probe_error"] == "probe timed out after 0ms"
+    assert rows[0]["probe_timed_out"] is True
+    assert fake.pane_info_calls == infos_before, "a past-deadline probe called Herdr"
 
-    def blocking(pane_id: str) -> AgentPaneInfo:
-        if pane_id == slow_pane:
-            entered.set()
-            # Released only after the listing has reported the timeout,
-            # so the outcome never depends on a duration.
-            release.wait()
-        return original(pane_id)
 
-    monkeypatch.setattr(fake, "pane_info", blocking)
-    try:
-        rows = sessions.list(timeout=0.2)
-    finally:
-        release.set()
+def test_list_converts_a_future_timeout_to_a_timeout_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe whose future raises the futures TimeoutError class (a
+    distinct class before Python 3.11) becomes that agent's timeout
+    row, never an exception out of list()."""
+    import concurrent.futures
+
+    sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["fleet-a", "fleet-b"])
+    original_status = sessions.status
+
+    def raising(name: str, **kwargs: object) -> dict[str, object]:
+        if name == "fleet-a":
+            raise concurrent.futures.TimeoutError()
+        return original_status(name, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sessions, "status", raising)
+    rows = sessions.list()
     by_name = {str(row["name"]): row for row in rows}
-    assert entered.is_set()
     assert by_name["fleet-a"]["agent_status"] == "unknown"
-    assert by_name["fleet-a"]["probe_error"] == "probe timed out after 200ms"
+    assert by_name["fleet-a"]["probe_error"] == "probe timed out after 15s"
+    assert by_name["fleet-a"]["probe_timed_out"] is True
     assert by_name["fleet-b"]["probe_error"] is None
+
+
+def test_list_keeps_a_late_answer_and_marks_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe's profile-drift read takes 0.3 s (fixture latency,
+    six times the 0.5 s deadline) after the last deadline check, so
+    the probe finishes late with a complete answer, kept and marked
+    late. (A slow pane read trips the deadline checks instead, which
+    the zero-deadline test covers.)"""
+    import time as _time
+
+    sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["fleet-a"])
+
+    def slow_drift(_record: object) -> None:
+        _time.sleep(3.0)
+        return None
+
+    monkeypatch.setattr(sessions, "_profile_drift", slow_drift)
+    rows = sessions.list(timeout=0.5)
+    assert len(rows) == 1
+    assert rows[0]["probe_late"] is True
+    assert rows[0]["probe_error"] is None
+    assert rows[0]["agent_status"] != "unknown"
 
 
 def test_list_counts_children_in_one_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["fleet-a", "fleet-b"])
+    # Record fleet-b as managed by fleet-a, in the raw edge shape the
+    # count reads from agent.json.
+    import json as _json
+    import os as _os
+
+    registry = sessions.registry
+    parent = _json.loads((registry / "agents" / "fleet-a" / "agent.json").read_text())
+    child_path = registry / "agents" / "fleet-b" / "agent.json"
+    child = _json.loads(child_path.read_text())
+    child["managed_by"] = {
+        "agent": "fleet-a", "token": parent["token"],
+        "registry": _os.path.realpath(registry),
+    }
+    child_path.write_text(_json.dumps(child))
 
     def boom(_name: str) -> int:
         raise AssertionError("list re-read the registry per agent")
 
     monkeypatch.setattr(sessions, "_children_count", boom)
     rows = sessions.list()
-    assert all(row["children_count"] == 0 for row in rows)
+    by_name = {str(row["name"]): row for row in rows}
+    assert by_name["fleet-a"]["children_count"] == 1
+    assert by_name["fleet-b"]["children_count"] == 0
     rows = sessions.list(no_probe=True)
-    assert all(row["children_count"] == 0 for row in rows)
+    by_name = {str(row["name"]): row for row in rows}
+    assert by_name["fleet-a"]["children_count"] == 1
 
 
-def test_list_rows_match_serial_rows(
+def test_list_rows_match_across_worker_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sessions, _fake, _panes = _fleet(
         tmp_path, monkeypatch, ["fleet-a", "fleet-b", "fleet-c"])
+    # One worker against eight over the same fixture (parity with the
+    # pre-change serial listing was measured against the base binary
+    # on the synthetic registry, not in this test).
     assert sessions.list(workers=1) == sessions.list(workers=8)

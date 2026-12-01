@@ -5422,8 +5422,11 @@ class ManagedAgents:
                         "record_error": True,
                         "children_count": counts.get(other_name, 0),
                     }
+                row["probe"] = "skipped"
                 rows.append(row)
             return rows
+
+        from concurrent.futures import TimeoutError as FuturesTimeoutError
 
         def probe(other_name: str) -> dict[str, object]:
             deadline = time.monotonic() + timeout
@@ -5435,10 +5438,18 @@ class ManagedAgents:
                 # The missing-session flag belongs to a single status,
                 # not to fleet rows (the Rust list omits it too) (#948).
                 row.pop("native_session_missing", None)
-                if time.monotonic() > deadline and row.get("probe_error") is None:
-                    return self._list_timeout_row(
-                        other_name, counts, show_argv, timeout)
+                if row.get("probe_error") == probe_timeout_message(timeout):
+                    row["probe_timed_out"] = True
+                elif time.monotonic() > deadline and row.get("probe_error") is None:
+                    # Finished late: keep the real answer, marked.
+                    row["probe_late"] = True
                 return row
+            except FuturesTimeoutError:
+                # The futures timeout class (a distinct class before
+                # Python 3.11) becomes this agent's timeout row, never
+                # an exception out of the listing.
+                return self._list_timeout_row(
+                    other_name, counts, show_argv, timeout)
             except HerdrRunError as exc:
                 return {
                     "name": other_name,
@@ -5455,16 +5466,24 @@ class ManagedAgents:
             futures = {name: executor.submit(probe, name) for name in names}
             rows = []
             for other_name in names:
+                # Collection joins each probe, as the Rust listing's
+                # scoped workers do: the probe's own stage checks turn
+                # a stuck probe into its timeout row, a late finisher
+                # keeps its answer marked late, and one Herdr call in
+                # flight is bounded by the client itself. A futures
+                # timeout escaping a probe is converted, never raised.
                 try:
-                    rows.append(futures[other_name].result(timeout=timeout))
-                except TimeoutError:
+                    rows.append(futures[other_name].result())
+                except (TimeoutError, FuturesTimeoutError):
                     rows.append(self._list_timeout_row(
                         other_name, counts, show_argv, timeout))
             return rows
         finally:
-            # A timed-out probe keeps running only until its current
-            # Herdr subprocess call returns; it holds no lock, so not
-            # joining it here leaves nothing behind.
+            # Not joining a timed-out probe here: it holds no lock and
+            # runs only until its current Herdr subprocess call returns
+            # (each is bounded by the client). The CLI flushes the
+            # printed listing before interpreter shutdown joins the
+            # pool, so a reader of a pipe is not held by it either.
             executor.shutdown(wait=False, cancel_futures=True)
 
     def _list_timeout_row(self, name: str, counts: dict[str, int],
@@ -5482,6 +5501,7 @@ class ManagedAgents:
                    "children_count": counts.get(name, 0)}
         row["agent_status"] = "unknown"
         row["probe_error"] = message
+        row["probe_timed_out"] = True
         return row
 
     def _auto_repin_resumed(self, name: str) -> None:

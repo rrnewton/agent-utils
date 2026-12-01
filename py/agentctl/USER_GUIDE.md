@@ -321,11 +321,16 @@ refuses a changed or unverified owner rather than treating a matching directory
 or pane title as proof that it found the same agent.
 
 `agentctl list` probes every agent's live state in parallel (at most 8 at
-once); a probe that takes over 15 seconds reports that agent as `unknown` with
-a `probe_error` naming the timeout instead of delaying the whole listing.
+once). A probe is bounded by a 15-second deadline, checked between its
+stages and before every pane read of its session scan: a probe stopped
+that way reports `unknown` with a `probe_error` naming the timeout and
+`probe_timed_out: true`, while one Herdr call already in flight can add
+its own bound (the client's 30-second control timeout) past the
+deadline. A probe that finishes late keeps its real state, marked
+`probe_late: true`, instead of being replaced by `unknown`.
 `agentctl list --no-probe` skips the live probe entirely and prints each
 agent's registry record only, with no Herdr call; those record-only rows
-carry no live status fields.
+carry `probe: "skipped"` and no live status fields.
 
 ### Registry layout
 
