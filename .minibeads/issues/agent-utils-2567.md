@@ -80,3 +80,17 @@ itself appends. Contract note: a mid-command external rewrite of an old event
 is now noticed on the next command, not mid-command; the log is append-only
 and its writers never rewrite an existing file, and `_load_events` still
 stats fresh per load, so a rewrite between loads is still refused.
+
+Step B landed on main as 33bf61710 (snapshot) and 0caa43f86 (fix-forward:
+every load failure falls back; the write-side verification load no longer
+replaces fresher memo folds). Step A landed as fc9f008d5 and Step A2 as
+b0794ba55. Measured on synthetic logs from the project's own event writer
+(throwaway projects): status at 100k events went from 12.22 user + 6.85 sys
+CPU-s (the pinned reader) to 8.65 + 3.05 after Steps A/A2 and 2.83 + 0.77
+with a snapshot hit; at CPUQuota 25% the snapshot hit costs 2.49 + 0.68
+CPU-s. The pinned reader (an older commit) ran against a project holding a
+snapshot and answered byte-identically, never opening the file. What
+remains: Rust fold seeding from the snapshot (the Rust fold carries
+completed-operation and hold-generation state the format does not hold;
+whole-log-current summaries were dropped in review rather than mirror
+them unsoundly) - a format-v2 decision, not scheduled here.
