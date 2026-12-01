@@ -541,7 +541,8 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
   /** "Back to reply": where the jump started, lit as the landing was. */
   function backToReply(): void {
     const row = replyReturnRow();
-    const backId = replyArrows().back ? replyArrows().back.id : "";
+    const back = replyArrows().back;
+    const backId = back ? back.id : "";
     replyArrows().back = null;
     if (row) {
       // `#2617`: through the one target landing, as every jump target.
