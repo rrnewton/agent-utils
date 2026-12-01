@@ -29,3 +29,5 @@ Contract (Step 0 approved): every `agentctl chat reply N` post carries Slack mes
 # Notes
 
 Prior work: #204 reply-arrow (closed), #465 replication-c6-op-key-marker (closed), #658 chat-bridge-permalinks (open), #1705 chat-permalink-qualified-ids (open), #2035 agent-teams-service-reply-to (open; different name, no collision). Deferred header idea filed as #2631 chat-reply-slack-header.
+
+[watermelon-full-preview] 2026-11-30: during #2629 validation, `chat_service::tests::the_owner_loop_queues_a_headless_coordinators_requests_without_herdr` failed once in a full `cargo test -p agentctl --lib` run (3157 passed) and passed solo in 0.58s; untouched by this change (same family as #2563). Recorded here so a later red on it is not read as a #2629 regression.
