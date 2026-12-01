@@ -9,12 +9,12 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T01:30:00-05:00
-updated_at: 2026-12-01T01:30:00-05:00
+updated_at: 2026-12-01T04:30:00-05:00
 ---
 
 # Description
 
-Owner rule 346: every gating check passes on a hot host. `vibe-talk.shots.screenshots-desks` and `vibe-talk.shots.screenshots-phones` failed 35 and 22 times in the 7 days to 2026-12-01, all on unrelated trees, in one form: a state "was NOT reached: the walk into it did not complete (TimeoutError)" (or TargetClosedError), or `Page.screenshot` timing out. None of those reds is on a main-tip gate.
+Owner rule 346: every gating check passes on a hot host. `vibe-talk.shots.screenshots-desks` and `vibe-talk.shots.screenshots-phones` failed 35 and 22 times in the 7 days to 2026-12-01, nearly all on unrelated lane trees, each as a state that "was NOT reached: the walk into it did not complete". One red was on a main-tip gate: the nightly main tip 0dbaf8220 failed screenshots-phones at state 153 (2026-11-28 9:21 PM ET).
 
 Solo runs on main never reproduce it, even on a hot host:
 - 2026-12-01 on 66867a771: desks 3/3 green (load1 278 to 237; two runs hot by the >= 237 bar), phones 3/3 green (load1 247 to 174);
@@ -37,3 +37,11 @@ Until this is fixed, the coordinator waives this one form with one green solo re
 # Notes
 
 Filed 2026-12-01 by cl-flaketriage for coordb; the number is from coordb. Main-control logs: cl-flaketriage's #2536 main-control runs. Related: #2175, #2536, #2077, owner rule 346. Taken up after #2639.
+
+2026-12-01 (cl-flaketriage): a read-only pass over the 13 reds whose step logs survive (of 53 in the 7 days) found scene races rather than a slow walk:
+- 6 at scene 82-agent-replies-jump (laptop-1280), a 45 s wait_for_function timeout (the harness multiplies a 15 s wait by 3);
+- 4 at scenes 153/154-label-longpress (android-412), "Element is not attached to the DOM" about 2 s after the previous capture;
+- 3 one-off expectation checks (106, 52, 41).
+None is a Page.screenshot timeout, and the TargetClosedError lines appear in green logs too. The red walks ran at the normal pace up to the failing scene. Trees that touch the page, server or harness fail at the same rate as others. Overlap with other gates roughly doubles the odds, without significance (desks p 0.17, phones p 0.08) and with no dose-response. Other gates' browser walks are not the cause: the six main controls ran beside them and passed. Inference: the in-gate CPU box (the step's 4-CPU limit inside the gate's 48-CPU scope) matters more. The browser cap is per gate only.
+From reading the code (inference): scene 82 scrolls once and waits for the jump chip, without the settle and re-scroll that scene 81 does; scenes 153/154 call scroll_into_view_if_needed once on the last row, with no retry; and walk_profile keeps only the first error line, so the failing wait is never named.
+Plan: instrument the failing waits (name each one, record the page state, save a failure screenshot); run the focused scenes 20-30 times solo, under CPU quotas, and concurrently; fix the scene waits where a setup reproduces it.
