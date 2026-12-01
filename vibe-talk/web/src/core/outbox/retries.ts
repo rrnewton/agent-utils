@@ -1,26 +1,36 @@
-// Sending again on its own (`#195 send-resilience`, `#277 send-order`; `#624 voice-page-modularity`,
-// moved from the legacy script; plan step 12): when a send whose answer was lost may go out again by
+// Sending again on its own (`#195 send-resilience`, `#277 send-order`, `#2614 vibe-talk-send-auto-retry`;
+// `#624 voice-page-modularity`, moved from the legacy script; plan step 12): when a send goes out again by
 // itself, and how long it waits first. The page arms the timer and draws the row; this is only the
 // decision.
 //
-// A send whose answer was lost may or may not have landed, so sending it again is only safe where the
-// second request is recognised as the first: where every attempt carried its key to a provider that
-// posts a keyed message at most once. There, and only there, a transient failure goes again after
-// 3 s, 6 s, 12 s and then every 20 s, six times in all; everywhere else the only automatic send is one
-// that never left the device. Each wait counts from when the failed attempt STARTED (an attempt that
-// took longer than the wait goes again after the floor), and none is longer than the longest.
+// A transient failure goes again after 3 s, 6 s, 12 s and then every 20 s, with no attempt cap: it
+// retries until it is posted or permanently refused, pausing while offline or hidden and firing at
+// once when the connection returns or the page is seen again. Each wait counts from when the failed
+// attempt STARTED (an attempt that took longer than the wait goes again after the floor). A
+// Retry-After answer, when one is given, wins over the backoff.
+//
+// Whether a re-post may happen at all is the proof the failure carries (`RetryProof`): a provider
+// that honours the send's key upstream makes any repeat safe; a positive not-posted answer from
+// the server (it still holds the key and says the post was not sent) makes this repeat safe; a
+// send that never left the device posted nothing by construction. Anything else — the answer was
+// lost and what became of the post is unknown — never re-posts on its own: that row stops and
+// asks, so the automatic path never posts twice.
 
 /**
- * `#195 send-resilience`. A send whose answer was lost goes out again on its own after the first
- * wait, then after each wait this many times the last, never more than the longest — 3 s, 6 s,
- * 12 s, 20 s, 20 s, 20 s — and then a person decides. `#277 send-order`: it was 5 s, 15 s and 45 s,
- * counted from the failure, and a message behind one waits for it.
+ * `#195 send-resilience`. A send goes out again on its own after the first wait, then after each
+ * wait this many times the last, never more than the longest — 3 s, 6 s, 12 s, 20 s, 20 s, … —
+ * with no cap on how many times (`#2614 vibe-talk-send-auto-retry`). `#277 send-order`: the waits
+ * were 5 s, 15 s and 45 s, counted from the failure, and a message behind one waits for it.
  */
 const OUTGOING_RETRY_FIRST_MS = 3000;
 const OUTGOING_RETRY_FACTOR = 2;
 const OUTGOING_RETRY_MAX_MS = 20000;
 const OUTGOING_RETRY_FLOOR_MS = 1000;
+/** Kept for the waits' shape; transient retries no longer stop at a count (`#2614`). */
 const OUTGOING_RETRY_ATTEMPTS = 6;
+
+/** What a failed attempt proved about whether its words reached the service. */
+export type RetryProof = "keyed" | "not-posted" | "never-left" | "unknown";
 
 /** What `retriesItself` reads of an outbox entry. */
 export interface RetryFacts {
@@ -61,19 +71,27 @@ function outgoingRetryWait(used: number): number {
  * After a transient failure of `entry`'s attempt that started at `startedAt`: when its next automatic
  * attempt goes, at `now` or later, or null to leave the row to the reader.
  *
- * `unposted`: the attempt posted nothing — finding out where a reply goes — so going again is safe
- * whether or not the provider honours a key, and spends one of the same OUTGOING_RETRY_ATTEMPTS.
+ * `proof` says why going again cannot post the same words twice: `never-left` (the attempt posted
+ * nothing — held offline, or finding out where a reply goes), `not-posted` (the server positively
+ * answered that the post was not sent), or `keyed` (the provider honours the key, decided by
+ * `retriesItself`). `unknown` — the answer was lost and the outcome check could not answer — never
+ * goes again on its own. The legacy boolean `true` reads as `never-left`. `retryAfterMs`, when the
+ * failure carried one, wins over the backoff.
  */
 function nextRetryAt(
   entry: RetryFacts,
   startedAt: number,
   now: number,
   postsOnce: (channel: string) => boolean,
-  unposted = false,
+  proof: RetryProof | boolean = "keyed",
+  retryAfterMs = 0,
 ): number | null {
+  const kind: RetryProof = proof === true ? "never-left" : proof === false ? "keyed" : proof;
+  if (kind === "unknown") return null;
+  if (kind === "keyed" && !retriesItself(entry, postsOnce)) return null;
   const used = entry.retriesUsed || 0;
-  if ((!unposted && !retriesItself(entry, postsOnce)) || used >= OUTGOING_RETRY_ATTEMPTS) return null;
-  return Math.max(startedAt + outgoingRetryWait(used), now + OUTGOING_RETRY_FLOOR_MS);
+  const backoff = Math.max(startedAt + outgoingRetryWait(used), now + OUTGOING_RETRY_FLOOR_MS);
+  return retryAfterMs > 0 ? Math.max(backoff, now + retryAfterMs) : backoff;
 }
 
 export { OUTGOING_RETRY_ATTEMPTS, nextRetryAt, outgoingRetryWait, retriesItself };

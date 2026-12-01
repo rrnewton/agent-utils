@@ -5652,6 +5652,10 @@ const TUNING_BANDS = {
     "automatic tries before a person decides. None is the incident this exists for; past eight, " +
     "with each wait capped, a service that is down is asked again and again by a page nobody is " +
     "watching, and a message held behind it waits minutes before anyone is asked"],
+  OUTGOING_RETRY_LONG_MS: [60000, 600000,
+    "how long a send retries before its row says how long it has been retrying (#2614 " +
+    "vibe-talk-send-auto-retry). Under a minute a brief stall reads as a long one; past ten " +
+    "minutes a send stuck behind a down service still reads as a fresh failure"],
   SEND_UNDO_MS: [8000, 30000,
     "how long the Undo chip offers to take back a Dismiss in the outbox (#193 compose-draft-loss). " +
     "Under eight seconds a reader who has just seen what they did is still finding the chip; past " +

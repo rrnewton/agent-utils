@@ -6,6 +6,9 @@
 
 import { fmtDuration } from "./counts.ts";
 
+/** After this long retrying, the row says how long it has been retrying (`#2614`). */
+const OUTGOING_RETRY_LONG_MS = 120000;
+
 /** A pending send as its row's words read it. Unknown saved fields ride along unread. */
 export interface OutgoingStatusEntry {
   id: string;
@@ -22,6 +25,8 @@ export interface OutgoingStatusEntry {
   placement?: string;
   replyTo?: string | null;
   detail?: string;
+  retryingSince?: number;
+  outcomeUnknown?: boolean;
   progress?: { posted: number; parts: number } | null;
   confirming?: boolean;
   serverMs?: number | null;
@@ -62,10 +67,20 @@ export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: Outgoin
     return waiting.unsent ? `${prefix}Offline. Will send when online.` : `${prefix}Sending… Will retry when online.`;
   }
   if (waiting) {
+    // `#2614 vibe-talk-send-auto-retry`. Retrying for a while says for how long, so a long
+    // stall never reads as a fresh failure the reader has to act on.
+    const since = entry.retryingSince || 0;
+    if (since && now - since >= OUTGOING_RETRY_LONG_MS) {
+      const minutes = Math.max(2, Math.floor((now - since) / 60000));
+      return `${prefix}Sending… Retrying for ${minutes} min.`;
+    }
     const seconds = Math.max(1, Math.round((waiting.at - now) / 1000));
     // The cause is often a provider's clause without a full stop; another sentence follows it here.
     const cause = entry.detail && !/[.!?…]$/.test(entry.detail.trim()) ? `${entry.detail.trim()}.` : entry.detail;
     return `${prefix}Sending… ${cause} Retrying in ${seconds} s.`.replace(/\s+/g, " ");
+  }
+  if (entry.outcomeUnknown) {
+    return `${prefix}May have posted. Check the thread, then Retry or Discard.`;
   }
   if (entry.state === "unconfirmed") {
     return canRetry
@@ -104,6 +119,7 @@ export function waitingBehindWords(ahead: OutgoingStatusEntry, retry: OutgoingRe
     const seconds = Math.max(1, Math.round((waiting.at - now) / 1000));
     return `${which}, and goes again in ${seconds} s.`;
   }
+  if (ahead.outcomeUnknown) return `${which}, and may have posted. Check its thread, then Retry or Dismiss it to let this one go.`;
   // Only the actions its row offers, so the reader is never sent to a button that is not there.
   const actions = ["Retry", ...(aheadEditable ? ["Edit"] : [])];
   const choice = `${actions.join(", ")} or Dismiss it to let this one go.`;

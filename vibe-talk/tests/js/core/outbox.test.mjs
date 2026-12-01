@@ -19,12 +19,20 @@ test("`#624 voice-page-modularity`: when a lost send goes out again by itself, a
   assert.deepStrictEqual([retriesItself(keyed, once), retriesItself(keyed, never), retriesItself({ channel: "c" }, once)], [true, false, false]);
   assert.equal(retriesItself({ ...keyed, postedCount: 1, replyTo: "9" }, once), false, "a remainder starting with the reply went again");
   assert.equal(retriesItself({ ...keyed, postedCount: 1, replyTo: "9", continueIn: "t" }, once), true);
-  // From when the failed attempt started, never sooner than the floor; none after the last attempt.
+  // From when the failed attempt started, never sooner than the floor; no attempt cap (`#2614`).
   assert.equal(nextRetryAt(keyed, 1000, 1500, once), 4000);
   assert.equal(nextRetryAt(keyed, 1000, 60000, once), 61000, "a slow failure waited a full wait again");
-  assert.equal(nextRetryAt({ ...keyed, retriesUsed: OUTGOING_RETRY_ATTEMPTS }, 0, 0, once), null);
+  assert.equal(nextRetryAt({ ...keyed, retriesUsed: OUTGOING_RETRY_ATTEMPTS }, 0, 0, once), 20000,
+    "a transient failure stopped at a count instead of retrying until posted or refused");
   assert.equal(nextRetryAt({ channel: "c" }, 0, 0, once), null, "a send that may post twice went again");
   assert.equal(nextRetryAt({ channel: "c" }, 0, 0, never, true), 3000, "an attempt that posted nothing did not go again");
+  // `#2614 vibe-talk-send-auto-retry`: proof, not the provider alone, decides a repeat.
+  assert.equal(nextRetryAt({ channel: "c" }, 0, 0, never, "not-posted"), 3000,
+    "a positively not-posted send did not go again on a service that honours no key");
+  assert.equal(nextRetryAt(keyed, 0, 0, once, "unknown"), null,
+    "an unknown outcome went again on its own and could post twice");
+  assert.equal(nextRetryAt(keyed, 0, 0, once, "keyed", 45000), 45000,
+    "a Retry-After answer did not win over the backoff");
 });
 
 test("`#624 voice-page-modularity`: the recently dismissed, kept, pruned and saved, from the module alone", () => {

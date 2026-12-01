@@ -377,6 +377,123 @@ test("`#277 send-order`: another thread, or another channel, does not wait for a
   assert.deepEqual(sentTexts(page).slice(3), ["to Main, failing", "to Main, behind it"]);
 });
 
+// --- auto retry without a tap (`#2614 vibe-talk-send-auto-retry`) ----------------------------------
+//
+// The owner, 2026-11-30: reading and making several replies, the first hit a transient failure
+// and sat waiting for Retry, and the rest queued at the local client rather than going out.
+// On a service that honours no key these legs fail on the page before this change: a transient
+// failure there left the row to the reader. Every text here is invented.
+
+test("`#2614 vibe-talk-send-auto-retry`: a transient failure retries on its own, its thread drains in order, and another thread never waits", async () => {
+  const page = newPage();
+  const data = threadData();
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  page.chatProviderName = "Other Chat";
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await pickThread(page, "main");
+  let failed = false;
+  page.replyResponse = async (path, options) => {
+    const body = JSON.parse(options.body);
+    if (!failed && body.text === "first, fails once") {
+      failed = true;
+      return json(500, { error: "chat_error", detail: "Other Chat message send failed" });
+    }
+    return json(200, { posted: message({ id: `92614000000000000${page.repliesPosted.length}`,
+      content: body.text, ...(body.thread_id ? { thread: { id: body.thread_id, root_message_id: null,
+        is_root: false, reply_count: null, reply_count_exact: false } } : {}) }) });
+  };
+  await sendChannel(page, "first, fails once");
+  assert.equal(outgoingRows(page)[0].getAttribute("data-send-state"), "retrying",
+    "a transient failure on a service that honours no key waited for a tap");
+  await sendBehind(page, "second, same place");
+  await sendBehind(page, "third, same place");
+  await threadBadge(page.el("discord-log").children[1]).click();
+  await page.settle();
+  await sendChannel(page, "into the thread");
+  assert.deepEqual(postedWhere(page).map(([text]) => text), ["first, fails once", "into the thread"],
+    "another thread waited behind the failing head");
+  assert.equal(page.expireTimers(RETRY_FIRST_MS), 1, "the failed head was not armed to go again");
+  for (let step = 0; step < 4; step += 1) await settleSend(page);
+  assert.deepEqual(sentTexts(page),
+    ["first, fails once", "into the thread", "first, fails once", "second, same place", "third, same place"],
+    "the queue did not drain in order per destination, each exactly once");
+  assert.equal(posted(page)[0].idempotency_key, posted(page)[2].idempotency_key,
+    "the automatic retry went under another key");
+  assert.equal(outgoingRows(page).length, 0, "a row was left waiting for a tap");
+});
+
+test("`#2614 vibe-talk-send-auto-retry`: a permanent refusal still stops and asks, and a rate limit retries", async () => {
+  const page = await unkeyedChannel();
+  page.replyResponse = errorResponse(400, "invalid_request", "the message itself was refused");
+  await sendChannel(page, "refused for good");
+  assert.equal(outgoingRows(page)[0].getAttribute("data-send-state"), "failed");
+  page.expireTimers(60000);
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 1, "a permanent refusal was retried on its own");
+  page.replyResponse = errorResponse(429, "rate_limited", "slow down");
+  await outgoingRetry(outgoingRows(page)[0]).click();
+  await page.settle();
+  assert.equal(outgoingRows(page)[0].getAttribute("data-send-state"), "retrying",
+    "a 429 waited for a second tap");
+  postedAsSent(page);
+  assert.equal(page.expireTimers(RETRY_FIRST_MS), 1, "the rate-limited retry was not armed");
+  await settleSend(page);
+  assert.deepEqual(sentTexts(page), ["refused for good", "refused for good", "refused for good"]);
+  assert.equal(outgoingRows(page).length, 0);
+});
+
+test("`#2614 vibe-talk-send-auto-retry`: written offline, it goes on its own when the connection returns", async () => {
+  const page = await unkeyedChannel();
+  await page.setOnline(false);
+  await sendChannel(page, "written offline");
+  assert.match(outgoingRows(page)[0].text(), /Offline\. Will send when online\./);
+  assert.equal(page.repliesPosted.length, 0, "an offline send went out");
+  await page.setOnline(true);
+  await settleSend(page);
+  assert.deepEqual(sentTexts(page), ["written offline"], "the offline send did not drain on its own");
+  assert.equal(outgoingRows(page).length, 0);
+});
+
+test("`#2614 vibe-talk-send-auto-retry`: an unknown outcome never re-posts on its own, and only its thread waits", async () => {
+  const page = newPage();
+  const data = threadData();
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  page.chatProviderName = "Other Chat";
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await pickThread(page, "main");
+  page.replyResponse = gatewayLost;
+  page.outcomeResponse = async () => json(404, { error: "post_unknown", detail: "no record of that post" });
+  await sendChannel(page, "lost, maybe posted");
+  const lost = outgoingRows(page)[0];
+  assert.match(lost.text(), /May have posted\. Check the thread, then Retry or Discard\./,
+    "an unknown outcome was armed to post the same words twice");
+  postedAsSent(page);
+  await sendBehind(page, "behind the lost one");
+  await threadBadge(page.el("discord-log").children[1]).click();
+  await page.settle();
+  await sendChannel(page, "into the thread");
+  assert.deepEqual(postedWhere(page).map(([text]) => text), ["lost, maybe posted", "into the thread"],
+    "an unknown outcome held another thread, or re-posted itself");
+  page.expireTimers(120000);
+  await settleSend(page);
+  assert.deepEqual(postedWhere(page).map(([text]) => text), ["lost, maybe posted", "into the thread"],
+    "the lost send went again on its own after its wait");
+});
+
+test("`#2614 vibe-talk-send-auto-retry`: retrying for minutes says so, by the page clock alone", async () => {
+  const page = await unkeyedChannel();
+  page.replyResponse = errorResponse(500, "chat_error", "Other Chat message send failed");
+  await sendChannel(page, "stuck for minutes");
+  await passTime(page, 180000);
+  assert.match(outgoingRows(page)[0].text(), /Retrying for \d+ min\./,
+    "a long stall still read as a fresh failure");
+  assert.ok(page.repliesPosted.length > 6, "transient retries stopped at the old count");
+});
+
 test("`#277 send-order`: a send put back from Dismiss waits for the one already on its way, never beside it", async () => {
   const page = await keyedChannel();
   page.replyResponse = errorResponse(502, "chat_error", BRIDGE_FAILED);
@@ -820,7 +937,7 @@ test("`#448 send-dedupe`: Retry of a send the server has no record of carries th
   await sendChannel(page, "the same words");
   const row = outgoingRows(page)[0];
   assert.equal(row.getAttribute("data-send-state"), "unconfirmed");
-  assert.match(row.text(), /Check history before retrying/);
+  assert.match(row.text(), /May have posted\. Check the thread, then Retry or Discard\./);
   assert.equal(page.outcomeAsks.length, 1, "the page did not ask before leaving it to the reader");
   page.expireTimers(60000);
   await settleSend(page);

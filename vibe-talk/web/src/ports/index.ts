@@ -30,6 +30,8 @@ export interface HttpRequestInit {
 export interface HttpResponse {
   readonly status: number;
   readonly ok: boolean;
+  /** Response headers, where the transport exposes them (`Retry-After`, `#2614`). */
+  readonly headers?: { get(name: string): string | null };
   text(): Promise<string>;
 }
 

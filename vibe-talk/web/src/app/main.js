@@ -8443,6 +8443,7 @@ const outboxDispatch = createOutboxDispatch({
   cancellation: { create: () => browserPorts().cancellation.create() },
   random: () => Math.random(), api, token, identity: () => tokenFingerprint(token()),
   online: () => navigator.onLine !== false,
+  visible: () => typeof document === "undefined" || document.visibilityState !== "hidden",
   channelWritable: (channel) => knownChannel(channel)?.writable !== false,
   originView: () => selection().view, persist: () => persistOutgoingMessages(),
   renderOutgoing: () => renderOutgoingEverywhere(), renderRows: () => eachColumn(renderChannelRows),
@@ -8470,6 +8471,10 @@ const { queue: queueOutgoingMessage, retry: retryOutgoingMessage, schedule: sche
 // full window — some harnesses build one by hand — has no `window.addEventListener`.
 if (typeof window.addEventListener === "function") {
   window.addEventListener("online", () => outboxComposition.resumeOnOnline());
+  // `#2614 vibe-talk-send-auto-retry`. Seen again after timers were held: due retries fire at once.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") resumeOutgoingRetries();
+  });
 }
 /**
  * Taking a send back (web/src/view/channel `createSendTakeBack`, `#624 voice-page-modularity`):

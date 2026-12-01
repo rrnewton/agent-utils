@@ -32,6 +32,8 @@ export type ApiRequestError = Error & {
   timedOut?: boolean;
   shownInPill?: boolean;
   gatewayStatus?: number;
+  /** A Retry-After answer in milliseconds, when one was given (`#2614`). */
+  retryAfterMs?: number;
   body?: unknown;
 };
 
@@ -104,6 +106,17 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       error.network = true;
       throw error;
     }
+    // `#2614 vibe-talk-send-auto-retry`. A Retry-After answer (seconds, or an HTTP date) rides
+    // on the failure, so a rate-limited send waits as long as it was told to.
+    let retryAfterMs = 0;
+    try {
+      const given = response.headers && response.headers.get("Retry-After");
+      if (given) {
+        const seconds = Number(given);
+        const at = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(given) - Date.now();
+        if (Number.isFinite(at) && at > 0) retryAfterMs = at;
+      }
+    } catch (_error) { /* no header to honour */ }
     const text = await response.text();
     let payload: unknown = null;
     try {
@@ -111,6 +124,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     } catch (_error) {
       const error: ApiRequestError = new Error(`vibe-talk returned non-JSON (HTTP ${response.status})`);
       if (!response.ok) error.gatewayStatus = response.status;
+      if (retryAfterMs) error.retryAfterMs = retryAfterMs;
       throw error;
     }
     if (!response.ok) {
@@ -137,6 +151,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       // is for the reader; these two are for the code.
       error.status = response.status;
       error.code = code;
+      if (retryAfterMs) error.retryAfterMs = retryAfterMs;
       // ...and the server's own sentence on its own, for the places that want prose rather than a
       // diagnosis. `error.message` is the right thing on a status line, where the code and the
       // status are what an operator acts on; it is the wrong thing in a standing sentence that a

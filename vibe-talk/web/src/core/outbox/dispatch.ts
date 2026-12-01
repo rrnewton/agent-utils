@@ -8,6 +8,7 @@
 // owner holds every attempt, wait, queued credential and automatic-retry hold.
 
 import { nextRetryAt, retriesItself as retryDecision } from "./retries.ts";
+import type { RetryProof } from "./retries.ts";
 import { createOutboxPump, createSendNumbers } from "./pump.ts";
 import { editableSend as editableDecision, waitingItsTurn as waitingDecision } from "./state.ts";
 import type { OutboxStore } from "./store.ts";
@@ -71,6 +72,10 @@ export interface DispatchEntry {
   showTimes: boolean;
   detail: string;
   retriesUsed?: number;
+  /** When automatic retrying of this send began (`#2614`); cleared when it is sent or retried by hand. */
+  retryingSince?: number;
+  /** The outcome check could not say whether this send posted (`#2614`): it waits for a person. */
+  outcomeUnknown?: boolean;
   progress?: { posted: number; parts: number } | null;
   confirming?: boolean;
   resolveOnly?: { detail: string } | null;
@@ -97,6 +102,8 @@ export type DispatchFailure = Error & {
   code?: string;
   gatewayStatus?: number;
   removed?: boolean;
+  /** A Retry-After answer in milliseconds, when the failure carried one (`#2614`). */
+  retryAfterMs?: number;
 };
 
 /** An automatic send held for its time, or for the connection. */
@@ -104,6 +111,8 @@ export interface OutgoingRetryHold {
   at: number;
   offline: boolean;
   unsent: boolean;
+  /** Held because the page is hidden (`#2614`): no timer runs until it is seen again. */
+  hidden?: boolean;
   identity: unknown;
   timer: TimerHandle | null;
 }
@@ -127,6 +136,8 @@ export interface OutboxDispatchDependencies {
   token(): string;
   identity(): unknown;
   online(): boolean;
+  /** Whether the page is in view (`#2614`): retries pause while it is hidden. Default in view. */
+  visible?(): boolean;
   channelWritable(channel: string): boolean;
   originView(): string;
   persist(): void;
@@ -290,6 +301,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     cancelOutgoingRetry(id);
     // A person deciding starts the automatic schedule again, should this attempt fail too.
     entry.retriesUsed = automatic ? (entry.retriesUsed || 0) + 1 : 0;
+    if (!automatic) {
+      entry.retryingSince = undefined;
+      entry.outcomeUnknown = false;
+    }
     if (!deps.channelWritable(entry.channel)) {
       entry.detail = "This channel is read-only.";
       persistOutgoingMessages();
@@ -328,9 +343,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   //   * Never two POSTs on the wire to one destination at once, whatever their order — a send put back
   //     from Dismiss waits for the one already going out.
   //   * Other destinations are not held: a thread does not wait for the main channel or another thread.
-  //   * A reply whose thread is still to be found out (`placeReplyTarget`) may be bound for any
-  //     destination in its channel, so whatever was written after it in that channel waits for it
-  //     until it is placed, and then for its delivery only if both go to the same place. A ticked
+  //   * A reply whose thread is still to be found out (`placeReplyTarget`) holds only sends
+  //     answering the same parent, which may share its thread, until it is placed (`#2614
+  //     vibe-talk-send-auto-retry`); other threads and channels never wait for it. A ticked
   //     post-to-main (`#1052 post-to-main`) is not one of those: its destination is already known,
   //     so it is never placed and holds only its own top-level lane.
   //   * The rest of a post cut in parts, after a 207, goes where the server said the parts after the
@@ -371,6 +386,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    * not yet placed, or a POST in one of its lanes already on the wire. For a reply still to be placed,
    * only an earlier one not yet placed either: one read places both.
    */
+  /** Whether two sends answer the same parent, so an unplaced one may be bound for the other's thread. */
+  function sameReplyParent(a: DispatchEntry, b: DispatchEntry): boolean {
+    return Boolean(a.replyTo && b.replyTo && a.replyTo === b.replyTo);
+  }
+
   function outgoingBlocker(entry: DispatchEntry): DispatchEntry | null {
     const lanes = outgoingLanes(entry);
     let earlier = true;
@@ -381,11 +401,20 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       }
       if (other.channel !== entry.channel || other.state === "sent" || !other.remaining) continue;
       if (needsPlacing(other)) {
-        if (earlier) return other;
+        // `#2614 vibe-talk-send-auto-retry`. An unplaced reply once held its whole channel. It now
+        // holds only sends answering the same parent, which may share its thread; every other
+        // thread and channel goes at once, so a stuck placing never queues the rest.
+        if (earlier && sameReplyParent(entry, other)) return other;
+        continue;
+      }
+      if (lanes === null) {
+        // Placing this one: only a send already on the wire in its channel, which may be bound
+        // for the thread this one will join, goes first.
+        if (other.state === "sending" && other.phase === "posting") return other;
         continue;
       }
       const otherLanes = outgoingLanes(other);
-      if (lanes === null || otherLanes === null || !otherLanes.some((lane) => lanes.includes(lane))) continue;
+      if (otherLanes === null || !otherLanes.some((lane) => lanes.includes(lane))) continue;
       if (earlier || (other.state === "sending" && other.phase === "posting")) return other;
     }
     return null;
@@ -504,8 +533,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         // post anything twice, and every message written after this reply in its channel waits for
         // it. A message the read does not carry is an answer, and is left to the reader.
         const transient = Boolean(failure.network || failure.timedOut || (failure.status || 0) >= 500 ||
-          failure.status === 408 || (failure.gatewayStatus || 0) >= 500);
-        const again = transient && planOutgoingRetry(entry, startedAt, true);
+          failure.status === 408 || failure.status === 429 || (failure.gatewayStatus || 0) >= 500);
+        const again = transient && planOutgoingRetry(entry, startedAt, true, failure.retryAfterMs || 0);
+        if (again) entry.retryingSince = entry.retryingSince || startedAt;
         entry.detail = deps.redact(again ? cause : `${cause} Retry once the channel can be read.`);
         return;
       }
@@ -613,6 +643,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     // Whether this attempt failed in a way that could succeed later — a timeout, a lost connection,
     // the provider's 5xx — rather than with an answer. Only such a failure goes again on its own.
     let transient = false;
+    // Why going again cannot post the same words twice (`#2614`); `unknown` never goes again alone.
+    let proof: RetryProof = "unknown";
+    let retryAfterMs = 0;
     // When this attempt started: the next one's wait counts from here (`planOutgoingRetry`).
     const startedAt = now();
     // The post's answer when it was found without posting (`settleFromServer`), and whether such an
@@ -689,8 +722,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           ? deps.readableCause(payload.detail, deps.serviceOf(entry.channel))
           : "The remaining delivery could not be confirmed.");
         // Only an attempt this page made retries on its own; an outcome found for an
-        // earlier attempt (`resolveOnly`) leaves the send to the reader.
+        // earlier attempt (`resolveOnly`) leaves the send to the reader. The server still
+        // holds the key and says the post was not sent: a positive not-posted answer (`#2614`).
         transient = !payloadFound;
+        proof = "not-posted";
         return;
       }
       if (payload && payload.error === "partially_posted") {
@@ -721,6 +756,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         // Said by the server, which knows whether the provider answered or merely failed to; an
         // older server does not say, and its 207 is left to the reader.
         transient = payload.retryable === true && Boolean(entry.remaining);
+        // The 207 itself proves what landed; the unsent remainder is positively not posted.
+        // Where the remainder is not resumable as the same request, only a keyed provider's
+        // guarantee can carry it (`#2614`).
+        proof = payload.resumable === true ? "not-posted" : "keyed";
         // Also the server's to say: whether sending the unsent text again repeats the part that
         // failed as the same request, under the words and key it had. Where it does not — a code
         // block cut across that part, a part repeated among those posted — no later attempt can be
@@ -747,6 +786,8 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       entry.observedParts = entry.parts.filter((part) => observed.has(part.id)).map((part) => part.id);
       outgoingObservations.set(entry.id, new Set(entry.observedParts));
       entry.state = "sent";
+      entry.retryingSince = undefined;
+      entry.outcomeUnknown = false;
       entry.upstreamTick = true;
       entry.tickFailed = false;
       if (entry.upstreamMs === null) entry.upstreamMs = Math.max(0, now() - (entry.sendStartedAt || now()) - (entry.serverMs || 0));
@@ -794,7 +835,8 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       if (entry.upstreamMs === null && entry.serverTick) {
         entry.upstreamMs = Math.max(0, now() - (entry.sendStartedAt || now()) - (entry.serverMs || 0));
       }
-      entry.state = (failure.status || 0) >= 400 && (failure.status || 0) < 500 && failure.status !== 408
+      entry.state = (failure.status || 0) >= 400 && (failure.status || 0) < 500 &&
+          failure.status !== 408 && failure.status !== 429
         ? "failed" : "unconfirmed";
       if (entry.state === "unconfirmed") entry.mayHavePosted = true;
       outgoingObservations.delete(entry.id);
@@ -804,10 +846,24 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         ? "The connection to vibe-talk failed before delivery was confirmed."
         : (failure.gatewayStatus || 0) >= 500 ? `vibe-talk did not answer (HTTP ${failure.gatewayStatus}).`
           : deps.readableFailure(failure, deps.serviceOf(entry.channel)));
-      // Never a refusal: a 4xx is an answer, and asking again asks the same question. A gateway's
-      // own 5xx page in front of this server is as unanswered as the server's own 5xx.
-      transient = Boolean(failure.network || failure.timedOut || (failure.status || 0) >= 500 || failure.status === 408 ||
-        (failure.gatewayStatus || 0) >= 500);
+      // Never a refusal: a 4xx other than 408 and 429 is an answer, and asking again asks the
+      // same question (`#2614`). A gateway's own 5xx page in front of this server is unanswered.
+      transient = Boolean(failure.network || failure.timedOut || (failure.status || 0) >= 500 ||
+        failure.status === 408 || failure.status === 429 ||
+        (failure.gatewayStatus || 0) >= 500 || failure.gatewayStatus === 408);
+      retryAfterMs = failure.retryAfterMs || 0;
+      if (transient) {
+        // `#2614 vibe-talk-send-auto-retry`. Why a repeat cannot post twice: the provider
+        // honours the key; the device was offline, so the request never reached the server;
+        // or the server itself answered (its own 5xx, 408 or 429, not a gateway's page and
+        // not a gateway's JSON), which positively says this post was not posted. Anything
+        // else lost its answer, and the outcome ask in `postOutgoing` already could not
+        // answer: unknown, and the automatic path stops rather than risk a second post.
+        if (retriesItself(entry)) proof = "keyed";
+        else if (failure.network && !deps.online()) proof = "never-left";
+        else if ((failure.status || 0) > 0 && !(failure.gatewayStatus || 0) && failure.code !== "error") proof = "not-posted";
+        else proof = "unknown";
+      }
     } finally {
       if (timer !== null) deps.clock.clearTimeout(timer);
       job.cancel = null;
@@ -816,7 +872,17 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       entry.progress = null;
       entry.confirming = false;
       entry.resolveOnly = null;
-      if (transient && !job.stopped) planOutgoingRetry(entry, startedAt);
+      if (transient && !job.stopped) {
+        const armed = planOutgoingRetry(entry, startedAt, proof, retryAfterMs);
+        if (armed) {
+          entry.retryingSince = entry.retryingSince || startedAt;
+          entry.outcomeUnknown = false;
+        } else if (proof === "unknown") {
+          // `#2614`. Unknown never re-posts on its own; only this send's thread waits.
+          entry.outcomeUnknown = true;
+          entry.retryingSince = undefined;
+        }
+      }
       persistOutgoingMessages();
       deps.renderRows();
       // `#277 reply-in-column`. After the rows, the outbox's among them: what is said points at one. Not
@@ -965,8 +1031,17 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    * — so going again is safe whether or not the provider honours a key, and spends one of the same
    * OUTGOING_RETRY_ATTEMPTS. `#277 send-order`.
    */
-  function planOutgoingRetry(entry: DispatchEntry, startedAt: number, unposted = false): boolean {
-    const at = nextRetryAt(entry, startedAt, now(), channelPostsOnce, unposted);
+  /** Whether the page is in view; a harness without the answer is taken as in view. */
+  function pageVisible(): boolean {
+    try {
+      return deps.visible ? deps.visible() : true;
+    } catch (_error) {
+      return true;
+    }
+  }
+
+  function planOutgoingRetry(entry: DispatchEntry, startedAt: number, proof: RetryProof | boolean = "keyed", retryAfterMs = 0): boolean {
+    const at = nextRetryAt(entry, startedAt, now(), channelPostsOnce, proof, retryAfterMs);
     if (at === null) return false;
     holdOutgoingMessage(entry, { at, offline: !deps.online(), unsent: false });
     return true;
@@ -981,7 +1056,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   function holdOutgoingMessage(entry: DispatchEntry, { at, offline, unsent }: { at: number; offline: boolean; unsent: boolean }): void {
     cancelOutgoingRetry(entry.id);
     const delay = Math.max(0, at - now());
+    const hidden = !offline && !pageVisible();
     const waiting: OutgoingRetryHold = { at, offline, unsent, identity: deps.identity(), timer: null };
+    if (hidden) waiting.hidden = true;
     waiting.timer = deps.clock.setTimeout(() => fireOutgoingRetry(entry.id), delay);
     outgoingRetries.set(entry.id, waiting);
   }
@@ -1000,6 +1077,12 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     if (!waiting || !entry) return;
     if (waiting.timer !== null) deps.clock.clearTimeout(waiting.timer);
     waiting.timer = null;
+    if (!pageVisible()) {
+      waiting.hidden = true;
+      renderOutgoingEverywhere();
+      return;
+    }
+    waiting.hidden = false;
     // Signed in as someone else since: this is not a send that person made.
     if (waiting.identity !== deps.identity()) {
       outgoingRetries.delete(id);
@@ -1016,6 +1099,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   /** The connection is back, or the page is in view again after its timers were held. */
   function resumeOutgoingRetries(): void {
     for (const [id, waiting] of [...outgoingRetries]) {
+      if (!pageVisible()) continue;
       const due = waiting.offline || waiting.at <= now();
       if (due) fireOutgoingRetry(id);
     }
