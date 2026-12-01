@@ -4029,3 +4029,86 @@ def test_loadgen_counts_only_published_run_records(
     loadgen = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loadgen)
     assert loadgen._own_gates_running() == 1
+
+
+def test_one_read_error_on_any_read_of_a_live_run_never_admits_beside_it(
+        tmp_path: Path) -> None:
+    """#2660 review race: a grant read each run record twice, so a record
+    that read whole the first time and failed the second was dropped from
+    the class rules' count, and a shared ticket was admitted beside a live
+    exclusive run. One snapshot decides now: whichever single read of the
+    record fails, the grant is refused."""
+    gate = _gate_module()
+    for failing_read in range(1, 9):
+        root = tmp_path / f"case-{failing_read}" / "admission"
+        adm = gate.Admission(root, 2)
+        record = root / "runs" / "100-live.json"
+        record.write_text(json.dumps({"id": "100-live", "pid": os.getpid(), "class": "exclusive",
+                                      "queued_at": 0, "command": [], "rerun": False}))
+        _ticket(root, "200-mine", 1)
+        reads = [0]
+        real_read_bytes = Path.read_bytes
+
+        def read_bytes(path: Path, record: Path = record, reads: list[int] = reads,
+                       failing_read: int = failing_read) -> bytes:
+            if path == record:
+                reads[0] += 1
+                if reads[0] == failing_read:
+                    raise OSError(24, "Too many open files", str(path))
+            return real_read_bytes(path)
+
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(Path, "read_bytes", read_bytes)
+            granted = adm.try_grant("200-mine", "shared")
+        assert granted is False, f"admitted beside an exclusive run when read {failing_read} failed"
+        assert record.exists()
+
+
+def test_a_shared_run_that_failed_one_read_admits_once_it_reads_again(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2660: the refusal lasts only while the record cannot be read; with
+    a free shared slot the next pass admits."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 2)
+    record = root / "runs" / "100-live.json"
+    record.write_text(json.dumps({"id": "100-live", "pid": os.getpid(), "class": "shared",
+                                  "queued_at": 0, "command": [], "rerun": False}))
+    _ticket(root, "200-mine", 1)
+    real_read_bytes = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path == record:
+            raise OSError(5, "Input/output error", str(path))
+        return real_read_bytes(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", read_bytes)
+        assert adm.try_grant("200-mine", "shared") is False
+    assert adm.try_grant("200-mine", "shared") is True
+
+
+def test_a_hold_read_that_errors_then_reads_a_live_hold_is_held(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2660: a read error followed by a whole, live hold on the re-read is
+    that hold (its own end and reason), not "no hold"."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    root.mkdir()
+    monkeypatch.setenv("GATE_ADMISSION_DIR", str(root))
+    hold_file = root / "hold.json"
+    hold_file.write_text(json.dumps({"until": 4102444800.0, "reason": "cpu reading", "set_at": 1}))
+    real_read_bytes = Path.read_bytes
+    failures = [OSError(5, "Input/output error", str(hold_file))]
+
+    def read_bytes(path: Path) -> bytes:
+        if path == hold_file and failures:
+            raise failures.pop()
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(gate, "_settle_pause", lambda: None, raising=False)
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", read_bytes)
+        held = gate.active_hold(now=1000.0)
+    assert held is not None and held["reason"] == "cpu reading"
+    assert held["until"] == 4102444800.0

@@ -389,7 +389,9 @@ as a hold (empty, partial, malformed, or a read error that persists over
 the re-reads) counts as a hold until released: the hold fails closed
 (#1954, #2660). Version skew: a gate.py copy older than #1954 (a pinned
 snapshot, another lane's checkout) reads such a file as no hold, so a hold
-is only fail-closed for gates that run this code. $GATE_HOLD_NOW (ISO 8601)
+is only fail-closed for gates that run this code; likewise a waiter older
+than #2660 leaves an unreadable runs/ record out of its count and can
+grant past it. $GATE_HOLD_NOW (ISO 8601)
 overrides the clock for tests.
 """
 from __future__ import annotations
@@ -3603,32 +3605,34 @@ class Admission:
         return out
 
     def runs(self) -> list[dict[str, object]]:
-        """The readable run records. Under the admission lock an unusable
-        one is named as blocking every grant (#2660); see unusable_runs."""
-        out = []
-        for path in sorted((self.root / "runs").glob("*.json")):
-            if not self._held:
+        """The readable run records. A grant decides from one snapshot of
+        both these and the unusable ones (run_records, #2660)."""
+        if not self._held:
+            out = []
+            for path in sorted((self.root / "runs").glob("*.json")):
                 data = self.entry(path)
-            else:
-                data, why = read_state_json(path, settle=False)
-                if why is not None:
-                    _state_note(path, why, f"{UNUSABLE_RUN_EFFECT} ({UNUSABLE_RUN_CLEAR}):",
-                                issue="#2660")
-            if data is not None:
-                out.append(data)
-        return out
+                if data is not None:
+                    out.append(data)
+            return out
+        return self.run_records()[0]
 
-    def unusable_runs(self) -> list[tuple[Path, str]]:
-        """Run records that are present but cannot be used (#2660): a read
-        error, or whole JSON that is not an object. Each may be a live
+    def run_records(self) -> tuple[list[dict[str, object]], list[tuple[Path, str]]]:
+        """One read of every run record (#2660): the readable records, and
+        (path, why) for each one present but unusable (a read error, or
+        whole JSON that is not an object). An unusable record may be a live
         gate's slot whose class is unknown, so while one exists no gate is
-        granted; the reap never removes one. The caller holds the lock."""
-        out: list[tuple[Path, str]] = []
+        granted, and the reap never removes one. Both lists come from the
+        same read, so a record cannot read in one and fail in the other.
+        The caller holds the admission lock."""
+        records: list[dict[str, object]] = []
+        unusable: list[tuple[Path, str]] = []
         for path in sorted((self.root / "runs").glob("*.json")):
             data, why = read_state_json(path, settle=False)
-            if data is None and why is not None:
-                out.append((path, why))
-        return out
+            if data is not None:
+                records.append(data)
+            elif why is not None:
+                unusable.append((path, why))
+        return records, unusable
 
     def parent_is_live(self, run_id: str) -> bool:
         """Whether `run_id` names a parent run whose holder still lives: the
@@ -3750,7 +3754,7 @@ class Admission:
         # #2660: an unusable run record blocks every class; its class and
         # owner cannot be read, so it counts as a running exclusive gate.
         unreadable: list[tuple[str, dict[str, object], str]] = [
-            ("run", {"id": path.name, "path": str(path), "unusable": why}, "unusable")
+            ("run", {"id": path.stem, "path": str(path), "unusable": why}, "unusable")
             for path, why in (unusable or [])
         ]
         if cls == "exclusive":
@@ -3805,15 +3809,17 @@ class Admission:
             ids = [str(data["id"]) for _, data in tickets]
             if run_id not in ids:
                 return False
-            # #2660: no grant at all while a run record cannot be read; the
-            # same rows lead grant_blockers' answer for `queue --explain`.
-            unusable = self.unusable_runs()
+            # #2660: one snapshot of the run records decides the grant: no
+            # grant at all while one cannot be read, and the class rules
+            # see exactly the records that read (the same rows lead
+            # grant_blockers' answer for `queue --explain`).
+            runs, unusable = self.run_records()
             for path, why in unusable:
                 _state_note(path, why, f"{UNUSABLE_RUN_EFFECT} ({UNUSABLE_RUN_CLEAR}):",
                             issue="#2660")
             if unusable:
                 return False
-            if self.grant_blockers(run_id, cls, tickets, self.runs()):
+            if self.grant_blockers(run_id, cls, tickets, runs):
                 return False
             for path, data in tickets:
                 if str(data["id"]) == run_id:
@@ -4960,10 +4966,9 @@ def show_status(args: argparse.Namespace) -> int:
         adm._reap()
         ticket_data = [d for _, d in adm.tickets()]
         queue = [(str(d["id"]), str(d["class"])) for d in ticket_data]
-        run_data = adm.runs()
+        run_data, unusable = adm.run_records()
         runs = [(str(d["id"]), str(d.get("class"))) for d in run_data]
         deferred_data = adm.deferred()
-        unusable = adm.unusable_runs()
     finally:
         adm._unlocked()
     rows = adm.history()
@@ -5118,9 +5123,8 @@ def show_queue(args: argparse.Namespace) -> int:
     try:
         adm._reap()
         tickets = adm.tickets()
-        runs = adm.runs()
+        runs, unusable = adm.run_records()
         deferred_data = adm.deferred()
-        unusable = adm.unusable_runs()
     finally:
         adm._unlocked()
     enabled, source = phase_priority()
