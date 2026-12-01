@@ -2041,122 +2041,62 @@ def _known_red_today() -> dt.date:
 # An entry expires at most this many days ahead of today (#2536): a known red is
 # re-shown on main, or it leaves the list.
 KNOWN_RED_MAX_DAYS = 14
-# How much of a failed step's log its entry's signatures are matched against.
-KNOWN_RED_TAIL_BYTES = 64 * 1024
-
-
-def _known_red_patterns(entry: dict[str, object], key: str, what: str) -> list[re.Pattern[str]]:
-    """The compiled regular expressions of `entry[key]` (one, or a list of
-    them). Refused: none, one that does not compile, and one that matches
-    the empty string, which would match any short or empty text."""
-    raw = entry.get(key)
-    sources = [raw] if isinstance(raw, str) else raw
-    if not isinstance(sources, list) or not sources \
-            or not all(isinstance(one, str) and one for one in sources):
-        raise ValueError(f"needs {key}: one regular expression, or a list of them, {what}")
-    patterns: list[re.Pattern[str]] = []
-    for one in sources:
-        assert isinstance(one, str)
-        try:
-            pattern = re.compile(one, re.MULTILINE)
-        except re.error as exc:
-            raise ValueError(f"its {key} {one!r} is not a regular expression: {exc}") from exc
-        probe = next((text for text in _TOO_BROAD_PROBES if pattern.search(text) is not None), None)
-        if probe is not None:
-            raise ValueError(f"its {key} {one!r} matches {probe!r}, so almost any text would match")
-        if key == "signature":
-            if _longest_literal(one) < KNOWN_RED_MIN_SIGNATURE_LITERAL:
-                raise ValueError(f"its {key} {one!r} has no literal text of at least "
-                                 f"{KNOWN_RED_MIN_SIGNATURE_LITERAL} characters")
-            steps = {step for step, line in _CORPUS_FAILURE_LINES if pattern.search(line)}
-            if len(steps) > 1:
-                raise ValueError(f"its {key} {one!r} matches the failures of {len(steps)} different "
-                                 f"steps ({', '.join(sorted(steps)[:3])}), so it names no one form")
-        else:
-            if _longest_literal(one) < KNOWN_RED_MIN_NAME_LITERAL:
-                raise ValueError(f"its {key} {one!r} has no literal text of at least "
-                                 f"{KNOWN_RED_MIN_NAME_LITERAL} characters")
-            names = [name for name in _CORPUS_TEST_NAMES if pattern.fullmatch(name)]
-            if len(names) > 1:
-                raise ValueError(f"its {key} {one!r} matches {len(names)} different tests")
-        patterns.append(pattern)
-    return patterns
-
+# How much of a failed step's log is read: the whole log, up to this bound (a Rust step's log is
+# near a megabyte, and its failures can be anywhere in it). A longer log cannot be read whole, so
+# it shows nothing known.
+KNOWN_RED_LOG_LIMIT_BYTES = 32 * 1024 * 1024
+# The shortest literal run a signature must contain, so that it names something specific.
+KNOWN_RED_MIN_SIGNATURE_LITERAL = 12
 
 # Short texts that no real failure form matches: an expression that matches one of them (the empty
-# string, any character, a word boundary, a digit) would match nearly any log or test name.
+# string, any character, a word boundary, a digit) would match nearly any log.
 _TOO_BROAD_PROBES = ("", "a", " ", "x1", "\n", "_")
-# Test names of every shape a step reports: a `tests` glob that matches all of them covers any test.
-_TEST_NAME_PROBES = ("a", "x::y", "tests/x.py::test_y", "some test name", "mod.Case.test_1 (pkg.mod)",
-                     "src/lib.rs - f (line 3)")
-# A corpus of real failing-test names and real failure lines, each from a different gate step (taken
-# from kept gate evidence, 2026-11-28 to 12-01). A known-red form names ONE failure: a `tests` glob or
-# a `culprit` that matches more than one of these names, or a signature that matches the lines of more
-# than one of these steps, is too broad to be anyone's known form.
-_CORPUS_TEST_NAMES = (
-    "wrkslots/tests/test_census_late_fork.py::test_naming_matches_read_argv_and_environ_from_proc",
-    "tests/test_private_tmp.py::test_a_host_temp_root_past_its_bound_stops_the_command_with_a_named_refusal",
-    "wrkslots/tests/test_validate_nested_git_policy.py::test_audit_and_validation_removal_agree_on_one_tree[core-worktree]",
-    "cli_donor/cli_donor::a_mid_run_root_donor_job_records_the_base_it_was_planned_on",
-    "tests/test_agentctl_chat_input.py::test_subscription_write_is_bounded_if_command_never_reads_stdin",
-    "cli_run/cli_run::adaptive_window_grows_on_landings_and_halves_on_a_red_that_timed_out",
-    "model_harness/model_harness::auto_drain_spawns_bounded_helper",
-    "wrkslots/tests/test_slice_fallbacks.py::test_sealed_remove_completes_through_the_teardown_closure",
-    "tests/test_wrkviz_serve_rust.py::test_serve_matches_python",
-    "replay/replay::credential_get_bound_is_measured_on_the_monotonic_clock",
-    "wrkslots/tests/test_cpu_time_budgets.py::test_item_scan_refuses_on_cpu_naming_cpu_budget",
-    "wrkslots/tests/test_lifecycle.py::test_recover_clears_leftover_registration_only_in_second_repo",
-    "agentctl/foreign/tests/test_agent_runner.py::test_stop_marker_preserves_active_turn_grace_period",
-    "tests/test_artifact_ready.py::test_dependent_releases_at_signal_while_producer_keeps_running",
-    "cli_confirm_async/cli_confirm_async::a_cancelled_probe_is_handled_without_blaming_the_run",
-    "directory/directory::rejection_looks_up_the_exact_human_account_before_writing_as_the_app",
-    "dagrun/dagrun::scheduler::tests::a_dead_cpu_budget_monitor_says_the_budget_is_no_longer_enforced",
-    "tests/test_proccpu.py::test_native_nonleader_exec_preserves_held_identity",
-    "tests/test_gate_admission.py::test_observe_mode_logs_and_never_waits",
-    "cli/cli::a_late_signal_after_a_reader_stopped_keeps_what_gh_wrote",
-    "run_engine_e2e/run_engine_e2e::sweep_concurrent_with_itself_terminalizes_once",
-    "cli_pipeline/cli_pipeline::first_batch_validates_before_completed_plan_is_consumed",
-    "src/lib.rs - plan::Plan (line 41)",
-    "test_reload (pkg.tests.test_config.ConfigTest.test_reload)",
-)
+# Real failure lines of different gate steps, each a verbatim part of a line in kept gate
+# evidence (2026-11-28 to 12-01; test names and assertion texts only). A known-red signature names
+# ONE failure: one that matches the failures of more than one of these steps is too broad to be
+# anyone's known form.
 _CORPUS_FAILURE_LINES = (
     ("python.wrkslots.shard-13", "AssertionError: assert set() == {'argv', 'environ'}"),
     ("python.wrkslots.shard-1", "AssertionError: assert 'DELETABLE' == 'UNKNOWN'"),
     ("vibe-talk.check.documents-read-browser", "AssertionError: the server voice was never asked to say the document"),
     ("vibe-talk.check.islands-browser", "AssertionError: desk-1280: the steps back after the trim brought nothing older"),
     ("vibe-talk.check.search-typing-stays-browser", "FAIL: typing a search moved the row being read:"),
-    ("vibe-talk.shots.screenshots-desks", "state '10-row-held' was NOT reached: the walk into it did not complete (TimeoutError)"),
-    ("rust.agent-teams.test", "thread 'auto_drain_spawns_bounded_helper' panicked at agent-teams/tests/model_harness.rs:1062:5:"),
-    ("rust.gh-paced.test", "thread 'credential_get_bound_is_measured_on_the_monotonic_clock' panicked at gh-paced/tests/replay.rs:2161:5:"),
+    ("vibe-talk.shots.screenshots-desks", "state '82-agent-replies-jump' was NOT reached: the walk into it did not complete (TimeoutError)"),
+    ("rust.agent-teams.test", "panicked at agent-teams/tests/model_harness.rs:1062:5:"),
+    ("rust.gh-paced.test", "panicked at gh-paced/tests/replay.rs:2161:5:"),
     ("rust.dagrun.test", "called `Result::unwrap()` on an `Err` value: Unavailable(\"malformed stat\")"),
     ("vibe-talk.check.labels-browser", "AssertionError: phone-dark: Enter on the first option did not pick Pinned"),
     ("vibe-talk.check.search-unmatched-browser", "AssertionError: desk: All channels did not interleave the other channel's hit"),
-    ("rust.agentctl.test", "assertion `left == right` failed: a dead monitor must be audible exactly once; warnings were []"),
+    ("rust.agentctl.test", "assertion failed: created.status.success()"),
     ("rust.merge-queue.test", "##TEST-END cli_run/cli_run::adaptive_window_grows_on_landings_and_halves_on_a_red_that_timed_out failed"),
-    ("vibe-talk.shots.screenshots-phones", "state '154-label-longpress-menu' was NOT reached: the walk into it did not complete (Error)"),
-    ("vibe-talk.test.unit", "the writer did not catch up: CacheStats { ops_applied: 28 }"),
+    ("vibe-talk.shots.screenshots-phones", "state '153-label-longpress-sheet' was NOT reached: the walk into it did not complete (Error)"),
     ("vibe-talk.check.page-update-reload-browser", "TimeoutError: Page.wait_for_selector: Timeout 20000ms exceeded."),
-    ("python.wrkviz.shard-0", "AssertionError: server banner did not arrive within 15.0s; stderr so far: ''"),
     ("vibe-talk.check.mention-jump-browser", "TimeoutError: Page.wait_for_function: Timeout 20000ms exceeded."),
     ("vibe-talk.check.keyboard-browser", "AssertionError: back from Settings the list was at 3918, not where the reader left it (3945)"),
-    ("python.dagrun.shard-1", "AssertionError: assert (1795959821.6781213 - 1795959816.607852) < 4.0"),
     ("vibe-talk.check.read-aloud-blocks-browser", "AssertionError: the blocks were not each asked for once, in order: [0, 0, 1, 2, 3]"),
     ("python.agentctl.shard-1", "AssertionError: assert ['identity', 'served'] == ['identity']"),
     ("vibe-talk.check.scroll-stability-browser", "AssertionError: desk-1280: scrolled to the head of the long thread, no older page was asked for"),
-    ("python.repository-infrastructure.test", "FAILED tests/test_gate_admission.py::test_memory_floor_light_rerun_class - AssertionError"),
-    ("rust.local-ci-hub.test", "test result: FAILED. 41 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"),
     ("python.wrkslots.shard-9", "AssertionError: assert 4096 == 0"),
 )
-# The shortest literal run a signature must contain, and the fewest literal characters a `tests`
-# glob or a `culprit` must keep, so that a form names something specific.
-KNOWN_RED_MIN_SIGNATURE_LITERAL = 12
-KNOWN_RED_MIN_NAME_LITERAL = 8
+# Real text of PASSING runs, each a verbatim part of a line in kept gate logs: a signature that
+# matches any of it matches logs that show no failure at all.
+_CORPUS_PASSING_LINES = (
+    "##TEST-START cli_run/cli_run::batch_gate_below_the_rate_forces_width_one",
+    "##TEST-END cli_run/cli_run::batch_gate_below_the_rate_forces_width_one ok",
+    "case-timings run-cargo: 35 case(s), 35 passed, 0 failed across 2 test binar(ies)",
+    "test result: ok. 3 passed; 0 failed; 5 filtered out",
+    "  ok    81-agent-replies-on-own-root   1280x800, 2442+ colours, largest flat area 72.2%",
+    "    raise SystemExit(main())",
+    "playwright._impl._errors.TargetClosedError: Target page, context or browser has been closed",
+    "running 3 tests",
+    "333 passed, 2181 deselected in 968.00s (0:16:08)",
+)
 
 
 def _longest_literal(source: str) -> int:
     """The longest run of characters a regular expression matches literally: letters, digits,
-    spaces and escaped punctuation, broken by any class, escape class, group, alternation,
-    anchor, wildcard, and the character a quantifier applies to."""
+    spaces and escaped punctuation, broken by any class, escape class, group, anchor, wildcard,
+    and the character a quantifier applies to. Alternation is refused before this is asked."""
     best = run = 0
     at = 0
     if source.startswith("(?") and ")" in source and source.index(")") < 8 \
@@ -2181,73 +2121,127 @@ def _longest_literal(source: str) -> int:
     return best
 
 
-def _glob_literal(glob: str) -> int:
-    return len(re.sub(r"\[[^\]]*\]|[*?]", "", glob))
+def _has_alternation(source: str) -> bool:
+    """Whether `source` has a | outside a character class (escaped bars do not count)."""
+    in_class = False
+    at = 0
+    while at < len(source):
+        char = source[at]
+        if char == "\\":
+            at += 2
+            continue
+        if in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+            if source[at + 1:at + 2] == "]":
+                at += 1
+        elif char == "|":
+            return True
+        at += 1
+    return False
+
+
+def _known_red_signatures(entry: dict[str, object]) -> list[re.Pattern[str]]:
+    """The compiled signatures of `entry` (one, or a list of them). Refused: none; one that does
+    not compile; one with alternation (list the forms instead); one with no literal run of
+    KNOWN_RED_MIN_SIGNATURE_LITERAL characters; one that matches a trivial text, any real
+    passing-run line, or the real failures of more than one step."""
+    raw = entry.get("signature")
+    sources = [raw] if isinstance(raw, str) else raw
+    if not isinstance(sources, list) or not sources \
+            or not all(isinstance(one, str) and one for one in sources):
+        raise ValueError("needs signature: one regular expression, or a list of them, matched "
+                         "inside the failure")
+    patterns: list[re.Pattern[str]] = []
+    for one in sources:
+        assert isinstance(one, str)
+        try:
+            pattern = re.compile(one, re.MULTILINE)
+        except re.error as exc:
+            raise ValueError(f"its signature {one!r} is not a regular expression: {exc}") from exc
+        if _has_alternation(one):
+            raise ValueError(f"its signature {one!r} has alternation; list each form as its own "
+                             "signature")
+        if _longest_literal(one) < KNOWN_RED_MIN_SIGNATURE_LITERAL:
+            raise ValueError(f"its signature {one!r} has no literal text of at least "
+                             f"{KNOWN_RED_MIN_SIGNATURE_LITERAL} characters")
+        probe = next((text for text in _TOO_BROAD_PROBES if pattern.search(text) is not None), None)
+        if probe is not None:
+            raise ValueError(f"its signature {one!r} matches {probe!r}, so almost any text would match")
+        passing = next((line for line in _CORPUS_PASSING_LINES if pattern.search(line)), None)
+        if passing is not None:
+            raise ValueError(f"its signature {one!r} matches text of passing runs ({passing!r})")
+        steps = {step for step, line in _CORPUS_FAILURE_LINES if pattern.search(line)}
+        if len(steps) > 1:
+            raise ValueError(f"its signature {one!r} matches the failures of {len(steps)} different "
+                             f"steps ({', '.join(sorted(steps)[:3])}), so it names no one form")
+        patterns.append(pattern)
+    return patterns
 
 
 @dataclasses.dataclass(frozen=True)
 class _KnownRedForm:
-    """One loaded known-red entry: either a log form (`signatures`, and the
-    failing tests it covers in `tests`, or `no_tests` for a step that reports
-    no tests) or a CPU-timeout form (`culprit`, matched against the run
-    journal)."""
+    """One loaded known-red entry, of one of three kinds: a test form (the exact failing test
+    ids in `tests`, and `signatures` matched inside each one's own failure block), a walk form
+    (`no_tests`, its signatures matched on the walk's one final error line) or a CPU-timeout
+    form (`culprit`, the exact test the run journal names)."""
     entry: dict[str, object]
     signatures: list[re.Pattern[str]]
-    culprit: list[re.Pattern[str]]
+    culprit: str
     tests: list[str]
     no_tests: bool
 
 
 def _known_red_form(entry: dict[str, object]) -> _KnownRedForm:
-    cpu = entry.get("cpu_timeout", False)
-    if not isinstance(cpu, bool):
-        raise ValueError("cpu_timeout must be true or false")
-    tests = entry.get("tests", [])
-    if not isinstance(tests, list) or not all(isinstance(one, str) and one for one in tests):
-        raise ValueError("tests must be a list of test names or fnmatch globs")
-    for one in tests:
-        if all(fnmatch.fnmatchcase(name, one) for name in _TEST_NAME_PROBES):
-            raise ValueError(f"its tests glob {one!r} matches any test name")
-        if _glob_literal(one) < KNOWN_RED_MIN_NAME_LITERAL:
-            raise ValueError(f"its tests glob {one!r} keeps fewer than {KNOWN_RED_MIN_NAME_LITERAL} "
-                             "literal characters")
-        hits = [name for name in _CORPUS_TEST_NAMES if fnmatch.fnmatchcase(name, one)]
-        if len(hits) > 1:
-            raise ValueError(f"its tests glob {one!r} matches {len(hits)} different tests")
-    no_tests = entry.get("no_tests", False)
-    if not isinstance(no_tests, bool):
-        raise ValueError("no_tests must be true or false")
-    if no_tests and tests:
-        raise ValueError("an entry with no_tests names no tests")
     step = str(entry["step"])
-    if no_tests and not (step.endswith("-browser") or step.startswith("vibe-talk.shots.")):
-        raise ValueError("no_tests is only for a browser walk or screenshots step (a name ending "
-                         "-browser, or vibe-talk.shots.*); other steps report their tests")
+    if any(char in step for char in "*?["):
+        raise ValueError("step must be one exact step name, not a glob")
+    cpu = entry.get("cpu_timeout", False)
+    no_tests = entry.get("no_tests", False)
+    if not isinstance(cpu, bool) or not isinstance(no_tests, bool):
+        raise ValueError("cpu_timeout and no_tests must be true or false")
+    tests = entry.get("tests", [])
+    if not isinstance(tests, list) or not all(isinstance(one, str) and one.strip() for one in tests):
+        raise ValueError("tests must be a list of exact failing test ids")
+    if any(any(char in one for char in "*?[") and not one.endswith(")") for one in tests):
+        raise ValueError("tests must be exact failing test ids, not globs")
     if cpu:
-        if "signature" in entry or no_tests:
-            raise ValueError("a cpu_timeout entry is matched in the run journal, not by a signature")
-        culprit = _known_red_patterns(entry, "culprit", "matched against the test the run "
-                                      "journal names as running when the step ran out of CPU time")
-        return _KnownRedForm(entry, [], culprit, tests, False)
-    signatures = _known_red_patterns(entry, "signature", "matched against the failed step's log tail")
-    return _KnownRedForm(entry, signatures, [], tests, no_tests)
+        culprit = entry.get("culprit")
+        if not isinstance(culprit, str) or not culprit.strip():
+            raise ValueError("a cpu_timeout entry needs culprit: the exact test id the run journal "
+                             "names when the step ran out of CPU time")
+        if "signature" in entry or tests or no_tests:
+            raise ValueError("a cpu_timeout entry is matched in the run journal: it has a culprit "
+                             "and no signature, tests or no_tests")
+        return _KnownRedForm(entry, [], culprit, [], False)
+    if "culprit" in entry:
+        raise ValueError("culprit belongs to a cpu_timeout entry")
+    signatures = _known_red_signatures(entry)
+    if no_tests:
+        if tests:
+            raise ValueError("an entry with no_tests names no tests")
+        if not (step.endswith("-browser") or step.startswith("vibe-talk.shots.")):
+            raise ValueError("no_tests is only for a browser walk or screenshots step (a name "
+                             "ending -browser, or vibe-talk.shots.*); other steps report their tests")
+        return _KnownRedForm(entry, signatures, "", [], True)
+    if not tests:
+        raise ValueError("needs tests: the exact ids of the failing tests this form covers")
+    return _KnownRedForm(entry, signatures, "", tests, False)
 
 
 def known_red_entries() -> tuple[list[dict[str, object]], str | None]:
     """(entries, problem): the versioned known-red list (#2114, #2536).
 
-    Each entry needs `step` (an exact name or an fnmatch glob), `issue`,
-    `main_control` (how the failure was shown on main), `expires` (an
-    ISO date, compared with today's UTC date, at most KNOWN_RED_MAX_DAYS
-    ahead), and its form: `signature` (regular expressions matched
-    against the failed step's log tail, with `tests` naming the failing
-    tests the form covers), or `cpu_timeout = true` with `culprit` (the
-    test the run journal names when the step ran out of CPU time). A
-    missing file means no known-red steps. A list with any entry that
-    lacks one of these, or whose expressions do not compile or match the
-    empty string, is malformed: it labels NOTHING (an unknown red must
-    never become known-red by accident), and the problem, naming the
-    entry, is reported for the gate log."""
+    Each entry needs `step` (one exact step name), `issue`, `main_control` (how the failure
+    was shown on main), `expires` (an ISO date, compared with today's UTC date, at most
+    KNOWN_RED_MAX_DAYS ahead), and one form: `tests` (the exact failing test ids) with
+    `signature` (matched inside each one's own failure block); `no_tests = true` with
+    `signature` (a walk step, matched on its one final error line); or `cpu_timeout = true`
+    with `culprit` (the exact test the run journal names). A missing file means no known-red
+    steps. A list with any entry that breaks these rules labels NOTHING (an unknown red must
+    never become known-red by accident), and the problem, naming the entry, is reported for
+    the gate log."""
     loaded, problem = _known_red_load()
     return [form.entry for form in loaded], problem
 
@@ -2290,16 +2284,15 @@ def _known_red_load() -> tuple[list[_KnownRedForm], str | None]:
 
 
 def _step_failure_text(log_dir: Path | None, step: str) -> str | None:
-    """The text a known-red signature is matched against: the last
-    KNOWN_RED_TAIL_BYTES of the step's log in the run's log directory,
-    under dagrun's file name for the step. None when it cannot be read."""
+    """The failed step's WHOLE log in the run's log directory, under dagrun's file name for the
+    step. None when it cannot be read, or is longer than KNOWN_RED_LOG_LIMIT_BYTES."""
     if log_dir is None:
         return None
     try:
-        with open(log_dir / dagrun_log_name(step), "rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            handle.seek(max(0, handle.tell() - KNOWN_RED_TAIL_BYTES))
-            return handle.read().decode("utf-8", errors="replace")
+        path = log_dir / dagrun_log_name(step)
+        if path.stat().st_size > KNOWN_RED_LOG_LIMIT_BYTES:
+            return None
+        return path.read_bytes().decode("utf-8", errors="replace")
     except OSError:
         return None
 
@@ -2438,28 +2431,83 @@ def _failures(text: str) -> _Failures:
     return _Failures(named, has_tests, other, len(_WALK_FAILURE.findall(text)))
 
 
-def _other_failures(form: _KnownRedForm, text: str) -> list[str]:
-    """The failures in `text` that `form` does not cover; empty when the log shows exactly the
-    form's failure. A form covers the failing tests its `tests` name (without `tests`, a single
-    failing test) and nothing unattributed; it needs at least one named failing test, so a log
-    where none is recognised (a runner this parser does not know, an aborted binary) is never
-    covered. A `no_tests` form (a walk) covers exactly one walk failure in a log that shows no
-    test boundaries."""
+# A failing test's own block in a log, by runner: case_timings run-cargo's "NAME:" header (up to
+# the next such header or its summary), libtest's "---- NAME stdout ----", pytest's
+# "____ NAME ____" in its FAILURES section, and unittest's "FAIL: NAME (id)" with its traceback.
+_BLOCK_HEADERS = (
+    re.compile(r"^(\S+::\S+):$"),
+    re.compile(r"^---- (.+?) stdout ----$"),
+    re.compile(r"^_{3,} (.+?) _{3,}$"),
+    re.compile(r"^(?:FAIL|ERROR): (\w+ \([\w.]+\))$"),
+)
+_BLOCK_END = re.compile(r"^(?:case-timings run-cargo: |failures:$|test result: |=+ |-{20,}$|={20,}$)")
+
+
+def _failure_blocks(text: str) -> dict[str, str]:
+    """Each failure block in `text`, by the name its header gives."""
+    blocks: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in text.splitlines():
+        header = next((m for m in (h.match(line) for h in _BLOCK_HEADERS) if m), None)
+        if header is not None:
+            current = blocks.setdefault(header.group(1), [])
+            continue
+        if current is not None and _BLOCK_END.match(line):
+            current = None
+            continue
+        if current is not None:
+            current.append(line)
+    return {name: "\n".join(lines) for name, lines in blocks.items()}
+
+
+def _block_for(test: str, blocks: dict[str, str]) -> str | None:
+    """The block of failing test `test`: its exact name, or, for pytest and libtest blocks that
+    name only the test function, the block whose name ends the test id."""
+    if test in blocks:
+        return blocks[test]
+    tail = re.split(r"::|/", test)[-1]
+    for name, block in blocks.items():
+        if name == tail or test.endswith("::" + name) or test.endswith("/" + name):
+            return block
+    return None
+
+
+_WALK_ERROR_LINE = re.compile(r"(?:AssertionError|TimeoutError|Error): .+|.*was NOT reached.*|^FAIL: .+",
+                              re.MULTILINE)
+
+
+def _covers(form: _KnownRedForm, text: str) -> str:
+    """Why `form` does not cover the failure `text` shows, or "" when it does.
+
+    A test form covers a log whose failing tests are all among its exact `tests` (at least one),
+    with nothing failing that no named test accounts for, and whose signature matches inside
+    EACH failing test's own block. A walk form covers a log with no test boundaries and exactly
+    one walk failure, whose final error line its signature matches."""
     found = _failures(text)
     if form.no_tests:
         if found.has_tests:
-            return ["the log shows test boundaries, so it is not a walk"]
+            return "the log shows test boundaries, so it is not a walk"
         if found.walk != 1:
-            return [f"{found.walk} walk failures where exactly one is covered"]
-        return []
+            return f"{found.walk} walk failures where exactly one is covered"
+        lines = _WALK_ERROR_LINE.findall(text)
+        if not lines:
+            return "the walk's error line is not recognised"
+        if not any(p.search(lines[-1]) for p in form.signatures):
+            return f"the walk's final error does not match: {lines[-1][:200]}"
+        return ""
     if not found.named:
-        return ["no failing test is recognised in the log"] + found.unattributed
-    if form.tests:
-        other = sorted(t for t in found.named
-                       if not any(fnmatch.fnmatchcase(t, one) for one in form.tests))
-    else:
-        other = sorted(found.named) if len(found.named) > 1 else []
-    return other + found.unattributed
+        return "no failing test is recognised in the log"
+    other = sorted(set(found.named) - set(form.tests)) + found.unattributed
+    if other:
+        return f"failures the form does not cover: {', '.join(other)[:250]}"
+    blocks = _failure_blocks(text)
+    for test in sorted(found.named):
+        block = _block_for(test, blocks)
+        if block is None:
+            return f"no failure block for {test}"
+        if not any(p.search(block) for p in form.signatures):
+            return f"the signature does not match inside {test}'s failure"
+    return ""
 
 
 def _failure_line(text: str) -> str:
@@ -2480,37 +2528,30 @@ def _known_red_hit(
     live: list[_KnownRedForm], text: str | None, end: dict[str, object] | None,
     boundary: dict[str, object] | None = None,
 ) -> tuple[_KnownRedForm | None, str]:
-    """The first of a step's live entries whose form the failure shows, and,
-    when none does, why a form that matched was not enough.
+    """The first of a step's live entries whose form the failure shows, and, when none does, why.
 
-    A CPU-timeout form matches the run journal: the step's step_end says
-    cpu_timed_out; its cpu_timeout event names a culprit test the entry's
-    `culprit` matches whole, and at most one test was in flight then (or
-    every one in flight matches `culprit`), since dagrun's culprit is a guess
-    when several tests run at once; and the log shows no other failure, so a
-    test that failed before the hang is not excused. Text in the log never
-    stands in for the journal. A log form matches when one of its signatures
-    matches the log tail and the tail shows no failure the form does not
-    cover (`_other_failures`)."""
+    A CPU-timeout form matches the run journal: the step's step_end says cpu_timed_out; its
+    cpu_timeout event names exactly the entry's culprit, with at most one test in flight (or
+    only the culprit); and the WHOLE log shows no failing test and nothing unattributed, so a
+    test that failed before the hang, anywhere in the log, is not excused. Text in the log never
+    stands in for the journal. Test and walk forms are checked by `_covers` on the whole log."""
     why = ""
     for form in live:
         if form.culprit:
             if end is None or str(end.get("cpu_timed_out")).lower() != "true" or boundary is None:
                 continue
-            culprit = str(boundary.get("culprit_test") or "")
-            if not culprit or not any(p.fullmatch(culprit) for p in form.culprit):
+            if str(boundary.get("culprit_test") or "") != form.culprit:
                 continue
-            in_flight = _in_flight_names(boundary)
             count = str(boundary.get("in_flight_count", ""))
             if not count.isdigit():
                 why = "its culprit matched, but the journal does not say how many tests were in flight"
                 continue
-            if int(count) > 1 and not all(
-                    any(p.fullmatch(name) for p in form.culprit) for name in in_flight):
+            in_flight = _in_flight_names(boundary)
+            if int(count) > 1 and any(name != form.culprit for name in in_flight):
                 why = f"its culprit matched, but other tests were in flight: {', '.join(in_flight)[:250]}"
                 continue
             if text is None:
-                why = "its culprit matched, but the log cannot be read to rule out other failures"
+                why = "its culprit matched, but the whole log cannot be read to rule out other failures"
                 continue
             found = _failures(text)
             other = sorted(found.named) + found.unattributed
@@ -2518,14 +2559,12 @@ def _known_red_hit(
                 why = f"its culprit matched, but the log shows other failures: {', '.join(other)[:250]}"
                 continue
             return form, ""
-        if text is None or not any(p.search(text) for p in form.signatures):
+        if text is None:
             continue
-        other = _other_failures(form, text)
-        if other:
-            why = f"its signature matched, but the log shows failures it does not cover: " \
-                  f"{', '.join(other)[:250]}"
-            continue
-        return form, ""
+        reason = _covers(form, text)
+        if not reason:
+            return form, ""
+        why = why or reason
     return None, why
 
 
@@ -2559,7 +2598,7 @@ def known_red_decide(
     expired: list[str] = []
     match: dict[str, dict[str, str]] = {}
     for step in sorted(failed):
-        named = [form for form in entries if fnmatch.fnmatchcase(step, str(form.entry["step"]))]
+        named = [form for form in entries if str(form.entry["step"]) == step]
         live = [form for form in named if dt.date.fromisoformat(str(form.entry["expires"])) >= day]
         if not live:
             if named:

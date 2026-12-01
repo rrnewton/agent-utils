@@ -8,45 +8,38 @@
 # listed step that fails in another form is named as a new form, and an
 # unlisted failure is never labelled known-red.
 #
-# Every entry needs all of:
-#   step          an exact step name or an fnmatch glob;
+# Every entry needs:
+#   step          ONE exact step name (no globs);
 #   issue         the issue that tracks the failure;
-#   signature     a regular expression (or a list of them), matched with
-#                 re.search (multiline) against the last 64 KiB of the
-#                 failed step's log; none may match the empty string;
-#   tests         (optional) the failing tests this form covers, names or
-#                 fnmatch globs (none matching every test name; [ ] is a
-#                 character class, so write [[] for a literal bracket): every
-#                 failing test the log names must be covered, without
-#                 `tests` exactly one may fail, and a log naming no failing
-#                 test, or showing a failure no test accounts for (a panic
-#                 on another thread, a traceback, a summary counting more),
-#                 is never covered;
-#   no_tests      (optional) true only for a browser walk or screenshots
-#                 step (a name ending -browser, or vibe-talk.shots.*): the
-#                 log must show no test boundaries and exactly one walk
-#                 failure (an unreached state or a traceback);
-#                 or, for a CPU-time form, instead of `signature`:
-#   cpu_timeout   true: matched only in the run journal, when the step ran
-#                 out of CPU time, the journal's culprit test matches
-#                 `culprit` whole, at most one test was in flight (or every
-#                 one matches), and the log shows no other failure;
-#   culprit       a regular expression for that test (text in the log can
-#                 never stand in for the journal);
 #   main_control  how the failure was shown on main: a main-tip gate row
 #                 with the step red in this form (its run id), or a solo
 #                 run on main that reproduced it (its kept log path);
 #   expires       an ISO date at most 14 days ahead (UTC dates); the entry
 #                 stops matching the day after it, and an expired entry
-#                 that still names a failure is reported for renewal.
-# A list with any entry missing one of these, or with an expression that
-# does not compile or matches a trivial text (the empty string, one
-# character, a word boundary), labels nothing and is reported in the gate
-# log. So does a form too broad to name one failure: a signature without
-# 12 literal characters, a culprit or tests glob without 8, a signature
-# that matches the failures of more than one step in gate.py's corpus of
-# real failures, or a culprit or glob that matches more than one test
-# there.
+#                 that still names a failure is reported for renewal;
+# and one form:
+#   a test form:  tests = the EXACT ids of the failing tests it covers,
+#                 and signature = regular expressions, one of which must
+#                 match inside EACH failing test's own failure block (a
+#                 case_timings "NAME:" block, a libtest "---- NAME stdout
+#                 ----" block, a pytest "____ NAME ____" block, a unittest
+#                 FAIL block); the WHOLE log (up to 32 MiB) must name no
+#                 other failing test and show no other failure;
+#   a walk form:  no_tests = true and signature, only for a browser walk
+#                 or screenshots step (a name ending -browser, or
+#                 vibe-talk.shots.*): the log shows no test boundaries and
+#                 exactly one walk failure, whose FINAL error line the
+#                 signature matches;
+#   a CPU form:   cpu_timeout = true and culprit = the EXACT test id the
+#                 run journal names: matched only in the journal (the
+#                 step ran out of CPU time, its culprit is that test, at
+#                 most one test was in flight) with the whole log showing
+#                 no failure.
+# A signature has no alternation (list the forms instead), at least 12
+# literal characters, and must not match a trivial text, real text of
+# passing runs, or the real failures of more than one step (gate.py's
+# corpora). A list with any entry that breaks these rules labels nothing
+# and is reported in the gate log.
 #
 # No entry has main-control evidence as of 2026-12-01. The seventeen
 # entries listed before then were dropped on that date; why each was
