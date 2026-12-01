@@ -1321,6 +1321,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(refusal) = crate::agent::enqueue_refusal(text, raw, None) {
             return Err(fail(refusal));
         }
+        // A sender name must not be able to claim owner standing: the
+        // wrapper treats `owner` and `console:<user>` senders as the
+        // owner's own items (#2590).
+        if from.contains(':') || from == "owner" {
+            return Err(fail(format!(
+                "AGENTCTL_AGENT {from:?} is not a usable sender name (no ':' or 'owner')"
+            )));
+        }
         if let Some(key) = supersede_key {
             agent_queue::queue::validate_supersede_key(key)?;
         }

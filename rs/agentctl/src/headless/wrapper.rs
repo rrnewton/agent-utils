@@ -219,10 +219,18 @@ fn priority_name(priority: Priority) -> &'static str {
 /// owner items go first in a turn-boundary batch and keep their own heading.
 fn is_owner_item(path: &Path, document: &Map<String, Value>) -> bool {
     let from = document.get("from").and_then(Value::as_str).unwrap_or("");
+    // A console item counts only with the origin the wrapper itself
+    // stamps: a sender-supplied `from: console:...` alone proves nothing.
+    let console = from.starts_with("console:")
+        && document
+            .get("origin")
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str)
+            == Some("console");
     queue::message_id_from_path(path)
         .is_ok_and(|identifier| crate::agent::owner_prompt(&identifier, document))
         || from == "owner"
-        || from.starts_with("console:")
+        || console
 }
 
 /// Whether an item may join a combined turn-boundary prompt (#1479). A
@@ -1051,9 +1059,9 @@ impl Wrapper {
             // Special items (slash commands, turnover handoffs) never go
             // mid-turn, and an owner urgent item pending goes first.
             let fairness_due = self.urgent_only_boundaries >= 1 || self.turn_mid_urgent_starts >= 3;
-            let owner_urgent_pending = pending.iter().any(|(path, document)| {
-                priority_of(document) == Priority::Urgent && is_owner_item(path, document)
-            });
+            let owner_urgent_pending = pending
+                .iter()
+                .any(|(path, document)| is_owner_item(path, document));
             if fairness_due && !owner_urgent_pending {
                 // Only the OLDEST normal item may go mid-turn: a newer one
                 // never jumps an older slash command or handoff, which
@@ -1129,6 +1137,32 @@ impl Wrapper {
         // item; later groups wait for the next boundary.
         let mut items = pending;
         items.sort_by_key(|(path, document)| !is_owner_item(path, document));
+        // #2590: when fairness is due and the oldest normal item is
+        // special, it goes alone at this boundary ahead of non-owner
+        // urgents (owner items still first, above): otherwise every
+        // boundary would spend itself on the batchable urgents ahead of
+        // it and it (and everything behind it) would starve.
+        let oldest_normal = items
+            .iter()
+            .find(|(_, document)| priority_of(document) == Priority::Normal)
+            .cloned();
+        if let Some((special_path, special_document)) = oldest_normal {
+            let aged = queue::message_id_from_path(&special_path).is_ok_and(|identifier| {
+                self.normal_seen_at
+                    .get(&identifier)
+                    .is_some_and(|seen| self.boundary.saturating_sub(*seen) >= 1)
+            });
+            let owner_first = items
+                .first()
+                .is_some_and(|(path, document)| is_owner_item(path, document));
+            if !is_batchable(&special_document)
+                && (aged || self.urgent_only_boundaries >= 1)
+                && !owner_first
+            {
+                self.deliver(&special_path, special_document)?;
+                return Ok(());
+            }
+        }
         // A special item (a turnover handoff, a slash command) always goes
         // alone, in order, ahead of any batch behind it.
         if items

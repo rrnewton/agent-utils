@@ -789,6 +789,71 @@ fn a_slash_command_waits_for_a_boundary_even_when_aged() {
 }
 
 #[test]
+fn a_special_head_item_starts_within_bounded_boundaries_under_a_stream() {
+    // #2590: one urgent per turn, forever: the slash command at the head
+    // of the normal queue (and the normal behind it) must still start
+    // within a bounded number of turn boundaries.
+    let fixture = Fixture::new("special-stream", "defermid");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    fixture.enqueue("compact1", "/compact", json!({}));
+    fixture.enqueue("n2", "normal behind", json!({}));
+    fixture.enqueue(
+        "u1",
+        "SLOW urgent one",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    });
+    fixture.enqueue(
+        "u2",
+        "SLOW urgent two",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u2 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u2")
+    });
+    fixture.enqueue(
+        "u3",
+        "urgent three",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.enqueue(
+        "end1",
+        "owner ender",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("compact started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "compact1")
+    });
+    let events = fixture.events();
+    let compact = events
+        .iter()
+        .find(|event| event.kind == "input.started" && event.data["queue_id"] == "compact1")
+        .unwrap();
+    assert_eq!(compact.data["mid_turn"], false);
+    let boundaries = events
+        .iter()
+        .filter(|event| event.kind == "turn.completed" && event.seq < compact.seq)
+        .count();
+    // Due after the second boundary; the owner ender spends one turn
+    // ending the held turn; the special item goes at the first free
+    // boundary after that (without the fix an urgent spends it first).
+    assert!(
+        boundaries <= 4,
+        "compact started after {boundaries} boundaries under a continuous urgent stream"
+    );
+    fixture.wait("n2 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "n2")
+    });
+    fixture.stop(handle);
+}
+
+#[test]
 fn an_aged_normal_that_starts_discharges_the_fairness_debt() {
     // SHOULD2: after an aged normal starts, the next urgent goes before
     // the next normal (the counters alternate, not latch).
