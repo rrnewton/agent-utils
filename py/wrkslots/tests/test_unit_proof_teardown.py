@@ -4197,6 +4197,76 @@ def test_exact_retirement_keeps_a_registration_locked_while_it_was_being_retired
     assert f"worktree {target}\n" in _listed(repository)
 
 
+def test_an_error_after_the_move_puts_the_registration_back_and_a_later_pass_keeps_it_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 round-3 follow-up SHOULD2: a lock is taken in the window, then the post-move
+    lstat of `locked` fails (EIO). The entry is put back (not left under the plain moved
+    name), and a later retirement, with nothing failing, keeps it locked. On 3f9ffa1f it
+    stayed at <retired>/<name>.<hex> and the next call's leftover pass deleted the locked
+    registration."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    (entry,) = list((repository / ".git" / "worktrees").iterdir())
+    moved: list[bool] = []
+    real = wrkslots._renameat_noreplace
+    real_lstat = os.lstat
+
+    def renameat(src_fd: int, src_name: str, dst_fd: int, dst_name: str, label: str) -> None:
+        if label.startswith("retire registration") and not moved:
+            (entry / "locked").write_text("operator\n")
+            real(src_fd, src_name, dst_fd, dst_name, label)
+            moved.append(True)
+            return
+        real(src_fd, src_name, dst_fd, dst_name, label)
+
+    def lstat(path: object, *, dir_fd: int | None = None) -> os.stat_result:
+        if moved and dir_fd is not None and path == "locked":
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(path, dir_fd=dir_fd)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots, "_renameat_noreplace", renameat)
+    monkeypatch.setattr(os, "lstat", lstat)
+    rows = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    monkeypatch.undo()
+    again = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    retired = repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR
+    assert (entry / "locked").exists(), (
+        "the locked registration is gone: left under the plain moved name, a later pass deleted it; "
+        f"retired dir now {sorted(p.name for p in retired.iterdir())}"
+    )
+    assert (entry / "locked").read_text() == "operator\n"  # back at worktrees/<name>, lock and all
+    assert f"worktree {target}\n" in _listed(repository)
+    ((_repo, path, result),) = rows
+    assert path == target and result.startswith("kept: it could not be re-checked after the move"), result
+    assert [(item[1], item[2]) for item in again] == [(target, "kept-locked")]
+
+
+def test_the_leftover_pass_never_deletes_a_locked_leftover(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#2392 round-3 follow-up SHOULD2: an admin directory left under the retired
+    directory (a retirement that stopped after its move) with a `locked` file is kept and
+    reported, even though its checkout path is missing (on 3f9ffa1f it was deleted)."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    (entry,) = list((repository / ".git" / "worktrees").iterdir())
+    (entry / "locked").write_text("operator\n")
+    retired = repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR
+    retired.mkdir()
+    leftover = retired / f"{entry.name}.{'a' * 16}"
+    entry.rename(leftover)
+    rows = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    assert (leftover / "locked").exists(), "the locked leftover was deleted"
+    assert rows == []
+    assert (leftover / "locked").read_text() == "operator\n"
+    assert "a leftover is never deleted while it is locked" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("where", ("retired-mkdir", "locked-lstat", "worktrees-lstat"))
 def test_exact_retirement_names_an_os_error_and_keeps_the_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], where: str
@@ -4355,54 +4425,113 @@ def _image_config(tmp_path: Path, *, direct: bool) -> wrkslots.Config:
     return _dataclasses.replace(config, worktrees=slots, worktrees_image=settings)
 
 
+_LOOP_DEVICE = "0:77"
+
+
+def _image_world(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: wrkslots.Config,
+    mounts: list[tuple[Path, str, str]], backed_by: Path,
+) -> None:
+    """A REAL classification input: a fake mount table (``(point, fstype, device)``; the
+    first entry comes from /dev/loop7) and a fake /sys/block whose loop7 is backed by
+    ``backed_by``. Nothing about the classification itself is mocked."""
+
+    sysblock = tmp_path / "sysblock"
+    (sysblock / "loop7" / "loop").mkdir(parents=True)
+    (sysblock / "loop7" / "loop" / "backing_file").write_text(f"{backed_by}\n", encoding="utf-8")
+    monkeypatch.setattr(slotimage, "SYS_BLOCK", sysblock)
+    table = [
+        slotimage.MountEntry(
+            mount_point=point, fstype=fstype, source="/dev/loop7",
+            device=device, root="/" if index == 0 else "/validate",
+        )
+        for index, (point, fstype, device) in enumerate(mounts)
+    ]
+    monkeypatch.setattr(slotimage, "mount_table", lambda: list(table))
+
+
 @pytest.mark.parametrize(
-    ("direct", "state", "present", "validate_bound", "expected"),
+    "case",
     (
-        (False, worktreesimage.NOT_MOUNTED, False, True, "the worktrees image is not mounted here (not-mounted)"),
-        (False, worktreesimage.MOUNTED, True, True, "still exists in the mounted image"),
-        (False, worktreesimage.MOUNTED, False, True, None),
-        (True, worktreesimage.NOT_MOUNTED, False, True, "the worktrees image is not mounted here (not-mounted)"),
-        (True, worktreesimage.MOUNTED, False, False, "validate directory is not bound"),
-        (True, worktreesimage.MOUNTED, True, True, "still exists in the mounted image"),
-        (True, worktreesimage.MOUNTED, False, True, None),
-    ),
-    ids=(
-        "binds-unmounted", "binds-subvolume-still-there", "binds-proven",
-        "direct-unmounted", "direct-validate-bind-missing", "direct-subvolume-still-there",
-        "direct-proven",
+        "binds-unmounted", "binds-sibling-image", "binds-other-backing", "binds-not-btrfs",
+        "binds-subvolume-still-there", "binds-proven",
+        "direct-unmounted", "direct-validate-bind-missing", "direct-validate-bind-foreign",
+        "direct-subvolume-still-there", "direct-proven",
     ),
 )
-def test_a_missing_image_checkout_is_proven_deleted_only_when_the_mounted_image_lacks_its_subvolume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct: bool, state: str, present: bool,
-    validate_bound: bool, expected: str | None,
+def test_a_missing_slot_checkout_is_proven_deleted_only_by_this_projects_mounted_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    """#2392 round-3 review SHOULD1. In the direct layout there is no bind record, so an
-    unmounted image used to leave a missing checkout "proven deleted" (its own lock dropped,
-    its registration retired, its subvolume orphaned); in the bind layout a remover that
-    drops the record before its delete left the same window. Now the image must be
-    mounted (read live) and the slot's subvolume absent from it; the two ``proven``
-    cases are the controls."""
+    """#2392 round-3 review SHOULD1 and its follow-up, through the REAL classification
+    (the mount table and /sys/block are faked, current_state is not). The image must be
+    mounted at exactly the point the subvolume check reads (<control>/.slots-image, or the
+    slots directory in the direct layout), as btrfs from a loop device backed by THIS
+    project's image file; the direct layout's validate bind must be a bind of the image's
+    validate directory; and the slot's subvolume must be absent. On 3f9ffa1f the
+    sibling-image, other-backing and foreign-validate-bind cases were proven deleted."""
 
+    import dataclasses as _dataclasses
+
+    direct = case.startswith("direct")
     config = _image_config(tmp_path, direct=direct)
+    if not direct:
+        # The usual nesting: the slots directory inside the control directory, so the old
+        # current_state point (worktrees.parent/.slots-image) is <control>/.slots-image.
+        config = _dataclasses.replace(config, worktrees=config.control / "slots")
+    if case == "binds-sibling-image":
+        # Nested layout with a slots directory not named 'slots': control == worktrees.
+        config = _dataclasses.replace(config, worktrees=config.control)
+    assert config.worktrees_image is not None
+    image = config.worktrees_image.image_file(config.root)
+    image.write_bytes(b"")
+    other = tmp_path / "another-project.img"
+    other.write_bytes(b"")
     record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
     canonical = wrkslots._slot_directory(config, "val1", "validate")
     fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
+    point = config.worktrees if direct else worktreesimage.image_mount_dir(config.control)
+    point.mkdir(parents=True, exist_ok=True)
     external = worktreesimage.validate_external_dir(config.worktrees)
-    assert external != worktreesimage.validate_image_dir(config.worktrees)
-    if present:
-        subvolume = canonical if direct else worktreesimage.image_mount_dir(config.control) / "val1"
-        subvolume.mkdir(parents=True)
-    monkeypatch.setattr(worktreesimage, "current_state", lambda *_a: state)
-    bound = cast("slotimage.MountEntry", object())
-    monkeypatch.setattr(
-        wrkslots, "_mount_entry_at",
-        lambda path: bound if validate_bound and path == external else None,
-    )
+    mounts: list[tuple[Path, str, str]] = []
+    backed_by = image
+    expected: str | None = "refuse"
+    if case == "binds-sibling-image":
+        sibling = config.worktrees.parent / worktreesimage.IMAGE_MOUNT_NAME
+        sibling.mkdir(exist_ok=True)
+        mounts = [(sibling, "btrfs", _LOOP_DEVICE)]
+        backed_by = other
+        expected = f"not mounted at {point}"
+    elif case == "binds-other-backing":
+        mounts = [(point, "btrfs", _LOOP_DEVICE)]
+        backed_by = other
+        expected = "not by this project's image"
+    elif case == "binds-not-btrfs":
+        mounts = [(point, "ext4", _LOOP_DEVICE)]
+    elif case in ("binds-subvolume-still-there", "binds-proven"):
+        mounts = [(point, "btrfs", _LOOP_DEVICE)]
+        if case == "binds-proven":
+            expected = None
+        else:
+            (point / "val1").mkdir()
+    elif case == "direct-validate-bind-missing":
+        mounts = [(point, "btrfs", _LOOP_DEVICE)]
+    elif case == "direct-validate-bind-foreign":
+        mounts = [(point, "btrfs", _LOOP_DEVICE), (external, "btrfs", "0:99")]
+        expected = "is not a bind of the image's validate directory"
+    elif case in ("direct-subvolume-still-there", "direct-proven"):
+        mounts = [(point, "btrfs", _LOOP_DEVICE), (external, "btrfs", _LOOP_DEVICE)]
+        if case == "direct-proven":
+            expected = None
+        else:
+            canonical.mkdir(parents=True)
+    _image_world(tmp_path, monkeypatch, config, mounts, backed_by)
     why = wrkslots._checkout_deletion_unproven(config, record, fenced)
     if expected is None:
-        assert why is None
+        assert why is None, why
     else:
-        assert why is not None and expected in why, why
+        assert why is not None, case
+        if expected != "refuse":
+            assert expected in why, why
 
 
 # ---------------- #2392 F1 on the default route (cold review MUST2): the state home

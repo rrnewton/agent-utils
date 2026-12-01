@@ -23,6 +23,7 @@ import json
 import math
 import mmap
 import os
+import posixpath
 import pwd
 import re
 import resource
@@ -6156,20 +6157,22 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
     settings = config.worktrees_image
     if settings is None:
         return None
-    state = worktreesimage.current_state(config.root, config.worktrees, settings)
-    if state != worktreesimage.MOUNTED:
-        return (
-            f"the worktrees image is not mounted here ({state}), so its slot "
-            "subvolume cannot be seen"
-        )
+    image_entry, not_mounted = _configured_image_mount(config, settings)
+    if image_entry is None:
+        return f"{not_mounted}, so its slot subvolume cannot be seen"
     if settings.direct:
         external = worktreesimage.validate_external_dir(config.worktrees)
-        if (
-            record.slot_type == "validate"
-            and external != worktreesimage.validate_image_dir(config.worktrees)
-            and _mount_entry_at(external) is None
-        ):
-            return f"the image's validate directory is not bound at {external}"
+        if record.slot_type == "validate" and external != worktreesimage.validate_image_dir(config.worktrees):
+            bound = _mount_entry_at(external)
+            wanted_root = posixpath.join(image_entry.root, worktreesimage.VALIDATE_SUBDIR)
+            if bound is None:
+                return f"the image's validate directory is not bound at {external}"
+            if bound.device != image_entry.device or posixpath.normpath(bound.root) != wanted_root:
+                return (
+                    f"the mount at {external} is not a bind of the image's validate directory "
+                    f"(device {bound.device}, root {bound.root}; expected {image_entry.device}, "
+                    f"{wanted_root})"
+                )
         for path in (fenced_slot, canonical):
             if os.path.lexists(path):
                 return f"its slot subvolume {path} still exists in the mounted image"
@@ -6178,6 +6181,50 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
     if os.path.lexists(subvolume):
         return f"its slot subvolume {subvolume} still exists in the mounted image"
     return None
+
+
+def _configured_image_mount(
+    config: Config, settings: worktreesimage.WorktreesImageSettings
+) -> tuple[slotimage.MountEntry | None, str]:
+    """The mount of THIS project's image at its configured mount point, or None and why.
+
+    #2392 round-3 follow-up: the point classified is exactly the one the
+    subvolume check reads (``settings.mount_point``: ``<control>/.slots-image``
+    in the bind layout, the slots directory in the direct layout), never a
+    sibling's; the topmost mount there must be btrfs from a loop device whose
+    backing file is this project's configured image file (same device and
+    inode), so another project's image mounted at the same place proves nothing.
+    """
+
+    point = settings.mount_point(config.control, config.worktrees)
+    try:
+        table = slotimage.mount_table()
+    except slotimage.ImageError as exc:
+        return None, f"the mount table cannot be read ({exc})"
+    top: slotimage.MountEntry | None = None
+    for entry in table:
+        if entry.mount_point == Path(os.path.abspath(point)):
+            top = entry  # the last match is the topmost mount
+    if top is None:
+        return None, f"the worktrees image is not mounted at {point}"
+    if top.fstype != "btrfs":
+        return None, f"the mount at {point} is {top.fstype}, not the btrfs worktrees image"
+    name = os.path.basename(top.source)
+    if not (top.source == f"/dev/{name}" and name.startswith("loop") and name[4:].isdigit()):
+        return None, f"the mount at {point} comes from {top.source}, not a loop device"
+    try:
+        backing = (slotimage.SYS_BLOCK / name / "loop" / "backing_file").read_text(
+            encoding="utf-8", errors="surrogateescape"
+        ).removesuffix("\n")
+        held, image = os.stat(backing), os.stat(settings.image_file(config.root))
+    except OSError as exc:
+        return None, f"the backing file of {top.source} at {point} cannot be compared ({exc})"
+    if (held.st_dev, held.st_ino) != (image.st_dev, image.st_ino):
+        return None, (
+            f"the mount at {point} is backed by {backing}, not by this project's image "
+            f"{settings.image_file(config.root)}"
+        )
+    return top, ""
 
 
 def _mount_entry_at(path: Path) -> slotimage.MountEntry | None:
@@ -72860,34 +72907,51 @@ def _retire_one(
     try:
         moved = f"{name}.{secrets.token_hex(8)}"
         _renameat_noreplace(admin_root_fd, name, retired_fd, moved, f"retire registration {admin}")
-        found = os.stat(moved, dir_fd=retired_fd, follow_symlinks=False)
+        # Round-3 follow-up SHOULD2: from here EVERY failure puts the entry
+        # back or parks it as ``.kept``; it is never left under the plain
+        # moved name, which the leftover pass would later delete.
         why: str | None = None
-        if (found.st_dev, found.st_ino) != identity:
-            why = "kept: the entry moved was not the directory inspected (its name was reused)"
-        else:
-            again = _registered_checkout(admin_fd, admin)
-            if again is None or not (_path_forms(again) & targets):
-                why = "kept: its gitdir changed while it was retired"
-            elif _admin_locked(admin_fd):
-                why = "kept-locked"
-            elif os.path.lexists(registered):
-                why = "kept-path-exists"
+        try:
+            found = os.stat(moved, dir_fd=retired_fd, follow_symlinks=False)
+            if (found.st_dev, found.st_ino) != identity:
+                why = "kept: the entry moved was not the directory inspected (its name was reused)"
+            else:
+                again = _registered_checkout(admin_fd, admin)
+                if again is None or not (_path_forms(again) & targets):
+                    why = "kept: its gitdir changed while it was retired"
+                elif _admin_locked(admin_fd):
+                    why = "kept-locked"
+                elif os.path.lexists(registered):
+                    why = "kept-path-exists"
+        except (Refusal, OSError) as exc:
+            why = f"kept: it could not be re-checked after the move ({exc})"
         if why is not None:
-            try:
-                _renameat_noreplace(retired_fd, moved, admin_root_fd, name, f"put back registration {admin}")
-            except Refusal as exc:
-                # Its name was taken again: park it under a name the leftover
-                # pass never deletes (``.kept``) and say where it is.
-                _renameat_noreplace(
-                    retired_fd, moved, retired_fd, f"{moved}{RETIRED_KEPT_SUFFIX}",
-                    f"park registration {admin}",
-                )
-                return f"{why}; {exc}; left at {retired_dir / (moved + RETIRED_KEPT_SUFFIX)}"
-            return why
+            return _put_back_or_park(retired_fd, moved, admin_root_fd, name, admin, retired_dir, why)
         _remove_tree_at(retired_fd, moved, base, retired_dir / moved, expect=identity)
         return "removed"
     finally:
         os.close(retired_fd)
+
+
+def _put_back_or_park(
+    retired_fd: int, moved: str, admin_root_fd: int, name: str, admin: Path, retired_dir: Path, why: str
+) -> str:
+    """Move a not-retirable entry back to ``worktrees/<name>``, else park it as ``.kept``."""
+
+    try:
+        _renameat_noreplace(retired_fd, moved, admin_root_fd, name, f"put back registration {admin}")
+        return why
+    except (Refusal, OSError) as exc:
+        put_back_error = exc
+    parked = f"{moved}{RETIRED_KEPT_SUFFIX}"
+    try:
+        _renameat_noreplace(retired_fd, moved, retired_fd, parked, f"park registration {admin}")
+    except (Refusal, OSError) as exc:
+        return (
+            f"{why}; {put_back_error}; {exc}; left at {retired_dir / moved}, where the leftover "
+            "pass deletes it only while it is unlocked and its checkout path is missing"
+        )
+    return f"{why}; {put_back_error}; left at {retired_dir / parked}"
 
 
 def _finish_retired_leftovers(
@@ -72924,8 +72988,19 @@ def _finish_retired_leftovers(
             try:
                 registered = _registered_checkout(moved_fd, shown)
                 held = os.fstat(moved_fd)
+                locked = _admin_locked(moved_fd)
+            except OSError as exc:
+                print(f"wrkslots: registration-pending: {repository} {shown} (kept: {exc})", file=sys.stderr)
+                continue
             finally:
                 os.close(moved_fd)
+            if locked:
+                print(
+                    f"wrkslots: registration-pending: {repository} {shown} (kept: locked; a "
+                    "leftover is never deleted while it is locked)",
+                    file=sys.stderr,
+                )
+                continue
             try:
                 if registered is not None and not os.path.lexists(registered):
                     _remove_tree_at(retired_fd, moved, base, shown, expect=(held.st_dev, held.st_ino))
@@ -73925,6 +74000,18 @@ def _finish_remove_paths_in_policy(
                         )
                 if checkout.name in to_retire:
                     repositories_to_judge, paths_to_judge = to_retire[checkout.name]
+                    if retire is not None:
+                        # Round-3 follow-up NIT: the proof is read again right
+                        # before the retirement, not only before the unlock.
+                        again = _checkout_deletion_unproven(config, record, fenced_slot)
+                        if again is not None:
+                            print(
+                                f"wrkslots: registration-pending: checkout {checkout.name} of "
+                                f"validate slot {record.slot}: just before its retirement {again}; "
+                                "kept; no git worktree prune runs",
+                                file=sys.stderr,
+                            )
+                            retire = None
                     if retire is not None:
                         _report_retired_registrations(
                             [
