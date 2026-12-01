@@ -83,7 +83,7 @@ impl Checkpointer {
         lock(&self.state.want).probe = Some(reply);
         self.state.changed.notify_all();
         answer
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(crate::cache::fixtures::QUIESCE_BACKSTOP)
             .expect("the checkpointer answered")
     }
 }

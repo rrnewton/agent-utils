@@ -71,7 +71,8 @@ use crate::model::Message;
 
 const SEC: i64 = 1_000;
 const HOUR: i64 = 3_600_000;
-const WAIT: Duration = Duration::from_secs(30);
+/// How long a wait on a condition may run before the test fails: a hang backstop only (#2637).
+const WAIT: Duration = fixtures::QUIESCE_BACKSTOP;
 
 /// What a shadow evaluation knows beside the snapshot, at `asked_ms`: no live feed, no drop.
 fn facts(asked_ms: i64) -> shadow::Facts {
@@ -445,7 +446,7 @@ fn bridge_with_flat(
         [chan.clone()],
         [chan.provider_key.clone()],
     ));
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let flat = Observation::Listing(Listing {
         scope: Scope::Flat,
         rows: (1..=8).map(|n| Incoming::new(m(n), Scope::Flat)).collect(),
@@ -454,7 +455,7 @@ fn bridge_with_flat(
     });
     let stamp = cache.stamp(&chan);
     cache.offer(chan.clone(), stamp, flat);
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     (cache, chan)
 }
 
@@ -509,7 +510,7 @@ fn r6_c_a_thread_erase_never_discards_a_queued_deletion_of_another_scopes_messag
             observed_ms: first + 10_000,
         },
     );
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     clock.set(first + 20_000);
     let (decision, content) = decide_m3(&cache, &chan, first + 20_000);
     assert_eq!(content, None, "the deletion was applied");
@@ -563,7 +564,7 @@ fn bogus_thread_erase(
         cache.erase_scope(&chan, &Scope::Thread("1700000000.999999".to_owned()));
     }
     drop(resume);
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let stale = cache.stats().ops_stale;
     clock.set(at + 5_000);
     let (decision, content) = decide_m3(&cache, &chan, at + 5_000);
@@ -898,7 +899,7 @@ fn a_read_begun_before_a_refused_erase_was_carried_out_never_lands_after_it() {
         proof: Some(newest_proof(ListStart::At(T0 + STEP))),
     });
     cache.offer(chan.clone(), read_stamp, flat);
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     clock.set(first + 30_000);
     let (decision, content) = decide_m3(&cache, &chan, first + 30_000);
     assert!(
@@ -931,14 +932,14 @@ fn erase_whole(cache: &MessageCache, chan: &ChanKey, how: WholeErase) {
                 Vec::<ChanKey>::new(),
                 [chan.provider_key.clone()],
             ));
-            assert!(cache.quiesce_blocking(WAIT));
+            assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
             cache.retain_only(RouteSnapshot::new(
                 [chan.clone()],
                 [chan.provider_key.clone()],
             ));
         }
     }
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
 }
 
 /// A read of `chan`'s Flat list, m1 to m8 as first read, begun now under a stamp taken now, whose
@@ -963,7 +964,7 @@ fn read_dated(cache: &MessageCache, chan: &ChanKey, as_of: i64, proven: bool) {
     };
     let stamp = cache.stamp(chan);
     cache.offer(chan.clone(), stamp, observation);
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
 }
 
 /// The feed of a live-fed bridge delivers a change of m3 at `first` + 10 s, and the file records
@@ -1001,7 +1002,7 @@ fn change_erase_then_older_copy(
     } else {
         offer_deletion_of_m3(&cache, &chan, stamp, changed_at);
     }
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let held = decide_m3(&cache, &chan, changed_at + 1).1;
     let expected = edit.then(|| "EDITED".to_owned());
     assert_eq!(held, expected, "the feed's change landed");
@@ -1156,7 +1157,7 @@ fn a_copy_dated_before_an_erase_carried_out_late_never_brings_back_a_deletion_th
     clock.set(first + 10 * SEC);
     let stamp = cache.stamp(&chan);
     offer_deletion_of_m3(&cache, &chan, stamp, first + 10 * SEC);
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let (release, locker) = super::tests::hold_write_lock(&cache);
     let applied = cache.stats().ops_applied;
     clock.set(first + 20 * SEC);
@@ -1200,7 +1201,7 @@ fn a_read_begun_after_a_whole_channel_erase_is_vouched_for_again() {
     });
     let stamp = cache.stamp(&chan);
     cache.offer(chan.clone(), stamp, flat);
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let asked = first + 50 * SEC;
     clock.set(asked);
     let (decision, content) = decide_m3(&cache, &chan, asked);
@@ -1300,16 +1301,16 @@ fn a_change_made_while_the_channel_was_off_the_list_is_never_undone_by_a_copy_fr
                 let (cache, chan) = bridge_with_flat(&dir, &clock, first);
                 clock.set(first + 10 * SEC);
                 cache.retain_only(routes_of(&[]));
-                assert!(cache.quiesce_blocking(WAIT));
+                assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
                 clock.set(first + 20 * SEC);
                 if offered {
                     let stamp = cache.stamp(&chan);
                     offer_change_of_m3(&cache, &chan, stamp, first + 20 * SEC, edit);
-                    assert!(cache.quiesce_blocking(WAIT));
+                    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
                 }
                 clock.set(first + 30 * SEC);
                 cache.retain_only(routes_of(std::slice::from_ref(&chan)));
-                assert!(cache.quiesce_blocking(WAIT));
+                assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
                 clock.set(first + 40 * SEC);
                 read_dated(&cache, &chan, first + 15 * SEC, proven);
                 vouched.extend(undone_when_asked(
@@ -1347,16 +1348,16 @@ fn a_channel_listed_after_the_file_opened_never_vouches_for_a_copy_from_before()
                 let other = ChanKey::new("p", "C0");
                 let cache = fixtures::open(&dir, &clock, Limits::default());
                 cache.retain_only(routes_of(std::slice::from_ref(&other)));
-                assert!(cache.quiesce_blocking(WAIT));
+                assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
                 clock.set(first + 10 * SEC);
                 if offered {
                     let stamp = cache.stamp(&chan);
                     offer_change_of_m3(&cache, &chan, stamp, first + 10 * SEC, edit);
-                    assert!(cache.quiesce_blocking(WAIT));
+                    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
                 }
                 clock.set(first + 20 * SEC);
                 cache.retain_only(routes_of(&[other, chan.clone()]));
-                assert!(cache.quiesce_blocking(WAIT));
+                assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
                 clock.set(first + 30 * SEC);
                 read_dated(&cache, &chan, first + 5 * SEC, proven);
                 vouched.extend(undone_when_asked(
@@ -1394,10 +1395,10 @@ fn a_change_offered_before_the_first_snapshot_is_never_undone_by_a_copy_from_bef
             clock.set(first + 10 * SEC);
             let stamp = cache.stamp(&chan);
             offer_change_of_m3(&cache, &chan, stamp, first + 10 * SEC, edit);
-            assert!(cache.quiesce_blocking(WAIT));
+            assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
             clock.set(first + 20 * SEC);
             cache.retain_only(routes_of(std::slice::from_ref(&chan)));
-            assert!(cache.quiesce_blocking(WAIT));
+            assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
             clock.set(first + 30 * SEC);
             read_dated(&cache, &chan, first + 5 * SEC, proven);
             vouched.extend(undone_when_asked(
@@ -1430,7 +1431,7 @@ fn the_feed_vouches_for_nothing_seen_before_the_first_route_snapshot() {
     let cache = fixtures::open(&dir, &clock, Limits::default());
     clock.set(first + 20 * SEC);
     cache.retain_only(routes_of(std::slice::from_ref(&chan)));
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     clock.set(first + 30 * SEC);
     read_dated(&cache, &chan, first + 5 * SEC, false);
     let vouched = undone_when_asked(&cache, &chan, &clock, first, false, "rows only");
@@ -1485,7 +1486,7 @@ fn the_feed_vouches_for_nothing_seen_before_an_erased_file_was_replaced() {
     );
     let chan = ChanKey::new("p", "C1");
     cache.retain_only(routes_of(std::slice::from_ref(&chan)));
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let offered = Arc::new(std::sync::Mutex::new(None));
     {
         let (cache, chan, now, offered) = (
@@ -1519,7 +1520,7 @@ fn the_feed_vouches_for_nothing_seen_before_an_erased_file_was_replaced() {
         lock(&offered).is_some(),
         "the deletion was pushed while the file was replaced"
     );
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     now.store(first + 30 * SEC, std::sync::atomic::Ordering::SeqCst);
     read_dated(&cache, &chan, first + 5 * SEC, false);
     let mut vouched = Vec::new();
@@ -1550,10 +1551,10 @@ fn a_read_begun_after_a_channel_was_put_back_is_vouched_for_again() {
     let (cache, chan) = bridge_with_flat(&dir, &clock, first);
     clock.set(first + 10 * SEC);
     cache.retain_only(routes_of(&[]));
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     clock.set(first + 30 * SEC);
     cache.retain_only(routes_of(std::slice::from_ref(&chan)));
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert_eq!(cache.last_drop_ms(&chan), Some(first + 30 * SEC));
     clock.set(first + 40 * SEC);
     read_dated(&cache, &chan, first + 40 * SEC, true);
@@ -1581,12 +1582,12 @@ fn change_dropped_by_an_erase(prior: bool, how: Option<WholeErase>, edit: bool) 
     let chan = ChanKey::new("p", "C1");
     let cache = fixtures::open(&dir, &clock, Limits::default());
     cache.retain_only(routes_of(std::slice::from_ref(&chan)));
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     if prior {
         read_dated(&cache, &chan, first, true);
         clock.set(first + 10 * SEC);
         cache.erase_channels(std::slice::from_ref(&chan));
-        assert!(cache.quiesce_blocking(WAIT));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     }
     let at = first + 20 * SEC;
     clock.set(at);
@@ -1604,7 +1605,7 @@ fn change_dropped_by_an_erase(prior: bool, how: Option<WholeErase>, edit: bool) 
         None => {}
     }
     drop(resume);
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     if how.is_some() {
         assert_eq!(cache.stats().ops_stale, 1, "the erase dropped the change");
     }
@@ -1686,7 +1687,7 @@ fn push_text(
             observed_ms: at,
         },
     );
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
 }
 
 /// What the cache would decide for `id` by id on a live-fed bridge, asked at `asked_ms`, the text
@@ -1786,7 +1787,7 @@ fn a_window_never_hands_back_text_a_pushed_edit_the_file_did_not_take_took_away(
     });
     let stamp = cache.stamp(&chan);
     cache.offer(chan.clone(), stamp, top);
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let asked = later + 5 * SEC;
     clock.set(asked);
     let ask = window(8);
@@ -1858,7 +1859,7 @@ fn a_pushed_edit_tied_with_the_read_that_brought_the_old_text_is_never_lost() {
             observed_ms: at,
         },
     );
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let mut vouched = Vec::new();
     for asked in [at + 5 * SEC, first + 25 * HOUR] {
         clock.set(asked);
@@ -1974,7 +1975,7 @@ fn a_read_proves_a_pushed_text_whole() {
         };
         let stamp = cache.stamp(&chan);
         cache.offer(chan.clone(), stamp, observation);
-        assert!(cache.quiesce_blocking(WAIT));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
         let asked = at + 30 * SEC;
         clock.set(asked);
         assert_eq!(
@@ -1997,7 +1998,7 @@ fn a_pushed_edit_of_an_unheld_message_is_never_undone_by_an_older_copy() {
     let chan = ChanKey::new("p", "C1");
     let cache = fixtures::open(&dir, &clock, Limits::default());
     cache.retain_only(routes_of(std::slice::from_ref(&chan)));
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let at = first + 20 * SEC;
     clock.set(at);
     push_text(&cache, &chan, m(3), "EDITED", true, at);
@@ -2025,7 +2026,7 @@ fn a_pushed_edit_dropped_as_too_old_never_leaves_the_text_it_replaced_vouched_fo
     };
     let cache = fixtures::open(&dir, &clock, limits);
     cache.retain_only(routes_of(std::slice::from_ref(&chan)));
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     read_dated(&cache, &chan, first, true);
     // m3 was written at T0 + 3 STEP: a day and a minute later it is past the channel's cutoff.
     let at = T0 + 3 * STEP + 24 * HOUR + 60 * SEC;
@@ -2058,7 +2059,7 @@ fn read_by_id(cache: &MessageCache, chan: &ChanKey, msg: Message, observed_ms: i
             observed_ms,
         },
     );
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
 }
 
 /// An offer for a live-fed bridge's channel is dropped at `first` + 10 s (the queue full, say):
@@ -2084,7 +2085,7 @@ fn a_push_never_lifts_the_doubt_a_dropped_change_left() {
         let (cache, chan) = bridge_with_flat(&dir, &clock, first);
         clock.set(first + 10 * SEC);
         cache.mark_suspect(&chan);
-        assert!(cache.quiesce_blocking(WAIT));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
         assert_ne!(
             decide_id(&cache, &chan, "m3", first + 11 * SEC).0,
             shadow::Decision::Serve,
@@ -2222,7 +2223,7 @@ fn read_begun_before_an_untimed_edit(listing: bool) -> Vec<String> {
         }
     };
     cache.offer(chan.clone(), stamp, observation);
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let how = if listing { "a listing" } else { "a read by id" };
     let mut vouched = Vec::new();
     for asked in [first + 26 * SEC, first + 25 * HOUR] {
@@ -2288,7 +2289,7 @@ fn control_a_read_begun_before_an_untimed_pushed_edit_without_an_edit_time_keeps
             observed_ms: read_began,
         },
     );
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let asked = first + 26 * SEC;
     clock.set(asked);
     let (decision, content, partial) = decide_id(&cache, &chan, "m3", asked);
@@ -2369,7 +2370,7 @@ fn a_read_that_cannot_say_when_its_text_was_edited_never_lets_an_earlier_read_pu
                 observed_ms: read_began,
             },
         );
-        assert!(cache.quiesce_blocking(WAIT));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
         for asked in [first + 37 * SEC, first + 25 * HOUR] {
             clock.set(asked);
             let (decision, content, partial) = decide_id(&cache, &chan, "m3", asked);

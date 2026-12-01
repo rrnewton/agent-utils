@@ -12,6 +12,12 @@ use super::{
 use crate::model::{ChannelId, Message, MessageId, UserId};
 use crate::threads::MessageThread;
 
+/// How long a cache test waits for the writer to apply what was offered and finish its background
+/// work: a hang backstop, never a verdict on speed (owner rule 346, #2637). `quiesce_blocking`
+/// returns as soon as the writer is idle, so a passing test never waits this long; a crowded host
+/// can slow a checkpoint to seconds, which a short bound would report as a writer that stopped.
+pub(crate) const QUIESCE_BACKSTOP: Duration = Duration::from_secs(600);
+
 /// A plain message with a creation time in milliseconds.
 pub(crate) fn message(id: &str, author: &str, content: &str, created_ms: i64) -> Message {
     Message {
@@ -138,7 +144,7 @@ impl Fixture {
     /// of an erased channel, merges, checkpoints) to be done.
     pub(crate) fn settle(&self) {
         assert!(
-            self.cache.quiesce_blocking(Duration::from_secs(30)),
+            self.cache.quiesce_blocking(QUIESCE_BACKSTOP),
             "the writer did not catch up: {:?}",
             self.cache.stats()
         );

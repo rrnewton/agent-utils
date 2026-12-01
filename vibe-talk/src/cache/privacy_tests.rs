@@ -15,8 +15,6 @@ use super::tests::{integrity, m, push, push_delete};
 use super::*;
 use crate::model::Message;
 
-const SECONDS: Duration = Duration::from_secs(60);
-
 /// FTS5's stored `secure-delete` setting: 1 when deleted rows leave the index in place.
 fn fts_secure_delete(cache: &MessageCache) -> i64 {
     cache
@@ -248,7 +246,7 @@ fn fts_secure_delete_is_on_after_every_open_and_every_bulk_deletion() {
     })
     .expect("reopen");
     assert_eq!(fts_secure_delete(&cache), 1, "after a reopen");
-    assert!(cache.quiesce_blocking(SECONDS));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert!(cache.search_text_current());
     assert_eq!(fts_secure_delete(&cache), 1, "after a rebuild");
     drop(cache);
@@ -262,7 +260,7 @@ fn fts_secure_delete_is_on_after_every_open_and_every_bulk_deletion() {
         },
     );
     cache.maintain(Maintenance::Bounds);
-    assert!(cache.quiesce_blocking(SECONDS));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert!(cache.stats().evicted_rows > 0);
     assert_eq!(fts_secure_delete(&cache), 1, "after eviction");
     drop(cache);
@@ -276,7 +274,7 @@ fn fts_secure_delete_is_on_after_every_open_and_every_bulk_deletion() {
     drop(raw);
     let cache = fixtures::open(&dir, &clock, Limits::default());
     assert_eq!(fts_secure_delete(&cache), 1, "turned back on at open");
-    assert!(cache.quiesce_blocking(SECONDS));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert!(cache.stats().compactions >= 1, "the owed compaction ran");
     let owed = cache
         .read(None, |c| {
@@ -444,12 +442,21 @@ fn an_erase_landing_during_a_compaction_is_compacted_too() {
     );
     let started = fx.cache.stats();
     fx.cache.erase_channels(std::slice::from_ref(&fx.chan));
-    // Wait for the first compaction to be under way, then erase the second channel.
-    let deadline = std::time::Instant::now() + SECONDS;
-    while fx.cache.stats().compaction_slice_max_us == started.compaction_slice_max_us
-        && fx.cache.stats().compactions == started.compactions
-        && std::time::Instant::now() < deadline
-    {
+    // Wait for the first compaction to be under way, then erase the second channel. The wait is on
+    // the condition, with only a hang backstop (#2637): on a crowded host the compaction can take
+    // long to start, and a second erase landing before it does is folded into the same compaction,
+    // which is not the case this test is about.
+    let under_way = |stats: &CacheStats| {
+        stats.compaction_slice_max_us != started.compaction_slice_max_us
+            || stats.compactions != started.compactions
+    };
+    let deadline = std::time::Instant::now() + fixtures::QUIESCE_BACKSTOP;
+    while !under_way(&fx.cache.stats()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first compaction never started: {:?}",
+            fx.cache.stats()
+        );
         std::thread::sleep(Duration::from_micros(200));
     }
     fx.cache.erase_channels(std::slice::from_ref(&second));

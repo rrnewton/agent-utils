@@ -1784,11 +1784,11 @@ pub(super) fn hold_write_lock(
     (release_tx, locker)
 }
 
-/// Wait until `done` says so, for at most thirty seconds.
+/// Wait until `done` says so; the bound is only a hang backstop (#2637).
 fn wait_for(what: &str, done: impl Fn() -> bool) {
     let started = std::time::Instant::now();
     while !done() {
-        assert!(started.elapsed() < Duration::from_secs(30), "{what}");
+        assert!(started.elapsed() < fixtures::QUIESCE_BACKSTOP, "{what}");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -1809,7 +1809,7 @@ fn a_write_that_fails_is_a_drop_and_the_file_records_it_once_it_takes_writes() {
             [edited.clone(), marked.clone()],
             ["p".to_owned()],
         ));
-        assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
         cache
     };
     {
@@ -1827,7 +1827,7 @@ fn a_write_that_fails_is_a_drop_and_the_file_records_it_once_it_takes_writes() {
                 }),
             );
         }
-        assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
         assert!(!cache.is_suspect(&edited) && !cache.is_suspect(&marked));
         // A drop, whose record the file cannot take.
         let (release, locker) = hold_write_lock(&cache);
@@ -1839,7 +1839,7 @@ fn a_write_that_fails_is_a_drop_and_the_file_records_it_once_it_takes_writes() {
         });
         release.send(()).expect("release");
         locker.join().expect("locker");
-        assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
         assert!(cache.is_suspect(&marked));
     }
     {
@@ -1879,7 +1879,7 @@ fn a_write_that_fails_is_a_drop_and_the_file_records_it_once_it_takes_writes() {
         );
         release.send(()).expect("release");
         locker.join().expect("locker");
-        assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
         assert!(cache.is_suspect(&edited));
         let text = cache
             .message(&edited, &mid("m2"))
@@ -1909,7 +1909,7 @@ fn a_drop_record_still_owed_is_written_as_the_writer_stops() {
     let open = || {
         let cache = fixtures::open(&dir, &clock, Limits::default());
         cache.retain_only(RouteSnapshot::new([marked.clone()], ["p".to_owned()]));
-        assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
         cache
     };
     {
@@ -1925,7 +1925,7 @@ fn a_drop_record_still_owed_is_written_as_the_writer_stops() {
                 proof: Some(newest_proof(ListStart::At(T0 + STEP))),
             }),
         );
-        assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
         let (release, locker) = hold_write_lock(&cache);
         clock.set(T0 + 7 * STEP + 10);
         // The drop's own record fails, and so does the step that writes it again; only then is
@@ -1950,7 +1950,7 @@ fn a_drop_record_still_owed_is_written_as_the_writer_stops() {
 fn a_barrier_with_nothing_to_wait_for_leaves_the_flush_flag_down() {
     let fx = Fixture::new("cache-flush-flag");
     fx.list(vec![m(1)], T0, None);
-    assert!(fx.cache.barrier_blocking(Duration::from_secs(1)));
+    assert!(fx.cache.barrier_blocking(fixtures::QUIESCE_BACKSTOP));
     assert!(
         !fx.cache
             .shared
@@ -1979,7 +1979,7 @@ async fn the_async_barrier_waits_for_what_was_offered_before_it() {
             last = seq;
         }
     }
-    assert!(fx.cache.barrier(Duration::from_secs(10)).await);
+    assert!(fx.cache.barrier(fixtures::QUIESCE_BACKSTOP).await);
     assert!(fx.cache.applied_seq() >= last);
     assert_eq!(fx.cache.counts().served().expect("counts").messages, 50);
 }
@@ -2012,7 +2012,7 @@ fn search_text_is_rebuilt_when_the_rendering_rules_change() {
     })
     .expect("reopen");
     cache.maintain(Maintenance::RebuildSearchText);
-    assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert!(cache.search_text_current());
     let labelled = sql_count(
         &cache,
@@ -2080,7 +2080,7 @@ fn a_rebuild_that_fails_is_retried_rather_than_taken_as_done() {
     raw.execute_batch("DROP TRIGGER refuse_rebuild")
         .expect("repair");
     drop(raw);
-    assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert!(cache.search_text_current());
     assert_eq!(
         sql_count(
@@ -2171,13 +2171,13 @@ fn a_read_that_began_before_a_file_erase_never_returns_a_row_after_it() {
         std::thread::spawn(move || {
             cache.read(Some(&chan), |c| {
                 let _ = started_tx.send(());
-                let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                let _ = go_rx.recv_timeout(fixtures::QUIESCE_BACKSTOP);
                 c.query_row("SELECT COUNT(*) FROM message", [], |r| r.get::<_, i64>(0))
             })
         })
     };
     started_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(fixtures::QUIESCE_BACKSTOP)
         .expect("the read began");
     let eraser = {
         let cache = Arc::clone(&cache);
@@ -2813,7 +2813,7 @@ fn eviction_converges_below_the_size_limit_in_a_bounded_number_of_chunks() {
     );
     let mut events = cache.subscribe_events(64);
     cache.maintain(Maintenance::Bounds);
-    assert!(cache.quiesce_blocking(Duration::from_secs(60)));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let stats = cache.stats();
     assert!(
         events.try_recv().is_err(),
@@ -2845,7 +2845,7 @@ fn eviction_converges_below_the_size_limit_in_a_bounded_number_of_chunks() {
         .served()
         .expect("served");
     cache.retain_only(RouteSnapshot::new([chan.clone()], ["p".to_owned()]));
-    assert!(cache.barrier_blocking(Duration::from_secs(10)));
+    assert!(cache.barrier_blocking(fixtures::QUIESCE_BACKSTOP));
     let stamped = cache
         .coverage(&chan, &Scope::Main)
         .served()
@@ -3470,7 +3470,7 @@ fn a_search_finds_a_reply_observed_before_a_channel_drop_and_flags_it_stale() {
     // the drop's time — never hidden, and never shown as vouched-for either.
     fx.clock.set(first + STEP);
     fx.cache.mark_suspect_reason(&fx.chan, "queue_or_budget");
-    assert!(fx.cache.quiesce_blocking(Duration::from_secs(30)));
+    assert!(fx.cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert_eq!(
         fx.cache.last_drop_reason(&fx.chan),
         Some("queue_or_budget"),
@@ -3542,7 +3542,7 @@ fn a_cache_search_takes_rare_terms_from_the_index_once_every_text_is_folded() {
         hits.iter().map(|h| h.message.id.0.clone()).collect()
     };
     fx.cache.maintain(Maintenance::RebuildSearchText);
-    assert!(fx.cache.quiesce_blocking(Duration::from_secs(30)));
+    assert!(fx.cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert!(fx.cache.search_text_current());
     let folded = sql_count(
         &fx.cache,
@@ -3619,7 +3619,7 @@ fn a_dated_cache_search_never_reads_a_row_outside_its_window_on_either_path() {
     rows[200].content = "zebracrossing again, lately".to_owned();
     fx.list(rows, first, Some(newest_proof(ListStart::At(T0 + STEP))));
     fx.cache.maintain(Maintenance::RebuildSearchText);
-    assert!(fx.cache.quiesce_blocking(Duration::from_secs(30)));
+    assert!(fx.cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert!(fx.cache.search_text_current());
     let day = |d: crate::search_query::Day| d.start_ms_at_offset(0);
     let at = |i: i64| T0 + i * STEP;
@@ -4114,7 +4114,7 @@ fn a_close_waits_for_a_held_inner_handle_and_the_reopen_sees_the_owed_drop() {
     let marked = ChanKey::new("p", "C2");
     let cache = fixtures::open(&dir, &clock, Limits::default());
     cache.retain_only(RouteSnapshot::new([marked.clone()], ["p".to_owned()]));
-    assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let stamp = cache.stamp(&marked);
     cache.offer(
         marked.clone(),
@@ -4126,7 +4126,7 @@ fn a_close_waits_for_a_held_inner_handle_and_the_reopen_sees_the_owed_drop() {
             proof: Some(newest_proof(ListStart::At(T0 + STEP))),
         }),
     );
-    assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     let (release, locker) = hold_write_lock(&cache);
     clock.set(T0 + 7 * STEP + 10);
     let steps = cache.stats().steps;
@@ -4157,7 +4157,7 @@ fn a_close_waits_for_a_held_inner_handle_and_the_reopen_sees_the_owed_drop() {
     holder.join().expect("holder");
     let cache = fixtures::open(&dir, &clock, Limits::default());
     cache.retain_only(RouteSnapshot::new([marked.clone()], ["p".to_owned()]));
-    assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert!(
         cache.is_suspect(&marked),
         "the drop owed when the writer stopped was never written"

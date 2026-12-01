@@ -4254,7 +4254,7 @@ mod tests {
             .expect("a fill of deletions alone");
         assert!(!fill.writes_rows());
         fill.offer_push(&live(crate::live::LiveKind::Create, &message));
-        assert!(cache.quiesce_blocking(Duration::from_secs(10)));
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
         assert!(
             !cache.is_suspect(&chan),
             "the startup window marked the channel"
@@ -4269,7 +4269,7 @@ mod tests {
             .expect("a fill of deletions alone");
         assert!(!fill.writes_rows(), "reverified provider still fills");
         fill.offer_push(&live(crate::live::LiveKind::Create, &message));
-        assert!(cache.quiesce_blocking(Duration::from_secs(10)));
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
         // The channel holds no rows yet, so `is_suspect` (which judges held rows) says
         // nothing; the drop record itself is the mark.
         assert_eq!(
@@ -4322,7 +4322,7 @@ mod tests {
         let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
         let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
         let cache = state.message_cache.cache().expect("installed");
-        assert!(cache.quiesce_blocking(Duration::from_secs(10)));
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
         let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
         let chan = ChanKey::new(crate::config::LEGACY_DISCORD_PROVIDER_KEY, channel.as_str());
 
@@ -4356,7 +4356,7 @@ mod tests {
         );
 
         drop(resume);
-        assert!(cache.quiesce_blocking(Duration::from_secs(30)));
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
         assert_eq!(
             cache.counts().served().expect("counts").messages,
             u64::try_from(published - 1).expect("small"),
@@ -4374,7 +4374,7 @@ mod tests {
         let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
         let state = crate::testing::with_message_cache(state, dir.path(), clock.clone()).await;
         let cache = state.message_cache.cache().expect("installed");
-        assert!(cache.quiesce_blocking(Duration::from_secs(10)));
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
         let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
         let chan = ChanKey::new(crate::config::LEGACY_DISCORD_PROVIDER_KEY, channel.as_str());
         let live = |kind, message: &Message| LiveMessage {
@@ -4426,7 +4426,7 @@ mod tests {
             // The read takes its time.
             clock.advance(60_000);
             offer(fill, &message);
-            assert!(cache.quiesce_blocking(Duration::from_secs(10)));
+            assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
             let held = cache
                 .message(&chan, &message.id)
                 .served()
@@ -4444,7 +4444,7 @@ mod tests {
         let began = clock.now();
         clock.advance(60_000);
         fill.offer_push(&live(crate::live::LiveKind::Create, &message));
-        assert!(cache.quiesce_blocking(Duration::from_secs(10)));
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
         assert_eq!(
             cache
                 .message(&chan, &message.id)

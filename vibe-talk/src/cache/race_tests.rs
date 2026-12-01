@@ -12,7 +12,8 @@ use super::tests::{held, m, mid};
 use super::*;
 use crate::model::Message;
 
-const SECONDS: Duration = Duration::from_secs(10);
+/// How long a wait on a condition may run before the test fails: a hang backstop only (#2637).
+const SECONDS: Duration = fixtures::QUIESCE_BACKSTOP;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EraseKind {
@@ -219,7 +220,7 @@ fn a_sweep_stales_stamps_for_channels_this_process_never_routed() {
         [ChanKey::new("p", "C1")],
         ["p".to_owned()],
     ));
-    assert!(cache.quiesce_blocking(SECONDS));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     cache.retain_only(RouteSnapshot::new(
         [ChanKey::new("p", "C1"), other.clone()],
         ["p".to_owned()],
@@ -233,7 +234,7 @@ fn a_sweep_stales_stamps_for_channels_this_process_never_routed() {
             observed_ms: T0,
         },
     );
-    assert!(cache.quiesce_blocking(SECONDS));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     assert_eq!(cache.stats().ops_stale, 1);
     assert_eq!(cache.counts().served().expect("counts").messages, 0);
 }

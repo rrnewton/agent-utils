@@ -18,7 +18,8 @@ use crate::model::Message;
 
 const DAY: i64 = 86_400_000;
 const HOUR: i64 = 3_600_000;
-const WAIT: Duration = Duration::from_secs(30);
+/// How long a wait on a condition may run before the test fails: a hang backstop only (#2637).
+const WAIT: Duration = fixtures::QUIESCE_BACKSTOP;
 
 fn facts(
     asked_ms: i64,
@@ -75,14 +76,14 @@ fn reopen(dir: &crate::testing::TempDir, clock: &Arc<ManualClock>, chan: &ChanKe
         [chan.clone()],
         [chan.provider_key.clone()],
     ));
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
     cache
 }
 
 fn offer_now(cache: &MessageCache, chan: &ChanKey, observation: Observation) {
     let stamp = cache.stamp(chan);
     cache.offer(chan.clone(), stamp, observation);
-    assert!(cache.quiesce_blocking(WAIT));
+    assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
 }
 
 fn flat_listing(rows: Vec<Message>, observed_ms: i64) -> Observation {
@@ -473,7 +474,7 @@ fn a_pushed_deletion_whose_write_failed_is_never_vouched_for_even_after_a_restar
         }
         release.send(()).expect("release");
         locker.join().expect("locker");
-        assert!(cache.quiesce_blocking(WAIT));
+        assert!(cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
         assert!(
             cache
                 .message(&chan, &MessageId("m3".to_owned()))
