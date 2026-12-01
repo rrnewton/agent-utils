@@ -344,3 +344,44 @@ fn a_headless_agent_turns_over_to_a_fresh_session_that_reads_the_handoff_first()
     assert_eq!(entries[2]["handoff"]["kind"], "mechanical");
     assert!(Path::new(entries[4]["handoff"]["path"].as_str().unwrap()).is_file());
 }
+
+#[test]
+fn a_headless_send_keeps_stdout_one_json_document_and_receipts_on_stderr() {
+    // #2590 MUST1: the persisted receipt goes to stderr; stdout stays a
+    // single JSON document naming the same message id.
+    let Some(fixture) = Fixture::new() else {
+        eprintln!("python3 not installed; skipping");
+        return;
+    };
+    let work = fixture.work.display().to_string();
+    fixture.json(&[
+        "start",
+        "to-turn",
+        "--mode",
+        "headless",
+        "--harness",
+        "claude",
+        "--effort",
+        "high",
+        "--harness-arg=--permission-mode=bypassPermissions",
+        "--detached",
+        "--cwd",
+        &work,
+    ]);
+    let output = fixture.agentctl(&["send", "to-turn", "hello receipt", "--ready-timeout", "0"]);
+    assert!(
+        output.status.success(),
+        "send failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("stdout is not one JSON document: {error}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let receipt: Value = stderr
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("no receipt JSON on stderr: {stderr}"));
+    assert_eq!(receipt["outcome"], "pending");
+    assert_eq!(receipt["queued"], true);
+    assert_eq!(receipt["message_id"], document["message_id"]);
+}

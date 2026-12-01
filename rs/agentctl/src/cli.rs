@@ -7877,11 +7877,12 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     let not_after = value.ttl.map(|ttl| {
                         crate::agent::now_millis().saturating_add((ttl * 1000.0).ceil() as u64)
                     });
-                    // #2590: receipt first — print the persisted id before
-                    // any wait, so a caller timeout never hides it.
+                    // #2590: receipt first — the persisted id goes to
+                    // stderr before any wait, so a caller timeout never
+                    // hides it and stdout stays one JSON document.
                     let receipt = |id: &str| {
                         use std::io::Write as _;
-                        let mut out = std::io::stdout().lock();
+                        let mut out = std::io::stderr().lock();
                         let _ = serde_json::to_writer(
                             &mut out,
                             &json!({"message_id": id, "outcome": "pending", "queued": true}),

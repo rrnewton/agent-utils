@@ -515,6 +515,8 @@ struct Wrapper {
     urgent_only_boundaries: u32,
     /// Boundary at which each pending normal input was first seen waiting.
     normal_seen_at: HashMap<String, u64>,
+    /// Urgent inputs started mid-turn in the running turn (in-turn backstop).
+    turn_mid_urgent_starts: u32,
 }
 
 impl Wrapper {
@@ -995,7 +997,7 @@ impl Wrapper {
         }
         // #2590: remember when each pending normal item was first seen, in
         // turn boundaries, so an aged one can win against urgent items.
-        let present: Vec<String> = items
+        let present: std::collections::HashSet<String> = items
             .iter()
             .filter(|(_, document)| priority_of(document) == Priority::Normal)
             .filter_map(|(path, _)| queue::message_id_from_path(path).ok())
@@ -1039,17 +1041,26 @@ impl Wrapper {
         self.pause_until = None;
         let pending = self.pending()?;
         if self.busy {
-            // #2590: no two consecutive boundaries may both be urgent-only
-            // while a normal item older than one boundary waits: once one
-            // urgent-only boundary has passed, the oldest aged normal item
-            // goes mid-turn ahead of any further urgent item.
-            if self.urgent_only_boundaries >= 1 {
+            // #2590: fairness, counted in turn boundaries and mid-turn
+            // starts, never seconds. No two consecutive boundaries may both
+            // be urgent-only while a normal item older than one boundary
+            // waits, and three urgent starts inside one turn trip the same
+            // rule: the oldest aged batchable normal item goes mid-turn.
+            // Special items (slash commands, turnover handoffs) never go
+            // mid-turn, and an owner urgent item pending goes first.
+            let fairness_due = self.urgent_only_boundaries >= 1 || self.turn_mid_urgent_starts >= 3;
+            let owner_urgent_pending = pending.iter().any(|(path, document)| {
+                priority_of(document) == Priority::Urgent && is_owner_item(path, document)
+            });
+            if fairness_due && !owner_urgent_pending {
                 let aged = pending.iter().find(|(path, document)| {
                     priority_of(document) == Priority::Normal
+                        && is_batchable(document)
                         && queue::message_id_from_path(path).is_ok_and(|identifier| {
                             self.normal_seen_at
                                 .get(&identifier)
                                 .is_some_and(|seen| self.boundary.saturating_sub(*seen) >= 1)
+                                || self.turn_mid_urgent_starts >= 3
                         })
                 });
                 if let Some((path, document)) = aged.cloned() {
@@ -1058,12 +1069,19 @@ impl Wrapper {
                     }
                 }
             }
-            // Mid-turn only `now` items go, one at a time, as before.
-            for (path, document) in pending {
-                if !delivers_now(&document) {
+            // Mid-turn only `now` items go, one at a time, as before; a
+            // `now` item never overtakes an older item of its own priority.
+            for (index, (path, document)) in pending.iter().enumerate() {
+                if !delivers_now(document) {
                     continue;
                 }
-                if self.deliver(&path, document)? {
+                let overtakes_older_peer = pending[..index]
+                    .iter()
+                    .any(|(_, older)| priority_of(older) == priority_of(document));
+                if overtakes_older_peer {
+                    continue;
+                }
+                if self.deliver(path, document.clone())? {
                     return Ok(());
                 }
             }
@@ -1377,6 +1395,9 @@ impl Wrapper {
                         .any(|member| priority_of(&member.document) == Priority::Normal)
                 {
                     self.turn_had_normal = true;
+                }
+                if mid_turn && priority_of(&current.document) == Priority::Urgent {
+                    self.turn_mid_urgent_starts = self.turn_mid_urgent_starts.saturating_add(1);
                 }
                 strip_stamps(&mut current.document);
                 current
@@ -1730,11 +1751,12 @@ impl Wrapper {
                     if self.turn_had_normal {
                         self.urgent_only_boundaries = 0;
                     } else if !self.normal_seen_at.is_empty() {
-                        self.urgent_only_boundaries += 1;
+                        self.urgent_only_boundaries = self.urgent_only_boundaries.saturating_add(1);
                     } else {
                         self.urgent_only_boundaries = 0;
                     }
                     self.turn_had_normal = false;
+                    self.turn_mid_urgent_starts = 0;
                     self.busy = false;
                     self.interrupt_requested = false;
                     self.turn_causation = None;
@@ -3337,6 +3359,7 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         turn_had_normal: false,
         urgent_only_boundaries: 0,
         normal_seen_at: HashMap::new(),
+        turn_mid_urgent_starts: 0,
         config,
     };
     let settings_digest = settings_digest(&wrapper.config.arguments);

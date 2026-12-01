@@ -211,10 +211,15 @@ def turn(first):
         # interrupt or mid-turn input a test drives, never by itself under load.
         deadline = time.time() + 120
         interrupted = False
+        idle_polls = 0
         while time.time() < deadline:
             try:
                 message = inputs.get(timeout=0.05)
             except queue.Empty:
+                if mode == "manystream" and len(batch) > 1:
+                    idle_polls += 1
+                    if idle_polls > 12:
+                        break
                 continue
             if message is None:
                 break
@@ -231,6 +236,8 @@ def turn(first):
             life(message["uuid"], "started")
             record(message["uuid"])
             batch.append(message)
+            if mode == "manystream":
+                continue
             break
         if interrupted:
             out({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}})
@@ -713,6 +720,171 @@ fn aged_normal_is_not_starved_by_continuous_urgent_inputs() {
 #[test]
 fn aged_normal_is_not_starved_across_a_compaction() {
     aged_normal_survives_continuous_urgents("starvecompact", true);
+}
+
+#[test]
+fn a_slash_command_waits_for_a_boundary_even_when_aged() {
+    // #2590 MUST2: the aged-normal path must not write a special item
+    // (/compact, a turnover handoff) mid-turn; it runs at a boundary.
+    let fixture = Fixture::new("compact-boundary", "defermid");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    fixture.enqueue("compact1", "/compact", json!({}));
+    fixture.enqueue(
+        "u1",
+        "SLOW urgent one",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    });
+    fixture.enqueue(
+        "u2",
+        "SLOW urgent two",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u2 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u2")
+    });
+    fixture.enqueue(
+        "u3",
+        "urgent three",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("compact started at a boundary", || {
+        fixture.has_event("input.started", |data| {
+            data["queue_id"] == "compact1" && data["mid_turn"] == false
+        })
+    });
+    assert!(
+        !fixture.has_event("input.started", |data| {
+            data["queue_id"] == "compact1" && data["mid_turn"] == true
+        }),
+        "compact must never start mid-turn"
+    );
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_owner_urgent_goes_before_the_aged_normal() {
+    // #2590 SHOULD4: while an owner urgent item is pending, the aged
+    // normal does not take the harness first.
+    let fixture = Fixture::new("owner-first", "defermid");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    fixture.enqueue("n1", "normal one", json!({}));
+    fixture.enqueue(
+        "own1",
+        "owner urgent",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now"}),
+    );
+    fixture.enqueue(
+        "u1",
+        "SLOW urgent one",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    });
+    fixture.enqueue(
+        "u2",
+        "SLOW urgent two",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u2 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u2")
+    });
+    fixture.wait("both queued", || {
+        fixture.has_event("input.queued", |data| data["queue_id"] == "own1")
+            && fixture.has_event("input.queued", |data| data["queue_id"] == "n1")
+    });
+    let events = fixture.events();
+    let queued_seq = |id: &str| {
+        events
+            .iter()
+            .find(|event| event.kind == "input.queued" && event.data["queue_id"] == id)
+            .unwrap()
+            .seq
+    };
+    assert!(queued_seq("own1") < queued_seq("n1"));
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_now_normal_does_not_overtake_an_older_normal() {
+    // #2590 SHOULD3: FIFO within a priority — a deliver-now normal item
+    // waits behind an older turn-boundary normal item.
+    let fixture = Fixture::new("fifo-normal", "defermid");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    fixture.enqueue("a1", "older normal", json!({}));
+    fixture.enqueue("b1", "newer now normal", json!({"deliver": "now"}));
+    fixture.enqueue(
+        "u1",
+        "urgent one",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("b1 started at a boundary", || {
+        fixture.has_event("input.started", |data| {
+            data["queue_id"] == "b1" && data["mid_turn"] == false
+        })
+    });
+    assert!(
+        !fixture.has_event("input.started", |data| {
+            data["queue_id"] == "b1" && data["mid_turn"] == true
+        }),
+        "b1 must not start mid-turn ahead of a1"
+    );
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_urgent_stream_inside_one_turn_releases_the_normal() {
+    // #2590 SHOULD6: three urgent starts inside one turn trip the
+    // fairness rule even though no boundary passes.
+    let fixture = Fixture::new("in-turn", "manystream");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    fixture.enqueue("n1", "normal one", json!({}));
+    for id in ["u1", "u2", "u3"] {
+        fixture.enqueue(
+            id,
+            "urgent",
+            json!({"priority": "urgent", "deliver": "now"}),
+        );
+        fixture.wait("urgent started mid-turn", || {
+            fixture.has_event("input.started", |data| {
+                data["queue_id"] == id && data["mid_turn"] == true
+            })
+        });
+    }
+    fixture.wait("n1 started mid-turn before any boundary", || {
+        let events = fixture.events();
+        let Some(started) = events
+            .iter()
+            .find(|event| event.kind == "input.started" && event.data["queue_id"] == "n1")
+        else {
+            return false;
+        };
+        started.data["mid_turn"] == true
+            && events
+                .iter()
+                .filter(|event| event.kind == "turn.completed")
+                .all(|event| event.seq > started.seq)
+    });
+    fixture.stop(handle);
 }
 
 #[test]

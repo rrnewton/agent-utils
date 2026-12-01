@@ -1776,7 +1776,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// The headless form of a managed send by one of agentctl's own senders (watch-agents and
     /// restore notices, the chat bridge), which hold the agent's lifecycle lock: enqueue, wake,
-    /// and wait briefly. `deliver_while_working` makes the input urgent, delivered mid-turn.
+    /// and wait briefly. `deliver_while_working` makes the input mid-turn-eligible
+    /// (`deliver: now`) at unchanged (normal) priority, as on the CLI path (#2590).
     pub(super) fn send_headless_record(
         &self,
         record: &AgentRecord,
@@ -1789,7 +1790,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             record,
             text,
             message_id,
-            options.deliver_while_working,
+            false,
             options.deliver_while_working,
             options.not_after,
             options.raw_prompt,
@@ -1831,7 +1832,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             record,
             text,
             Some(message_id),
-            options.deliver_while_working,
+            false,
             options.deliver_while_working,
             options.not_after,
             options.raw_prompt,
