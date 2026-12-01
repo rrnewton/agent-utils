@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-docs-github-fetch-502: clicking a document on a standalone deployment gets a front-end 502 instead of vibe-talk''s own error'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 labels:
@@ -8,7 +8,8 @@ labels:
 - documents
 assignee: mu-docs502
 created_at: 2026-11-30T21:16:00-05:00
-updated_at: 2026-11-30T21:16:00-05:00
+updated_at: 2026-12-01T12:11:00-05:00
+closed_at: 2026-12-01T12:11:00-05:00
 ---
 
 # Description
@@ -42,3 +43,13 @@ Related: `#2241` (the 45 s deadline, the connect timeout, and the page's front-e
 # Notes
 
 Local fixtures only. Never touch a live deployment or make a live-server request, and never fetch from github.com in tests. The deployment's location is unknown (the owner was asked and has not answered); the fix must not depend on it.
+
+## Resolution
+
+Landed on main as 1a95c78e (`vibe-talk: answer a stalled document fetch before the front end can`, replay of the gated 9cc5017a4). The owner-priority path-selected gate on 9cc5017a4 passed (265 steps), and the `--all` follow-up gate on the same tree passed.
+
+What changed: the GitHub documents fetcher builds from the shared egress client builder; configuration resolves `[documents] https_proxy` else the server environment's standard proxy variables, the file setting winning, with `NO_PROXY` honoured. The fetch deadline drops from 45 s to 15 s (connect 5 s), so vibe-talk answers its own error inside a front end's window. That error names its cause: no proxy configured, GitHub unreachable through the configured proxy, or timed out after 15 s. The page's front-end case now says there was no answer from vibe-talk in time and the proxy or tunnel in front of it gave up, keeping the two cases distinguishable.
+
+Not verified: the owner's own deployment (its location is unknown and it was never touched). The deploy waits in the certificate batch.
+
+Follow-up candidate (not part of this fix): the advisory design review found the documents list's broken-row reason is clipped mid-word on phone widths with no ellipsis and no reachable full text (UI rule R6; the GitHub-500 row reason). It predates this change — the changed reader wording wraps in full — and wants its own issue if the owner wants it fixed.
