@@ -1,13 +1,14 @@
 ---
 title: 'herdr-run-reuses-dead-restored-pane: herdr-run keeps choosing a pane left dead by a failed Herdr restore instead of re-creating its tab'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: mu-herdrdead
 labels:
 - herdr-run
 created_at: 2026-11-29T21:05:00-05:00
-updated_at: 2026-11-29T21:05:00-05:00
+updated_at: 2026-12-01T01:16:04-05:00
+closed_at: 2026-12-01T01:16:04-05:00
 ---
 
 # Description
@@ -50,3 +51,9 @@ The herdr-run userguide's "Idempotent bring-up" section is updated in the same c
 # Notes
 
 Pre-assigned to mu-herdrdead; the number is the coordinator's. Testing uses the fake herdr only: never touch the live Herdr session's workspaces, tabs or panes.
+
+By design, one listing window remains between the re-judge (`process-info` under the pane lock) and the close: exactly one `panes()` re-list, whose identity and single-pane checks are the last word before `tab close`. The window is unchanged from reap's discipline and is accepted.
+
+## Resolution
+
+Fixed and landed on main as 47d81699a. Bring-up in both editions now re-validates liveness (the `pane_not_found` envelope, parsed exactly and through `display()` quoting; a restore error counts only as confirmation and never behind an unenveloped failure), and replaces a proven-dead pane in the configured command workspace under the resolution lock and the pane's own lock (re-judge, re-list, close at once; same tab label; cache republished). The gate on 7d0cf4245 passed with no failed or incomplete steps; three cold reviews hardened the closing path before landing.

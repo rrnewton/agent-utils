@@ -390,6 +390,21 @@ fn decode_quoted(text: &str) -> String {
 /// error body that merely mentions a code (another code's message, a non-JSON preview, a
 /// timeout that never reached Herdr) yields `None`, and `None` is not evidence of
 /// anything. The text is tried as-is and with `display()` quoting undone.
+/// The `display()`-quoted detail in a failure message, when it is quoted at all.
+///
+/// Failure text is `<purpose>: <detail>`. `display()` wraps the whole detail in
+/// `"..."`; decoding is offered only when the detail (everything after the purpose
+/// separator) starts AND ends with a quote. Escaped quotes inside an unquoted detail
+/// (a stderr line that merely contains `\"`) are not a quoted detail and never decode.
+fn quoted_detail(error_text: &str) -> Option<&str> {
+    let detail = match error_text.split_once(": ") {
+        Some((_purpose, detail)) => detail,
+        None => error_text,
+    };
+    let segment = detail.trim();
+    (segment.len() >= 2 && segment.starts_with('"') && segment.ends_with('"')).then_some(segment)
+}
+
 pub(crate) fn error_code(error_text: &str) -> Option<String> {
     if error_text.contains("herdr returned non-JSON output:") {
         // That message reports a call that SUCCEEDED (exit 0) with unparseable stdout; the
@@ -398,9 +413,8 @@ pub(crate) fn error_code(error_text: &str) -> Option<String> {
         return None;
     }
     let mut candidates = vec![error_text.to_owned()];
-    if error_text.contains("\"{") || error_text.contains("\"\\{") {
-        // Only a display()-quoted detail (wrapped in "...") is ever decoded.
-        candidates.push(decode_quoted(error_text));
+    if let Some(quoted) = quoted_detail(error_text) {
+        candidates.push(decode_quoted(quoted));
     }
     for candidate in candidates {
         let Some(start) = candidate.find('{') else {
@@ -2089,6 +2103,40 @@ mod tests {
 
         assert_ne!(second.pane_id, first.pane_id);
         assert_eq!(fake.closed_tabs(), vec![first.tab_id.clone()]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unquoted_escaped_envelope_is_never_decoded() {
+        let text = "pane process-info w1:p1: request failed: \"{\\\"error\\\":{\\\"code\\\":\\\"pane_not_found\\\"}}\"";
+        assert_eq!(error_code(text), None);
+    }
+
+    #[test]
+    fn just_started_server_with_stale_restore_error_refuses() {
+        let root = temporary_root("dead-freshstale");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583freshstale-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, true);
+        fake.state
+            .lock()
+            .expect("state")
+            .dead
+            .insert(first.pane_id.clone());
+        fake.state.lock().expect("state").clear_restore_on_next_list = Some(first.pane_id.clone());
+        fake.state.lock().expect("state").start_server = true;
+
+        let error = resolve_target(&fake, &config, "agent", true).expect_err("stale must refuse");
+
+        assert_eq!(error.exit_code(), 69, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("no longer carries its restore error"),
+            "{error}"
+        );
+        assert!(fake.closed_tabs().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 

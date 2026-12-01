@@ -434,7 +434,8 @@ server the session may still be restoring, so only a confirmed restore error cou
 `pane_not_found` is left for the next run. Nothing is closed on weaker evidence: a live or busy
 pane, a pane in another workspace, and a control call that failed for an unrelated reason all
 leave the session untouched; a restore error whose `process-info` failed without an envelope is
-refused plainly (exit 69) rather than judged. A failed close leaves the session as it is; a failed
+refused plainly (exit 69) rather than judged, as is a pane whose restore error Herdr has since
+cleared (refused on stale evidence, exit 69). A failed close leaves the session as it is; a failed
 re-create has already closed the old tab, and the next run re-creates it. Both are reported
 plainly (exit 69), with no retry loop.
 

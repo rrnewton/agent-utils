@@ -283,6 +283,21 @@ def _decode_quoted(text: str) -> str:
     return "".join(out)
 
 
+def _quoted_detail(error_text: str) -> str | None:
+    """The ``display()``-quoted detail in a failure message, when it is quoted at all.
+
+    Failure text is ``<purpose>: <detail>``. ``display()`` wraps the whole detail in
+    ``"..."``; decoding is offered only when the detail (everything after the purpose
+    separator) starts AND ends with a quote. Escaped quotes inside an unquoted detail (a
+    stderr line that merely contains ``\\"``) are not a quoted detail and never decode.
+    """
+    _purpose, separator, detail = error_text.partition(": ")
+    segment = (detail if separator else error_text).strip()
+    if len(segment) >= 2 and segment.startswith('"') and segment.endswith('"'):
+        return segment
+    return None
+
+
 def _error_code(error_text: str) -> str | None:
     """Herdr's error code from a failed control call's text, or ``None`` when unparseable.
 
@@ -297,9 +312,9 @@ def _error_code(error_text: str) -> str | None:
         # looks like one.
         return None
     candidates = [error_text]
-    if '"{' in error_text or '"\\{' in error_text:
-        # Only a display()-quoted detail (wrapped in "...") is ever decoded.
-        candidates.append(_decode_quoted(error_text))
+    quoted = _quoted_detail(error_text)
+    if quoted is not None:
+        candidates.append(_decode_quoted(quoted))
     for candidate in candidates:
         start = candidate.find("{")
         if start < 0:

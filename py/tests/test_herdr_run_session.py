@@ -796,6 +796,34 @@ def test_quoted_envelope_drives_a_full_replacement(tmp_path: object) -> None:
     assert fake.closed_tabs == [first.tab_id]
 
 
+def test_unquoted_escaped_envelope_is_never_decoded() -> None:
+    """Escaped quotes inside an UNQUOTED detail are not display() quoting: no decoding."""
+    from herdr_run.session import _error_code
+
+    text = 'pane process-info w1:p1: request failed: "{\\"error\\":{\\"code\\":\\"pane_not_found\\"}}"'
+    assert _error_code(text) is None
+
+
+def test_just_started_server_with_stale_restore_error_refuses(tmp_path: object) -> None:
+    """The verdict truly relied on the restore error (just-started server): a restore
+    error that clears on the re-list must refuse, not close."""
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+    fake.dead_panes.add(first.pane_id)
+    fake.clear_restore_on_next_list = first.pane_id
+    fake._server_running = False
+
+    with pytest.raises(HerdrUnavailable) as caught:
+        resolve_target(_client(fake), config, "agent")
+
+    assert caught.value.exit_code == 69
+    assert "no longer carries its restore error" in str(caught.value)
+    assert fake.closed_tabs == []
+
+
 def test_failed_close_reports_plainly_and_leaves_state_as_is(tmp_path: object) -> None:
     root = str(tmp_path)
     fake = FakeHerdrClient()
