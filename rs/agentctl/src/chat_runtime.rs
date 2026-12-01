@@ -4170,6 +4170,16 @@ pub fn reply_to_metadata(channel_id: &str, message_id: &str) -> Option<serde_jso
     }))
 }
 
+/// The metadata one send carries (#2629): the submission's own reply-to
+/// metadata when it has any, else the transport's standing post metadata.
+#[must_use]
+pub fn effective_metadata<'a>(
+    submission: Option<&'a serde_json::Value>,
+    standing: Option<&'a serde_json::Value>,
+) -> Option<&'a serde_json::Value> {
+    submission.or(standing)
+}
+
 /// One outbound provider request. `request_id` remains stable across uncertain retries.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplySubmission<'a> {
@@ -4868,7 +4878,7 @@ impl ReplyTransport for CommandOutboundTransport {
         let request = encode_send_request_with_metadata(
             &submission,
             format,
-            submission.metadata.or(self.post_metadata.as_ref()),
+            effective_metadata(submission.metadata, self.post_metadata.as_ref()),
             self.long_markdown_route,
         )?;
         let response = self.exchange(&request)?;
@@ -4896,7 +4906,7 @@ impl ReplyTransport for CommandOutboundTransport {
         let request = encode_root_message_request_with_metadata(
             &root,
             format,
-            submission.metadata.or(self.post_metadata.as_ref()),
+            effective_metadata(submission.metadata, self.post_metadata.as_ref()),
             self.long_markdown_route,
         )?;
         let response = self.exchange(&request)?;
@@ -15547,14 +15557,25 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             .send_fallback_request_id
             .clone()
             .unwrap_or_else(|| reply.send_request_id.clone());
+        // #2629 no-lossy-transport: a helper too old for metadata refuses a
+        // metadata-carrying send as `request_invalid` (not applied, not
+        // retryable). That refusal must never lose the reply: the send is
+        // retried once without metadata, under a new operation id, at the
+        // same level, and every later send of this reply stays plain.
+        let mut metadata_dropped = false;
         let provider_message_id = loop {
             let submission = ReplySubmission {
                 channel_id: &request_snapshot.message.channel_id,
                 thread_id: &request_snapshot.message.thread_id,
                 body: &body_text,
                 request_id: &active_request_id,
-                metadata: reply_metadata.as_ref(),
+                metadata: if metadata_dropped {
+                    None
+                } else {
+                    reply_metadata.as_ref()
+                },
             };
+            let had_metadata = submission.metadata.is_some();
             let sent = if fallback {
                 transport.send_top_level(submission)
             } else {
@@ -15567,6 +15588,29 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             }
             match sent {
                 Ok(provider_message_id) => break provider_message_id,
+                // #2629: the metadata downgrade, once, at the same level.
+                Err(failure)
+                    if !metadata_dropped
+                        && had_metadata
+                        && failure.code == "request_invalid"
+                        && permanently_refused(&failure) =>
+                {
+                    let plain_id = random_operation_uuid()?;
+                    let reason = format!(
+                        "the helper refused the reply's metadata ({failure}); posting the \
+                         reply without metadata instead"
+                    );
+                    eprintln!("agentctl: chat reply metadata downgrade: {reason}");
+                    self.note_reply_attempt(
+                        key,
+                        reply.ordinal,
+                        &failure,
+                        Some(&reason),
+                        Some(&plain_id),
+                    )?;
+                    metadata_dropped = true;
+                    active_request_id = plain_id;
+                }
                 Err(failure) if !permanently_refused(&failure) => {
                     self.note_reply_attempt(key, reply.ordinal, &failure, None, None)?;
                     return Err(ChatRuntimeError::invalid(format!(
@@ -22914,6 +22958,176 @@ pub(crate) mod tests {
             None
         );
         fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    fn reply_to_fixture(name: &str) -> (PathBuf, BridgeState, String) {
+        let root = temporary(name);
+        let mut configuration = config_without_reaction();
+        configuration.channel_ids = vec!["C0123ABCD".to_owned()];
+        let state = BridgeState::initialize(&root, configuration).expect("initialize state");
+        let message = InboundMessage::new(
+            ChannelId::new("C0123ABCD").expect("channel"),
+            MessageId::new("1700000000.000100").expect("message"),
+            ThreadId::new("1700000000.000100").expect("thread"),
+            SenderId::new("users/owner").expect("sender"),
+            "please look",
+            "2026-09-21T12:00:00Z",
+            false,
+        )
+        .expect("normalized message");
+        let batch = DeliveryBatch::new(
+            EventSequence::new(1).expect("sequence"),
+            ProviderCursor::new("cursor-1").expect("cursor"),
+            DeliveryId::new("delivery-1").expect("delivery"),
+            vec![CommittableEvent::message_created(message)],
+        )
+        .expect("delivery");
+        let key = state
+            .admit_batch(&batch)
+            .expect("admission")
+            .new_request_keys
+            .into_iter()
+            .next()
+            .expect("key");
+        let _prompt = state.prompt(&key, "").expect("prompt");
+        state
+            .set_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("mark delivered");
+        state.next_reply_route(&key).expect("route").expect("open");
+        state
+            .capture_replies(&key, "<CHAT_REPLY_001>\non it\n</CHAT_REPLY_001>")
+            .expect("capture reply");
+        (root, state, key)
+    }
+
+    fn permanent_failure(code: &str) -> OutboundFailure {
+        OutboundFailure {
+            code: code.to_owned(),
+            detail: "permanent refusal".to_owned(),
+            outcome: OutboundOutcome::NotApplied,
+            retryable: false,
+        }
+    }
+
+    /// Refuses only metadata-bearing sends, as a helper too old for
+    /// metadata does (`request_invalid`); optionally refuses plain threaded
+    /// sends with another permanent code.
+    #[derive(Default)]
+    struct MetadataRefusingTransport {
+        plain_threaded_refusal: Option<&'static str>,
+        attempts: Vec<(bool, bool)>,
+    }
+
+    impl ReplyTransport for MetadataRefusingTransport {
+        fn send(
+            &mut self,
+            submission: ReplySubmission<'_>,
+        ) -> std::result::Result<String, OutboundFailure> {
+            self.attempts.push((false, submission.metadata.is_some()));
+            if submission.metadata.is_some() {
+                return Err(permanent_failure("request_invalid"));
+            }
+            if let Some(code) = self.plain_threaded_refusal {
+                return Err(permanent_failure(code));
+            }
+            Ok("messages/threaded-plain".to_owned())
+        }
+
+        fn send_top_level(
+            &mut self,
+            submission: ReplySubmission<'_>,
+        ) -> std::result::Result<String, OutboundFailure> {
+            self.attempts.push((true, submission.metadata.is_some()));
+            if submission.metadata.is_some() {
+                return Err(permanent_failure("request_invalid"));
+            }
+            Ok("messages/top-plain".to_owned())
+        }
+    }
+
+    // #2629: a helper that refuses metadata still gets the reply, plain, in
+    // its thread, under a new operation id. Pin that nothing is dropped.
+    #[test]
+    fn a_metadata_refusal_posts_the_reply_plain_in_its_thread() {
+        let (root, state, key) = reply_to_fixture("reply-to-downgrade");
+        let mut transport = MetadataRefusingTransport::default();
+        let posted = state
+            .publish_one(&key, &mut transport)
+            .expect("sent despite refusal")
+            .expect("a message");
+        assert_eq!(posted, "messages/threaded-plain");
+        assert_eq!(transport.attempts, vec![(false, true), (false, false)]);
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    // #2629: after the downgrade, the top-level fallback is plain too.
+    #[test]
+    fn the_top_level_fallback_after_a_metadata_refusal_is_plain() {
+        let (root, state, key) = reply_to_fixture("reply-to-fallback-plain");
+        let mut transport = MetadataRefusingTransport {
+            plain_threaded_refusal: Some("operation_conflict"),
+            attempts: Vec::new(),
+        };
+        let posted = state
+            .publish_one(&key, &mut transport)
+            .expect("sent despite refusals")
+            .expect("a message");
+        assert_eq!(posted, "messages/top-plain");
+        assert_eq!(
+            transport.attempts,
+            vec![(false, true), (false, false), (true, false)]
+        );
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    // #2629: a refusal that is not about metadata keeps today's behaviour:
+    // no plain threaded retry, and the top-level fallback carries metadata.
+    #[test]
+    fn a_non_metadata_refusal_is_unchanged() {
+        let (root, state, key) = reply_to_fixture("reply-to-other-refusal");
+        let mut transport = ConflictTransport::default();
+        let posted = state
+            .publish_one(&key, &mut transport)
+            .expect("sent despite conflict")
+            .expect("a message");
+        assert_eq!(posted, "messages/top-plain");
+        // No plain threaded retry, and the fallback still carries metadata.
+        assert_eq!(transport.attempts, vec![(false, true), (true, true)]);
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// Refuses every threaded send with `operation_conflict`, metadata or not.
+    #[derive(Default)]
+    struct ConflictTransport {
+        attempts: Vec<(bool, bool)>,
+    }
+
+    impl ReplyTransport for ConflictTransport {
+        fn send(
+            &mut self,
+            submission: ReplySubmission<'_>,
+        ) -> std::result::Result<String, OutboundFailure> {
+            self.attempts.push((false, submission.metadata.is_some()));
+            Err(permanent_failure("operation_conflict"))
+        }
+
+        fn send_top_level(
+            &mut self,
+            submission: ReplySubmission<'_>,
+        ) -> std::result::Result<String, OutboundFailure> {
+            self.attempts.push((true, submission.metadata.is_some()));
+            Ok("messages/top-plain".to_owned())
+        }
+    }
+
+    // #2629: submission metadata wins over standing post metadata on the wire.
+    #[test]
+    fn submission_metadata_takes_precedence_on_the_wire() {
+        let own = serde_json::json!({"event_type": "vibe_talk_op_key"});
+        let standing = serde_json::json!({"event_type": "agentctl_trace"});
+        assert_eq!(effective_metadata(Some(&own), Some(&standing)), Some(&own));
+        assert_eq!(effective_metadata(None, Some(&standing)), Some(&standing));
+        assert_eq!(effective_metadata(None, None), None);
     }
 
     /// #1801 agentctl-trace-posts-expand-short-refs: a trace post's wire

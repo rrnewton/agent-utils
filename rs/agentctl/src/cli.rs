@@ -3049,10 +3049,12 @@ struct ChatPublish {
     /// and AGENTCTL_SLACK_FORMAT for this publish only (Slack helper only)
     #[arg(long, value_name = "FORMAT", value_parser = slack_format_value)]
     slack_format: Option<crate::chat_runtime::SlackFormat>,
-    /// Message this post answers, as the bridge stores it (<channel>/messages/<ts> or a
-    /// bare Slack ts): the post carries reply-to metadata naming it (#2629), as a
-    /// `chat reply` post names its request's message. Refused when it names no Slack
-    /// message of --channel-id (Slack helper only)
+    /// Message this post answers, in the stored form (<channel>/messages/<ts> or a bare
+    /// Slack ts; a snowflake id is refused): the post carries reply-to metadata naming
+    /// it (#2629), as a `chat reply` post names its request's message. With
+    /// --thread-id it should name a message of that thread, which the bridge cannot
+    /// verify locally. Refused when it names no Slack message of --channel-id
+    /// (Slack helper only)
     #[arg(long, value_name = "MESSAGE_ID", allow_hyphen_values = true)]
     reply_to: Option<String>,
     /// Post even when the text is a near-duplicate of a recent post in the same channel
@@ -10632,6 +10634,33 @@ mod tests {
         assert_eq!(publish.text.as_deref(), Some("hello"));
         assert!(publish.file.is_none());
         assert!(publish.thread_id.is_none());
+        // #2629: plain publish carries no reply-to; the flag names its target.
+        assert!(publish.reply_to.is_none());
+        let answering = Cli::try_parse_from([
+            "agentctl",
+            "chat",
+            "publish",
+            "--bridge-state",
+            "/tmp/chat-state",
+            "--channel-id",
+            "C0123ABCD",
+            "--request-id",
+            uuid,
+            "--reply-to",
+            "C0123ABCD/messages/1700000000.000100",
+            "hello",
+        ])
+        .expect("publish with reply-to");
+        let Some(Commands::Chat(Chat {
+            command: ChatCommand::Publish(answering),
+        })) = answering.command
+        else {
+            panic!("expected publish command");
+        };
+        assert_eq!(
+            answering.reply_to.as_deref(),
+            Some("C0123ABCD/messages/1700000000.000100")
+        );
 
         let threaded = Cli::try_parse_from([
             "agentctl",

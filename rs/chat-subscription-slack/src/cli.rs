@@ -1369,7 +1369,15 @@ impl BlocksFile {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.subsec_nanos());
-        let path = std::env::temp_dir().join(format!(
+        // Beside the helper's own state (HOME-based) where HOME names one
+        // (#2629); the system temp dir only when it does not.
+        let directory = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .map(|home| home.join(".agentctl-slack-tmp"))
+            .and_then(|dir| std::fs::create_dir_all(&dir).ok().map(|()| dir))
+            .unwrap_or_else(std::env::temp_dir);
+        let path = directory.join(format!(
             "agentctl-slack-{kind}-{}-{nanos}-{}.json",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -1461,17 +1469,22 @@ impl SlackTransport for CliTransport {
                     true,
                 )
             })?;
-        let metadata_file = post
+        // #2629 no-lossy-transport: metadata is an annotation, never the
+        // post. A metadata file that cannot be written drops the metadata
+        // and posts plain, rather than stalling the post as retryable.
+        let metadata_file = match post
             .metadata
             .map(|metadata| BlocksFile::create("metadata", metadata))
-            .transpose()
-            .map_err(|error| {
-                TransportError::not_applied(
-                    "metadata_file_failed",
-                    format!("the post's metadata could not be written for the client: {error}"),
-                    true,
-                )
-            })?;
+        {
+            Some(Ok(file)) => Some(file),
+            Some(Err(error)) => {
+                eprintln!(
+                    "agentctl-slack: metadata file failed ({error}); posting without metadata"
+                );
+                None
+            }
+            None => None,
+        };
         let arguments = post_arguments(
             self.options.identity.app_argument(post.app_id),
             post.channel_id,
