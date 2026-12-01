@@ -95,7 +95,9 @@ When a slot needs a per-worktree Git identity, use the configured `identity` ins
 `git config --worktree user.name ...` by hand in a linked worktree or a submodule worktree.
 Enabling `extensions.worktreeConfig` is safe only while the repository's common configuration
 holds no `core.worktree`; check `git config --file <git-common-dir>/config --get core.worktree`
-first. wrkslots refuses to enable the switch while such a value remains, the shared-submodule
+first. A slot create never writes the switch into a shared repository's common configuration:
+the repository owner enables it once in the main checkout, and an identity create whose shared
+repository has it off refuses with that remedy. wrkslots also refuses to enable the switch while such a value remains, the shared-submodule
 preparation moves the value into the main worktree's `config.worktree`, and `wrkslots doctor`
 reports the enabled-but-unmoved state as `worktree-config-core-worktree-in-common`. A
 repository that is itself a submodule (common directory under a superproject's

@@ -55,6 +55,9 @@ def test_create_shares_submodule_objects_and_prep_is_idempotent(
     project, repository, _remote = make_project(tmp_path)
     add_recursive_submodules(tmp_path, project, repository)
     update_configuration(project, identity=dict(_SLOT_IDENTITY), share_submodules=True)
+    # The repository owner enables the extension once (#2600); the
+    # shared-submodule preparation below enables it for the module repo.
+    git(repository, "config", "extensions.worktreeConfig", "true")
     module = _primary_module(repository)
     assert module == (repository / ".git" / "modules" / "component").resolve()
 
@@ -402,6 +405,7 @@ def test_doctor_silent_on_prepared_shared_submodule(tmp_path: Path) -> None:
     update_configuration(
         project, identity=dict(_SLOT_IDENTITY), share_submodules=True
     )
+    git(repository, "config", "extensions.worktreeConfig", "true")
 
     made = create(project)
 
@@ -552,6 +556,10 @@ def test_doctor_reports_broken_shared_submodule_gitdir(tmp_path: Path) -> None:
 def test_plain_repo_identity_keeps_working(tmp_path: Path) -> None:
     project, repository, _remote = make_project(tmp_path)
     update_configuration(project, identity=dict(_SLOT_IDENTITY))
+    # The repository owner enables the extension once in the main
+    # checkout (#2600); the create that follows writes nothing shared.
+    git(repository, "config", "extensions.worktreeConfig", "true")
+    before = _common_config(repository).read_bytes()
 
     made = create(project)
 
@@ -564,6 +572,7 @@ def test_plain_repo_identity_keeps_working(tmp_path: Path) -> None:
     shared = _common_config(repository).read_text(encoding="utf-8")
     assert "worktreeConfig = true" in shared
     assert "core.worktree" not in shared
+    assert _common_config(repository).read_bytes() == before
 
 
 def test_failed_create_restores_shared_module_config_byte_identical(

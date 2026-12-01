@@ -123,6 +123,63 @@ def test_abort_own_explicit_owner_pid_refuses_a_reused_pid_generation(
     assert checkout(project).exists()
 
 
+def test_pinned_old_reader_reads_the_journal_and_post_abort_state(
+    tmp_path: Path,
+) -> None:
+    """#2600/#2602 reader skew: no new persisted shape reaches the journal.
+
+    The pinned old reader (f79789533dc0, the deployed pin) must classify
+    a create journal the fixed writer left, and must read the global
+    state cleanly after the owner abort removed it.
+    """
+    project, journal = _failed_create(tmp_path)
+    repo_root = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=Path(__file__).parent,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    archive = (
+        subprocess.run(
+            ["git", "archive", "f79789533dc0", "py"],
+            cwd=repo_root.stdout.strip(),
+            capture_output=True,
+            check=False,
+        )
+        if repo_root.returncode == 0
+        else None
+    )
+    if archive is None or archive.returncode != 0:
+        pytest.skip("pinned wrkslots commit f79789533dc0 is unavailable")
+    extracted = tmp_path / "pinned-wrkslots"
+    extracted.mkdir()
+    subprocess.run(["tar", "-x", "-C", str(extracted)], input=archive.stdout, check=True)
+    reader_code = (
+        "import sys; sys.path.insert(0, sys.argv[1]);"
+        "from wrkslots import cli;"
+        "config = cli._load_config(sys.argv[2], 'testhost');"
+        "cli._load_events(config);"
+        "states, archives = cli._validate_global_state(config);"
+        "cli._classify_create_journals(config, states, archives)"
+    )
+
+    def read_old() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["python3", "-c", reader_code, str(extracted / "py"), str(project)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    before = read_old()
+    assert before.returncode == 0, before.stderr
+    assert journal.is_file()
+    assert _recover(project, "--abort-create", "--owner-pid", str(os.getpid())) == 0
+    after = read_old()
+    assert after.returncode == 0, after.stderr
+
+
 def test_owner_pid_does_not_unlock_abort_import_or_resume(
     tmp_path: Path,
 ) -> None:
