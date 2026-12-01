@@ -1195,8 +1195,11 @@ then deleted, never through a symlink or across a mount. A locked one, or one wh
 again, is kept and reported `registration-pending:`. The directory moved must be the one inspected:
 it is re-read after the move, and anything unexpected (a reused name, a lock taken meanwhile, an
 error) moves it back. If its name was taken again it is parked as `<name>.<hex>.kept` in
-`.git/wrkslots-retired-worktrees/`, which wrkslots reports and never deletes. A leftover there from
-an interrupted retirement is deleted later only while it is unlocked and its path is still missing. No removal route runs a repository-wide
+`.git/wrkslots-retired-worktrees/`, which wrkslots reports and never deletes. A retirement deletes
+the directory only after writing a proof marker (`<name>.<hex>.proven`, its device and inode)
+once every check after the move passed. A leftover from an interrupted retirement is deleted later
+only when that marker names it, it is unlocked, and its path is still missing. Anything else goes
+back to `.git/worktrees/`, so the next retirement proves it again. No removal route runs a repository-wide
 `git worktree prune`, which would also drop other slots' unlocked registrations whose paths are
 unavailable at that moment (an unmounted image). `reap-stray-worktrees` is not a removal route
 and still runs its own prune.
