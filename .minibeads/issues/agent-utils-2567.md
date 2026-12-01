@@ -1,12 +1,13 @@
 ---
 title: 'wrkslots-event-replay-snapshot: every subprocess call replays the whole event log'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-11-29T11:00:00-05:00
-updated_at: 2026-11-29T11:00:00-05:00
+updated_at: 2026-11-30T22:17:00-05:00
+closed_at: 2026-11-30T22:17:00-05:00
 ---
 
 # Description
@@ -94,3 +95,16 @@ remains: Rust fold seeding from the snapshot (the Rust fold carries
 completed-operation and hold-generation state the format does not hold;
 whole-log-current summaries were dropped in review rather than mirror
 them unsoundly) - a format-v2 decision, not scheduled here.
+
+## Resolution
+
+Closed 2026-11-30. Landed on main: Step A fc9f008d5 (event-file
+identities computed once per command), Step A2 b0794ba55 (verified
+prefix trusted without rewalking; fresh listing and tip re-proof under
+the lock), Step B 33bf61710 (the verified folded-state snapshot) and
+0caa43f86 (every snapshot load failure falls back). Status at 100k
+events fell from 12.22 user + 6.85 sys CPU-s (the pinned older reader)
+to 2.83 + 0.77 with a snapshot hit, and the pinned reader answered
+byte-identically with a snapshot present, never opening the file. The
+one remainder, Rust fold seeding, is filed separately as #2638
+wrkslots-rust-fold-snapshot-seed.
