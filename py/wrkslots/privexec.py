@@ -7,8 +7,8 @@ first on PATH does not stop them, and a plain test run reached real root that
 way. So every site asks this module, immediately before it would run sudo:
 
 * ``WRKSLOTS_TEST_NO_SUDO=1`` marks a test run. The test conftests set it at
-  import, so every subprocess and the Rust ``wrkslotsd`` binary inherit it.
-  Production never sets it, so production behaviour is unchanged.
+  import, so every subprocess inherits it. Production never sets it, so
+  production behaviour is unchanged.
 * While it is set, every sudo site refuses BEFORE it runs anything, unless
   ``WRKSLOTS_ALLOW_ROOT_TESTS=1`` opts in. That is the only opt-in. A test run
   inside a mapped user namespace refuses too: sudo cannot gain real root
@@ -16,10 +16,10 @@ way. So every site asks this module, immediately before it would run sudo:
 * A refusal is recorded, when ``WRKSLOTS_TEST_SUDO_CANARY_LOG`` names a file,
   as one JSON line ``{site, argv, test, pid}``. The conftest fails the test
   session when that file is not empty, naming every entry.
-
-The Rust edition (``rs/wrkslotsd/src/privexec.rs``) applies the same policy in
-the same words.
 """
+
+# The other edition (rs/wrkslotsd/src/privexec.rs) applies the same policy in the
+# same words, and its binary inherits the marker from the tests that run it.
 
 from __future__ import annotations
 
