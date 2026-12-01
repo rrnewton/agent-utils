@@ -3464,9 +3464,132 @@ def test_layout_migration_leaves_a_wrapper_held_agent_and_moves_an_identity_agen
         os.close(held)
     assert report["moved"] == ["identity"]
     left = cast(list[dict[str, str]], report["left"])
-    assert left[0]["name"] == "served" and left[0]["reason"].startswith("in use by process")
+    # The holder is named when /proc/locks shows it; whether the lock is held never depends on
+    # that read (#2636).
+    assert left[0]["name"] == "served" and left[0]["reason"].startswith("in use")
     assert (registry / ".identity.lock").exists()
     assert registry_layout.migrate(registry, apply=True, wait=0)["moved"] == ["served"]
+
+
+def test_layout_migration_leaves_a_held_agent_when_proc_locks_misses_the_holder(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2636 agentctl-layout-migration-held-check-fails-open: a read of /proc/locks can miss a
+    held lock's line on a busy host. Hide every line: the held lock must still keep the agent
+    where it is, in the report and in the move, and the reason says no holder was named."""
+    registry = tmp_path / "registry"
+    _layout_one(registry, "served", "idle")
+    (registry / "served/queue/inflight").mkdir(mode=0o700, parents=True)
+    monkeypatch.setattr(registry_layout, "_flock_holder", lambda _path: None)
+    for held_name in ("headless.lock", "queue/.delivery.lock", "queue/inflight/item.json.claim"):
+        held = agent._open_private_lock(str(registry / "served" / held_name), "test lock")
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            dry = registry_layout.migrate(registry, apply=False, wait=0)
+            assert dry["would_move"] == ["idle"], (held_name, dry)
+            assert dry["left"] == [{"name": "served", "reason": f"in use: another process holds {held_name}"}]
+        finally:
+            os.close(held)
+    # A report writes nothing: the lock files a move creates ahead are not there.
+    assert not (registry / "idle/headless.lock").exists()
+    held = agent._open_private_lock(str(registry / "served/queue/.delivery.lock"), "test lock")
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        report = registry_layout.migrate(registry, apply=True, wait=0)
+    finally:
+        os.close(held)
+    assert report["moved"] == ["idle"]
+    assert report["left"] == [{"name": "served", "reason": "in use: another process holds queue/.delivery.lock"}]
+    assert registry_layout.locate(registry, "served") == registry_layout.LEGACY
+    # A report takes the locks and gives them back: once the holder is gone, it moves.
+    assert registry_layout.migrate(registry, apply=True, wait=0)["moved"] == ["served"]
+
+
+def test_layout_migration_lists_the_agent_lock_files_again_after_taking_them(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2636 (c): a lock file that appears after the first listing (taken by a process that came
+    while the migration was taking the others) is found by the next listing and keeps the agent."""
+    registry = tmp_path / "registry"
+    _layout_one(registry, "served")
+    real_take = registry_layout._take_lock_files
+    late: list[int] = []
+
+    def take_while_a_lock_appears(directory: Path, paths: list[Path], taken: list[int]) -> str | None:
+        if not late:
+            late.append(agent._open_private_lock(str(registry / "served/late.lock"), "test lock"))
+            fcntl.flock(late[0], fcntl.LOCK_EX)
+        return real_take(directory, paths, taken)
+
+    monkeypatch.setattr(registry_layout, "_take_lock_files", take_while_a_lock_appears)
+    try:
+        report = registry_layout.migrate(registry, apply=True, wait=0)
+    finally:
+        for descriptor in late:
+            os.close(descriptor)
+    assert report["moved"] == []
+    left = cast(list[dict[str, str]], report["left"])
+    assert left[0]["name"] == "served" and left[0]["reason"].startswith("in use"), left
+    assert left[0]["reason"].endswith("holds late.lock"), left
+    assert registry_layout.locate(registry, "served") == registry_layout.LEGACY
+
+
+def test_layout_migration_holds_the_agent_locks_across_the_move(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2636: the migration takes every lock file in the agent directory and holds it through the
+    rename, so a wrapper or drain starting mid-move is refused instead of running in a directory
+    that is moving; every lock is free again once the move is done."""
+    registry = tmp_path / "registry"
+    _layout_one(registry, "served")
+    (registry / "served/queue/inflight").mkdir(mode=0o700, parents=True)
+    names = ("headless.lock", "queue/.binding.lock", "queue/.delivery.lock", "queue/inflight/item.json.claim")
+    # The agent never ran headless and its queue locks were never made: a starter would create
+    # them, so the move creates them first, inside the directory it moves (#2636 (c)).
+    os.close(agent._open_private_lock(str(registry / "served/queue/inflight/item.json.claim"), "test lock"))
+    real_rename = subagents_module._rename_directory_noreplace_at
+    refused: list[str] = []
+    go_read, go_write = os.pipe()
+    children: list[int] = []
+
+    def rename_with_a_taker(source: int, old: str, destination: int, new: str) -> None:
+        for name in names:
+            # A starter opens its lock file the way a starting wrapper does, creating it if
+            # missing.
+            taker = os.open(registry / "served" / name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            try:
+                fcntl.flock(taker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                refused.append(name)
+            finally:
+                os.close(taker)
+        # A child forked while the locks are held shares their open file descriptions until it
+        # execs; this one never execs until told to. Released by close alone, every lock would
+        # stay held through it (#2604).
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(go_write)
+                os.read(go_read, 1)
+            finally:
+                os._exit(0)
+        children.append(child)
+        real_rename(source, old, destination, new)
+
+    monkeypatch.setattr(subagents_module, "_rename_directory_noreplace_at", rename_with_a_taker)
+    try:
+        os.close(go_read)
+        assert registry_layout.migrate(registry, apply=True, wait=0)["moved"] == ["served"]
+        assert refused == list(names)
+        assert len(children) == 1
+        for path in [registry / "agents/served" / name for name in names] + [
+                registry / "locks/served.lock", registry / ".identity.lock"]:
+            taker = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+            try:
+                fcntl.flock(taker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(taker)
+    finally:
+        os.close(go_write)
+        for child in children:
+            os.waitpid(child, 0)
 
 
 def test_a_stray_left_by_an_older_queue_writer_is_reported_not_moved(tmp_path: Path) -> None:

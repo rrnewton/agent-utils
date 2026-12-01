@@ -2867,6 +2867,10 @@ fn previous_ended_uncleanly(events_dir: &Path, generation: u64) -> bool {
 }
 
 /// Take the agent's headless lock without waiting; `None` when another wrapper holds it.
+///
+/// A registry layout migration moves an idle agent's directory while it holds every lock file in
+/// it (#2636). When the directory moved between this open and the lock, the lock guards a
+/// directory the wrapper would not run in: refused, after the lock is given back.
 pub fn try_lock(agent_directory: &Path) -> Result<Option<agent_queue::fsio::HeldLock>> {
     let path = agent_directory.join(LOCK_FILE);
     let file = OpenOptions::new()
@@ -2876,10 +2880,26 @@ pub fn try_lock(agent_directory: &Path) -> Result<Option<agent_queue::fsio::Held
         .mode(0o600)
         .open(&path)
         .map_err(|error| io_fail(&format!("open {}", path.display()), error))?;
+    #[cfg(test)]
+    tests::BETWEEN_OPEN_AND_LOCK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
     let mut attempts = 0;
     loop {
         match file.try_lock_exclusive() {
-            Ok(()) => return Ok(Some(agent_queue::fsio::HeldLock::new(file))),
+            Ok(()) => {
+                let lock = agent_queue::fsio::HeldLock::new(file);
+                if !names_held_file(&path, &lock) {
+                    return Err(fail(format!(
+                        "the agent directory {} moved while the wrapper was starting (a registry \
+                         layout migration); start it again",
+                        agent_directory.display()
+                    )));
+                }
+                return Ok(Some(lock));
+            }
             Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
                 return Ok(None)
             }
@@ -2888,6 +2908,15 @@ pub fn try_lock(agent_directory: &Path) -> Result<Option<agent_queue::fsio::Held
             }
             Err(error) => return Err(io_fail(&format!("lock {}", path.display()), error)),
         }
+    }
+}
+
+/// Whether `path` still names the file `held` is open on.
+fn names_held_file(path: &Path, held: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (held.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(held), Ok(named)) => (held.dev(), held.ino()) == (named.dev(), named.ino()),
+        _ => false,
     }
 }
 

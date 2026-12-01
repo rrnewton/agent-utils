@@ -358,7 +358,13 @@ An agent stays where it is, and is listed under `left`, while another process
 works in its directory or holds a lock file there (a headless wrapper, a
 drain), while its record names a path inside that directory (a turn runner's
 runtime home), or while its lock stays busy for `--wait` seconds (default 10);
-a later run moves it. A name with an agent in both layouts is listed under
+a later run moves it. The migration takes each lock file in the agent's
+directory itself, without waiting, and holds them all through the move: a
+headless wrapper or a drain that starts meanwhile is refused (a wrapper exits
+75) instead of running in a directory that is moving. Before it moves an
+agent, it creates the lock files a starting wrapper or queue would create
+(`headless.lock`, `queue/.delivery.lock`, `queue/.binding.lock`) inside the
+directory being moved; a dry run creates nothing. A name with an agent in both layouts is listed under
 `conflicts` and never touched: every command that uses that name refuses it
 until a person keeps one copy and moves the other aside. Only a directory
 holding an agent record ever moves: a top-level directory without one is

@@ -13,7 +13,11 @@
 //! **Agents in use stay.** A directory that another process has open, or works in (a headless
 //! wrapper serving its socket, a drain holding its queue lock, an older build's long-running
 //! process), is left in layout 1 and reported: moving it would leave that process writing to
-//! paths that no longer exist. A later run moves it once it is idle.
+//! paths that no longer exist. A later run moves it once it is idle. Whether a lock file is held
+//! is decided by taking it, without waiting (#2636): the migration takes every lock file in the
+//! directory and holds them through the rename, so a wrapper or drain that starts meanwhile is
+//! refused instead of running in a directory that is moving. A move first creates the lock files
+//! a starter would create itself (`headless.lock`, the queue's), inside the directory it moves.
 //!
 //! **Lock files.** After an agent moves, its layout-1 lock files are deleted while they are held,
 //! and so are layout-1 lock files no agent uses any more. A lock file someone holds is kept. The
@@ -31,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_queue::fsio::HeldLock;
 use agent_queue::registry::{self, Location};
 use fs2::FileExt;
 use serde_json::{json, Value};
@@ -87,7 +92,9 @@ pub(crate) fn lock_still_current(
     })
 }
 
-/// Lock `file` exclusively, trying until `wait` has passed; `false` when it stayed busy.
+/// Lock `file` exclusively, trying until `wait` has passed; `false` when it stayed busy. The
+/// caller holds the lock in a [`HeldLock::unregistered`], so it is unlocked explicitly: released
+/// by close alone, it would stay held until any child another thread forked meanwhile execs.
 fn lock_within(file: &File, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     loop {
@@ -103,7 +110,7 @@ fn lock_within(file: &File, wait: Duration) -> bool {
 
 /// A process other than this one whose working directory is inside `directory`, as
 /// `{pid, comm}` (#2217: a report never carries a raw command line). Only working directories are read: listing every process's open files costs
-/// seconds on a busy host, and the lock files inside the directory ([`held_lock_inside`]) cover
+/// seconds on a busy host, and the lock files inside the directory ([`take_locks_inside`]) cover
 /// the programs that keep it open. Another user's processes cannot use a private registry.
 fn working_inside(directory: &Path) -> Option<Value> {
     let canonical = fs::canonicalize(directory).ok()?;
@@ -129,11 +136,27 @@ fn working_inside(directory: &Path) -> Option<Value> {
     None
 }
 
-/// A process holding a lock file inside agent directory `directory` (its top level and one
-/// level down): a headless wrapper's `headless.lock`, a drain's `queue/.delivery.lock`.
-fn held_lock_inside(directory: &Path) -> Option<Value> {
+/// The lock files a starter creates while it holds no other lock in the agent directory: a
+/// headless wrapper's, and the queue's own (the queue's only when its directory exists). A move
+/// creates them ahead (#2636), so a starter that comes mid-move opens the lock the migration
+/// holds and is refused, where a lock file it created after the listing would slip through.
+/// Every other lock file in the directory, an item's claim lock, is created only under the
+/// queue's delivery lock.
+const STARTER_LOCKS: [&str; 1] = ["headless.lock"];
+const QUEUE_LOCKS: [&str; 2] = [".delivery.lock", ".binding.lock"];
+/// Listings of the agent directory's lock files before the migration gives up on an agent whose
+/// lock files keep appearing.
+const LISTING_PASSES: usize = 4;
+
+/// The lock files inside agent directory `directory`, sorted: every `*.lock` at its top level and
+/// one level down (a headless wrapper's `headless.lock`, a drain's `queue/.delivery.lock`), and
+/// the claim lock of each item a drain is delivering (`queue/inflight/*.claim`).
+fn lock_files_inside(directory: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(directory).ok()?.flatten() {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return candidates;
+    };
+    for entry in entries.flatten() {
         let path = entry.path();
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => {
@@ -145,19 +168,136 @@ fn held_lock_inside(directory: &Path) -> Option<Value> {
             Err(_) => {}
         }
     }
+    candidates.retain(|path| {
+        path.extension()
+            .is_some_and(|extension| extension == "lock")
+    });
+    let inflight = directory.join("queue").join("inflight");
+    if fs::symlink_metadata(&inflight).is_ok_and(|metadata| metadata.is_dir()) {
+        if let Ok(entries) = fs::read_dir(&inflight) {
+            candidates.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "claim")
+            }));
+        }
+    }
+    candidates.sort();
     candidates
-        .into_iter()
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "lock")
-        })
-        .find_map(|path| {
-            let pid = crate::lock_wait::holder_of(&path)?;
-            Some(json!({
-                "pid": pid,
-                "comm": crate::lock_wait::comm_of(pid).unwrap_or_default(),
-            }))
-        })
+}
+
+/// Create the lock files a starter would create itself, when missing (see [`STARTER_LOCKS`]),
+/// inside the directory being moved; why not, if one cannot be.
+fn create_starter_locks(directory: &Path) -> Option<String> {
+    let mut paths: Vec<PathBuf> = STARTER_LOCKS
+        .iter()
+        .map(|name| directory.join(name))
+        .collect();
+    let queue = directory.join("queue");
+    if fs::symlink_metadata(&queue).is_ok_and(|metadata| metadata.is_dir()) {
+        paths.extend(QUEUE_LOCKS.iter().map(|name| queue.join(name)));
+    }
+    paths.iter().find_map(|path| {
+        agent::open_private_lock(path, "agent lock file")
+            .err()
+            .map(|error| error.to_string())
+    })
+}
+
+/// The process `/proc/locks` names as the holder of the lock file at `path`. Naming only: a read
+/// of `/proc/locks` can miss a held lock's line on a busy host (#2636), so whether a lock is held
+/// is decided by taking it ([`take_locks_inside`]).
+fn holder_named(path: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if tests::HIDE_HOLDERS.with(std::cell::Cell::get) {
+        return None;
+    }
+    crate::lock_wait::holder_of(path)
+}
+
+/// Take every lock file inside agent directory `directory` without waiting, adding each to
+/// `taken`; the reason the directory is in use when one is held.
+///
+/// Whether a lock is held is decided by the lock itself (#2636
+/// agentctl-layout-migration-held-check-fails-open): a read of `/proc/locks` can miss a held
+/// lock's line on a busy host, which let a check that only read it move a wrapper-held agent.
+/// `/proc/locks` only names the holder. The caller keeps `taken` across the move, so no one can
+/// take a lock mid-move; each lock is unlocked explicitly when it drops. When `moving`, the
+/// starters' lock files are created first (a report writes nothing); any other lock file that
+/// has gone is skipped, never recreated. The directory is listed again after each pass, until a
+/// listing finds nothing new.
+fn take_locks_inside(directory: &Path, taken: &mut Vec<HeldLock>, moving: bool) -> Option<String> {
+    if moving {
+        if let Some(reason) = create_starter_locks(directory) {
+            return Some(reason);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..LISTING_PASSES {
+        let fresh: Vec<PathBuf> = lock_files_inside(directory)
+            .into_iter()
+            .filter(|path| !seen.contains(path))
+            .collect();
+        if fresh.is_empty() {
+            return None;
+        }
+        #[cfg(test)]
+        tests::AFTER_LISTING.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        seen.extend(fresh.iter().cloned());
+        if let Some(reason) = take_lock_files(directory, &fresh, taken) {
+            return Some(reason);
+        }
+    }
+    Some("its lock files kept changing while it was checked".to_owned())
+}
+
+/// Take each lock file in `paths` without waiting (see [`take_locks_inside`]).
+fn take_lock_files(
+    directory: &Path,
+    paths: &[PathBuf],
+    taken: &mut Vec<HeldLock>,
+) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    for path in paths {
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.raw_os_error() == Some(libc::EISDIR) => continue,
+            Err(error) => {
+                return Some(format!(
+                    "cannot open its lock file {}: {error}",
+                    path.display()
+                ))
+            }
+        };
+        if let Err(error) = FileExt::try_lock_exclusive(&file) {
+            if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Some(format!(
+                    "cannot lock its lock file {}: {error}",
+                    path.display()
+                ));
+            }
+            let held = path.strip_prefix(directory).unwrap_or(path).display();
+            return Some(match holder_named(path) {
+                Some(pid) => format!(
+                    "in use by process {pid} ({}), which holds {held}",
+                    crate::lock_wait::comm_of(pid).unwrap_or_default()
+                ),
+                None => format!("in use: another process holds {held}"),
+            });
+        }
+        taken.push(HeldLock::unregistered(file));
+    }
+    None
 }
 
 /// Why agent directory `directory` must stay where it is, when its record names a path inside it
@@ -181,14 +321,23 @@ fn record_names_its_directory(directory: &Path) -> Option<String> {
 }
 
 /// Why a layout-1 directory cannot move now, if it cannot: a process works in it or
-/// holds a lock file in it, or its record names paths inside it.
-fn unmovable(legacy: &Path) -> Option<String> {
-    if let Some(user) = working_inside(legacy).or_else(|| held_lock_inside(legacy)) {
+/// holds a lock file in it, or its record names paths inside it. Its lock files are taken
+/// (#2636): into `taken` when the caller holds them across the move, else released before this
+/// returns, so a report takes the same view as a move.
+fn unmovable(legacy: &Path, taken: Option<&mut Vec<HeldLock>>) -> Option<String> {
+    if let Some(user) = working_inside(legacy) {
         return Some(format!(
             "in use by process {} ({})",
             user["pid"],
             user["comm"].as_str().unwrap_or("")
         ));
+    }
+    let moving = taken.is_some();
+    let mut released = Vec::new();
+    let held = taken.unwrap_or(&mut released);
+    if let Some(reason) = take_locks_inside(legacy, held, moving) {
+        held.clear();
+        return Some(reason);
     }
     record_names_its_directory(legacy)
 }
@@ -204,12 +353,13 @@ fn remove_lock_file(path: &Path, already_held: Option<&File>) -> std::result::Re
             if !path.exists() {
                 return Ok(false);
             }
-            opened = agent::open_private_lock(path, "layout-1 lock file")
+            let file = agent::open_private_lock(path, "layout-1 lock file")
                 .map_err(|error| error.to_string())?;
-            if FileExt::try_lock_exclusive(&opened).is_err() {
+            if FileExt::try_lock_exclusive(&file).is_err() {
                 return Err("held by another process".to_owned());
             }
-            &opened
+            opened = HeldLock::unregistered(file);
+            &*opened
         }
     };
     match fs::remove_file(path) {
@@ -241,11 +391,13 @@ fn move_agent(
     if !lock_within(&legacy_lock, wait) {
         return Ok(Some("its lifecycle lock is busy".to_owned()));
     }
+    let legacy_lock = HeldLock::unregistered(legacy_lock);
     let (current_lock_path, _) = registry::lock_paths(registry, name, Location::Current);
     let current_lock = agent::open_private_lock(&current_lock_path, "agent lifecycle lock")?;
     if !lock_within(&current_lock, wait) {
         return Ok(Some("its lifecycle lock is busy".to_owned()));
     }
+    let _current_lock = HeldLock::unregistered(current_lock);
     // Layout 1 gave an agent named `identity` the registry identity lock as its own lock, which
     // this process already holds.
     let identity_path = registry.join(".identity.lock");
@@ -256,8 +408,11 @@ fn move_agent(
         if !lock_within(&identity, wait) {
             return Ok(Some("the registry identity lock is busy".to_owned()));
         }
-        Some(identity)
+        Some(HeldLock::unregistered(identity))
     };
+    // The agent directory's own lock files, held from the in-use check until the move is done;
+    // declared after the locks above, so they are released first.
+    let mut inside: Vec<HeldLock> = Vec::new();
     // Everything is held: check again what is where, and whether anything uses it now.
     let metadata = match fs::symlink_metadata(&legacy) {
         Ok(metadata) => metadata,
@@ -277,7 +432,7 @@ fn move_agent(
     if let Err(error) = agent::validate_private_directory(&legacy, "agent directory", false) {
         return Ok(Some(error.to_string()));
     }
-    if let Some(reason) = unmovable(&legacy) {
+    if let Some(reason) = unmovable(&legacy, Some(&mut inside)) {
         return Ok(Some(reason));
     }
     let current = registry::current_directory(registry, name);
@@ -290,6 +445,12 @@ fn move_agent(
     let agents = registry::agents_directory(registry);
     let source = open_directory(registry)?;
     let destination = open_directory(&agents)?;
+    #[cfg(test)]
+    tests::BEFORE_RENAME.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
     crate::subagents::rename_agent_directory(&source, name, &destination, name).map_err(
         |error| {
             fail(format!(
@@ -308,7 +469,7 @@ fn move_agent(
     // `coordinator`'s layout-1 lock and stays, like the identity and restore locks.
     for (path, held) in [
         (legacy_rank_path, None),
-        (legacy_lock_path, Some(&legacy_lock)),
+        (legacy_lock_path, Some(&*legacy_lock)),
     ] {
         if is_fixed_lock(&path) {
             continue;
@@ -495,7 +656,7 @@ pub fn migrate(registry: &Path, options: MigrateOptions) -> Result<Value> {
         report[removed_key] = json!(removed.len());
     } else {
         for name in &candidates {
-            match unmovable(&registry::legacy_directory(registry, name)) {
+            match unmovable(&registry::legacy_directory(registry, name), None) {
                 Some(reason) => left.push(json!({"name": name, "reason": reason})),
                 None => moved.push(name.clone()),
             }
@@ -629,8 +790,52 @@ fn notice(report: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+
+    thread_local! {
+        /// Hide every `/proc/locks` line from [`holder_named`], as a busy host's read can (#2636).
+        pub(super) static HIDE_HOLDERS: Cell<bool> = const { Cell::new(false) };
+        /// Run just before the move renames the agent directory.
+        pub(super) static BEFORE_RENAME: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+        /// Run after each listing of the agent directory's lock files, before they are taken.
+        pub(super) static AFTER_LISTING: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    /// Clears the test hooks of this thread when dropped, even when the test fails.
+    struct HookReset;
+
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            HIDE_HOLDERS.with(|hide| hide.set(false));
+            BEFORE_RENAME.with(|hook| hook.borrow_mut().take());
+            AFTER_LISTING.with(|hook| hook.borrow_mut().take());
+        }
+    }
+
+    /// Create each of `names` (in order) under `directory`, mode 0700.
+    fn private_directories(directory: &Path, names: &[&str]) {
+        for name in names {
+            fs::create_dir(directory.join(name)).unwrap();
+            fs::set_permissions(directory.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    /// A fresh descriptor's non-blocking exclusive lock on `path`, given back at once; whether it
+    /// was granted.
+    fn free_now(path: &Path) -> bool {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
+        let granted = FileExt::try_lock_exclusive(&file).is_ok();
+        if granted {
+            FileExt::unlock(&file).unwrap();
+        }
+        granted
+    }
 
     fn scratch(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -815,14 +1020,229 @@ mod tests {
         let report = migrate(&registry, APPLY).unwrap();
         assert_eq!(report["moved"], json!(["identity"]), "{report:#}");
         let reason = report["left"][0]["reason"].as_str().unwrap();
-        assert!(reason.starts_with("in use by process"), "{reason}");
+        // The holder is named when /proc/locks shows it; whether the lock is held never depends
+        // on that read (#2636).
+        assert!(reason.starts_with("in use"), "{reason}");
         // The identity lock is the registry's, so it stays.
         assert!(registry.join(".identity.lock").exists());
+        FileExt::unlock(&wrapper).unwrap();
         drop(wrapper);
         assert_eq!(
             migrate(&registry, APPLY).unwrap()["moved"],
             json!(["served"])
         );
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    /// #2636 agentctl-layout-migration-held-check-fails-open: a read of /proc/locks can miss a
+    /// held lock's line on a busy host. With every line hidden, the held lock must still keep the
+    /// agent where it is, in the report and in the move, and the reason says no holder was named.
+    #[test]
+    fn a_held_lock_keeps_its_agent_even_when_proc_locks_misses_the_holder() {
+        let _reset = HookReset;
+        HIDE_HOLDERS.with(|hide| hide.set(true));
+        let registry = scratch("hidden-holder");
+        legacy_agent(&registry, "served");
+        legacy_agent(&registry, "idle");
+        private_directories(&registry.join("served"), &["queue", "queue/inflight"]);
+        for held_name in [
+            "headless.lock",
+            "queue/.delivery.lock",
+            "queue/inflight/item.json.claim",
+        ] {
+            let held =
+                agent::open_private_lock(&registry.join("served").join(held_name), "lock").unwrap();
+            FileExt::try_lock_exclusive(&held).unwrap();
+            let dry = migrate(
+                &registry,
+                MigrateOptions {
+                    apply: false,
+                    wait: Duration::ZERO,
+                },
+            )
+            .unwrap();
+            assert_eq!(dry["would_move"], json!(["idle"]), "{held_name}: {dry:#}");
+            assert_eq!(
+                dry["left"],
+                json!([{"name": "served", "reason": format!("in use: another process holds {held_name}")}]),
+                "{dry:#}"
+            );
+            FileExt::unlock(&held).unwrap();
+        }
+        // A report writes nothing: the lock files a move creates ahead are not there.
+        assert!(!registry.join("idle/headless.lock").exists());
+        let held = agent::open_private_lock(&registry.join("served/queue/.delivery.lock"), "lock")
+            .unwrap();
+        FileExt::try_lock_exclusive(&held).unwrap();
+        let report = migrate(&registry, APPLY_NOW).unwrap();
+        assert_eq!(report["moved"], json!(["idle"]), "{report:#}");
+        assert_eq!(
+            report["left"],
+            json!([{"name": "served", "reason": "in use: another process holds queue/.delivery.lock"}]),
+            "{report:#}"
+        );
+        assert_eq!(
+            registry::locate(&registry, "served").unwrap(),
+            Location::Legacy
+        );
+        FileExt::unlock(&held).unwrap();
+        // A report takes the locks and gives them back: once the holder is gone, it moves.
+        assert_eq!(
+            migrate(&registry, APPLY).unwrap()["moved"],
+            json!(["served"])
+        );
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    /// #2636 (c): a lock file that appears after the first listing (taken by a process that came
+    /// while the migration was taking the others) is found by the next listing and keeps the
+    /// agent.
+    #[test]
+    fn a_lock_file_that_appears_after_the_listing_is_found_by_the_next_one() {
+        let _reset = HookReset;
+        let registry = scratch("late-lock");
+        legacy_agent(&registry, "served");
+        let late = std::rc::Rc::new(RefCell::new(None));
+        let (hook_registry, hook_late) = (registry.clone(), late.clone());
+        AFTER_LISTING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if hook_late.borrow().is_none() {
+                    let file =
+                        agent::open_private_lock(&hook_registry.join("served/late.lock"), "lock")
+                            .unwrap();
+                    FileExt::try_lock_exclusive(&file).unwrap();
+                    *hook_late.borrow_mut() = Some(file);
+                }
+            }));
+        });
+        let report = migrate(&registry, APPLY_NOW).unwrap();
+        assert_eq!(report["moved"], json!([]), "{report:#}");
+        let reason = report["left"][0]["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("in use") && reason.ends_with("holds late.lock"),
+            "{reason}"
+        );
+        assert_eq!(
+            registry::locate(&registry, "served").unwrap(),
+            Location::Legacy
+        );
+        if let Some(file) = late.borrow_mut().take() {
+            FileExt::unlock(&file).unwrap();
+        }
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    /// #2636: the migration takes every lock file in the agent directory and holds it through the
+    /// rename, so a wrapper or drain starting mid-move is refused instead of running in a
+    /// directory that is moving. Every lock is free once the move is done, even while a child
+    /// forked mid-move (sharing the locks' open file descriptions) has not exec'd: each is
+    /// unlocked explicitly, not released by close alone (#2604).
+    #[test]
+    fn the_agent_locks_are_held_across_the_move_and_released_explicitly() {
+        /// Closes the go pipe and reaps the parked child when dropped, even when the test fails.
+        struct ParkedChild {
+            go_write: libc::c_int,
+            pid: std::rc::Rc<Cell<libc::pid_t>>,
+        }
+        impl Drop for ParkedChild {
+            fn drop(&mut self) {
+                // SAFETY: closes this test's own pipe end once; waits for its own child.
+                unsafe {
+                    libc::close(self.go_write);
+                    let pid = self.pid.get();
+                    if pid > 0 {
+                        let mut status = 0;
+                        libc::waitpid(pid, &mut status, 0);
+                    }
+                }
+            }
+        }
+
+        let _reset = HookReset;
+        let registry = scratch("held-across");
+        legacy_agent(&registry, "served");
+        private_directories(&registry.join("served"), &["queue", "queue/inflight"]);
+        let names = [
+            "headless.lock",
+            "queue/.binding.lock",
+            "queue/.delivery.lock",
+            "queue/inflight/item.json.claim",
+        ];
+        // The agent never ran headless and its queue locks were never made: a starter would
+        // create them, so the move creates them first, inside the directory it moves (#2636 (c)).
+        agent::open_private_lock(
+            &registry.join("served/queue/inflight/item.json.claim"),
+            "lock",
+        )
+        .unwrap();
+        let mut pipe = [0; 2];
+        // SAFETY: pipe2 writes two descriptors into the array it is given.
+        assert_eq!(
+            unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let [go_read, go_write] = pipe;
+        let pid = std::rc::Rc::new(Cell::new(0));
+        let _child = ParkedChild {
+            go_write,
+            pid: pid.clone(),
+        };
+        let refused = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let (hook_registry, hook_refused, hook_pid) =
+            (registry.clone(), refused.clone(), pid.clone());
+        BEFORE_RENAME.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // A wrapper starting now opens (creating if missing) and tries its lock: refused,
+                // so it exits 75.
+                let served = hook_registry.join("served");
+                match crate::headless::wrapper::try_lock(&served) {
+                    Ok(None) => hook_refused.borrow_mut().push("headless.lock"),
+                    Ok(Some(_)) => {}
+                    Err(error) => panic!("a starting wrapper failed: {error}"),
+                }
+                for name in &names[1..] {
+                    let file =
+                        agent::open_private_lock(&served.join(name), "starter lock").unwrap();
+                    if FileExt::try_lock_exclusive(&file).is_err() {
+                        hook_refused.borrow_mut().push(name);
+                    }
+                }
+                // SAFETY: the child calls only async-signal-safe functions (close, read, _exit)
+                // and never returns into the test.
+                let child = unsafe { libc::fork() };
+                if child == 0 {
+                    let mut byte = 0u8;
+                    unsafe {
+                        libc::close(go_write);
+                        libc::read(go_read, std::ptr::addr_of_mut!(byte).cast(), 1);
+                        libc::_exit(0);
+                    }
+                }
+                assert!(child > 0, "fork failed");
+                hook_pid.set(child);
+            }));
+        });
+        let report = migrate(&registry, APPLY_NOW).unwrap();
+        // SAFETY: closes this test's own read end once, after the child has its copy.
+        unsafe { libc::close(go_read) };
+        assert_eq!(report["moved"], json!(["served"]), "{report:#}");
+        assert_eq!(*refused.borrow(), names.to_vec());
+        assert!(pid.get() > 0);
+        for path in names
+            .iter()
+            .map(|name| registry.join("agents/served").join(name))
+            .chain([
+                registry.join("locks/served.lock"),
+                registry.join(".identity.lock"),
+            ])
+        {
+            assert!(
+                free_now(&path),
+                "{} is still held after the move",
+                path.display()
+            );
+        }
+        drop(_child);
         fs::remove_dir_all(registry).unwrap();
     }
 

@@ -2,8 +2,69 @@
 //! (section 6.3), each property with the case that would break it.
 
 use super::*;
+use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
+
+thread_local! {
+    /// Run by [`try_lock`] between opening the headless lock file and locking it.
+    pub(super) static BETWEEN_OPEN_AND_LOCK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+/// #2636: a registry layout migration that moves the agent directory between the wrapper's open
+/// of `headless.lock` and its lock (the open by the old path, the lock granted once the move gave
+/// it back) leaves the wrapper holding the lock of a directory it would not run in. The wrapper
+/// refuses, says why, and gives the lock back.
+#[test]
+fn a_wrapper_whose_directory_moved_between_open_and_lock_refuses_and_gives_the_lock_back() {
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            BETWEEN_OPEN_AND_LOCK.with(|hook| hook.borrow_mut().take());
+        }
+    }
+    let _reset = HookReset;
+    let root = std::env::temp_dir().join(format!(
+        "agentctl-wrapper-moved-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(root.join("registry/served"))
+        .unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("registry/agents"))
+        .unwrap();
+    let (old, new) = (
+        root.join("registry/served"),
+        root.join("registry/agents/served"),
+    );
+    let (hook_old, hook_new) = (old.clone(), new.clone());
+    BETWEEN_OPEN_AND_LOCK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || fs::rename(&hook_old, &hook_new).unwrap()));
+    });
+    let error = match try_lock(&old) {
+        Ok(lock) => panic!(
+            "the wrapper took the lock of a moved directory: {}",
+            lock.is_some()
+        ),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("moved while the wrapper was starting"),
+        "{error}"
+    );
+    BETWEEN_OPEN_AND_LOCK.with(|hook| hook.borrow_mut().take());
+    assert!(
+        try_lock(&new).unwrap().is_some(),
+        "the refused lock was not given back"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
 
 /// A stand-in for `claude -p` stream-json that follows the observed protocol: `queued`,
 /// `started`, `init`, text, `result`, `completed`; `SLOW` runs a tool until an interrupt or a

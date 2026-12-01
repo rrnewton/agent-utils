@@ -30,7 +30,9 @@ The rules, shared by every agentctl edition:
   any agent: old builds fail closed instead of misreading the registry.
 * Migration moves one agent at a time by one no-replace rename, holding the agent's old and new
   lifecycle locks and the identity lock. An agent another process uses, whose record names paths
-  inside its directory, or whose lock is busy, stays where it is.
+  inside its directory, or whose lock is busy, stays where it is. The lock files inside the
+  agent's directory are taken without waiting and held through the rename (#2636), so whether
+  one is held never depends on reading ``/proc/locks``, and no one takes one mid-move.
 """
 from __future__ import annotations
 
@@ -395,9 +397,23 @@ def _flock_holder(path: Path) -> int | None:
     return None
 
 
-def _held_lock_inside(directory: Path) -> dict[str, object] | None:
-    """A process holding a lock file in the agent directory or one level down (a headless
-    wrapper's ``headless.lock``, a drain's ``queue/.delivery.lock``)."""
+# The lock files a starter creates while it holds no other lock in the agent directory: a
+# headless wrapper's, and the queue's own (the queue's only when its directory exists). The
+# migration creates them ahead (#2636), so a starter that comes mid-move opens the lock the
+# migration holds and is refused, where a lock file it created after the listing would slip
+# through. Every other lock file in the directory, an item's claim lock, is created only under
+# the queue's delivery lock.
+_STARTER_LOCKS = ("headless.lock",)
+_QUEUE_LOCKS = (".delivery.lock", ".binding.lock")
+# Passes over the agent directory's lock files before the migration gives up on an agent whose
+# lock files keep appearing.
+_LISTING_PASSES = 4
+
+
+def _lock_files_inside(directory: Path) -> list[Path]:
+    """The lock files in the agent directory, sorted: every ``*.lock`` at its top level and one
+    level down (a headless wrapper's ``headless.lock``, a drain's ``queue/.delivery.lock``), and
+    the claim lock of each item a drain is delivering (``queue/inflight/*.claim``)."""
     candidates: list[Path] = []
     try:
         for entry in directory.iterdir():
@@ -409,12 +425,96 @@ def _held_lock_inside(directory: Path) -> dict[str, object] | None:
             else:
                 candidates.append(entry)
     except OSError:
-        return None
-    for path in candidates:
-        if path.suffix == ".lock":
+        return []
+    locks = [path for path in candidates if path.suffix == ".lock"]
+    inflight = directory / "queue" / "inflight"
+    if inflight.is_dir() and not inflight.is_symlink():
+        try:
+            locks.extend(path for path in inflight.iterdir() if path.suffix == ".claim")
+        except OSError:
+            pass
+    return sorted(locks)
+
+
+def _create_starter_locks(directory: Path) -> str | None:
+    """Create the lock files a starter would create itself, when missing (see ``_STARTER_LOCKS``);
+    why not, if one cannot be."""
+    paths = [directory / name for name in _STARTER_LOCKS]
+    queue = directory / "queue"
+    if queue.is_dir() and not queue.is_symlink():
+        paths.extend(queue / name for name in _QUEUE_LOCKS)
+    for path in paths:
+        try:
+            os.close(agent._open_private_lock(str(path), "agent lock file"))
+        except AgentDeliveryError as exc:
+            return str(exc)
+    return None
+
+
+def _release_locks(descriptors: list[int]) -> None:
+    """Unlock each descriptor explicitly, then close it: a lock released by close alone stays
+    held until any child another thread forked meanwhile execs (#2604, #2636)."""
+    for descriptor in reversed(descriptors):
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(descriptor)
+    descriptors.clear()
+
+
+def _take_locks_inside(directory: Path, taken: list[int], *, moving: bool) -> str | None:
+    """Take every lock file in the agent directory without waiting, adding each descriptor to
+    ``taken``; the reason the directory is in use when one is held.
+
+    Whether a lock is held is decided by the lock itself (#2636
+    agentctl-layout-migration-held-check-fails-open): a read of ``/proc/locks`` can miss a held
+    lock's line on a busy host, which made the old check move a wrapper-held agent.
+    ``/proc/locks`` only names the holder. The caller keeps ``taken`` across the move, so no one
+    can take a lock mid-move, and releases it with :func:`_release_locks`. When ``moving``, the
+    starters' lock files are created first (a report writes nothing); any other lock file that
+    has gone is skipped, never recreated. The directory is listed again after each pass, until a
+    listing finds nothing new."""
+    if moving:
+        reason = _create_starter_locks(directory)
+        if reason is not None:
+            return reason
+    seen: set[Path] = set()
+    for _ in range(_LISTING_PASSES):
+        fresh = [path for path in _lock_files_inside(directory) if path not in seen]
+        if not fresh:
+            return None
+        seen.update(fresh)
+        reason = _take_lock_files(directory, fresh, taken)
+        if reason is not None:
+            return reason
+    return "its lock files kept changing while it was checked"
+
+
+def _take_lock_files(directory: Path, paths: list[Path], taken: list[int]) -> str | None:
+    """Take each lock file in ``paths`` without waiting (see :func:`_take_locks_inside`)."""
+    for path in paths:
+        try:
+            descriptor = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        except IsADirectoryError:
+            continue
+        except OSError as exc:
+            return f"cannot open its lock file {path}: {exc}"
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(descriptor)
+            held = path.relative_to(directory)
             pid = _flock_holder(path)
-            if pid is not None:
-                return {"pid": pid, "comm": _comm(pid)}
+            if pid is None:
+                return f"in use: another process holds {held}"
+            return f"in use by process {pid} ({_comm(pid)}), which holds {held}"
+        except OSError as exc:
+            os.close(descriptor)
+            return f"cannot lock its lock file {path}: {exc}"
+        taken.append(descriptor)
     return None
 
 
@@ -434,11 +534,23 @@ def _record_names_its_directory(path: Path) -> str | None:
     return None
 
 
-def _unmovable(path: Path) -> str | None:
-    user = _working_inside(path) or _held_lock_inside(path)
+def _unmovable(path: Path, taken: list[int] | None = None) -> str | None:
+    """Why the agent directory at ``path`` cannot move now, or None. Its lock files are taken
+    (#2636): into ``taken`` when the caller holds them across the move, else released before
+    this returns, so a report takes the same view as a move."""
+    user = _working_inside(path)
     if user is not None:
         return f"in use by process {user['pid']} ({user['comm']})"
-    return _record_names_its_directory(path)
+    held: list[int] = [] if taken is None else taken
+    try:
+        reason = _take_locks_inside(path, held, moving=taken is not None)
+        if reason is not None:
+            _release_locks(held)
+            return reason
+        return _record_names_its_directory(path)
+    finally:
+        if taken is None:
+            _release_locks(held)
 
 
 def _is_fixed_lock(path: Path) -> bool:
@@ -492,6 +604,8 @@ def _move_agent(registry: Path, name: str, wait: float,
     legacy_lock_path, legacy_rank_path = lock_paths(registry, name, LEGACY)
     current_lock_path, _ = lock_paths(registry, name, CURRENT)
     descriptors: list[int] = []
+    # The agent directory's own lock files, held from the in-use check until the move is done.
+    inside: list[int] = []
     try:
         legacy_lock = agent._open_private_lock(str(legacy_lock_path), "agent lifecycle lock")
         descriptors.append(legacy_lock)
@@ -518,7 +632,7 @@ def _move_agent(registry: Path, name: str, wait: float,
             agent._validate_private_directory(str(legacy), "agent directory")
         except AgentDeliveryError as exc:
             return str(exc)
-        reason = _unmovable(legacy)
+        reason = _unmovable(legacy, inside)
         if reason is not None:
             return reason
         current = current_directory(registry, name)
@@ -544,8 +658,10 @@ def _move_agent(registry: Path, name: str, wait: float,
                 kept.append({"path": str(path), "reason": outcome})
         return None
     finally:
-        for descriptor in reversed(descriptors):
-            os.close(descriptor)
+        # The agent's own lock files first, then the lifecycle and identity locks, each unlocked
+        # before it closes (the directory descriptors hold no lock; unlocking them is a no-op).
+        _release_locks(inside)
+        _release_locks(descriptors)
 
 
 def _layout_of(legacy: int, current: int, legacy_locks: int) -> str:
