@@ -411,11 +411,49 @@ def image_for_location(control: Path, location: Path) -> SlotImage | None:
 
 # ------------------------------------------------------------------ subprocesses
 
+#: Where an unprivileged admin tool is looked for after PATH (#2659). A service
+#: unit's PATH (agentctl restore runs ``wrkslots image status`` from one) often
+#: lacks the sbin directories that hold btrfs, losetup, e2fsck and resize2fs.
+_ADMIN_TOOL_FALLBACK_DIRS: tuple[Path, ...] = (Path("/usr/sbin"), Path("/sbin"))
+
+
+class AdminToolMissing(FileNotFoundError):
+    """An admin tool found neither on PATH nor in any fallback directory.
+
+    A ``FileNotFoundError``, as the spawn failure it replaces was, and never a
+    ``WorktreesImageError`` or ``ImageError``: callers that turn a failed
+    probe into a quiet answer ("quotas off", "no simple-quota flag") must not
+    hide a missing tool, so the command that needed it still fails visibly.
+    """
+
+
+def resolve_admin_tool(name: str) -> str:
+    """The program to run for admin tool ``name``: PATH first, then ``/usr/sbin``, then ``/sbin``.
+
+    A name that already holds a directory is returned as given. Only
+    unprivileged commands are resolved here; a ``sudo -n`` command keeps the
+    bare name, which sudo resolves through its own secure path.
+    """
+
+    if os.sep in name:
+        return name
+    found = shutil.which(name)
+    if found is not None:
+        return found
+    for directory in _ADMIN_TOOL_FALLBACK_DIRS:
+        candidate = directory / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    searched = ", ".join(str(directory) for directory in _ADMIN_TOOL_FALLBACK_DIRS)
+    raise AdminToolMissing(
+        errno.ENOENT, f"{name}: not found on PATH or in {searched}", name
+    )
+
 
 def _run(argv: Sequence[str], *, cwd: Path | None = None, timeout: float = 120.0) -> str:
     try:
         result = subprocess.run(
-            list(argv),
+            [resolve_admin_tool(argv[0]), *argv[1:]],
             cwd=cwd,
             capture_output=True,
             text=True,

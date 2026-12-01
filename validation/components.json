@@ -430,6 +430,7 @@
         "py/wrkslots/tests/test_absent_refusal_class.py",
         "py/wrkslots/tests/test_absent_slot_closure.py",
         "py/wrkslots/tests/test_active_state_rust.py",
+        "py/wrkslots/tests/test_admin_tool_path.py",
         "py/wrkslots/tests/test_adopt_write_rust.py",
         "py/wrkslots/tests/test_agentctl_liveness_probe.py",
         "py/wrkslots/tests/test_archive_state_rust.py",

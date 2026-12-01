@@ -3827,6 +3827,13 @@ WantedBy=default.target
 Order your restore unit `After=` this one (or rely on its `Before=`), so a failed mount is a
 failed boot step with a journal entry, not a team revived into empty directories.
 
+A service unit's PATH often lacks the sbin directories, so wrkslots looks for each unprivileged
+admin tool on PATH first, then in `/usr/sbin`, then in `/sbin` (#2659). These tools are the image
+status's quota probe (`btrfs inspect-internal`), `chattr`, and the per-slot image's `e2fsck` and
+`resize2fs`. A tool found in none of them still fails, and the error names every place searched.
+Privileged commands pass the bare name to `sudo -n`, which resolves it through its own secure
+path, so their command lines are unchanged.
+
 ### Reclaiming a bound slot: the reclaim marker
 
 Every command, read-only ones included, re-binds each recorded bind whose target is not mounted in
