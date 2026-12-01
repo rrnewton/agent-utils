@@ -97335,18 +97335,6 @@ def _recover_ownerless_validation(
         live_use_recheck=selected_live_use_recheck,
     )
     journal = dict(raw)
-    if (
-        authorization.target_kind == "cargo-home"
-        and active is not None
-        and "exclusion" not in journal
-        and _recorded_validation_exclusion_route(journal) is None
-    ):
-        # Decide the exclusion verdict before the rechecks and censuses
-        # below (#2597): a home both routes refuse refuses here, in
-        # O(chain depth) stats, not after minutes under the shared lock.
-        _validation_exclusion_route(
-            config, fenced, active, target_kind=authorization.target_kind
-        )
     absent_finalize = active is None and authorization.target_kind == "cargo-home"
     if absent_finalize:
         _remove_dangling_cargo_home_links(target)
@@ -97439,6 +97427,29 @@ def _recover_ownerless_validation(
             journal["phase"] = "fenced"
             _write_journal(config, journal)
             _interrupt_for_test("after-ownerless-validate-path-fence")
+        if (
+            authorization.target_kind == "cargo-home"
+            and "exclusion" not in journal
+            and _recorded_validation_exclusion_route(journal) is None
+        ):
+            # Decide the exclusion verdict now that the fence stands,
+            # before the recheck census below (#2597): a home both
+            # routes refuse refuses here, with the fence rolled back
+            # exactly as a refusal at exclusion begin rolled it back.
+            try:
+                _validation_exclusion_route(
+                    config, fenced, fenced, target_kind=authorization.target_kind
+                )
+            except Refusal as verdict_refusal:
+                try:
+                    _rollback_validation_fence(
+                        config, target, fenced, authorization, repository, journal
+                    )
+                except Refusal as rollback:
+                    raise Refusal(
+                        f"{verdict_refusal}; fence rollback failed: {rollback}"
+                    ) from verdict_refusal
+                raise
         try:
             authorization, target, fenced, active, repository = (
                 _ownerless_validation_inputs(
@@ -115228,6 +115239,15 @@ def _refuse_unremovable_cargo_home_before_lock(config: Config) -> None:
         if _open_directory_identity(active, "validation path") != authorization.identity:
             return
     except (Refusal, StateError, OSError, KeyError, TypeError, ValueError):
+        return
+    # The locked path judges live use before exclusion (the cargo
+    # facts census inside the inputs recheck), so a home that is both
+    # in use and exclusion-refused refuses as in use, with the fence
+    # rolled back; that refusal keeps to the locked path. Only a home
+    # proven unused here is refused on the verdict, without the lock.
+    try:
+        _assert_slot_unused(active)
+    except (Refusal, OSError, StateError):
         return
     _validation_exclusion_route(
         config, fenced, active, target_kind=authorization.target_kind

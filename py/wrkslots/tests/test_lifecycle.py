@@ -6833,15 +6833,13 @@ def test_same_user_private_home_verdict_refuses_symlinked_parent(
 
 
 def test_same_user_chain_metadata_rules() -> None:
-    euid = os.geteuid()
+    # The judge is a fixed non-root uid, independent of the test
+    # process's own uid (the namespace shards run with euid 0, where a
+    # root-owned home IS caller-owned by the euid rule).
+    euid = 1000
 
     def fabricated(uid: int, mode: int) -> os.stat_result:
-        return os.stat_result(
-            (stat.S_IFDIR | mode, 7, 3, 1, uid, gid_of(euid), 0, 0, 0, 0)
-        )
-
-    def gid_of(uid: int) -> int:
-        return uid
+        return os.stat_result((stat.S_IFDIR | mode, 7, 3, 1, uid, uid, 0, 0, 0, 0))
 
     assert wrkslots._same_user_ancestor_metadata_accepted(fabricated(0, 0o755), euid)
     assert wrkslots._same_user_ancestor_metadata_accepted(

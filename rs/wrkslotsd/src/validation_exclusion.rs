@@ -519,6 +519,18 @@ pub(crate) fn refuse_unremovable_cargo_home_before_lock(cfg: &Cfg) -> Result<()>
     {
         return Ok(());
     }
+    // The locked path judges live use before exclusion, so a home
+    // that is both in use and exclusion-refused refuses as in use,
+    // with the fence rolled back; that refusal keeps to the locked
+    // path. Only a home proven unused here is refused on the verdict.
+    let census_paths = [active.to_path_buf()];
+    if let Ok(snapshot) =
+        crate::remove_write::capture_process_snapshot(i64::from(std::process::id()), &census_paths)
+    {
+        if snapshot.assert_unused_paths(&census_paths).is_err() {
+            return Ok(());
+        }
+    }
     exclusion_route(&fenced, active, "cargo-home", &exclusion_roots(cfg))?;
     Ok(())
 }
@@ -1912,17 +1924,6 @@ pub(crate) fn execute_ownerless_validation(
     restore_exclusion(cfg, journal, roots)?;
     let (authorization, target, fenced, active, _repository) =
         ownerless_validation_inputs(cfg, config, journal, false)?;
-    // Decide the exclusion verdict before the rechecks and censuses
-    // below (#2597): a home both routes refuse refuses here, in
-    // O(chain depth) stats, not after minutes under the shared lock.
-    if authorization.target_kind == "cargo-home"
-        && journal.get("exclusion").is_none()
-        && recorded_route(journal).is_none()
-    {
-        if let Some(active_path) = active.clone() {
-            exclusion_route(&fenced, &active_path, "cargo-home", roots)?;
-        }
-    }
     let (_auth, _t, _f, _a, _r) = (
         authorization.clone(),
         target.clone(),
@@ -1967,6 +1968,19 @@ pub(crate) fn execute_ownerless_validation(
             let journal_value = Value::Object(journal.clone());
             crate::remove_write::write_journal(cfg, &cfg.machine, &journal_value)?;
             active_now = fenced.clone();
+        }
+        // Decide the exclusion verdict now that the fence stands,
+        // before the recheck census below (#2597): a home both
+        // routes refuse refuses here, with the fence rolled back
+        // exactly as a refusal at exclusion begin rolled it back.
+        if authorization.target_kind == "cargo-home"
+            && journal.get("exclusion").is_none()
+            && recorded_route(journal).is_none()
+        {
+            if let Err(error) = exclusion_route(&fenced, &fenced, "cargo-home", roots) {
+                let _ = rollback_validation_fence(cfg, journal);
+                return Err(error);
+            }
         }
         let rechecked = ownerless_validation_inputs(cfg, config, journal, true);
         let (rechecked_auth, _t2, _f2, rechecked_active, _r2) = match rechecked {
