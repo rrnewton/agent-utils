@@ -5011,7 +5011,7 @@ test("transport failure says delivery is unconfirmed and never automatically ret
   const pending = outgoingRows(page)[0];
   assert.equal(pending.getAttribute("data-send-state"), "unconfirmed");
   assert.equal(outgoingSpinner(pending), undefined);
-  assert.match(pending.text(), /check.*history|history.*check/i);
+  assert.match(pending.text(), /May have posted\. Check the thread, then Retry or Discard\./);
   assert.match(pending.text(), /possibly received upstream/);
   assert.ok(outgoingRetry(pending));
   await reReadChannel(page);
