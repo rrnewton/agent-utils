@@ -76,6 +76,8 @@ export interface DispatchEntry {
   retryingSince?: number;
   /** The outcome check could not say whether this send posted (`#2614`): it waits for a person. */
   outcomeUnknown?: boolean;
+  /** The server said a remainder cannot be resent as the same request: no attempt proves safe again. */
+  retryPoisoned?: boolean;
   progress?: { posted: number; parts: number } | null;
   confirming?: boolean;
   resolveOnly?: { detail: string } | null;
@@ -784,7 +786,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         // block cut across that part, a part repeated among those posted — no later attempt can be
         // recognised as this one, so this entry can never again prove a retry safe. Not said, by an
         // older server, is not proof either.
-        if (payload.resumable !== true) entry.keyedOnly = false;
+        if (payload.resumable !== true) {
+          entry.keyedOnly = false;
+          entry.retryPoisoned = true;
+        }
         return;
       }
       const parts = (payload && Array.isArray(payload.parts) && payload.parts.length
@@ -878,7 +883,8 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         // not a gateway's JSON), which positively says this post was not posted. Anything
         // else lost its answer, and the outcome ask in `postOutgoing` already could not
         // answer: unknown, and the automatic path stops rather than risk a second post.
-        if (retriesItself(entry)) proof = "keyed";
+        if (entry.retryPoisoned) proof = "unknown";
+        else if (retriesItself(entry)) proof = "keyed";
         else if (failure.network && !deps.online()) proof = "never-left";
         else if ((failure.status || 0) > 0 && !(failure.gatewayStatus || 0) && failure.code !== "error") proof = "not-posted";
         else proof = "unknown";

@@ -43,6 +43,8 @@ export interface OutgoingEntry {
   parts: OutgoingPart[];
   observedParts: string[];
   keyedOnly: boolean;
+  /** The server said a remainder cannot be resent as the same request (`#2614`). */
+  retryPoisoned?: boolean;
   mayHavePosted: boolean;
   continueIn: string | null;
   wire: OutgoingWire | null;
@@ -116,6 +118,7 @@ export function outgoingFromSaved(saved: unknown, now: () => number): OutgoingEn
       ? (held.observedParts as unknown[]).filter((id): id is string => typeof id === "string") : [],
     // Absent from an entry saved before keys were sent: its attempts went without one.
     keyedOnly: held.keyedOnly === true,
+    retryPoisoned: held.retryPoisoned === true,
     // `#193 compose-draft-loss`. See `editableSend`.
     mayHavePosted: held.mayHavePosted === true || savedState === "unconfirmed" || attempted,
     // `#263 post-split-per-provider`: where the rest of a post cut in parts goes.
