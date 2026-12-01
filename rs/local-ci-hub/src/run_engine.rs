@@ -1264,6 +1264,17 @@ fn boot_id() -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// This process's pid-namespace inode, from its own namespace
+/// link (`pid:[<inode>]`). Pids are only comparable inside one
+/// namespace: a reader in another namespace would read every
+/// recorded identity as dead (or worse, as a stranger), so a
+/// recorded namespace that differs is unproven, never dead.
+fn pid_namespace() -> Option<u64> {
+    let target = std::fs::read_link("/proc/self/ns/pid").ok()?;
+    let text = target.to_str()?;
+    text.strip_prefix("pid:[")?.strip_suffix(']')?.parse().ok()
+}
+
 /// Start ticks for one recorded pid, from only that pid's own
 /// /proc/<pid>/stat (field 22). Identity checks read exactly the
 /// pids the engine itself recorded; /proc is never enumerated.
@@ -1282,6 +1293,7 @@ fn validator_identity(pgid: libc::pid_t) -> Option<serde_json::Value> {
         "pgid": pgid,
         "start_ticks": process_start_ticks(pgid)?,
         "boot_id": boot_id()?,
+        "pid_ns": pid_namespace()?,
     }))
 }
 
@@ -1292,15 +1304,20 @@ fn supervisor_identity() -> Option<serde_json::Value> {
         "pid": pid,
         "start_ticks": process_start_ticks(pid)?,
         "boot_id": boot_id()?,
+        "pid_ns": pid_namespace()?,
     }))
 }
 
 /// Whether one recorded process identity (a pid under
-/// `pid_key`, with start ticks and boot id) is still the live
-/// process, reading only that recorded pid's stat file (never
-/// a /proc enumeration). `None` means the recorded identity
-/// is malformed and liveness is unproven.
-fn recorded_identity_alive(identity: &serde_json::Value, pid_key: &str) -> Option<bool> {
+/// `pid_key`, with start ticks, boot id, and pid namespace)
+/// still names a process that EXISTS — zombie included: a
+/// zombie leader still pins its process group, so it stays a
+/// valid group-kill target. `None` means the recorded
+/// identity is malformed (or this reader's boot/namespace
+/// cannot be established) and presence is unproven. Reads
+/// only that recorded pid's stat file and this process's own
+/// namespace link — never a /proc enumeration.
+fn recorded_identity_present(identity: &serde_json::Value, pid_key: &str) -> Option<bool> {
     let pid = identity.get(pid_key)?.as_i64()?;
     let pid = libc::pid_t::try_from(pid).ok()?;
     let ticks = identity.get("start_ticks")?.as_u64()?;
@@ -1310,17 +1327,33 @@ fn recorded_identity_alive(identity: &serde_json::Value, pid_key: &str) -> Optio
         Some(_) => {}
         None => return None,
     }
-    // A zombie still has a stat file with its start ticks but
-    // is dead: its fds are closed (the life lock already
-    // reads free) and it will never run again. Counting it
-    // live would stall sweep until its adoptive parent
-    // reaps it, which under load can lag the lock by seconds.
-    if process_is_zombie(pid) {
-        return Some(false);
+    if let Some(recorded_ns) = identity.get("pid_ns") {
+        match (recorded_ns.as_u64(), pid_namespace()) {
+            (Some(recorded), Some(current)) if recorded == current => {}
+            (Some(_), Some(_)) => return None,
+            _ => return None,
+        }
     }
     match process_start_ticks(pid) {
         Some(current) => Some(current == ticks),
         None => Some(false),
+    }
+}
+
+/// Whether one recorded process identity is still the LIVE
+/// process: present, and not a zombie. A zombie still has a
+/// stat file with its start ticks but is dead: its fds are
+/// closed (the life lock already reads free) and it will
+/// never run again. Counting it live would stall sweep until
+/// its adoptive parent reaps it, which under load can lag
+/// the lock by seconds.
+fn recorded_identity_alive(identity: &serde_json::Value, pid_key: &str) -> Option<bool> {
+    match recorded_identity_present(identity, pid_key) {
+        Some(true) => {
+            let pid = libc::pid_t::try_from(identity.get(pid_key)?.as_i64()?).ok()?;
+            Some(!process_is_zombie(pid))
+        }
+        other => other,
     }
 }
 
@@ -1345,6 +1378,88 @@ fn recorded_validator_alive(sidecar: &serde_json::Value) -> Option<bool> {
 /// Whether the recorded detached supervisor is still live.
 fn recorded_supervisor_alive(sidecar: &serde_json::Value) -> Option<bool> {
     recorded_identity_alive(sidecar.get("supervisor")?, "pid")
+}
+
+// pidfd syscalls (x86_64 / asm-generic numbers; the host
+// kernel is far past their introduction). A pidfd pins the
+// process it was opened for: the number can be reused by a
+// stranger afterwards without the fd ever naming it, which
+// is what makes check-then-signal race-free.
+const SYS_PIDFD_SEND_SIGNAL: libc::c_long = 424;
+const SYS_PIDFD_OPEN: libc::c_long = 434;
+/// pidfd_send_signal flag: signal the whole process group.
+const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
+
+/// A kill target pinned by pidfd: the fd names exactly the
+/// process whose identity was verified after the open, no
+/// matter what the numeric pid names by signal time.
+struct VerifiedPid {
+    fd: std::os::unix::io::OwnedFd,
+}
+
+/// Outcome of resolving one recorded identity to a kill
+/// target.
+enum KillTarget {
+    /// Pinned and identity-verified; safe to signal.
+    Pinned(VerifiedPid),
+    /// The recorded process is provably gone (or never was
+    /// this pid); nothing to signal.
+    Gone,
+    /// The identity cannot be judged; signal nothing.
+    Unproven,
+}
+
+/// Open a pidfd for one recorded identity and verify it AFTER
+/// the open. Guards first: a recorded pid of 1 or below, this
+/// process itself, or this process's own group is never a
+/// target (a corrupt or hostile sidecar must not talk stop
+/// into signaling init or itself). `group` selects which
+/// self-guard applies (group leaders are compared to our
+/// pgid, single pids to our pid).
+fn pidfd_target(identity: &serde_json::Value, pid_key: &str, group: bool) -> KillTarget {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    let Some(pid) = recorded_pid(identity, pid_key) else {
+        return KillTarget::Unproven;
+    };
+    // SAFETY: getpid/getpgrp are plain queries.
+    let (me, my_group) = unsafe { (libc::getpid(), libc::getpgrp()) };
+    if pid <= 1 || pid == me || (group && pid == my_group) {
+        return KillTarget::Unproven;
+    }
+    // SAFETY: pidfd_open on a numeric pid; the result is
+    // checked before the fd is owned.
+    let raw = unsafe { libc::syscall(SYS_PIDFD_OPEN, pid, 0 as libc::c_uint) };
+    if raw < 0 {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => KillTarget::Gone,
+            _ => KillTarget::Unproven,
+        };
+    }
+    // SAFETY: raw is a fresh pidfd owned by this call.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
+    match recorded_identity_present(identity, pid_key) {
+        Some(true) => KillTarget::Pinned(VerifiedPid { fd }),
+        Some(false) => KillTarget::Gone,
+        None => KillTarget::Unproven,
+    }
+}
+
+/// SIGKILL one pinned target, or its whole process group.
+/// ESRCH (already gone) is success for stop's purposes.
+fn pidfd_kill(target: &VerifiedPid, group: bool) {
+    use std::os::unix::io::AsRawFd;
+    let flags = if group { PIDFD_SIGNAL_PROCESS_GROUP } else { 0 };
+    // SAFETY: pidfd_send_signal on our own pinned fd with a
+    // null siginfo (kernel fills si_pid/si_uid).
+    unsafe {
+        libc::syscall(
+            SYS_PIDFD_SEND_SIGNAL,
+            target.fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            flags,
+        )
+    };
 }
 
 /// What a non-reaping peek at the validator leader found.
@@ -2894,6 +3009,530 @@ pub fn resolve_row_append_unknown(
     })
 }
 
+/// Path of one run's stop journal: an append-only JSON-lines
+/// file beside its sidecar. `run stop` creates it (create_new)
+/// to request a stop; every stop event (requested, escalated
+/// with the identities verified at signal time, terminalized,
+/// escalation-refused) is appended as one line, so a later
+/// reader can tell who killed what. It is deliberately NOT a
+/// sidecar field: the supervisor rewrites the whole sidecar
+/// from its in-memory copy on every journal write, which could
+/// clobber a concurrently written field. A stop journal beside
+/// a terminal handle is inert; sweep ignores it.
+fn stop_journal_path(engine_dir: &Path, run_id: &str) -> PathBuf {
+    engine_dir.join(format!("{run_id}.stop"))
+}
+
+/// Whether a stop has been requested for this run (a regular
+/// stop-journal file exists). Existence is all the supervisor
+/// acts on; the journal's contents are for readers.
+fn stop_requested(layout: &Layout, run_id: &str) -> bool {
+    std::fs::symlink_metadata(stop_journal_path(&layout.engine, run_id))
+        .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Append one event line to the stop journal. Best effort for
+/// post-request events: the journal explains a stop, it never
+/// gates one, so a failed append cannot fail supervision.
+fn append_stop_event(layout: &Layout, run_id: &str, event: serde_json::Value) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    if let Ok(mut file) = options.open(stop_journal_path(&layout.engine, run_id)) {
+        let _ = writeln!(file, "{event}");
+    }
+}
+
+/// Create the stop journal with its `requested` event. Ok(true)
+/// when this call created it, Ok(false) when a regular journal
+/// already exists (a concurrent stop joins the same wait).
+/// Anything else at the path (a symlink, a directory) refuses.
+fn create_stop_journal(layout: &Layout, run_id: &str, grace_seconds: u64) -> Result<bool, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = stop_journal_path(&layout.engine, run_id);
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    match options.open(&path) {
+        Ok(mut file) => {
+            let line = serde_json::json!({
+                "event": "requested",
+                "at": now_rfc3339(),
+                "grace_seconds": grace_seconds,
+            });
+            writeln!(file, "{line}")
+                .and_then(|()| file.sync_all())
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&path);
+                    format!("run {run_id} stop journal: {e}")
+                })?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Ok(false),
+                _ => Err(format!("run {run_id} stop journal is not a regular file")),
+            }
+        }
+        Err(e) => Err(format!("run {run_id} stop journal: {e}")),
+    }
+}
+
+/// What one `stop_run` call decided, for the CLI to print.
+/// Exit 0: the run is terminal (stopped, finished on its own,
+/// or already terminal). Exit 75: refused by name, nothing
+/// signaled (or, after escalation, still not terminal).
+#[derive(Clone, Debug)]
+pub struct StopReport {
+    /// The run's id.
+    pub run_id: String,
+    /// Handle state at report time, wire spelling.
+    pub state: String,
+    /// `stopped`, `already-terminal`, `finished`, or `refused`.
+    pub action: String,
+    /// Stable short reason (`stop-requested`,
+    /// `identity-unproven`, `sweep-owns`, `stop-too-early`, ...).
+    pub reason: String,
+    /// Process exit code the CLI should return: 0 or 75.
+    pub exit_code: i32,
+}
+
+fn stop_refusal(run_id: &str, handle: Option<&RunHandle>, reason: &str) -> StopReport {
+    StopReport {
+        run_id: run_id.to_owned(),
+        state: handle
+            .map(|h| state_wire(h.state).to_owned())
+            .unwrap_or_default(),
+        action: "refused".to_owned(),
+        reason: reason.to_owned(),
+        exit_code: 75,
+    }
+}
+
+/// Read and parse one handle by exact run id (the file stem is
+/// the id; the JSON's own id must agree).
+fn read_handle_by_id(layout: &Layout, run_id: &str) -> Result<RunHandle, String> {
+    let text = read_regular_file_to_string(
+        &layout.runs.join(format!("{run_id}.json")),
+        MAX_STATE_JSON_BYTES,
+    )
+    .map_err(|_| format!("no such run {run_id}"))?;
+    let handle: RunHandle =
+        serde_json::from_str(&text).map_err(|e| format!("run {run_id} handle: {e}"))?;
+    if handle.run_id != run_id {
+        return Err(format!("run {run_id} handle names a different run"));
+    }
+    Ok(handle)
+}
+
+/// The recorded pid under `pid_key`, when it parses.
+fn recorded_pid(identity: &serde_json::Value, pid_key: &str) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(identity.get(pid_key)?.as_i64()?).ok()
+}
+
+/// Whether this run's stop journal records a `terminalized`
+/// event (graceful attribution for the stop report).
+fn stop_journal_terminalized(layout: &Layout, run_id: &str) -> bool {
+    read_regular_file_to_string(
+        &stop_journal_path(&layout.engine, run_id),
+        MAX_STATE_JSON_BYTES,
+    )
+    .map(|text| {
+        text.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(str::to_owned))
+                .as_deref()
+                == Some("terminalized")
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Report a handle that is terminal by the time stop looks.
+fn stop_terminal_report(layout: &Layout, handle: &RunHandle, fresh: bool) -> StopReport {
+    let (action, reason) = if !fresh {
+        ("already-terminal", "already-terminal")
+    } else if handle.state == RunState::Passed {
+        ("finished", "validator-passed")
+    } else if handle.state == RunState::Failed {
+        ("finished", "validator-failed")
+    } else if stop_journal_terminalized(layout, &handle.run_id) {
+        ("stopped", "stop-requested")
+    } else {
+        ("finished", "could-not-run")
+    };
+    StopReport {
+        run_id: handle.run_id.clone(),
+        state: state_wire(handle.state).to_owned(),
+        action: action.to_owned(),
+        reason: reason.to_owned(),
+        exit_code: 0,
+    }
+}
+
+/// Write this run's terminal stop verdict from the stop side
+/// (escalation only: the recorded owners are proven dead and
+/// the caller holds the admission and claim locks, having
+/// already retired the checkout under the claim lock alone —
+/// sweep's decide/delete/writeback lock order). A
+/// `row-appending` run is never rewritten here — its verdict
+/// is genuinely unknown and sweep's row search owns it; a
+/// `row-appended` verdict is preserved from the sidecar
+/// exactly as sweep preserves it.
+fn terminalize_stopped(
+    layout: &Layout,
+    handle: &mut RunHandle,
+    sidecar: Option<&serde_json::Value>,
+    cleanup: CleanupState,
+    kept_reason: Option<String>,
+) -> Result<CleanupState, String> {
+    let phase = sidecar
+        .and_then(|s| s.get("phase"))
+        .and_then(|p| p.as_str());
+    if phase == Some("row-appending") {
+        return Err("row-append-unknown".to_owned());
+    }
+    if phase == Some("row-appended") {
+        let passed = sidecar
+            .and_then(|s| s.get("passed"))
+            .and_then(|p| p.as_bool())
+            .unwrap_or_else(|| {
+                sidecar
+                    .and_then(|s| s.get("validator_exit_code"))
+                    .and_then(|v| v.as_i64())
+                    == Some(0)
+            });
+        handle.state = if passed {
+            RunState::Passed
+        } else {
+            RunState::Failed
+        };
+        handle.outcome = Some(if passed { "pass" } else { "fail" }.to_owned());
+        handle.exit_code = sidecar
+            .and_then(|s| s.get("validator_exit_code"))
+            .and_then(|v| v.as_i64())
+            .or(Some(if passed { 0 } else { 1 }));
+    } else {
+        handle.state = RunState::CouldNotRun;
+        handle.outcome = Some("no_result".to_owned());
+        handle.exit_code = Some(75);
+    }
+    handle.cleanup = cleanup;
+    write_handle(layout, handle)?;
+    let mut sidecar = sidecar.cloned().unwrap_or_else(
+        || serde_json::json!({"schema": ENGINE_SCHEMA, "run_id": handle.run_id.as_str()}),
+    );
+    let mut stop_note = serde_json::json!({
+        "action": "terminalized",
+        "reason": "stop-requested",
+        "by": "stop",
+        "at": now_rfc3339(),
+    });
+    if let Some(why) = &kept_reason {
+        if let serde_json::Value::Object(fields) = &mut stop_note {
+            fields.insert("kept_reason".to_owned(), serde_json::json!(why));
+        }
+    }
+    let _ = set_sidecar_field(layout, &handle.run_id, &mut sidecar, "stop", stop_note);
+    if cleanup == CleanupState::Done {
+        prune_lock_files(layout, &handle.run_id);
+    }
+    append_stop_event(
+        layout,
+        &handle.run_id,
+        serde_json::json!({
+            "event": "terminalized",
+            "at": now_rfc3339(),
+            "by": "stop",
+            "state": state_wire(handle.state),
+        }),
+    );
+    Ok(cleanup)
+}
+
+/// Stop one run: journal the request, let its supervisor kill
+/// the validator group and write `could-not-run` /
+/// `stop-requested`, and escalate only when that does not
+/// happen within `grace_seconds` (0 escalates at once; the
+/// grace is an operator control, never a progress budget).
+///
+/// Nothing is signaled on any refusal, and every refusal
+/// before the journal exists leaves no stop file behind:
+/// a malformed recorded identity is `identity-unproven`, a
+/// run nobody owns is `sweep-owns`, and a run still inside its
+/// admission window (claim held, life lock not yet taken) is
+/// `stop-too-early`. Escalation re-verifies the recorded
+/// supervisor/validator identities (pid + start ticks + boot
+/// id, recorded pids only) immediately before signaling,
+/// journals exactly what it verified, kills the supervisor
+/// pid and then the validator's process group, and — once
+/// both are proven dead and the life lock is free —
+/// terminalizes from this side under the claim lock through
+/// the same retirement proofs sweep uses. A grandchild that
+/// called `setsid` escapes the group kill by design; if it
+/// also holds the inherited life fd the run stays
+/// nonterminal and this reports `stop-incomplete`.
+/// `Err` is the usage class (CLI exit 2).
+pub fn stop_run(
+    project: &ProjectConfig,
+    source_repo: &Path,
+    run_id: &str,
+    grace_seconds: u64,
+) -> Result<StopReport, String> {
+    if !valid_run_id(run_id) {
+        return Err(format!("invalid run id {run_id:?}"));
+    }
+    if !project.state_dir.exists() {
+        return Err(format!("no such run {run_id}"));
+    }
+    let layout = Layout::validated(&project.state_dir, false)?;
+    // Phase 1 — validate and journal under the admission lock,
+    // so the probe cannot race a start's lock creation and the
+    // decision cannot race sweep's phase A. Every refusal in
+    // this phase returns before the stop file is created.
+    {
+        let admission_file = open_lock_file(&layout.admission_lock, false)
+            .map_err(|_| format!("no such run {run_id}"))?;
+        admission_file
+            .lock_exclusive()
+            .map_err(|e| format!("admission lock: {e}"))?;
+        let handle = read_handle_by_id(&layout, run_id)?;
+        if is_terminal(handle.state) {
+            return Ok(stop_terminal_report(&layout, &handle, false));
+        }
+        let sidecar = read_sidecar(&layout, run_id);
+        if layout.engine.join(format!("{run_id}.json")).exists() && sidecar.is_none() {
+            return Ok(stop_refusal(run_id, Some(&handle), "identity-unproven"));
+        }
+        let life_held = lock_held(&life_lock_path(&layout.engine, run_id));
+        // `stop-too-early` below also covers a claim held by
+        // an in-flight sweep: either way, retry once the run
+        // is owned or settled — never guess at ownership here.
+        let claim_held = lock_held(&claim_lock_path(&layout.engine, run_id));
+        if !life_held && claim_held {
+            return Ok(stop_refusal(run_id, Some(&handle), "stop-too-early"));
+        }
+        if !life_held {
+            return Ok(stop_refusal(run_id, Some(&handle), "sweep-owns"));
+        }
+        let unproven = sidecar.as_ref().is_some_and(|s| {
+            (s.get("supervisor").is_some() && recorded_supervisor_alive(s).is_none())
+                || (s.get("validator").is_some() && recorded_validator_alive(s).is_none())
+        });
+        if unproven {
+            return Ok(stop_refusal(run_id, Some(&handle), "identity-unproven"));
+        }
+        create_stop_journal(&layout, run_id, grace_seconds)?;
+    }
+    // Phase 2 — graceful condition wait: the supervisor's own
+    // wait loop polls the stop journal and terminalizes. The
+    // owner vanishing (both locks free, still nonterminal)
+    // short-circuits to escalation, never a spin.
+    let grace_deadline = Instant::now().checked_add(Duration::from_secs(grace_seconds));
+    loop {
+        if let Ok(handle) = read_handle_by_id(&layout, run_id) {
+            if is_terminal(handle.state) {
+                return Ok(stop_terminal_report(&layout, &handle, true));
+            }
+        }
+        if !lock_held(&life_lock_path(&layout.engine, run_id))
+            && !lock_held(&claim_lock_path(&layout.engine, run_id))
+        {
+            break;
+        }
+        if matches!(grace_deadline, Some(d) if Instant::now() >= d) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Phase 3 — escalation. A supervisor that is already
+    // finishing (validator exited, row append in flight or
+    // done) is never killed: its verdict is real or genuinely
+    // unknown, and the settle wait below reports it. Otherwise
+    // pin both recorded identities by pidfd FIRST (verified
+    // after the open, so the numbers can be reused by
+    // strangers afterwards without the fds ever naming them),
+    // journal what was verified, and only then signal — the
+    // validator group BEFORE the supervisor, so a zombie
+    // leader's still-pinned group (whose members may hold no
+    // life fd, like Python test workers) dies before its
+    // parent is killed and the leader reaped.
+    let mut handle = read_handle_by_id(&layout, run_id)?;
+    if is_terminal(handle.state) {
+        return Ok(stop_terminal_report(&layout, &handle, true));
+    }
+    let sidecar = read_sidecar(&layout, run_id);
+    let phase = sidecar
+        .as_ref()
+        .and_then(|s| s.get("phase"))
+        .and_then(|p| p.as_str());
+    let finishing = matches!(
+        phase,
+        Some("validator-exited" | "row-appending" | "row-appended")
+    );
+    if !finishing {
+        let supervisor = sidecar.as_ref().and_then(|s| s.get("supervisor")).cloned();
+        let validator = sidecar.as_ref().and_then(|s| s.get("validator")).cloned();
+        let supervisor_target = supervisor
+            .as_ref()
+            .map(|identity| pidfd_target(identity, "pid", false));
+        let validator_target = validator
+            .as_ref()
+            .map(|identity| pidfd_target(identity, "pgid", true));
+        if matches!(supervisor_target, Some(KillTarget::Unproven))
+            || matches!(validator_target, Some(KillTarget::Unproven))
+        {
+            // The journal stays in place: the supervisor may
+            // still honor the request on its own.
+            append_stop_event(
+                &layout,
+                run_id,
+                serde_json::json!({
+                    "event": "escalation-refused",
+                    "at": now_rfc3339(),
+                    "reason": "identity-unproven",
+                }),
+            );
+            return Ok(stop_refusal(run_id, Some(&handle), "identity-unproven"));
+        }
+        if matches!(validator_target, Some(KillTarget::Pinned(_)))
+            || matches!(supervisor_target, Some(KillTarget::Pinned(_)))
+        {
+            append_stop_event(
+                &layout,
+                run_id,
+                serde_json::json!({
+                    "event": "escalated",
+                    "at": now_rfc3339(),
+                    "supervisor": supervisor,
+                    "validator": validator,
+                }),
+            );
+        }
+        if let Some(KillTarget::Pinned(target)) = &validator_target {
+            pidfd_kill(target, true);
+        }
+        if let Some(KillTarget::Pinned(target)) = &supervisor_target {
+            pidfd_kill(target, false);
+        }
+    }
+    // Settle: the owner may still write the verdict (the sync
+    // path after its validator group dies); only when both
+    // recorded identities are proven dead and the life lock is
+    // free does this side terminalize, under admission + claim.
+    let settle_deadline = Instant::now().checked_add(Duration::from_secs(600));
+    loop {
+        if let Ok(current) = read_handle_by_id(&layout, run_id) {
+            if is_terminal(current.state) {
+                return Ok(stop_terminal_report(&layout, &current, true));
+            }
+            handle = current;
+        }
+        let sidecar_now = read_sidecar(&layout, run_id);
+        let supervisor_dead = sidecar_now
+            .as_ref()
+            .map(|s| s.get("supervisor").is_none() || recorded_supervisor_alive(s) == Some(false))
+            .unwrap_or(true);
+        let validator_dead = sidecar_now
+            .as_ref()
+            .map(|s| s.get("validator").is_none() || recorded_validator_alive(s) == Some(false))
+            .unwrap_or(true);
+        if supervisor_dead && validator_dead && !lock_held(&life_lock_path(&layout.engine, run_id))
+        {
+            // Sweep's lock order: decide and claim under the
+            // admission lock, delete under the claim lock
+            // alone (a tree walk must never block every start),
+            // then write the verdict back under admission.
+            let decided = {
+                let admission_file = open_lock_file(&layout.admission_lock, false).ok();
+                let admitted = admission_file
+                    .as_ref()
+                    .map(|f| f.lock_exclusive().is_ok())
+                    .unwrap_or(false);
+                if admitted {
+                    if let Ok(current) = read_handle_by_id(&layout, run_id) {
+                        if is_terminal(current.state) {
+                            return Ok(stop_terminal_report(&layout, &current, true));
+                        }
+                        handle = current;
+                    }
+                    open_lock_file(&claim_lock_path(&layout.engine, run_id), true)
+                        .ok()
+                        .and_then(|f| f.try_lock_exclusive().ok().map(|()| f))
+                } else {
+                    None
+                }
+            };
+            if let Some(_claim) = decided {
+                let sidecar_now = read_sidecar(&layout, run_id);
+                let phase_now = sidecar_now
+                    .as_ref()
+                    .and_then(|s| s.get("phase"))
+                    .and_then(|p| p.as_str());
+                if phase_now == Some("row-appending") {
+                    return Ok(stop_refusal(run_id, Some(&handle), "row-append-unknown"));
+                }
+                let (cleanup, kept_reason) = match retire_journaled_checkout(
+                    &layout,
+                    &handle,
+                    sidecar_now.as_ref(),
+                    source_repo,
+                    false,
+                ) {
+                    RetireOutcome::Retired | RetireOutcome::Absent => (CleanupState::Done, None),
+                    RetireOutcome::Kept(why) => (CleanupState::Pending, Some(why)),
+                };
+                let admission_file = open_lock_file(&layout.admission_lock, false).ok();
+                let admitted = admission_file
+                    .as_ref()
+                    .map(|f| f.lock_exclusive().is_ok())
+                    .unwrap_or(false);
+                if admitted {
+                    if let Ok(current) = read_handle_by_id(&layout, run_id) {
+                        if is_terminal(current.state) {
+                            return Ok(stop_terminal_report(&layout, &current, true));
+                        }
+                        // The claim lock makes this run ours
+                        // alone; a changed handle is external
+                        // tampering — leave it for sweep.
+                        if current.state != handle.state || current.commit != handle.commit {
+                            return Ok(stop_refusal(
+                                run_id,
+                                Some(&handle),
+                                "handle-changed-under-stop",
+                            ));
+                        }
+                        handle = current;
+                    }
+                    let sidecar_now = read_sidecar(&layout, run_id);
+                    match terminalize_stopped(
+                        &layout,
+                        &mut handle,
+                        sidecar_now.as_ref(),
+                        cleanup,
+                        kept_reason,
+                    ) {
+                        Ok(_) => return Ok(stop_terminal_report(&layout, &handle, true)),
+                        Err(reason) => {
+                            return Ok(stop_refusal(run_id, Some(&handle), &reason));
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(settle_deadline, Some(d) if Instant::now() >= d) {
+            return Ok(stop_refusal(run_id, Some(&handle), "stop-incomplete"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Terminal handle write + report for the no-row outcomes
 /// (refused / could-not-run). Never writes a ledger row.
 #[allow(clippy::too_many_arguments)]
@@ -3206,6 +3845,7 @@ pub fn admit(project: &ProjectConfig, request: &RunRequest) -> Result<AdmitOutco
         .map_err(|e| format!("admission lock: {e}"))?;
     if layout.runs.join(format!("{run_id}.json")).exists()
         || layout.engine.join(format!("{run_id}.json")).exists()
+        || stop_journal_path(&layout.engine, &run_id).exists()
     {
         return Err(format!("run id {run_id} is already used"));
     }
@@ -3612,6 +4252,29 @@ fn supervise_admitted(
             log,
         );
     }
+    // A stop that landed during materialization is honored
+    // before anything spawns: no validator, no row.
+    if stop_requested(&layout, &run_id) {
+        handle.cleanup = retire_clone_known_dead(&layout, &run_id, &checkout);
+        append_stop_event(
+            &layout,
+            &run_id,
+            serde_json::json!({
+                "event": "terminalized",
+                "at": now_rfc3339(),
+                "by": "supervisor",
+                "state": "could-not-run",
+            }),
+        );
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "stop-requested",
+            Some(checkout),
+            log,
+        );
+    }
     // Supervise: own process group, streamed log, sanitized env.
     // A stale result file under this id can never be inherited:
     // the validator starts from absence.
@@ -3734,6 +4397,7 @@ fn supervise_admitted(
     let deadline = (project.child_deadline_seconds > 0)
         .then(|| Duration::from_secs(project.child_deadline_seconds));
     let mut expired = false;
+    let mut stopped = false;
     // Wait WITHOUT reaping first (WNOWAIT peek): the un-reaped
     // zombie pins its pid/pgid, so the group kill can never hit
     // a recycled pgid. Kill (and disarm) first, then reap; after
@@ -3752,6 +4416,14 @@ fn supervise_admitted(
         }
         if matches!(deadline, Some(d) if run_started.elapsed() > d) {
             expired = true;
+            guard.kill_and_disarm();
+            break child.wait().ok();
+        }
+        // The peek above runs first on purpose: a validator
+        // that already exited keeps its real verdict (the stop
+        // arrived too late), never an invented could-not-run.
+        if stop_requested(&layout, &run_id) {
+            stopped = true;
             guard.kill_and_disarm();
             break child.wait().ok();
         }
@@ -3799,6 +4471,34 @@ fn supervise_admitted(
             log,
         );
     };
+    // A requested stop owns this exit only when the validator
+    // died by signal: either the loop above killed the group
+    // for it, or `run stop`'s escalation did. A clean exit
+    // code is never rewritten — a validator that exited
+    // normally in the same instant the stop landed keeps its
+    // real verdict, loop-side `stopped` notwithstanding.
+    let stopped = exit_status.code().is_none() && (stopped || stop_requested(&layout, &run_id));
+    if stopped {
+        handle.cleanup = retire_clone_known_dead(&layout, &run_id, &checkout);
+        append_stop_event(
+            &layout,
+            &run_id,
+            serde_json::json!({
+                "event": "terminalized",
+                "at": now_rfc3339(),
+                "by": "supervisor",
+                "state": "could-not-run",
+            }),
+        );
+        return no_row_finish(
+            &layout,
+            &mut handle,
+            RunState::CouldNotRun,
+            "stop-requested",
+            Some(checkout),
+            log,
+        );
+    }
     // A signal-killed validator (OOM, an external kill) produced
     // no verdict: could-not-run, never a fail row.
     if exit_status.code().is_none() {
@@ -4997,6 +5697,194 @@ mod tests {
             libc::close(pipe3_fds[0]);
         }
         drop(life);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pidfd_target_pins_and_kills_only_the_verified_process() {
+        // The MUST-fix mechanism: open the pidfd first, verify
+        // ticks/boot/namespace after the open, then signal
+        // through the fd. A single kill reaches exactly the
+        // sleeper; a group kill reaches leader + grandchild;
+        // pid 1 and this process itself are never targets.
+        use std::os::unix::process::CommandExt;
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let identity_for = |pid: libc::pid_t, key: &str| {
+            let mut identity = serde_json::json!({
+                "start_ticks": process_start_ticks(pid).expect("ticks"),
+                "boot_id": boot_id().expect("boot"),
+                "pid_ns": pid_namespace().expect("ns"),
+            });
+            identity[key] = serde_json::json!(pid);
+            identity
+        };
+        // Guards: init and self are unproven, never signaled.
+        let init = serde_json::json!({"pid": 1, "start_ticks": 0, "boot_id": "x"});
+        assert!(matches!(
+            pidfd_target(&init, "pid", false),
+            KillTarget::Unproven
+        ));
+        let me = identity_for(std::process::id() as libc::pid_t, "pid");
+        assert!(matches!(
+            pidfd_target(&me, "pid", false),
+            KillTarget::Unproven
+        ));
+        // Single kill through the pinned fd.
+        let mut sleeper = KillOnDrop(
+            Command::new("sleep")
+                .arg("3600")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("sleeper spawns"),
+        );
+        let pid = sleeper.0.id() as libc::pid_t;
+        let identity = identity_for(pid, "pid");
+        let KillTarget::Pinned(target) = pidfd_target(&identity, "pid", false) else {
+            panic!("sleeper identity must pin");
+        };
+        pidfd_kill(&target, false);
+        let status = sleeper.0.wait().expect("sleeper reaped");
+        assert!(status.code().is_none(), "sleeper died by signal: {status}");
+        // Group kill: leader in its own group with a grandchild.
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("pidfd-grp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base dir");
+        let gpid_file = base.join("gpid");
+        struct KillPidFileOnDrop(PathBuf);
+        impl Drop for KillPidFileOnDrop {
+            fn drop(&mut self) {
+                if let Ok(text) = std::fs::read_to_string(&self.0) {
+                    let pid = text.trim();
+                    if pid.chars().all(|c| c.is_ascii_digit()) && !pid.is_empty() {
+                        if let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                        {
+                            if cmdline.replace('\0', " ").trim() == "sleep 3600" {
+                                // SAFETY: cmdline-verified fixture pid.
+                                unsafe { libc::kill(pid.parse().unwrap_or(0), libc::SIGKILL) };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _gpid_guard = KillPidFileOnDrop(gpid_file.clone());
+        let mut leader = KillOnDrop(
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "sleep 3600 & echo $! > {}; sleep 3600",
+                    gpid_file.display()
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .expect("leader spawns"),
+        );
+        let pgid = leader.0.id() as libc::pid_t;
+        let backstop = Instant::now() + Duration::from_secs(120);
+        let gpid: libc::pid_t = loop {
+            if let Ok(text) = std::fs::read_to_string(&gpid_file) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < backstop, "grandchild never announced");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let identity = identity_for(pgid, "pgid");
+        let KillTarget::Pinned(target) = pidfd_target(&identity, "pgid", true) else {
+            panic!("leader identity must pin");
+        };
+        pidfd_kill(&target, true);
+        let status = leader.0.wait().expect("leader reaped");
+        assert!(status.code().is_none(), "leader died by signal: {status}");
+        let backstop = Instant::now() + Duration::from_secs(120);
+        loop {
+            if !Path::new(&format!("/proc/{gpid}")).exists() || process_is_zombie(gpid) {
+                break;
+            }
+            assert!(Instant::now() < backstop, "grandchild survived group kill");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recorded_identity_from_another_pid_namespace_is_unproven() {
+        // A reader in a different pid namespace must not judge
+        // recorded pids at all: mismatch is unproven (None),
+        // never dead — sweep and stop both fail closed on it.
+        let mut identity = supervisor_identity().expect("own identity");
+        assert_eq!(recorded_identity_alive(&identity, "pid"), Some(true));
+        let other = pid_namespace().expect("ns") + 1;
+        identity["pid_ns"] = serde_json::json!(other);
+        assert_eq!(recorded_identity_present(&identity, "pid"), None);
+        assert_eq!(recorded_identity_alive(&identity, "pid"), None);
+    }
+
+    #[test]
+    fn stop_before_life_lock_refuses_without_a_journal() {
+        // The two pre-journal refusals: claim held but life
+        // lock not yet taken (the admission window) is
+        // stop-too-early; both locks free is sweep-owns.
+        // Neither creates a stop file nor touches the handle.
+        use fs2::FileExt;
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(format!("stoptooearly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut project = ProjectConfig::defaults(&base);
+        project.state_dir = base.join("state");
+        let layout = Layout::validated(&project.state_dir, true).expect("layout validates");
+        let run_id = "run-stoptooearly";
+        let handle = RunHandle {
+            schema: SCHEMA.to_owned(),
+            run_id: run_id.to_owned(),
+            commit: "a".repeat(40),
+            cell: String::new(),
+            state: RunState::Admitted,
+            cleanup: CleanupState::Pending,
+            outcome: None,
+            exit_code: None,
+            started_at: Some("2026-12-01T00:00:00Z".to_owned()),
+            host_limits_path: None,
+        };
+        write_handle(&layout, &handle).expect("handle writes");
+        // Admission always creates its lock file; stop opens
+        // it without creating.
+        let _ = open_lock_file(&layout.admission_lock, true).expect("admission lock file");
+        let claim =
+            open_lock_file(&claim_lock_path(&layout.engine, run_id), true).expect("claim opens");
+        claim.try_lock_exclusive().expect("claim held");
+        let report = stop_run(&project, &base, run_id, 0).expect("stop decides");
+        assert_eq!(report.exit_code, 75, "{report:?}");
+        assert_eq!(report.reason, "stop-too-early", "{report:?}");
+        assert!(
+            !stop_journal_path(&layout.engine, run_id).exists(),
+            "stop-too-early left a stop journal"
+        );
+        drop(claim);
+        let report = stop_run(&project, &base, run_id, 0).expect("stop decides");
+        assert_eq!(report.exit_code, 75, "{report:?}");
+        assert_eq!(report.reason, "sweep-owns", "{report:?}");
+        assert!(
+            !stop_journal_path(&layout.engine, run_id).exists(),
+            "sweep-owns left a stop journal"
+        );
+        let after = read_handle_by_id(&layout, run_id).expect("handle still reads");
+        assert_eq!(after.state, RunState::Admitted, "refusals touched the run");
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -114,8 +114,36 @@ failure row: an admission refusal, an unprovable floor, a failed
 materialization, a checkout whose HEAD moved, or a deadline
 expiry writes the terminal handle (`refused` / `could-not-run`)
 and NO ledger row. A validator that dirties tracked files writes
-an honest `tree_dirty` row, which can never qualify. `run
-stop` is a later step and refuses by name until it lands.
+an honest `tree_dirty` row, which can never qualify.
+
+`run stop <id>` stops a live run (detached or `--wait`): it
+creates the run's stop journal (`runs-engine/<id>.stop`, an
+append-only JSON-lines record of every stop event:
+requested, escalated with the identities verified at signal
+time, terminalized) and waits for the supervisor's wait loop
+to notice it, kill the validator's whole process group, and
+write `could-not-run` / `stop-requested` — never a row. A
+validator that already exited keeps its real verdict; the stop
+arrived too late. If the supervisor does not terminalize
+within `--grace-seconds` (default 600, 0 escalates at once),
+stop re-verifies the recorded supervisor/validator identities
+(pid + start ticks + boot id, recorded pids only, never a
+/proc scan) immediately before signaling, kills the
+supervisor pid and then the validator group, and — once both
+are proven dead — terminalizes from its own side through the
+same retirement proofs sweep uses. Nothing is signaled on a
+refusal, and a refusal before the journal exists leaves no
+stop file: a malformed recorded identity is
+`identity-unproven`, a run nobody owns is `sweep-owns`, and a
+run still inside its admission window is `stop-too-early`
+(each 75; 0 means the run is terminal, 2 usage or no such
+run). A stop journal beside a terminal handle is inert, and
+sweep ignores it. If the stopper itself dies after
+escalating, the journal ends at `escalated` and sweep settles
+the run as an orphan, as for any dead owner. A validator
+grandchild that called `setsid` escapes the group kill by
+design (only a cgroup would close that), as elsewhere in
+the engine.
 
 `run sweep` reconciles retained state after crashes: it
 terminalizes runs nobody owns (a crash between admission and

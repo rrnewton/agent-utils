@@ -83,6 +83,12 @@ case "$TOY_MODE" in
     echo $! > "$TOY_GPID"
     sleep 60
     exit 0 ;;
+  blockgc)
+    printf '%s' '{"executed_tests":10,"passed_tests":10,"filtered_tests":0,"failures":0,"gates_run":5,"gates_expected":5,"coverage":{"planned_test_nodes":10,"executed_test_nodes":10,"zero_executed_nodes":[],"absent_nodes":[]}}' > "$LOCAL_CI_HUB_RESULT_FILE"
+    sleep 3600 &
+    echo $! > "$TOY_GPID"
+    while [ ! -f "$TOY_RELEASE" ]; do sleep 0.05; done
+    exit 0 ;;
   breaksidecar)
     state=$(dirname "$(dirname "$LOCAL_CI_HUB_RESULT_FILE")")
     id=$(basename "$LOCAL_CI_HUB_RESULT_FILE" .result.json)
@@ -490,6 +496,63 @@ fn relative_source_repo_materializes_a_clone() {
 
 /// Poll a run handle until it contains `needle` (a condition
 /// wait with a generous backstop, never a fixed sleep).
+fn sidecar_text(fx: &Fixture, run_id: &str) -> String {
+    std::fs::read_to_string(fx.state.join("runs-engine").join(format!("{run_id}.json")))
+        .expect("sidecar written")
+}
+
+fn poll_sidecar_contains(fx: &Fixture, run_id: &str, needle: &str) -> String {
+    let backstop = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let text = sidecar_text(fx, run_id);
+        if text.contains(needle) {
+            return text;
+        }
+        assert!(
+            std::time::Instant::now() < backstop,
+            "sidecar {run_id} never contained {needle:?}: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// The supervisor pid journaled in a sidecar text.
+fn supervisor_pid(sidecar: &str) -> u32 {
+    sidecar
+        .split("\"pid\":")
+        .nth(1)
+        .expect("supervisor pid journaled")
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .expect("supervisor pid parses")
+}
+
+/// Poll until /proc/<pid> is gone (a zombie counts as gone:
+/// its fds are closed and it will never run again).
+fn poll_pid_gone(pid: u32) {
+    let backstop = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let gone = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(text) => text
+                .rsplit_once(')')
+                .map(|parts| matches!(parts.1.split_whitespace().next(), Some("Z" | "X" | "x")))
+                .unwrap_or(false),
+        };
+        if gone {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < backstop,
+            "pid {pid} never exited"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 fn poll_handle_contains(fx: &Fixture, run_id: &str, needle: &str) {
     let backstop = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
@@ -872,6 +935,500 @@ fn supervisor_failure_before_ready_is_a_synchronous_could_not_run() {
         "no checkout on EOF refusal"
     );
     assert!(shard_lines(&fx).is_empty(), "no row on EOF refusal");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn stop_detached_run_kills_validator_group() {
+    // Graceful stop: the supervisor's wait loop notices the
+    // stop journal, kills the validator's whole group
+    // (grandchild included), and writes could-not-run /
+    // stop-requested with no row. The admission slot frees.
+    let fx = fixture("stopdetach");
+    write_config(&fx.config, &fx.ledger, &fx.state, 1, 0);
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let release_text = release.to_string_lossy().into_owned();
+    let gpid_file = fx.base.join("gpid");
+    let gpid_text = gpid_file.to_string_lossy().into_owned();
+    struct KillPidFileOnDrop(PathBuf);
+    impl Drop for KillPidFileOnDrop {
+        fn drop(&mut self) {
+            if let Ok(text) = std::fs::read_to_string(&self.0) {
+                let pid = text.trim();
+                if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+                    // Verify before signaling: the pid file
+                    // names the toy's own sleeper grandchild.
+                    if let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) {
+                        if cmdline.replace('\0', " ").trim() == "sleep 3600" {
+                            let _ = Command::new("kill").args(["-KILL", pid]).status();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _gpid_guard = KillPidFileOnDrop(gpid_file.clone());
+    let out = hub_env(
+        &fx,
+        "blockgc",
+        &[
+            ("TOY_RELEASE", release_text.as_str()),
+            ("TOY_GPID", gpid_text.as_str()),
+        ],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-stop1",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    poll_handle_contains(&fx, "run-stop1", "\"running\"");
+    poll_sidecar_contains(&fx, "run-stop1", "\"validator\"");
+    let backstop = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let gpid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&gpid_file) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                break pid;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < backstop,
+            "grandchild never announced itself"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let stopped = hub(&fx, "blockgc", &["run", "stop", "run-stop1"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stdout(&stopped));
+    assert!(
+        stdout(&stopped).contains("stop=stopped"),
+        "{}",
+        stdout(&stopped)
+    );
+    assert!(
+        stdout(&stopped).contains("reason=stop-requested"),
+        "{}",
+        stdout(&stopped)
+    );
+    let handle = handle_text(&fx, "run-stop1");
+    assert!(handle.contains("\"could-not-run\""), "{handle}");
+    assert!(handle.contains("\"cleanup\": \"done\""), "{handle}");
+    assert!(
+        !fx.state.join("run-checkouts/run-stop1").exists(),
+        "stopped clone retired"
+    );
+    assert!(shard_lines(&fx).is_empty(), "stop wrote a row");
+    poll_pid_gone(gpid);
+    let journal = std::fs::read_to_string(fx.state.join("runs-engine/run-stop1.stop"))
+        .expect("stop journal written");
+    assert!(journal.contains("\"requested\""), "{journal}");
+    assert!(journal.contains("\"terminalized\""), "{journal}");
+    assert!(journal.contains("\"by\":\"supervisor\""), "{journal}");
+    // The slot is free again (admission_slots = 1).
+    let second = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-stop2",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(second.status.code(), Some(0), "{}", stdout(&second));
+    std::fs::write(&release, "go\n").expect("release second");
+    poll_handle_contains(&fx, "run-stop2", "\"passed\"");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn stop_sync_run_from_second_process() {
+    // The same wait loop serves --wait runs in their own
+    // process: a stop from a second process is honored there
+    // and the start reports 75 stop-requested.
+    let fx = fixture("stopsync");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
+    local_ci_hub::store::clear_git_env(&mut command);
+    command
+        .env("TOY_MODE", "block")
+        .env("TOY_RELEASE", &release)
+        .arg("--config")
+        .arg(&fx.config)
+        .arg("--repo")
+        .arg(&fx.ledger)
+        .args(["run", "start", "--wait", &fx.c2, "--run-id", "run-syncstop"])
+        .arg("--source-repo")
+        .arg(&fx.src)
+        .current_dir(&fx.src)
+        .stdout(std::process::Stdio::piped());
+    struct KillChildOnDrop(std::process::Child);
+    impl Drop for KillChildOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut start = KillChildOnDrop(command.spawn().expect("sync start spawns"));
+    // Poll for the running handle, then stop from here. The
+    // backstop is generous: under a 5% CPU quota shared with
+    // sibling tests, clone + spawn to `running` can take
+    // minutes of wall time; the condition is the assertion.
+    let backstop = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    loop {
+        let path = fx.state.join("runs/run-syncstop.json");
+        if std::fs::read_to_string(&path)
+            .map(|t| t.contains("\"running\""))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < backstop,
+            "sync run never reached running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    poll_sidecar_contains(&fx, "run-syncstop", "\"validator\"");
+    let stopped = hub(&fx, "block", &["run", "stop", "run-syncstop"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stdout(&stopped));
+    let out = {
+        let child = std::mem::replace(
+            &mut start.0,
+            Command::new("true").spawn().expect("true spawns"),
+        );
+        child.wait_with_output().expect("sync start finishes")
+    };
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert!(stdout(&out).contains("stop-requested"), "{}", stdout(&out));
+    assert!(handle_text(&fx, "run-syncstop").contains("\"could-not-run\""));
+    assert!(shard_lines(&fx).is_empty(), "stop wrote a row");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn stop_already_terminal_unknown_and_orphaned() {
+    // Already-terminal is a no-op report (exit 0); an unknown
+    // id is usage (2); an orphaned run refuses sweep-owns (75)
+    // and — the refusal happened before any journal could be
+    // created — leaves NO stop file and the run untouched.
+    let fx = fixture("stopterms");
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-done",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let stopped = hub(&fx, "pass", &["run", "stop", "run-done"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stdout(&stopped));
+    assert!(
+        stdout(&stopped).contains("stop=already-terminal"),
+        "{}",
+        stdout(&stopped)
+    );
+    assert!(
+        !fx.state.join("runs-engine/run-done.stop").exists(),
+        "no-op stop created a stop journal"
+    );
+    let unknown = hub(&fx, "pass", &["run", "stop", "run-nope"]);
+    assert_eq!(unknown.status.code(), Some(2), "{}", stdout(&unknown));
+    // Orphan: kill the supervisor, let the validator finish,
+    // then stop must refuse sweep-owns with no stop file.
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let release_text = release.to_string_lossy().into_owned();
+    let started = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-orphanstop",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(started.status.code(), Some(0), "{}", stdout(&started));
+    poll_handle_contains(&fx, "run-orphanstop", "\"running\"");
+    let sidecar = poll_sidecar_contains(&fx, "run-orphanstop", "\"validator\"");
+    let pid = supervisor_pid(&sidecar);
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    std::fs::write(&release, "go\n").expect("release validator");
+    let backstop = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let status = hub(&fx, "block", &["run", "status", "run-orphanstop"]);
+        if stdout(&status).contains("liveness=orphaned") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < backstop,
+            "run never orphaned: {}",
+            stdout(&status)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let refused = hub(&fx, "block", &["run", "stop", "run-orphanstop"]);
+    assert_eq!(refused.status.code(), Some(75), "{}", stdout(&refused));
+    assert!(
+        stdout(&refused).contains("reason=sweep-owns"),
+        "{}",
+        stdout(&refused)
+    );
+    assert!(
+        !fx.state.join("runs-engine/run-orphanstop.stop").exists(),
+        "refused stop left a stop journal"
+    );
+    assert!(
+        handle_text(&fx, "run-orphanstop").contains("\"running\""),
+        "refused stop touched the run"
+    );
+    // Sweep still owns and settles it afterwards.
+    let swept = hub(
+        &fx,
+        "block",
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(swept.status.code(), Some(0), "{}", stdout(&swept));
+    assert!(handle_text(&fx, "run-orphanstop").contains("\"could-not-run\""));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn stop_unproven_identity_refuses_and_signals_nothing() {
+    // A sidecar validator identity that no longer parses
+    // refuses identity-unproven (75) with no stop file, and
+    // the run proceeds untouched to its natural verdict.
+    let fx = fixture("stopunproven");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let release_text = release.to_string_lossy().into_owned();
+    let out = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-staleid",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    poll_handle_contains(&fx, "run-staleid", "\"running\"");
+    // Wait for the phase write too: the supervisor journals
+    // the validator identity and then the phase as two
+    // whole-sidecar writes, and corrupting between them would
+    // be overwritten by the second write's good ticks. After
+    // the phase lands, nothing rewrites the sidecar until the
+    // validator exits.
+    let sidecar = poll_sidecar_contains(&fx, "run-staleid", "\"validator-running\"");
+    // Corrupt the validator's start_ticks into a string: the
+    // recorded identity no longer parses, so liveness is
+    // unproven and stop must refuse before journaling.
+    let validator_at = sidecar.find("\"validator\"").expect("validator key");
+    let ticks_at = sidecar[validator_at..]
+        .find("\"start_ticks\":")
+        .map(|i| {
+            let after = validator_at + i + "\"start_ticks\":".len();
+            after
+                + sidecar[after..]
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .map(char::len_utf8)
+                    .sum::<usize>()
+        })
+        .expect("validator start_ticks");
+    let digits: usize = sidecar[ticks_at..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .map(char::len_utf8)
+        .sum();
+    assert!(digits > 0, "sidecar surgery found no ticks: {sidecar}");
+    let mut corrupted = sidecar.clone();
+    corrupted.replace_range(ticks_at..ticks_at + digits, "\"nope\"");
+    assert!(
+        corrupted.contains("\"start_ticks\": \"nope\""),
+        "corruption must stay valid JSON with a string ticks: {corrupted}"
+    );
+    std::fs::write(fx.state.join("runs-engine/run-staleid.json"), corrupted)
+        .expect("corrupt sidecar");
+    let refused = hub(&fx, "block", &["run", "stop", "run-staleid"]);
+    assert_eq!(refused.status.code(), Some(75), "{}", stdout(&refused));
+    assert!(
+        stdout(&refused).contains("reason=identity-unproven"),
+        "{}",
+        stdout(&refused)
+    );
+    assert!(
+        !fx.state.join("runs-engine/run-staleid.stop").exists(),
+        "refused stop left a stop journal"
+    );
+    // The run is untouched: still live, and finishes passed.
+    let status = hub(&fx, "block", &["run", "status", "run-staleid"]);
+    assert!(
+        stdout(&status).contains("liveness=live"),
+        "{}",
+        stdout(&status)
+    );
+    std::fs::write(&release, "go\n").expect("release validator");
+    poll_handle_contains(&fx, "run-staleid", "\"passed\"");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn stop_escalates_past_a_wedged_supervisor() {
+    // Escalation: the supervisor is SIGSTOPped, so it
+    // genuinely cannot notice the stop journal at any load.
+    // With --grace-seconds 0, stop re-verifies both recorded
+    // identities, journals the escalation, kills supervisor +
+    // validator group, and terminalizes from its own side.
+    let fx = fixture("stopesc");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let release_text = release.to_string_lossy().into_owned();
+    let out = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-esc",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    poll_handle_contains(&fx, "run-esc", "\"running\"");
+    let sidecar = poll_sidecar_contains(&fx, "run-esc", "\"validator\"");
+    let pid = supervisor_pid(&sidecar);
+    struct ContKillOnDrop {
+        pid: u32,
+        armed: bool,
+    }
+    impl ContKillOnDrop {
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+    impl Drop for ContKillOnDrop {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let _ = Command::new("kill")
+                .args(["-CONT", &self.pid.to_string()])
+                .status();
+            let _ = Command::new("kill")
+                .args(["-KILL", &self.pid.to_string()])
+                .status();
+        }
+    }
+    let mut _sup_guard = ContKillOnDrop { pid, armed: true };
+    let froze = Command::new("kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(froze.success());
+    let stopped = hub(
+        &fx,
+        "block",
+        &[
+            "run",
+            "stop",
+            "run-esc",
+            "--grace-seconds",
+            "0",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(stopped.status.code(), Some(0), "{}", stdout(&stopped));
+    assert!(
+        stdout(&stopped).contains("reason=stop-requested"),
+        "{}",
+        stdout(&stopped)
+    );
+    let handle = handle_text(&fx, "run-esc");
+    assert!(handle.contains("\"could-not-run\""), "{handle}");
+    assert!(
+        !fx.state.join("run-checkouts/run-esc").exists(),
+        "escalated stop retired the clone"
+    );
+    assert!(shard_lines(&fx).is_empty(), "stop wrote a row");
+    poll_pid_gone(pid);
+    // The pid is proven gone; never signal the number again.
+    _sup_guard.disarm();
+    let journal = std::fs::read_to_string(fx.state.join("runs-engine/run-esc.stop"))
+        .expect("stop journal written");
+    assert!(journal.contains("\"requested\""), "{journal}");
+    assert!(journal.contains("\"escalated\""), "{journal}");
+    assert!(journal.contains("\"by\":\"stop\""), "{journal}");
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 

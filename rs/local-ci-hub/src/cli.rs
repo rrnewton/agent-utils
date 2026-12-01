@@ -13,8 +13,9 @@
 //! S5 step 2; `run sweep` (orphan reconciliation and checkout
 //! retirement, with lock-ownership liveness in list/status) is
 //! S5 step 3a; detached start (admission here, supervision in
-//! a detached supervisor process) is step 3c (stop arrives
-//! later in step 3 and refuses by name until then).
+//! a detached supervisor process) is step 3c; `run stop`
+//! (journaled stop request, supervisor-owned kill, verified
+//! escalation) is step 3d.
 
 use crate::deployment::{
     DeploymentConfig, DEFAULT_BINDING_TREE_FIELD, DEFAULT_EVIDENCE_HEAD_FIELD, DEFAULT_GIT_REF,
@@ -324,6 +325,26 @@ enum RunAction {
         #[arg(long)]
         file: PathBuf,
         /// Repository holding the commits (default: `.`).
+        #[arg(long)]
+        source_repo: Option<PathBuf>,
+    },
+    /// Stop one run: journal the request, let its supervisor
+    /// kill the validator group and write could-not-run /
+    /// `stop-requested` (no row), escalating to verified kills
+    /// only after the grace. Exit 0 the run is terminal (or
+    /// already was), 75 refused by name with nothing signaled
+    /// (`identity-unproven`, `sweep-owns`, `stop-too-early`),
+    /// 2 usage or no such run.
+    Stop {
+        /// Exact run id to stop.
+        run_id: String,
+        /// Seconds to wait for the supervisor to stop the run
+        /// itself before escalating to verified kills
+        /// (0 escalates at once).
+        #[arg(long, default_value_t = 600)]
+        grace_seconds: u64,
+        /// Repository checkout retirement proves against
+        /// (default: the project root).
         #[arg(long)]
         source_repo: Option<PathBuf>,
     },
@@ -777,6 +798,11 @@ fn run_run(cli: &Cli, action: &RunAction, mode: &SupervisorExe) -> ! {
             source_repo,
         } => run_supervise(cli, run_id, source_repo),
         RunAction::VerifyFloor { file, source_repo } => run_verify_floor(file, source_repo),
+        RunAction::Stop {
+            run_id,
+            grace_seconds,
+            source_repo,
+        } => run_stop(cli, run_id, *grace_seconds, source_repo),
         RunAction::Sweep {
             dry_run,
             source_repo,
@@ -790,6 +816,7 @@ fn run_run(cli: &Cli, action: &RunAction, mode: &SupervisorExe) -> ! {
         RunAction::Start { .. }
         | RunAction::Supervise { .. }
         | RunAction::VerifyFloor { .. }
+        | RunAction::Stop { .. }
         | RunAction::Sweep { .. } => {
             unreachable!()
         }
@@ -887,6 +914,7 @@ fn run_run(cli: &Cli, action: &RunAction, mode: &SupervisorExe) -> ! {
         RunAction::Start { .. }
         | RunAction::Supervise { .. }
         | RunAction::VerifyFloor { .. }
+        | RunAction::Stop { .. }
         | RunAction::Sweep { .. } => {
             unreachable!()
         }
@@ -2064,6 +2092,46 @@ fn run_supervise(cli: &Cli, run_id: &str, source_repo: &Option<PathBuf>) -> ! {
         &mut append,
     ) {
         Ok(report) => print_run_report(report),
+        Err(error) => fail(error),
+    }
+}
+
+/// `run stop`: journal a stop request and wait for the
+/// supervisor to terminalize the run, escalating to verified
+/// kills after the grace (see [`crate::run_engine::stop_run`]).
+fn run_stop(cli: &Cli, run_id: &str, grace_seconds: u64, source_repo: &Option<PathBuf>) -> ! {
+    let fail = |error: String| -> ! {
+        eprintln!("local-ci-hub: {error}");
+        std::process::exit(2);
+    };
+    let (_deployment, project) = match load_configs(cli) {
+        Ok(pair) => pair,
+        Err(error) => fail(error),
+    };
+    let project = project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")));
+    let source_repo = source_repo.clone().unwrap_or_else(|| project.root.clone());
+    match crate::run_engine::stop_run(&project, &source_repo, run_id, grace_seconds) {
+        Ok(report) => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema_version": 1,
+                        "run_id": report.run_id,
+                        "state": report.state,
+                        "action": report.action,
+                        "reason": report.reason,
+                        "exit_code": report.exit_code,
+                    })
+                );
+            } else {
+                println!(
+                    "{} stop={} state={} reason={}",
+                    report.run_id, report.action, report.state, report.reason
+                );
+            }
+            std::process::exit(report.exit_code);
+        }
         Err(error) => fail(error),
     }
 }
