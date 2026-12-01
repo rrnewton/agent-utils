@@ -5254,8 +5254,8 @@ class ManagedAgents:
 
     def _record_row(self, record: AgentRecord, *, show_argv: bool = False,
                     children: int | None = None) -> dict[str, object]:
-        """A `list` row's fields that need no live check: the record, its
-        edges, queue and goal (the Rust edition's `record_row`)."""
+        """A `list` row's fields that need no live check: the record,
+        its edges, queue and goal."""
         name = record.name
         result: dict[str, object] = record.to_document()
         if not show_argv:
@@ -5489,25 +5489,25 @@ class ManagedAgents:
         be read), marked unknown with the timeout named."""
         message = probe_timeout_message(timeout)
         try:
-            row = self._record_row(
-                self._load(name), show_argv=show_argv,
-                children=counts.get(name, 0))
-        except HerdrRunError:
-            row = {"name": name, "agent_status": "unknown",
-                   "children_count": counts.get(name, 0)}
-        row["agent_status"] = "unknown"
-        row["probe_error"] = message
-        row["probe_timed_out"] = True
-        try:
             record = self._load(name)
         except HerdrRunError:
             record = None
-        if record is not None:
+        if record is None:
+            row: dict[str, object] = {
+                "name": name, "agent_status": "unknown",
+                "children_count": counts.get(name, 0)}
+        else:
+            row = self._record_row(
+                record, show_argv=show_argv,
+                children=counts.get(name, 0))
             problem = self._queue_binding_problem(record)
             if problem is not None:
                 row["queue_binding_mismatch"] = problem
             if (drift := self._profile_drift(record)) is not None:
                 row["profile_drift"] = drift
+        row["agent_status"] = "unknown"
+        row["probe_error"] = message
+        row["probe_timed_out"] = True
         return row
 
     def _auto_repin_resumed(self, name: str) -> None:

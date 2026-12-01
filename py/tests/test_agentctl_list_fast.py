@@ -143,12 +143,11 @@ def test_list_keeps_a_late_answer_and_marks_it(
     late. The release is sent only after the read has entered (which
     is after the probe started) plus a wait longer than the deadline,
     so the ordering is guaranteed, not timed."""
-    import threading as _threading
     import time as _time
 
     sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["fleet-a"])
-    entered = _threading.Event()
-    release = _threading.Event()
+    entered = threading.Event()
+    release = threading.Event()
 
     def gated_drift(_record: object) -> None:
         entered.set()
@@ -161,7 +160,7 @@ def test_list_keeps_a_late_answer_and_marks_it(
     def run() -> None:
         outcome["rows"] = sessions.list(timeout=5)
 
-    thread = _threading.Thread(target=run)
+    thread = threading.Thread(target=run)
     thread.start()
     try:
         assert entered.wait(timeout=30), "the probe never reached its drift read"

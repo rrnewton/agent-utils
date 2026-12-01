@@ -85,8 +85,8 @@ pub(crate) const LIST_PROBE_WORKERS: usize = 8;
 /// bounds a slow probe used to blow through one agent at a time.
 pub(crate) const LIST_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The `probe_error` of a `list` row whose probe passed its deadline.
-/// The Python edition builds the same string.
+/// The `probe_error` text of a `list` row whose probe passed its
+/// deadline, identical in every edition.
 pub(crate) fn probe_timeout_message(timeout: Duration) -> String {
     if timeout >= Duration::from_secs(1) {
         format!("probe timed out after {}s", timeout.as_secs())
@@ -25477,17 +25477,24 @@ fi
             let listing =
                 scope.spawn(|| manager.list_bounded(false, false, 2, Duration::from_secs(5)));
             let (lock, released) = &*gate;
-            let mut state = lock.lock().unwrap();
-            while state.entered == 0 {
-                state = released.wait(state).unwrap();
-            }
+            let state = lock.lock().unwrap();
+            // Bounded wait (like the Python test's): if the read never
+            // comes, the assert below names it instead of the test
+            // hanging until the gate's step timeout.
+            let (state, _timed_out) = released
+                .wait_timeout_while(state, Duration::from_secs(30), |state| state.entered == 0)
+                .unwrap();
+            let entered = state.entered;
             drop(state);
             std::thread::sleep(Duration::from_secs(6));
+            // Released on every path from here, so the listing thread
+            // can always finish and be joined.
             let mut state = lock.lock().unwrap();
             state.released = true;
             released.notify_all();
             drop(state);
             let rows = listing.join().unwrap().unwrap();
+            assert!(entered > 0, "the gated read never came");
             assert_eq!(rows.len(), 1, "{rows:?}");
             assert_eq!(rows[0]["probe_late"], true, "{rows:?}");
             assert!(rows[0]["probe_error"].is_null(), "{rows:?}");
