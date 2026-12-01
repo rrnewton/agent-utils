@@ -33,3 +33,5 @@ The rule replaced is `#627 scrubber-thumb-arrows` as revised by `#2266 vibe-talk
 # Notes
 
 Owner-UI fast-track. Stacked first on the shared read-aloud owner; the autoplay back-arrow lane rebases onto this change and runs these walks. Find what the big arrows do today and name it in the commit: `#627` as revised by `#2266`, above.
+
+The document-surface dark/Discuss/keyboard screenshot gap is a pre-existing failure of the documents-read browser screenshots on main, filed as `#2656 vibe-talk-documents-read-browser-screenshots-channel-cell`; it does not block this change.
