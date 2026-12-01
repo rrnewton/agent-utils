@@ -2,7 +2,8 @@
 
 The status parity fixture's ``slot-none`` row is an agent slot created long ago whose owner was
 never bound, beside rows with live, dead, foreign and init owners. This module adds three rows:
-``slot-fresh`` (unbound, created just now: marked, not yet flagged), ``slot-handoff`` (unbound,
+``slot-fresh`` (unbound, created a day in the future, so its age is negative: marked, never
+flagged however long the runs take), ``slot-handoff`` (unbound,
 old, with a recorded handoff: flagged without any adopt suggestion) and ``slot-val`` (an ownerless
 validate row: never marked or flagged). Both editions must agree in ``status`` (JSON and text),
 ``audit`` JSON and ``doctor`` (full and ``--quick``).
@@ -40,7 +41,11 @@ def _unbound_fixture(root: Path) -> None:
     path = root / "worktrees" / "ACTIVE.node-a.json"
     document = json.loads(path.read_text())
     fresh = _record("slot-fresh", "agent-g", None, heartbeat_age=0)
-    fresh["created_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # A day in the future, not "now": the 900 s threshold must never be reachable by the
+    # length of the six subprocess runs on a hot host (owner rule: no real-time-sensitive tests).
+    fresh["created_at"] = (
+        dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
     validate = {**_record("slot-val", "agent-h", None), "slot_type": "validate"}
     checkouts = cast("list[dict[str, object]]", validate["checkouts"])
     validate["checkouts"] = [{**checkouts[0], "path": "worktrees/validate/slot-val/repo"}]
@@ -127,7 +132,7 @@ def test_doctor_reports_the_same_unbound_owner_finding_in_both_editions(tmp_path
         )
         python_findings = _unbound_findings(python_out)
         assert python_findings == _unbound_findings(rust_out), extra
-        # Not the fresh row (under 900 s), never the ownerless validate row.
+        # Not the fresh row (negative age), never the ownerless validate row.
         by_slot = {str(item["slot"]): item for item in python_findings}
         assert set(by_slot) == {"slot-none", "slot-handoff"}
         none = by_slot["slot-none"]

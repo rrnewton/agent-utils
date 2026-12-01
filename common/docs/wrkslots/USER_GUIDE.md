@@ -408,11 +408,13 @@ rows carry `owner_binding: "unbound"` too. Bound rows, validate rows (their run 
 authority), and every row an older wrkslots reports carry no `owner_binding`, so its absence means
 "not reported unbound", never a binding answer; the existing fields keep their types and meanings.
 Nothing new is persisted. Both editions print the same words. `doctor` reports an agent slot still
-unbound more than 15 minutes after its create as `unbound-owner`. When its `liveness_state` is live,
-the finding gives the exact `adopt` command to run from the agent's own shell; when it is dead,
-see `wrkslots recover-unbound-owner --help` and never adopt. Once a handoff is recorded the finding
-says "handoff pending" and offers no `adopt` at all: adopting would bind a live owner to a slot that
-awaits removal and block that removal.
+unbound more than 15 minutes after its create as `unbound-owner`. The finding judges no liveness
+itself, since its words come only from the stored row: unless a handoff is recorded, it always
+includes the exact `adopt` command, worded conditionally ("if `wrkslots status` shows
+liveness_state live, bind it from the agent's own tool shell with: ..."), and its remedy adds that
+a dead slot is never adopted (see `wrkslots recover-unbound-owner --help`). Once a handoff is
+recorded the finding says "handoff pending" and offers no `adopt` at all: adopting would bind a
+live owner to a slot that awaits removal and block that removal.
 
 By default `audit`, like `status` and `doctor`, reads only the local machine's shard. A shard
 recorded by another machine (a stale copy, usually) is named in a NOTE -- with its machine and
