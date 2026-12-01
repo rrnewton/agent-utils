@@ -1,6 +1,6 @@
 ---
 title: "gate-admission-ticket-partial-read: queue ticket is written non-atomically and readers can see a partial file"
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
@@ -8,7 +8,7 @@ labels:
 - admission
 - race
 created_at: 2026-11-20T06:58:00-05:00
-updated_at: 2026-11-20T06:58:00-05:00
+updated_at: 2026-12-01T07:40:00-05:00
 ---
 
 # Description
@@ -30,3 +30,14 @@ Write admission state (queue tickets, deferred notes, run records) to a temporar
 # Notes
 
 Filed by mu-recoverroll from its own gate evidence (#1923 wrkslots-recover-late-census-rollback follow-up gate), at coordb's direction ("don't fix it in this lane"). Reserved number #1954 from coordb. Not a behaviour change to the census or any wrkslots path; the race is in gate admission state publication and one strict test reader.
+
+## Resolution
+
+[opus 5.5] Fixed in 5d2d2ab81 (2026-12-01, cl-gateticket), landed as 7b293a853 + ee42913fe replayed onto main; the changed files are identical to the gated ones.
+
+- Writers: one helper, write_state_atomic, writes a temporary in the same directory (".<name>.<pid>.<token>.tmp"), fsyncs it and os.replace()s it into place; a failed write keeps the old file. Used for the enqueued ticket, the in-place defer_waiting rewrite, deferred notes, the grant's runs/ record, the hold (plus a directory fsync), the admission-dir migrate copy of the hold, and the hold-report state. A dead writer's temporary is reaped under the admission lock.
+- Readers holding admission.lock never meet a write in progress (every gate.py version writes under it). The reap removes only a torn body (empty, or partial JSON), with a note; an unreadable file or whole JSON of another shape is kept. Readers without the lock (hold, the parent check and owner-tier inheritance, the post-enqueue starvation check, measurement-hold declarations, the hold-report state) re-read an empty or partial body a bounded number of times; a vanished file is absent; otherwise the file is left out of that pass with a "#1954" note.
+- The hold fails closed: a hold.json that is present but unusable after the re-reads counts as a hold until `gate.py hold --release`; only an absent file is no hold.
+- Unchanged: the append logs (gate ledger, history.jsonl, defer observe log) and evidence copies. Writers outside agent-utils (the harness gate-hold and interleave scripts, the disk-hold keeper through `gate.py hold`) already wrote a temporary and renamed it.
+- Known gap, not fixed: the hold-report state is a read-modify-write without a lock, so concurrent gates can lose an update (at worst a hold report repeats). The review's follow-ups are #2660.
+- Tests: 12 new in py/tests/test_gate_admission.py (a writer paused halfway by a seam for the enqueue and the rewrite, settle retry and skip, reap, failed write, fail-closed hold in process and end to end, measurement holds vanishing or torn); 11 are red on main's gate.py, the 12th (polling during 30 enqueues) can pass there by luck. Gate pass on 5d2d2ab81: 77 steps, full selection, none failed, incomplete or known-red. Cold review by coordb: READY.
