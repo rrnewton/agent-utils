@@ -3748,6 +3748,53 @@ def test_the_reap_removes_interrupted_writes_and_dead_writers_temporaries(
     assert "removed" in err and "100-torn.json" in err and "(#1954)" in err
 
 
+def test_the_reap_keeps_a_record_it_cannot_read_or_that_is_whole_json(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """#1954 review: a read error (out of descriptors, EIO) says nothing about
+    the record, which may be a live gate's run; removing it would free that
+    gate's slot. Whole JSON of another shape is no interrupted write either.
+    Both stay, each with a note; only a torn body is removed."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 2)
+    live_run = root / "runs" / "100-live.json"
+    live_run.write_text(json.dumps({"id": "100-live", "pid": os.getpid(), "class": "exclusive",
+                                    "queued_at": 0, "command": [], "rerun": False}))
+    odd = root / "queue" / "200-odd.json"
+    odd.write_text("[1, 2]")
+    torn = root / "queue" / "300-torn.json"
+    torn.write_text('{"id": "300-to')
+    real_read_bytes, real_read_text = Path.read_bytes, Path.read_text
+
+    def out_of_descriptors(path: Path) -> None:
+        raise OSError(24, "Too many open files", str(path))
+
+    def read_bytes(path: Path) -> bytes:
+        if path == live_run:
+            out_of_descriptors(path)
+        return real_read_bytes(path)
+
+    def read_text(path: Path, *args: str, **kwargs: str) -> str:
+        if path == live_run:
+            out_of_descriptors(path)
+        return real_read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", read_bytes)
+        patched.setattr(Path, "read_text", read_text)
+        adm._locked()
+        try:
+            adm._reap()
+        finally:
+            adm._unlocked()
+    assert live_run.exists(), "a record the reap could not read was removed"
+    assert odd.exists() and not torn.exists()
+    err = capsys.readouterr().err
+    assert "100-live.json" in err and "Too many open files" in err
+    assert "200-odd.json" in err and "not a JSON object" in err
+    assert "removed" in err and "300-torn.json" in err
+
+
 def test_a_failed_state_write_keeps_the_old_file_and_leaves_no_temporary(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """#1954: a write that fails (a full disk at fsync) leaves the previous
@@ -3780,12 +3827,14 @@ def test_a_hold_file_that_stays_torn_counts_as_held_until_a_whole_write(
     pauses: list[int] = []
     monkeypatch.setattr(gate, "_settle_pause", lambda: pauses.append(1), raising=False)
     assert gate.active_hold(now=1000.0) is None and pauses == []
-    for torn in ("", '{"until": 41024', "[1, 2]", '{"reason": "no end"}'):
+    huge = '{"until": ' + "9" * 400 + ', "reason": "past float range"}'
+    for torn in ("", '{"until": 41024', "[1, 2]", '{"reason": "no end"}', huge):
         (root / "hold.json").write_text(torn)
         held = gate.active_hold(now=1000.0)
         assert held is not None, f"torn hold {torn!r} read as no hold"
         assert "unusable hold file" in str(held["reason"])
-        assert gate._hold_text(held).startswith("until released (unusable hold file")
+        assert gate._hold_text(held).startswith(
+            "until released with `gate.py hold --release` (unusable hold file")
     assert len(pauses) == 2 * (gate.ADMISSION_SETTLE_READS - 1)  # only the two unparseable bodies
     err = capsys.readouterr().err
     assert "counted as a hold until released" in err and "hold.json" in err and "(#1954)" in err
@@ -3807,6 +3856,7 @@ def test_a_gate_refuses_past_a_torn_hold_and_admits_after_a_whole_write(tmp_path
                              env=env, capture_output=True, text=True, timeout=120)
     assert refused.returncode == 79, refused.stdout + refused.stderr
     assert "unusable hold file" in refused.stdout
+    assert "gate.py hold --release" in refused.stdout
     assert "hold.json" in refused.stderr and "(#1954)" in refused.stderr
     (state / "hold.json").write_text(json.dumps({"until": 1, "reason": "over", "set_at": 0}))
     admitted = subprocess.run([PY, str(GATE), "--no-wait-hold", "--", PY, "-c", "pass"],

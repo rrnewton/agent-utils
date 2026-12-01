@@ -1086,6 +1086,13 @@ ADMISSION_SETTLE_PAUSE_S = 0.025
 
 _STATE_TEMP = re.compile(r"^\..+\.([0-9]+)\.[0-9a-f]{8}\.tmp$")
 
+#: Why read_state_json found a body torn: what an interrupted write leaves.
+#: Only these are ever removed as interrupted writes (#1954); a file that
+#: could not be read (EMFILE, EIO, EACCES ...) or is whole JSON of another
+#: shape is kept.
+STATE_EMPTY = "empty"
+STATE_PARTIAL = "partial or malformed JSON"
+
 
 def _settle_pause() -> None:
     """The pause between re-reads of an unsettled state file."""
@@ -1142,7 +1149,7 @@ def read_state_json(path: Path, *, settle: bool) -> tuple[dict[str, object] | No
     without the admission lock), an empty or partial body is re-read until
     it parses or the file is gone, at most ADMISSION_SETTLE_READS times."""
 
-    why = "empty"
+    why = STATE_EMPTY
     for attempt in range(ADMISSION_SETTLE_READS if settle else 1):
         if attempt:
             _settle_pause()
@@ -1153,12 +1160,12 @@ def read_state_json(path: Path, *, settle: bool) -> tuple[dict[str, object] | No
         except OSError as exc:
             return None, f"unreadable ({exc.strerror or exc})"
         if not raw.strip():
-            why = "empty"
+            why = STATE_EMPTY
             continue
         try:
             data = json.loads(raw)
         except (ValueError, RecursionError):
-            why = "partial or malformed JSON"
+            why = STATE_PARTIAL
             continue
         if isinstance(data, dict):
             return data, None
@@ -1202,6 +1209,8 @@ def _reap_state_temps(directory: Path) -> None:
 
 #: Exit status for a start refused by an admission hold (#1370).
 HOLD_EXIT = 79
+#: How an operator lifts a hold, including one whose file cannot be used.
+HOLD_RELEASE_COMMAND = "gate.py hold --release"
 
 
 class HoldError(RuntimeError):
@@ -1259,15 +1268,22 @@ def _read_hold(settle: bool = True) -> dict[str, object] | None:
     data, why = read_state_json(path, settle=settle)
     if data is None and why is None:
         return None
-    until = data.get("until") if data is not None else None
-    if (data is None or isinstance(until, bool) or not isinstance(until, (int, float))
-            or not math.isfinite(until)):
+    raw_until = data.get("until") if data is not None else None
+    until: float | None = None
+    if isinstance(raw_until, (int, float)) and not isinstance(raw_until, bool):
+        try:
+            until = float(raw_until)  # an integer past float range raises
+        except OverflowError:
+            until = None
+        if until is not None and not math.isfinite(until):
+            until = None
+    if data is None or until is None:
         why = why or 'no finite "until"'
-        _state_note(path, why, "counted as a hold until released (`gate.py hold --release`):")
+        _state_note(path, why, f"counted as a hold until released ({HOLD_RELEASE_COMMAND}):")
         return {"until": math.inf, "reason": f"unusable hold file: {why}", "set_at": None,
                 "unusable": why}
     reason = data.get("reason")
-    return {"until": float(until), "reason": reason if isinstance(reason, str) else "",
+    return {"until": until, "reason": reason if isinstance(reason, str) else "",
             "set_at": data.get("set_at")}
 
 
@@ -1306,7 +1322,7 @@ def active_hold(now: float | None = None) -> dict[str, object] | None:
 def _hold_text(hold: dict[str, object]) -> str:
     until = _hold_until(hold)
     if not math.isfinite(until):
-        return f"until released ({hold['reason']})"
+        return f"until released with `{HOLD_RELEASE_COMMAND}` ({hold['reason']})"
     return f"until {_utc(until)} ({hold['reason']})"
 
 
@@ -3493,13 +3509,19 @@ class Admission:
         for folder in ("queue", "runs", "deferred"):
             _reap_state_temps(self.root / folder)
             for path in (self.root / folder).glob("*.json"):
-                # Under the lock an unusable file is an interrupted write
-                # that will never finish (#1954): removed, and said so.
+                # Under the lock a torn body (empty, or partial JSON) is an
+                # interrupted write that will never finish (#1954): removed,
+                # and said so. A file this process could not read (out of
+                # descriptors, an I/O error) may be a live gate's record, and
+                # whole JSON of another shape is no interrupted write: both
+                # are kept, with a note.
                 data, why = read_state_json(path, settle=False)
                 if data is None:
-                    if why is not None:
+                    if why in (STATE_EMPTY, STATE_PARTIAL):
                         _state_note(path, why, "removed")
-                    path.unlink(missing_ok=True)
+                        path.unlink(missing_ok=True)
+                    elif why is not None:
+                        _state_note(path, why, "kept (not an interrupted write):")
                 elif not _alive(data.get("pid")):
                     path.unlink(missing_ok=True)
                 elif folder == "queue" and _is_stale_disabled_phase(data):
