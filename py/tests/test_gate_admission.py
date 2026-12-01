@@ -3121,54 +3121,191 @@ def _known_red_file(tmp_path: Path, body: str) -> Path:
     return path
 
 
-def test_known_red_split_labels_only_listed_unexpired(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """#2114: exact and glob matches label; an unknown red never does;
-    an expired entry does not label and is named expired."""
+def _known_red_entry(step: str, issue: str = "#1", expires: str = "2026-12-10",
+                     signature: str = "the known form", **extra: str) -> str:
+    lines = [f'step = "{step}"', f'issue = "{issue}"', f'expires = "{expires}"',
+             f"signature = '{signature}'", 'main_control = "main-tip gate row 1"']
+    lines += [f'{key} = "{value}"' for key, value in extra.items()]
+    return "[[known-red]]\n" + "\n".join(lines) + "\n"
+
+
+def _step_logs(tmp_path: Path, logs: dict[str, str]) -> Path:
+    """A run's log directory holding `logs` as step logs, `<step>.log`."""
+    directory = tmp_path / "run-logs"
+    directory.mkdir(exist_ok=True)
+    for step, text in logs.items():
+        (directory / f"{step}.log").write_text(text)
+    return directory
+
+
+@pytest.fixture
+def known_red_today(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GATE_KNOWN_RED_TODAY", "2026-12-01")
+
+
+def test_known_red_labels_a_listed_step_only_when_its_signature_matches(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
+    """#2114 + #2536: a step named by an unexpired entry is known-red only when one of the
+    entry's signatures matches its log tail. A new form is `new-signature`, a step with no
+    readable log is `no-text`; neither is known. An unlisted red is never known; an expired
+    entry labels nothing and is named expired."""
     gate = _gate_module()
-    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(tmp_path, """
-[[known-red]]
-step = "a.b-red"
-issue = "#1"
-expires = "2999-01-01"
-[[known-red]]
-step = "c.*"
-issue = "#2"
-expires = "2999-01-01"
-[[known-red]]
-step = "d.old"
-issue = "#3"
-expires = "2000-01-01"
-""")))
-    known, unknown, expired = gate.known_red_split({"a.b-red", "c.x", "d.old", "e.new"})
-    assert known == ["a.b-red", "c.x"]
-    assert unknown == ["d.old", "e.new"]
-    assert expired == ["d.old"]
+    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(tmp_path, "".join([
+        _known_red_entry("a.b-red", "#1", signature=r"Timeout [0-9]+ms exceeded"),
+        _known_red_entry("c.*", "#2", signature="the list moved"),
+        _known_red_entry("d.old", "#3", expires="2026-11-30"),
+        _known_red_entry("f.nolog", "#4"),
+    ]))))
+    logs = _step_logs(tmp_path, {
+        "a.b-red": "x\nTimeoutError: Page.click: Timeout 30000ms exceeded.\n",
+        "c.x": "AssertionError: lit sentence moved while held\n",
+        "d.old": "the known form\n",
+        "e.new": "boom\n",
+    })
+    verdict = gate.known_red_decide({"a.b-red", "c.x", "d.old", "e.new", "f.nolog"}, log_dir=logs)
+    assert verdict.problem is None
+    assert verdict.known == ["a.b-red"]
+    assert verdict.unknown == ["c.x", "d.old", "e.new", "f.nolog"]
+    assert verdict.expired == ["d.old"]
+    assert verdict.match["a.b-red"] == {"verdict": "matched", "issue": "#1"}
+    assert verdict.match["c.x"] == {"verdict": "new-signature",
+                                    "line": "AssertionError: lit sentence moved while held"}
+    assert verdict.match["f.nolog"] == {"verdict": "no-text"}
+    assert "e.new" not in verdict.match and "d.old" not in verdict.match
+    assert gate.known_red_split({"a.b-red", "e.new"}, log_dir=logs) == (["a.b-red"], ["e.new"], [])
+    # Without the run's logs, nothing listed can be shown known.
+    assert gate.known_red_decide({"a.b-red"}).match == {"a.b-red": {"verdict": "no-text"}}
+
+
+def test_known_red_two_entries_for_one_step_pick_the_one_whose_signature_matches(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
+    """#2536 (carried from #2628): one step may be listed for several failure forms, each
+    with its own issue; the row names the issue of the entry whose signature matched. The
+    misses of 2026-11-28 come out as new forms against their entries."""
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(tmp_path, "".join([
+        _known_red_entry("v.read-aloud", "#2077", signature="CPU-TIMEOUT >[0-9]+s cpu"),
+        _known_red_entry("v.read-aloud", "#2625", signature=r"the blocks were not each asked for once"),
+        _known_red_entry("v.read-pause", "#2526", signature="the read never reached its second block"),
+        _known_red_entry("v.shots", "#2175", signature=r"state .48e[^ ]* was NOT reached"),
+    ]))))
+    logs = _step_logs(tmp_path, {
+        "v.read-aloud": "AssertionError: the blocks were not each asked for once, in order: [0, 0, 1]\n",
+        "v.read-pause": "AssertionError: lit sentence moved while held\n",
+        "v.shots": "state '43-desk-wide' was NOT reached: the walk into it did not complete (Error)\n",
+    })
+    verdict = gate.known_red_decide({"v.read-aloud", "v.read-pause", "v.shots"}, log_dir=logs)
+    assert verdict.problem is None
+    assert verdict.match["v.read-aloud"] == {"verdict": "matched", "issue": "#2625"}
+    assert verdict.match["v.read-pause"]["verdict"] == "new-signature"
+    assert verdict.match["v.shots"]["verdict"] == "new-signature"
+    assert verdict.known == ["v.read-aloud"]
+
+
+def test_known_red_reads_a_cpu_timeout_from_the_run_journal(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
+    """#2536: dagrun records a CPU timeout only in the run journal, so the gate adds a
+    "CPU-TIMEOUT >Ns cpu" line to the failure text it matches; without the journal's flag
+    the same log is a new form."""
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(
+        tmp_path, _known_red_entry("w.debug", "#2065", signature="CPU-TIMEOUT >[0-9]+s cpu"))))
+    logs = _step_logs(tmp_path, {"w.debug": "running 812 tests\n"})
+    journal = logs / "journal.jsonl"
+    journal.write_text(json.dumps({"event": "step_end", "step": "w.debug", "ok": False,
+                                   "cpu_timed_out": "false", "cpu_limit_s": "1200"}) + "\n")
+    assert gate.known_red_decide({"w.debug"}, log_dir=logs).match["w.debug"]["verdict"] \
+        == "new-signature"
+    journal.write_text(json.dumps({"event": "step_end", "step": "w.debug", "ok": False,
+                                   "cpu_timed_out": "true", "cpu_limit_s": "1200"}) + "\n")
+    assert gate.known_red_decide({"w.debug"}, log_dir=logs).match["w.debug"] \
+        == {"verdict": "matched", "issue": "#2065"}
+    (logs / "w.debug.log").unlink()
+    assert gate.known_red_decide({"w.debug"}, log_dir=logs).known == ["w.debug"]
+
+
+@pytest.mark.parametrize(("entry", "named"), [
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nmain_control = "row 1"\n', "signature"),
+    ('step = "a"\nexpires = "2026-12-10"\nsignature = "x"\nmain_control = "row 1"\n', "issue"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = "x"\n', "main_control"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-16"\nsignature = "x"\nmain_control = "row 1"\n',
+     "more than 14 days ahead"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = "x("\nmain_control = "row 1"\n',
+     "not a regular expression"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = []\nmain_control = "row 1"\n',
+     "signature"),
+])
+def test_known_red_list_with_an_incomplete_entry_labels_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None,
+        entry: str, named: str) -> None:
+    """#2536: the loader refuses an entry without a signature, issue or main control, one
+    expiring more than 14 days ahead, and a signature that does not compile; the whole list
+    then labels nothing (fails closed) and the problem names the entry."""
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(
+        tmp_path, _known_red_entry("good", "#9") + "[[known-red]]\n" + entry)))
+    logs = _step_logs(tmp_path, {"good": "the known form\n", "a": "x\n"})
+    verdict = gate.known_red_decide({"good", "a"}, log_dir=logs)
+    assert verdict.known == [] and verdict.match == {}
+    assert verdict.problem and "entry for a" in verdict.problem and named in verdict.problem
+    assert gate.known_red_entries()[0] == []
+
+
+def test_known_red_list_without_entries_labels_nothing_and_is_not_malformed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
+    """#2536: when every entry is dropped, the list keeps only its header: nothing is
+    known-red, and the list is not reported as malformed."""
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(tmp_path, "# header\nversion = 2\n")))
+    logs = _step_logs(tmp_path, {"a": "the known form\n"})
+    verdict = gate.known_red_decide({"a"}, log_dir=logs)
+    assert (verdict.known, verdict.unknown, verdict.match, verdict.problem) == ([], ["a"], {}, None)
+
+
+def test_known_red_list_accepts_a_list_of_signatures(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(tmp_path, (
+        '[[known-red]]\nstep = "s"\nissue = "#5"\nexpires = "2026-12-15"\n'
+        'main_control = "solo main run, log kept"\nsignature = ["first form", "second form"]\n'))))
+    logs = _step_logs(tmp_path, {"s": "... second form ...\n"})
+    assert gate.known_red_decide({"s"}, log_dir=logs).known == ["s"]
 
 
 def test_only_known_red_gate_row_is_labelled(tmp_path: Path) -> None:
-    """#2114 end to end: a gate whose only failures are listed is
-    labelled only-known-red in the ledger and in its own output."""
-    _known_red_file(tmp_path, """
-[[known-red]]
-step = "a.step"
-issue = "#1"
-expires = "2999-01-01"
-""")
+    """#2114 + #2536 end to end: a gate whose only failure is a listed step failing in its
+    listed form is labelled only-known-red in the ledger and its own output, with the
+    labelling issue in known_red_match; the same step failing in a new form is not, and the
+    gate names it."""
+    _known_red_file(tmp_path, _known_red_entry("a.step", "#1", expires="2999-01-01"))
     ledger = tmp_path / "ledger.jsonl"
-    env = {**_env(tmp_path), "GATE_LEDGER": str(ledger)}
-    bad = subprocess.run(
-        [PY, str(GATE), "--", PY, "-c",
-         "print('[a.step] ✗ FAIL y'); print('validate: FAILED'); raise SystemExit(3)"],
-        env=env, capture_output=True, text=True)
+    env = {**_env(tmp_path), "GATE_LEDGER": str(ledger), "GATE_KNOWN_RED_TODAY": "2998-12-25"}
+
+    def gate_failing(text: str) -> subprocess.CompletedProcess[str]:
+        script = ("import os, pathlib; d = pathlib.Path(os.environ['DAGRUN_LOG_DIR']); "
+                  "d.mkdir(parents=True, exist_ok=True); "
+                  f"(d / 'a.step.log').write_text({text!r}); "
+                  "print('[a.step] ✗ FAIL y'); print('validate: FAILED'); raise SystemExit(3)")
+        return subprocess.run([PY, str(GATE), "--", PY, "-c", script],
+                              env=env, capture_output=True, text=True)
+
+    bad = gate_failing("x\nthe known form, again\n")
     assert bad.returncode == 3, bad.stdout
     assert "ONLY known-red steps failed" in bad.stdout
     row = [json.loads(line) for line in ledger.read_text().splitlines()][-1]
     assert row["known_red_steps"] == ["a.step"] and row["only_known_red"] is True
+    assert row["known_red_match"] == {"a.step": {"verdict": "matched", "issue": "#1"}}
+    new = gate_failing("AssertionError: something else\n")
+    assert "ONLY known-red" not in new.stdout
+    assert "a.step is on the known-red list but failed in a NEW form" in new.stdout
+    row = [json.loads(line) for line in ledger.read_text().splitlines()][-1]
+    assert row["known_red_steps"] == [] and row["only_known_red"] is False
+    assert row["known_red_match"]["a.step"]["verdict"] == "new-signature"
     worse = subprocess.run(
         [PY, str(GATE), "--", PY, "-c",
          "print('[z.step] ✗ FAIL y'); print('validate: FAILED'); raise SystemExit(3)"],
         env=env, capture_output=True, text=True)
+    assert worse.returncode == 3
     row = [json.loads(line) for line in ledger.read_text().splitlines()][-1]
     assert row["known_red_steps"] == [] and row["only_known_red"] is False
 

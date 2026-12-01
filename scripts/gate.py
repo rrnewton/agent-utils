@@ -25,14 +25,20 @@ while it is a real directory, until `gate admission-dir --migrate` moves it,
 #2390); tickets and runs are files, reaped when their pid dies, so a killed
 lane never holds a slot forever.
 
-Known-red verdict (#2114 gate-known-red-aware-verdict): the versioned
-list validation/known-red.toml names steps that fail on unrelated
-trees and clean main, each with its tracking issue and an expiry.
-The ledger row records known_red_steps and only_known_red (every
-failed step listed and unexpired), the gate prints that verdict, and
-`gate stats` counts such rows, so the coordinator can waive at once.
-An unlisted or expired failure is never labelled known-red; expired
-matches are named in the log for renewal or removal.
+Known-red verdict (#2114 gate-known-red-aware-verdict, #2536
+known-red-by-signature): the versioned list validation/known-red.toml
+names steps that fail on unrelated trees and clean main, each with
+its tracking issue, its main control, an expiry at most 14 days ahead
+and the signature of its failure (regular expressions matched against
+the failed step's log tail). A failed step is labelled known-red only
+when an unexpired entry names it AND one of the entry's signatures
+matches its failure text; the ledger row records each listed step's
+match (matched, new-signature or no-text) in known_red_match, and
+known_red_steps and only_known_red count matched steps only. The gate
+prints that verdict and names a listed step that failed in a new form,
+so the coordinator can waive at once only what is truly known. An
+unlisted, expired or unmatched failure is never labelled known-red;
+expired matches are named in the log for renewal or removal.
 
 Step logs (#2078 gate-step-logs-kept): every admitted gate gets a log
 directory outside the worktree (~/.local/state/agent-utils/gate-logs/
@@ -1845,11 +1851,47 @@ def _known_red_today() -> dt.date:
     return dt.datetime.now(dt.timezone.utc).date()
 
 
+# An entry expires at most this many days ahead of today (#2536): a known red is
+# re-shown on main, or it leaves the list.
+KNOWN_RED_MAX_DAYS = 14
+# How much of a failed step's log its entry's signatures are matched against.
+KNOWN_RED_TAIL_BYTES = 64 * 1024
+
+
+def _known_red_signatures(entry: dict[str, object]) -> list[re.Pattern[str]]:
+    raw = entry.get("signature")
+    sources = [raw] if isinstance(raw, str) else raw
+    if not isinstance(sources, list) or not sources \
+            or not all(isinstance(one, str) and one for one in sources):
+        raise ValueError("needs signature: one regular expression, or a list of them, "
+                         "matched against the failed step's log tail")
+    patterns: list[re.Pattern[str]] = []
+    for one in sources:
+        assert isinstance(one, str)
+        try:
+            patterns.append(re.compile(one, re.MULTILINE))
+        except re.error as exc:
+            raise ValueError(f"its signature {one!r} is not a regular expression: {exc}") from exc
+    return patterns
+
+
 def known_red_entries() -> tuple[list[dict[str, object]], str | None]:
-    """(entries, problem): the versioned known-red list. A missing
-    file means no known-red steps; a malformed one labels NOTHING
-    (an unknown red must never become known-red by accident) and
-    reports the problem for the gate log."""
+    """(entries, problem): the versioned known-red list (#2114, #2536).
+
+    Each entry needs `step` (an exact name or an fnmatch glob), `issue`,
+    `main_control` (how the failure was shown on main), `expires` (an
+    ISO date at most KNOWN_RED_MAX_DAYS ahead) and `signature`. A
+    missing file means no known-red steps. A list with any entry that
+    lacks one of these, or whose signature does not compile, is
+    malformed: it labels NOTHING (an unknown red must never become
+    known-red by accident), and the problem, naming the entry, is
+    reported for the gate log."""
+    loaded, problem = _known_red_load()
+    return [entry for entry, _patterns in loaded], problem
+
+
+def _known_red_load() -> tuple[list[tuple[dict[str, object], list[re.Pattern[str]]]], str | None]:
+    """`known_red_entries`, each entry with its compiled signatures."""
     path = known_red_path()
     try:
         text = path.read_text(encoding="utf-8")
@@ -1859,46 +1901,134 @@ def known_red_entries() -> tuple[list[dict[str, object]], str | None]:
         return [], f"known-red list {path} is unreadable: {exc}"
     try:
         raw = tomllib.loads(text)
-        entries = raw.get("known-red")
+        # A list with no entries is valid: nothing is known-red.
+        entries = raw.get("known-red", [])
         if not isinstance(entries, list):
-            raise ValueError("top-level [[known-red]] entries are required")
-        out: list[dict[str, object]] = []
+            raise ValueError("known-red must be [[known-red]] entries")
+        latest = _known_red_today() + dt.timedelta(days=KNOWN_RED_MAX_DAYS)
+        out: list[tuple[dict[str, object], list[re.Pattern[str]]]] = []
         for entry in entries:
-            if not isinstance(entry, dict) or not isinstance(entry.get("step"), str) \
-                    or not isinstance(entry.get("issue"), str) \
-                    or not isinstance(entry.get("expires"), str):
-                raise ValueError("each entry needs step, issue and expires")
-            dt.date.fromisoformat(str(entry["expires"]))
-            out.append(entry)
+            if not isinstance(entry, dict) or not isinstance(entry.get("step"), str):
+                raise ValueError("each entry needs a step")
+            name = f"entry for {entry['step']}"
+            for key in ("issue", "expires", "main_control"):
+                if not isinstance(entry.get(key), str) or not str(entry[key]).strip():
+                    raise ValueError(f"{name} needs {key}")
+            expires = dt.date.fromisoformat(str(entry["expires"]))
+            if expires > latest:
+                raise ValueError(f"{name} expires {expires}, more than {KNOWN_RED_MAX_DAYS} "
+                                 f"days ahead (at most {latest})")
+            try:
+                patterns = _known_red_signatures(entry)
+            except ValueError as exc:
+                raise ValueError(f"{name}: {exc}") from exc
+            out.append((entry, patterns))
         return out, None
     except Exception as exc:
         return [], f"known-red list {path} is malformed: {exc}"
 
 
-def known_red_split(
-    failed: set[str], today: dt.date | None = None,
-) -> tuple[list[str], list[str], list[str]]:
-    """(known, unknown, expired) for a gate's failed steps (#2114).
+def _step_failure_text(log_dir: Path | None, step: str) -> str | None:
+    """The text a known-red signature is matched against: the tail of
+    the step's log in the run's log directory, then a line
+    "CPU-TIMEOUT >Ns cpu" when the run journal says the step ran out of
+    CPU time (dagrun records that only in the journal, so a log alone
+    cannot show it). None when there is neither."""
+    if log_dir is None:
+        return None
+    text: str | None = None
+    try:
+        with open(log_dir / f"{step}.log", "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - KNOWN_RED_TAIL_BYTES))
+            text = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        pass
+    try:
+        with open(log_dir / "journal.jsonl", encoding="utf-8", errors="replace") as journal:
+            for line in journal:
+                if f'"{step}"' not in line or "cpu_timed_out" not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("event") == "step_end" and event.get("step") == step \
+                        and str(event.get("cpu_timed_out")).lower() == "true":
+                    marker = f"CPU-TIMEOUT >{event.get('cpu_limit_s', '?')}s cpu"
+                    text = f"{text or ''}\n{marker}\n"
+    except OSError:
+        pass
+    return text
 
-    A step is known only when an unexpired entry matches it exactly
-    or by fnmatch glob. A step matched only by expired entries is
-    unknown, and the expired entry is named so it gets renewed or
-    removed instead of silently living forever."""
-    entries, _problem = known_red_entries()
+
+def _failure_line(text: str) -> str:
+    """The line of a failure text most likely to say what failed."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if re.search(r"Error|FAIL|assert|panicked|TIMEOUT|was NOT reached", line):
+            return line[:300]
+    return lines[-1][:300] if lines else ""
+
+
+@dataclasses.dataclass(frozen=True)
+class KnownRedVerdict:
+    """`known_red_decide`'s answer: sorted step lists, and each listed
+    step's match ({verdict, issue when matched, line when unmatched})."""
+    known: list[str]
+    unknown: list[str]
+    expired: list[str]
+    match: dict[str, dict[str, str]]
+    problem: str | None
+
+
+def known_red_decide(
+    failed: set[str], today: dt.date | None = None, log_dir: Path | None = None,
+) -> KnownRedVerdict:
+    """The known-red verdict for a gate's failed steps (#2114, #2536).
+
+    For each failed step that an unexpired entry names, its failure text
+    (`_step_failure_text`) is matched against the signatures of every
+    such entry: `matched` (labelled known-red, with that entry's issue)
+    when one matches, `new-signature` when none does, `no-text` when the
+    text cannot be read. Only matched steps are known. A step that only
+    expired entries name is unknown and listed as expired, so the entry
+    gets renewed or removed."""
+    entries, problem = _known_red_load()
     day = today or _known_red_today()
     known: list[str] = []
     expired: list[str] = []
+    match: dict[str, dict[str, str]] = {}
     for step in sorted(failed):
-        live = any(fnmatch.fnmatchcase(step, str(e["step"]))
-                   and dt.date.fromisoformat(str(e["expires"])) >= day for e in entries)
-        stale = any(fnmatch.fnmatchcase(step, str(e["step"]))
-                    and dt.date.fromisoformat(str(e["expires"])) < day for e in entries)
-        if live:
-            known.append(step)
-        elif stale:
-            expired.append(step)
+        named = [(e, ps) for e, ps in entries if fnmatch.fnmatchcase(step, str(e["step"]))]
+        live = [(e, ps) for e, ps in named if dt.date.fromisoformat(str(e["expires"])) >= day]
+        if not live:
+            if named:
+                expired.append(step)
+            continue
+        text = _step_failure_text(log_dir, step)
+        if text is None:
+            match[step] = {"verdict": "no-text"}
+            continue
+        hit = next((e for e, ps in live if any(p.search(text) for p in ps)), None)
+        if hit is None:
+            match[step] = {"verdict": "new-signature", "line": _failure_line(text)}
+            continue
+        match[step] = {"verdict": "matched", "issue": str(hit["issue"])}
+        known.append(step)
     unknown = sorted(set(failed) - set(known))
-    return known, unknown, expired
+    return KnownRedVerdict(known, unknown, expired, match, problem)
+
+
+def known_red_split(
+    failed: set[str], today: dt.date | None = None, log_dir: Path | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """(known, unknown, expired) for a gate's failed steps: the lists of
+    `known_red_decide`. A step is known only when an unexpired entry
+    names it and one of that entry's signatures matches its failure
+    text in `log_dir`."""
+    verdict = known_red_decide(failed, today, log_dir)
+    return verdict.known, verdict.unknown, verdict.expired
 
 
 def _utc(unix: float) -> str:
@@ -4111,8 +4241,21 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        base_sha_at_start=base_sha_at_start, invalid_reason=invalid_reason)
         # #2114: say at once when nothing red is news, so the
         # coordinator can waive without a solo rerun; name expired
-        # entries that matched, so they get renewed or removed.
-        _known, _unknown, _expired = known_red_split(failed_steps)
+        # entries that matched, so they get renewed or removed. #2536: a
+        # listed step whose failure matches none of its signatures is news.
+        _verdict = known_red_decide(set(failed_steps), log_dir=log_dir)
+        _known, _unknown, _expired = _verdict.known, _verdict.unknown, _verdict.expired
+        if _verdict.problem:
+            print(f"gate: warning: {_verdict.problem}; no failure is labelled known-red "
+                  "(#2536)", flush=True)
+        for _step, _found in sorted(_verdict.match.items()):
+            if _found["verdict"] == "new-signature":
+                print(f"gate: {_step} is on the known-red list but failed in a NEW form "
+                      f"(no signature matched), so it is not known-red: {_found['line']} "
+                      "(#2536)", flush=True)
+            elif _found["verdict"] == "no-text":
+                print(f"gate: {_step} is on the known-red list but its failure text could not "
+                      "be read, so it is not known-red (#2536)", flush=True)
         if failed_steps and not _unknown:
             print(f"gate: ONLY known-red steps failed ({', '.join(_known)}); "
                   "this row is labelled only-known-red in the ledger (#2114)", flush=True)
@@ -4229,7 +4372,8 @@ def _record_ledger(
     line, which stats counts apart from gates."""
 
     try:
-        _known_red = known_red_split(set(failed_steps))
+        _known_red = known_red_decide(set(failed_steps),
+                                      log_dir=Path(log_path) if log_path else None)
         base: str | None = None
         if "--base" in command:
             base = command[command.index("--base") + 1]
@@ -4264,8 +4408,9 @@ def _record_ledger(
             "steps": len(passed_steps) + len(failed_steps),
             "failed_steps": sorted(failed_steps),
             "incomplete_steps": sorted(incomplete_steps or []),
-            "known_red_steps": _known_red[0],
-            "only_known_red": bool(failed_steps) and not _known_red[1],
+            "known_red_steps": _known_red.known,
+            "only_known_red": bool(failed_steps) and not _known_red.unknown,
+            "known_red_match": _known_red.match,
             "rerun_passed": (rc == 0) if kind == "exclusive-rerun" else None,
             "verdict": verdict,
             "exit_code": rc,

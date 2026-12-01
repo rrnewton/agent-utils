@@ -1,117 +1,31 @@
-# Known-red gate steps (#2114 gate-known-red-aware-verdict).
+# Known-red gate steps (#2114 gate-known-red-aware-verdict, #2536 known-red-by-signature).
 #
 # Steps that fail on unrelated trees and on clean main, each with its
-# tracking issue as its mark. gate.py reads this file: a gate whose
-# ONLY failed steps are listed here (unexpired) is labelled
-# only-known-red in its ledger row, so the coordinator can waive it
-# at once instead of paying for solo reruns. An unlisted failure is
-# never labelled known-red.
+# tracking issue as its mark. gate.py reads this file: a failed step is
+# labelled known-red only when an unexpired entry names it AND one of
+# the entry's signatures matches its failure text, so the coordinator
+# can waive such a gate at once instead of paying for solo reruns. A
+# listed step that fails in another form is named as a new form, and an
+# unlisted failure is never labelled known-red.
 #
-# Every entry expires: `expires` is an ISO date, and an entry stops
-# matching the day after it. Renew an entry only by naming the issue
-# that still tracks the failure; an expired entry that still matches
-# is named in the gate log so it cannot silently live forever.
-# `step` is an exact step name or an fnmatch glob.
-version = 1
-
-[[known-red]]
-step = "vibe-talk.check.offline-cache-phone-360-browser"
-issue = "#2101"
-expires = "2026-12-22"
-note = "offline-cache phone snapshot failures on unrelated trees"
-
-[[known-red]]
-step = "vibe-talk.check.read-aloud-blocks-browser"
-issue = "#2077"
-expires = "2026-12-22"
-note = "read-aloud load family (CPU timeouts under load)"
-
-[[known-red]]
-step = "vibe-talk.check.send-flash-browser"
-issue = "#2077"
-expires = "2026-12-22"
-note = "quarantined from gating; if it still appears red, it is known-red"
-
-[[known-red]]
-step = "vibe-talk.check.done-feedback-browser"
-issue = "#2077"
-expires = "2026-12-22"
-note = "flash/ring timing under load"
-
-[[known-red]]
-step = "rust.dagrun.test"
-issue = "#2170"
-expires = "2026-12-24"
-note = "nextest outer-backstop smoke test sizes its outer bound at 2s; startup on a busy host exceeds it before the planted hang exists"
-
-[[known-red]]
-step = "repository.check.wrkslots-debug-test"
-issue = "#2065"
-expires = "2026-12-22"
-note = "wrkslots debug-profile CPU timeouts under load"
-
-[[known-red]]
-step = "vibe-talk.shots.screenshots-desks"
-issue = "#2175"
-expires = "2026-12-24"
-note = "browser closed under host contention (interim, browser-load family)"
-
-[[known-red]]
-step = "vibe-talk.shots.screenshots-phones"
-issue = "#2175"
-expires = "2026-12-24"
-note = "browser closed under host contention (interim, browser-load family)"
-
-[[known-red]]
-step = "vibe-talk.shots.screenshots-wide"
-issue = "#2175"
-expires = "2026-12-24"
-note = "browser closed under host contention (interim, browser-load family)"
-
-[[known-red]]
-step = "vibe-talk.check.discuss-browser"
-issue = "#2175"
-expires = "2026-12-24"
-note = "Discuss family waits under load (interim; root cause in #2176)"
-
-[[known-red]]
-step = "vibe-talk.check.discuss-dock-browser"
-issue = "#2175"
-expires = "2026-12-24"
-note = "Discuss family waits under load (interim; root cause in #2176)"
-
-[[known-red]]
-step = "vibe-talk.check.discuss-strike-live-browser"
-issue = "#2175"
-expires = "2026-12-24"
-note = "Discuss family waits under load (interim; root cause in #2176)"
-
-[[known-red]]
-step = "vibe-talk.check.discuss-readjump-browser"
-issue = "#2175"
-expires = "2026-12-24"
-note = "Discuss family waits under load (interim; root cause in #2176)"
-
-[[known-red]]
-step = "vibe-talk.check.search-unmatched-browser"
-issue = "#2175"
-expires = "2026-12-24"
-note = "search waits under load (interim; condition waits in #2177)"
-
-[[known-red]]
-step = "vibe-talk.check.read-pause-reply-browser"
-issue = "#2175"
-expires = "2026-12-24"
-note = "read waits under load (interim; condition waits in #2177)"
-
-[[known-red]]
-step = "vibe-talk.check.search-typing-fast-browser"
-issue = "#2175"
-expires = "2026-12-24"
-note = "settled-window assertions under load (interim; condition waits in #2177)"
-
-[[known-red]]
-step = "vibe-talk.check.pace-availability-browser"
-issue = "#2175"
-expires = "2026-12-24"
-note = "red on 4 distinct heads in 7d; kept log signature is a popover wait expiring (browser-load family)"
+# Every entry needs all of:
+#   step          an exact step name or an fnmatch glob;
+#   issue         the issue that tracks the failure;
+#   signature     a regular expression (or a list of them), matched with
+#                 re.search (multiline) against the last 64 KiB of the
+#                 failed step's log; the gate adds a line
+#                 "CPU-TIMEOUT >Ns cpu" when the run journal says the step
+#                 ran out of CPU time;
+#   main_control  how the failure was shown on main: a main-tip gate row
+#                 with the step red in this form (its run id), or a solo
+#                 run on main that reproduced it (its kept log path);
+#   expires       an ISO date at most 14 days ahead; the entry stops
+#                 matching the day after it, and an expired entry that
+#                 still names a failure is reported for renewal.
+# A list with any entry missing one of these, or whose signature does
+# not compile, labels nothing and is reported in the gate log.
+#
+# No entry has main-control evidence as of 2026-12-01. The seventeen
+# entries listed before then were dropped on that date; why each was
+# dropped, and the main controls run for it, is in #2536's Notes.
+version = 2

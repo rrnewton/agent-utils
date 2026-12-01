@@ -9,7 +9,7 @@ labels:
 - known-red
 - flake-triage
 created_at: 2026-11-28T20:46:00-05:00
-updated_at: 2026-11-30T23:40:00-05:00
+updated_at: 2026-12-01T01:30:00-05:00
 ---
 
 # Description
@@ -64,3 +64,17 @@ Related: #2114 (the known-red list), #2409 (red-step evidence, the source of fai
 2026-11-30 (cl-flaketriage): #2628 duplicated this issue and is closed into it. Decisions relayed by coordb from the liaison: this strict design is the one to implement; main-control evidence for the migration is (a) a main-tip gate row with the step red and the same signature, (b) a recorded solo run on main that reproduced it, with a log path, or (c) a comment naming a main run only when that run is traceable (a ledger row id or a log path that still exists); any other entry is dropped. Before the migration lands, a dry-run list (each entry kept with its evidence and signature, or dropped, with its 7-day red count) goes to the liaison for an OK. Test cases carried over from #2628:
 - two entries for one step with different signatures pick the one whose signature matches;
 - a malformed signature makes the list malformed, which labels nothing.
+
+Migration, 2026-12-01 (cl-flaketriage). Every one of the seventeen entries was dropped; validation/known-red.toml keeps only its header. Evidence rule: (a) a main-tip gate row with the step red in the entry's form and a kept step log; (b) a solo run on main that reproduced it, with a kept log; (c) a comment only when traceable to either. Step logs are pruned to about the newest 20 runs and red evidence is kept only since about 2026-11-28, so no main-tip red before then has a log. 7-day red counts are to 2026-12-01 00:00 ET, all on non-main heads.
+- screenshots-desks (#2175, 35 reds), search-typing-fast (#2175, 11), done-feedback (#2077, 3): no (a); main controls on 66867a771, three solo runs each, all green with no signature match (desks: load1 278 to 237, two hot; search-typing-fast: 237 to 247, two hot; done-feedback: 229 to 247, one hot).
+- screenshots-phones (#2175, 22): its only (b) evidence was a run with two copies at once, not a solo run; main controls 3/3 green on 66867a771 (load1 247 to 174) and 3/3 green on c12763721 the evening before (about 175). Dropped by the liaison's decision.
+- offline-cache-phone-360's assertion form ("in reading mode the arrow's tap started reading the reply"; e47014fd0's gate on 2026-11-30 at 11:48 PM ET, which today's name-only matching labelled known-red under #2101's load entry, the live example of this issue): main controls 3/3 green on 66867a771 (load1 183 to 217), so it gets no entry; the #2101 load entry (6 reds) is dropped too.
+- read-pause-reply (#2175, 11): likely fixed by a179109f (every red head lacks it; no red since 2026-11-29); dropped, to return only with a new main control.
+- discuss (#2175, 21): its assertion forms are #2576's settings race on heads without its fix 3edacfd88 (noted on #2576); dropped.
+- read-aloud-blocks (#2077, 12): its forms are #2625 and #2347 (sightings before eb2cacde), not CPU timeouts; dropped.
+- search-unmatched (#2175, 9): its assertion form is now #2650; dropped.
+- pace-availability (#2175, 9): every red head lacks #2216's fix 5703c2e8, no red since 2026-11-25; dropped.
+- wrkslots-debug-test (#2065, 19): its later reds are #2474's and an older sandbox_exec oracle form fixed by 75b487274 (noted on #2474); dropped.
+- rust.dagrun.test (#2170, closed; 4): its reds since are #2652 and #1595; dropped.
+- send-flash, screenshots-wide, discuss-dock, discuss-strike-live, discuss-readjump (0 or 1 reds): dropped.
+The screenshots walk-timeout form that fails under concurrent gates but never on solo main runs is #2655. The draft signatures for every entry are in the lane's evidence table, ready if a main control turns up.
