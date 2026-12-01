@@ -1361,6 +1361,28 @@ struct BlocksFile {
     path: PathBuf,
 }
 
+/// The directory a [`BlocksFile`] is written in (#2629): `<HOME>/.agentctl-slack-tmp`
+/// (mode 0700, created here) for an absolute HOME, else the system temp dir.
+fn blocks_directory(home: Option<&std::path::Path>) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let Some(home) = home.filter(|home| home.is_absolute()) else {
+        return std::env::temp_dir();
+    };
+    let directory = home.join(".agentctl-slack-tmp");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .or_else(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+        .map(|()| directory)
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
 impl BlocksFile {
     fn create(kind: &str, content: &str) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1371,12 +1393,7 @@ impl BlocksFile {
             .map_or(0, |elapsed| elapsed.subsec_nanos());
         // Beside the helper's own state (HOME-based) where HOME names one
         // (#2629); the system temp dir only when it does not.
-        let directory = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|home| home.is_absolute())
-            .map(|home| home.join(".agentctl-slack-tmp"))
-            .and_then(|dir| std::fs::create_dir_all(&dir).ok().map(|()| dir))
-            .unwrap_or_else(std::env::temp_dir);
+        let directory = blocks_directory(std::env::var_os("HOME").map(PathBuf::from).as_deref());
         let path = directory.join(format!(
             "agentctl-slack-{kind}-{}-{nanos}-{}.json",
             std::process::id(),
@@ -1478,9 +1495,9 @@ impl SlackTransport for CliTransport {
         {
             Some(Ok(file)) => Some(file),
             Some(Err(error)) => {
-                eprintln!(
-                    "agentctl-slack: metadata file failed ({error}); posting without metadata"
-                );
+                crate::diag::Diagnostics::new(None, "slack-outbound").log(&format!(
+                    "metadata file failed ({error}); posting without metadata"
+                ));
                 None
             }
             None => None,
@@ -1826,6 +1843,36 @@ mod tests {
             stdout: Vec::new(),
             stderr: stderr.as_bytes().to_vec(),
         }
+    }
+
+    // #2629: temp files live HOME-based at 0700, with a temp-dir fallback.
+    #[test]
+    fn blocks_directory_is_home_based_private_and_falls_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch =
+            std::env::temp_dir().join(format!("agentctl-slack-home-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).expect("scratch home");
+        let directory = blocks_directory(Some(&scratch));
+        assert_eq!(directory, scratch.join(".agentctl-slack-tmp"));
+        let mode = std::fs::metadata(&directory)
+            .expect("directory")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        // No absolute HOME names no private directory.
+        assert_eq!(blocks_directory(None), std::env::temp_dir());
+        assert_eq!(
+            blocks_directory(Some(std::path::Path::new("relative"))),
+            std::env::temp_dir()
+        );
+        // A HOME whose private path cannot be created falls back, never fails.
+        let blocked = scratch.join("blocked");
+        std::fs::write(&blocked, "file").expect("blocking file");
+        let blocked_home = blocked.join("home");
+        assert_eq!(blocks_directory(Some(&blocked_home)), std::env::temp_dir());
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]

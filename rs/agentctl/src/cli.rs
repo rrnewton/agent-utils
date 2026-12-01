@@ -3054,7 +3054,8 @@ struct ChatPublish {
     /// it (#2629), as a `chat reply` post names its request's message. With
     /// --thread-id it should name a message of that thread, which the bridge cannot
     /// verify locally. Refused when it names no Slack message of --channel-id
-    /// (Slack helper only)
+    /// (Slack helper only). Unlike `chat reply`, a publish has no downgrade: an
+    /// old helper refuses a reply-to publish visibly instead of posting plain
     #[arg(long, value_name = "MESSAGE_ID", allow_hyphen_values = true)]
     reply_to: Option<String>,
     /// Post even when the text is a near-duplicate of a recent post in the same channel
