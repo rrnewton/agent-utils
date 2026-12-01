@@ -9,7 +9,7 @@ labels:
 - validate
 - reclamation
 created_at: 2026-11-27T11:58:00-05:00
-updated_at: 2026-11-30T22:34:00-05:00
+updated_at: 2026-11-30T22:38:00-05:00
 ---
 
 # Description
@@ -126,4 +126,4 @@ Related: #2376 (named census causes, parked), #1883, #2379, #2380.
   - the deletion proof reads this project's own image mount: its configured mount point, as btrfs from a loop device backed by the project's image file, with the direct layout's validate bind checked;
   - an error after a registration's move puts it back, or parks it as `.kept`;
   - the leftover pass never deletes a locked entry.
-- Open elsewhere: #2619 (propagation, the reclaim marker, record-first order, the post-delete deleted-list check), #2406 (branches), and Rust parity for the state-home and registration writers (C4). Three follow-ups named in the Notes above still need their own issues: the `reap-stray-worktrees` prune, the seal-phase `SupervisedFailure` that escapes `main` at 1% CPU, and the 0.3 s identity report in `test_b6_an_unkillable_child_*`.
+- Open elsewhere: #2619 (propagation, the reclaim marker, record-first order, the post-delete deleted-list check), #2406 (branches), and Rust parity for the state-home and registration writers (C4). The three follow-ups named in the Notes above have their own issues: #2641 wrkslots-reap-stray-worktrees-repo-wide-prune, #2642 wrkslots-seal-phase-supervised-failure-escapes and #2643 wrkslots-test-b6-unkillable-child-identity-timing.
