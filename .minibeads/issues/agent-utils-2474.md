@@ -9,7 +9,7 @@ labels:
 - tests
 - rust
 created_at: 2026-11-28T11:10:00-05:00
-updated_at: 2026-11-28T11:49:00-05:00
+updated_at: 2026-12-01T00:20:00-05:00
 closed_at: 2026-11-28T11:49:00-05:00
 ---
 
@@ -57,3 +57,4 @@ Fixed in 601f86ba (`rs/wrkslotsd/src/image_status.rs`, test only), gated as 28ff
 - Control, with `TMPDIR` set to a directory named `root-1075891`: before the change, the debug-profile test failed at that assertion (the error embeds the path); after it, the test passed in the debug and the release profile.
 - In the gate: `usage_and_rendering_on_temp_images` passed in both `rust.wrkslots.test` (228 of 230 cases passed, 0 failed) and `repository.check.wrkslots-debug-test` (227 of 229 passed, 0 failed).
 
+2026-12-01 (cl-flaketriage): `repository.check.wrkslots-debug-test` is dropped from the known-red list in #2536's migration. Its entry described CPU timeouts (#2065), which appear only on 2026-11-20 to 22. Its later reds: this issue's `image_status::tests::usage_and_rendering_on_temp_images` panic (2026-11-28, fixed here), and, on 2026-11-24 to 26, `sandbox_exec::tests::*_print_matches_python_oracle` assertions about the installed versus worktree sandbox.py path (recovered excerpts of gate output only; no kept step log), which no issue tracks yet.

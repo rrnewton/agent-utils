@@ -5,7 +5,7 @@ priority: 2
 issue_type: bug
 external_ref: gh-230
 created_at: 2026-11-15T17:47:04.000000000+00:00
-updated_at: 2026-11-15T17:47:04.000000000+00:00
+updated_at: 2026-12-01T00:20:00-05:00
 ---
 
 # Description
@@ -25,3 +25,5 @@ In both editions' scans (Rust KernelSource::consider, Python _consider), treat a
 # Notes
 
 [watermelon-full-preview] Filed from GitHub #230 proccpu-malformed-stat-skip (https://github.com/rrnewton/agent-utils/issues/230) during Request 098 triage. Remedy until fixed is rerunning the affected node. Distinct from #1597 proccpu-breach-breakdown (over-charging, not scan aborts).
+
+2026-12-01 (cl-flaketriage): this form went red in the gates' `rust.dagrun.test` step on an unrelated tree: `called Result::unwrap() on an Err value: Unavailable("malformed stat")` on db4ceb4e (2026-11-28), and `proccpu::tests::native_public_compatibility_and_unusual_comm` FAILED in a recovered excerpt of 9f616b04's gate (2026-11-25). The step's known-red entry (#2170) is dropped in #2536's migration, so these reds are no longer labelled known-red. The step's other recent reds are #2652.

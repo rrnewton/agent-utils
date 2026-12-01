@@ -8,7 +8,7 @@ labels:
 - owner-ui
 - read-aloud
 created_at: 2026-11-26T22:25:00-05:00
-updated_at: 2026-11-27T00:10:00-05:00
+updated_at: 2026-12-01T00:20:00-05:00
 closed_at: 2026-11-27T00:10:00-05:00
 ---
 
@@ -42,3 +42,4 @@ Fix: the observer's body is one function (`measureReadSteer` in web/src/app/main
 
 Evidence: read-aloud-blocks-browser alone, 10 of 10 green on the final tree and 3 of 3 on the gated head (load1 104-146), against 3 reds in 11 runs on main ("the list runs 93.0px under the strip" at 393x852 and 375x812). Per-frame trace of the 412x915 walk: main showed the list's foot 93.0 px under the strip at the frame after it appeared; the fix 0.0 px at every frame, appearing and leaving; the reading row did not move in either build. Shots of the playing, paused and stopped strip at 393 and 412 (light and dark) taken on the gated tree, byte-identical to the reviewed set; advisory design review found nothing new against main. A foot-pinned reader's message moving 47 px as the strip comes and goes is #2351.
 
+2026-12-01 (cl-flaketriage), for #2536's known-red migration: `vibe-talk.check.read-aloud-blocks-browser` showed this issue's form ("the list runs 93.0px under the strip at 375x812", 393x852) in recovered gate output on 2026-11-26 and 27, for example on faa276a2, which lacks this issue's fix eb2cacde. The sightings predate the fix; no regression is shown.

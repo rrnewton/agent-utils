@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-29T17:49:00-05:00
-updated_at: 2026-11-29T20:07:00-05:00
+updated_at: 2026-12-01T00:20:00-05:00
 ---
 
 # Description
@@ -72,3 +72,5 @@ The acceptance criteria:
 - `#2175`'s "the cloud read prepared []" signature is retired in 3edacfd88, and coordb removed it from the team known-red file, so a recurrence goes red.
 
 Follow-up: the walk's own wait before the race had a gap. When the sign-in's default had already turned the cloud voice on, the walk checked the server before the first pass's seed was answered, and at CPUQuota 25% it failed 1 of 3 runs with "the server does not hold the cloud voice before the race: None". The walk now waits for that answer either way (six of six runs at CPUQuota 25% passed). The fix rides `#2577`'s branch.
+
+2026-12-01 (cl-flaketriage), for #2536's known-red migration: `vibe-talk.check.discuss-browser` had 21 reds in the 7 days to 2026-12-01. Of its 9 kept step logs, 4 show this issue's form ("the cloud read prepared [], not the Discuss key") and 4 show "close/reopen prepared a different key"; one is a wait timeout. Every one of those red heads (4f2225dd, 64db1ec3, 7a130cb2, 814c0fdb, 170854fc) lacks this issue's fix 3edacfd88 (and its tests, 179dfcf6b), so they predate the fix: no regression is shown. Inference: the close/reopen form, a prepared key that differs after a close and reopen, is likely the same settings race. A red of either form on a head that has 3edacfd88 would be a regression and gets its own issue.
