@@ -189,7 +189,7 @@ test("`#277 send-order`: a message written while the one before it waits to retr
   page.replyResponse = errorResponse(502, "chat_error", BRIDGE_FAILED);
   await sendChannel(page, "A, written first");
   assert.equal(outgoingRows(page)[0].getAttribute("data-send-state"), "retrying");
-  assert.match(outgoingRows(page)[0].text(), retryingFirst("Sending… Example Chat could not answer: Example Chat message send failed\\. "));
+  assert.match(outgoingRows(page)[0].text(), retryingFirst());
 
   postedAsSent(page);
   await sendBehind(page, "B, written second");
@@ -489,7 +489,7 @@ test("`#2614 vibe-talk-send-auto-retry`: retrying for minutes says so, by the pa
   page.replyResponse = errorResponse(500, "chat_error", "Other Chat message send failed");
   await sendChannel(page, "stuck for minutes");
   await passTime(page, 180000);
-  assert.match(outgoingRows(page)[0].text(), /Retrying for \d+ min\./,
+  assert.match(outgoingRows(page)[0].text(), /Retrying for \d+ min · .* didn't answer\./,
     "a long stall still read as a fresh failure");
   assert.ok(page.repliesPosted.length > 6, "transient retries stopped at the old count");
 });

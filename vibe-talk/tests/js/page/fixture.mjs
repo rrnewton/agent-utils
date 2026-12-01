@@ -8823,7 +8823,7 @@ const RETRY_MAX_MS = sourceConstant("OUTGOING_RETRY_MAX_MS");
 /** The wait before automatic try `attempt` + 1, from when the attempt before it started. */
 const retryWait = (attempt) => Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * RETRY_FACTOR ** attempt);
 /** A row's countdown to its first automatic try, after `before` (a regular expression's source). */
-const retryingFirst = (before = "") => new RegExp(`${before}Retrying in ${RETRY_FIRST_MS / 1000} s\\.`);
+const retryingFirst = (before = "") => new RegExp(`${before}Retrying in ${RETRY_FIRST_MS / 1000} s · .* didn't answer\\.`);
 
 /** A signed-in channel view whose server promises that a keyed send is posted at most once. */
 async function keyedChannel() {

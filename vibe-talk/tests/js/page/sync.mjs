@@ -1818,7 +1818,7 @@ test("a send the chat service was too slow to confirm goes again on its own, und
   assert.deepEqual(posted(page), [{ text: "did this go out", idempotency_key: id }],
     "the send carried no key a retry could be recognised by");
   assert.equal(row.getAttribute("data-send-state"), "retrying");
-  assert.match(row.text(), retryingFirst("Sending… Example Chat is slow to answer right now\\. "));
+  assert.match(row.text(), retryingFirst());
   assert.doesNotMatch(row.text(), /HTTP 502|\{/, "the row shows the server's diagnosis");
   assert.equal(outgoingRetry(row).textContent, "Retry now");
   assert.equal(outgoingSpinner(row), undefined, "a row that is waiting claims to be sending");
@@ -2071,7 +2071,7 @@ test("after part of a message posted, the rest goes again on its own only if it 
     resumable: true,
   });
   await sendChannel(page, "the first part. the second part");
-  assert.match(outgoingRows(page)[0].text(), retryingFirst("1 part confirmed\\. Sending… .*"));
+  assert.match(outgoingRows(page)[0].text(), retryingFirst("1 part confirmed\\. "));
   page.replyResponse = sentOk;
   page.expireTimers(RETRY_FIRST_MS);
   await settleSend(page);
@@ -2111,7 +2111,7 @@ test("the rest of a post cut in parts goes into the thread the server names, wit
     resumable: true, thread_id: "t_first",
   });
   await sendChannel(page, "the first part. the second part");
-  assert.match(outgoingRows(page)[0].text(), retryingFirst("1 part confirmed\\. Sending… .*"));
+  assert.match(outgoingRows(page)[0].text(), retryingFirst("1 part confirmed\\. "));
   assert.equal(savedOutgoing(page)[0].continueIn, "t_first", "a reload would send the rest elsewhere");
   page.replyResponse = sentOk;
   page.expireTimers(RETRY_FIRST_MS);
@@ -2238,7 +2238,7 @@ test("a gateway's own error page in front of the server is retried where the key
   await sendChannel(page, "through a proxy");
   const row = outgoingRows(page)[0];
   assert.equal(row.getAttribute("data-send-state"), "retrying", "a gateway 502 was left to the reader");
-  assert.match(row.text(), retryingFirst("Sending… vibe-talk did not answer \\(HTTP 502\\)\\. "));
+  assert.match(row.text(), /Retrying in 3 s · vibe-talk didn't answer\./);
   page.replyResponse = sentOk;
   page.expireTimers(RETRY_FIRST_MS);
   await settleSend(page);
@@ -2247,13 +2247,12 @@ test("a gateway's own error page in front of the server is retried where the key
   assert.equal(outgoingRows(page).length, 0);
 });
 
-test("a waiting row's cause reads as a sentence before the countdown", async () => {
+test("a waiting row leads with the wait, then who did not answer", async () => {
   const page = await keyedChannel();
   page.replyResponse = errorResponse(502, "chat_error",
     'Example Chat returned HTTP 502: {"message":"upstream command exited 1"}');
   await sendChannel(page, "one more try");
-  assert.match(outgoingRows(page)[0].text(),
-    retryingFirst("Sending… Example Chat could not answer: upstream command exited 1\\. "));
+  assert.match(outgoingRows(page)[0].text(), /Retrying in 3 s · Example Chat didn't answer\./);
 });
 
 test("signing out cancels every automatic retry", async () => {

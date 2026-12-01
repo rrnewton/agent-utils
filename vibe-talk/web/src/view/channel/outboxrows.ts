@@ -138,7 +138,7 @@ export function createOutboxRows(deps: OutboxRowsDependencies): OutboxRows {
       blocker ? deps.retryOf(blocker.id) : undefined,
       blocker ? deps.blockerRemoved(blocker) : false,
       deps.now(), blocker ? deps.editableOf(blocker) : false,
-      deps.canRetry(entry), blocker ? deps.snippetOf(blocker) : "");
+      deps.canRetry(entry), blocker ? deps.snippetOf(blocker) : "", deps.serviceOf(entry));
   };
   const outgoingInPlaceDrawn = deps.inPlaceDrawn;
   const sideCardsShown = deps.sideCardsShown;

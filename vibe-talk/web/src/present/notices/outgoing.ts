@@ -42,7 +42,7 @@ export interface OutgoingRetryHold {
   unsent: boolean;
 }
 
-export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: OutgoingStatusEntry | null, retry: OutgoingRetryHold | undefined, blockerRetry: OutgoingRetryHold | undefined, blockerRemoved: boolean, now: number, blockerEditable: boolean, canRetry: boolean, blockerSnippet: string): string {
+export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: OutgoingStatusEntry | null, retry: OutgoingRetryHold | undefined, blockerRetry: OutgoingRetryHold | undefined, blockerRemoved: boolean, now: number, blockerEditable: boolean, canRetry: boolean, blockerSnippet: string, service = "The chat service"): string {
   if (entry.state === "sending") {
     if (entry.phase === "queued") {
       const ahead = blocker;
@@ -67,17 +67,16 @@ export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: Outgoin
     return waiting.unsent ? `${prefix}Offline. Will send when online.` : `${prefix}Sending… Will retry when online.`;
   }
   if (waiting) {
-    // `#2614 vibe-talk-send-auto-retry`. Retrying for a while says for how long, so a long
-    // stall never reads as a fresh failure the reader has to act on.
+    // `#2614 vibe-talk-send-auto-retry`, liaison 1452. Lead with when it goes again and who
+    // did not answer, like the freshness pill: the wait first, the reason after the dot.
+    const who = entry.detail && entry.detail.startsWith("vibe-talk did not answer") ? "vibe-talk" : service;
     const since = entry.retryingSince || 0;
     if (since && now - since >= OUTGOING_RETRY_LONG_MS) {
       const minutes = Math.max(2, Math.floor((now - since) / 60000));
-      return `${prefix}Sending… Retrying for ${minutes} min.`;
+      return `${prefix}Sending… Retrying for ${minutes} min · ${who} didn't answer.`;
     }
     const seconds = Math.max(1, Math.round((waiting.at - now) / 1000));
-    // The cause is often a provider's clause without a full stop; another sentence follows it here.
-    const cause = entry.detail && !/[.!?…]$/.test(entry.detail.trim()) ? `${entry.detail.trim()}.` : entry.detail;
-    return `${prefix}Sending… ${cause} Retrying in ${seconds} s.`.replace(/\s+/g, " ");
+    return `${prefix}Retrying in ${seconds} s · ${who} didn't answer.`;
   }
   if (entry.outcomeUnknown) {
     return `${prefix}May have posted. Check the thread, then Retry or Dismiss.`;
