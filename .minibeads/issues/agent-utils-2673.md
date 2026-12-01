@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T09:57:00-05:00
-updated_at: 2026-12-01T09:57:00-05:00
+updated_at: 2026-12-01T15:02:00-05:00
 ---
 
 # Description
@@ -35,3 +35,9 @@ The same assertion failed on the heads of the lane working on #2463 (seams 850|1
 # Notes
 
 Filed 2026-12-01 by cl-flaketriage for coordb (liaison 1416); the number is from coordb. No commit between f9ffbe2ed and main 5b96ed514 touches the walk; the page changed in #2624 since. Related: #2426, #2463, owner rule 346. No known-red entry (#2536).
+
+2026-12-01 (cl-flaketriage), with the #2463 lane's finding (its scope hunt, a write trap and a frame log in instrumented scratch copies of the walk): `island_seam_in_view` positions the seam once (the walk's own `scrollTop += seam.y - (target - 120)`, then a reader scroll of 120 px) and then waits for the list to stand still, while a fill that the positioning scroll itself started is still landing. `islandview.onScroll` fills a seam that stands in the band; that fill (an `around` timeline read of 50 rows, about 950 px) lands inside the walk's quiet/still window, and the redraw stands the seam below the rows it inserted, about 900 to 1025 px past its target, with no further scroll write. `ISLAND_STILL_JS` then sees the seam standing still at its new, out-of-view place and the wholly-in-view check fails. Seen on main and on #2463's heads alike, about 1 in 96 each under a 25% CPU quota. So the page behaves as designed (the fill comes toward the reader); the walk judges while a read it started is still landing (owner rule 346).
+
+Design: the walk counts the channel reads the page has out (`browser_waits.CHANNEL_READS_JS`, from #2540, installed on the context before the page loads) and, after the still-wait, waits for them to land (`wait_channel_reads_settled`) and for the list to stand still again before it judges the seam; when a fill it started has moved the seam out of view, it positions it again (bounded attempts, each on conditions only), and the failure names every attempt. Proof: a route that holds the `around` read until released shows the old walk judging before the fill lands, and the new one waiting for it.
+
+Why late_fill passes `fill_held=True` (keep it): that scene holds its seam's fill at the fake server on purpose, so the read the reader's scroll asks answers only once the words and Mine are in; the fake answers a held read on its own after 20 s. A settle that waited for that read would let it land before the search, with no filter, and the scene would then wait for a landing that already happened ("the fill of island seam ... never landed", seen in the first version of this change). So the read settle is skipped exactly where the walk holds the fill itself; everywhere else the walk waits for the fills its positioning starts.

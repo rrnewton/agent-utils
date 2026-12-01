@@ -422,6 +422,8 @@ def open_page(chromium: BrowserType, args: argparse.Namespace, api: SearchIsland
                                                  **options)  # type: ignore[arg-type]
     browser_waits.hot_host_timeouts(context)
     context.add_init_script("try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
+    # `#2673`: count the channel reads the page has out, so a step can wait for a fill it started.
+    context.add_init_script(browser_waits.CHANNEL_READS_JS)
     page = context.pages[0]
     errors: list[str] = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -1102,36 +1104,58 @@ HELD_SHOWN_JS = """() => { const ids = (li) => (li.getAttribute('data-ids') || l
   return { held: rows.flatMap(ids), shown: rows.filter((li) => li.getClientRects().length > 0 && !li.classList.contains('search-hidden')).flatMap(ids) }; }"""
 
 
-def island_seam_in_view(page: Page, key: str, touch: bool, label: str, where: str) -> tuple[float, float]:
+def island_seam_in_view(page: Page, key: str, touch: bool, label: str, where: str, fill_held: bool = False) -> tuple[float, float]:
     """`#2551`: island seam `key` brought into the reader's view below the list's middle, so its fill comes toward the reader
     (islandview `sideTowardReader`: the reader stands on its older side): the list put there, then a scroll of the reader's
-    own (as `to_middle`), then the list standing still. Answers where to tap it, checked wholly in view and tappable."""
-    state = page.evaluate(ISLAND_SEAMS_JS)
-    seam = next((one for one in state["seams"] if one["key"] == key), None)
-    check(seam is not None, f"{label}: {where}: island seam {key} is not drawn")
-    assert seam is not None
-    # Where it should end: a third of the way from the middle to the foot. The reader's own scroll (toward older rows)
-    # carries the list down about 120 px, so the list is put that much higher first.
-    target = state["middle"] + (state["foot"] - state["middle"]) / 3
-    quiet(page)
-    page.evaluate("(by) => { const a = document.getElementById('scroll-area'); a.scrollTop += by; a.dispatchEvent(new Event('scroll')); }",
-                  seam["y"] - (target - 120))
-    frames(page, 3)
-    quiet(page)
-    reader_scroll(page, touch, 120)
-    for _ in range(40):
-        if page.evaluate(ISLAND_STILL_JS, [key, 5, 600]):
-            break
-    else:
-        check(False, f"{label}: {where}: the list never stood still for five frames before the tap on island seam {key}")
-    state = page.evaluate(ISLAND_SEAMS_JS)
-    seam = next((one for one in state["seams"] if one["key"] == key), None)
-    check(seam is not None and seam["standing"] and seam["tappable"] and seam["top"] >= max(state["bar"], state["middle"])
-          and seam["bottom"] <= state["foot"],
-          f"{label}: {where}: island seam {key} does not stand wholly in view below the list's middle, tappable ({seam}; the "
-          f"bar's foot {state['bar']:.1f}, the middle {state['middle']:.1f}, the list's foot {state['foot']:.1f})")
-    assert seam is not None
-    return float(seam["x"]), float(seam["y"])
+    own (as `to_middle`), then the list standing still. Answers where to tap it, checked wholly in view and tappable.
+
+    `#2673`: the positioning scroll can itself start a fill of a seam standing in the band (an `around` read of 50 rows),
+    which lands after the list first stands still and stands the seam about 950 px lower, below the rows it inserted. So
+    each attempt waits for the channel's reads to land and for the list to stand still again before judging, and when a
+    fill it started has moved the seam out of view, positions it again (conditions only; the failure names every attempt).
+    `fill_held`: the scene holds the seam's fill at the fake server on purpose (late_fill: it must answer only once the
+    words and Mine are in), so it cannot land here and is not waited for."""
+    attempts: list[str] = []
+    for attempt in range(3):
+        state = page.evaluate(ISLAND_SEAMS_JS)
+        seam = next((one for one in state["seams"] if one["key"] == key), None)
+        check(seam is not None, f"{label}: {where}: island seam {key} is not drawn"
+              + (f" (after {len(attempts)} attempt(s): {'; '.join(attempts)})" if attempts else ""))
+        assert seam is not None
+        # Where it should end: a third of the way from the middle to the foot. The reader's own scroll (toward older
+        # rows) carries the list down about 120 px, so the list is put that much higher first.
+        target = state["middle"] + (state["foot"] - state["middle"]) / 3
+        quiet(page)
+        page.evaluate("(by) => { const a = document.getElementById('scroll-area'); a.scrollTop += by; "
+                      "a.dispatchEvent(new Event('scroll')); }", seam["y"] - (target - 120))
+        frames(page, 3)
+        quiet(page)
+        reader_scroll(page, touch, 120)
+        for _ in range(40):
+            if page.evaluate(ISLAND_STILL_JS, [key, 5, 600]):
+                break
+        else:
+            check(False, f"{label}: {where}: the list never stood still for five frames before the tap on island seam {key}")
+        # `#2673`: a fill the positioning started lands after the first stillness; wait for it, then for stillness again.
+        if not fill_held:
+            browser_waits.wait_channel_reads_settled(page, f"{label}: {where}: the reads the positioning of island seam {key} "
+                                                     "started")
+            for _ in range(40):
+                if page.evaluate(ISLAND_STILL_JS, [key, 5, 600]):
+                    break
+            else:
+                check(False, f"{label}: {where}: the list never stood still for five frames after the reads around island "
+                      f"seam {key} landed")
+        state = page.evaluate(ISLAND_SEAMS_JS)
+        seam = next((one for one in state["seams"] if one["key"] == key), None)
+        if seam is not None and seam["standing"] and seam["tappable"] and seam["top"] >= max(state["bar"], state["middle"]) \
+                and seam["bottom"] <= state["foot"]:
+            return float(seam["x"]), float(seam["y"])
+        attempts.append(f"attempt {attempt + 1}: {seam}; the bar's foot {state['bar']:.1f}, the middle "
+                        f"{state['middle']:.1f}, the list's foot {state['foot']:.1f}")
+    check(False, f"{label}: {where}: island seam {key} does not stand wholly in view below the list's middle, tappable, "
+          f"after {len(attempts)} attempts: {' | '.join(attempts)}")
+    raise AssertionError("unreachable")
 
 
 # `#2551`: the owner's filter state, pressed round until the author filter reads `value` (Everyone -> Mine -> Theirs).
@@ -1182,7 +1206,7 @@ def late_fill(page: Page, api: SearchIslandApi, label: str, touch: bool) -> str:
     # not happened by the time it stands still in view, the reader taps it. Its read is held while they search again.
     asked = api.count("around")
     api.hold.clear()
-    spot = island_seam_in_view(page, key, touch, label, "the search closed")
+    spot = island_seam_in_view(page, key, touch, label, "the search closed", fill_held=True)
     frames(page, 3)
     how = "reached by the reader's scroll"
     if api.count("around") == asked:
