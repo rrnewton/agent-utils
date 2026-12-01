@@ -8,7 +8,7 @@ labels:
 - chat
 - validation
 created_at: 2026-11-27T08:10:00-05:00
-updated_at: 2026-11-27T08:10:00-05:00
+updated_at: 2026-12-01T14:14:00-05:00
 ---
 
 # Description
@@ -65,3 +65,8 @@ The test sends SIGTERM as early as it can see the process. A loaded host widens 
 - Owner rule 346: no gating check depends on wall-clock time, and every gating check passes on a hot host.
 - Found by cl-shardcap in the #2318 gate. Step log: `python.agentctl.shard-0.log` in gate log directory `1795777600642083805-50cbd6b7`.
 - The exclusive rerun of both red steps on the same tree passed (ticket `1795784636031325182-279d838b`, 8:10 to 8:21 AM ET): this test passed, 1458 of 1458 in `python.agentctl.shard-0`. load1 during the rerun was 107 to 154, lower than during the failure, so the pass shows only that the race is intermittent, not that the test is robust under load.
+- [opus 5] A second sighting, a different case, on 2026-12-01 (cl-census). `python.agentctl.shard-1` in the #2685 slice 1 gate on fde4542d5 (ticket `1796147730396213892-d9071131`): `tests/test_agentctl_chat_launch_rust.py::test_launch_sigterm_exits_within_a_few_seconds`, 1 of 1465. Nothing in #2685 touches agentctl, and that change's test guard was off in the step (its summary line says so).
+  - That test sends SIGTERM only after the bridge processes exist, with `AGENTCTL_CHAT_STOP_GRACE_S=120`. The bridge logged `agentctl: SIGTERM received; stopping` at 18:41:03Z. The provider and output subscriptions then kept backing off (1, 2, 4 and 8 s), and the log's last line is at 18:41:12Z.
+  - For the 300 s the test then waits, the log gained neither `chat run stopped` nor the 120 s `did not stop within` line. Unlike the first sighting, not even the termination guard is seen ending the process.
+  - The `SIGTERM received; stopping` line shows the signal reached the chat signal worker. So this sighting is not the window before `Signals::new` that the mechanism above describes: after the worker saw the stop, the owner loop still did not end, and neither did the guard.
+  - Step log: `python.agentctl.shard-1.log` in gate log directory `1796147730396213892-d9071131` (also kept with that ticket's red-step evidence).
