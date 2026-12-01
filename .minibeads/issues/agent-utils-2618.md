@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-reply-dot-gathers: the blue reply dot gathers replies under the message instead of alternating jumps between children'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: mu-replydot
@@ -37,3 +37,5 @@ Replace the dot's jump with the gather the "N replies" chip already does (`#215 
 # Notes
 
 Owner request 2026-11-30. Old rule named on purpose so it is replaced, not drifted from: `#228 reply-visible`. Touches the dot's use of the jump/landing code; coordinated with the jump-stay lane so changes stack, not race. Local fixtures only, never the live page.
+
+Closed: landed in fb913316e (gated a8253e38e, owner gate row 1796138756598965774-cc545f2a green, 265 steps). The dot gathers via gathering.ts toggleDotGather; evidence in the lane's scratch (EVIDENCE.md, shots3). Deploy waits in the owner's cert batch.
