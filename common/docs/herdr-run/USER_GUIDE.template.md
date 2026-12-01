@@ -424,8 +424,9 @@ Re-validation also includes **liveness**. A pane left behind by a failed Herdr r
 directory is gone) is still listed, but it has no process. Bring-up always asks `pane process-info`
 (one call): a pane whose process answers is alive, even when its listing still carries a restore
 error -- a person may have restarted the pane in place. A pane counts as dead only when
-`process-info` answers with a Herdr error envelope (never a timeout or an invoke failure) whose
-code is `pane_not_found`, or when that envelope accompanies a restore error in the listing. When
+`process-info` answers with the `pane_not_found` error envelope: it is the only code that names
+a missing process, and an envelope with any other code proves Herdr answered, not that the
+process is gone. When
 a pane in the command workspace is proven dead that way -- on the cached path or when re-resolving
 from labels -- bring-up closes that tab and re-creates it under the same label, then proceeds; one
 line on stderr says the dead restored pane was replaced. On the run that just started the Herdr

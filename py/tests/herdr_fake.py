@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from herdr_run.client import Pane, ProcessInfo
 from herdr_run.errors import HerdrUnavailable
+from herdr_run.textfmt import display
 
 
 @dataclass
@@ -74,6 +75,12 @@ class FakeHerdrClient:
         #: A tab id that gains a second, live pane in the listing right after the next
         #: ``panes`` call returns, as if somebody split it between two listings.
         self.split_on_next_list: str | None = None
+        #: A pane id whose restore error disappears from the listing right after the next
+        #: ``panes`` call returns, as if the pane was restarted in place in between.
+        self.clear_restore_on_next_list: str | None = None
+        #: When true, dead panes' ``pane_not_found`` envelopes are shown through
+        #: ``display()`` quoting, the way the real client shows multi-line error text.
+        self.quote_dead_errors = False
         #: When true, ``create_tab`` fails the way a refused control call does.
         self.fail_create_tab = False
         #: Per-pane shell pid, so a sweep can plant a shell that /proc does or does not know.
@@ -201,6 +208,9 @@ class FakeHerdrClient:
             for workspace in self.workspaces.values():
                 if tab_id in workspace.tabs:
                     workspace.tabs[tab_id].pane_ids.append(f"{tab_id}:split")
+        if self.clear_restore_on_next_list is not None:
+            self.restore_errors.pop(self.clear_restore_on_next_list, None)
+            self.clear_restore_on_next_list = None
         return tuple(out)
 
     def pane_exists(self, pane_id: str) -> bool:
@@ -227,10 +237,13 @@ class FakeHerdrClient:
                 self.restore_errors.pop(pane_id, None)
                 shell_pid = self.shell_pids.get(pane_id, 100)
                 return ProcessInfo(pane_id=pane_id, shell_pid=shell_pid, foreground_pgid=shell_pid, foreground=((shell_pid, "bash", "/bin/bash"),))
-            raise HerdrUnavailable(
-                f'pane process-info {pane_id}: {{"error":{{"code":"pane_not_found",'
-                f'"message":"no live process for pane {pane_id}"}}}}'
+            detail = (
+                f'{{"error":{{"code":"pane_not_found",'
+                f'"message":"no live process for pane {pane_id}; café (deleted)"}}}}'
             )
+            if self.quote_dead_errors:
+                detail = display(detail)
+            raise HerdrUnavailable(f"pane process-info {pane_id}: {detail}")
         shell_pid = self.shell_pids.get(pane_id, 100)
         if pane_id in self.busy_panes:
             return ProcessInfo(pane_id=pane_id, shell_pid=shell_pid, foreground_pgid=shell_pid + 100, foreground=((shell_pid + 100, "git", "git push"),))

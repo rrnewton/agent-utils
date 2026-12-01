@@ -291,7 +291,16 @@ def _error_code(error_text: str) -> str | None:
     that never reached Herdr) yields ``None``, and ``None`` is not evidence of anything.
     The text is tried as-is and with ``display()`` quoting undone.
     """
-    for candidate in (error_text, _decode_quoted(error_text)):
+    if "herdr returned non-JSON output:" in error_text:
+        # That message reports a call that SUCCEEDED (exit 0) with unparseable stdout; the
+        # quoted preview is stdout content, never a Herdr error envelope, however much it
+        # looks like one.
+        return None
+    candidates = [error_text]
+    if '"{' in error_text or '"\\{' in error_text:
+        # Only a display()-quoted detail (wrapped in "...") is ever decoded.
+        candidates.append(_decode_quoted(error_text))
+    for candidate in candidates:
         start = candidate.find("{")
         if start < 0:
             continue
@@ -320,13 +329,15 @@ def _dead_pane_reason(
     A pane left behind by a failed Herdr restore is still listed, but it has no process.
     ``process-info`` is always asked (one call): a pane whose process answers is alive, even
     when the listing still carries a restore error -- a person may have restarted the pane
-    in place after the failed restore. Death needs ``process-info`` to answer with a Herdr
-    error envelope (never a timeout or an invoke failure), plus one of: the envelope's code
-    is ``pane_not_found``, or the listing carries a non-empty ``restore_error``. A restore
-    error whose ``process-info`` failed WITHOUT an envelope is refused outright (exit 69):
-    behind that timeout the pane may be live. Any other failure, without a restore error,
-    is NOT evidence: failing closed only costs a refused replacement, while closing a live
-    or human-used pane would destroy work.
+    in place after the failed restore. Death needs ``process-info`` to answer with the
+    ``pane_not_found`` error envelope: it is the only code that names a missing process,
+    and an envelope with any other code proves Herdr answered, not that the process is
+    gone. A restore error whose ``process-info`` failed WITHOUT an envelope (a timeout, an
+    invoke failure) is refused outright (exit 69): behind that timeout the pane may be
+    live. Any other failure is NOT evidence: failing closed only costs a refused
+    replacement, while closing a live or human-used pane would destroy work. The restore
+    error still matters: it is what lets a ``pane_not_found`` count on the run that just
+    started the server, and what turns an unenveloped failure into a refusal.
 
     When this run just started the Herdr server, the session may still be restoring: only a
     restore error confirmed by the silent process counts, and a bare ``pane_not_found`` is
@@ -340,9 +351,7 @@ def _dead_pane_reason(
             if server_just_started and not pane.restore_error:
                 return None
             return "pane process-info reports pane_not_found"
-        if pane.restore_error:
-            if code is not None:
-                return "pane list reports a restore error and process-info does not answer"
+        if pane.restore_error and code is None:
             # A restore error plus a failure that never became a Herdr error envelope (a
             # control-call timeout, an invoke failure) proves nothing either way: the pane
             # may have been restarted in place and be live behind the timeout. Refuse
@@ -351,6 +360,8 @@ def _dead_pane_reason(
                 f"pane {quote(pane.pane_id)} carries a restore error, but process-info "
                 f"failed without a Herdr error envelope ({exc}); refusing to judge it"
             ) from exc
+        # Any other envelope code proves Herdr answered, not that the process is gone:
+        # only pane_not_found names a missing process, so nothing else counts as death.
         return None
     return None
 
@@ -416,6 +427,13 @@ def _replace_dead_pane(
             raise HerdrUnavailable(
                 f"tab {quote(tab_id)} held one pane when surveyed but holds {len(siblings)} "
                 "now; refusing to close it with a live sibling inside"
+            )
+        if pane.restore_error and not current.restore_error:
+            # The verdict leaned on the surveyed listing's restore error; if Herdr has
+            # since cleared it (a restart in place), that evidence is gone.
+            raise HerdrUnavailable(
+                f"pane {quote(pane.pane_id)} no longer carries its restore error; "
+                "refusing to replace it on stale evidence"
             )
         try:
             client.close_tab(tab_id)

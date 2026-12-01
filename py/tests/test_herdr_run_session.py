@@ -738,6 +738,64 @@ def test_same_label_dead_pane_in_another_workspace_is_untouched(tmp_path: object
     assert other_tab in fake.workspaces[other_id].tabs
 
 
+def test_restore_error_cleared_before_the_close_refuses(tmp_path: object) -> None:
+    """A restart in place clears the restore error: stale survey evidence must not close."""
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+    fake.dead_panes.add(first.pane_id)
+    fake.clear_restore_on_next_list = first.pane_id
+
+    with pytest.raises(HerdrUnavailable) as caught:
+        resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert caught.value.exit_code == 69
+    assert "no longer carries its restore error" in str(caught.value)
+    assert fake.closed_tabs == []
+
+
+def test_restore_error_plus_other_envelope_code_is_not_dead(tmp_path: object) -> None:
+    """An envelope proves Herdr answered, not that the process is gone."""
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+    fake.lookalike_panes.add(first.pane_id)
+
+    second = resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert second.pane_id == first.pane_id
+    assert fake.closed_tabs == []
+
+
+def test_non_json_preview_is_never_a_death_verdict() -> None:
+    """The exit-0 non-JSON preview is stdout content, never an error envelope."""
+    from herdr_run.session import _error_code, _is_pane_not_found
+    from herdr_run.textfmt import quote
+
+    preview = '{"error":{"code":"pane_not_found"}} trailing words'
+    text = f"pane process-info w1:p1: herdr returned non-JSON output: {quote(preview)}"
+    assert _error_code(text) is None
+    assert not _is_pane_not_found(text)
+
+
+def test_quoted_envelope_drives_a_full_replacement(tmp_path: object) -> None:
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=False)
+    fake.quote_dead_errors = True
+
+    second = resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert second.pane_id != first.pane_id
+    assert fake.closed_tabs == [first.tab_id]
+
+
 def test_failed_close_reports_plainly_and_leaves_state_as_is(tmp_path: object) -> None:
     root = str(tmp_path)
     fake = FakeHerdrClient()

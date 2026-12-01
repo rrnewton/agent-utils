@@ -391,7 +391,18 @@ fn decode_quoted(text: &str) -> String {
 /// timeout that never reached Herdr) yields `None`, and `None` is not evidence of
 /// anything. The text is tried as-is and with `display()` quoting undone.
 pub(crate) fn error_code(error_text: &str) -> Option<String> {
-    for candidate in [error_text.to_owned(), decode_quoted(error_text)] {
+    if error_text.contains("herdr returned non-JSON output:") {
+        // That message reports a call that SUCCEEDED (exit 0) with unparseable stdout; the
+        // quoted preview is stdout content, never a Herdr error envelope, however much it
+        // looks like one.
+        return None;
+    }
+    let mut candidates = vec![error_text.to_owned()];
+    if error_text.contains("\"{") || error_text.contains("\"\\{") {
+        // Only a display()-quoted detail (wrapped in "...") is ever decoded.
+        candidates.push(decode_quoted(error_text));
+    }
+    for candidate in candidates {
         let Some(start) = candidate.find('{') else {
             continue;
         };
@@ -418,13 +429,15 @@ pub(crate) fn error_code(error_text: &str) -> Option<String> {
 /// A pane left behind by a failed Herdr restore is still listed, but it has no process.
 /// `process-info` is always asked (one call): a pane whose process answers is alive, even
 /// when the listing still carries a restore error -- a person may have restarted the pane
-/// in place after the failed restore. Death needs `process-info` to answer with a Herdr
-/// error envelope (never a timeout or an invoke failure), plus one of: the envelope's
-/// code is `pane_not_found`, or the listing carries a non-empty `restore_error`. A
-/// restore error whose `process-info` failed WITHOUT an envelope is refused outright
-/// (exit 69): behind that timeout the pane may be live. Any other failure, without a
-/// restore error, is NOT evidence: failing closed only costs a refused replacement,
-/// while closing a live or human-used pane would destroy work.
+/// in place after the failed restore. Death needs `process-info` to answer with the
+/// `pane_not_found` error envelope: it is the only code that names a missing process,
+/// and an envelope with any other code proves Herdr answered, not that the process is
+/// gone. A restore error whose `process-info` failed WITHOUT an envelope (a timeout, an
+/// invoke failure) is refused outright (exit 69): behind that timeout the pane may be
+/// live. Any other failure is NOT evidence: failing closed only costs a refused
+/// replacement, while closing a live or human-used pane would destroy work. The restore
+/// error still matters: it is what lets a `pane_not_found` count on the run that just
+/// started the server, and what turns an unenveloped failure into a refusal.
 ///
 /// When this run just started the Herdr server, the session may still be restoring: only
 /// a restore error confirmed by the silent process counts, and a bare `pane_not_found`
@@ -448,17 +461,15 @@ fn dead_pane_reason<A: HerdrApi + ?Sized>(
                 }
                 return Ok(Some("pane process-info reports pane_not_found"));
             }
-            if restore_error.is_some() {
-                if code.is_some() {
-                    return Ok(Some(
-                        "pane list reports a restore error and process-info does not answer",
-                    ));
-                }
+            if restore_error.is_some() && code.is_none() {
                 return Err(HerdrRunError::unavailable(format!(
                     "pane {} carries a restore error, but process-info failed without a Herdr error envelope ({error}); refusing to judge it",
                     quote(&pane.pane_id)
                 )));
             }
+            // Any other envelope code proves Herdr answered, not that the process is
+            // gone: only pane_not_found names a missing process, so nothing else counts
+            // as death.
             Ok(None)
         }
     }
@@ -534,6 +545,22 @@ fn replace_dead_pane<A: HerdrApi + ?Sized>(
         return Err(HerdrRunError::unavailable(format!(
             "tab {} held one pane when surveyed but holds {siblings} now; refusing to close it with a live sibling inside",
             quote(tab_id)
+        )));
+    }
+    if pane
+        .restore_error
+        .as_deref()
+        .is_some_and(|text| !text.is_empty())
+        && !current
+            .restore_error
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+    {
+        // The verdict leaned on the surveyed listing's restore error; if Herdr has since
+        // cleared it (a restart in place), that evidence is gone.
+        return Err(HerdrRunError::unavailable(format!(
+            "pane {} no longer carries its restore error; refusing to replace it on stale evidence",
+            quote(&pane.pane_id)
         )));
     }
     client.close_tab(tab_id).map_err(|error| {
@@ -872,6 +899,8 @@ mod tests {
         lookalike: std::collections::HashSet<String>,
         split_on_next_list: Option<String>,
         fail_create_tab: bool,
+        clear_restore_on_next_list: Option<String>,
+        quote_dead_errors: bool,
     }
 
     impl Default for FakeHerdr {
@@ -897,6 +926,8 @@ mod tests {
                     lookalike: std::collections::HashSet::new(),
                     split_on_next_list: None,
                     fail_create_tab: false,
+                    clear_restore_on_next_list: None,
+                    quote_dead_errors: false,
                 })),
                 create_gate: None,
             }
@@ -1020,6 +1051,9 @@ mod tests {
                     pane
                 })
                 .collect::<Vec<_>>();
+            if let Some(pane_id) = state.clear_restore_on_next_list.take() {
+                state.restore_failed.remove(&pane_id);
+            }
             if let Some(tab_id) = state.split_on_next_list.take() {
                 let workspace_id = listed
                     .first()
@@ -1086,8 +1120,16 @@ mod tests {
                     .get(pane_id)
                     .is_some_and(|allowed| probes > *allowed);
                 if !revive {
+                    let detail = format!(
+                        "{{\"error\":{{\"code\":\"pane_not_found\",\"message\":\"no live process for pane {pane_id}; café (deleted)\"}}}}"
+                    );
+                    let detail = if state.quote_dead_errors {
+                        crate::textfmt::display(&detail)
+                    } else {
+                        detail
+                    };
                     return Err(HerdrRunError::unavailable(format!(
-                        "pane process-info {pane_id}: {{\"error\":{{\"code\":\"pane_not_found\",\"message\":\"no live process for pane {pane_id}\"}}}}"
+                        "pane process-info {pane_id}: {detail}"
                     )));
                 }
                 state.dead.remove(pane_id);
@@ -1974,6 +2016,79 @@ mod tests {
             "{error}"
         );
         assert!(fake.closed_tabs().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_error_cleared_before_the_close_refuses() {
+        let root = temporary_root("dead-stale");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583stale-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, true);
+        fake.state
+            .lock()
+            .expect("state")
+            .dead
+            .insert(first.pane_id.clone());
+        fake.state.lock().expect("state").clear_restore_on_next_list = Some(first.pane_id.clone());
+
+        let error = resolve_target(&fake, &config, "agent", false).expect_err("stale must refuse");
+
+        assert_eq!(error.exit_code(), 69, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("no longer carries its restore error"),
+            "{error}"
+        );
+        assert!(fake.closed_tabs().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_error_plus_other_envelope_code_is_not_dead() {
+        let root = temporary_root("dead-othercode");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583othercode-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, true);
+        fake.state
+            .lock()
+            .expect("state")
+            .lookalike
+            .insert(first.pane_id.clone());
+
+        let second = resolve_target(&fake, &config, "agent", false).unwrap();
+
+        assert_eq!(second.pane_id, first.pane_id);
+        assert!(fake.closed_tabs().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_json_preview_is_never_a_death_verdict() {
+        let preview = "{\"error\":{\"code\":\"pane_not_found\"}} trailing words";
+        let text = format!(
+            "pane process-info w1:p1: herdr returned non-JSON output: {}",
+            crate::textfmt::quote(preview)
+        );
+        assert_eq!(error_code(&text), None);
+    }
+
+    #[test]
+    fn quoted_envelope_drives_a_full_replacement() {
+        let root = temporary_root("dead-quoted");
+        let config = config(&root);
+        let fake = FakeHerdr::with_nonce("2583quoted-");
+        let first = resolve_target(&fake, &config, "agent", true).unwrap();
+        fake.kill(&first.pane_id, false);
+        fake.state.lock().expect("state").quote_dead_errors = true;
+
+        let second = resolve_target(&fake, &config, "agent", false).unwrap();
+
+        assert_ne!(second.pane_id, first.pane_id);
+        assert_eq!(fake.closed_tabs(), vec![first.tab_id.clone()]);
         fs::remove_dir_all(root).unwrap();
     }
 
