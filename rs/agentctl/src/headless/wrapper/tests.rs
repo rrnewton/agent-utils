@@ -211,15 +211,10 @@ def turn(first):
         # interrupt or mid-turn input a test drives, never by itself under load.
         deadline = time.time() + 120
         interrupted = False
-        idle_polls = 0
         while time.time() < deadline:
             try:
                 message = inputs.get(timeout=0.05)
             except queue.Empty:
-                if mode == "manystream" and len(batch) > 1:
-                    idle_polls += 1
-                    if idle_polls > 12:
-                        break
                 continue
             if message is None:
                 break
@@ -236,7 +231,7 @@ def turn(first):
             life(message["uuid"], "started")
             record(message["uuid"])
             batch.append(message)
-            if mode == "manystream":
+            if mode == "manystream" and "ENDTURN" not in message["message"]["content"]:
                 continue
             break
         if interrupted:
@@ -839,7 +834,13 @@ fn an_owner_urgent_goes_before_the_aged_normal() {
     // normal does not take the harness first.
     let fixture = Fixture::new("owner-first", "defermid");
     let handle = fixture.start();
-    fixture.enqueue("start1", "SLOW start", json!({}));
+    // An urgent starter: its boundary already counts as urgent-only while
+    // the normal waits, so the aged path is due one turn sooner.
+    fixture.enqueue(
+        "start1",
+        "SLOW start",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
     fixture.wait("starter started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
@@ -856,14 +857,6 @@ fn an_owner_urgent_goes_before_the_aged_normal() {
     );
     fixture.wait("u1 started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "u1")
-    });
-    fixture.enqueue(
-        "u2",
-        "SLOW urgent two",
-        json!({"priority": "urgent", "deliver": "now"}),
-    );
-    fixture.wait("u2 started", || {
-        fixture.has_event("input.started", |data| data["queue_id"] == "u2")
     });
     fixture.wait("both queued", || {
         fixture.has_event("input.queued", |data| data["queue_id"] == "own1")
@@ -948,6 +941,14 @@ fn an_urgent_stream_inside_one_turn_releases_the_normal() {
                 .iter()
                 .filter(|event| event.kind == "turn.completed")
                 .all(|event| event.seq > started.seq)
+    });
+    fixture.enqueue(
+        "end1",
+        "ENDTURN urgent",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("n1 processed", || {
+        fixture.state("n1") == Some(queue::MessageState::Processed)
     });
     fixture.stop(handle);
 }
