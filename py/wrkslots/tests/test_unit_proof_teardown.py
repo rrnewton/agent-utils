@@ -4062,6 +4062,109 @@ def test_exact_retirement_touches_only_the_named_checkouts_registration(tmp_path
     assert not list((repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR).iterdir())
 
 
+def _swap_before_retire_rename(monkeypatch: pytest.MonkeyPatch, change: object) -> None:
+    """Run ``change()`` once, right before the retirement's rename by name."""
+
+    real = wrkslots._renameat_noreplace
+    done: list[bool] = []
+
+    def renameat(src_fd: int, src_name: str, dst_fd: int, dst_name: str, label: str) -> None:
+        if label.startswith("retire registration") and not done:
+            done.append(True)
+            cast("types.FunctionType", change)()
+        real(src_fd, src_name, dst_fd, dst_name, label)
+
+    monkeypatch.setattr(wrkslots, "_renameat_noreplace", renameat)
+
+
+def test_exact_retirement_never_removes_a_directory_that_took_the_inspected_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 round-3 review SHOULD2. Between the inspection and the rename by name, this
+    checkout's admin directory goes and a DIFFERENT checkout's registration takes its name
+    (a concurrent `git worktree add` reusing it). The moved entry is not the directory that
+    was inspected, so it is put back and kept: the other checkout's registration survives
+    (on 76e7d2d3 it was moved out and deleted)."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    other = tmp_path / "slot2" / "product"
+    _add_registration(repository, target, "b1")
+    _add_registration(repository, other, "b2")
+    admin = repository / ".git" / "worktrees"
+    by_path = {(entry / "gitdir").read_text().strip(): entry.name for entry in admin.iterdir()}
+    mine, theirs = by_path[str(target / ".git")], by_path[str(other / ".git")]
+    aside = tmp_path / "mine-went-away"
+
+    def reuse_name() -> None:
+        (admin / mine).rename(aside)
+        (admin / theirs).rename(admin / mine)
+
+    _swap_before_retire_rename(monkeypatch, reuse_name)
+    rows = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    assert [(path, result) for _repo, path, result in rows] == [
+        (target, "kept: the entry moved was not the directory inspected (its name was reused)")
+    ]
+    assert (admin / mine / "gitdir").read_text().strip() == str(other / ".git")  # put back, intact
+    assert not list((repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR).iterdir())
+
+
+def test_exact_retirement_keeps_a_registration_locked_while_it_was_being_retired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 round-3 review SHOULD2: a lock taken on the inspected directory after it was
+    read and before the move is read again from the moved directory: it is put back and
+    kept locked (on 76e7d2d3 it was deleted with its lock)."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    (entry,) = list((repository / ".git" / "worktrees").iterdir())
+    _swap_before_retire_rename(monkeypatch, lambda: (entry / "locked").write_text("operator\n"))
+    rows = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    assert [(path, result) for _repo, path, result in rows] == [(target, "kept-locked")]
+    assert (entry / "locked").read_text() == "operator\n"
+    assert f"worktree {target}\n" in _listed(repository)
+
+
+@pytest.mark.parametrize("where", ("retired-mkdir", "locked-lstat", "worktrees-lstat"))
+def test_exact_retirement_names_an_os_error_and_keeps_the_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], where: str
+) -> None:
+    """#2392 round-3 review SHOULD3: after a proven delete an OS error in the retirement
+    (the retired directory cannot be made, e.g. a full disk; a lstat failing with anything
+    but ENOENT) keeps the registration and is named; on 76e7d2d3 it escaped as a raw
+    OSError, which recover then hit on every retry."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    real_mkdir, real_lstat = os.mkdir, os.lstat
+
+    def mkdir(path: object, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        if where == "retired-mkdir" and path == wrkslots.RETIRED_REGISTRATIONS_DIR:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        real_mkdir(path, mode, dir_fd=dir_fd)  # type: ignore[arg-type]
+
+    def lstat(path: object, *, dir_fd: int | None = None) -> os.stat_result:
+        if dir_fd is not None and (where, path) in (("locked-lstat", "locked"), ("worktrees-lstat", "worktrees")):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(path, dir_fd=dir_fd)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    monkeypatch.setattr(os, "lstat", lstat)
+    rows = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    err = capsys.readouterr().err
+    monkeypatch.undo()
+    if where == "worktrees-lstat":
+        assert rows == [] and "registration-pending:" in err and "Input/output error" in err, err
+    else:
+        expected = "No space left on device" if where == "retired-mkdir" else "Input/output error"
+        ((_repo, path, result),) = rows
+        assert path == target and result.startswith("kept: ") and expected in result, result
+    assert f"worktree {target}\n" in _listed(repository)
+
+
 def test_exact_retirement_never_follows_a_symlink_or_crosses_into_another_mount(tmp_path: Path) -> None:
     """The administrative directory is opened by descriptor, never through a symlink: a
     worktrees/<id> that is a symlink to elsewhere is not read and not removed."""

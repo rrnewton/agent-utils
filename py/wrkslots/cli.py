@@ -72624,15 +72624,28 @@ def _empty_tree_fd(directory_fd: int, here: Path, base: tuple[int, int]) -> None
             os.unlink(name, dir_fd=directory_fd)
 
 
-def _remove_tree_at(parent_fd: int, name: str, base: tuple[int, int], shown: Path) -> None:
+def _remove_tree_at(
+    parent_fd: int,
+    name: str,
+    base: tuple[int, int],
+    shown: Path,
+    *,
+    expect: tuple[int, int] | None = None,
+) -> None:
     """Delete ``name`` beneath ``parent_fd`` and everything under it, on one mount (#2392).
 
     The emptied root is removed by ``unlinkat(AT_REMOVEDIR)`` relative to
-    ``parent_fd``, which can only ever remove an empty directory.
+    ``parent_fd``, which can only ever remove an empty directory. With
+    ``expect`` (``(st_dev, st_ino)``) the opened root must be exactly that
+    directory, or nothing is deleted.
     """
 
     root_fd = _open_dir_on_mount(parent_fd, name, base, shown)
     try:
+        if expect is not None:
+            found = os.fstat(root_fd)
+            if (found.st_dev, found.st_ino) != expect:
+                raise Refusal(f"{shown} is no longer the directory that was checked; nothing deleted")
         _empty_tree_fd(root_fd, shown, base)
     finally:
         os.close(root_fd)
@@ -72663,6 +72676,10 @@ def _renameat_noreplace(src_fd: int, src_name: str, dst_fd: int, dst_name: str, 
 #: (a crash between the move and the delete) is finished by the next
 #: retirement in that repository when its checkout path is still missing.
 RETIRED_REGISTRATIONS_DIR = "wrkslots-retired-worktrees"
+#: A moved directory that turned out not to be retirable and could not be put
+#: back (its name was taken again) is parked under this suffix; the leftover
+#: pass reports it and never deletes it (#2392 round-3 review SHOULD2).
+RETIRED_KEPT_SUFFIX = ".kept"
 _GITDIR_FILE_LIMIT = 64 * 1024
 
 
@@ -72730,7 +72747,8 @@ def _retire_exact_registrations(
             continue
         try:
             common_fd = os.open(common, _ONE_MOUNT_DIR_FLAGS)
-        except OSError:
+        except OSError as exc:
+            print(f"wrkslots: registration-pending: {repository} (kept: cannot open {common}: {exc})", file=sys.stderr)
             continue
         try:
             base = _mount_base(common_fd, common)
@@ -72744,8 +72762,11 @@ def _retire_exact_registrations(
                 rows.extend(_retire_exact_in(common_fd, admin_root_fd, base, common, repository, targets))
             finally:
                 os.close(admin_root_fd)
-        except Refusal as exc:
-            print(f"wrkslots: registration-pending: {repository} ({exc})", file=sys.stderr)
+        except (Refusal, OSError) as exc:
+            # #2392 round-3 review SHOULD3: after a proven delete an OS error
+            # (a lstat other than ENOENT, a full disk) keeps the registration
+            # and is named; it never escapes as a raw OSError.
+            print(f"wrkslots: registration-pending: {repository} (kept: {exc})", file=sys.stderr)
         finally:
             os.close(common_fd)
     return rows
@@ -72759,6 +72780,19 @@ def _retire_exact_in(
     repository: Path,
     targets: set[str],
 ) -> list[tuple[Path, Path, str]]:
+    """Retire, in one ``<common>/worktrees``, each admin directory naming a target.
+
+    The directory inspected stays OPEN through the move (#2392 round-3
+    review SHOULD2): after the ``renameat2(RENAME_NOREPLACE)`` by name, the
+    moved entry must be that very directory (``st_dev``/``st_ino``), and its
+    ``gitdir`` and ``locked`` are read again from it; a different directory
+    (the name reused by a concurrent ``git worktree add``), a lock taken in
+    the window, a ``gitdir`` that no longer names a target, or a checkout
+    path that came back, moves it back and keeps it. The delete then opens
+    the moved name and refuses unless it is still that directory. Any OS
+    error keeps the registration and is named (SHOULD3).
+    """
+
     rows: list[tuple[Path, Path, str]] = []
     with os.scandir(admin_root_fd) as listing:
         names = sorted(entry.name for entry in listing if entry.is_dir(follow_symlinks=False))
@@ -72769,39 +72803,87 @@ def _retire_exact_in(
         except Refusal:
             continue
         try:
-            registered = _registered_checkout(admin_fd, admin)
+            try:
+                registered = _registered_checkout(admin_fd, admin)
+            except OSError:
+                continue  # unreadable gitdir: not provably ours, never touched
             if registered is None or not (_path_forms(registered) & targets):
                 continue  # another path: never touched
             try:
-                os.lstat("locked", dir_fd=admin_fd)
-                rows.append((repository, registered, "kept-locked"))
-                continue
-            except FileNotFoundError:
-                pass
+                rows.append((repository, registered, _retire_one(
+                    common_fd, admin_root_fd, admin_fd, name, base, common, registered, targets
+                )))
+            except (Refusal, OSError) as exc:
+                rows.append((repository, registered, f"kept: {exc}"))
         finally:
             os.close(admin_fd)
-        if os.path.lexists(registered):
-            rows.append((repository, registered, "kept-path-exists"))
-            continue
-        try:
-            os.mkdir(RETIRED_REGISTRATIONS_DIR, 0o700, dir_fd=common_fd)
-        except FileExistsError:
-            pass
-        retired_fd = _open_dir_on_mount(common_fd, RETIRED_REGISTRATIONS_DIR, base, common / RETIRED_REGISTRATIONS_DIR)
-        try:
-            moved = f"{name}.{secrets.token_hex(8)}"
-            _renameat_noreplace(admin_root_fd, name, retired_fd, moved, f"retire registration {admin}")
-            if os.path.lexists(registered):
-                _renameat_noreplace(retired_fd, moved, admin_root_fd, name, f"put back registration {admin}")
-                rows.append((repository, registered, "kept-path-exists"))
-                continue
-            _remove_tree_at(retired_fd, moved, base, common / RETIRED_REGISTRATIONS_DIR / moved)
-            rows.append((repository, registered, "removed"))
-        except (Refusal, OSError) as exc:
-            rows.append((repository, registered, f"kept: {exc}"))
-        finally:
-            os.close(retired_fd)
     return rows
+
+
+def _admin_locked(admin_fd: int) -> bool:
+    try:
+        os.lstat("locked", dir_fd=admin_fd)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _retire_one(
+    common_fd: int,
+    admin_root_fd: int,
+    admin_fd: int,
+    name: str,
+    base: tuple[int, int],
+    common: Path,
+    registered: Path,
+    targets: set[str],
+) -> str:
+    """Move one inspected admin directory out and delete it; the row's outcome."""
+
+    admin = common / "worktrees" / name
+    if _admin_locked(admin_fd):
+        return "kept-locked"
+    if os.path.lexists(registered):
+        return "kept-path-exists"
+    inspected = os.fstat(admin_fd)
+    identity = (inspected.st_dev, inspected.st_ino)
+    try:
+        os.mkdir(RETIRED_REGISTRATIONS_DIR, 0o700, dir_fd=common_fd)
+    except FileExistsError:
+        pass
+    retired_dir = common / RETIRED_REGISTRATIONS_DIR
+    retired_fd = _open_dir_on_mount(common_fd, RETIRED_REGISTRATIONS_DIR, base, retired_dir)
+    try:
+        moved = f"{name}.{secrets.token_hex(8)}"
+        _renameat_noreplace(admin_root_fd, name, retired_fd, moved, f"retire registration {admin}")
+        found = os.stat(moved, dir_fd=retired_fd, follow_symlinks=False)
+        why: str | None = None
+        if (found.st_dev, found.st_ino) != identity:
+            why = "kept: the entry moved was not the directory inspected (its name was reused)"
+        else:
+            again = _registered_checkout(admin_fd, admin)
+            if again is None or not (_path_forms(again) & targets):
+                why = "kept: its gitdir changed while it was retired"
+            elif _admin_locked(admin_fd):
+                why = "kept-locked"
+            elif os.path.lexists(registered):
+                why = "kept-path-exists"
+        if why is not None:
+            try:
+                _renameat_noreplace(retired_fd, moved, admin_root_fd, name, f"put back registration {admin}")
+            except Refusal as exc:
+                # Its name was taken again: park it under a name the leftover
+                # pass never deletes (``.kept``) and say where it is.
+                _renameat_noreplace(
+                    retired_fd, moved, retired_fd, f"{moved}{RETIRED_KEPT_SUFFIX}",
+                    f"park registration {admin}",
+                )
+                return f"{why}; {exc}; left at {retired_dir / (moved + RETIRED_KEPT_SUFFIX)}"
+            return why
+        _remove_tree_at(retired_fd, moved, base, retired_dir / moved, expect=identity)
+        return "removed"
+    finally:
+        os.close(retired_fd)
 
 
 def _finish_retired_leftovers(
@@ -72824,17 +72906,25 @@ def _finish_retired_leftovers(
             names = sorted(entry.name for entry in listing if entry.is_dir(follow_symlinks=False))
         for moved in names:
             shown = common / RETIRED_REGISTRATIONS_DIR / moved
+            if moved.endswith(RETIRED_KEPT_SUFFIX):
+                print(
+                    f"wrkslots: registration-pending: {repository} {shown} (parked: not "
+                    "provably this removal's registration; never deleted by wrkslots)",
+                    file=sys.stderr,
+                )
+                continue
             try:
                 moved_fd = _open_dir_on_mount(retired_fd, moved, base, shown)
             except Refusal:
                 continue
             try:
                 registered = _registered_checkout(moved_fd, shown)
+                held = os.fstat(moved_fd)
             finally:
                 os.close(moved_fd)
             try:
                 if registered is not None and not os.path.lexists(registered):
-                    _remove_tree_at(retired_fd, moved, base, shown)
+                    _remove_tree_at(retired_fd, moved, base, shown, expect=(held.st_dev, held.st_ino))
                     continue
                 original = moved.rsplit(".", 1)[0]
                 _renameat_noreplace(retired_fd, moved, admin_root_fd, original, f"put back registration {shown}")
