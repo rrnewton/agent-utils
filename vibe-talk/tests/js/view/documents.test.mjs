@@ -1977,7 +1977,8 @@ test("documents reader: a proxy's non-JSON 502 says the front end answered, name
     assert.deepEqual(statuses, [], "an inline failure was repeated on the status line (its toast covered the reader's controls)");
     assert.match(reason, /from github\.com/, "the reason does not name the document's host");
     assert.match(reason, /HTTP 502/, "the reason does not name the status");
-    assert.match(reason, /proxy or tunnel in front of vibe-talk/, "the reason does not say the front end answered");
+    assert.match(reason, /no answer from vibe-talk in time/, "the reason does not say vibe-talk never answered");
+    assert.match(reason, /proxy or tunnel in front of it gave up/, "the reason does not say the front end gave up");
     assert.match(reason, /not vibe-talk's answer/);
     assert.equal(box.getAttribute("data-source"), "front-end");
     assert.equal(box.getAttribute("role"), "alert");
@@ -1994,7 +1995,7 @@ test("documents reader: a proxy's non-JSON 502 says the front end answered, name
 test("documents reader: vibe-talk's own JSON 504 keeps its cause and says it is vibe-talk's (#2241)", async () => {
   const savedDocument = globalThis.document;
   try {
-    const detail = "GitHub (raw.githubusercontent.com) did not answer within 45 s, so vibe-talk stopped waiting; try again later";
+    const detail = "GitHub (raw.githubusercontent.com) did not answer within 15 s, so vibe-talk stopped waiting; try again later";
     const row = JSON.stringify({ document: { title: "stalled.md", url: DOC_URL_2241 }, content: null, outline: [] });
     const { api } = realApi((method) => (method === "POST"
       ? { status: 504, text: JSON.stringify({ error: "document_fetch_timeout", detail }) }

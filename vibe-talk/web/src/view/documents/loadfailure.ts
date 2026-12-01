@@ -115,9 +115,9 @@ export function documentLoadFailure(error: unknown, url?: unknown): DocumentLoad
     source = "network";
   } else if (frontStatus !== null) {
     const page = record.code === "error" ? "its own answer" : "its own error page";
-    reason = `Could not load this document${host === null ? "" : ` from ${host}`}: the proxy or tunnel ` +
-      `in front of vibe-talk answered HTTP ${frontStatus} with ${page}, not vibe-talk's answer. ` +
-      "vibe-talk may have been too slow fetching it, or may not be running. Try again.";
+    reason = `Could not load this document${host === null ? "" : ` from ${host}`}: no answer from vibe-talk ` +
+      `in time; the proxy or tunnel in front of it gave up and answered HTTP ${frontStatus} with ${page}, ` +
+      "not vibe-talk's answer. vibe-talk may not be running, or its fetch of this document may have stalled. Try again.";
     source = "front-end";
   } else if (detail !== "") {
     // vibe-talk's own cause, saying it is vibe-talk's (`#2241`); a cause

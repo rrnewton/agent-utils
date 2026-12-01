@@ -1214,6 +1214,69 @@ async fn a_stalled_upstream_answers_json_504_through_the_real_router() {
     );
 }
 
+/// `#2634 vibe-talk-docs-github-fetch-502`: the shipped deadline must sit
+/// inside the window a front proxy or tunnel allows (at most 20 s), or the
+/// front end answers its own 502 before vibe-talk's own error can arrive.
+#[test]
+fn the_default_fetch_deadline_is_inside_the_front_end_window() {
+    assert!(
+        vibe_talk::documents::FETCH_DEADLINE <= std::time::Duration::from_secs(20),
+        "FETCH_DEADLINE {:?} is outside the front-end window",
+        vibe_talk::documents::FETCH_DEADLINE
+    );
+}
+
+/// A port nothing listens on: bind, take the number, let it go.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    port
+}
+
+/// `#2634`: a direct fetch that cannot connect, with no proxy configured
+/// anywhere, says so — that is the deployment whose only egress is a forward
+/// proxy it never told vibe-talk about.
+#[tokio::test]
+async fn a_refused_direct_fetch_says_no_proxy_is_configured() {
+    let base = format!("http://127.0.0.1:{}", closed_port());
+    let fetcher =
+        GithubFetcher::new(TokenSource::None, Some(base.clone()), None).with_api_base(base);
+    let error = fetcher
+        .fetch(&old_entry("main"))
+        .await
+        .expect_err("a refused connect must fail");
+    let FetchError::Failed(detail) = error else {
+        panic!("wrong failure: {error}");
+    };
+    assert!(
+        detail.contains("No proxy is configured"),
+        "the cause does not name the missing proxy: {detail}"
+    );
+}
+
+/// `#2634`: with a proxy configured, a fetch that cannot get through it says
+/// GitHub is unreachable through that proxy — a different cause, and a
+/// different fix, from having no proxy at all.
+#[tokio::test]
+async fn a_refused_proxy_says_github_is_unreachable_through_it() {
+    let base = format!("http://127.0.0.1:{}", closed_port());
+    let proxy = format!("http://127.0.0.1:{}", closed_port());
+    let fetcher =
+        GithubFetcher::new(TokenSource::None, Some(base.clone()), Some(proxy)).with_api_base(base);
+    let error = fetcher
+        .fetch(&old_entry("main"))
+        .await
+        .expect_err("a refused proxy must fail");
+    let FetchError::Failed(detail) = error else {
+        panic!("wrong failure: {error}");
+    };
+    assert!(
+        detail.contains("through the configured proxy"),
+        "the cause does not name the proxy route: {detail}"
+    );
+}
+
 /// A fetcher that panics, standing in for any handler bug on the fetch path.
 struct PanickingFetcher;
 

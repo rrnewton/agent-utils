@@ -244,8 +244,11 @@ pub struct DocumentsConfig {
     /// Raw-content base for GitHub fetches (a fake in tests).
     pub github_raw_base: Option<String>,
     /// HTTPS proxy for the documents fetcher only (e.g. `http://fwdproxy:8080` on a
-    /// host with no direct egress). Absent means direct, as before; no other traffic
-    /// of the server uses it.
+    /// host with no direct egress). From `[documents] https_proxy` when set, else
+    /// the server environment's `HTTPS_PROXY` (then `https_proxy`, `HTTP_PROXY`,
+    /// `http_proxy`); the file setting wins (`#2634`). Absent everywhere means
+    /// direct; no other traffic of the server uses the resolved value beyond
+    /// what the shared client builder already does with the environment.
     pub https_proxy: Option<String>,
     /// URL prefixes under which a paste id names a document.
     pub paste_url_prefixes: Vec<String>,
@@ -2898,9 +2901,32 @@ impl Config {
             summaries,
             replay,
             message_cache,
-            documents: documents_config(file.documents)?,
+            documents: documents_config(file.documents, proxy_from_env(env))?,
         })
     }
+}
+
+/// The proxy the server environment names, in the standard order
+/// (`HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy`), trimmed, or
+/// `None` when it names none. An unusable address names none: the
+/// environment is shared with other tools, and a value they tolerate must
+/// not stop this server starting (`#2634`).
+fn proxy_from_env(env: &BTreeMap<String, String>) -> Option<String> {
+    for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Some(value) = env.get(name) {
+            let value = value.trim().to_owned();
+            if !value.is_empty() && reqwest::Proxy::https(&value).is_ok() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Which proxy the documents fetcher uses: the file setting when it set
+/// one, else the environment's (`#2634`).
+fn choose_documents_proxy(file: Option<String>, env: Option<String>) -> Option<String> {
+    file.or(env)
 }
 
 /// Resolve and check `[documents]`. `#628 documents-index-server`.
@@ -2908,7 +2934,10 @@ impl Config {
 /// # Errors
 ///
 /// [`ConfigError::Invalid`] naming the field to fix.
-fn documents_config(file: FileDocuments) -> Result<DocumentsConfig, ConfigError> {
+fn documents_config(
+    file: FileDocuments,
+    env_proxy: Option<String>,
+) -> Result<DocumentsConfig, ConfigError> {
     let invalid = |field: &str, detail: String| ConfigError::Invalid {
         field: format!("documents.{field}"),
         detail,
@@ -2991,21 +3020,24 @@ fn documents_config(file: FileDocuments) -> Result<DocumentsConfig, ConfigError>
             .github_raw_base
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty()),
-        https_proxy: match file.https_proxy {
-            None => None,
-            Some(v) => {
-                let v = v.trim().to_owned();
-                if v.is_empty() {
-                    None
-                } else if reqwest::Proxy::https(&v).is_err() {
-                    return Err(invalid(
-                        "https_proxy",
-                        format!("{v} is not a usable proxy address"),
-                    ));
-                } else {
-                    Some(v)
+        https_proxy: {
+            let from_file = match file.https_proxy {
+                None => None,
+                Some(v) => {
+                    let v = v.trim().to_owned();
+                    if v.is_empty() {
+                        None
+                    } else if reqwest::Proxy::https(&v).is_err() {
+                        return Err(invalid(
+                            "https_proxy",
+                            format!("{v} is not a usable proxy address"),
+                        ));
+                    } else {
+                        Some(v)
+                    }
                 }
-            }
+            };
+            choose_documents_proxy(from_file, env_proxy)
         },
         paste_url_prefixes: file.paste_url_prefixes,
         paste_command: file.paste_command,
@@ -5479,6 +5511,29 @@ provider = "slack"
             error.to_string().contains("github_token_command"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn documents_proxy_comes_from_the_environment_and_the_file_wins() {
+        // `#2634`: no file setting: the environment's proxy is used.
+        let cfg = Config::from_toml_and_env(FULL, &env(&[("HTTPS_PROXY", "http://envproxy:8080")]))
+            .expect("valid");
+        assert_eq!(
+            cfg.documents.https_proxy.as_deref(),
+            Some("http://envproxy:8080")
+        );
+        // The file setting wins over the environment.
+        let text = format!("{FULL}\n[documents]\nhttps_proxy = \"http://fwdproxy:8080\"\n");
+        let cfg =
+            Config::from_toml_and_env(&text, &env(&[("HTTPS_PROXY", "http://envproxy:8080")]))
+                .expect("valid");
+        assert_eq!(
+            cfg.documents.https_proxy.as_deref(),
+            Some("http://fwdproxy:8080")
+        );
+        // No proxy anywhere: none.
+        let cfg = Config::from_toml_and_env(FULL, &env(&[])).expect("valid");
+        assert_eq!(cfg.documents.https_proxy, None);
     }
 
     #[test]

@@ -551,6 +551,8 @@ enabled = true
 # github_token_helper_denylist = ["/placeholder/bin/gh-wrapper"]
 # github_raw_base = "https://raw.githubusercontent.com"
 # HTTPS proxy for the documents fetcher only, on hosts with no direct egress.
+# When this is unset, the server environment's HTTPS_PROXY (then https_proxy,
+# HTTP_PROXY, http_proxy) is used instead; this setting wins over it.
 # https_proxy = "http://fwdproxy:8080"
 # paste_url_prefixes = ["https://paste.example/"]
 # paste_command = ["paste-cli", "show", "--", "{}"]

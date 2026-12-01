@@ -1020,14 +1020,19 @@ pub enum FetchError {
 
 /// How long one document fetch or freshness check may take before the
 /// server stops waiting and answers `document_fetch_timeout`
-/// (`#2241 vibe-talk-document-load-502-readable`). Under the common
-/// 60-second proxy timeout (and a tunnel's 100 seconds), so the page hears
-/// this server's reason rather than a front end's error page.
-pub const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+/// (`#2241 vibe-talk-document-load-502-readable`, `#2634
+/// vibe-talk-docs-github-fetch-502`). 15 seconds: at most the 20-second
+/// ceiling front proxies and tunnels commonly allow, with time still left
+/// for the front end to carry this server's own answer back, while a normal
+/// GitHub raw fetch (bounded by [`MAX_DOCUMENT_BYTES`]) answers in well
+/// under a second. The 45 seconds this replaced outlasted shorter tunnel
+/// timeouts, so the front end answered its own 502 first.
+pub const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How long the GitHub client may take to open a connection. A host that
-/// never accepts fails by itself, inside [`FETCH_DEADLINE`].
-const GITHUB_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// never accepts fails by itself, inside [`FETCH_DEADLINE`], leaving the
+/// rest of the deadline for the transfer.
+const GITHUB_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A deadline in words: whole seconds, or milliseconds below one.
 fn deadline_words(deadline: std::time::Duration) -> String {
@@ -1845,6 +1850,11 @@ pub struct GithubFetcher {
     token: TokenSource,
     raw_base: String,
     api_base: String,
+    /// The proxy this fetcher was configured with (`[documents] https_proxy`
+    /// or the server environment's proxy, resolved by configuration), for
+    /// naming the route in a failure. Never printed whole: only its
+    /// authority is named, since an address may carry credentials.
+    proxy: Option<String>,
     trees: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<String>)>>,
 }
 
@@ -1858,18 +1868,28 @@ fn is_commit_ref(r#ref: &str) -> bool {
 
 impl GithubFetcher {
     /// A fetcher against `raw_base` (default `https://raw.githubusercontent.com`).
-    /// `https_proxy`, when set, applies to this client only.
+    /// `https_proxy`, when set, applies to this client only. The client is
+    /// built from the shared builder ([`crate::egress::client_builder`]), so
+    /// with no configured proxy the server environment's own proxy handling
+    /// applies as it does for every other outbound client; a configured
+    /// proxy honours the environment's `NO_PROXY` exclusions (`#2634`).
     #[must_use]
     pub fn new(token: TokenSource, raw_base: Option<String>, https_proxy: Option<String>) -> Self {
-        let mut builder = reqwest::Client::builder().connect_timeout(GITHUB_CONNECT_TIMEOUT);
-        if let Some(proxy) = https_proxy.as_deref().filter(|p| !p.trim().is_empty()) {
-            if let Ok(proxy) = reqwest::Proxy::https(proxy) {
-                builder = builder.proxy(proxy);
+        let proxy = https_proxy.filter(|p| !p.trim().is_empty());
+        let mut builder = crate::egress::client_builder().connect_timeout(GITHUB_CONNECT_TIMEOUT);
+        if let Some(address) = proxy.as_deref() {
+            let no_proxy = reqwest::NoProxy::from_env();
+            if let Ok(http) = reqwest::Proxy::http(address) {
+                builder = builder.proxy(http.no_proxy(no_proxy.clone()));
+            }
+            if let Ok(https) = reqwest::Proxy::https(address) {
+                builder = builder.proxy(https.no_proxy(no_proxy));
             }
         }
         Self {
             client: builder.build().unwrap_or_else(|_| reqwest::Client::new()),
             token,
+            proxy,
             raw_base: raw_base
                 .unwrap_or_else(|| "https://raw.githubusercontent.com".to_owned())
                 .trim_end_matches('/')
@@ -1999,6 +2019,30 @@ impl GithubFetcher {
         }
     }
 
+    /// Why `url` could not be reached, naming the route that failed
+    /// (`#2634`): through a configured proxy (GitHub unreachable through
+    /// it), or direct with no proxy configured (the deployment whose host
+    /// needs a forward proxy vibe-talk was never given). The timed-out
+    /// cause is separate: [`FetchError::TimedOut`], raised by the service
+    /// deadline.
+    fn reach_failure(&self, url: &str, error: reqwest::Error) -> FetchError {
+        let host = authority_of(url).unwrap_or_else(|| "github.com".to_owned());
+        if let Some(proxy) = self.proxy.as_deref() {
+            let via = authority_of(proxy).unwrap_or_else(|| "the configured proxy".to_owned());
+            FetchError::Failed(format!(
+                "could not reach GitHub ({host}) through the configured proxy ({via}): \
+                 GitHub is unreachable through that proxy: {error}"
+            ))
+        } else {
+            FetchError::Failed(format!(
+                "could not reach GitHub ({host}): {error}. No proxy is configured: \
+                 if this host can only reach the internet through a forward proxy, \
+                 set HTTPS_PROXY in vibe-talk's environment or https_proxy under \
+                 [documents], then restart vibe-talk"
+            ))
+        }
+    }
+
     /// One GET, with a fresh command token retried once after a 401/403.
     async fn send_get(&self, url: &str) -> Result<reqwest::Response, FetchError> {
         for attempt in 0..2 {
@@ -2010,7 +2054,7 @@ impl GithubFetcher {
             let response = request
                 .send()
                 .await
-                .map_err(|e| FetchError::Failed(format!("could not reach GitHub: {e}")))?;
+                .map_err(|e| self.reach_failure(url, e))?;
             let refused = matches!(response.status().as_u16(), 401 | 403);
             if refused && attempt == 0 && self.token.is_command() {
                 self.token.invalidate();
