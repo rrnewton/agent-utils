@@ -13,8 +13,12 @@ that stands in one old message, clicks the hit, and counts:
   split by kind), rows held before and after, then the same for
   clicking Newest.
 
-Nothing here gates on time: every wait is a condition wait, and the
-printed numbers are counts. Run directly to print the table.
+Nothing here gates on time: every wait is a condition wait, and every
+gated assertion is a count. The walk also prints, report-only, the wall
+time from each action (the search, the jump click, Newest, and a scroll
+back) to the next paint after its result stands; those figures ride on
+host load, are printed beside the run's load1, and are never asserted
+(owner rule 346). Run directly to print the table.
 """
 
 from __future__ import annotations
@@ -117,6 +121,13 @@ def until(page: Page, script: str, why: str,
     check(bool(page.evaluate(script)), why)
 
 
+def painted_at(page: Page) -> float:
+    """The page clock just after the next paint (two frames out). Report-only."""
+    return float(page.evaluate(
+        "() => new Promise((done) => requestAnimationFrame("
+        "() => requestAnimationFrame(() => done(performance.now()))))"))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser-executable", default=os.environ.get("VIBE_TALK_CHROMIUM"))
@@ -170,6 +181,7 @@ def main() -> int:
             page.click("#search-toggle")
             page.wait_for_selector("#search-field", state="visible",
                                    timeout=browser_waits.HANG_BACKSTOP_MS)
+            search_began = float(page.evaluate("() => performance.now()"))
             page.fill("#search-field", TARGET_WORD)
             page.evaluate("""() => { const box = document.getElementById('search-all-channels');
                 box.checked = !box.checked;
@@ -178,7 +190,9 @@ def main() -> int:
             until(page, "() => document.querySelector('#discord-log > li[data-server-hit]') !== null"
                         " || document.querySelector('#search-screen .search-hit-row') !== null",
                   "the far hit never stood in the results", seconds=20)
+            paint_search_ms = painted_at(page) - search_began
             reads_before_jump = len(api.requests)
+            jump_began = float(page.evaluate("() => performance.now()"))
             page.evaluate("""() => {
                 const hit = document.querySelector('#discord-log > li[data-server-hit]')
                     || document.querySelector('#search-screen .search-hit-row');
@@ -192,6 +206,7 @@ def main() -> int:
                 const r = row.getBoundingClientRect(), a = area.getBoundingClientRect();
                 return r.bottom > a.top && r.top < a.bottom;
             }}""", "the jump never landed the far row in view")
+            paint_jump_ms = painted_at(page) - jump_began
             jump_reads = api.requests[reads_before_jump:]
             rows_after_jump = page.evaluate(
                 "() => document.querySelectorAll('#discord-log > li').length")
@@ -203,6 +218,7 @@ def main() -> int:
                            ".classList.contains('search-hidden')",
                   "clearing the search did not unhide the newest row")
             reads_before_newest = len(api.requests)
+            newest_began = float(page.evaluate("() => performance.now()"))
             page.evaluate("""() => { const area = document.getElementById('scroll-area');
                 area.scrollTop = area.scrollHeight; area.dispatchEvent(new Event('scroll', {bubbles: true})); }""")
             until(page, f"""() => {{
@@ -212,9 +228,23 @@ def main() -> int:
                 const r = row.getBoundingClientRect(), a = area.getBoundingClientRect();
                 return r.bottom > a.top && r.top < a.bottom;
             }}""", "Newest never landed the newest row in view")
+            paint_newest_ms = painted_at(page) - newest_began
             newest_reads = api.requests[reads_before_newest:]
             rows_after_newest = page.evaluate(
                 "() => document.querySelectorAll('#discord-log > li').length")
+
+            # Scrollback: to the head, so an older page is asked for and lands.
+            scrollback_began = float(page.evaluate("() => performance.now()"))
+            page.evaluate("""() => { const area = document.getElementById('scroll-area');
+                area.scrollTop = 0; area.dispatchEvent(new Event('scroll', {bubbles: true})); }""")
+            until(page, f"() => document.querySelectorAll('#discord-log > li').length > {rows_after_newest}",
+                  "scrollback never loaded an older page", seconds=30)
+            paint_scrollback_ms = painted_at(page) - scrollback_began
+            rows_after_scrollback = page.evaluate(
+                "() => document.querySelectorAll('#discord-log > li').length")
+            paint_entries = page.evaluate(
+                "() => Object.fromEntries(performance.getEntriesByType('paint')"
+                ".map((entry) => [entry.name, Math.round(entry.startTime)]))")
             check(not errors, f"the page threw: {errors}")
             context.close()
     finally:
@@ -248,6 +278,15 @@ def main() -> int:
         "rows_after_jump": rows_after_jump,
         "newest_reads": len(newest_reads), "newest_read_kinds": kinds(newest_reads),
         "rows_after_newest": rows_after_newest,
+        "rows_after_scrollback": rows_after_scrollback,
+        # Wall times at this run's load1: reported, never asserted (rule 346).
+        "paint_ms_report_only": {
+            "page_paint_entries": paint_entries,
+            "search_far_hit": round(paint_search_ms),
+            "jump": round(paint_jump_ms),
+            "newest": round(paint_newest_ms),
+            "scrollback": round(paint_scrollback_ms),
+        },
     }, indent=1, sort_keys=True))
     return 0
 
