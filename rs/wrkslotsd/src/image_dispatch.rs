@@ -1533,12 +1533,12 @@ mod privexec_tests {
         words.iter().map(|word| (*word).to_string()).collect()
     }
 
-    /// #2685: a privileged spec, wrapped or not, refuses in a test run; an
-    /// unprivileged one and every spec outside a test run proceed.
+    /// #2685: a privileged spec, wrapped or not, refuses in a test run (and in
+    /// any test build); an unprivileged one, and the opt-in, proceed.
     #[test]
     fn privileged_specs_refuse_in_a_test_run() {
         let test_run = |key: &str| (key == crate::privexec::NO_SUDO_ENV).then(|| "1".to_string());
-        let production = |_key: &str| None;
+        let opted_in = |key: &str| (key == crate::privexec::ALLOW_ENV).then(|| "1".to_string());
         let wrapped = argv(&[
             "systemd-run",
             "--user",
@@ -1559,6 +1559,8 @@ mod privexec_tests {
             super::spec_refusal(&argv(&["fstrim", "/m"]), &test_run),
             None
         );
-        assert_eq!(super::spec_refusal(&wrapped, &production), None);
+        assert_eq!(super::spec_refusal(&wrapped, &opted_in), None);
+        // A test build refuses even without the marker.
+        assert!(super::spec_refusal(&wrapped, &|_key: &str| None).is_some());
     }
 }

@@ -1037,12 +1037,16 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             ("ok", "clear", false),
             ("failing", "apply", true),
         ] {
+            // The driver replaces subprocess.run with a fake before anything runs, so this
+            // child can exec nothing; the #2685 test-run marker, if inherited, would refuse
+            // before the fake and change the oracle's answer.
             let output = std::process::Command::new("python3")
                 .arg(&driver_path)
                 .arg(case)
                 .arg(action)
                 .env("WRKSLOTS_PY_ROOT", repo.join("py"))
                 .env("WRKSLOTS_ALLOW_CHECKOUT_HELPER", "1")
+                .env_remove(crate::privexec::NO_SUDO_ENV)
                 .output()
                 .expect("python oracle runs");
             let text = String::from_utf8(output.stdout).expect("utf8");

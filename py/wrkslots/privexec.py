@@ -10,9 +10,8 @@ way. So every site asks this module, immediately before it would run sudo:
   import, so every subprocess inherits it. Production never sets it, so
   production behaviour is unchanged.
 * While it is set, every sudo site refuses BEFORE it runs anything, unless
-  ``WRKSLOTS_ALLOW_ROOT_TESTS=1`` opts in. That is the only opt-in. A test run
-  inside a mapped user namespace refuses too: sudo cannot gain real root
-  there, and no test needs to try.
+  ``WRKSLOTS_ALLOW_ROOT_TESTS=1`` opts in. That is the only opt-in, and the
+  marker makes no exception for a mapped user namespace.
 * A refusal is recorded, when ``WRKSLOTS_TEST_SUDO_CANARY_LOG`` names a file,
   as one JSON line ``{site, argv, test, pid}``. The conftest fails the test
   session when that file is not empty, naming every entry.
@@ -26,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import sys
 from collections.abc import Mapping, Sequence
 
 NO_SUDO_ENV = "WRKSLOTS_TEST_NO_SUDO"
@@ -108,6 +108,9 @@ def _record(argv: Sequence[str], site: str, env: Mapping[str, str]) -> None:
             os.write(descriptor, (line + "\n").encode("utf-8"))
         finally:
             os.close(descriptor)
-    except OSError:
-        # The refusal itself still stands; only the session's record of it is lost.
-        pass
+    except OSError as exc:
+        # The refusal itself still stands; say that the session's record of it is lost.
+        print(
+            f"wrkslots: WARNING: the sudo canary log {path} cannot be written: {exc}",
+            file=sys.stderr,
+        )

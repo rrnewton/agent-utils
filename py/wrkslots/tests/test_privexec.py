@@ -228,13 +228,59 @@ def test_the_guard_marks_the_run_and_owns_or_shares_the_canary(tmp_path: Path) -
     assert not log.exists()
 
 
-def test_the_guard_stays_off_inside_a_gate_for_now() -> None:
-    """INTERIM until the owner decides: gates run exactly as before #2685."""
+def test_the_guard_stays_off_inside_an_admitted_gate_run_for_now(tmp_path: Path) -> None:
+    """INTERIM until the owner decides: gates run exactly as before #2685. The run is
+    trusted only as gate.py trusts it: its runs/<id>.json exists."""
 
-    environ = {sudo_guard.GATE_RUN_ENV: "run-1"}
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "run-1.json").write_text("{}", encoding="utf-8")
+    environ = {sudo_guard.GATE_RUN_ENV: "run-1", sudo_guard.GATE_DIR_ENV: str(tmp_path)}
     guard = sudo_guard.SudoGuard.start(no_new_privs=True, environ=environ)
-    assert not guard.active and not guard.no_new_privs
-    assert environ == {sudo_guard.GATE_RUN_ENV: "run-1"}
+    assert not guard.active and not guard.no_new_privs and guard.gate_run == "run-1"
+    assert privexec.NO_SUDO_ENV not in environ
+    assert guard.header() == (
+        "sudo guard (#2685): OFF for the gate interim (admitted gate run run-1); gates run "
+        "as before until the owner decides"
+    )
+
+
+def test_a_leaked_gate_run_id_leaves_the_guard_on_and_says_so(tmp_path: Path) -> None:
+    """The variable alone leaks into children of a running gate; it never turns the guard off."""
+
+    (tmp_path / "runs").mkdir()
+    environ = {sudo_guard.GATE_RUN_ENV: "run-gone", sudo_guard.GATE_DIR_ENV: str(tmp_path)}
+    guard = sudo_guard.SudoGuard.start(no_new_privs=False, environ=environ)
+    try:
+        assert guard.active and environ[privexec.NO_SUDO_ENV] == "1"
+        header = guard.header()
+        assert header.startswith("sudo guard (#2685): ON: every wrkslots sudo site refuses; ")
+        assert "GATE_ADMISSION_RUN_ID=run-gone names no admitted gate run" in header
+        assert "treated as leaked" in header
+        assert sudo_guard.admitted_gate_run({sudo_guard.GATE_RUN_ENV: "../x"}) is None
+    finally:
+        guard.cleanup()
+
+
+def test_the_header_names_the_opt_in(tmp_path: Path) -> None:
+    environ = {privexec.ALLOW_ENV: "1"}
+    guard = sudo_guard.SudoGuard.start(no_new_privs=True, environ=environ)
+    try:
+        assert guard.active and guard.opted_in and not guard.no_new_privs
+        assert guard.header().startswith(
+            "sudo guard (#2685): OFF by opt-in: WRKSLOTS_ALLOW_ROOT_TESTS=1 lets every "
+            "wrkslots sudo site run"
+        )
+    finally:
+        guard.cleanup()
+
+
+def test_an_unwritable_canary_log_is_reported_and_the_refusal_stands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = {privexec.NO_SUDO_ENV: "1", privexec.CANARY_ENV: str(tmp_path)}  # a directory
+    assert privexec.refusal(["sudo", "-n", "true"], "s", env) is not None
+    err = capsys.readouterr().err
+    assert f"wrkslots: WARNING: the sudo canary log {tmp_path} cannot be written" in err
 
 
 def test_the_kernel_backstop_is_set_where_asked_and_never_with_the_opt_in(tmp_path: Path) -> None:

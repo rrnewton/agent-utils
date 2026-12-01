@@ -4501,15 +4501,19 @@ operations, hash-chain corruption, missing compatibility views, and later-partic
 The default test run uses a PID namespace for tests that only need isolated process evidence and
 runs five host-visible process tests separately. This changes test cost, not coverage or assertions.
 
-**No test reaches real sudo (#2685).** The test suites mark their run with
-`WRKSLOTS_TEST_NO_SUDO=1`, and every place wrkslots would run `sudo` (the privileged census and
-validation exclusion, image mounts, unit-proof teardown, slice limits, the sandbox's root helper,
-in both editions) refuses before it runs anything in a marked run, with
-`privileged-exec-refused: <site> would run sudo (...)`. The only opt-in is
-`WRKSLOTS_ALLOW_ROOT_TESTS=1`, where the owner allows root tests. Each refusal is recorded in the
-session's canary file (`WRKSLOTS_TEST_SUDO_CANARY_LOG`), and a session in which any test reached
-a sudo site fails, naming each test. The wrkslots suite also sets the kernel's no-new-privileges
-flag for its own process tree, so no setuid program gains privilege there; a test that needs a
-setuid helper skips by name. Production never sets the marker. For now, inside a gate the marker
-and the flag stay off, so gates run as they did before, until the owner chooses how gates handle
-root tests.
+**No test reaches real sudo (#2685).** The Python test suites (the wrkslots suite and the
+repository's shared suite) mark their run with `WRKSLOTS_TEST_NO_SUDO=1`, and the `wrkslotsd`
+binaries those tests start inherit the marker. In a marked run every place wrkslots would run `sudo` (the privileged
+census and validation exclusion, image mounts, unit-proof teardown, slice limits, the sandbox's
+root helper, in both editions) refuses before it runs anything, with
+`privileged-exec-refused: <site> would run sudo (...)`. `wrkslotsd`'s own unit tests count as
+marked in every test build; a unit test that needs real sudo is ignored by name. The only opt-in
+is `WRKSLOTS_ALLOW_ROOT_TESTS=1`, where the owner allows root tests. Each refusal is recorded in
+the session's canary file (`WRKSLOTS_TEST_SUDO_CANARY_LOG`), and a Python test session in which
+any test reached a sudo site fails, naming each test. The wrkslots suite (not the shared suite)
+also sets the kernel's no-new-privileges flag for its own process tree, so no setuid program gains
+privilege there; a test that needs a setuid helper fails there rather than running privileged.
+Every session's header names the guard's state. Production never sets the marker. For now,
+inside an admitted gate run (its `runs/<id>.json` exists; a leaked `GATE_ADMISSION_RUN_ID` does
+not count) the marker and the flag stay off, so gates run as they did before, until the owner
+chooses how gates handle root tests.

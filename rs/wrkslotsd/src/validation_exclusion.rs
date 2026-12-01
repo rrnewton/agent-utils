@@ -1430,6 +1430,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs real sudo (the root-owned command boundary, #2685): only where the owner \
+                allows root tests, with WRKSLOTS_ALLOW_ROOT_TESTS=1 cargo test -- --ignored"]
     fn exclusion_begin_restore_and_fence_rollback_match_python() {
         // Fixture registry only: a temp project, a hand-built
         // ownerless-validate journal, and /tmp as the trusted root.
@@ -1658,14 +1660,27 @@ mod privexec_tests {
             ),
             "{refused}"
         );
-        let production = |_key: &str| None;
+        // A test build refuses even without the marker; only the opt-in proceeds, here to
+        // the lookup, which fails on the absent sudo before anything could run.
+        let unmarked = |_key: &str| None;
+        assert!(super::root_command_checked(
+            "/usr/bin/id",
+            &["-u".to_string()],
+            "identify itself",
+            true,
+            "/nonexistent/sudo",
+            &unmarked,
+        )
+        .unwrap_err()
+        .starts_with("privileged-exec-refused: "));
+        let opted_in = |key: &str| (key == crate::privexec::ALLOW_ENV).then(|| "1".to_string());
         let error = super::root_command_checked(
             "/usr/bin/id",
             &["-u".to_string()],
             "identify itself",
             true,
             "/nonexistent/sudo",
-            &production,
+            &opted_in,
         )
         .unwrap_err();
         assert!(

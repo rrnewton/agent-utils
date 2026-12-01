@@ -15,11 +15,16 @@ and the Rust ``wrkslotsd`` binary inherit it:
   any child. A test that needs a setuid helper skips by name
   (``require_setuid_helper``). ``WRKSLOTS_ALLOW_ROOT_TESTS=1`` leaves it off.
 
-INTERIM (owner decision pending; liaison 1425 on #2685): inside a gate
-(``GATE_ADMISSION_RUN_ID`` set) the guard stays OFF, so gates run exactly as
-they did before #2685 until the owner chooses between no sudo in gates and a
-visible ``WRKSLOTS_ALLOW_ROOT_TESTS=1`` opt-in in the gate's host steps. Plain
-local test runs are guarded at once.
+INTERIM (owner decision pending; liaison 1425 on #2685): inside an admitted
+gate run the guard stays OFF, so gates run exactly as they did before #2685
+until the owner chooses between no sudo in gates and a visible
+``WRKSLOTS_ALLOW_ROOT_TESTS=1`` opt-in in the gate's host steps. The run is
+trusted only as gate.py trusts it: ``GATE_ADMISSION_RUN_ID`` names a run whose
+``runs/<id>.json`` exists in the admission directory. The variable alone also
+leaks into unrelated children of a running gate, and a leaked one leaves the
+guard ON. Plain local test runs are guarded at once.
+
+Every session prints one header line naming the guard's state.
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ import ctypes
 import dataclasses
 import os
 import tempfile
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 
 import pytest
@@ -36,7 +41,33 @@ import pytest
 from wrkslots import privexec
 
 GATE_RUN_ENV = "GATE_ADMISSION_RUN_ID"
+GATE_DIR_ENV = "GATE_ADMISSION_DIR"
+#: gate.py's admission directories (its state_dir): the old host-temp one while it is a
+#: real directory, else the state one.
+_GATE_LEGACY_DIR = Path("/tmp/dev-agent-utils-gate-admission")
+_GATE_DEFAULT_DIR = Path("~/.local/state/agent-utils/gate-admission")
 _PR_SET_NO_NEW_PRIVS = 38
+
+
+def admitted_gate_run(environ: Mapping[str, str] | None = None) -> str | None:
+    """The admitted gate run this process belongs to, trusted only as gate.py trusts it.
+
+    ``GATE_ADMISSION_RUN_ID`` must name a run whose ``runs/<id>.json`` exists in the
+    admission directory (``GATE_ADMISSION_DIR``, else the directories gate.py uses).
+    """
+
+    env = os.environ if environ is None else environ
+    run = env.get(GATE_RUN_ENV, "").strip()
+    if not run or "/" in run or run.startswith("."):
+        return None
+    configured = env.get(GATE_DIR_ENV)
+    if configured:
+        root = Path(configured)
+    elif _GATE_LEGACY_DIR.is_dir() and not _GATE_LEGACY_DIR.is_symlink():
+        root = _GATE_LEGACY_DIR
+    else:
+        root = _GATE_DEFAULT_DIR.expanduser()
+    return run if (root / "runs" / f"{run}.json").is_file() else None
 
 
 @dataclasses.dataclass
@@ -46,6 +77,9 @@ class SudoGuard:
     owns_canary: bool = False
     start_offset: int = 0
     no_new_privs: bool = False
+    gate_run: str | None = None
+    opted_in: bool = False
+    leaked_gate_run: str | None = None
 
     @classmethod
     def start(
@@ -55,8 +89,10 @@ class SudoGuard:
         environ: MutableMapping[str, str] | None = None,
     ) -> SudoGuard:
         env = os.environ if environ is None else environ
-        if env.get(GATE_RUN_ENV, "").strip():
-            return cls(active=False)  # INTERIM: see the module docstring
+        gate_run = admitted_gate_run(env)
+        if gate_run is not None:
+            return cls(active=False, gate_run=gate_run)  # INTERIM: see the module docstring
+        leaked = env.get(GATE_RUN_ENV, "").strip() or None
         env[privexec.NO_SUDO_ENV] = "1"
         existing = env.get(privexec.CANARY_ENV)
         if existing:
@@ -72,11 +108,35 @@ class SudoGuard:
             offset = canary.stat().st_size
         except FileNotFoundError:
             offset = 0
+        opted_in = env.get(privexec.ALLOW_ENV) == "1"
         applied = False
-        if no_new_privs and env.get(privexec.ALLOW_ENV) != "1":
+        if no_new_privs and not opted_in:
             set_no_new_privs()
             applied = True
-        return cls(True, canary, owns, offset, applied)
+        return cls(True, canary, owns, offset, applied, None, opted_in, leaked)
+
+    def header(self) -> str:
+        """One session-header line naming the guard's state."""
+
+        if not self.active:
+            return (
+                f"sudo guard (#2685): OFF for the gate interim (admitted gate run "
+                f"{self.gate_run}); gates run as before until the owner decides"
+            )
+        if self.opted_in:
+            state = (
+                f"OFF by opt-in: {privexec.ALLOW_ENV}=1 lets every wrkslots sudo site run "
+                "(the marker is set; no-new-privs is not)"
+            )
+        else:
+            backstop = "no-new-privs set" if self.no_new_privs else "no-new-privs not set here"
+            state = f"ON: every wrkslots sudo site refuses; {backstop}; canary {self.canary}"
+        if self.leaked_gate_run is not None:
+            state += (
+                f"; {GATE_RUN_ENV}={self.leaked_gate_run} names no admitted gate run, so it "
+                "is treated as leaked"
+            )
+        return f"sudo guard (#2685): {state}"
 
     def entries(self) -> list[str]:
         """The canary lines written since this session started."""

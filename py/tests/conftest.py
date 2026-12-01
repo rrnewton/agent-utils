@@ -208,6 +208,11 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     _gitconfig_guard = GlobalGitConfigGuard.start()
 
 
+def pytest_report_header(config: pytest.Config) -> list[str]:
+    del config
+    return [_sudo_guard.header()]  # #2685: the guard's state, visible in every session
+
+
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     del exitstatus
     sudo_entries = _sudo_guard.entries()

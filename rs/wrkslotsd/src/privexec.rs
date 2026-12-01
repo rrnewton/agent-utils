@@ -5,6 +5,9 @@
 //! it, and this binary inherits it from the tests that run it). While it is
 //! set, every sudo exec site refuses BEFORE it runs anything, unless
 //! `WRKSLOTS_ALLOW_ROOT_TESTS=1` opts in. Production never sets the marker.
+//! In a test build (`cargo test`) every run counts as marked, since nothing
+//! sets the marker there; a unit test that needs real sudo is `#[ignore]`d
+//! by name and runs only with the opt-in.
 //! A refusal is also recorded, when `WRKSLOTS_TEST_SUDO_CANARY_LOG` names a
 //! file, as one JSON line `{argv, pid, site, test}`; the Python conftest fails
 //! the test session when that file is not empty.
@@ -20,13 +23,25 @@ const ARGV_SHOWN: usize = 12;
 
 /// The refusal for running `argv` (a sudo command) at `site`, or None to
 /// proceed. Each exec point passes the process environment
-/// (`std::env::var`); its unit tests pass their own lookup.
+/// (`std::env::var`); its unit tests pass their own lookup. In a test build
+/// every run counts as marked.
 pub(crate) fn refusal_with(
     argv: &[String],
     site: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    if env(NO_SUDO_ENV).as_deref() != Some("1") || env(ALLOW_ENV).as_deref() == Some("1") {
+    refusal_in(argv, site, env, cfg!(test))
+}
+
+/// `refusal_with`, with whether this is a test build made explicit.
+fn refusal_in(
+    argv: &[String],
+    site: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    test_build: bool,
+) -> Option<String> {
+    let marked = test_build || env(NO_SUDO_ENV).as_deref() == Some("1");
+    if !marked || env(ALLOW_ENV).as_deref() == Some("1") {
         return None;
     }
     let shown: Vec<String> = argv.iter().take(ARGV_SHOWN).cloned().collect();
@@ -67,13 +82,16 @@ fn record(argv: &[String], site: &str, env: &dyn Fn(&str) -> Option<String>) {
         "site": site,
         "test": env("PYTEST_CURRENT_TEST"),
     });
-    // The refusal itself still stands if the record cannot be written.
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    // The refusal itself still stands if the record cannot be written; say so.
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let written = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
+        .mode(0o600)
         .open(&path)
-    {
-        let _ = writeln!(file, "{line}");
+        .and_then(|mut file| writeln!(file, "{line}"));
+    if let Err(error) = written {
+        eprintln!("wrkslotsd: WARNING: the sudo canary log {path} cannot be written: {error}");
     }
 }
 
@@ -97,17 +115,28 @@ mod tests {
     #[test]
     fn production_and_the_opt_in_proceed() {
         let command = argv(&["sudo", "-n", "true"]);
-        assert_eq!(refusal_with(&command, "site", &lookup(&[])), None);
+        assert_eq!(refusal_in(&command, "site", &lookup(&[]), false), None);
         assert_eq!(
-            refusal_with(
+            refusal_in(
                 &command,
                 "site",
-                &lookup(&[(NO_SUDO_ENV, "1"), (ALLOW_ENV, "1")])
+                &lookup(&[(NO_SUDO_ENV, "1"), (ALLOW_ENV, "1")]),
+                false
             ),
             None
         );
         assert_eq!(
-            refusal_with(&command, "site", &lookup(&[(NO_SUDO_ENV, "0")])),
+            refusal_in(&command, "site", &lookup(&[(NO_SUDO_ENV, "0")]), false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_test_build_refuses_without_the_marker_and_proceeds_only_with_the_opt_in() {
+        let command = argv(&["sudo", "-n", "true"]);
+        assert!(refusal_with(&command, "site", &lookup(&[])).is_some());
+        assert_eq!(
+            refusal_with(&command, "site", &lookup(&[(ALLOW_ENV, "1")])),
             None
         );
     }
