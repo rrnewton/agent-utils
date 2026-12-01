@@ -6163,10 +6163,15 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
     if settings.direct:
         external = worktreesimage.validate_external_dir(config.worktrees)
         if record.slot_type == "validate" and external != worktreesimage.validate_image_dir(config.worktrees):
-            bound = _mount_entry_at(external)
+            try:
+                bound, stacked = _topmost_mount_at(slotimage.mount_table(), external)
+            except slotimage.ImageError as exc:
+                return f"the mount table cannot be read ({exc})"
             wanted_root = posixpath.join(image_entry.root, worktreesimage.VALIDATE_SUBDIR)
             if bound is None:
-                return f"the image's validate directory is not bound at {external}"
+                if stacked.startswith("nothing is mounted"):
+                    return f"the image's validate directory is not bound at {external}"
+                return stacked
             if bound.device != image_entry.device or posixpath.normpath(bound.root) != wanted_root:
                 return (
                     f"the mount at {external} is not a bind of the image's validate directory "
@@ -6181,6 +6186,29 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
     if os.path.lexists(subvolume):
         return f"its slot subvolume {subvolume} still exists in the mounted image"
     return None
+
+
+def _topmost_mount_at(
+    table: Sequence[slotimage.MountEntry], point: Path
+) -> tuple[slotimage.MountEntry | None, str]:
+    """The TOPMOST mount at ``point`` by the mount-id chain, or None and why (#2392).
+
+    A single mount is itself; stacked mounts are ordered bottom-first by
+    their parent ids (``worktreesimage._ordered_stack``), never by table
+    order, and an order that is ambiguous (ids missing, duplicated, or not
+    one chain) is a refusal, not a guess.
+    """
+
+    target = Path(os.path.abspath(point))
+    layers = [entry for entry in table if entry.mount_point == target]
+    if not layers:
+        return None, f"nothing is mounted at {point}"
+    if len(layers) == 1:
+        return layers[0], ""
+    ordered = worktreesimage._ordered_stack(layers)
+    if ordered is None:
+        return None, f"{len(layers)} mounts are stacked at {point} in no provable order"
+    return ordered[-1], ""
 
 
 def _configured_image_mount(
@@ -6201,12 +6229,11 @@ def _configured_image_mount(
         table = slotimage.mount_table()
     except slotimage.ImageError as exc:
         return None, f"the mount table cannot be read ({exc})"
-    top: slotimage.MountEntry | None = None
-    for entry in table:
-        if entry.mount_point == Path(os.path.abspath(point)):
-            top = entry  # the last match is the topmost mount
+    top, why = _topmost_mount_at(table, point)
     if top is None:
-        return None, f"the worktrees image is not mounted at {point}"
+        if why.startswith("nothing is mounted"):
+            return None, f"the worktrees image is not mounted at {point}"
+        return None, why
     if top.fstype != "btrfs":
         return None, f"the mount at {point} is {top.fstype}, not the btrfs worktrees image"
     name = os.path.basename(top.source)
@@ -72731,6 +72758,10 @@ RETIRED_REGISTRATIONS_DIR = "wrkslots-retired-worktrees"
 #: back (its name was taken again) is parked under this suffix; the leftover
 #: pass reports it and never deletes it (#2392 round-3 review SHOULD2).
 RETIRED_KEPT_SUFFIX = ".kept"
+#: The proof marker beside a moved directory: written (st_dev:st_ino) only
+#: after every post-move check passed, so an interrupted retirement is
+#: finished by the leftover pass only when it was already proven.
+RETIRED_PROVEN_SUFFIX = ".proven"
 _GITDIR_FILE_LIMIT = 64 * 1024
 
 
@@ -72907,9 +72938,10 @@ def _retire_one(
     try:
         moved = f"{name}.{secrets.token_hex(8)}"
         _renameat_noreplace(admin_root_fd, name, retired_fd, moved, f"retire registration {admin}")
-        # Round-3 follow-up SHOULD2: from here EVERY failure puts the entry
-        # back or parks it as ``.kept``; it is never left under the plain
-        # moved name, which the leftover pass would later delete.
+        # From here every failure, of any kind, puts the entry back or parks
+        # it as ``.kept``. The entry is deleted only after a proof marker
+        # (``<moved>.proven``, its st_dev:st_ino) is durable; the leftover
+        # pass deletes nothing without that marker (round-3 follow-up NIT1).
         why: str | None = None
         try:
             found = os.stat(moved, dir_fd=retired_fd, follow_symlinks=False)
@@ -72923,14 +72955,62 @@ def _retire_one(
                     why = "kept-locked"
                 elif os.path.lexists(registered):
                     why = "kept-path-exists"
-        except (Refusal, OSError) as exc:
+            if why is None:
+                _write_retirement_proof(retired_fd, moved, identity)
+        except BaseException as exc:
+            if not isinstance(exc, Exception):
+                _put_back_or_park(retired_fd, moved, admin_root_fd, name, admin, retired_dir, "interrupted")
+                raise
             why = f"kept: it could not be re-checked after the move ({exc})"
         if why is not None:
             return _put_back_or_park(retired_fd, moved, admin_root_fd, name, admin, retired_dir, why)
         _remove_tree_at(retired_fd, moved, base, retired_dir / moved, expect=identity)
+        os.unlink(f"{moved}{RETIRED_PROVEN_SUFFIX}", dir_fd=retired_fd)
         return "removed"
     finally:
         os.close(retired_fd)
+
+
+def _write_retirement_proof(retired_fd: int, moved: str, identity: tuple[int, int]) -> None:
+    """Record, durably, that ``moved`` (this exact directory) passed every check."""
+
+    fd = os.open(
+        f"{moved}{RETIRED_PROVEN_SUFFIX}",
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=retired_fd,
+    )
+    try:
+        os.write(fd, f"{identity[0]}:{identity[1]}\n".encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.fsync(retired_fd)
+
+
+def _retirement_proof(retired_fd: int, moved: str) -> tuple[int, int] | None:
+    """The identity a proof marker records for ``moved``, or None (absent or unreadable)."""
+
+    try:
+        fd = os.open(
+            f"{moved}{RETIRED_PROVEN_SUFFIX}",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=retired_fd,
+        )
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        text = os.read(fd, 64).decode("ascii", "replace").strip()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    device, _sep, inode = text.partition(":")
+    if not (device.isdigit() and inode.isdigit()):
+        return None
+    return int(device), int(inode)
 
 
 def _put_back_or_park(
@@ -72948,8 +73028,8 @@ def _put_back_or_park(
         _renameat_noreplace(retired_fd, moved, retired_fd, parked, f"park registration {admin}")
     except (Refusal, OSError) as exc:
         return (
-            f"{why}; {put_back_error}; {exc}; left at {retired_dir / moved}, where the leftover "
-            "pass deletes it only while it is unlocked and its checkout path is missing"
+            f"{why}; {put_back_error}; {exc}; left at {retired_dir / moved} with no proof "
+            "marker, so the leftover pass never deletes it (it tries to put it back)"
         )
     return f"{why}; {put_back_error}; left at {retired_dir / parked}"
 
@@ -72959,10 +73039,13 @@ def _finish_retired_leftovers(
 ) -> None:
     """Finish an earlier retirement that stopped between its move and its delete.
 
-    A moved directory whose checkout path is still missing is deleted (what
-    that retirement would have done next); one whose path exists again is
-    moved back to ``worktrees/<name>`` when that name is free, else kept and
-    reported.
+    Only a directory whose proof marker (``<moved>.proven``) names its very
+    st_dev:st_ino -- written after every post-move check passed -- is deleted,
+    and then only while it is unlocked and its checkout path is still
+    missing. Anything else (no marker, a marker for another directory, a lock,
+    a path that came back) is moved back to ``worktrees/<name>`` when that name
+    is free, so the next retirement proves it again, else kept and reported.
+    ``.kept`` parks are reported and never touched; stale markers are removed.
     """
 
     try:
@@ -72971,7 +73054,12 @@ def _finish_retired_leftovers(
         return
     try:
         with os.scandir(retired_fd) as listing:
-            names = sorted(entry.name for entry in listing if entry.is_dir(follow_symlinks=False))
+            entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in listing]
+        names = sorted(name for name, is_dir in entries if is_dir)
+        for marker, is_dir in entries:
+            if not is_dir and marker.endswith(RETIRED_PROVEN_SUFFIX) and marker[: -len(RETIRED_PROVEN_SUFFIX)] not in names:
+                with contextlib.suppress(OSError):
+                    os.unlink(marker, dir_fd=retired_fd)  # its directory is already gone
         for moved in names:
             shown = common / RETIRED_REGISTRATIONS_DIR / moved
             if moved.endswith(RETIRED_KEPT_SUFFIX):
@@ -73002,11 +73090,15 @@ def _finish_retired_leftovers(
                 )
                 continue
             try:
-                if registered is not None and not os.path.lexists(registered):
+                proven = _retirement_proof(retired_fd, moved) == (held.st_dev, held.st_ino)
+                if proven and registered is not None and not os.path.lexists(registered):
                     _remove_tree_at(retired_fd, moved, base, shown, expect=(held.st_dev, held.st_ino))
+                    os.unlink(f"{moved}{RETIRED_PROVEN_SUFFIX}", dir_fd=retired_fd)
                     continue
                 original = moved.rsplit(".", 1)[0]
                 _renameat_noreplace(retired_fd, moved, admin_root_fd, original, f"put back registration {shown}")
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(f"{moved}{RETIRED_PROVEN_SUFFIX}", dir_fd=retired_fd)
             except (Refusal, OSError) as exc:
                 print(f"wrkslots: registration-pending: {repository} {shown} (kept: {exc})", file=sys.stderr)
     finally:

@@ -4267,6 +4267,48 @@ def test_the_leftover_pass_never_deletes_a_locked_leftover(
     assert "a leftover is never deleted while it is locked" in capsys.readouterr().err
 
 
+def test_an_entry_that_can_be_neither_put_back_nor_parked_is_never_deleted_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 follow-up cold check NIT1/NIT3: the re-check after the move fails (an OSError
+    reading its gitdir again) and BOTH the put-back and the park refuse, so the entry keeps
+    its plain moved name. It carries no proof marker, so a later pass puts it back instead
+    of deleting it on a plain "path missing" (on 2a3a4558 that later pass deleted it)."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    (entry,) = list((repository / ".git" / "worktrees").iterdir())
+    real_rename = wrkslots._renameat_noreplace
+    real_read = wrkslots._registered_checkout
+    reads: list[int] = []
+
+    def renameat(src_fd: int, src_name: str, dst_fd: int, dst_name: str, label: str) -> None:
+        if label.startswith(("put back registration", "park registration")):
+            raise wrkslots.Refusal(f"cannot {label}: the test refused it")
+        real_rename(src_fd, src_name, dst_fd, dst_name, label)
+
+    def read_twice_fails(admin_fd: int, admin: Path) -> Path | None:
+        reads.append(1)
+        if len(reads) == 2:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_read(admin_fd, admin)
+
+    monkeypatch.setattr(wrkslots, "_renameat_noreplace", renameat)
+    monkeypatch.setattr(wrkslots, "_registered_checkout", read_twice_fails)
+    rows = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    monkeypatch.undo()
+    retired = repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR
+    assert [p.name for p in retired.iterdir() if p.is_dir()] != []  # stranded under its plain name
+    wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [])  # a later pass, another checkout
+    assert (entry / "gitdir").is_file(), (
+        f"the stranded registration was deleted; retired dir now {sorted(p.name for p in retired.iterdir())}"
+    )
+    assert f"worktree {target}\n" in _listed(repository)
+    ((_repo, _path, result),) = rows
+    assert "no proof marker" in result, result
+
+
 @pytest.mark.parametrize("where", ("retired-mkdir", "locked-lstat", "worktrees-lstat"))
 def test_exact_retirement_names_an_os_error_and_keeps_the_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], where: str
@@ -4532,6 +4574,111 @@ def test_a_missing_slot_checkout_is_proven_deleted_only_by_this_projects_mounted
         assert why is not None, case
         if expected != "refuse":
             assert expected in why, why
+
+
+def _direct_world(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: wrkslots.Config,
+    entries: list[slotimage.MountEntry], backing_text: str,
+) -> None:
+    sysblock = tmp_path / "sysblock"
+    (sysblock / "loop7" / "loop").mkdir(parents=True)
+    (sysblock / "loop7" / "loop" / "backing_file").write_text(backing_text + "\n", encoding="utf-8")
+    monkeypatch.setattr(slotimage, "SYS_BLOCK", sysblock)
+    monkeypatch.setattr(slotimage, "mount_table", lambda: list(entries))
+
+
+@pytest.mark.parametrize(
+    "case",
+    ("stacked-bottom-is-the-bind", "stacked-in-no-provable-order", "bind-with-the-wrong-root",
+     "backing-file-deleted", "loop-partition", "single-proper-bind"),
+)
+def test_the_direct_layout_proof_reads_the_topmost_mount_and_this_images_own_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """#2392 follow-up cold check SHOULD1 and NIT3, through the real classification. A
+    validate bind at the BOTTOM of a stack with an empty mount on top must refuse (the
+    topmost layer, ordered by parent ids, decides; on 2a3a4558 the first table entry
+    did, so the empty top made the checkout "proven deleted"); a stack in no provable
+    order refuses; and a bind on the image device with the wrong root, a "(deleted)"
+    backing file and a loop partition all refuse. The single proper bind is the control."""
+
+    config = _image_config(tmp_path, direct=True)
+    assert config.worktrees_image is not None
+    image = config.worktrees_image.image_file(config.root)
+    image.write_bytes(b"")
+    record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
+    external = worktreesimage.validate_external_dir(config.worktrees)
+    source = "/dev/loop7p1" if case == "loop-partition" else "/dev/loop7"
+    image_mount = slotimage.MountEntry(
+        mount_point=config.worktrees, fstype="btrfs", source=source, device="0:77", root="/",
+        mount_id=50, parent_id=40,
+    )
+    bind = slotimage.MountEntry(
+        mount_point=external, fstype="btrfs", source="/dev/loop7", device="0:77",
+        root="/elsewhere" if case == "bind-with-the-wrong-root" else "/validate",
+        mount_id=100, parent_id=41,
+    )
+    top = slotimage.MountEntry(
+        mount_point=external, fstype="tmpfs", source="tmpfs", device="0:88", root="/",
+        mount_id=101, parent_id=100,
+    )
+    entries = [image_mount, bind]
+    if case == "stacked-bottom-is-the-bind":
+        entries.append(top)
+    elif case == "stacked-in-no-provable-order":
+        entries.append(slotimage.MountEntry(
+            mount_point=external, fstype="tmpfs", source="tmpfs", device="0:88", root="/",
+        ))
+    backing = f"{image} (deleted)" if case == "backing-file-deleted" else str(image)
+    _direct_world(tmp_path, monkeypatch, config, entries, backing)
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced)
+    if case == "single-proper-bind":
+        assert why is None, why
+        return
+    assert why is not None, case
+    expected = {
+        "stacked-bottom-is-the-bind": "is not a bind of the image's validate directory",
+        "stacked-in-no-provable-order": "in no provable order",
+        "bind-with-the-wrong-root": "is not a bind of the image's validate directory",
+        "backing-file-deleted": "cannot be compared",
+        "loop-partition": "not a loop device",
+    }[case]
+    assert expected in why, why
+
+
+def test_recovery_reads_the_deletion_proof_again_right_before_the_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#2392 follow-up NIT3 (the re-read): the goalpost scenario, in process. The proof
+    holds when recover first judges the missing checkout and fails when it is read again
+    right before the retirement: the registration is kept and named, not retired (on
+    3f9ffa1f, which had no re-read, it was retired)."""
+
+    import shutil as _shutil
+
+    project, fenced, foreign, fenced_checkout = t._fenced_validate_with_foreign_registration(
+        tmp_path, wrkslots.WORKTREES_IMAGE_LOCK_REASON
+    )
+    admin = Path((fenced_checkout / ".git").read_text(encoding="utf-8").removeprefix("gitdir:").strip())
+    _shutil.rmtree(admin)
+    _shutil.rmtree(fenced)
+    calls: list[int] = []
+
+    def proof(_config: object, _record: object, _fenced: object) -> str | None:
+        calls.append(1)
+        return None if len(calls) == 1 else "the test made the proof fail at the re-read"
+
+    monkeypatch.setattr(wrkslots, "_checkout_deletion_unproven", proof)
+    _in_process_batch_recovery_stubs(monkeypatch)
+    wrkslots.main(["--project-root", str(project), "recover", "--slot", "target",
+                   "--coordinator-pid", str(os.getpid())])
+    output = capsys.readouterr()
+    assert len(calls) >= 2, output.err
+    assert "just before its retirement the test made the proof fail at the re-read" in output.err, output.err
+    assert f"worktree {fenced_checkout}\n" in _listed(foreign)  # kept, not retired
+    assert f"registration-removed: {foreign}" not in output.err
 
 
 # ---------------- #2392 F1 on the default route (cold review MUST2): the state home

@@ -8,7 +8,7 @@ labels:
 - wrkslots
 - reclaim
 created_at: 2026-11-30T19:00:00-05:00
-updated_at: 2026-11-30T19:00:00-05:00
+updated_at: 2026-11-30T23:09:00-05:00
 ---
 
 # Description
@@ -47,3 +47,5 @@ The owner's rules for reclaim (2026-11-30, relayed by another team's lead):
 # Notes
 
 Filed 2026-11-30 by cl-flaketriage for coordb; the number is from coordb. Related: #1293 (`ttl-teardown`), #2392 (F1/F2: physical delete and per-slot registration drop), #2597 (cargo homes), #2081 (census).
+
+[opus 5] cl-census, 2026-11-30 (from the #2392 follow-up cold check, for this issue's physical delete): `_checkout_deletion_unproven` still treats ANY mount visible at a validate slot's fenced or canonical path as "the storage is here, so the missing checkout is really gone", without checking whose storage it is. An unrelated mount there (a tmpfs, another project's bind) would count as proof. The fix: accept the visible mount only when it is provably the slot's own storage: in the bind layout, the topmost mount is a bind of `<image>/<slot>` (the image's device, root `<image root>/<slot>`); for a per-slot image, a loop device backed by that slot's image file. Not folded into #2392's follow-up, because it needs the per-slot-image identity as well.
