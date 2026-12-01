@@ -4309,6 +4309,98 @@ def test_an_entry_that_can_be_neither_put_back_nor_parked_is_never_deleted_later
     assert "no proof marker" in result, result
 
 
+def test_an_interrupt_after_the_move_puts_the_registration_back_and_re_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 follow-up NIT3: a non-Exception (an interrupt) during the post-move checks puts the
+    entry back to worktrees/<name> and re-raises; nothing is deleted."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    (entry,) = list((repository / ".git" / "worktrees").iterdir())
+    real_read = wrkslots._registered_checkout
+    reads: list[int] = []
+
+    def interrupted(admin_fd: int, admin: Path) -> Path | None:
+        reads.append(1)
+        if len(reads) == 2:
+            raise KeyboardInterrupt
+        return real_read(admin_fd, admin)
+
+    monkeypatch.setattr(wrkslots, "_registered_checkout", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    monkeypatch.undo()
+    assert (entry / "gitdir").is_file(), "the interrupted retirement did not put the entry back"
+    retired = repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR
+    assert sorted(p.name for p in retired.iterdir()) == []
+    assert f"worktree {target}\n" in _listed(repository)
+
+
+def test_a_marker_written_before_a_failure_never_outlives_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 follow-up NIT1: the proof marker is written and then its fsync fails, and both the
+    put-back and the park refuse. The marker is removed with the failure, so a later pass puts
+    the entry back instead of taking it for a proven retirement (on 61c4e3a7 the marker stayed
+    and the later pass deleted the registration)."""
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    (entry,) = list((repository / ".git" / "worktrees").iterdir())
+    real_write = wrkslots._write_retirement_proof
+    real_rename = wrkslots._renameat_noreplace
+
+    def write_then_fail(retired_fd: int, moved: str, identity: tuple[int, int]) -> None:
+        real_write(retired_fd, moved, identity)
+        raise OSError(errno.EIO, "fsync failed after the marker was written")
+
+    def renameat(src_fd: int, src_name: str, dst_fd: int, dst_name: str, label: str) -> None:
+        if label.startswith(("put back registration", "park registration")):
+            raise wrkslots.Refusal(f"cannot {label}: the test refused it")
+        real_rename(src_fd, src_name, dst_fd, dst_name, label)
+
+    monkeypatch.setattr(wrkslots, "_write_retirement_proof", write_then_fail)
+    monkeypatch.setattr(wrkslots, "_renameat_noreplace", renameat)
+    wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    monkeypatch.undo()
+    retired = repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR
+    wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [])  # a later pass
+    assert (entry / "gitdir").is_file(), (
+        f"a stale proof marker let a later pass delete it; retired dir now {sorted(p.name for p in retired.iterdir())}"
+    )
+
+
+def test_retirements_in_one_repository_take_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#2392 follow-up NIT2: a leftover pass or retirement waits for another one holding the
+    retired directory's lock, and past the backstop keeps everything and says so (on 61c4e3a7
+    it went ahead, so a sweep could unlink a concurrent retirement's marker)."""
+
+    import fcntl as _fcntl
+
+    repository = _registered_repo(tmp_path)
+    target = tmp_path / "slot1" / "product"
+    _add_registration(repository, target, "b1")
+    retired = repository / ".git" / wrkslots.RETIRED_REGISTRATIONS_DIR
+    retired.mkdir()
+    monkeypatch.setattr(wrkslots, "_RETIRED_LOCK_BACKSTOP_SECONDS", 0.3)
+    holder = os.open(retired, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _fcntl.flock(holder, _fcntl.LOCK_EX)
+        rows = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    finally:
+        os.close(holder)
+    assert rows == [], rows
+    assert "locked by another retirement" in capsys.readouterr().err
+    assert f"worktree {target}\n" in _listed(repository)
+    again = wrkslots._retire_exact_registrations(wrkslots._GitVcs(), [repository], [target])
+    assert [(item[1], item[2]) for item in again] == [(target, "removed")]
+
+
 @pytest.mark.parametrize("where", ("retired-mkdir", "locked-lstat", "worktrees-lstat"))
 def test_exact_retirement_names_an_os_error_and_keeps_the_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], where: str
@@ -4470,6 +4562,17 @@ def _image_config(tmp_path: Path, *, direct: bool) -> wrkslots.Config:
 _LOOP_DEVICE = "0:77"
 
 
+def _real_mount_id(path: Path) -> int:
+    """The mount id a lookup of ``path`` really reaches (what the proof compares with)."""
+
+    path.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        return wrkslots._fd_mount_id(fd, str(path))
+    finally:
+        os.close(fd)
+
+
 def _image_world(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: wrkslots.Config,
     mounts: list[tuple[Path, str, str]], backed_by: Path,
@@ -4486,6 +4589,7 @@ def _image_world(
         slotimage.MountEntry(
             mount_point=point, fstype=fstype, source="/dev/loop7",
             device=device, root="/" if index == 0 else "/validate",
+            mount_id=_real_mount_id(point),  # a single layer the path really reaches
         )
         for index, (point, fstype, device) in enumerate(mounts)
     ]
@@ -4589,8 +4693,9 @@ def _direct_world(
 
 @pytest.mark.parametrize(
     "case",
-    ("stacked-bottom-is-the-bind", "stacked-in-no-provable-order", "bind-with-the-wrong-root",
-     "backing-file-deleted", "loop-partition", "single-proper-bind"),
+    ("stacked-bottom-is-the-bind", "stacked-top-listed-first", "stacked-in-no-provable-order",
+     "bind-with-the-wrong-root", "backing-file-deleted", "loop-partition", "covered-image-point",
+     "covered-validate-point", "single-proper-bind"),
 )
 def test_the_direct_layout_proof_reads_the_topmost_mount_and_this_images_own_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
@@ -4611,26 +4716,41 @@ def test_the_direct_layout_proof_reads_the_topmost_mount_and_this_images_own_loo
     fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
     external = worktreesimage.validate_external_dir(config.worktrees)
     source = "/dev/loop7p1" if case == "loop-partition" else "/dev/loop7"
+    real = _real_mount_id(config.worktrees)
     image_mount = slotimage.MountEntry(
         mount_point=config.worktrees, fstype="btrfs", source=source, device="0:77", root="/",
-        mount_id=50, parent_id=40,
+        mount_id=real, parent_id=1,
     )
     bind = slotimage.MountEntry(
         mount_point=external, fstype="btrfs", source="/dev/loop7", device="0:77",
         root="/elsewhere" if case == "bind-with-the-wrong-root" else "/validate",
-        mount_id=100, parent_id=41,
+        mount_id=_real_mount_id(external), parent_id=2,
     )
     top = slotimage.MountEntry(
         mount_point=external, fstype="tmpfs", source="tmpfs", device="0:88", root="/",
-        mount_id=101, parent_id=100,
+        mount_id=real + 100000, parent_id=bind.mount_id,
     )
     entries = [image_mount, bind]
     if case == "stacked-bottom-is-the-bind":
         entries.append(top)
+    elif case == "stacked-top-listed-first":
+        entries = [image_mount, top, bind]
     elif case == "stacked-in-no-provable-order":
         entries.append(slotimage.MountEntry(
             mount_point=external, fstype="tmpfs", source="tmpfs", device="0:88", root="/",
         ))
+    if case == "covered-image-point":
+        # A mount over a PARENT hides the image: the table still lists it, but a
+        # lookup of the slots directory reaches another mount (here: any other id).
+        entries[0] = slotimage.MountEntry(
+            mount_point=config.worktrees, fstype="btrfs", source=source, device="0:77", root="/",
+            mount_id=real + 200000, parent_id=1,
+        )
+    elif case == "covered-validate-point":
+        entries[1] = slotimage.MountEntry(
+            mount_point=external, fstype="btrfs", source="/dev/loop7", device="0:77", root="/validate",
+            mount_id=real + 300000, parent_id=2,
+        )
     backing = f"{image} (deleted)" if case == "backing-file-deleted" else str(image)
     _direct_world(tmp_path, monkeypatch, config, entries, backing)
     why = wrkslots._checkout_deletion_unproven(config, record, fenced)
@@ -4640,12 +4760,46 @@ def test_the_direct_layout_proof_reads_the_topmost_mount_and_this_images_own_loo
     assert why is not None, case
     expected = {
         "stacked-bottom-is-the-bind": "is not a bind of the image's validate directory",
+        "stacked-top-listed-first": "is not a bind of the image's validate directory",
+        "covered-image-point": "another mount covers it or one of its parents",
+        "covered-validate-point": "another mount covers it or one of its parents",
         "stacked-in-no-provable-order": "in no provable order",
         "bind-with-the-wrong-root": "is not a bind of the image's validate directory",
         "backing-file-deleted": "cannot be compared",
         "loop-partition": "not a loop device",
     }[case]
     assert expected in why, why
+
+
+def test_a_mount_stacked_on_the_image_point_decides_by_its_topmost_layer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 follow-up NIT3: in the bind layout, an empty tmpfs stacked on <control>/.slots-image
+    over the real image (listed in either order) makes the topmost layer the tmpfs: refused."""
+
+    import dataclasses as _dataclasses
+
+    config = _image_config(tmp_path, direct=False)
+    config = _dataclasses.replace(config, worktrees=config.control / "slots")
+    assert config.worktrees_image is not None
+    image = config.worktrees_image.image_file(config.root)
+    image.write_bytes(b"")
+    point = worktreesimage.image_mount_dir(config.control)
+    real = _real_mount_id(point)
+    sysblock = tmp_path / "sysblock"
+    (sysblock / "loop7" / "loop").mkdir(parents=True)
+    (sysblock / "loop7" / "loop" / "backing_file").write_text(f"{image}\n", encoding="utf-8")
+    monkeypatch.setattr(slotimage, "SYS_BLOCK", sysblock)
+    lower = slotimage.MountEntry(mount_point=point, fstype="btrfs", source="/dev/loop7", device="0:77",
+                                 root="/", mount_id=real + 7, parent_id=1)
+    upper = slotimage.MountEntry(mount_point=point, fstype="tmpfs", source="tmpfs", device="0:88",
+                                 root="/", mount_id=real, parent_id=real + 7)
+    record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
+    fenced = wrkslots._slot_directory(config, "val1", "validate").parent / f".val1.fenced.1.{'0' * 32}"
+    for table in ([lower, upper], [upper, lower]):
+        monkeypatch.setattr(slotimage, "mount_table", lambda table=table: list(table))
+        why = wrkslots._checkout_deletion_unproven(config, record, fenced)
+        assert why is not None and "is tmpfs, not the btrfs worktrees image" in why, why
 
 
 def test_recovery_reads_the_deletion_proof_again_right_before_the_retirement(

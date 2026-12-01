@@ -6178,6 +6178,9 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
                     f"(device {bound.device}, root {bound.root}; expected {image_entry.device}, "
                     f"{wanted_root})"
                 )
+            hidden = _mount_visible_at(bound, external)
+            if hidden is not None:
+                return hidden
         for path in (fenced_slot, canonical):
             if os.path.lexists(path):
                 return f"its slot subvolume {path} still exists in the mounted image"
@@ -6209,6 +6212,37 @@ def _topmost_mount_at(
     if ordered is None:
         return None, f"{len(layers)} mounts are stacked at {point} in no provable order"
     return ordered[-1], ""
+
+
+def _mount_visible_at(entry: slotimage.MountEntry, point: Path) -> str | None:
+    """None when a lookup of ``point`` reaches exactly ``entry``; else why not (#2392).
+
+    The mount table still lists a mount that a later mount over one of its
+    PARENTS hides (an empty tmpfs over the slots directory or the control
+    directory leaves the image and its binds listed beneath it), so a listed
+    layer proves nothing about what a path lookup reaches. The path is
+    opened and ITS mount id (``/proc/self/fdinfo/<fd>`` ``mnt_id``) must be
+    the chosen layer's; a layer without a mount id refuses.
+    """
+
+    if entry.mount_id is None:
+        return f"the mount listed at {point} has no mount id to compare with what {point} reaches"
+    try:
+        fd = os.open(point, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError as exc:
+        return f"{point} cannot be opened to check which mount it reaches ({exc})"
+    try:
+        reached = _fd_mount_id(fd, str(point))
+    except Refusal as exc:
+        return str(exc)
+    finally:
+        os.close(fd)
+    if reached != entry.mount_id:
+        return (
+            f"{point} reaches mount {reached}, not the listed mount {entry.mount_id}: "
+            "another mount covers it or one of its parents"
+        )
+    return None
 
 
 def _configured_image_mount(
@@ -6251,6 +6285,9 @@ def _configured_image_mount(
             f"the mount at {point} is backed by {backing}, not by this project's image "
             f"{settings.image_file(config.root)}"
         )
+    hidden = _mount_visible_at(top, point)
+    if hidden is not None:
+        return None, hidden
     return top, ""
 
 
@@ -72936,6 +72973,7 @@ def _retire_one(
     retired_dir = common / RETIRED_REGISTRATIONS_DIR
     retired_fd = _open_dir_on_mount(common_fd, RETIRED_REGISTRATIONS_DIR, base, retired_dir)
     try:
+        _lock_retired_dir(retired_fd, retired_dir)
         moved = f"{name}.{secrets.token_hex(8)}"
         _renameat_noreplace(admin_root_fd, name, retired_fd, moved, f"retire registration {admin}")
         # From here every failure, of any kind, puts the entry back or parks
@@ -72958,6 +72996,9 @@ def _retire_one(
             if why is None:
                 _write_retirement_proof(retired_fd, moved, identity)
         except BaseException as exc:
+            # A marker written before the failure must not outlive it: a later
+            # pass would take it for a proven retirement (follow-up NIT1).
+            _drop_retirement_proof(retired_fd, moved)
             if not isinstance(exc, Exception):
                 _put_back_or_park(retired_fd, moved, admin_root_fd, name, admin, retired_dir, "interrupted")
                 raise
@@ -72965,10 +73006,40 @@ def _retire_one(
         if why is not None:
             return _put_back_or_park(retired_fd, moved, admin_root_fd, name, admin, retired_dir, why)
         _remove_tree_at(retired_fd, moved, base, retired_dir / moved, expect=identity)
-        os.unlink(f"{moved}{RETIRED_PROVEN_SUFFIX}", dir_fd=retired_fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(f"{moved}{RETIRED_PROVEN_SUFFIX}", dir_fd=retired_fd)
         return "removed"
     finally:
         os.close(retired_fd)
+
+
+#: How long a retirement waits for another retirement (or leftover pass) in the
+#: same repository before keeping the registration (a hang backstop, rule 346).
+_RETIRED_LOCK_BACKSTOP_SECONDS = 60.0
+
+
+def _lock_retired_dir(retired_fd: int, shown: Path) -> None:
+    """Serialise retirements and leftover passes in one repository (follow-up NIT2).
+
+    An exclusive flock on the retired-registrations directory itself, released
+    when that descriptor closes; a busy lock is waited for by condition, up to
+    a backstop, then refused (the registration is kept).
+    """
+
+    deadline = time.monotonic() + _RETIRED_LOCK_BACKSTOP_SECONDS
+    while True:
+        try:
+            fcntl.flock(retired_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                raise Refusal(f"{shown} is locked by another retirement; kept") from None
+            time.sleep(0.05)
+
+
+def _drop_retirement_proof(retired_fd: int, moved: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(f"{moved}{RETIRED_PROVEN_SUFFIX}", dir_fd=retired_fd)
 
 
 def _write_retirement_proof(retired_fd: int, moved: str, identity: tuple[int, int]) -> None:
@@ -73053,6 +73124,7 @@ def _finish_retired_leftovers(
     except Refusal:
         return
     try:
+        _lock_retired_dir(retired_fd, common / RETIRED_REGISTRATIONS_DIR)
         with os.scandir(retired_fd) as listing:
             entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in listing]
         names = sorted(name for name, is_dir in entries if is_dir)
