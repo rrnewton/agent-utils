@@ -10,7 +10,7 @@ labels:
 - flake-triage
 - known-red
 created_at: 2026-11-28T20:44:00-05:00
-updated_at: 2026-12-01T07:50:00-05:00
+updated_at: 2026-12-01T13:14:00-05:00
 ---
 
 # Description
@@ -41,3 +41,5 @@ The screenshot harness steps (`vibe-talk.shots.screenshots-desks`, and the phone
 Filed 2026-11-28 at the lead coordinator's request (number allocated by the coordinator). It becomes a known-red signature once filed (liaison 1229). Related: #2175 (browser-load family), #2483 (the A/B used as the main control), #2536 (known-red entries by signature).
 
 2026-12-01 (cl-flaketriage): taken under #2655. Kept reds show a 45 s wait_for_function timeout (the harness multiplies a 15 s wait by 3); the red walks ran at normal pace up to this scene. From reading the code (inference): the scene scrolls once to the foot and waits for the jump chip, without the settle and re-scroll that scene 81 does. Next: the instrumented focused walks name the failing wait and the page state, then the wait gets fixed.
+
+2026-12-01 (cl-flaketriage): not reproduced. A probe (two focused desk walks and one full laptop-1280 walk, load1 162 to 168) found the page already at the foot of the list before the walk's one scroll, the channel reads settled, the jump chip shown before and after the scroll and the list unchanged after it; scene 82 was captured each time, and holding the drafts read through the scroll did not hide the chip either. The kept scene-82 reds (2026-11-28 to 11-30) predate the #2655 instrumentation and say only "Timeout 45000ms exceeded", and the scene has three such waits (root present, chip shown, root landed after the chip click), so the failing one is not known. Coordinator's decision: this issue stays open until the first instrumented scene-82 red names the wait and the page state; no defensive change without a named cause. The fix then follows test-first, with the shared channel-read settle from #2540.
