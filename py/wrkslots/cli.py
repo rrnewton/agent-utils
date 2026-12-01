@@ -14080,8 +14080,19 @@ def _helper_key(item: Mapping[str, object]) -> object:
 _REMOVAL_POLICY_KEY_BYTES = b'"removal_policy"'
 
 
+#: What to do about a journal _FinishJournalOverBound names (#2676).
+_OVER_BOUND_REMEDY = (
+    "remedy: inspect its x.removal_policy.abandoned entries by hand and report them; "
+    "diagnosis alone authorizes no mutation"
+)
+
+
 class _FinishJournalOverBound(Refusal):
-    """A finish journal over the journal bound that names a removal policy (#2676)."""
+    """A finish journal over the journal bound that names a removal policy (#2676).
+
+    The message names the file and why its helpers cannot be read; each caller
+    adds what it already did and what stays, since only the caller knows.
+    """
 
 
 def _finish_journal_for_helpers(path: Path) -> Mapping[str, object] | None:
@@ -14091,27 +14102,42 @@ def _finish_journal_for_helpers(path: Path) -> Mapping[str, object] | None:
     other journal reader), never the old 1 MiB bound: a size failure there
     read as "a helper is recorded", so a completed finish journal holding a
     long salvage list was kept by every recover and jammed every write.
-    Size alone never decides. A journal over the bound is scanned in chunks
-    for the removal-policy key that holds every helper record: absent, it
-    records no helper (None); present, it raises _FinishJournalOverBound,
-    which names the file. Unreadable or unparsable CONTENT raises as before
-    (Refusal, StateError, OSError or ValueError) and callers fail closed.
+
+    One descriptor, opened without following a symlink; its size (fstat)
+    chooses how it is read, never a refusal's text. At or under the bound it
+    is parsed whole. Over it, size alone still decides nothing: the bytes
+    are scanned in chunks for the removal-policy key that holds every helper
+    record. Absent, the journal records no helper (None); present, it raises
+    _FinishJournalOverBound, which names the file. Unreadable or unparsable
+    CONTENT raises as before (Refusal, StateError, OSError or ValueError) and
+    callers fail closed.
+
+    The scan looks for the key as every wrkslots writer emits it: Python's
+    json.dumps and Rust's serde_json write ASCII object keys unescaped. A key
+    spelled with a JSON escape (``"removal\\u005fpolicy"``) is the same key to
+    a JSON reader but is not found, so such a journal, which no wrkslots
+    writer produces, reads as recording no helper.
     """
 
-    try:
-        return _strict_json_object(
-            _read_bounded_regular_file(path, "finish journal", _JOURNAL_BYTES_LIMIT),
-            "finish journal",
-        )
-    except Refusal as exc:
-        if "safety bound" not in str(exc):
-            raise
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags)
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode):
             raise Refusal(f"finish journal is not a regular file: {path}")
+        if metadata.st_size <= _JOURNAL_BYTES_LIMIT:
+            chunks: list[bytes] = []
+            remaining = _JOURNAL_BYTES_LIMIT + 1
+            while remaining:
+                chunk = os.read(descriptor, min(remaining, 1 << 20))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            if remaining:
+                return _strict_json_object(b"".join(chunks), "finish journal")
+            # It grew past the bound while it was read: scan it from the start.
+            os.lseek(descriptor, 0, os.SEEK_SET)
         keep = len(_REMOVAL_POLICY_KEY_BYTES) - 1
         tail = b""
         while True:
@@ -14120,12 +14146,11 @@ def _finish_journal_for_helpers(path: Path) -> Mapping[str, object] | None:
                 return None
             window = tail + chunk
             if _REMOVAL_POLICY_KEY_BYTES in window:
+                size = os.fstat(descriptor).st_size
                 raise _FinishJournalOverBound(
-                    f"journal-over-bound: {path.name} is {metadata.st_size} bytes, over the "
+                    f"journal-over-bound: {path.name} is {size} bytes, over the "
                     f"{_JOURNAL_BYTES_LIMIT}-byte journal bound, and names a removal policy, so "
-                    "its recorded helpers cannot be read; state: the journal and the slot's hold "
-                    "stay, nothing was changed. remedy: inspect its x.removal_policy.abandoned "
-                    "entries by hand and report them; diagnosis alone authorizes no mutation"
+                    "its recorded helpers cannot be read"
                 )
             tail = window[-keep:]
     finally:
@@ -14162,8 +14187,11 @@ def _carry_recorded_helpers(selected_path: Path, payload: Mapping[str, object]) 
             # its bytes, the file records no helper to carry.
             return payload
         old_policy = _journal_removal_policy(selected_path, existing)
-    except _FinishJournalOverBound:
-        raise
+    except _FinishJournalOverBound as exc:
+        raise _FinishJournalOverBound(
+            f"{exc}; state: nothing was written, and the journal and the slot's hold stay. "
+            f"{_OVER_BOUND_REMEDY}"
+        ) from exc
     except (Refusal, StateError, OSError, ValueError) as exc:
         raise Refusal(
             f"{selected_path.name}: the finish journal could not be read to carry its "
@@ -14258,8 +14286,9 @@ def _journal_file_records_helpers(path: Path) -> bool:
 
     Unreadable or unparsable CONTENT counts as yes (fail closed). Size never
     does (#2676): the file is read at the general journal bound, and one over
-    it either names no removal policy (no helper) or is refused by name
-    (_FinishJournalOverBound propagates), never silently kept.
+    it either names no removal policy (no helper) or is named: the
+    _FinishJournalOverBound propagates, and the caller says what it already
+    did and what stays.
     """
 
     try:
@@ -14292,7 +14321,23 @@ def _clear_journal(
         _ensure_event_log(config)
     writer = event_writer or _event_writer(config, config.machine)
     selected_path = journal_path or _journal_path(config)
-    if payload.get("kind") == "finish" and _journal_file_records_helpers(selected_path):
+    if payload.get("kind") == "finish":
+        try:
+            recorded = _journal_file_records_helpers(selected_path)
+        except _FinishJournalOverBound as exc:
+            # #2676: this runs at the END of a finish, remove or recover, after
+            # its steps are done. Raising here would hide that work behind an
+            # error; it says what stands and keeps only the record, by name.
+            print(
+                f"wrkslots: WARNING: {exc}; state: the steps this command reported as done "
+                f"stand; only clearing the record was withheld, so {selected_path.name} and "
+                f"the slot's hold stay for 'wrkslots recover'. {_OVER_BOUND_REMEDY}",
+                file=sys.stderr,
+            )
+            return
+    else:
+        recorded = False
+    if recorded:
         # #2392 seat S1: a finish journal that still records a mutating helper
         # (launched, bound or abandoned, not proven gone) is the barrier that
         # helper's lifetime depends on, for this and older readers alike: it is

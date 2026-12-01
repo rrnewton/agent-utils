@@ -7,7 +7,7 @@ assignee: cl-census
 labels:
 - wrkslots
 created_at: 2026-12-01T09:13:00-05:00
-updated_at: 2026-12-01T09:13:00-05:00
+updated_at: 2026-12-01T11:21:00-05:00
 ---
 
 # Description
@@ -20,10 +20,11 @@ Why it was so large: almost all of it was one `salvage` entry's `ignored_files`,
 
 # Design
 
-- `_finish_journal_for_helpers` reads the finish journal at the general journal bound (`_JOURNAL_BYTES_LIMIT`, 16 MiB), like every other journal reader.
+- `_finish_journal_for_helpers` reads the finish journal at the general journal bound (`_JOURNAL_BYTES_LIMIT`, 16 MiB), like every other journal reader. It opens one descriptor; the file's size (fstat) chooses whether it is parsed whole or scanned, never the text of a refusal.
 - Size alone never decides. A journal over that bound is scanned in chunks for the `"removal_policy"` key, under which every helper record lives:
   - absent: the journal records no helper;
-  - present: the file is refused by name ("journal-over-bound: ..."), with its state and remedy. It is never silently kept and never read as "recorded".
+  - present: the file is named ("journal-over-bound: ...") with the remedy, and never read as "recorded". A journal write refuses ("state: nothing was written"). At the end of a finish, remove or recover, `_clear_journal` does not raise, since that would hide completed work behind an error. It warns by name that the steps the command reported stand and that only clearing the record was withheld, so the journal and the slot's hold stay.
+- The scan looks for the key unescaped, as every wrkslots writer emits it (Python's `json.dumps` and Rust's `serde_json` never escape ASCII key characters). A key spelled with a JSON escape is not found; the docstring says so and a test pins it.
 - Unreadable or unparsable content still counts as recorded (fail closed), as before.
 - Both `_journal_file_records_helpers`, which `_clear_journal` uses, and `_carry_recorded_helpers`, which `_write_journal` uses, read through it.
 - The Rust edition implements no helper barrier, so it has nothing to change here.
@@ -35,10 +36,14 @@ Why it was so large: almost all of it was one `salvage` entry's `ignored_files`,
   - a completed finish journal over 1 MiB with no helper reads as no helper, and a write carries nothing;
   - a helper recorded in a journal over 1 MiB still counts and is carried;
   - unparsable content still counts as recorded;
-  - over the journal bound, only the policy key decides: absent means no helper, present means the named refusal;
+  - over the journal bound, only the policy key decides: absent means no helper, present means the named refusal ("nothing was written" on a write);
+  - the file's size alone chooses parse or scan: at the bound it is parsed, one byte over it is scanned;
+  - over the bound with a policy, `_clear_journal` keeps only the record, says the reported steps stand, and never says "nothing was changed";
+  - the scan assumes an unescaped key (pinned);
   - the key is found even when it straddles a read boundary;
-  - `_clear_journal` removes a large completed finish journal, and keeps the same journal when it records a helper.
-- On main, 5 of these 6 tests fail. The unparsable-content test passes on main, because that behaviour is unchanged.
+  - `_clear_journal` removes a large completed finish journal, and keeps the same journal when it records a helper;
+  - end to end through the CLI, at writer level 2: a remove of a slot with 4,500 discarded ignored files warns `ignored-evidence-inline` and keeps the list inline (no summary), and its completed finish journal is over 1 MiB with no removal policy. Stopped just after the operation is recorded as completed, that journal makes a registry write refuse. One `wrkslots recover` clears it, and the write then succeeds.
+- On main, 9 of these 10 tests fail; on main the end-to-end remove itself keeps the journal as "helper-still-recorded". The unparsable-content test passes on main, because that behaviour is unchanged.
 
 # Notes
 
