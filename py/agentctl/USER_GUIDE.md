@@ -3643,7 +3643,9 @@ queueing, with the transcript proving no turn began, goes back to its lane
 (`input.repended`); only the rest, whose proof is ambiguous, are quarantined,
 never replayed. The same settle runs before a harness restart without
 quarantining, so a crash-looping harness never consumes one queued input per
-attempt. An unexpected harness exit is restarted with `--resume` (backoff, at
+attempt; an ambiguous item is held (`input.held`) until the next wrapper start.
+A combined (batched) input is returned only when the transcript proof names
+the input id itself and no member of its group was queued or already settled. An unexpected harness exit is restarted with `--resume` (backoff, at
 most 5 in 10 minutes, then exit 1 for the supervisor). When the harness died
 inside a turn, or the previous wrapper stopped uncleanly, the agent gets one
 notice telling it to re-read its records. The running harness's kernel identity

@@ -931,6 +931,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
             }
         }
+        // Transcript lookups must follow the environment the harness is
+        // actually launched with (#2668 review): the profile launch_env /
+        // unset_env set above can move the harness config directory from
+        // where this process would look.
+        config.config_directory = config
+            .adapter
+            .config_directory_in(&config.environment, &config.unset_env);
         if let Some(lines) = tool_preview_lines {
             config.tool_preview_lines = lines;
         }

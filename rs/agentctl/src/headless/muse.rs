@@ -47,7 +47,7 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
-use super::adapter::HarnessAdapter;
+use super::adapter::{effective_env_os, HarnessAdapter, TranscriptVerdict};
 use super::claude::{self, InputState, PermissionRequest, Signal};
 use super::events;
 
@@ -1027,13 +1027,18 @@ impl HarnessAdapter for MuseHarness {
     }
 
     fn config_directory(&self) -> Option<PathBuf> {
-        if let Some(home) = std::env::var_os("MUSE_HOME") {
+        self.config_directory_in(&[], &[])
+    }
+
+    fn config_directory_in(&self, environment: &[String], unset_env: &[String]) -> Option<PathBuf> {
+        if let Some(home) = effective_env_os("MUSE_HOME", environment, unset_env) {
             return Some(PathBuf::from(home));
         }
-        let base = std::env::var_os("XDG_DATA_HOME")
+        let base = effective_env_os("XDG_DATA_HOME", environment, unset_env)
             .map(PathBuf::from)
             .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+                effective_env_os("HOME", environment, unset_env)
+                    .map(|home| PathBuf::from(home).join(".local/share"))
             })?;
         Some(base.join("muse"))
     }
@@ -1107,13 +1112,74 @@ impl HarnessAdapter for MuseHarness {
         }
         // Zero intakes of this prompt prove absence; one proves receipt
         // and several are ambiguous, and both defeat the proof here. A
-        // torn record still carrying the prompt defeats it too.
+        // torn record still carrying the prompt defeats it too — in its
+        // JSON-escaped spelling as well as raw, or newlines and quotes
+        // in the prompt would slip past the raw comparison.
+        let escaped = serde_json::to_string(text).unwrap_or_default();
+        let escaped_inner = escaped
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or_default();
         !journal.lines().any(|row| {
             let Ok(record) = serde_json::from_str::<Value>(row) else {
-                return row.contains(text);
+                return row.contains(text) || row.contains(escaped_inner);
             };
             record["payload"]["record"]["command"]["prompt"].as_str() == Some(text)
         })
+    }
+
+    fn transcript_verdict(&self, transcript: &Path, uuid: &str, text: &str) -> TranscriptVerdict {
+        // One journal read for both proofs. The journal read is the
+        // recorded session's own file; a journal rotated by session
+        // compaction is a different session's file and proves nothing
+        // here beyond what this file holds.
+        if uuid.is_empty() || text.is_empty() {
+            return TranscriptVerdict::Unknown;
+        }
+        let Ok(journal) = std::fs::read_to_string(transcript) else {
+            return TranscriptVerdict::Unknown;
+        };
+        let id_mentioned = journal.contains(uuid);
+        let escaped = serde_json::to_string(text).unwrap_or_default();
+        let escaped_inner = escaped
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or_default();
+        let mut id_recorded = false;
+        let mut prompt_matches = 0usize;
+        let mut torn_prompt = false;
+        for row in journal.lines() {
+            match serde_json::from_str::<Value>(row) {
+                Ok(record) => {
+                    if record["payload"]["command_id"].as_str() == Some(uuid)
+                        || record["payload"]["commandId"].as_str() == Some(uuid)
+                    {
+                        id_recorded = true;
+                    }
+                    if record["payload"]["record"]["command"]["prompt"].as_str() == Some(text) {
+                        prompt_matches += 1;
+                    }
+                }
+                Err(_) => {
+                    if row.contains(text) || row.contains(escaped_inner) {
+                        torn_prompt = true;
+                    }
+                }
+            }
+        }
+        if id_recorded || prompt_matches == 1 {
+            return TranscriptVerdict::Received;
+        }
+        if !id_mentioned && prompt_matches == 0 && !torn_prompt {
+            return TranscriptVerdict::Absent;
+        }
+        TranscriptVerdict::Unknown
+    }
+
+    fn transcript_proof_names_input_id(&self) -> bool {
+        // An exec journal records the turn's command id outright; a
+        // serve journal records only the submitted (combined) prompt.
+        self.transport == Transport::Exec
     }
 
     fn preview_lines(&self) -> usize {
@@ -1729,6 +1795,24 @@ mod tests {
         assert!(!h.transcript_proves_absent(&journal, "u-exec", "never sent"));
         assert!(!h.transcript_proves_absent(&dir.join("absent.jsonl"), "u-new", "never sent"));
         assert!(!h.transcript_proves_absent(&journal, "u-new", ""));
+        assert_eq!(
+            h.transcript_verdict(&journal, "u-exec", "anything"),
+            TranscriptVerdict::Received
+        );
+        assert_eq!(
+            h.transcript_verdict(&journal, "u-new", "never sent"),
+            TranscriptVerdict::Absent
+        );
+        assert_eq!(
+            h.transcript_verdict(&journal, "u-other", "twice"),
+            TranscriptVerdict::Unknown
+        );
+        assert_eq!(
+            h.transcript_verdict(&dir.join("absent.jsonl"), "u-new", "never sent"),
+            TranscriptVerdict::Unknown
+        );
+        assert!(!MuseHarness::serve().transcript_proof_names_input_id());
+        assert!(MuseHarness::exec().transcript_proof_names_input_id());
         std::fs::remove_dir_all(&dir).ok();
     }
 

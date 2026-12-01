@@ -26,7 +26,9 @@
 //! one written to a harness that exited before queueing it — no `harness_queued_at`, and the
 //! transcript proving no turn began — returns to its lane (#2668), and only the rest, whose
 //! proof is ambiguous, are quarantined. The same settle runs before a harness restart without
-//! quarantining, so a crash loop never eats one queued input per attempt. When the harness
+//! quarantining, so a crash loop never eats one queued input per attempt. A combined
+//! (batched) input is returned only when the transcript proof names the input id itself and
+//! no member of its group was queued or already settled. When the harness
 //! exits unexpectedly it is restarted with `--resume SESSION`, with backoff, up to a limit;
 //! then the wrapper exits nonzero and its supervisor decides.
 //!
@@ -56,7 +58,7 @@ use fs2::FileExt;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::adapter::HarnessAdapter;
+use super::adapter::{HarnessAdapter, TranscriptVerdict};
 use super::approval::{self, Decision};
 use super::claude::{self, InputState, Signal};
 use super::control;
@@ -706,7 +708,15 @@ impl Wrapper {
     /// Settle `inflight/` items before a harness gets anything: proven by the transcript to
     /// `processed/`, provably unread back to their lane (#2668), the rest quarantined only
     /// when `quarantine` is set. Only wrapper start quarantines; before a harness restart an
-    /// ambiguous item stays inflight instead of being consumed on a guess once per attempt.
+    /// ambiguous item stays inflight (and says so) instead of being consumed on a guess once
+    /// per attempt.
+    ///
+    /// Decision (#2668 review): the restart settle still returns provably-unread items on
+    /// every attempt — only quarantining is once per wrapper start — so one transient crash
+    /// does not strand an input until the wrapper itself restarts. There is deliberately no
+    /// delivery-attempts cap on returning: a harness that exited before queueing never saw
+    /// the input, so the input cannot be what crashes it; an input that crashes a harness
+    /// after queueing fails closed below and is quarantined at the next wrapper start.
     fn recover(&mut self, quarantine: bool) -> Result<()> {
         let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
         let transcript = self.config.transcript();
@@ -717,18 +727,49 @@ impl Wrapper {
             };
             items.push((path, document));
         }
-        // Batch members share one harness input id, but only the head item is stamped when the
-        // harness queues it: a queued stamp anywhere in the group blocks returning any of it.
-        let queued_groups: HashSet<String> = items
+        // One delivery group: a combined batch shares its batch id (and harness input id);
+        // a lone input is its own group.
+        let group_of = |document: &Map<String, Value>| -> Option<String> {
+            document
+                .get("batch_id")
+                .or_else(|| document.get("harness_input_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        // Groups no member may be returned for: a queued stamp anywhere inflight (only a
+        // batch head is stamped when the harness queues the combined input), or a member
+        // already settled to processed/ — Started moves the head first, so an interrupted
+        // settlement must not strand the rest into a second delivery when the transcript
+        // proof cannot see members one by one (#2668 review).
+        let mut settled_groups: HashSet<String> = items
             .iter()
             .filter(|(_, document)| document.contains_key("harness_queued_at"))
+            .filter_map(|(_, document)| group_of(document))
+            .collect();
+        let inflight_batches: HashSet<String> = items
+            .iter()
             .filter_map(|(_, document)| {
                 document
-                    .get("harness_input_id")
+                    .get("batch_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
             .collect();
+        if !inflight_batches.is_empty() {
+            for path in queue::json_paths(&self.directories.processed)? {
+                let Ok(document) = queue::load_message(&path) else {
+                    continue;
+                };
+                if let Some(group) = group_of(&document) {
+                    if inflight_batches.contains(&group) {
+                        settled_groups.insert(group);
+                    }
+                }
+            }
+        }
+        // One transcript verdict per (input id, text): id-exact proofs share it across a
+        // batch group, prompt-based proofs still judge each member's own text.
+        let mut verdicts: HashMap<(String, String), TranscriptVerdict> = HashMap::new();
         for (path, mut document) in items {
             let uuid = document
                 .get("harness_input_id")
@@ -739,30 +780,32 @@ impl Wrapper {
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let proven = match (&uuid, &transcript) {
-                (Some(uuid), Some(transcript)) if written => self
-                    .config
-                    .adapter
-                    .transcript_received_for(transcript, uuid, text),
-                _ => false,
+            let verdict = match (&uuid, &transcript) {
+                (Some(uuid), Some(transcript)) if written => *verdicts
+                    .entry((uuid.clone(), text.to_owned()))
+                    .or_insert_with(|| {
+                        self.config
+                            .adapter
+                            .transcript_verdict(transcript, uuid, text)
+                    }),
+                _ => TranscriptVerdict::Unknown,
             };
-            if !proven {
+            if verdict != TranscriptVerdict::Received {
                 // #2668: written to a harness that exited before queueing it (no queued stamp
-                // anywhere in its group) with the transcript proving no turn began: the model
-                // provably never read it, so it returns to its lane. Anything less than that
-                // proof — no transcript to consult, a queued stamp, any transcript record of
-                // the input — stays for the sweep or a later settle, never replayed on a guess.
-                let unread = written
+                // anywhere in its group, no member already settled) with the transcript
+                // proving no turn began: the model provably never read it, so it returns to
+                // its lane. Anything less than that proof — no transcript to consult, a
+                // queued stamp, any transcript record of the input, a batch member on a
+                // prompt-only proof — stays for the sweep or a later settle, never replayed
+                // on a guess.
+                let group = group_of(&document);
+                let unread = verdict == TranscriptVerdict::Absent
                     && !document.contains_key("harness_queued_at")
-                    && match (&uuid, &transcript) {
-                        (Some(uuid), Some(transcript)) => {
-                            !queued_groups.contains(uuid)
-                                && self
-                                    .config
-                                    .adapter
-                                    .transcript_proves_absent(transcript, uuid, text)
-                        }
-                        _ => false,
+                    && !(document.contains_key("batch_id")
+                        && !self.config.adapter.transcript_proof_names_input_id())
+                    && match &group {
+                        Some(group) => !settled_groups.contains(group),
+                        None => true,
                     };
                 if unread {
                     let lane = match document.get("inflight_from").and_then(Value::as_str) {
@@ -779,18 +822,32 @@ impl Wrapper {
                     document.remove("inflight_at");
                     document.remove("harness_queued_at");
                     document.insert("delivery_state".to_owned(), json!("pending"));
-                    atomic_json(&path, &Value::Object(document))?;
                     let filename = path
                         .file_name()
                         .expect("listed path has a file name")
                         .to_owned();
-                    transition(&path, &lane.join(&filename))?;
+                    // Move first, then rewrite (#2668 review): a crash between the two
+                    // leaves the item pending with claim stamps the next claim overwrites,
+                    // never stamp-less in inflight/ where only quarantine could take it.
+                    let destination = lane.join(&filename);
+                    transition(&path, &destination)?;
+                    atomic_json(&destination, &Value::Object(document))?;
                     queue::remove_claim_lock(&self.directories, &filename);
                     self.emit(
                         "input.repended",
                         Some(&queue_id),
                         json!({"queue_id": queue_id, "harness_input_id": uuid.clone(),
                                "reason": "the harness exited before queueing it and no transcript turn exists; returned to its lane"}),
+                    )?;
+                } else if !quarantine && written {
+                    // Held ambiguous: visible at once, not only whenever the wrapper next
+                    // starts and quarantines it.
+                    let queue_id = queue::message_id_from_path(&path)?;
+                    self.emit(
+                        "input.held",
+                        Some(&queue_id),
+                        json!({"queue_id": queue_id, "harness_input_id": uuid.clone(),
+                               "reason": "delivery unproven; left inflight for wrapper-start recovery"}),
                     )?;
                 }
                 continue;

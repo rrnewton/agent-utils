@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use super::adapter::{effective_env_os, TranscriptVerdict};
 use super::events::{excerpt, SUMMARY_BYTES};
 use super::reply::{self, ReplyCall};
 
@@ -780,6 +781,10 @@ pub fn parse(line: &Value) -> Vec<Signal> {
 /// `<config>` is `$CLAUDE_CONFIG_DIR` or `~/.claude`.
 #[must_use]
 pub fn transcript_path(cwd: &Path, session: &str, config: &Path) -> PathBuf {
+    // The harness records the working directory the kernel reports for
+    // it, with symlinks resolved; encode the same spelling or recovery
+    // reads a project directory the harness never wrote (#2668 review).
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let encoded: String = cwd
         .to_string_lossy()
         .chars()
@@ -794,10 +799,20 @@ pub fn transcript_path(cwd: &Path, session: &str, config: &Path) -> PathBuf {
 /// Claude Code's configuration directory for this process.
 #[must_use]
 pub fn config_directory() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
+    config_directory_in(&[], &[])
+}
+
+/// [`config_directory`] under a launch environment (`environment`
+/// entries, then `unset_env` removals, over this process's values).
+#[must_use]
+pub fn config_directory_in(environment: &[String], unset_env: &[String]) -> Option<PathBuf> {
+    effective_env_os("CLAUDE_CONFIG_DIR", environment, unset_env)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
+        .or_else(|| {
+            effective_env_os("HOME", environment, unset_env)
+                .map(|home| PathBuf::from(home).join(".claude"))
+        })
 }
 
 /// Whether the transcript at `path` proves that the model received input `uuid`: a `user` entry
@@ -830,31 +845,60 @@ pub fn transcript_received(path: &Path, uuid: &str) -> bool {
     false
 }
 
-/// Whether the transcript proves no turn ever began for input `uuid`
-/// (#2668): the input id appears nowhere in it. The scan is stricter
-/// than [`transcript_received`]'s turn matching on purpose — any
-/// record naming the input, even a lone queue operation, defeats the
-/// proof, because a resumed harness might still surface it. A missing
-/// transcript proves absence: its path is deterministic for the
-/// session, the wrapper refuses a second writer on the session, and
-/// only a harness that started a turn creates the file. Any other
-/// read error proves nothing.
+/// What the transcript proves about input `uuid`, in one scan
+/// (#2668). Absence is stricter than [`transcript_received`]'s turn
+/// matching on purpose: any record naming the input, even a lone
+/// queue operation, defeats it, because a resumed harness might
+/// still surface it. A missing transcript proves absence: its path
+/// is deterministic for the session, the wrapper refuses a second
+/// writer on the session, and only a harness that started a turn
+/// creates the file. Any other read error proves nothing.
 #[must_use]
-pub fn transcript_proves_absent(path: &Path, uuid: &str) -> bool {
+pub fn transcript_verdict(path: &Path, uuid: &str) -> TranscriptVerdict {
     if uuid.is_empty() {
-        return false;
+        return TranscriptVerdict::Unknown;
     }
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return TranscriptVerdict::Absent;
+        }
+        Err(_) => return TranscriptVerdict::Unknown,
     };
+    let mut mentioned = false;
     for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { return false };
-        if line.contains(uuid) {
-            return false;
+        let Ok(line) = line else {
+            return TranscriptVerdict::Unknown;
+        };
+        if !line.contains(uuid) {
+            continue;
+        }
+        mentioned = true;
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            return TranscriptVerdict::Unknown;
+        };
+        let user = entry.get("type").and_then(Value::as_str) == Some("user")
+            && entry.get("uuid").and_then(Value::as_str) == Some(uuid);
+        let attachment = entry.get("attachment");
+        let absorbed = attachment.is_some_and(|attachment| {
+            attachment.get("type").and_then(Value::as_str) == Some("queued_command")
+                && attachment.get("source_uuid").and_then(Value::as_str) == Some(uuid)
+        });
+        if user || absorbed {
+            return TranscriptVerdict::Received;
         }
     }
-    true
+    if mentioned {
+        TranscriptVerdict::Unknown
+    } else {
+        TranscriptVerdict::Absent
+    }
+}
+
+/// Whether the transcript proves no turn ever began for input `uuid`.
+#[must_use]
+pub fn transcript_proves_absent(path: &Path, uuid: &str) -> bool {
+    transcript_verdict(path, uuid) == TranscriptVerdict::Absent
 }
 
 /// A `--claude-bin` resolved to the real harness binary (#1221).
@@ -1103,6 +1147,18 @@ impl super::adapter::HarnessAdapter for ClaudeHarness {
 
     fn transcript_proves_absent(&self, transcript: &Path, uuid: &str, _text: &str) -> bool {
         transcript_proves_absent(transcript, uuid)
+    }
+
+    fn transcript_verdict(&self, transcript: &Path, uuid: &str, _text: &str) -> TranscriptVerdict {
+        transcript_verdict(transcript, uuid)
+    }
+
+    fn transcript_proof_names_input_id(&self) -> bool {
+        true
+    }
+
+    fn config_directory_in(&self, environment: &[String], unset_env: &[String]) -> Option<PathBuf> {
+        config_directory_in(environment, unset_env)
     }
 
     fn preview_lines(&self) -> usize {
@@ -1543,10 +1599,46 @@ mod tests {
         ));
         assert!(!transcript_proves_absent(&path, ""));
         assert_eq!(
+            transcript_verdict(&path, "u-idle"),
+            TranscriptVerdict::Received
+        );
+        assert_eq!(
+            transcript_verdict(&path, "u-lone"),
+            TranscriptVerdict::Unknown
+        );
+        assert_eq!(
+            transcript_verdict(&path, "u-never"),
+            TranscriptVerdict::Absent
+        );
+        assert_eq!(
+            transcript_verdict(&dir.join("absent.jsonl"), "u-idle"),
+            TranscriptVerdict::Absent
+        );
+        assert_eq!(
             transcript_path(Path::new("/tmp/a.b"), "s", Path::new("/c")),
             PathBuf::from("/c/projects/-tmp-a-b/s.jsonl")
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_directory_follows_the_launch_environment() {
+        // #2668 review: recovery reads the transcript where the launched
+        // harness was told to write, not where this process would.
+        assert_eq!(
+            config_directory_in(&["CLAUDE_CONFIG_DIR=/launch".to_owned()], &[]),
+            Some(PathBuf::from("/launch"))
+        );
+        assert_eq!(
+            config_directory_in(
+                &[
+                    "CLAUDE_CONFIG_DIR=/launch".to_owned(),
+                    "HOME=/home2".to_owned()
+                ],
+                &["CLAUDE_CONFIG_DIR".to_owned()]
+            ),
+            Some(PathBuf::from("/home2/.claude"))
+        );
     }
 
     #[test]

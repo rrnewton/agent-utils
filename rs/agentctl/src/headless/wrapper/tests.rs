@@ -74,7 +74,8 @@ fn a_wrapper_whose_directory_moved_between_open_and_lock_refuses_and_gives_the_l
 /// prompt and running the call as a host hook allowed it, `SELFASK` also trying to answer it
 /// itself through the control socket); `HOOKDENY` runs one a hook refuses outright;
 /// `FAKE_MODE=silent` never acknowledges; `FAKE_MODE=crash` exits on
-/// the first input; `FAKE_MODE=queueonly` acknowledges but never starts; `FAKE_MODE=crashmid`
+/// the first input; `FAKE_MODE=queuecrash` acknowledges (`queued`) then exits;
+/// `FAKE_MODE=queueonly` acknowledges but never starts; `FAKE_MODE=crashmid`
 /// exits inside a `SLOW` turn. It appends its argv to `FAKE_ARGS_LOG` and records received inputs in
 /// `FAKE_TRANSCRIPT` the way Claude Code's transcript does.
 const FAKE_HARNESS: &str = r#"
@@ -243,6 +244,9 @@ while True:
         continue
     if mode == "crash":
         sys.exit(3)
+    if mode == "queuecrash":
+        life(message["uuid"], "queued")
+        sys.exit(4)
     life(message["uuid"], "queued")
     if mode == "queueonly":
         continue
@@ -917,6 +921,81 @@ fn restart_resumes_the_session_and_recovery_settles_inflight_items() {
 }
 
 #[test]
+fn recovery_never_repends_a_batch_member_whose_group_was_queued_or_settled() {
+    // #2668 review: only a batch head carries the queued stamp, and Started settles the head
+    // to processed/ before its members. Neither gap may strand a member into a second
+    // delivery: a queued stamp anywhere in the group, or a member already in processed/,
+    // blocks returning the rest even when the transcript cannot see them one by one.
+    let fixture = Fixture::new("batchguard", "normal");
+    let handle = fixture.start();
+    fixture.enqueue("m1", "first", json!({}));
+    fixture.wait("m1", || {
+        fixture.state("m1") == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+    let inflight = fixture.queue().join("inflight");
+    for (id, stamps) in [
+        (
+            "q-head",
+            json!({"paste_tracking": true, "inflight_from": "inbox.v2", "paste_started_at": 1.0,
+                          "batch_id": "0e0e0e0e-0000-4000-8000-000000000010",
+                          "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000010",
+                          "harness_queued_at": 1.0}),
+        ),
+        (
+            "q-member",
+            json!({"paste_tracking": true, "inflight_from": "inbox.v2", "paste_started_at": 1.0,
+                          "batch_id": "0e0e0e0e-0000-4000-8000-000000000010",
+                          "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000010"}),
+        ),
+        (
+            "s-member",
+            json!({"paste_tracking": true, "inflight_from": "inbox.v2", "paste_started_at": 1.0,
+                          "batch_id": "0e0e0e0e-0000-4000-8000-000000000020",
+                          "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000020"}),
+        ),
+        (
+            "solo",
+            json!({"paste_tracking": true, "inflight_from": "inbox.v2", "paste_started_at": 1.0,
+                          "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000030"}),
+        ),
+    ] {
+        let mut item = json!({"id": id, "text": format!("item {id}"), "queued_at": 1.0,
+                              "possibly_submitted": true});
+        item.as_object_mut()
+            .unwrap()
+            .extend(stamps.as_object().unwrap().clone());
+        atomic_json(&inflight.join(format!("{id}.json")), &item).unwrap();
+    }
+    // The settled head of the second group, as an interrupted Started settlement leaves it.
+    atomic_json(
+        &fixture.queue().join("processed/s-head.json"),
+        &json!({"id": "s-head", "text": "item s-head", "queued_at": 1.0,
+                "batch_id": "0e0e0e0e-0000-4000-8000-000000000020",
+                "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000020",
+                "delivery_state": "processed"}),
+    )
+    .unwrap();
+    let handle = fixture.start();
+    fixture.wait("solo delivered", || {
+        fixture.state("solo") == Some(queue::MessageState::Processed)
+    });
+    for id in ["q-head", "q-member", "s-member"] {
+        assert_eq!(
+            fixture.state(id),
+            Some(queue::MessageState::Failed),
+            "{id} must be quarantined, never returned"
+        );
+        assert!(
+            !fixture.has_event("input.repended", |data| data["queue_id"] == id),
+            "{id} was repended"
+        );
+    }
+    assert!(fixture.has_event("input.repended", |data| data["queue_id"] == "solo"));
+    fixture.stop(handle);
+}
+
+#[test]
 fn a_harness_crash_before_queueing_repends_the_item_and_a_healthy_generation_delivers_it_once() {
     let mut fixture = Fixture::new("crash", "crash");
     fixture.config.max_restarts = 1;
@@ -957,9 +1036,14 @@ fn a_harness_crash_before_queueing_repends_the_item_and_a_healthy_generation_del
         .iter()
         .any(|a| a == "FAKE_MODE=normal"));
     let handle = fixture.start();
-    fixture.wait("delivered", || {
-        fixture.state("doomed") == Some(queue::MessageState::Processed)
+    // The queue stamp moves before the started event is logged; wait for the event itself.
+    fixture.wait("started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "doomed")
     });
+    assert_eq!(
+        fixture.state("doomed"),
+        Some(queue::MessageState::Processed)
+    );
     // The wrapper that gave up left a restart notice for the next generation.
     fixture.wait("notice queued", || fixture.state("restart-g2").is_some());
     assert_eq!(
@@ -1012,9 +1096,15 @@ fn a_crash_loop_never_quarantines_and_pending_survive_to_a_healthy_generation() 
         .any(|a| a == "FAKE_MODE=normal"));
     let handle = fixture.start();
     for id in ["loop-a", "loop-b", "loop-c"] {
-        fixture.wait("delivered", || {
-            fixture.state(id) == Some(queue::MessageState::Processed)
+        // The queue stamp moves before the started event is logged; wait for the event.
+        fixture.wait("started", || {
+            fixture.has_event("input.started", |data| data["queue_id"] == id)
         });
+        assert_eq!(
+            fixture.state(id),
+            Some(queue::MessageState::Processed),
+            "{id} not settled by its start"
+        );
         assert_eq!(
             fixture
                 .events()
@@ -1025,6 +1115,57 @@ fn a_crash_loop_never_quarantines_and_pending_survive_to_a_healthy_generation() 
             "{id} started more than once"
         );
     }
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_harness_that_exits_after_queueing_holds_the_item_until_wrapper_start_quarantines_it_once() {
+    // #2668 review: queued then dead is unproven forever — held inflight across harness
+    // restarts (visible as input.held, never repended), quarantined exactly once when the
+    // next wrapper starts.
+    let mut fixture = Fixture::new("queuecrash", "queuecrash");
+    fixture.config.max_restarts = 3;
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &NoHooks));
+    fixture.wait("idle", || {
+        fixture.has_event("status", |data| data["status"] == "idle")
+    });
+    fixture.enqueue("stuck", "hello", json!({}));
+    fixture.wait("held", || {
+        fixture.has_event("input.held", |data| data["queue_id"] == "stuck")
+    });
+    assert_eq!(fixture.state("stuck"), Some(queue::MessageState::Inflight));
+    assert!(!fixture.has_event("input.repended", |data| data["queue_id"] == "stuck"));
+    fixture.stop(handle);
+    for argument in &mut fixture.config.command {
+        if argument == "FAKE_MODE=queuecrash" {
+            *argument = "FAKE_MODE=normal".to_owned();
+        }
+    }
+    assert!(fixture
+        .config
+        .command
+        .iter()
+        .any(|a| a == "FAKE_MODE=normal"));
+    let handle = fixture.start();
+    fixture.wait("quarantined", || {
+        fixture.events().iter().any(|event| {
+            event.kind == "error"
+                && event.data["class"] == "possibly_submitted"
+                && event.data["queue_id"] == "stuck"
+        })
+    });
+    assert_eq!(fixture.state("stuck"), Some(queue::MessageState::Failed));
+    assert_eq!(
+        fixture
+            .events()
+            .iter()
+            .filter(|event| event.kind == "error"
+                && event.data["class"] == "possibly_submitted"
+                && event.data["queue_id"] == "stuck")
+            .count(),
+        1
+    );
     fixture.stop(handle);
 }
 

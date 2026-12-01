@@ -15,6 +15,39 @@ use serde_json::Value;
 use super::claude::{self, Signal};
 use super::muse;
 
+/// What a harness transcript proves about one queued input (#2668).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TranscriptVerdict {
+    /// A turn for the input began: the model has it.
+    Received,
+    /// No turn ever began for the input: the model provably never read it.
+    Absent,
+    /// Neither can be proved; callers fail closed.
+    Unknown,
+}
+
+/// Environment variable `name` as a launched harness sees it: this
+/// process's value, then launch `environment` entries in order, then
+/// `unset_env` removals — the order the wrapper applies them at spawn.
+pub(crate) fn effective_env_os(
+    name: &str,
+    environment: &[String],
+    unset_env: &[String],
+) -> Option<std::ffi::OsString> {
+    let mut value = std::env::var_os(name);
+    for entry in environment {
+        if let Some((key, entry_value)) = entry.split_once('=') {
+            if key == name {
+                value = Some(std::ffi::OsString::from(entry_value));
+            }
+        }
+    }
+    if unset_env.iter().any(|removed| removed == name) {
+        value = None;
+    }
+    value
+}
+
 /// One headless harness the wrapper can drive. Adapters may keep
 /// per-launch state (a protocol's server version, a session it confirmed),
 /// so the wrapper holds one instance per agent, not a shared static.
@@ -147,6 +180,19 @@ pub trait HarnessAdapter: std::fmt::Debug + Send + Sync {
     /// The harness configuration directory, for transcript lookups.
     fn config_directory(&self) -> Option<PathBuf>;
 
+    /// The configuration directory under a launch environment: profile
+    /// `launch_env`/`unset_env` can move where the harness really
+    /// writes its transcript, so recovery must look where the harness
+    /// was told to write, not where this process would (#2668 review).
+    /// The default ignores the launch environment.
+    fn config_directory_in(
+        &self,
+        _environment: &[String],
+        _unset_env: &[String],
+    ) -> Option<PathBuf> {
+        self.config_directory()
+    }
+
     /// The transcript of `session` running in `cwd`, when the harness keeps one.
     fn transcript_path(&self, cwd: &Path, session: &str, config: &Path) -> PathBuf;
 
@@ -169,6 +215,29 @@ pub trait HarnessAdapter: std::fmt::Debug + Send + Sync {
     /// transcript, a torn record, an ambiguous match — is `false`, and
     /// the caller fails closed. The default proves nothing.
     fn transcript_proves_absent(&self, _transcript: &Path, _uuid: &str, _text: &str) -> bool {
+        false
+    }
+
+    /// Received, absent or unknown for one input, judged in one
+    /// transcript read where the harness supports it (recovery over a
+    /// crash-loop backlog must not re-read a large transcript per
+    /// item). The default composes the two proofs above.
+    fn transcript_verdict(&self, transcript: &Path, uuid: &str, text: &str) -> TranscriptVerdict {
+        if self.transcript_received_for(transcript, uuid, text) {
+            TranscriptVerdict::Received
+        } else if self.transcript_proves_absent(transcript, uuid, text) {
+            TranscriptVerdict::Absent
+        } else {
+            TranscriptVerdict::Unknown
+        }
+    }
+
+    /// Whether this harness's transcript proof names the caller input
+    /// id itself. A proof by submitted prompt alone (Muse serve)
+    /// records a combined batch prompt, never a member's own text, so
+    /// it cannot see batch members one by one: they are never returned
+    /// on it (#2668 review).
+    fn transcript_proof_names_input_id(&self) -> bool {
         false
     }
 
