@@ -1,15 +1,15 @@
 ---
 title: 'foreign-cleanup-census-deadline-flake: external_cleanup_reaches_session_and_generation_members fails under parallel load because the census did not converge before its deadline'
-status: open
+status: closed
 priority: 2
 issue_type: bug
-assignee: unassigned
+assignee: cl-flaketriage
 labels:
 - agentctl
 - tests
 - flake-triage
 created_at: 2026-11-30T09:15:00-05:00
-updated_at: 2026-11-30T09:15:00-05:00
+updated_at: 2026-11-30T20:21:00-05:00
 ---
 
 # Description
@@ -37,3 +37,19 @@ The runs: release build of main as the gate's `rust.agentctl.test` step builds i
 # Notes
 
 Filed 2026-11-30 by cl-flaketriage for coordb, found during the `#2575 agentctl-lib-tests-parallel-flake` runs; the number is from coordb. Related: `#2575`, `#2563`, owner rule 346. cl-flaketriage keeps the run logs.
+
+## Resolution
+
+Fixed in c7a924009 (2026-11-30, cl-flaketriage). It landed as ee6de8b34 replayed onto main; the change's one file is identical to the gated one:
+
+    $ git rev-parse ee6de8b34:rs/agentctl/src/foreign/ownership.rs c7a924009:rs/agentctl/src/foreign/ownership.rs
+    9ef3a46843134ee28575579103180de28e48829f
+    9ef3a46843134ee28575579103180de28e48829f
+
+- Cause: `kill_harness_tree` gives its census half the wait bound (`census_deadline = started + bound / 2`). The test passed 5 s, so a first full /proc scan longer than 2.5 s ended the census before a second round could show it had converged. Every member was signalled, but `converged` reported host speed.
+- Fix, test-only: the test passes a 600 s bound, a hang backstop; the census still stops at the first round that finds no new member. The PID-publish wait and the shared `wait_gone` helper are 120 s backstops that return as soon as their condition holds. The product's default bound is unchanged.
+- Red first on main: the bound cut to 1 ms fails with the gate's exact message, "3 process(es) signalled; the census did not converge before the deadline". Negative: a record pinned on a decoy outside the tree fails at once ("1 process(es) signalled"), so the test still asserts that the cleanup reaches the tree.
+- Gate pass on ee6de8b34: 54 path-selected steps, none failed, incomplete or known-red; the test ran ok in `rust.agentctl.test`.
+- Evidence: the test alone 10/10 and the `foreign::` module 5/5; full 316-thread library runs 5/5. Main's own version also passed those slower full runs, so they show no regression but do not prove the fix; the red-first does. fmt and clippy clean.
+- FOLLOW-UP, coverage gap: with a record of the WRONG generation, the test still passes. This tree's members are all reachable without the generation path, because the `setsid` child is still the leader's child, so the test does not exercise generation-only reach. A tree member reachable only by its generation (for example one re-parented away from the leader) would cover it. It is not filed separately yet.
+- Related: whether production cleanup should converge on a hot host inside half its default bound is a product question, left open.
