@@ -2153,6 +2153,24 @@ mod tests {
     }
 
     #[test]
+    fn pane_not_found_envelope_survives_display_quoting() {
+        // Real stderr through the real client: a multi-line, non-ASCII error envelope is
+        // quoted by `display()` on its way into the failure message, and the session layer
+        // must still read `pane_not_found` out of it (#2583).
+        let runner = FakeRunner::with_outputs(vec![output(
+            1,
+            "",
+            "{\n  \"error\": {\n    \"code\": \"pane_not_found\",\n    \"message\": \"no live process for pane w1:p1; saved directory /home/user/café (deleted) is unavailable\"\n  }\n}\n",
+        )]);
+        let error = client("direct", runner).process_info("w1:p1").unwrap_err();
+        assert_eq!(
+            crate::session::error_code(&error.to_string()).as_deref(),
+            Some("pane_not_found"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn process_info_refuses_a_response_for_another_pane() {
         let runner = FakeRunner::with_outputs(vec![output(
             0,

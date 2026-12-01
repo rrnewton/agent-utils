@@ -421,16 +421,21 @@ first runs from different projects cannot create duplicate labels. Running the t
 bring-up work once; running it against half-built state completes only the missing part.
 
 Re-validation also includes **liveness**. A pane left behind by a failed Herdr restore (its saved
-directory is gone) is still listed, but it has no process: the listing carries a restore error, or
-`pane process-info` answers `pane_not_found` while the listing still shows the pane. When either
-signal proves a pane in the command workspace dead -- on the cached path or when re-resolving from
-labels -- bring-up closes that tab and re-creates it under the same label, then proceeds; one line
-on stderr says the dead restored pane was replaced. Nothing is closed on weaker evidence: a live
-or busy pane (a pane whose process still answers counts as alive even when its listing carries a
-restore error -- a person may have restarted it in place), a pane in another workspace, and a
-control call that failed for an unrelated reason all leave the session untouched. A failed close
-leaves the session as it is; a failed re-create has already closed the old tab, and the next run
-re-creates it. Both are reported plainly (exit 69), with no retry loop.
+directory is gone) is still listed, but it has no process. Bring-up always asks `pane process-info`
+(one call): a pane whose process answers is alive, even when its listing still carries a restore
+error -- a person may have restarted the pane in place. A pane counts as dead only when
+`process-info` answers with a Herdr error envelope (never a timeout or an invoke failure) whose
+code is `pane_not_found`, or when that envelope accompanies a restore error in the listing. When
+a pane in the command workspace is proven dead that way -- on the cached path or when re-resolving
+from labels -- bring-up closes that tab and re-creates it under the same label, then proceeds; one
+line on stderr says the dead restored pane was replaced. On the run that just started the Herdr
+server the session may still be restoring, so only a confirmed restore error counts then; a bare
+`pane_not_found` is left for the next run. Nothing is closed on weaker evidence: a live or busy
+pane, a pane in another workspace, and a control call that failed for an unrelated reason all
+leave the session untouched; a restore error whose `process-info` failed without an envelope is
+refused plainly (exit 69) rather than judged. A failed close leaves the session as it is; a failed
+re-create has already closed the old tab, and the next run re-creates it. Both are reported
+plainly (exit 69), with no retry loop.
 
 ### Why the server must start via `systemd-run`
 

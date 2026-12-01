@@ -23,6 +23,7 @@ from herdr_run.client import (
     SERVER_WORKER_THREADS,
 )
 from herdr_run.errors import EXIT_UNAVAILABLE, HerdrUnavailable
+from herdr_run.session import _is_pane_not_found
 from herdr_run.textfmt import os_error_text
 
 
@@ -616,3 +617,21 @@ def test_live_broker_call_delivers_dollar_text_byte_for_byte() -> None:
     )
     assert printed.returncode == 0, printed.stderr
     assert printed.stdout.splitlines() == [EXPANSION_PAYLOAD, "$PROBE", "$$"], printed
+
+
+def test_pane_not_found_envelope_survives_display_quoting() -> None:
+    """Real stderr through the real client: a multi-line, non-ASCII error envelope is
+    quoted by ``display()`` on its way into the failure message, and the session layer
+    must still read ``pane_not_found`` out of it (#2583)."""
+    stderr = (
+        '{\n  "error": {\n    "code": "pane_not_found",\n'
+        '    "message": "no live process for pane w1:p1; '
+        'saved directory /home/user/café (deleted) is unavailable"\n  }\n}\n'
+    )
+    runner = RecordingRunner([(1, "", stderr)])
+    client = HerdrClient(herdr_bin="fixture-herdr", run=runner)
+
+    with pytest.raises(HerdrUnavailable) as caught:
+        client.process_info("w1:p1")
+
+    assert _is_pane_not_found(str(caught.value))

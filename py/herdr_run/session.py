@@ -237,24 +237,79 @@ def _enforce_pane_cap(
     raise HerdrUnavailable(message)
 
 
-def _is_pane_not_found(error_text: str) -> bool:
-    """Did a failed control call answer with Herdr's ``pane_not_found`` error ENVELOPE?
+def _decode_quoted(text: str) -> str:
+    """Undo :func:`herdr_run.textfmt.quote` escaping, so escaped JSON can be parsed.
+
+    A failed control call's detail is shown through ``display()``, which quotes the whole
+    detail when Herdr's error text holds a line break or a non-ASCII character (a deleted
+    directory's name, say). The envelope is still in there, escaped; decoding the escapes
+    (``\\"``, ``\\\\``, ``\\n``, ``\\r``, ``\\t``, ``\\u{hex}``) recovers it.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if character != "\\" or index + 1 >= len(text):
+            out.append(character)
+            index += 1
+            continue
+        following = text[index + 1]
+        if following == "u" and text[index + 2 : index + 3] == "{":
+            end = text.find("}", index + 3)
+            if end > 0:
+                try:
+                    out.append(chr(int(text[index + 3 : end], 16)))
+                    index = end + 1
+                    continue
+                except (ValueError, OverflowError):
+                    pass
+            out.append(character)
+            index += 1
+        elif following == "n":
+            out.append("\n")
+            index += 2
+        elif following == "r":
+            out.append("\r")
+            index += 2
+        elif following == "t":
+            out.append("\t")
+            index += 2
+        elif following in ('"', "\\"):
+            out.append(following)
+            index += 2
+        else:
+            out.append(character)
+            index += 1
+    return "".join(out)
+
+
+def _error_code(error_text: str) -> str | None:
+    """Herdr's error code from a failed control call's text, or ``None`` when unparseable.
 
     The code is read out of the parsed JSON envelope, never matched as a substring: an error
-    body that merely mentions ``pane_not_found`` (another code's message, a non-JSON preview)
-    is an ambiguous failure, and ambiguous failures are not evidence of death.
+    body that merely mentions a code (another code's message, a non-JSON preview, a timeout
+    that never reached Herdr) yields ``None``, and ``None`` is not evidence of anything.
+    The text is tried as-is and with ``display()`` quoting undone.
     """
-    start = error_text.find("{")
-    if start < 0:
-        return False
-    try:
-        document, _end = json.JSONDecoder().raw_decode(error_text[start:])
-    except ValueError:
-        return False
-    if not isinstance(document, dict):
-        return False
-    error = document.get("error")
-    return isinstance(error, dict) and error.get("code") == "pane_not_found"
+    for candidate in (error_text, _decode_quoted(error_text)):
+        start = candidate.find("{")
+        if start < 0:
+            continue
+        try:
+            document, _end = json.JSONDecoder().raw_decode(candidate[start:])
+        except ValueError:
+            continue
+        if not isinstance(document, dict):
+            continue
+        error = document.get("error")
+        if isinstance(error, dict) and isinstance(error.get("code"), str):
+            return str(error["code"])
+    return None
+
+
+def _is_pane_not_found(error_text: str) -> bool:
+    """Did a failed control call answer with Herdr's ``pane_not_found`` error ENVELOPE?"""
+    return _error_code(error_text) == "pane_not_found"
 
 
 def _dead_pane_reason(
@@ -265,9 +320,11 @@ def _dead_pane_reason(
     A pane left behind by a failed Herdr restore is still listed, but it has no process.
     ``process-info`` is always asked (one call): a pane whose process answers is alive, even
     when the listing still carries a restore error -- a person may have restarted the pane
-    in place after the failed restore. Death needs the process to NOT answer, plus one of:
-    ``process-info``'s ``pane_not_found`` envelope, or a non-empty ``restore_error`` in the
-    listing. A control call that failed for an unrelated reason, without a restore error,
+    in place after the failed restore. Death needs ``process-info`` to answer with a Herdr
+    error envelope (never a timeout or an invoke failure), plus one of: the envelope's code
+    is ``pane_not_found``, or the listing carries a non-empty ``restore_error``. A restore
+    error whose ``process-info`` failed WITHOUT an envelope is refused outright (exit 69):
+    behind that timeout the pane may be live. Any other failure, without a restore error,
     is NOT evidence: failing closed only costs a refused replacement, while closing a live
     or human-used pane would destroy work.
 
@@ -278,12 +335,22 @@ def _dead_pane_reason(
     try:
         client.process_info(pane.pane_id)
     except HerdrUnavailable as exc:
-        if _is_pane_not_found(str(exc)):
+        code = _error_code(str(exc))
+        if code == "pane_not_found":
             if server_just_started and not pane.restore_error:
                 return None
             return "pane process-info reports pane_not_found"
         if pane.restore_error:
-            return "pane list reports a restore error and process-info does not answer"
+            if code is not None:
+                return "pane list reports a restore error and process-info does not answer"
+            # A restore error plus a failure that never became a Herdr error envelope (a
+            # control-call timeout, an invoke failure) proves nothing either way: the pane
+            # may have been restarted in place and be live behind the timeout. Refuse
+            # plainly rather than close on a guess or hand back a possibly-dead pane.
+            raise HerdrUnavailable(
+                f"pane {quote(pane.pane_id)} carries a restore error, but process-info "
+                f"failed without a Herdr error envelope ({exc}); refusing to judge it"
+            ) from exc
         return None
     return None
 
@@ -326,6 +393,12 @@ def _replace_dead_pane(
                 f"cannot lock dead pane {quote(pane.pane_id)} before replacing it: "
                 f"{os_error_text(exc)}"
             ) from exc
+        # Re-judged first, then re-listed, then closed at once: the gap between the last
+        # check and the close holds nothing but the listing it is checked against.
+        reason = _dead_pane_reason(client, pane, server_just_started=server_just_started)
+        if reason is None:
+            # Another invocation re-created the pane in the meantime: use it as it stands.
+            return tab_id
         try:
             listed = client.panes(workspace_id)
         except HerdrUnavailable as exc:
@@ -344,10 +417,6 @@ def _replace_dead_pane(
                 f"tab {quote(tab_id)} held one pane when surveyed but holds {len(siblings)} "
                 "now; refusing to close it with a live sibling inside"
             )
-        reason = _dead_pane_reason(client, current, server_just_started=server_just_started)
-        if reason is None:
-            # Another invocation re-created the pane in the meantime: use it as it stands.
-            return tab_id
         try:
             client.close_tab(tab_id)
         except HerdrUnavailable as exc:
@@ -364,8 +433,8 @@ def _replace_dead_pane(
             ) from exc
         created.append("tab")
         output.diagnostic(
-            f"herdr-run: replaced dead restored pane {pane.pane_id} (tab {tab_id}) in workspace "
-            f"{config.workspace}: {reason}"
+            f"herdr-run: replaced dead restored pane {quote(pane.pane_id)} "
+            f"(tab {quote(tab_id)}) in workspace {quote(config.workspace)}: {reason}"
         )
         return new_tab_id
     finally:

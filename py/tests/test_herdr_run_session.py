@@ -627,11 +627,30 @@ def test_tab_split_between_listings_is_not_closed(tmp_path: object) -> None:
     _kill_pane(fake, first.pane_id, restore_error=True)
     fake.split_on_next_list = first.tab_id
 
-    with pytest.raises(HerdrUnavailable):
+    with pytest.raises(HerdrUnavailable) as caught:
         resolve_target(_client(fake), config, "agent", use_cache=False)
 
+    assert caught.value.exit_code == 69
+    assert "refusing to close it with a live sibling inside" in str(caught.value)
     assert fake.closed_tabs == []
     assert len(fake.workspaces[first.workspace_id].tabs[first.tab_id].pane_ids) == 2
+
+
+def test_restore_error_plus_unenveloped_process_info_failure_refuses(tmp_path: object) -> None:
+    """A timeout behind a restore error proves nothing: refuse 69, close nothing."""
+    root = str(tmp_path)
+    fake = FakeHerdrClient()
+    config = _config(root)
+    first = resolve_target(_client(fake), config, "agent")
+    _kill_pane(fake, first.pane_id, restore_error=True)
+    fake.fail_process_info = True
+
+    with pytest.raises(HerdrUnavailable) as caught:
+        resolve_target(_client(fake), config, "agent", use_cache=False)
+
+    assert caught.value.exit_code == 69
+    assert "without a Herdr error envelope" in str(caught.value)
+    assert fake.closed_tabs == []
 
 
 def test_restore_error_with_a_live_process_is_not_replaced(tmp_path: object) -> None:
