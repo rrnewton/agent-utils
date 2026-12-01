@@ -14103,14 +14103,17 @@ def _finish_journal_for_helpers(path: Path) -> Mapping[str, object] | None:
     read as "a helper is recorded", so a completed finish journal holding a
     long salvage list was kept by every recover and jammed every write.
 
-    One descriptor, opened without following a symlink; its size (fstat)
-    chooses how it is read, never a refusal's text. At or under the bound it
-    is parsed whole. Over it, size alone still decides nothing: the bytes
-    are scanned in chunks for the removal-policy key that holds every helper
-    record. Absent, the journal records no helper (None); present, it raises
-    _FinishJournalOverBound, which names the file. Unreadable or unparsable
-    CONTENT raises as before (Refusal, StateError, OSError or ValueError) and
-    callers fail closed.
+    The file's size (lstat) chooses how it is read, never a refusal's text.
+    At or under the bound it is read through the shared bounded reader
+    (``_read_bounded_regular_file``: no symlink, regular file only, the
+    bound re-checked) and parsed whole; if that read refuses and the file is
+    then over the bound, it was replaced by a larger journal between the two
+    looks, and that one is scanned. Over the bound, size alone still decides
+    nothing: the bytes are scanned in chunks for the removal-policy key that
+    holds every helper record. Absent, the journal records no helper (None);
+    present, it raises _FinishJournalOverBound, which names the file.
+    Unreadable or unparsable CONTENT raises as before (Refusal, StateError,
+    OSError or ValueError) and callers fail closed.
 
     The scan looks for the key as every wrkslots writer emits it: Python's
     json.dumps and Rust's serde_json write ASCII object keys unescaped. A key
@@ -14119,25 +14122,22 @@ def _finish_journal_for_helpers(path: Path) -> Mapping[str, object] | None:
     writer produces, reads as recording no helper.
     """
 
+    if os.lstat(path).st_size <= _JOURNAL_BYTES_LIMIT:
+        try:
+            return _strict_json_object(
+                _read_bounded_regular_file(path, "finish journal", _JOURNAL_BYTES_LIMIT),
+                "finish journal",
+            )
+        except Refusal:
+            if os.lstat(path).st_size <= _JOURNAL_BYTES_LIMIT:
+                raise
+            # Replaced by a journal over the bound between the two looks: scan it.
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags)
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode):
             raise Refusal(f"finish journal is not a regular file: {path}")
-        if metadata.st_size <= _JOURNAL_BYTES_LIMIT:
-            chunks: list[bytes] = []
-            remaining = _JOURNAL_BYTES_LIMIT + 1
-            while remaining:
-                chunk = os.read(descriptor, min(remaining, 1 << 20))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            if remaining:
-                return _strict_json_object(b"".join(chunks), "finish journal")
-            # It grew past the bound while it was read: scan it from the start.
-            os.lseek(descriptor, 0, os.SEEK_SET)
         keep = len(_REMOVAL_POLICY_KEY_BYTES) - 1
         tail = b""
         while True:
