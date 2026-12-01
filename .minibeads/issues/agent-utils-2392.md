@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-validate-unit-proof: prompt, deterministic teardown of validate slots (kill the slice, unlazy unmount, one namespace pass, O(1) delete) and a bounded sweep'
-status: open
+status: closed
 priority: 0
 issue_type: feature
 assignee: cl-census
@@ -9,7 +9,7 @@ labels:
 - validate
 - reclamation
 created_at: 2026-11-27T11:58:00-05:00
-updated_at: 2026-11-30T21:20:00-05:00
+updated_at: 2026-11-30T22:34:00-05:00
 ---
 
 # Description
@@ -110,3 +110,20 @@ Related: #2376 (named census causes, parked), #1883, #2379, #2380.
 - Follow-ups from the MUST3 starved runs (each de-timed test, old and new, in its own user scope with `systemd-run --user --scope -p CPUQuota=N%`). Both are in the slice's supervise code and its tests, unchanged by round 3, and appear only far beyond a hot host:
   - At 1% CPU, `test_b6_the_command_returns_within_its_bound_when_the_kill_step_hangs_unkillably` fails before its kill step in both versions. The seal phase's supervised mountinfo read (`_seal_validate_batch_targets` -> `_assert_proc_consistent` -> `read_self_mountinfo`) went past its own bound, and its helper was abandoned (scope tainted). The next read then raised `supervise.Tainted` out of `main`: an uncaught exception, not a named refusal. Nothing had been deleted. Follow-up: turn a `SupervisedFailure` that escapes the seal phase into a named refusal, with a test.
   - At 3% and 1% CPU, `test_b6_an_unkillable_child_is_abandoned_by_pid_and_start_and_taints_the_scope` fails in both versions at `helper.start == _start_ticks(helper.pid)`. The starved child did not report its identity within the test's 0.3 s timeout, so the record carries `start=0`, the documented "never reported" value (treated as alive). That is a timing assumption in the test. Follow-up (test-only): let the child report before the deadline starts, or assert the start only when it was reported.
+
+## Resolution
+
+[opus 5] cl-census, 2026-11-30: landed as c62092aa on github/main, gated green on 3f9ffa1f (full validate, 374 steps, nothing failed or incomplete). The round-3 review follow-up described below lands with this note. The design text above predates slice 8; this is the delivered behaviour:
+- `wrkslots remove --validate-complete --unit-proof` runs these steps, each in a killable, bounded child:
+  - a strict lock admission;
+  - the kill of the validation's systemd slice (refused when that slice nests another slot's slice);
+  - one non-lazy unmount of every host view of the slot's worktrees-image bind (`EBUSY` refuses, with nothing deleted);
+  - one privileged `btrfs subvolume delete`.
+  There is no pass over other mount namespaces: a private copy there is the accepted residual, and propagation is #2619.
+- After the proven delete, exactly this checkout's registration is retired. No removal route runs `git worktree prune`. Branches stay branch-pending (#2406, due 2026-12-14). The unit-proof teardown keeps the slot-state home; every other route retires it by identity.
+- Recovery finishes an interrupted teardown, and refuses `checkout-not-proven-deleted` while the slot's storage may still hide the checkout.
+- The follow-up that lands with this note:
+  - the deletion proof reads this project's own image mount: its configured mount point, as btrfs from a loop device backed by the project's image file, with the direct layout's validate bind checked;
+  - an error after a registration's move puts it back, or parks it as `.kept`;
+  - the leftover pass never deletes a locked entry.
+- Open elsewhere: #2619 (propagation, the reclaim marker, record-first order, the post-delete deleted-list check), #2406 (branches), and Rust parity for the state-home and registration writers (C4). Three follow-ups named in the Notes above still need their own issues: the `reap-stray-worktrees` prune, the seal-phase `SupervisedFailure` that escapes `main` at 1% CPU, and the 0.3 s identity report in `test_b6_an_unkillable_child_*`.
