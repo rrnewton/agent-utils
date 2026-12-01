@@ -48809,6 +48809,13 @@ def _ensure_worktree_config_enabled(
         # shared-submodule preparation (move_core_worktree) is the only
         # caller allowed to enable the extension there.
         raise Refusal(make_refusal(state))
+    if not state.extension_enabled and not _owns_common_dir(vcs, probe, common):
+        # A slot create never writes a shared repository's common config
+        # (#2600): enabling the extension from a linked worktree would
+        # flip it for every worktree of that repository. The owning
+        # main-worktree caller (the shared-submodule preparation) is the
+        # only path that still enables it.
+        raise Refusal(make_refusal(state))
     if state.shared_core_worktree is not None:
         if not move_core_worktree or main_worktree is None:
             raise Refusal(make_refusal(state))
@@ -48883,6 +48890,42 @@ def _ensure_worktree_config_enabled(
     return True
 
 
+def _identity_shared_extension_refusal(
+    shared: Path, main_checkout: Path | None
+) -> str:
+    """Refusal for an identity create on a shared repo with the switch off (#2600).
+
+    The per-worktree ``config.worktree`` file is only read once
+    ``extensions.worktreeConfig`` is on in the common config, and that
+    switch can only live in the common config, so there is no
+    per-worktree-only way to enable it: the repository owner enables it
+    once in the main checkout, or the identity goes away.
+    """
+
+    where = (
+        f" in the repository's main checkout ({main_checkout})"
+        if main_checkout is not None
+        else " in the repository's main checkout"
+    )
+    return (
+        f"configuration.identity needs extensions.worktreeConfig in {shared}, "
+        "but that is the repository's shared config and a slot create will "
+        "not write it. remedy: the repository owner runs "
+        f"'git config extensions.worktreeConfig true'{where} once, "
+        "or remove identity from the configuration"
+    )
+
+
+def _owns_common_dir(vcs: _GitVcs, probe: Path, common: Path) -> bool:
+    """Whether ``probe`` is the main worktree that owns ``common`` (#2600)."""
+
+    result = vcs._run(probe, ["rev-parse", "--absolute-git-dir"], check=False)
+    return (
+        result.returncode == 0
+        and Path(result.stdout.strip()).resolve() == common.resolve()
+    )
+
+
 def _identity_worktree_refusal(shared: Path, state: _WorktreeConfigState) -> str:
     found = [
         setting
@@ -48892,6 +48935,8 @@ def _identity_worktree_refusal(shared: Path, state: _WorktreeConfigState) -> str
         )
         if present
     ]
+    if not found:
+        return _identity_shared_extension_refusal(shared, None)
     return (
         f"configuration.identity needs extensions.worktreeConfig in {shared}, "
         f"which also sets {' and '.join(found)}; with the extension on, Git "
@@ -48931,6 +48976,13 @@ def _assert_git_identity_supported(
         state = _inspect_worktree_config(vcs, repository, common)
         if state.core_bare_true or state.shared_core_worktree is not None:
             raise Refusal(_identity_worktree_refusal(common / "config", state))
+        if not state.extension_enabled:
+            # The identity is applied in the slot's linked worktree, which
+            # never owns this common config, so enabling the extension
+            # there would write the shared repository's config (#2600).
+            raise Refusal(
+                _identity_shared_extension_refusal(common / "config", repository)
+            )
 
 
 def _apply_slot_git_identity(
@@ -108795,6 +108847,21 @@ def _cmd_recover_abort_own(args: argparse.Namespace, config: Config) -> int:
                 "this create journal records no owner to authorise against; "
                 "run 'wrkslots recover --coordinator-pid PID --abort-create' instead"
             )
+        owner_pid = getattr(args, "owner_pid", None)
+        if owner_pid is not None:
+            # Explicit owner proof (#2602): the named process must match
+            # the journal's recorded owner exactly (pid plus generation),
+            # and the caller must be that process or its descendant, the
+            # same caller-ancestry proof release and heartbeat use. A
+            # guessed pid or a reused pid (different start ticks) refuses.
+            supplied = _capture_caller_process(owner_pid, "owner")
+            if supplied != owner:
+                raise Refusal(
+                    f"--owner-pid {owner_pid} does not match the create "
+                    f"journal owner for slot {slot} (pid plus generation); "
+                    "run 'wrkslots recover --coordinator-pid PID "
+                    "--abort-create' instead"
+                )
         _assert_caller_process(owner, "create journal owner")
         caller = _read_process_identity(os.getpid())
         _validate_global_state(config)
@@ -113671,6 +113738,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
         formatter_class=_HelpFormatter,
     )
     recover.add_argument("--coordinator-pid", type=int, metavar="PID", help="live current coordinator PID recorded with recovery; may be omitted only with --abort-create --slot SLOT (the caller then proves itself against the recorded create journal's owner)")
+    recover.add_argument("--owner-pid", type=int, metavar="PID", help="with --abort-create --slot SLOT and no --coordinator-pid only: explicit owner proof; must match the recorded create journal's owner process exactly (pid plus generation) and the caller must be that process or its descendant. Ignored on the coordinator route; unlocks no other recover mode")
     recover.add_argument(
         "--slot",
         metavar="SLOT",

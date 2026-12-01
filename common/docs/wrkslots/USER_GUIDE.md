@@ -410,7 +410,14 @@ indeterminate owner keeps the hard `interrupted ... cannot coexist` refusal.
 
 A create whose post-provision hook failed leaves a named failed create, not a registry-wide
 block: `status` and `doctor` list it as FAILED-CREATE with the cleanup command
-`wrkslots recover --coordinator-pid PID --slot SLOT --abort-create`. Mutations of other slots
+`wrkslots recover --coordinator-pid PID --slot SLOT --abort-create`. The lane that started
+that create may instead abort it without a coordinator in its ancestry: `wrkslots recover
+--slot SLOT --abort-create --owner-pid PID`, where the pid must match the create journal's
+recorded owner process exactly (pid plus generation) and the caller must be that process or
+its descendant; omitting `--owner-pid` keeps the older form of the same proof, against the
+recorded owner alone. That proof unlocks only this abort, only for a create journal with no
+durable row yet: resuming a create, `--abort-import` and every other recover mode still take
+the coordinator route. Mutations of other slots
 (including heartbeat, so a live lane's lease never lapses behind it) proceed with a note naming
 the failed slot; a mutation of the failed slot itself, and any registry-wide rewrite, refuses
 and names the same cleanup command. A create still running its hook keeps the busy behaviour
@@ -557,8 +564,13 @@ registered:
 
 - the slot's own checkout gets `git config --worktree user.name` and `user.email`, which land in
   that worktree's private `config.worktree`. Per-worktree configuration needs
-  `extensions.worktreeConfig=true` in the repository's shared configuration. That switch is the
-  one shared write, and it is safe only while the shared configuration holds no `core.worktree`:
+  `extensions.worktreeConfig=true` in the repository's shared configuration. A slot create
+  never writes that switch into a shared repository's common configuration: the per-worktree
+  file is only read once the switch is on there, and the switch can only live there, so the
+  repository owner enables it once in the main checkout (`git config extensions.worktreeConfig
+  true` run there) before any identity create. While the switch is off in a shared repository,
+  `create` refuses before writing anything and names that remedy (or removing `identity`).
+  When the switch is already on, it is safe only while the shared configuration holds no `core.worktree`:
   check first with `git config --file <common-dir>/config --get core.worktree`, where
   `<common-dir>` is what `git rev-parse --git-common-dir` prints. When a value is there, as in a
   submodule's module repository (`core.worktree=../../../<submodule>`), enabling the extension

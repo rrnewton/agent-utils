@@ -209,9 +209,26 @@ fn author_refusal(shared: &str, has_core_worktree: bool, bare_true: bool) -> Str
     if has_core_worktree {
         found.push("core.worktree");
     }
+    if found.is_empty() {
+        return author_shared_refusal(shared, None);
+    }
     format!(
         "configuration.identity needs extensions.worktreeConfig in {shared}, which also sets {}; with the extension on, Git applies that to every linked worktree. Move it into the main worktree's config.worktree (see git-worktree(1), CONFIGURATION FILE) or remove identity from the configuration",
         found.join(" and ")
+    )
+}
+
+/// Refusal for an identity create on a shared repo with the switch off
+/// (#2600), mirroring `_identity_shared_extension_refusal`: the switch
+/// can only live in the common config, so the repository owner enables
+/// it once in the main checkout, or the identity goes away.
+fn author_shared_refusal(shared: &str, main_checkout: Option<&Path>) -> String {
+    let where_ = match main_checkout {
+        Some(path) => format!(" in the repository's main checkout ({})", path.display()),
+        None => " in the repository's main checkout".to_string(),
+    };
+    format!(
+        "configuration.identity needs extensions.worktreeConfig in {shared}, but that is the repository's shared config and a slot create will not write it. remedy: the repository owner runs 'git config extensions.worktreeConfig true'{where_} once, or remove identity from the configuration"
     )
 }
 
@@ -233,9 +250,14 @@ fn assert_author_supported(repositories: &[PathBuf]) -> Result<()> {
         if is_submodule_common_dir(&common_dir(repository)?) {
             continue;
         }
-        let (shared, _extension, has_core_worktree, bare_true) = worktree_config_state(repository)?;
+        let (shared, extension, has_core_worktree, bare_true) = worktree_config_state(repository)?;
         if bare_true || has_core_worktree {
             return Err(author_refusal(&shared, has_core_worktree, bare_true));
+        }
+        if !extension {
+            // The identity lands in the slot's linked worktree, which
+            // never owns this common config (#2600).
+            return Err(author_shared_refusal(&shared, Some(repository)));
         }
     }
     Ok(())
@@ -255,6 +277,12 @@ fn ensure_worktree_config(repo: &Path) -> Result<()> {
         return Err(author_refusal(&shared, has_core_worktree, bare_true));
     }
     if !extension {
+        // Write the switch only from the checkout that owns the common
+        // config (#2600); a linked worktree of a shared repo refuses.
+        let git_dir = git(repo, &["rev-parse", "--absolute-git-dir"])?;
+        if Path::new(git_dir.trim()) != common_dir(repo)?.as_path() {
+            return Err(author_shared_refusal(&shared, None));
+        }
         git(
             repo,
             &[

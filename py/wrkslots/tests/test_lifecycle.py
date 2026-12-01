@@ -33840,6 +33840,10 @@ def test_create_sets_configured_identity_slot_privately(
     before_shared = git(repository, "config", "--file", str(shared_config), "--list").stdout
     assert "user.email=wrkslots@example.invalid" in before_shared
     update_configuration(project, identity=dict(_SLOT_IDENTITY))
+    # The repository owner enables the extension once in the main
+    # checkout (#2600); a slot create itself never writes it there.
+    git(repository, "config", "extensions.worktreeConfig", "true")
+    before_shared = git(repository, "config", "--file", str(shared_config), "--list").stdout
 
     made = create(project)
 
@@ -33853,11 +33857,10 @@ def test_create_sets_configured_identity_slot_privately(
         assert "identity: checkout=product submodule=component/leaf: set" in made.stderr
         assert _commit_identity(tree / "component", "component-work") == expected
         assert _commit_identity(tree / "component" / "leaf", "leaf-work") == expected
-    # Only the extension switch reached the shared config.
+    # Nothing reached the shared config: the owner enabled the
+    # extension above, and the create wrote the identity per-worktree.
     after_shared = git(repository, "config", "--file", str(shared_config), "--list").stdout
-    assert sorted(after_shared.splitlines()) == sorted(
-        [*before_shared.splitlines(), "extensions.worktreeconfig=true"]
-    )
+    assert sorted(after_shared.splitlines()) == sorted(before_shared.splitlines())
     assert "slot-bot" not in after_shared
     assert _local_identity(repository) == "Wrkslots Test <wrkslots@example.invalid>"
     assert (
@@ -33888,6 +33891,7 @@ def test_create_reports_initialised_submodule_that_is_missing(tmp_path: Path) ->
     add_recursive_submodules(tmp_path, project, repository)
     # The main checkout initialised the submodule, but no hook populates it.
     update_configuration(project, post_provision_hooks=[], identity=dict(_SLOT_IDENTITY))
+    git(repository, "config", "extensions.worktreeConfig", "true")
 
     made = create(project)
 
@@ -33920,9 +33924,34 @@ def test_create_refuses_identity_where_worktree_config_would_break_worktrees(
     assert not create_journal_path(project).exists()
 
 
-def test_create_recovery_applies_identity(tmp_path: Path) -> None:
-    project, _repository, _remote = make_project(tmp_path)
+def test_create_refuses_identity_when_shared_extension_is_off(
+    tmp_path: Path,
+) -> None:
+    """#2600: a slot create never writes a shared repository's common config.
+
+    The repository's main checkout has the worktree-config extension off.
+    A create with an identity must refuse before writing anything, naming
+    the one-time owner command, and leave the shared config byte-identical.
+    """
+    project, repository, _remote = make_project(tmp_path)
     update_configuration(project, identity=dict(_SLOT_IDENTITY))
+    before = (repository / ".git" / "config").read_bytes()
+
+    refused = create(project)
+
+    assert refused.returncode == 3, refused.stderr
+    assert "extensions.worktreeConfig" in refused.stderr
+    assert "git config extensions.worktreeConfig true" in refused.stderr
+    assert "remove identity from the configuration" in refused.stderr
+    assert (repository / ".git" / "config").read_bytes() == before
+    assert not checkout(project).exists()
+    assert not create_journal_path(project).exists()
+
+
+def test_create_recovery_applies_identity(tmp_path: Path) -> None:
+    project, repository, _remote = make_project(tmp_path)
+    update_configuration(project, identity=dict(_SLOT_IDENTITY))
+    git(repository, "config", "extensions.worktreeConfig", "true")
     interrupted = create(
         project, env={"WRKSLOTS_TEST_INTERRUPT": "after-create-worktree"}
     )

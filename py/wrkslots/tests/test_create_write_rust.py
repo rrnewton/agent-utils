@@ -514,8 +514,12 @@ def test_create_invalid_representation_refuses(tmp_path: Path) -> None:
     _assert_no_create_side_effects(rust_root)
 
 
-def _identity_fixture(base: Path, *, extra: str = "") -> Path:
-    """An empty fixture whose repository has a submodule and an identity configured (#1096)."""
+def _identity_fixture(base: Path, *, extra: str = "", extension: bool = True) -> Path:
+    """An empty fixture whose repository has a submodule and an identity configured (#1096).
+
+    The repository owner has run the one-time ``extensions.worktreeConfig``
+    enable in the main checkout (#2600), unless ``extension`` is false.
+    """
 
     root = _empty_fixture(base)
     leaf = base / "leaf-repo"
@@ -523,6 +527,8 @@ def _identity_fixture(base: Path, *, extra: str = "") -> Path:
     upstream = base / "upstream-repo"
     _git(upstream, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(leaf), "leaf")
     _git(upstream, "commit", "-q", "-m", "add leaf")
+    if extension:
+        _git(upstream, "config", "extensions.worktreeConfig", "true")
     _git(upstream, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
     config = root / ".wrkslots.yml"
     config.write_text(
@@ -591,6 +597,27 @@ def test_create_identity_refusal_matches_python(tmp_path: Path) -> None:
     for root in (rust_root, oracle_root):
         assert not (root / "worktrees" / "slot-b").exists()
         assert not list((root / "worktrees").glob("CREATE.*.journal"))
+
+
+def test_create_identity_shared_extension_off_refuses_both(tmp_path: Path) -> None:
+    """#2600: neither edition writes a shared repo's common config."""
+    rust_root = _identity_fixture(tmp_path / "rust", extension=False)
+    oracle_root = _identity_fixture(tmp_path / "oracle", extension=False)
+    befores: dict[Path, bytes] = {}
+    for root in (rust_root, oracle_root):
+        shared = root.parent / "upstream-repo" / ".git" / "config"
+        befores[root] = shared.read_bytes()
+    with pytest.raises(Exception) as caught:
+        _python_create(oracle_root)
+    result = _rust_create(rust_root)
+    assert result.returncode == 1, result.stderr
+    for text in (str(caught.value), result.stderr):
+        assert "git config extensions.worktreeConfig true" in text
+        assert "remove identity from the configuration" in text
+    for root in (rust_root, oracle_root):
+        shared = root.parent / "upstream-repo" / ".git" / "config"
+        assert shared.read_bytes() == befores[root]
+        assert not (root / "worktrees" / "slot-b").exists()
 
 
 def _submodule_repo_identity_fixture(base: Path) -> Path:
