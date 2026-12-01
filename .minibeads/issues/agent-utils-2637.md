@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-cache-settle-wallclock-verdict: the cache test fixture''s settle() fails a test when the writer takes longer than 30 s on a crowded host'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-11-30T21:57:00-05:00
-updated_at: 2026-11-30T21:57:00-05:00
+updated_at: 2026-12-01T02:40:00-05:00
 ---
 
 # Description
@@ -35,3 +35,12 @@ Pre-fix check: fixtures.rs last changed 2026-11-26 (8c6b111ce), and the test on 
 # Notes
 
 Filed 2026-11-30 by cl-flaketriage for coordb; the number is from coordb. Evidence: the nightly gate's `vibe-talk.test.unit` step log. Related: owner rule 346.
+
+## Resolution
+
+Fixed in ace1dd1fd (2026-12-01, cl-flaketriage), landed as 66867a771 replayed onto main; every changed file is identical to the gated one (blob check).
+
+- Cause: `settle()` gave the writer 30 s, and the red's own stats show a slow writer on a crowded host (steps and a checkpoint of about 4.5 s each), not a stopped one. The red test also had a second wall-clock dependency in its body: it waited up to 60 s for the first compaction to start and then went on silently, so under load both erases folded into one compaction and `compactions >= 2` failed.
+- Fix, test-only: `cache::fixtures::QUIESCE_BACKSTOP` (600 s) is the one bound for a cache test's wait on the writer: `settle()`, all 68 direct `quiesce_blocking` asserts, the coverage, shadow and race tests' wait constants, the tests' barrier and channel waits, and the checkpointer probe. Each returns as soon as its condition holds. The compaction test now waits for its first compaction under the backstop and fails by name if it never starts. Waits that do not wait on the cache writer (access.rs, the sink's identity wait) are unchanged; the race test's sleep-based ordering is #2647.
+- Evidence (one test, 10% CPU quota): the old 30 s settle red 2/2 ("the writer did not catch up"); the backstop alone red 2/2 at the folded-compaction assertion; this change green 3/3 (196-270 s). All 306 cache tests green, and again under a 2-CPU quota (load1 270).
+- Gate pass on ace1dd1fd: 253 steps, full selection, none failed, incomplete or known-red.
