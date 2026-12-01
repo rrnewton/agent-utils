@@ -461,6 +461,27 @@ fn a_deliver_while_working_send_is_now_but_not_urgent_and_receipt_precedes_wait(
 }
 
 #[test]
+fn a_managed_deliver_while_working_send_stays_urgent() {
+    // #2590 MUST1/SHOULD4: internal senders (watch/restore notices, chat
+    // owner requests) were urgent before; the flag must not downgrade them.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    let record = manager.load("lead").unwrap();
+    let options = DrainOptions {
+        deliver_while_working: true,
+        ready_timeout: Duration::ZERO,
+        ..DrainOptions::default()
+    };
+    manager
+        .send_headless_record(&record, "blocked prompt", Some("notice-1"), &options, None)
+        .unwrap();
+    let queue = manager.queue("lead").unwrap();
+    let item = agent_queue::queue::load_message(&queue.join("inbox.v2/notice-1.json")).unwrap();
+    assert_eq!(item["priority"], "urgent", "{item:?}");
+    assert_eq!(item["deliver"], "now", "{item:?}");
+}
+
+#[test]
 fn a_raw_bridge_send_to_a_headless_agent_keeps_its_raw_mark() {
     // #1223 bridge-raw-headless: the raw flag must survive the headless
     // enqueue, as the one shared raw-item definition the console uses.

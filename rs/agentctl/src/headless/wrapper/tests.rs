@@ -733,6 +733,7 @@ fn a_slash_command_waits_for_a_boundary_even_when_aged() {
         fixture.has_event("input.started", |data| data["queue_id"] == "start1")
     });
     fixture.enqueue("compact1", "/compact", json!({}));
+    fixture.enqueue("n2", "newer normal", json!({}));
     fixture.enqueue(
         "u1",
         "SLOW urgent one",
@@ -764,6 +765,70 @@ fn a_slash_command_waits_for_a_boundary_even_when_aged() {
             data["queue_id"] == "compact1" && data["mid_turn"] == true
         }),
         "compact must never start mid-turn"
+    );
+    // The newer normal behind the slash command must not jump it either.
+    fixture.wait("n2 started at a boundary", || {
+        fixture.has_event("input.started", |data| {
+            data["queue_id"] == "n2" && data["mid_turn"] == false
+        })
+    });
+    assert!(
+        !fixture.has_event("input.started", |data| {
+            data["queue_id"] == "n2" && data["mid_turn"] == true
+        }),
+        "n2 must not jump the older slash command mid-turn"
+    );
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_aged_normal_that_starts_discharges_the_fairness_debt() {
+    // SHOULD2: after an aged normal starts, the next urgent goes before
+    // the next normal (the counters alternate, not latch).
+    let fixture = Fixture::new("alternate", "defermid");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    fixture.enqueue("n1", "SLOW normal one", json!({}));
+    fixture.enqueue("n2", "normal two", json!({}));
+    fixture.enqueue(
+        "u1",
+        "SLOW urgent one",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    });
+    fixture.enqueue(
+        "u2",
+        "SLOW urgent two",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("n1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "n1")
+    });
+    fixture.enqueue(
+        "u4",
+        "urgent four",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("both queued", || {
+        fixture.has_event("input.queued", |data| data["queue_id"] == "u4")
+            && fixture.has_event("input.queued", |data| data["queue_id"] == "n2")
+    });
+    let events = fixture.events();
+    let queued_seq = |id: &str| {
+        events
+            .iter()
+            .find(|event| event.kind == "input.queued" && event.data["queue_id"] == id)
+            .unwrap()
+            .seq
+    };
+    assert!(
+        queued_seq("u4") < queued_seq("n2"),
+        "urgent must go before the next normal once the debt is discharged"
     );
     fixture.stop(handle);
 }

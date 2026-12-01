@@ -1053,9 +1053,14 @@ impl Wrapper {
                 priority_of(document) == Priority::Urgent && is_owner_item(path, document)
             });
             if fairness_due && !owner_urgent_pending {
-                let aged = pending.iter().find(|(path, document)| {
-                    priority_of(document) == Priority::Normal
-                        && is_batchable(document)
+                // Only the OLDEST normal item may go mid-turn: a newer one
+                // never jumps an older slash command or handoff, which
+                // itself waits for the boundary.
+                let oldest_normal = pending
+                    .iter()
+                    .find(|(_, document)| priority_of(document) == Priority::Normal);
+                let aged = oldest_normal.filter(|(path, document)| {
+                    is_batchable(document)
                         && queue::message_id_from_path(path).is_ok_and(|identifier| {
                             self.normal_seen_at
                                 .get(&identifier)
@@ -1070,14 +1075,17 @@ impl Wrapper {
                 }
             }
             // Mid-turn only `now` items go, one at a time, as before; a
-            // `now` item never overtakes an older item of its own priority.
+            // `now` item never overtakes an older unexpired item of its
+            // own priority.
             for (index, (path, document)) in pending.iter().enumerate() {
                 if !delivers_now(document) {
                     continue;
                 }
-                let overtakes_older_peer = pending[..index]
-                    .iter()
-                    .any(|(_, older)| priority_of(older) == priority_of(document));
+                let overtakes_older_peer = pending[..index].iter().any(|(_, older)| {
+                    priority_of(older) == priority_of(document)
+                        && !matches!(older.get("not_after").and_then(Value::as_u64),
+                                     Some(deadline) if deadline <= queue::now_millis())
+                });
                 if overtakes_older_peer {
                     continue;
                 }
@@ -1398,6 +1406,15 @@ impl Wrapper {
                 }
                 if mid_turn && priority_of(&current.document) == Priority::Urgent {
                     self.turn_mid_urgent_starts = self.turn_mid_urgent_starts.saturating_add(1);
+                }
+                // An aged normal that starts discharges the fairness debt:
+                // urgents and normals alternate instead of every queued
+                // normal counting as aged for the rest of the turn.
+                if priority_of(&current.document) == Priority::Normal
+                    && (self.urgent_only_boundaries >= 1 || self.turn_mid_urgent_starts >= 3)
+                {
+                    self.urgent_only_boundaries = 0;
+                    self.turn_mid_urgent_starts = 0;
                 }
                 strip_stamps(&mut current.document);
                 current

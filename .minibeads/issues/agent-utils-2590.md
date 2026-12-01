@@ -33,3 +33,5 @@ Test first: urgent inputs arriving continuously plus normal sends, with and with
 # Notes
 
 Reported by another team's coordinator whose message flow was blocked; their queue and retired entries are their audit trail and must not be changed, drained, or retired by this work. Investigation works only from a read-only copy of the events log and from source.
+
+Known limitation of the fix as landed for review: the fairness age of a pending normal item is kept in the wrapper's memory only, so a wrapper restart (or an item handed back after a cancellation) resets its age; the cost is at most one extra turn boundary before the item counts as aged again, never a loss.
