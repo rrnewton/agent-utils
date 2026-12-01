@@ -3251,6 +3251,13 @@ fn cmd_relay_status(globals: &Globals, args: &[String]) -> Result<i32, DataError
             String::new()
         }
     );
+    for (id, attempts) in crate::relay::refused_parts_summary(&globals.state) {
+        println!(
+            "late parts refused before typing, retrying with backoff: {} ({} attempt(s))",
+            crate::envelope::escape_field(&id),
+            attempts
+        );
+    }
     for row in quarantine["possibly_delivered_parts"]
         .as_array()
         .into_iter()

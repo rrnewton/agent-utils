@@ -16,7 +16,8 @@
 mod parts;
 pub use parts::{
     assembly_summary, chunked_posts, deliver_due_assemblies, possibly_parts_summary,
-    render_part_post, split_body, BODY_PART_FENCE, BODY_PART_SCHEMA, MAX_CHUNKED_BODY_BYTES,
+    refused_parts_summary, render_part_post, split_body, BODY_PART_FENCE, BODY_PART_SCHEMA,
+    MAX_CHUNKED_BODY_BYTES,
 };
 
 use crate::deliver::deliverer_for;
