@@ -658,7 +658,7 @@ fn check_part(doc: &Value, index: usize, of: usize, text: &str) -> PartCheck {
 /// (#2566 review round 8).
 fn recorded_parts(doc: &Value) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
-    for field in ["delivered_parts", "possibly_parts"] {
+    for field in ["delivered_parts", "possibly_parts", "intent_parts"] {
         if let Some(list) = doc[field].as_array() {
             for n in list.iter().filter_map(Value::as_u64) {
                 let n = n as usize;
@@ -876,17 +876,59 @@ fn deliver_rest(
             .collect();
         format!("{} still missing", ranges(&missing))
     };
+    let possibly_before: Vec<usize> = doc["possibly_parts"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+    let possibly_note = if possibly_before.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; part(s) {} possibly delivered (unreconciled)",
+            ranges(&possibly_before)
+        )
+    };
     let head = format!(
-        "late parts {} of {parts} of {id}; {verdict}; reconfirm before acting",
+        "late parts {} of {parts} of {id}; {verdict}{possibly_note}; reconfirm before acting",
         ranges(late)
     );
-    // Marked delivered only after an Accepted handover below (#2566
-    // review): marking first made a refused late part vanish.
-    let mut delivered_after: Vec<Value> = recorded_parts(&doc)
-        .into_iter()
-        .map(|index| json!(index))
-        .collect();
-    delivered_after.extend(late.iter().map(|index| json!(index)));
+    // Delivered and possibly stay distinct (#2566 review round 9):
+    // a possibly part is never promoted to delivered or wiped.
+    let ints = |field: &str| -> Vec<usize> {
+        doc[field]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|n| n as usize)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let union = |base: Vec<usize>| -> Vec<Value> {
+        let mut all = base;
+        for index in late {
+            if !all.contains(index) {
+                all.push(*index);
+            }
+        }
+        all.iter().map(|index| json!(index)).collect()
+    };
+    let delivered_mark = union(ints("delivered_parts"));
+    let possibly_mark = union(ints("possibly_parts"));
+    // Intent recorded before any handover (crash between handover and
+    // mark never retypes a part).
+    mark(state, &id, |doc| {
+        doc["intent_parts"] = json!(recorded_parts(doc)
+            .into_iter()
+            .chain(late.iter().copied())
+            .collect::<Vec<_>>());
+    })?;
     let Some(declaration) = declaration_for_team(state, doc["to_team"].as_str().unwrap_or(""))
     else {
         return Ok(result(
@@ -922,7 +964,13 @@ fn deliver_rest(
         // parts are never in a later late set.
         if matches!(outcome.outcome.as_str(), "accepted" | "known") {
             mark(state, &id, |doc| {
-                doc["delivered_parts"] = json!(delivered_after);
+                doc["delivered_parts"] = json!(delivered_mark);
+                doc["intent_parts"] = json!(recorded_parts(doc));
+            })?;
+        } else if outcome.outcome == "possibly-delivered" {
+            mark(state, &id, |doc| {
+                doc["possibly_parts"] = json!(possibly_mark);
+                doc["intent_parts"] = json!(recorded_parts(doc));
             })?;
         }
         return Ok(outcome);
@@ -981,7 +1029,8 @@ fn deliver_rest(
         // delivered (never retried blind, never in a later late set);
         // the assembly keeps its texts for a human to reconcile.
         mark(state, &id, |doc| {
-            doc["possibly_parts"] = json!(delivered_after);
+            doc["possibly_parts"] = json!(possibly_mark);
+            doc["intent_parts"] = json!(recorded_parts(doc));
         })?;
         return Ok(result(
             "possibly-delivered",
@@ -992,7 +1041,13 @@ fn deliver_rest(
         ));
     }
     if !matches!(outcome, crate::deliver::Handover::Accepted) {
-        // Not marked: the assembly keeps its parts for the next retry.
+        // Refused before typing: release the intent so a retry may run.
+        let _ = mark(state, &id, |doc| {
+            doc["intent_parts"] = json!(ints("delivered_parts")
+                .into_iter()
+                .chain(ints("possibly_parts"))
+                .collect::<Vec<_>>());
+        });
         return Ok(result(
             "deferred",
             format!(
@@ -1002,8 +1057,9 @@ fn deliver_rest(
         ));
     }
     mark(state, &id, |doc| {
-        doc["delivered_parts"] = json!(delivered_after);
-        if verified.len() == parts {
+        doc["delivered_parts"] = json!(delivered_mark);
+        doc["intent_parts"] = json!(recorded_parts(doc));
+        if verified.len() == parts && possibly_before.is_empty() {
             doc["state"] = json!("complete");
             clear_texts(doc);
         }

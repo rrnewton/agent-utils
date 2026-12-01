@@ -3066,15 +3066,28 @@ fn save_raw_post(state: &Path, key: &str, raw: &str) -> Option<PathBuf> {
     let digest = sha256_hex(raw.as_bytes());
     let path = dir.join(format!("{digest}.txt"));
     if path.exists() {
-        // Refresh its age so an active post is not pruned (#2566 review).
-        if let Ok(file) = std::fs::File::open(&path) {
-            let _ = file.set_modified(std::time::SystemTime::now());
+        // Trust an existing file only after hashing it (#2566 review):
+        // a partial file left by older code is replaced, never cited.
+        let intact = std::fs::read(&path).is_ok_and(|bytes| sha256_hex(&bytes) == digest);
+        if intact {
+            if let Ok(file) = std::fs::File::open(&path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+            return Some(path);
         }
-        return Some(path);
+        let _ = std::fs::remove_file(&path);
     }
     // Temp plus hard link (#2566 review): a failed write never leaves a
-    // partial file at the final path to be mistaken for the whole post.
-    let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), &digest[..12]));
+    // partial file at the final path. The temp name carries time and a
+    // process-wide counter, so no two writers share or delete it.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".tmp-{}-{}-{}",
+        std::process::id(),
+        now_unix_ms(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
     let written = (|| -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -3233,10 +3246,26 @@ fn deliver_raw_unverified(
             format!("{key} was already delivered as UNVERIFIED"),
         ));
     }
-    if !matches!(
-        crate::deliver::handover_sanitized(deliverer.as_ref(), key, &notice_envelope, &rendered, 1),
-        crate::deliver::Handover::Accepted
-    ) {
+    let handover =
+        crate::deliver::handover_sanitized(deliverer.as_ref(), key, &notice_envelope, &rendered, 1);
+    if matches!(handover, crate::deliver::Handover::PossiblySubmitted(_)) {
+        // Possibly delivered (#2566 review round 9): record the key so
+        // no sweep ever hands it over again, and never quarantine it.
+        if let Some(posts) = doc.get_mut("posts").and_then(Value::as_array_mut) {
+            posts.push(json!({
+                "key": key, "peer_sender": peer_sender, "route": route,
+                "local_team": declaration.team, "at": format_rfc3339_ms(now_unix_ms()),
+                "unverified": why, "possibly_submitted": true,
+            }));
+        }
+        write_json_atomic(&path, &doc)?;
+        drop(_lock);
+        return Ok(result(
+            "possibly-delivered",
+            format!("UNVERIFIED relay post ({why}) may have been delivered; recorded once, never re-handed"),
+        ));
+    }
+    if !matches!(handover, crate::deliver::Handover::Accepted) {
         drop(_lock);
         return quarantine(format!(
             "UNVERIFIED relay post ({why}) whose hand-over failed"

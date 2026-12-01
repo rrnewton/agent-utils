@@ -462,7 +462,9 @@ fn check_size(
     let team = &ctx.declaration.team;
     let body = envelope["body"].as_str().unwrap_or_default();
     let limit = ctx.declaration.max_bytes;
-    if body.len() <= limit {
+    // Both the raw and the escaped lengths matter (#2566 review): a
+    // short body of controls renders many times larger in the pane.
+    if body.len() <= limit && crate::envelope::escape_body_lines(body).0.len() <= limit {
         return;
     }
     let mut warning = format!("{} bytes, over this team's max_bytes {limit}", body.len());
@@ -698,7 +700,13 @@ fn accept_checked_with(
                         .is_none_or(|recorded| {
                             crate::envelope::sender_namespace(recorded)
                                 == crate::envelope::sender_namespace(&envelope_sender(envelope))
-                        });
+                        })
+                        && fenced
+                            .get("peer_host")
+                            .and_then(Value::as_str)
+                            .is_none_or(|host| {
+                                host == envelope["from"]["host"].as_str().unwrap_or_default()
+                            });
                 if fence_matches && entry_state(&fenced) == "fenced" {
                     unlock(lock);
                     return Ok(AcceptAnswer {
@@ -711,8 +719,9 @@ fn accept_checked_with(
             }
         }
     }
-    // A fence recorded for a different origin host never bars this
-    // message (#2566 review): drop it and accept normally.
+    // A fence recorded for a different origin host stands (#2566
+    // review): this message is refused, the fence is never deleted by
+    // another host's delivery attempt.
     if let Some(existing) = read_entry(ctx.state, team, &id) {
         if entry_state(&existing) == "fenced" {
             let host_matches = existing
@@ -720,7 +729,17 @@ fn accept_checked_with(
                 .and_then(Value::as_str)
                 .is_none_or(|host| host == envelope["from"]["host"].as_str().unwrap_or_default());
             if !host_matches {
-                let _ = fs::remove_file(entry_path(ctx.state, team, &id));
+                unlock(lock);
+                return Ok(AcceptAnswer {
+                    outcome: "refused".to_string(),
+                    state: Some("fenced".to_string()),
+                    detail: format!(
+                        "ID is fenced by peer host {}; this message claims host {}",
+                        existing["peer_host"].as_str().unwrap_or("?"),
+                        envelope["from"]["host"].as_str().unwrap_or("?")
+                    ),
+                    findings: Vec::new(),
+                });
             }
         }
     }
