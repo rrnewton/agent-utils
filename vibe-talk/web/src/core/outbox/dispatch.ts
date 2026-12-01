@@ -662,6 +662,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     let transient = false;
     // Why going again cannot post the same words twice (`#2614`); `unknown` never goes again alone.
     let proof: RetryProof = "unknown";
+    let fromPartial = false;
     let retryAfterMs = 0;
     // When this attempt started: the next one's wait counts from here (`planOutgoingRetry`).
     const startedAt = now();
@@ -746,6 +747,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         return;
       }
       if (payload && payload.error === "partially_posted") {
+        fromPartial = true;
         entry.postedCount += Math.max(0, Number(payload.posted) || 0);
         // Where the unsent text belongs, when the server says: the thread the parts already posted
         // went into. Absent means the conversation, or an older server, and changes nothing.
@@ -902,7 +904,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         if (armed) {
           entry.retryingSince = entry.retryingSince || startedAt;
           entry.outcomeUnknown = false;
-        } else if (proof === "unknown" && !(entry.postedCount > 0)) {
+        } else if (proof === "unknown" && !fromPartial && !(entry.postedCount > 0)) {
           // `#2614`. Unknown never re-posts on its own; only this send's thread waits. A post
           // already confirmed in part keeps its own words for the rest.
           entry.outcomeUnknown = true;
