@@ -399,6 +399,7 @@ impl OutboundConfig {
             environment: self.cli_environment.clone(),
             timeout: self.timeout,
             tail: TailOptions::default(),
+            diagnostics_log: self.diagnostics_log.clone(),
         })
     }
 

@@ -15627,7 +15627,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                          reply without metadata instead"
                     );
                     eprintln!("agentctl: chat reply metadata downgrade: {reason}");
-                    self.note_plain_downgrade(key, reply.ordinal, &failure, &plain_id)?;
+                    self.note_plain_downgrade(key, reply.ordinal, &failure, &plain_id, fallback)?;
                     metadata_dropped = true;
                     active_request_id = plain_id;
                 }
@@ -15737,19 +15737,18 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         Ok(Some(provider_message_id))
     }
 
-    /// Record one failed send attempt on reply `ordinal`: its count, the failure's code and
-    /// when it happened, and, for a permanent threaded failure, why and the fallback operation
-    /// ID the next attempt uses. The reply keeps its phase: a retryable failure is retried
-    /// with the same operation ID, and a permanent one is retried only as the fallback.
     /// Record the metadata downgrade of reply `ordinal` (#2629): the attempt,
-    /// its failure code, and the plain threaded operation id later passes
-    /// reuse. Never a permanent failure: the reply goes on to post plain.
+    /// its failure code, and the plain operation id later passes reuse. When
+    /// the downgrade happens during the top-level fallback, that id also
+    /// becomes the fallback id, so a later pass resumes plain under it.
+    /// Never a permanent failure: the reply goes on to post plain.
     fn note_plain_downgrade(
         &self,
         key: &str,
         ordinal: u32,
         failure: &OutboundFailure,
         plain_request_id: &str,
+        in_fallback: bool,
     ) -> Result<()> {
         let state_lock =
             agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
@@ -15760,10 +15759,17 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         reply.last_send_failure_code = Some(bounded_detail(&failure.code, 200));
         reply.last_send_failure_at_millis = Some(unix_millis());
         reply.send_plain_request_id = Some(plain_request_id.to_owned());
+        if in_fallback {
+            reply.send_fallback_request_id = Some(plain_request_id.to_owned());
+        }
         reply.validate(key, ordinal)?;
         write_document(&self.reply_path(key, ordinal), &reply)
     }
 
+    /// Record one failed send attempt on reply `ordinal`: its count, the failure's code and
+    /// when it happened, and, for a permanent threaded failure, why and the fallback operation
+    /// ID the next attempt uses. The reply keeps its phase: a retryable failure is retried
+    /// with the same operation ID, and a permanent one is retried only as the fallback.
     fn note_reply_attempt(
         &self,
         key: &str,
@@ -23193,6 +23199,94 @@ pub(crate) mod tests {
             vec![(false, true), (false, false), (false, false)]
         );
         assert_eq!(transport.attempts[2].2, plain_id);
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// Threaded sends fail permanently (non-metadata); the top-level
+    /// metadata send is refused; plain top-level sends: first unknown, then ok.
+    #[derive(Default)]
+    struct TopLevelDowngradeTransport {
+        attempts: Vec<(bool, bool, String)>,
+        plain_top_sends: u32,
+    }
+
+    impl TopLevelDowngradeTransport {
+        fn levels(&self) -> Vec<(bool, bool)> {
+            self.attempts
+                .iter()
+                .map(|(top, meta, _)| (*top, *meta))
+                .collect()
+        }
+    }
+
+    impl ReplyTransport for TopLevelDowngradeTransport {
+        fn send(
+            &mut self,
+            submission: ReplySubmission<'_>,
+        ) -> std::result::Result<String, OutboundFailure> {
+            self.attempts.push((
+                false,
+                submission.metadata.is_some(),
+                submission.request_id.to_owned(),
+            ));
+            Err(permanent_failure("operation_conflict"))
+        }
+
+        fn send_top_level(
+            &mut self,
+            submission: ReplySubmission<'_>,
+        ) -> std::result::Result<String, OutboundFailure> {
+            self.attempts.push((
+                true,
+                submission.metadata.is_some(),
+                submission.request_id.to_owned(),
+            ));
+            if submission.metadata.is_some() {
+                return Err(permanent_failure("request_invalid"));
+            }
+            self.plain_top_sends += 1;
+            if self.plain_top_sends == 1 {
+                return Err(OutboundFailure {
+                    code: "fixture_unknown".to_owned(),
+                    detail: "uncertain provider response".to_owned(),
+                    outcome: OutboundOutcome::Unknown,
+                    retryable: true,
+                });
+            }
+            Ok("messages/top-plain".to_owned())
+        }
+    }
+
+    // #2629: a downgrade during the top-level fallback makes its plain id
+    // the fallback id, so the next pass resumes top-level plain under it,
+    // never under the refused fallback id again.
+    #[test]
+    fn a_top_level_downgrade_resumes_under_its_plain_id() {
+        let (root, state, key) = reply_to_fixture("reply-to-top-downgrade");
+        let mut transport = TopLevelDowngradeTransport::default();
+        let first = state.publish_one(&key, &mut transport);
+        assert!(first.is_err(), "the unknown plain send ends the pass");
+        assert_eq!(
+            transport.levels(),
+            vec![(false, true), (true, true), (true, false)]
+        );
+        let plain_id = transport.attempts[2].2.clone();
+        let saved = state.read_reply(&key, 1).expect("saved reply");
+        assert_eq!(
+            saved.send_plain_request_id.as_deref(),
+            Some(plain_id.as_str())
+        );
+        assert_eq!(
+            saved.send_fallback_request_id.as_deref(),
+            Some(plain_id.as_str())
+        );
+        let posted = state
+            .publish_one(&key, &mut transport)
+            .expect("second pass sent")
+            .expect("a message");
+        assert_eq!(posted, "messages/top-plain");
+        assert_eq!(transport.attempts[3].2, plain_id);
+        assert_eq!(transport.levels()[3], (true, false));
         fs::remove_dir_all(&root).expect("cleanup");
     }
 

@@ -115,6 +115,8 @@ pub struct CliOptions {
     pub timeout: Duration,
     /// Stream settings.
     pub tail: TailOptions,
+    /// Operator diagnostics file for bounded notices (#2629); stderr when unset.
+    pub diagnostics_log: Option<PathBuf>,
 }
 
 /// [`SlackTransport`] that runs the configured client.
@@ -1369,7 +1371,7 @@ fn blocks_directory(home: Option<&std::path::Path>) -> PathBuf {
         return std::env::temp_dir();
     };
     let directory = home.join(".agentctl-slack-tmp");
-    std::fs::DirBuilder::new()
+    let created = std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&directory)
         .or_else(|error| {
@@ -1378,9 +1380,19 @@ fn blocks_directory(home: Option<&std::path::Path>) -> PathBuf {
             } else {
                 Err(error)
             }
-        })
-        .map(|()| directory)
-        .unwrap_or_else(|_| std::env::temp_dir())
+        });
+    // An existing path counts only as a private directory of the right mode;
+    // anything else falls back rather than stalling a post.
+    let usable = created.is_ok()
+        && std::fs::metadata(&directory).is_ok_and(|metadata| {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700
+        });
+    if usable {
+        directory
+    } else {
+        std::env::temp_dir()
+    }
 }
 
 impl BlocksFile {
@@ -1495,7 +1507,11 @@ impl SlackTransport for CliTransport {
         {
             Some(Ok(file)) => Some(file),
             Some(Err(error)) => {
-                crate::diag::Diagnostics::new(None, "slack-outbound").log(&format!(
+                crate::diag::Diagnostics::new(
+                    self.options.diagnostics_log.clone(),
+                    "slack-outbound",
+                )
+                .log(&format!(
                     "metadata file failed ({error}); posting without metadata"
                 ));
                 None
@@ -1849,8 +1865,9 @@ mod tests {
     #[test]
     fn blocks_directory_is_home_based_private_and_falls_back() {
         use std::os::unix::fs::PermissionsExt;
-        let scratch =
-            std::env::temp_dir().join(format!("agentctl-slack-home-test-{}", std::process::id()));
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("agentctl-slack-home-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).expect("scratch home");
         let directory = blocks_directory(Some(&scratch));
@@ -1872,6 +1889,10 @@ mod tests {
         std::fs::write(&blocked, "file").expect("blocking file");
         let blocked_home = blocked.join("home");
         assert_eq!(blocks_directory(Some(&blocked_home)), std::env::temp_dir());
+        // An existing private path of the wrong mode falls back too.
+        let wrong = scratch.join("wrong-home");
+        std::fs::create_dir_all(wrong.join(".agentctl-slack-tmp")).expect("wrong-mode dir");
+        assert_eq!(blocks_directory(Some(&wrong)), std::env::temp_dir());
         let _ = std::fs::remove_dir_all(&scratch);
     }
 

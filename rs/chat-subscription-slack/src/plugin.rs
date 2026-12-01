@@ -447,6 +447,7 @@ impl PluginConfig {
                             10..=86_400,
                         )?,
                     },
+                    diagnostics_log: None,
                 })
             }
         };
