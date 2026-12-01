@@ -23,7 +23,9 @@ repository (default ~/.local/state/agent-utils/gate-admission, override with
 $GATE_ADMISSION_DIR; the old /tmp/dev-agent-utils-gate-admission is still used
 while it is a real directory, until `gate admission-dir --migrate` moves it,
 #2390); tickets and runs are files, reaped when their pid dies, so a killed
-lane never holds a slot forever.
+lane never holds a slot forever. Each state file is published whole (written
+beside its final name, flushed, then renamed into place, #1954), so a reader
+never sees a partial ticket.
 
 Known-red verdict (#2114 gate-known-red-aware-verdict, #2536
 known-red-by-signature): the versioned list validation/known-red.toml
@@ -382,7 +384,9 @@ before its ticket), or refuses at once with --no-wait-hold (exit 79);
 --wait-timeout still bounds the wait (exit 75). A nested phase of a live
 parent and every already-running gate are untouched. An expired hold is
 reaped and ignored. `gate status` and bare `gate hold` show the hold with
-its reason and end time. $GATE_HOLD_NOW (ISO 8601) overrides the clock
+its reason and end time. A hold file that is present but cannot be read
+as a hold (empty, partial, malformed) counts as a hold until released: the
+hold fails closed (#1954). $GATE_HOLD_NOW (ISO 8601) overrides the clock
 for tests.
 """
 from __future__ import annotations
@@ -1054,6 +1058,148 @@ def active_blackout(
     return next((window for window in windows if window.active_at(instant)), None)
 
 
+# Admission state files (#1954 gate-admission-ticket-partial-read). Queue
+# tickets, run records, deferred notes and the hold are JSON files that other
+# processes read while gates write them. A writer publishes each one whole:
+# it writes a temporary file in the same directory, flushes it to disk and
+# renames it over the final name, so a reader sees the old file, the new one
+# or none, never a partial body. A temporary name starts with "." and ends in
+# ".tmp" (".<name>.<pid>.<token>.tmp"), so it never matches a "*.json"
+# listing or a reader that skips dot names; one left by a killed writer is
+# removed under the admission lock once its process is gone.
+#
+# Every writer of these files, whatever its version, writes them while it
+# holds admission.lock, so a reader holding the lock never meets a write in
+# progress: an empty or unparseable file it finds is an interrupted write
+# that will never finish. A reader without the lock can meet a write in
+# progress from a writer that writes in place (gate.py runs from the tree
+# under test, so another lane's gate.py can be any version). It re-reads an
+# empty or partial body until the body parses or the file is gone, at most
+# ADMISSION_SETTLE_READS times, and otherwise leaves the file out of this
+# pass with a note; the next poll reads it again.
+
+#: Re-reads of an empty or partial state file by a reader without the
+#: admission lock, and the pause between them (#1954). Leaving a file out of
+#: one pass is never a verdict: every such reader polls again.
+ADMISSION_SETTLE_READS = 40
+ADMISSION_SETTLE_PAUSE_S = 0.025
+
+_STATE_TEMP = re.compile(r"^\..+\.([0-9]+)\.[0-9a-f]{8}\.tmp$")
+
+
+def _settle_pause() -> None:
+    """The pause between re-reads of an unsettled state file."""
+
+    time.sleep(ADMISSION_SETTLE_PAUSE_S)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def write_state_atomic(path: Path, data: str | bytes, *, durable_dir: bool = False) -> None:
+    """Publish `data` at `path` whole (#1954): written to a temporary file
+    beside it, flushed to disk, then renamed over `path`. With `durable_dir`
+    the directory is flushed too, so the new name survives a crash of the
+    host. On any failure the temporary file is removed and `path` keeps its
+    previous contents."""
+
+    body = data.encode() if isinstance(data, str) else data
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666)
+        try:
+            _write_all(fd, body)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if durable_dir:
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass  # a file system that cannot flush a directory; the rename is done
+        finally:
+            os.close(dir_fd)
+
+
+def read_state_json(path: Path, *, settle: bool) -> tuple[dict[str, object] | None, str | None]:
+    """One JSON-object state file (#1954): (data, None) when it is whole;
+    (None, None) when it is absent, including a file that vanishes while it
+    is read; (None, why) when it cannot be used. With `settle` (a reader
+    without the admission lock), an empty or partial body is re-read until
+    it parses or the file is gone, at most ADMISSION_SETTLE_READS times."""
+
+    why = "empty"
+    for attempt in range(ADMISSION_SETTLE_READS if settle else 1):
+        if attempt:
+            _settle_pause()
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None, None
+        except OSError as exc:
+            return None, f"unreadable ({exc.strerror or exc})"
+        if not raw.strip():
+            why = "empty"
+            continue
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            why = "partial or malformed JSON"
+            continue
+        if isinstance(data, dict):
+            return data, None
+        return None, "not a JSON object"
+    return None, why
+
+
+_STATE_NOTES: set[str] = set()
+
+
+def _state_note(path: Path, why: str, action: str) -> None:
+    """Say once per process what was done with an unusable state file."""
+
+    note = f"gate: note: {action} {path}: {why} (#1954)"
+    if note not in _STATE_NOTES:
+        _STATE_NOTES.add(note)
+        print(note, file=sys.stderr, flush=True)
+
+
+def _reap_state_temps(directory: Path) -> None:
+    """Remove temporary state files whose writer process is gone (#1954).
+    The caller holds the admission lock."""
+
+    try:
+        candidates = list(directory.glob(".*.tmp"))
+    except OSError:
+        return
+    for path in candidates:
+        match = _STATE_TEMP.match(path.name)
+        if match is None:
+            continue
+        try:
+            os.kill(int(match.group(1)), 0)
+            continue
+        except ProcessLookupError:
+            pass
+        except (OSError, ValueError, OverflowError):
+            continue  # exists under another user, or not a pid at all: keep it
+        path.unlink(missing_ok=True)
+
+
 #: Exit status for a start refused by an admission hold (#1370).
 HOLD_EXIT = 79
 
@@ -1101,16 +1247,25 @@ def parse_hold_until(text: str, now: float | None = None) -> float:
     return parsed.timestamp()
 
 
-def _read_hold() -> dict[str, object] | None:
-    try:
-        data = json.loads(hold_path().read_text())
-    except Exception:
+def _read_hold(settle: bool = True) -> dict[str, object] | None:
+    """The hold, or None only when there is no hold file. Read without the
+    admission lock unless `settle` is False: a hold file caught mid-write is
+    re-read until it is whole (#1954). A hold file that is present but
+    cannot be used (empty, partial or malformed, unreadable, or without a
+    finite "until") counts as a hold with no end until it is released: an
+    admission hold fails closed."""
+
+    path = hold_path()
+    data, why = read_state_json(path, settle=settle)
+    if data is None and why is None:
         return None
-    if not isinstance(data, dict):
-        return None
-    until = data.get("until")
-    if isinstance(until, bool) or not isinstance(until, (int, float)):
-        return None
+    until = data.get("until") if data is not None else None
+    if (data is None or isinstance(until, bool) or not isinstance(until, (int, float))
+            or not math.isfinite(until)):
+        why = why or 'no finite "until"'
+        _state_note(path, why, "counted as a hold until released (`gate.py hold --release`):")
+        return {"until": math.inf, "reason": f"unusable hold file: {why}", "set_at": None,
+                "unusable": why}
     reason = data.get("reason")
     return {"until": float(until), "reason": reason if isinstance(reason, str) else "",
             "set_at": data.get("set_at")}
@@ -1122,8 +1277,9 @@ def _hold_until(hold: dict[str, object]) -> float:
 
 
 def active_hold(now: float | None = None) -> dict[str, object] | None:
-    """The live hold, or None: no hold file, an unusable one, or an expired
-    one (reaped here, so an expired hold is simply ignored)."""
+    """The live hold, or None: no hold file, or an expired hold (reaped
+    here, so an expired hold is simply ignored). A hold file that cannot be
+    used is a live hold until released (#1954: fail closed)."""
 
     hold = _read_hold()
     if hold is None:
@@ -1135,7 +1291,7 @@ def active_hold(now: float | None = None) -> dict[str, object] | None:
             with (state_dir() / "admission.lock").open("a+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
-                    fresh = _read_hold()
+                    fresh = _read_hold(settle=False)
                     if fresh is not None and _hold_until(fresh) <= (
                             hold_now() if now is None else now):
                         hold_path().unlink(missing_ok=True)
@@ -1148,7 +1304,10 @@ def active_hold(now: float | None = None) -> dict[str, object] | None:
 
 
 def _hold_text(hold: dict[str, object]) -> str:
-    return f"until {_utc(_hold_until(hold))} ({hold['reason']})"
+    until = _hold_until(hold)
+    if not math.isfinite(until):
+        return f"until released ({hold['reason']})"
+    return f"until {_utc(until)} ({hold['reason']})"
 
 
 def set_hold(until: float, reason: str) -> None:
@@ -1158,9 +1317,7 @@ def set_hold(until: float, reason: str) -> None:
     with (root / "admission.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            tmp = root / "hold.json.tmp"
-            tmp.write_text(payload)
-            os.replace(tmp, root / "hold.json")
+            write_state_atomic(root / "hold.json", payload, durable_dir=True)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -1265,7 +1422,9 @@ def migrate_admission_dir(legacy: Path, new: Path, proc: Path = Path("/proc")) -
                   f"gate.py?): {', '.join(map(str, holders))}", file=sys.stderr)
             return 1
         if (legacy / "hold.json").is_file() and not (new / "hold.json").exists():
-            shutil.copy2(legacy / "hold.json", new / "hold.json")
+            # Published whole (#1954): hold readers do not take the lock.
+            write_state_atomic(new / "hold.json", (legacy / "hold.json").read_bytes(),
+                               durable_dir=True)
         if (legacy / "history.jsonl").is_file():
             with (legacy / "history.jsonl").open("rb") as source, \
                     (new / "history.jsonl").open("ab") as sink:
@@ -2919,12 +3078,19 @@ class HoldFinding:
 def _evaluate_hold(
     declaration: Path, now: dt.datetime, *, shared: bool,
     owner_wanted: str, relative_base: Path,
-) -> HoldFinding:
+) -> HoldFinding | None:
+    """The finding for one declaration, or None when it vanished between
+    the listing and the read (a hold being removed). Declarations are read
+    without a lock, so one caught mid-write is re-read until whole (#1954);
+    one that stays unusable is malformed and defers."""
     name = declaration.stem
     try:
-        raw = json.loads(declaration.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("declaration is not a JSON object")
+        loaded, why = read_state_json(declaration, settle=True)
+        if loaded is None and why is None:
+            return None
+        if loaded is None:
+            raise ValueError(f"declaration is {why}")
+        raw = loaded
         if shared:
             version = raw.get("schema_version")
             if isinstance(version, bool) or version != 1:
@@ -3045,9 +3211,11 @@ def evaluate_measurement_holds(
     owner_wanted = (os.environ.get("GATE_MEASUREMENT_OWNER", "").strip()
                     if measurement_owner is None else measurement_owner.strip())
     findings = [
-        _evaluate_hold(declaration, now, shared=shared,
-                       owner_wanted=owner_wanted, relative_base=relative_base)
-        for declaration in sorted(root.glob("*.json"))
+        finding for finding in (
+            _evaluate_hold(declaration, now, shared=shared,
+                           owner_wanted=owner_wanted, relative_base=relative_base)
+            for declaration in sorted(root.glob("*.json")))
+        if finding is not None
     ]
     return [f.blocker for f in findings if f.blocker is not None], findings
 
@@ -3079,12 +3247,12 @@ def due_hold_reports(
     reportable = [f for f in findings if f.status in ("expired", "malformed", "missing-marker")]
     if not reportable:
         return []
-    try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-        if not isinstance(state, dict):
-            state = {}
-    except (OSError, ValueError):
-        state = {}
+    # Concurrent gates read and rewrite this file without a lock; a torn
+    # read would erase what it remembers when written back (#1954).
+    remembered, why = read_state_json(state_path, settle=True)
+    if why is not None:
+        _state_note(state_path, why, "started afresh from")
+    state: dict[str, object] = remembered if remembered is not None else {}
     lines: list[str] = []
     changed = False
     for finding in reportable:
@@ -3110,7 +3278,7 @@ def due_hold_reports(
     if changed:
         try:
             state_path.parent.mkdir(parents=True, exist_ok=True)
-            state_path.write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
+            write_state_atomic(state_path, json.dumps(state, sort_keys=True) + "\n")
         except OSError as exc:
             print(f"gate: warning: cannot write hold report state {state_path}: {exc}",
                   file=sys.stderr, flush=True)
@@ -3272,6 +3440,9 @@ class Admission:
         (root / "runs").mkdir(parents=True, exist_ok=True)
         (root / "deferred").mkdir(parents=True, exist_ok=True)
         self._lock = (root / "admission.lock").open("a+")
+        # Whether this process holds the admission lock: a reader holding it
+        # never meets a write in progress (#1954).
+        self._held = False
 
     def _locked(self) -> None:
         # #2390: a lock file replaced under an open descriptor (the admission directory moved)
@@ -3284,21 +3455,30 @@ class Admission:
             except OSError:
                 current = None
             if current == os.fstat(self._lock.fileno()).st_ino:
+                self._held = True
                 return
             fcntl.flock(self._lock, fcntl.LOCK_UN)
             self._lock.close()
             self._lock = (self.root / "admission.lock").open("a+")
 
     def _unlocked(self) -> None:
+        self._held = False
         fcntl.flock(self._lock, fcntl.LOCK_UN)
 
     @staticmethod
     def _read(path: Path) -> dict[str, object] | None:
-        try:
-            data = json.loads(path.read_text())
-            return data if isinstance(data, dict) else None
-        except Exception:
-            return None
+        """One state file read once, or None (absent or unusable); for a
+        caller holding the admission lock."""
+        return read_state_json(path, settle=False)[0]
+
+    def entry(self, path: Path) -> dict[str, object] | None:
+        """One queue, run or deferred file, or None. Without the admission
+        lock an empty or partial body is re-read until it is whole (#1954);
+        a file still unusable is left out of this pass with a note."""
+        data, why = read_state_json(path, settle=not self._held)
+        if why is not None:
+            _state_note(path, why, "left out of this pass:")
+        return data
 
     def effective_slots(self) -> int:
         """This waiter's --slots, lowered to the host cap when one is set."""
@@ -3309,10 +3489,18 @@ class Admission:
         return self.slots if cap is None else min(self.slots, cap)
 
     def _reap(self) -> None:
+        _reap_state_temps(self.root)
         for folder in ("queue", "runs", "deferred"):
+            _reap_state_temps(self.root / folder)
             for path in (self.root / folder).glob("*.json"):
-                data = self._read(path)
-                if data is None or not _alive(data.get("pid")):
+                # Under the lock an unusable file is an interrupted write
+                # that will never finish (#1954): removed, and said so.
+                data, why = read_state_json(path, settle=False)
+                if data is None:
+                    if why is not None:
+                        _state_note(path, why, "removed")
+                    path.unlink(missing_ok=True)
+                elif not _alive(data.get("pid")):
                     path.unlink(missing_ok=True)
                 elif folder == "queue" and _is_stale_disabled_phase(data):
                     # A stale phase must not run (owner reply 346), and
@@ -3355,7 +3543,7 @@ class Admission:
         fields existed reads as ordinary."""
         out = []
         for path in sorted((self.root / "queue").glob("*.json")):
-            data = self._read(path)
+            data = self.entry(path)
             if data is not None:
                 out.append((path, data))
         non_owners = [item for item in out if not _is_owner_ticket(item[1])]
@@ -3384,7 +3572,7 @@ class Admission:
     def runs(self) -> list[dict[str, object]]:
         out = []
         for path in sorted((self.root / "runs").glob("*.json")):
-            data = self._read(path)
+            data = self.entry(path)
             if data is not None:
                 out.append(data)
         return out
@@ -3394,7 +3582,7 @@ class Admission:
         runs/ ticket is present and its pid passes the same `_alive` check
         `_reap` applies before a grant. A stale file left behind, or the env
         var alone, is not a parent (#1146)."""
-        data = self._read(self.root / "runs" / f"{run_id}.json")
+        data = self.entry(self.root / "runs" / f"{run_id}.json")
         return data is not None and _alive(data.get("pid"))
 
     def enqueue(
@@ -3422,7 +3610,7 @@ class Admission:
         try:
             self._reap()
             path = self.root / "queue" / f"{run_id}.json"
-            path.write_text(json.dumps(ticket))
+            write_state_atomic(path, json.dumps(ticket))
         finally:
             self._unlocked()
         return run_id, path
@@ -3445,12 +3633,12 @@ class Admission:
         self._locked()
         try:
             path = self.root / "deferred" / f"{defer_id}.json"
-            existing = self._read(path)
+            existing = self.entry(path)
             if existing is not None:
                 entry["queued_at"] = existing.get("queued_at", entry["queued_at"])
                 if existing.get("defer_waiting") == entry["defer_waiting"]:
                     return
-            path.write_text(json.dumps(entry))
+            write_state_atomic(path, json.dumps(entry))
         finally:
             self._unlocked()
 
@@ -3464,7 +3652,7 @@ class Admission:
     def deferred(self) -> list[dict[str, object]]:
         out = []
         for path in sorted((self.root / "deferred").glob("*.json")):
-            data = self._read(path)
+            data = self.entry(path)
             if data is not None:
                 out.append(data)
         return out
@@ -3476,11 +3664,11 @@ class Admission:
         self._locked()
         try:
             path = self.root / "queue" / f"{run_id}.json"
-            data = self._read(path)
+            data = self.entry(path)
             if data is None or data.get("defer_waiting") == list(blockers):
                 return
             data["defer_waiting"] = list(blockers)
-            path.write_text(json.dumps(data))
+            write_state_atomic(path, json.dumps(data))
         finally:
             self._unlocked()
 
@@ -3562,7 +3750,7 @@ class Admission:
                 if str(data["id"]) == run_id:
                     data["started_at"] = time.time()
                     data.pop("interleave_selected", None)
-                    (self.root / "runs" / path.name).write_text(json.dumps(data))
+                    write_state_atomic(self.root / "runs" / path.name, json.dumps(data))
                     path.unlink()
                     return True
             return False
@@ -4038,7 +4226,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     # ticket, with the same liveness check as the phase mark. An explicit
     # --rerun or an explicit priority of its own is never overridden.
     if priority is None and nested_phase and parent_run:
-        parent = adm._read(state_dir() / "runs" / f"{parent_run}.json")
+        parent = adm.entry(state_dir() / "runs" / f"{parent_run}.json")
         if parent is not None and _is_owner_ticket(parent):
             inherited_reason = parent.get("priority_reason")
             priority = "owner"

@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -266,10 +267,12 @@ def test_a_malformed_host_slots_file_caps_at_one_and_says_why(tmp_path: Path) ->
 
 
 def _wait_for_queue(tmp_path: Path, count: int) -> None:
+    """Wait for `count` queued tickets, each whole JSON (#1954): a ticket
+    file only counts once its body parses."""
     queue = tmp_path / "admission" / "queue"
     deadline = time.time() + 10
     while time.time() < deadline:
-        if queue.exists() and len(list(queue.glob("*.json"))) >= count:
+        if queue.exists() and len(_raw_tickets(queue)[0]) >= count:
             return
         time.sleep(0.05)
     raise AssertionError("gate ticket did not queue")
@@ -3480,3 +3483,354 @@ def test_a_real_dagrun_step_fills_the_kept_log_directory(tmp_path: Path) -> None
     rows = [json.loads(line) for line in ledger.read_text().splitlines()]
     log_dir = Path(rows[-1]["log_path"])
     assert (log_dir / "repository.hygiene.site.log").is_file()
+
+
+# ------------------------------- state files published whole (#1954)
+
+
+class _MidWritePause:
+    """Pause one state-file write halfway, in one writer thread (#1954).
+
+    It covers both ways a gate.py can write a state file: Path.write_text
+    straight at the final name, and os.write into a file that is renamed
+    into place. The first write the armed thread makes stops after half its
+    bytes, sets `paused`, and continues only once the test sets `resume`;
+    every other write, in any thread, goes straight through."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.writer: int | None = None
+        self.paused = threading.Event()
+        self.resume = threading.Event()
+        self.hits = 0
+        real_write = os.write
+        real_write_text = Path.write_text
+        seam = self
+
+        def write(fd: int, data: bytes | memoryview) -> int:
+            if not seam._armed():
+                return real_write(fd, data)
+            view = memoryview(data)
+            done = real_write(fd, view[:max(1, len(view) // 2)])
+            seam._pause()
+            return done
+
+        def write_text(path: Path, data: str, *args: object, **kwargs: object) -> int:
+            if not seam._armed():
+                return real_write_text(path, data, *args, **kwargs)  # type: ignore[arg-type]
+            half = len(data) // 2
+            with open(path, "w") as handle:
+                handle.write(data[:half])
+                handle.flush()
+                seam._pause()
+                handle.write(data[half:])
+            return len(data)
+
+        monkeypatch.setattr(os, "write", write)
+        monkeypatch.setattr(Path, "write_text", write_text)
+
+    def _armed(self) -> bool:
+        return self.writer == threading.get_ident() and self.hits == 0
+
+    def _pause(self) -> None:
+        self.hits += 1
+        self.paused.set()
+        # A hang guard only: the test sets `resume` as soon as it has read.
+        if not self.resume.wait(120):
+            raise AssertionError("the paused write was never resumed")
+
+    def run(self, action: Callable[[], object]) -> tuple[threading.Thread, list[object]]:
+        """Start `action` in an armed writer thread; return it and its result box."""
+        box: list[object] = []
+
+        def body() -> None:
+            self.writer = threading.get_ident()
+            box.append(action())
+
+        thread = threading.Thread(target=body, daemon=True)
+        thread.start()
+        return thread, box
+
+
+def _raw_tickets(queue: Path) -> tuple[list[dict[str, object]], list[tuple[str, str]]]:
+    """Every queue file as a strict outside reader sees it: whole tickets,
+    and (name, body) of any that is not whole JSON."""
+    whole: list[dict[str, object]] = []
+    partial: list[tuple[str, str]] = []
+    for path in sorted(queue.glob("*.json")):
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            continue
+        try:
+            whole.append(json.loads(text))
+        except ValueError:
+            partial.append((path.name, text))
+    return whole, partial
+
+
+def test_a_reader_racing_a_paused_ticket_write_never_sees_a_partial_ticket(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1954: while the enqueue's write is stopped halfway, neither a strict
+    outside reader nor gate.py's own lock-free reader sees a partial ticket;
+    once it finishes, the whole ticket is there."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    writer = gate.Admission(root, 2)
+    reader = gate.Admission(root, 2)
+    seam = _MidWritePause(monkeypatch)
+    queued: list[tuple[str, Path]] = []
+    thread, _box = seam.run(lambda: queued.append(writer.enqueue("shared", ["true"])))
+    try:
+        assert seam.paused.wait(120), "the enqueue never wrote its ticket"
+        whole, partial = _raw_tickets(root / "queue")
+        assert partial == [], f"a reader saw a partial ticket mid-write: {partial}"
+        assert whole == []
+        assert reader.tickets() == []
+    finally:
+        seam.resume.set()
+        thread.join(120)
+    assert not thread.is_alive()
+    [(run_id, path)] = queued
+    whole, partial = _raw_tickets(root / "queue")
+    assert partial == [] and [ticket["id"] for ticket in whole] == [run_id]
+    assert sorted(item.name for item in (root / "queue").iterdir()) == [path.name]
+
+
+def test_a_reader_racing_a_paused_ticket_rewrite_sees_the_old_ticket(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1954: rewriting a queued ticket (its defer_waiting) in place would
+    show readers an empty or half file; published whole, they see the old
+    ticket until the new one replaces it."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    writer = gate.Admission(root, 2)
+    reader = gate.Admission(root, 2)
+    run_id, _path = writer.enqueue("shared", ["true"])
+    seam = _MidWritePause(monkeypatch)
+    thread, _box = seam.run(lambda: writer.set_defer_waiting(run_id, ["unit busy.service"]))
+    try:
+        assert seam.paused.wait(120), "the rewrite never wrote the ticket"
+        whole, partial = _raw_tickets(root / "queue")
+        assert partial == [], f"a reader saw a partial ticket mid-rewrite: {partial}"
+        assert [ticket["defer_waiting"] for ticket in whole] == [[]]
+        assert [data["defer_waiting"] for _, data in reader.tickets()] == [[]]
+    finally:
+        seam.resume.set()
+        thread.join(120)
+    assert not thread.is_alive()
+    whole, partial = _raw_tickets(root / "queue")
+    assert partial == [] and [t["defer_waiting"] for t in whole] == [["unit busy.service"]]
+
+
+def test_a_reader_polling_the_queue_during_many_enqueues_sees_only_whole_tickets(
+        tmp_path: Path) -> None:
+    """#1954 acceptance: a strict reader reads the queue over and over while
+    another thread enqueues many tickets; it never meets a partial one, and
+    the order of the files is the enqueue order."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    writer = gate.Admission(root, 2)
+    ids: list[str] = []
+    done = threading.Event()
+
+    def enqueue_all() -> None:
+        try:
+            for _ in range(30):
+                ids.append(writer.enqueue("shared", ["true"])[0])
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=enqueue_all, daemon=True)
+    thread.start()
+    passes = 0
+    while not done.is_set() or passes == 0:
+        _whole, partial = _raw_tickets(root / "queue")
+        assert partial == [], f"pass {passes}: partial ticket {partial}"
+        passes += 1
+    thread.join(120)
+    whole, partial = _raw_tickets(root / "queue")
+    assert partial == [] and [ticket["id"] for ticket in whole] == ids
+    assert not [p.name for p in (root / "queue").iterdir() if not p.name.endswith(".json")]
+
+
+def test_a_lock_free_reader_rereads_an_empty_ticket_until_it_is_whole(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """#1954: an empty ticket from a writer that writes in place (another
+    lane's gate.py may be any version) is re-read, not taken as no ticket."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    reader = gate.Admission(root, 2)
+    late = root / "queue" / "100-late.json"
+    late.write_text("")
+    ticket = {"id": "100-late", "pid": os.getpid(), "class": "shared", "queued_at": 0,
+              "command": [], "rerun": False}
+    pauses: list[int] = []
+
+    def writer_finishes() -> None:
+        pauses.append(1)
+        late.write_text(json.dumps(ticket))
+
+    monkeypatch.setattr(gate, "_settle_pause", writer_finishes, raising=False)
+    assert [str(data["id"]) for _, data in reader.tickets()] == ["100-late"]
+    assert len(pauses) == 1
+    assert "#1954" not in capsys.readouterr().err
+
+
+def test_a_lock_free_reader_leaves_out_a_ticket_that_stays_empty_and_names_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """#1954: a ticket still empty after the bounded re-reads is left out of
+    this pass with a note naming it; one that vanishes mid-read is simply
+    absent; the whole ticket beside them is listed."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    reader = gate.Admission(root, 2)
+    queue = root / "queue"
+    (queue / "100-empty.json").write_text("")
+    (queue / "200-whole.json").write_text(json.dumps(
+        {"id": "200-whole", "pid": os.getpid(), "class": "shared", "queued_at": 0,
+         "command": [], "rerun": False}))
+    pauses: list[int] = []
+    monkeypatch.setattr(gate, "_settle_pause", lambda: pauses.append(1), raising=False)
+    assert [str(data["id"]) for _, data in reader.tickets()] == ["200-whole"]
+    assert len(pauses) == gate.ADMISSION_SETTLE_READS - 1
+    err = capsys.readouterr().err
+    assert "100-empty.json" in err and "empty" in err and "(#1954)" in err
+    assert "200-whole" not in err
+
+    gone = queue / "300-gone.json"
+    gone.write_text('{"id": "300-go')
+    (queue / "100-empty.json").unlink()
+    monkeypatch.setattr(gate, "_settle_pause", lambda: gone.unlink(), raising=False)
+    assert [str(data["id"]) for _, data in reader.tickets()] == ["200-whole"]
+    assert "#1954" not in capsys.readouterr().err
+
+
+def test_a_torn_hold_file_is_reread_and_never_taken_for_no_hold(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1954: hold readers take no lock; a hold.json caught mid-write must
+    not read as "no hold", or a waiting gate proceeds past the hold."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    root.mkdir()
+    monkeypatch.setenv("GATE_ADMISSION_DIR", str(root))
+    hold = {"until": 4102444800.0, "reason": "measurement window", "set_at": 1.0}
+    text = json.dumps(hold)
+    (root / "hold.json").write_text(text[: len(text) // 2])
+    monkeypatch.setattr(gate, "_settle_pause",
+                        lambda: (root / "hold.json").write_text(text), raising=False)
+    active = gate.active_hold(now=1000.0)
+    assert active is not None and active["reason"] == "measurement window"
+
+
+def test_the_reap_removes_interrupted_writes_and_dead_writers_temporaries(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """#1954: under the admission lock no write is in progress, so an empty
+    ticket is an interrupted write: removed, with a note. A temporary file
+    is removed once its writer is gone and kept while it lives."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 2)
+    queue = root / "queue"
+    (queue / "100-torn.json").write_text("")
+    dead = queue / ".200-x.json.99999999.0123abcd.tmp"
+    live = queue / f".300-y.json.{os.getpid()}.0123abcd.tmp"
+    stray = root / ".hold.json.99999999.89abcdef.tmp"
+    for path in (dead, live, stray):
+        path.write_text("{")
+    adm._locked()
+    try:
+        adm._reap()
+    finally:
+        adm._unlocked()
+    assert sorted(p.name for p in queue.iterdir()) == [live.name]
+    assert not stray.exists()
+    err = capsys.readouterr().err
+    assert "removed" in err and "100-torn.json" in err and "(#1954)" in err
+
+
+def test_a_failed_state_write_keeps_the_old_file_and_leaves_no_temporary(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1954: a write that fails (a full disk at fsync) leaves the previous
+    contents in place and removes its temporary file."""
+    gate = _gate_module()
+    target = tmp_path / "queue" / "100-a.json"
+    target.parent.mkdir()
+    target.write_text('{"id": "100-a"}')
+
+    def full_disk(fd: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "fsync", full_disk)
+        with pytest.raises(OSError):
+            gate.write_state_atomic(target, '{"id": "100-a", "defer_waiting": ["x"]}')
+    assert json.loads(target.read_text()) == {"id": "100-a"}
+    assert sorted(p.name for p in target.parent.iterdir()) == ["100-a.json"]
+
+
+def test_a_hold_file_that_stays_torn_counts_as_held_until_a_whole_write(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """#1954, fail closed: a hold.json still torn after the bounded re-reads
+    is a hold with no end, named in a note; only an absent file is no hold,
+    and the next whole write decides again (here an expired hold: none)."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    root.mkdir()
+    monkeypatch.setenv("GATE_ADMISSION_DIR", str(root))
+    pauses: list[int] = []
+    monkeypatch.setattr(gate, "_settle_pause", lambda: pauses.append(1), raising=False)
+    assert gate.active_hold(now=1000.0) is None and pauses == []
+    for torn in ("", '{"until": 41024', "[1, 2]", '{"reason": "no end"}'):
+        (root / "hold.json").write_text(torn)
+        held = gate.active_hold(now=1000.0)
+        assert held is not None, f"torn hold {torn!r} read as no hold"
+        assert "unusable hold file" in str(held["reason"])
+        assert gate._hold_text(held).startswith("until released (unusable hold file")
+    assert len(pauses) == 2 * (gate.ADMISSION_SETTLE_READS - 1)  # only the two unparseable bodies
+    err = capsys.readouterr().err
+    assert "counted as a hold until released" in err and "hold.json" in err and "(#1954)" in err
+    (root / "hold.json").write_text(json.dumps({"until": 1.0, "reason": "over", "set_at": 0}))
+    assert gate.active_hold(now=1000.0) is None
+    assert not (root / "hold.json").exists()  # the expired hold is reaped as before
+
+
+def test_a_gate_refuses_past_a_torn_hold_and_admits_after_a_whole_write(tmp_path: Path) -> None:
+    """#1954, end to end: with a torn hold.json a --no-wait-hold gate refuses
+    (exit 79) instead of proceeding past the hold; once a whole, expired
+    hold replaces it, the same gate runs."""
+    state = tmp_path / "admission"
+    state.mkdir(parents=True)
+    (state / "hold.json").write_text('{"until": 2999')
+    env = {**_env(tmp_path), "GATE_PREFLIGHT_COMMAND": "true"}
+    env.pop("GATE_HOLD_NOW", None)
+    refused = subprocess.run([PY, str(GATE), "--no-wait-hold", "--", PY, "-c", "pass"],
+                             env=env, capture_output=True, text=True, timeout=120)
+    assert refused.returncode == 79, refused.stdout + refused.stderr
+    assert "unusable hold file" in refused.stdout
+    assert "hold.json" in refused.stderr and "(#1954)" in refused.stderr
+    (state / "hold.json").write_text(json.dumps({"until": 1, "reason": "over", "set_at": 0}))
+    admitted = subprocess.run([PY, str(GATE), "--no-wait-hold", "--", PY, "-c", "pass"],
+                              env=env, capture_output=True, text=True, timeout=120)
+    assert admitted.returncode == 0, admitted.stdout + admitted.stderr
+
+
+def test_a_measurement_hold_removed_mid_listing_is_absent_and_a_torn_one_is_reread(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1954: a declaration that vanishes between the listing and the read
+    is a hold being removed, not a malformed hold that defers; one caught
+    mid-write is re-read until whole."""
+    gate = _gate_module()
+    shared = tmp_path / "shared"
+    _shared_hold(shared, "live")
+    whole = (shared / "live.json").read_text()
+    (shared / "live.json").write_text(whole[: len(whole) // 2])
+    monkeypatch.setattr(gate, "_settle_pause",
+                        lambda: (shared / "live.json").write_text(whole), raising=False)
+    _blockers, findings = gate.evaluate_measurement_holds(str(shared), _NOW, shared=True)
+    assert [f.status for f in findings] != ["malformed"], findings
+    assert [f.name for f in findings] == ["live"]
+    (shared / "gone.json").write_text("{")
+    monkeypatch.setattr(gate, "_settle_pause",
+                        lambda: (shared / "gone.json").unlink(), raising=False)
+    _blockers, findings = gate.evaluate_measurement_holds(str(shared), _NOW, shared=True)
+    assert [f.name for f in findings] == ["live"], findings
