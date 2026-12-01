@@ -467,11 +467,15 @@ fn check_size(
     if body.len() <= limit && crate::envelope::escape_body_lines(body).0.len() <= limit {
         return;
     }
-    let mut warning = format!("{} bytes, over this team's max_bytes {limit}", body.len());
+    let escaped_len0 = crate::envelope::escape_body_lines(body).0.len();
+    let mut warning = format!(
+        "{} bytes ({} escaped), over this team's max_bytes {limit}",
+        body.len(),
+        escaped_len0
+    );
     // The cap is on what reaches the pane (#2566 review): measure the
     // escaped rendering, where one control byte becomes ~7 bytes.
-    let rendered_len = crate::envelope::escape_body_lines(body).0.len();
-    if rendered_len > limit.max(PANE_INLINE_MAX_BYTES) {
+    if escaped_len0 > limit.max(PANE_INLINE_MAX_BYTES) {
         match save_body(ctx.state, team, id, body) {
             Ok((path, digest)) => {
                 let signed = envelope["body_sha256"].as_str().unwrap_or_default();
@@ -707,6 +711,30 @@ fn accept_checked_with(
                             .is_none_or(|host| {
                                 host == envelope["from"]["host"].as_str().unwrap_or_default()
                             });
+                let host_mismatch =
+                    fenced
+                        .get("peer_host")
+                        .and_then(Value::as_str)
+                        .is_some_and(|host| {
+                            host != envelope["from"]["host"].as_str().unwrap_or_default()
+                        });
+                if host_mismatch && entry_state(&fenced) == "fenced" {
+                    unlock(lock);
+                    return Ok(AcceptAnswer {
+                        outcome: "refused".to_string(),
+                        state: Some("fenced".to_string()),
+                        detail: format!(
+                            "ID is fenced by peer host {}; this message claims host {}",
+                            crate::envelope::escape_field(
+                                fenced["peer_host"].as_str().unwrap_or("?")
+                            ),
+                            crate::envelope::escape_field(
+                                envelope["from"]["host"].as_str().unwrap_or("?")
+                            )
+                        ),
+                        findings: Vec::new(),
+                    });
+                }
                 if fence_matches && entry_state(&fenced) == "fenced" {
                     unlock(lock);
                     return Ok(AcceptAnswer {
@@ -735,8 +763,12 @@ fn accept_checked_with(
                     state: Some("fenced".to_string()),
                     detail: format!(
                         "ID is fenced by peer host {}; this message claims host {}",
-                        existing["peer_host"].as_str().unwrap_or("?"),
-                        envelope["from"]["host"].as_str().unwrap_or("?")
+                        crate::envelope::escape_field(
+                            existing["peer_host"].as_str().unwrap_or("?")
+                        ),
+                        crate::envelope::escape_field(
+                            envelope["from"]["host"].as_str().unwrap_or("?")
+                        )
                     ),
                     findings: Vec::new(),
                 });

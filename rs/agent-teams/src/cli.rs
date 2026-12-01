@@ -3148,12 +3148,17 @@ fn quarantine_summary(globals: &Globals) -> Value {
     let posts = crate::relay::quarantined_posts(&globals.state).len();
     let (warned, last) = crate::relay::body_hash_warning_count(&globals.state);
     let (assemblies, assembly_bytes) = crate::relay::assembly_summary(&globals.state);
+    let possibly: Vec<Value> = crate::relay::possibly_parts_summary(&globals.state)
+        .into_iter()
+        .map(|(id, parts)| json!({"id": id, "possibly_parts": parts}))
+        .collect();
     json!({
         "posts": posts,
         "delivered_with_body_hash_warning": warned,
         "last_body_hash_warning": last.map(|(id, at)| json!({"id": id, "at": at})),
         "body_part_assemblies": assemblies,
         "body_part_assembly_bytes": assembly_bytes,
+        "possibly_delivered_parts": possibly,
     })
 }
 
@@ -3246,6 +3251,17 @@ fn cmd_relay_status(globals: &Globals, args: &[String]) -> Result<i32, DataError
             String::new()
         }
     );
+    for row in quarantine["possibly_delivered_parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        println!(
+            "possibly-delivered parts awaiting reconciliation: {} part(s) {} (text kept in the assembly)",
+            crate::envelope::escape_field(row["id"].as_str().unwrap_or("?")),
+            row["possibly_parts"]
+        );
+    }
     println!("note: candidates are never admitted until confirmed (relay confirm).");
     Ok(0)
 }

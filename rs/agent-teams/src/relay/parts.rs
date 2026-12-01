@@ -672,6 +672,106 @@ fn recorded_parts(doc: &Value) -> Vec<usize> {
     out
 }
 
+/// Tell the receiving team about possibly-delivered parts (#2566
+/// review): a notice file its coordinator is told about, plus the log.
+fn note_possibly(state: &Path, team: &str, id: &str, parts: &[usize]) {
+    let notice = json!({
+        "event": "possibly-parts-notice", "team": team, "id": id,
+        "parts": parts,
+        "reason": "late body parts may have been delivered; their text is kept in the assembly for reconciliation (agent-teams relay possibly)",
+        "at": format_rfc3339_ms(now_unix_ms()),
+    });
+    crate::sender::log_event(state, &notice);
+    let dir = state.join("teams.d").join(team).join("notices");
+    let _ = std::fs::create_dir_all(&dir);
+    let safe = crate::envelope::delivered_id(&json!({"id": id, "from": {"team": team}}));
+    let _ = std::fs::write(
+        dir.join(format!("{safe}-possibly-parts.json")),
+        format!("{notice}\n"),
+    );
+}
+
+/// Settle intent recorded before a handover whose outcome was never
+/// recorded (#2566 review): present at the deliverer marks delivered,
+/// absent retries, unknown marks possibly and notifies.
+fn reconcile_intent(state: &Path, doc: &Value, id: &str) -> Value {
+    let ints = |field: &str| -> Vec<usize> {
+        doc[field]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|n| n as usize)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let outstanding: Vec<usize> = ints("intent_parts")
+        .into_iter()
+        .filter(|n| !ints("delivered_parts").contains(n) && !ints("possibly_parts").contains(n))
+        .collect();
+    if outstanding.is_empty() {
+        return doc.clone();
+    }
+    let Some(declaration) = declaration_for_team(state, doc["to_team"].as_str().unwrap_or(""))
+    else {
+        return doc.clone();
+    };
+    let team_dir = state.join("teams.d").join(&declaration.team);
+    let ledger_path = crate::ledger::entry_path(
+        state,
+        &declaration.team,
+        &crate::ledger::resolve_local_id(state, &declaration.team, id),
+    );
+    let Ok(deliverer) = deliverer_for(&declaration, &team_dir, &ledger_path) else {
+        return doc.clone();
+    };
+    let delivered = crate::envelope::delivered_id(&doc["envelope"]);
+    let set_hash = sha256_hex(
+        outstanding
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+            .as_bytes(),
+    );
+    let key = format!("{delivered}-rest-{}", &set_hash[..12]);
+    match deliverer.contains(&key) {
+        Some(true) => {
+            let _ = mark(state, id, |doc| {
+                let mut all = ints("delivered_parts");
+                for n in &outstanding {
+                    if !all.contains(n) {
+                        all.push(*n);
+                    }
+                }
+                doc["delivered_parts"] = json!(all);
+                doc["intent_parts"] = json!(recorded_parts(doc));
+            });
+        }
+        Some(false) => {
+            let _ = mark(state, id, |doc| {
+                doc["intent_parts"] = json!(recorded_parts(doc));
+            });
+        }
+        None => {
+            let team = declaration.team.clone();
+            let _ = mark(state, id, |doc| {
+                let mut all = ints("possibly_parts");
+                for n in &outstanding {
+                    if !all.contains(n) {
+                        all.push(*n);
+                    }
+                }
+                doc["possibly_parts"] = json!(all);
+                doc["intent_parts"] = json!(recorded_parts(doc));
+            });
+            note_possibly(state, &team, id, &outstanding);
+        }
+    }
+    load_assembly(state, id).unwrap_or_else(|| doc.clone())
+}
+
 fn progress(
     state: &Path,
     this_host: &str,
@@ -697,6 +797,9 @@ fn progress(
             deliver_partial(state, this_host, doc, forced.as_deref()).map(Some)
         }
         "partial" => {
+            // Outstanding intent with no recorded result (#2566
+            // review): ask the deliverer before anything is lost.
+            let doc = reconcile_intent(state, &doc, id);
             let delivered = recorded_parts(&doc);
             let late: Vec<usize> = verified
                 .iter()
@@ -1175,7 +1278,17 @@ pub fn deliver_due_assemblies(state: &Path, this_host: &str) -> usize {
         if doc["state"] == "complete" && idle >= ASSEMBLY_KEEP_MS {
             remove_assembly(state, &id);
         } else if doc["state"] == "partial" && idle >= ASSEMBLY_KEEP_MS {
-            // Parts still missing a day later arrive, if ever, as orphans.
+            // Never silently (#2566 review): log, and notify about
+            // any possibly-delivered parts before the texts go.
+            crate::sender::log_event(
+                state,
+                &json!({"event": "assembly-expired", "id": id, "state": "partial"}),
+            );
+            let outstanding = recorded_parts(&doc);
+            if !outstanding.is_empty() {
+                let team = doc["to_team"].as_str().unwrap_or_default().to_string();
+                note_possibly(state, &team, &id, &outstanding);
+            }
             remove_assembly(state, &id);
         }
     }
@@ -1187,6 +1300,34 @@ pub fn assembly_summary(state: &Path) -> (usize, usize) {
     let all = all_assemblies(state);
     let bytes = all.iter().map(held_bytes).sum();
     (all.len(), bytes)
+}
+
+/// Assemblies holding possibly-delivered parts (#2566 review): the
+/// CLI surface for reconciling them (their texts are kept in the
+/// assembly until a human resolves them).
+pub fn possibly_parts_summary(state: &Path) -> Vec<(String, Vec<usize>)> {
+    all_assemblies(state)
+        .iter()
+        .filter_map(|doc| {
+            let parts: Vec<usize> = doc["possibly_parts"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|n| n as usize)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if parts.is_empty() {
+                None
+            } else {
+                Some((
+                    doc["envelope"]["id"].as_str().unwrap_or("?").to_string(),
+                    parts,
+                ))
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

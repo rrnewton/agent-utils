@@ -1935,7 +1935,7 @@ fn a_body_over_max_bytes_is_delivered_with_a_warning_and_a_huge_one_by_file() {
     );
     assert_eq!(
         lines[1],
-        "[relay warning: 10000 bytes, over this team's max_bytes 8192]"
+        "[relay warning: 10000 bytes (10001 escaped), over this team's max_bytes 8192]"
     );
     assert!(text.contains(&body), "inline, whole");
 
@@ -1967,7 +1967,8 @@ fn a_body_over_max_bytes_is_delivered_with_a_warning_and_a_huge_one_by_file() {
     assert_eq!(
         warning,
         format!(
-            "[relay warning: {} bytes, over this team's max_bytes 8192; full body saved: {} sha256 {digest}, matches its signed hash]",
+            "[relay warning: {} bytes ({} escaped), over this team's max_bytes 8192; full body saved: {} sha256 {digest}, matches its signed hash]",
+            body.len(),
             body.len(),
             saved.display()
         ),

@@ -15,8 +15,8 @@
 
 mod parts;
 pub use parts::{
-    assembly_summary, chunked_posts, deliver_due_assemblies, render_part_post, split_body,
-    BODY_PART_FENCE, BODY_PART_SCHEMA, MAX_CHUNKED_BODY_BYTES,
+    assembly_summary, chunked_posts, deliver_due_assemblies, possibly_parts_summary,
+    render_part_post, split_body, BODY_PART_FENCE, BODY_PART_SCHEMA, MAX_CHUNKED_BODY_BYTES,
 };
 
 use crate::deliver::deliverer_for;
@@ -3099,7 +3099,15 @@ fn save_raw_post(state: &Path, key: &str, raw: &str) -> Option<PathBuf> {
         drop(file);
         match std::fs::hard_link(&tmp, &path) {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Another writer won the link: trust the file only if
+                // its content hashes to this post (#2566 review).
+                if std::fs::read(&path).is_ok_and(|bytes| sha256_hex(&bytes) == digest) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
             Err(error) => Err(error),
         }
     })();
@@ -3257,6 +3265,10 @@ fn deliver_raw_unverified(
                 "local_team": declaration.team, "at": format_rfc3339_ms(now_unix_ms()),
                 "unverified": why, "possibly_submitted": true,
             }));
+            if posts.len() > MAX_UNPARSEABLE_DELIVERED {
+                let excess = posts.len() - MAX_UNPARSEABLE_DELIVERED;
+                posts.drain(0..excess);
+            }
         }
         write_json_atomic(&path, &doc)?;
         drop(_lock);
