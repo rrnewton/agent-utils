@@ -1176,10 +1176,10 @@ def read_state_json(path: Path, *, settle: bool) -> tuple[dict[str, object] | No
 _STATE_NOTES: set[str] = set()
 
 
-def _state_note(path: Path, why: str, action: str) -> None:
+def _state_note(path: Path, why: str, action: str, issue: str = "#1954") -> None:
     """Say once per process what was done with an unusable state file."""
 
-    note = f"gate: note: {action} {path}: {why} (#1954)"
+    note = f"gate: note: {action} {path}: {why} ({issue})"
     if note not in _STATE_NOTES:
         _STATE_NOTES.add(note)
         print(note, file=sys.stderr, flush=True)
@@ -1209,6 +1209,9 @@ def _reap_state_temps(directory: Path) -> None:
 
 #: Exit status for a start refused by an admission hold (#1370).
 HOLD_EXIT = 79
+#: What an unusable runs/ record does to admission, and how it clears (#2660).
+UNUSABLE_RUN_EFFECT = "every grant is refused while this run record cannot be read"
+UNUSABLE_RUN_CLEAR = "it clears when the record reads again; remove it once no gate owns it"
 #: How an operator lifts a hold, including one whose file cannot be used.
 HOLD_RELEASE_COMMAND = "gate.py hold --release"
 
@@ -3514,7 +3517,8 @@ class Admission:
                 # and said so. A file this process could not read (out of
                 # descriptors, an I/O error) may be a live gate's record, and
                 # whole JSON of another shape is no interrupted write: both
-                # are kept, with a note.
+                # are kept, with a note; an unusable runs/ record blocks
+                # every grant until it reads again (#2660).
                 data, why = read_state_json(path, settle=False)
                 if data is None:
                     if why in (STATE_EMPTY, STATE_PARTIAL):
@@ -3592,11 +3596,31 @@ class Admission:
         return out
 
     def runs(self) -> list[dict[str, object]]:
+        """The readable run records. Under the admission lock an unusable
+        one is named as blocking every grant (#2660); see unusable_runs."""
         out = []
         for path in sorted((self.root / "runs").glob("*.json")):
-            data = self.entry(path)
+            if not self._held:
+                data = self.entry(path)
+            else:
+                data, why = read_state_json(path, settle=False)
+                if why is not None:
+                    _state_note(path, why, f"{UNUSABLE_RUN_EFFECT} ({UNUSABLE_RUN_CLEAR}):",
+                                issue="#2660")
             if data is not None:
                 out.append(data)
+        return out
+
+    def unusable_runs(self) -> list[tuple[Path, str]]:
+        """Run records that are present but cannot be used (#2660): a read
+        error, or whole JSON that is not an object. Each may be a live
+        gate's slot whose class is unknown, so while one exists no gate is
+        granted; the reap never removes one. The caller holds the lock."""
+        out: list[tuple[Path, str]] = []
+        for path in sorted((self.root / "runs").glob("*.json")):
+            data, why = read_state_json(path, settle=False)
+            if data is None and why is not None:
+                out.append((path, why))
         return out
 
     def parent_is_live(self, run_id: str) -> bool:
@@ -3700,6 +3724,7 @@ class Admission:
         cls: str,
         tickets: list[tuple[Path, dict[str, object]]],
         runs: list[dict[str, object]],
+        unusable: list[tuple[Path, str]] | None = None,
     ) -> list[tuple[str, dict[str, object], str]]:
         """What blocks `run_id` from a grant: (kind, ticket-or-run, reason)
         rows implementing exactly the class rules `try_grant` applies, so
@@ -3715,9 +3740,16 @@ class Admission:
         # grant order again. Its defer_waiting field is written by its
         # own gate process (set_defer_waiting), so this reads live.
         ahead = [ticket for ticket in tickets[:index] if not _defer_waiting(ticket[1])]
+        # #2660: an unusable run record blocks every class; its class and
+        # owner cannot be read, so it counts as a running exclusive gate.
+        unreadable: list[tuple[str, dict[str, object], str]] = [
+            ("run", {"id": path.name, "path": str(path), "unusable": why}, "unusable")
+            for path, why in (unusable or [])
+        ]
         if cls == "exclusive":
             return (
-                [("ticket", data, "ahead") for _, data in ahead]
+                unreadable
+                + [("ticket", data, "ahead") for _, data in ahead]
                 + [("run", run, "running") for run in runs]
             )
         # Shared (#1180): a ticket of a higher tier ahead blocks, as does
@@ -3755,7 +3787,7 @@ class Admission:
                         blockers += [("ticket", data, "ahead") for data in ahead_shared]
                     else:
                         blockers += [("run", run, "slots-full") for run in runs]
-        return blockers
+        return unreadable + blockers
 
     def try_grant(self, run_id: str, cls: str) -> bool:
         """Grant admission if FIFO order and the class rules allow it."""
@@ -3765,6 +3797,14 @@ class Admission:
             tickets = self.tickets()
             ids = [str(data["id"]) for _, data in tickets]
             if run_id not in ids:
+                return False
+            # #2660: no grant at all while a run record cannot be read; the
+            # same rows lead grant_blockers' answer for `queue --explain`.
+            unusable = self.unusable_runs()
+            for path, why in unusable:
+                _state_note(path, why, f"{UNUSABLE_RUN_EFFECT} ({UNUSABLE_RUN_CLEAR}):",
+                            issue="#2660")
+            if unusable:
                 return False
             if self.grant_blockers(run_id, cls, tickets, self.runs()):
                 return False
@@ -4916,6 +4956,7 @@ def show_status(args: argparse.Namespace) -> int:
         run_data = adm.runs()
         runs = [(str(d["id"]), str(d.get("class"))) for d in run_data]
         deferred_data = adm.deferred()
+        unusable = adm.unusable_runs()
     finally:
         adm._unlocked()
     rows = adm.history()
@@ -4923,6 +4964,9 @@ def show_status(args: argparse.Namespace) -> int:
     recent = [r for r in rows if float(str(r.get("finished_at", 0))) >= cutoff]
     waits = sorted(float(str(r["wait_s"])) for r in recent if "wait_s" in r)
     print(f"gate status: {len(runs)} running {runs}, {len(queue)} queued {queue}")
+    for path, why in unusable:
+        print(f"gate status: unreadable run record {path} ({why}): "
+              f"{UNUSABLE_RUN_EFFECT}; {UNUSABLE_RUN_CLEAR} (#2660)")
     try:
         hold = active_hold()
     except HoldError:
@@ -5069,11 +5113,15 @@ def show_queue(args: argparse.Namespace) -> int:
         tickets = adm.tickets()
         runs = adm.runs()
         deferred_data = adm.deferred()
+        unusable = adm.unusable_runs()
     finally:
         adm._unlocked()
     enabled, source = phase_priority()
     after, after_source = interleave_after()
     print(f"gate queue: {len(runs)} running, {len(tickets)} queued (grant order)")
+    for path, why in unusable:
+        print(f"gate queue: unreadable run record {path} ({why}): "
+              f"{UNUSABLE_RUN_EFFECT}; {UNUSABLE_RUN_CLEAR} (#2660)")
     print(f"gate queue: phase priority {'on' if enabled else 'off'} ({source})")
     print(f"gate queue: interleave after {after} consecutive owner admission(s) "
           f"({after_source}); oldest non-owner admitted next (#1219)")
@@ -5121,7 +5169,8 @@ def show_queue(args: argparse.Namespace) -> int:
         elif waiting:
             print("gate queue:   blocked by deferral (see above); starts when it clears")
         else:
-            blockers = adm.grant_blockers(run_id, str(data.get("class")), tickets, runs)
+            blockers = adm.grant_blockers(run_id, str(data.get("class")), tickets, runs,
+                                          unusable)
             if not blockers:
                 print("gate queue:   admissible now; waiting only for its own poll")
             for kind, blocker, reason in blockers:
@@ -5129,6 +5178,9 @@ def show_queue(args: argparse.Namespace) -> int:
                 if kind == "ticket":
                     print(f"gate queue:   blocked by ticket {blocker_id} ahead "
                           f"({_why_ahead(blocker, data)})")
+                elif reason == "unusable":
+                    print(f"gate queue:   blocked by an unreadable run record "
+                          f"{blocker.get('path')} ({blocker.get('unusable')})")
                 elif reason == "slots-full":
                     print(f"gate queue:   blocked by a full shared box "
                           f"({len(runs)}/{adm.effective_slots()} slots in use): "

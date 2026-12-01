@@ -3884,3 +3884,74 @@ def test_a_measurement_hold_removed_mid_listing_is_absent_and_a_torn_one_is_rere
                         lambda: (shared / "gone.json").unlink(), raising=False)
     _blockers, findings = gate.evaluate_measurement_holds(str(shared), _NOW, shared=True)
     assert [f.name for f in findings] == ["live"], findings
+
+
+# ------------------------- unusable run records block grants (#2660)
+
+
+def test_a_run_record_that_cannot_be_read_blocks_every_grant_until_it_reads(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """#2660: a runs/ record this process cannot read (out of descriptors)
+    may be a live gate's slot, even an exclusive one; leaving it out of the
+    count would admit a gate beside it. No grant until it reads again."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 2)
+    record = root / "runs" / "100-live.json"
+    record.write_text(json.dumps({"id": "100-live", "pid": os.getpid(), "class": "shared",
+                                  "queued_at": 0, "command": [], "rerun": False}))
+    _ticket(root, "200-mine", 0)
+    real_read_bytes, real_read_text = Path.read_bytes, Path.read_text
+
+    def failing(path: Path) -> None:
+        raise OSError(24, "Too many open files", str(path))
+
+    def read_bytes(path: Path) -> bytes:
+        if path == record:
+            failing(path)
+        return real_read_bytes(path)
+
+    def read_text(path: Path, *args: str, **kwargs: str) -> str:
+        if path == record:
+            failing(path)
+        return real_read_text(path, *args, **kwargs)
+
+    for cls in ("shared", "exclusive"):
+        with monkeypatch.context() as patched:
+            patched.setattr(Path, "read_bytes", read_bytes)
+            patched.setattr(Path, "read_text", read_text)
+            assert adm.try_grant("200-mine", cls) is False, f"{cls} granted past an unreadable run"
+    assert record.exists()
+    err = capsys.readouterr().err
+    assert "100-live.json" in err and "Too many open files" in err and "(#2660)" in err
+    assert "remove it once no gate owns it" in err
+    assert adm.try_grant("200-mine", "shared") is True
+
+
+def test_a_run_record_of_another_json_shape_blocks_grants_and_is_named(
+        tmp_path: Path) -> None:
+    """#2660, strict: whole JSON that is not an object is no interrupted
+    write, so the reap keeps it, and it blocks every grant; `gate.py queue`,
+    `queue --explain` and `status` name it with how to clear it. Removing it
+    lets the grant through."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 2)
+    odd = root / "runs" / "100-odd.json"
+    odd.write_text("[1, 2]")
+    _ticket(root, "200-mine", 0)
+    assert adm.try_grant("200-mine", "shared") is False
+    assert odd.exists()
+    env = {**_env(tmp_path), "GATE_ADMISSION_DIR": str(root)}
+    queue = subprocess.run([PY, str(GATE), "queue", "--explain"], env=env,
+                           capture_output=True, text=True, timeout=120)
+    assert queue.returncode == 0, queue.stdout + queue.stderr
+    assert f"unreadable run record {odd} (not a JSON object)" in queue.stdout, queue.stdout
+    assert f"blocked by an unreadable run record {odd} (not a JSON object)" in queue.stdout
+    assert "remove it once no gate owns it" in queue.stdout
+    status = subprocess.run([PY, str(GATE), "status"], env=env,
+                            capture_output=True, text=True, timeout=120)
+    assert f"unreadable run record {odd} (not a JSON object)" in status.stdout, status.stdout
+    assert odd.exists()
+    odd.unlink()
+    assert adm.try_grant("200-mine", "shared") is True
