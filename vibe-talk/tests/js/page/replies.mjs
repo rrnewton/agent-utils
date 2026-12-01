@@ -97,6 +97,42 @@ test("...and the arrow does not recede with its row: a reply's state is drawn on
   "a reply's veil is declared after the landing, so a lit reply loses its light");
 });
 
+test("a pinned archived row recedes less than an unpinned one, and a box-drawn pinned row keeps its veil and its gold edge (#2613)", () => {
+  // `#2613 vibe-talk-pinned-archived-style`. The owner: pinned archived messages looked "just as
+  // visible / light colored as unarchived messages". Two halves, both arrangement, as above: how
+  // far the state says a pinned row recedes, and that the fade a box-drawn row wears (its veil)
+  // survives the pin's gold edge, which used to take the same `::after` at the same weight from a
+  // later file. Drawn pixels are Chromium's (tests/pinned_archived_browser.py).
+  const amount = (block) => Number(/--row-opacity:\s*([\d.]+)/.exec(block)?.[1]);
+  const archived = amount(cssBlock('#discord-log li.discord-message[data-archived="true"]'));
+  const pinnedArchived = amount(cssBlock('#discord-log li.discord-message[data-pinned="true"][data-archived="true"]'));
+  assert.equal(archived, 0.42, "an unpinned archived row no longer recedes to 0.42");
+  assert.equal(pinnedArchived, 0.68, "a pinned archived row no longer recedes to 0.68");
+  assert.ok(archived < pinnedArchived && pinnedArchived < 1,
+    "a pinned archived row must sit between an unpinned archived row and full strength");
+  for (const list of ["#side-log", "#side-cards", "#pinned-log"]) {
+    assert.equal(amount(cssBlock(`${list} li.discord-message[data-pinned="true"][data-archived="true"]`)), 0.68,
+      `${list} does not give a pinned archived row the same depth`);
+  }
+  // The colour still drains as an archived row's does; only the depth differs.
+  assert.match(cssBlock('#pinned-log li.discord-message[data-pinned="true"][data-archived="true"]'),
+    /--row-opacity:\s*0\.68/, "the pinned list's pinned archived row keeps full colour");
+  // Selected or focused, a pinned archived row comes all the way back, as an unpinned one does.
+  assert.equal(amount(cssBlock('#discord-log li.discord-message[data-pinned="true"][data-archived="true"][data-selected="true"]')), 1,
+    "a selected pinned archived row does not come back to full strength");
+  // The veil and the edge on one pseudo-element, for every state that draws its fade as a veil.
+  for (const state of ["data-seam", "data-seam-below"]) {
+    const veil = cssBlock(`#pinned-log li.discord-message[${state}][data-pinned="true"]::after`);
+    assert.match(veil, /background:\s*var\(--row-veil\)/, `a pinned row under ${state} lost its veil in the pinned list`);
+    assert.match(veil, /border-right: 0\.25rem solid var\(--pin-edge\)/, `a pinned row under ${state} lost its gold edge in the pinned list`);
+  }
+  for (const state of ["data-is-reply=\"true\"", "data-stack-under", "data-unread-replies", "data-reply-marker", "data-bookmark", "data-thread-strip"]) {
+    const veil = cssBlock(`#discord-log li.discord-message[${state}][data-pinned="true"]::after`);
+    assert.match(veil, /background:\s*var\(--row-veil\)/, `a pinned row in state ${state} lost its veil`);
+    assert.match(veil, /border-right: 0\.25rem solid var\(--pin-edge\)/, `a pinned row in state ${state} lost its gold edge`);
+  }
+});
+
 test("TAPPING THE ARROW brings the message it answers to the head of the list, lit", async () => {
   const page = newPage();
   await signIn(page);

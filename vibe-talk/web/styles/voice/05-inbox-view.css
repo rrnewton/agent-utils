@@ -64,6 +64,22 @@
 }
 
 /*
+ * `#2613 vibe-talk-pinned-archived-style`. A PINNED row the reader has archived recedes LESS than
+ * the row above, and still plainly recedes: the colour drains exactly as an archived row's does,
+ * only the depth changes. Pinned rows stay more visible by design (`#1850`: revealed out of folded
+ * read runs, never hidden), and at 0.42 a pinned row the reader filed looked filed at the cost of
+ * the pin's point; at full strength it looked unfiled, which is the owner's report. The value is
+ * pinned in tests/js/page/replies.mjs beside the 0.42 above (`#2613`): between the two, nearer the
+ * filed end, because "archived" must win the glance and "pinned" only soften it.
+ */
+#side-log li.discord-message[data-pinned="true"][data-archived="true"],
+#side-cards li.discord-message[data-pinned="true"][data-archived="true"],
+#discord-log li.discord-message[data-pinned="true"][data-archived="true"],
+#pinned-log li.discord-message[data-pinned="true"][data-archived="true"] {
+  --row-opacity: 0.68;
+}
+
+/*
  * `#196 auto-read-noise`. A placeholder the server reads automatically — `_Working…_` while an
  * agent works — is QUIETER still than an archived row, and smaller.
  *
@@ -104,6 +120,22 @@
 #side-cards li.discord-message[data-noise="true"]:focus-within,
 #discord-log li.discord-message[data-noise="true"]:focus-within,
 #pinned-log li.discord-message[data-noise="true"]:focus-within {
+  --row-filter: none;
+  --row-grey: 0;
+}
+
+/* `#2613`: the restore above restores a pinned archived row's tint; its DEPTH is restored here,
+   weighed over the pinned archived rule, so a selected or focused pinned row still comes all the
+   way back exactly as an unpinned one does. */
+#side-log li.discord-message[data-pinned="true"][data-archived="true"][data-selected="true"],
+#side-cards li.discord-message[data-pinned="true"][data-archived="true"][data-selected="true"],
+#discord-log li.discord-message[data-pinned="true"][data-archived="true"][data-selected="true"],
+#pinned-log li.discord-message[data-pinned="true"][data-archived="true"][data-selected="true"],
+#side-log li.discord-message[data-pinned="true"][data-archived="true"]:focus-within,
+#side-cards li.discord-message[data-pinned="true"][data-archived="true"]:focus-within,
+#discord-log li.discord-message[data-pinned="true"][data-archived="true"]:focus-within,
+#pinned-log li.discord-message[data-pinned="true"][data-archived="true"]:focus-within {
+  --row-opacity: 1;
   --row-filter: none;
   --row-grey: 0;
 }
@@ -426,6 +458,54 @@
   inset: 0;
   border-radius: inherit;
   background: var(--row-veil);
+  box-shadow:
+    0 0 0 1px var(--row-veil),
+    0 0 0 1px color-mix(in srgb, var(--edge) calc(var(--row-grey, 0) * 100%), transparent);
+  pointer-events: none;
+}
+
+/*
+ * `#2613 vibe-talk-pinned-archived-style`. A PINNED row drawn on its box keeps BOTH marks: the veil
+ * above stays on `::after`, and the pin's gold edge rides on that same veil as its right border,
+ * where `09-to-do-view.css` draws it on an ordinary row. Until this rule the
+ * pin edge took `::after` outright (the same weight, in a later file), so a pinned row in any of
+ * the states above — under a seam, a reply, a row with its circle or its thread strip — lost its
+ * veil and stood at full strength however read it was: a pinned archived row looked unarchived.
+ * Weighed over both rules it must beat, and declared for exactly the veil's own selectors with the
+ * pin added, so the two lists cannot drift apart unnoticed: the page test names them together.
+ */
+#side-log li.discord-message[data-is-reply="true"][data-pinned="true"]::after,
+#side-cards li.discord-message[data-is-reply="true"][data-pinned="true"]::after,
+#discord-log li.discord-message[data-is-reply="true"][data-pinned="true"]::after,
+#side-log li.discord-message[data-stack-under][data-pinned="true"]::after,
+#side-cards li.discord-message[data-stack-under][data-pinned="true"]::after,
+#discord-log li.discord-message[data-stack-under][data-pinned="true"]::after,
+#side-log li.discord-message[data-unread-replies][data-pinned="true"]::after,
+#side-cards li.discord-message[data-unread-replies][data-pinned="true"]::after,
+#discord-log li.discord-message[data-unread-replies][data-pinned="true"]::after,
+#side-log li.discord-message[data-reply-marker][data-pinned="true"]::after,
+#side-cards li.discord-message[data-reply-marker][data-pinned="true"]::after,
+#discord-log li.discord-message[data-reply-marker][data-pinned="true"]::after,
+#side-log li.discord-message[data-bookmark][data-pinned="true"]::after,
+#side-cards li.discord-message[data-bookmark][data-pinned="true"]::after,
+#discord-log li.discord-message[data-bookmark][data-pinned="true"]::after,
+#side-log li.discord-message[data-seam][data-pinned="true"]::after,
+#side-cards li.discord-message[data-seam][data-pinned="true"]::after,
+#discord-log li.discord-message[data-seam][data-pinned="true"]::after,
+#pinned-log li.discord-message[data-seam][data-pinned="true"]::after,
+#side-log li.discord-message[data-seam-below][data-pinned="true"]::after,
+#side-cards li.discord-message[data-seam-below][data-pinned="true"]::after,
+#discord-log li.discord-message[data-seam-below][data-pinned="true"]::after,
+#pinned-log li.discord-message[data-seam-below][data-pinned="true"]::after,
+#discord-log li.discord-message[data-thread-strip][data-pinned="true"]::after {
+  --row-veil: color-mix(in srgb, var(--bg) calc((1 - var(--row-opacity, 1)) * 100%), transparent);
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: auto;
+  border-radius: inherit;
+  background: var(--row-veil);
+  border-right: 0.25rem solid var(--pin-edge);
   box-shadow:
     0 0 0 1px var(--row-veil),
     0 0 0 1px color-mix(in srgb, var(--edge) calc(var(--row-grey, 0) * 100%), transparent);
