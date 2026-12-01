@@ -150,22 +150,24 @@ const LISTING_PASSES: usize = 4;
 
 /// The lock files inside agent directory `directory`, sorted: every `*.lock` at its top level and
 /// one level down (a headless wrapper's `headless.lock`, a drain's `queue/.delivery.lock`), and
-/// the claim lock of each item a drain is delivering (`queue/inflight/*.claim`).
-fn lock_files_inside(directory: &Path) -> Vec<PathBuf> {
+/// the claim lock of each item a drain is delivering (`queue/inflight/*.claim`). A symlinked
+/// subdirectory is not descended (its lock files would live outside the agent directory).
+///
+/// An error listing the agent directory, a subdirectory or `queue/inflight`, or inspecting an
+/// entry, is returned; an entry or subdirectory that went away meanwhile is skipped.
+fn lock_files_inside(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut candidates = Vec::new();
-    let Ok(entries) = fs::read_dir(directory) else {
-        return candidates;
-    };
-    for entry in entries.flatten() {
+    for entry in listing(directory, false)? {
         let path = entry.path();
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => {
-                if let Ok(inner) = fs::read_dir(&path) {
-                    candidates.extend(inner.flatten().map(|entry| entry.path()));
-                }
-            }
-            Ok(_) => candidates.push(path),
-            Err(_) => {}
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if kind.is_dir() {
+            candidates.extend(listing(&path, true)?.iter().map(fs::DirEntry::path));
+        } else {
+            candidates.push(path);
         }
     }
     candidates.retain(|path| {
@@ -173,16 +175,44 @@ fn lock_files_inside(directory: &Path) -> Vec<PathBuf> {
             .is_some_and(|extension| extension == "lock")
     });
     let inflight = directory.join("queue").join("inflight");
-    if fs::symlink_metadata(&inflight).is_ok_and(|metadata| metadata.is_dir()) {
-        if let Ok(entries) = fs::read_dir(&inflight) {
-            candidates.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "claim")
-            }));
-        }
+    if is_real_directory(&inflight)? {
+        candidates.extend(
+            listing(&inflight, true)?
+                .iter()
+                .map(fs::DirEntry::path)
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "claim")
+                }),
+        );
     }
     candidates.sort();
-    candidates
+    Ok(candidates)
+}
+
+/// Whether `path` is a directory, not a symlink to one; `false` when it is gone. Any other error
+/// is returned: a directory that cannot be inspected must not read as absent.
+fn is_real_directory(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The entries of `directory`. Any error is returned, the error of an entry included, except,
+/// with `gone_ok`, a directory that is gone: an unreadable listing must never read as "no lock
+/// files" (#2636).
+fn listing(directory: &Path, gone_ok: bool) -> std::io::Result<Vec<fs::DirEntry>> {
+    #[cfg(test)]
+    if tests::UNLISTABLE.with(|unlistable| unlistable.borrow().as_deref() == Some(directory)) {
+        return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+    }
+    match fs::read_dir(directory) {
+        Ok(entries) => entries.collect(),
+        Err(error) if gone_ok && error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Create the lock files a starter would create itself, when missing (see [`STARTER_LOCKS`]),
@@ -193,8 +223,10 @@ fn create_starter_locks(directory: &Path) -> Option<String> {
         .map(|name| directory.join(name))
         .collect();
     let queue = directory.join("queue");
-    if fs::symlink_metadata(&queue).is_ok_and(|metadata| metadata.is_dir()) {
-        paths.extend(QUEUE_LOCKS.iter().map(|name| queue.join(name)));
+    match is_real_directory(&queue) {
+        Ok(true) => paths.extend(QUEUE_LOCKS.iter().map(|name| queue.join(name))),
+        Ok(false) => {}
+        Err(error) => return Some(format!("cannot inspect {}: {error}", queue.display())),
     }
     paths.iter().find_map(|path| {
         agent::open_private_lock(path, "agent lock file")
@@ -233,7 +265,11 @@ fn take_locks_inside(directory: &Path, taken: &mut Vec<HeldLock>, moving: bool) 
     }
     let mut seen = std::collections::HashSet::new();
     for _ in 0..LISTING_PASSES {
-        let fresh: Vec<PathBuf> = lock_files_inside(directory)
+        let listed = match lock_files_inside(directory) {
+            Ok(listed) => listed,
+            Err(error) => return Some(format!("cannot list its lock files: {error}")),
+        };
+        let fresh: Vec<PathBuf> = listed
             .into_iter()
             .filter(|path| !seen.contains(path))
             .collect();
@@ -801,6 +837,8 @@ mod tests {
         pub(super) static BEFORE_RENAME: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
         /// Run after each listing of the agent directory's lock files, before they are taken.
         pub(super) static AFTER_LISTING: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+        /// A directory whose listing fails, as one can on a host out of descriptors or memory.
+        pub(super) static UNLISTABLE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
 
     /// Clears the test hooks of this thread when dropped, even when the test fails.
@@ -811,6 +849,7 @@ mod tests {
             HIDE_HOLDERS.with(|hide| hide.set(false));
             BEFORE_RENAME.with(|hook| hook.borrow_mut().take());
             AFTER_LISTING.with(|hook| hook.borrow_mut().take());
+            UNLISTABLE.with(|unlistable| unlistable.borrow_mut().take());
         }
     }
 
@@ -1092,6 +1131,60 @@ mod tests {
             json!(["served"])
         );
         fs::remove_dir_all(registry).unwrap();
+    }
+
+    /// #2636: a directory of the agent that cannot be listed (out of descriptors, out of memory)
+    /// must not read as "no lock files": the lock held in it keeps the agent, in the report and
+    /// the move, and the reason says the listing failed.
+    #[test]
+    fn an_agent_whose_lock_files_cannot_be_listed_is_left() {
+        let _reset = HookReset;
+        for (unlistable, held_name) in [
+            ("", "headless.lock"),
+            ("queue", "queue/.delivery.lock"),
+            ("queue/inflight", "queue/inflight/item.json.claim"),
+        ] {
+            let registry = scratch("unlistable");
+            legacy_agent(&registry, "served");
+            private_directories(&registry.join("served"), &["queue", "queue/inflight"]);
+            let target = if unlistable.is_empty() {
+                registry.join("served")
+            } else {
+                registry.join("served").join(unlistable)
+            };
+            let held =
+                agent::open_private_lock(&registry.join("served").join(held_name), "lock").unwrap();
+            FileExt::try_lock_exclusive(&held).unwrap();
+            UNLISTABLE.with(|path| *path.borrow_mut() = Some(target));
+            let dry = migrate(
+                &registry,
+                MigrateOptions {
+                    apply: false,
+                    wait: Duration::ZERO,
+                },
+            )
+            .unwrap();
+            let report = migrate(&registry, APPLY_NOW).unwrap();
+            UNLISTABLE.with(|path| path.borrow_mut().take());
+            FileExt::unlock(&held).unwrap();
+            for outcome in [&dry, &report] {
+                assert_eq!(
+                    outcome["left"].as_array().map(Vec::len),
+                    Some(1),
+                    "{held_name}: {outcome:#}"
+                );
+                let reason = outcome["left"][0]["reason"].as_str().unwrap();
+                assert!(
+                    reason.starts_with("cannot list its lock files:"),
+                    "{held_name}: {reason}"
+                );
+            }
+            assert_eq!(
+                registry::locate(&registry, "served").unwrap(),
+                Location::Legacy
+            );
+            fs::remove_dir_all(registry).unwrap();
+        }
     }
 
     /// #2636 (c): a lock file that appears after the first listing (taken by a process that came

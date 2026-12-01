@@ -9,7 +9,7 @@ import shlex
 import stat
 import subprocess
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -3529,6 +3529,44 @@ def test_layout_migration_lists_the_agent_lock_files_again_after_taking_them(
     left = cast(list[dict[str, str]], report["left"])
     assert left[0]["name"] == "served" and left[0]["reason"].startswith("in use"), left
     assert left[0]["reason"].endswith("holds late.lock"), left
+    assert registry_layout.locate(registry, "served") == registry_layout.LEGACY
+
+
+@pytest.mark.parametrize(("unlistable", "held_name"), [
+    ("", "headless.lock"),
+    ("queue", "queue/.delivery.lock"),
+    ("queue/inflight", "queue/inflight/item.json.claim"),
+])
+def test_layout_migration_leaves_an_agent_whose_lock_files_cannot_be_listed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unlistable: str, held_name: str) -> None:
+    """#2636: a directory of the agent that cannot be listed (out of descriptors, out of memory)
+    must not read as "no lock files": the lock held in it keeps the agent, in the report and the
+    move, and the reason says the listing failed."""
+    registry = tmp_path / "registry"
+    _layout_one(registry, "served")
+    (registry / "served/queue/inflight").mkdir(mode=0o700, parents=True)
+    target = registry / "served" / unlistable if unlistable else registry / "served"
+    real_iterdir = Path.iterdir
+
+    def iterdir(self: Path) -> Iterator[Path]:
+        if self == target:
+            raise OSError(errno.EMFILE, "Too many open files", str(self))
+        return real_iterdir(self)
+
+    held = agent._open_private_lock(str(registry / "served" / held_name), "test lock")
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        monkeypatch.setattr(Path, "iterdir", iterdir)
+        dry = registry_layout.migrate(registry, apply=False, wait=0)
+        report = registry_layout.migrate(registry, apply=True, wait=0)
+        monkeypatch.undo()
+    finally:
+        os.close(held)
+    for outcome in (dry, report):
+        left = cast(list[dict[str, str]], outcome["left"])
+        assert [entry["name"] for entry in left] == ["served"], outcome
+        assert left[0]["reason"].startswith("cannot list its lock files:"), left
+        assert "Too many open files" in left[0]["reason"], left
     assert registry_layout.locate(registry, "served") == registry_layout.LEGACY
 
 

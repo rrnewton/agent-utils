@@ -410,29 +410,45 @@ _QUEUE_LOCKS = (".delivery.lock", ".binding.lock")
 _LISTING_PASSES = 4
 
 
+def _is_real_directory(path: Path) -> bool:
+    """Whether ``path`` is a directory, not a symlink to one; False when it is gone. Any other
+    error is raised: a directory that cannot be inspected must not read as absent."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _listing(directory: Path, *, gone_ok: bool) -> list[Path]:
+    """The entries of ``directory``. Any error is raised, except, with ``gone_ok``, a directory
+    that is gone: an unreadable listing must never read as "no lock files" (#2636)."""
+    try:
+        return list(directory.iterdir())
+    except FileNotFoundError:
+        if gone_ok:
+            return []
+        raise
+
+
 def _lock_files_inside(directory: Path) -> list[Path]:
     """The lock files in the agent directory, sorted: every ``*.lock`` at its top level and one
     level down (a headless wrapper's ``headless.lock``, a drain's ``queue/.delivery.lock``), and
-    the claim lock of each item a drain is delivering (``queue/inflight/*.claim``)."""
+    the claim lock of each item a drain is delivering (``queue/inflight/*.claim``). A symlinked
+    subdirectory is not descended (its lock files would live outside the agent directory).
+
+    Raises OSError when the agent directory, a subdirectory or ``queue/inflight`` cannot be listed
+    or an entry cannot be inspected; an entry or subdirectory that went away meanwhile is
+    skipped."""
     candidates: list[Path] = []
-    try:
-        for entry in directory.iterdir():
-            if entry.is_dir() and not entry.is_symlink():
-                try:
-                    candidates.extend(entry.iterdir())
-                except OSError:
-                    pass
-            else:
-                candidates.append(entry)
-    except OSError:
-        return []
+    for entry in _listing(directory, gone_ok=False):
+        if _is_real_directory(entry):
+            candidates.extend(_listing(entry, gone_ok=True))
+        else:
+            candidates.append(entry)
     locks = [path for path in candidates if path.suffix == ".lock"]
     inflight = directory / "queue" / "inflight"
-    if inflight.is_dir() and not inflight.is_symlink():
-        try:
-            locks.extend(path for path in inflight.iterdir() if path.suffix == ".claim")
-        except OSError:
-            pass
+    if _is_real_directory(inflight):
+        locks.extend(path for path in _listing(inflight, gone_ok=True) if path.suffix == ".claim")
     return sorted(locks)
 
 
@@ -441,8 +457,11 @@ def _create_starter_locks(directory: Path) -> str | None:
     why not, if one cannot be."""
     paths = [directory / name for name in _STARTER_LOCKS]
     queue = directory / "queue"
-    if queue.is_dir() and not queue.is_symlink():
-        paths.extend(queue / name for name in _QUEUE_LOCKS)
+    try:
+        if _is_real_directory(queue):
+            paths.extend(queue / name for name in _QUEUE_LOCKS)
+    except OSError as exc:
+        return f"cannot inspect {queue}: {exc}"
     for path in paths:
         try:
             os.close(agent._open_private_lock(str(path), "agent lock file"))
@@ -481,7 +500,11 @@ def _take_locks_inside(directory: Path, taken: list[int], *, moving: bool) -> st
             return reason
     seen: set[Path] = set()
     for _ in range(_LISTING_PASSES):
-        fresh = [path for path in _lock_files_inside(directory) if path not in seen]
+        try:
+            listed = _lock_files_inside(directory)
+        except OSError as exc:
+            return f"cannot list its lock files: {exc}"
+        fresh = [path for path in listed if path not in seen]
         if not fresh:
             return None
         seen.update(fresh)

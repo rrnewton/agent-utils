@@ -364,7 +364,13 @@ headless wrapper or a drain that starts meanwhile is refused (a wrapper exits
 75) instead of running in a directory that is moving. Before it moves an
 agent, it creates the lock files a starting wrapper or queue would create
 (`headless.lock`, `queue/.delivery.lock`, `queue/.binding.lock`) inside the
-directory being moved; a dry run creates nothing. A name with an agent in both layouts is listed under
+directory being moved; a dry run creates nothing. A dry run, and an automatic
+migration that leaves an agent where it is, also take its lock files for a few
+milliseconds: a headless wrapper starting in that moment exits 75, and a
+supervised wrapper's unit starts it again, which counts toward the unit's start
+limit. An agent whose directory, `queue/` or `queue/inflight/` cannot be listed
+is left too ("cannot list its lock files"). A symlinked `queue/` is an
+unsupported layout and is not descended: lock files behind it are not taken. A name with an agent in both layouts is listed under
 `conflicts` and never touched: every command that uses that name refuses it
 until a person keeps one copy and moves the other aside. Only a directory
 holding an agent record ever moves: a top-level directory without one is
