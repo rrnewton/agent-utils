@@ -9,7 +9,7 @@ labels:
 - reclamation
 - state-lock
 created_at: 2026-11-28T15:20:00-05:00
-updated_at: 2026-11-28T15:20:00-05:00
+updated_at: 2026-12-01T10:40:00-05:00
 ---
 
 # Description
@@ -57,3 +57,16 @@ The consumer's requirement, not a design. Analysis first: map each refusal class
 # Notes
 
 Report evidence only at filing time, restated from the consumer's defect package; no wrkslots analysis yet. Number pre-assigned by the coordinator (2026-11-28); the fix is staffed separately.
+
+[opus 5] cl-cleanup, 2026-12-01: slice A1 (Design item 2, the third acceptance criterion) landed in 34c4de78. `recover-absent-validate-rows --apply --prune-own-registration` retires exactly the stale registration of each requested absent checkout, in the row's recorded repository, and never runs `git worktree prune`. In the reported shape (registrations carrying wrkslots' own "in worktrees image" lock, no checkout path present) a repository-wide prune kept every entry, which is why sweeps never cleared them.
+
+- First, for the whole batch, every check that makes the recovery refuse before a change runs (seals, partial updates, journals, identity, hold, storage, dead owners, retained handles, the census). Then every retirement is prepared: the removal routes' deletion proof (#2392), exactly one spelling and admin directory, no foreign lock, a complete count of private submodule repositories. A refusal in any row changes nothing in any row.
+- Each row is then retired with #2392's exact retirement, under short per-row registry locks. Before that, the row is proven again: no hold, the exact record, a dead owner, no journal. That proof is validated by the history tip proof, which now also sees an event the index does not record yet.
+- Refusals are named, each with a refusal class: `registration-path-unproven`, `registration-ambiguous`, `registration-foreign-lock`, `registration-submodules-unknown`, `registration-prune-failed`.
+- What was pruned is reported on every exit (stderr lines, `PRUNED` lines, `pruned_registrations` in JSON). It is not persisted: no event or record field, so no reader skew. Decision (b) is output only until the consumer's lead says otherwise.
+- The Rust edition refuses the flag by name; full soak serves it from Python.
+- Tests: `py/wrkslots/tests/test_absent_registration_prune.py` (32) and `test_absent_registration_prune_rust.py` (2). The tests show other registrations untouched, including a momentarily absent sibling and a second registering repository.
+- Gate: run 1796135820072968192-22aad50b. Its one red, `rust.agentctl.test` (an untouched component; a 10 s socket wait under load), passed on a solo rerun and was waived for that step.
+- Follow-up: #2678 wrkslotsd-history-proof-unindexed-event-hole, the same tip-proof hole in the Rust edition.
+
+Still open here: Design items 1, 3, 4 and 5 (bounded lock holds that yield; census bounds that let a terminal checkout retire, building on #2219; a refused row reported once per batch), and the refusal-class traces of the first acceptance criterion. #2392 and #2219 have landed, so the slices that waited on them can start.
