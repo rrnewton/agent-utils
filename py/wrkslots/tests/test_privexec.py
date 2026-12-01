@@ -244,6 +244,27 @@ def test_the_guard_stays_off_inside_an_admitted_gate_run_for_now(tmp_path: Path)
     )
 
 
+def test_inside_an_admitted_gate_run_an_inherited_marker_is_removed_and_named(
+    tmp_path: Path,
+) -> None:
+    """A gate started from a shell that exports the marker must still run as before: else
+    every sudo site would refuse while the state line said OFF."""
+
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "run-2.json").write_text("{}", encoding="utf-8")
+    environ = {
+        sudo_guard.GATE_RUN_ENV: "run-2",
+        sudo_guard.GATE_DIR_ENV: str(tmp_path),
+        privexec.NO_SUDO_ENV: "1",
+        privexec.CANARY_ENV: str(tmp_path / "inherited.jsonl"),
+    }
+    guard = sudo_guard.SudoGuard.start(no_new_privs=True, environ=environ)
+    assert not guard.active and guard.removed_inherited_marker
+    assert privexec.NO_SUDO_ENV not in environ and privexec.CANARY_ENV not in environ
+    assert guard.header().endswith("; an inherited WRKSLOTS_TEST_NO_SUDO=1 was removed")
+    assert privexec.refusal(["sudo", "-n", "true"], "s", environ) is None
+
+
 def test_a_leaked_gate_run_id_leaves_the_guard_on_and_says_so(tmp_path: Path) -> None:
     """The variable alone leaks into children of a running gate; it never turns the guard off."""
 
@@ -356,9 +377,12 @@ def test_a_session_in_which_a_test_reached_a_sudo_site_fails(tmp_path: Path) -> 
     assert reached.returncode == 1, output
     assert "1 passed" in output and "sudo guard (#2685): FAILED" in output, output
     assert '"site": "nested.site"' in output and "test_nested_reach.py::test_reaches" in output
+    # The state line is in the summary, so -q (every gate shard) keeps it.
+    assert "sudo guard (#2685): ON: every wrkslots sudo site refuses; no-new-privs set" in output
     (tmp_path / "clean").mkdir()
     clean = _nested_session(tmp_path / "clean", "def test_reaches_nothing():\n    pass\n")
     assert clean.returncode == 0, clean.stdout + clean.stderr
+    assert "sudo guard (#2685): ON: " in clean.stdout, clean.stdout
 
 
 # ---- contract: every sudo site is listed and routed ----------------------------------------

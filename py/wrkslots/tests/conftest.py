@@ -209,11 +209,6 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     pass
 
 
-def pytest_report_header(config: pytest.Config) -> list[str]:
-    del config
-    return [_sudo_guard.header()]  # #2685: the guard's state, visible in every session
-
-
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     del exitstatus
     sudo_entries = _sudo_guard.entries()
@@ -240,6 +235,8 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    # #2685: the guard's state, in the summary so that -q (every gate shard) keeps it.
+    terminalreporter.write_line(_sudo_guard.header())
     sudo_entries = getattr(terminalreporter.config, "_sudo_guard_entries", [])
     if sudo_entries:
         terminalreporter.write_sep("=", "sudo guard (#2685): FAILED")

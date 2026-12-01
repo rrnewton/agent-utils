@@ -5,9 +5,12 @@
 //! it, and this binary inherits it from the tests that run it). While it is
 //! set, every sudo exec site refuses BEFORE it runs anything, unless
 //! `WRKSLOTS_ALLOW_ROOT_TESTS=1` opts in. Production never sets the marker.
-//! In a test build (`cargo test`) every run counts as marked, since nothing
-//! sets the marker there; a unit test that needs real sudo is `#[ignore]`d
-//! by name and runs only with the opt-in.
+//! This crate's own unit-test code (a `cfg(test)` build of the library)
+//! counts as marked, since nothing sets the marker for `cargo test`; a unit
+//! test that needs real sudo is `#[ignore]`d by name and runs only with the
+//! opt-in. Not covered by that: integration-test binaries (they run the
+//! release code) and Python children a unit test starts, which see only
+//! their inherited environment.
 //! A refusal is also recorded, when `WRKSLOTS_TEST_SUDO_CANARY_LOG` names a
 //! file, as one JSON line `{argv, pid, site, test}`; the Python conftest fails
 //! the test session when that file is not empty.
@@ -23,8 +26,8 @@ const ARGV_SHOWN: usize = 12;
 
 /// The refusal for running `argv` (a sudo command) at `site`, or None to
 /// proceed. Each exec point passes the process environment
-/// (`std::env::var`); its unit tests pass their own lookup. In a test build
-/// every run counts as marked.
+/// (`std::env::var`); its unit tests pass their own lookup. In this crate's
+/// unit-test build every run counts as marked.
 pub(crate) fn refusal_with(
     argv: &[String],
     site: &str,
@@ -40,10 +43,15 @@ fn refusal_in(
     env: &dyn Fn(&str) -> Option<String>,
     test_build: bool,
 ) -> Option<String> {
-    let marked = test_build || env(NO_SUDO_ENV).as_deref() == Some("1");
-    if !marked || env(ALLOW_ENV).as_deref() == Some("1") {
+    let env_marked = env(NO_SUDO_ENV).as_deref() == Some("1");
+    if !(test_build || env_marked) || env(ALLOW_ENV).as_deref() == Some("1") {
         return None;
     }
+    let context = if env_marked {
+        format!("inside a test run ({NO_SUDO_ENV}=1)")
+    } else {
+        "inside a unit-test build".to_string()
+    };
     let shown: Vec<String> = argv.iter().take(ARGV_SHOWN).cloned().collect();
     let more = argv.len() - shown.len();
     let mut command = shown
@@ -56,9 +64,9 @@ fn refusal_in(
     }
     record(&shown, site, env);
     Some(format!(
-        "privileged-exec-refused: {site} would run sudo ({command}) inside a test run \
-         ({NO_SUDO_ENV}=1); state: nothing ran. remedy: root tests run only where the \
-         owner allows it, with {ALLOW_ENV}=1"
+        "privileged-exec-refused: {site} would run sudo ({command}) {context}; state: \
+         nothing ran. remedy: root tests run only where the owner allows it, with \
+         {ALLOW_ENV}=1"
     ))
 }
 
@@ -134,7 +142,11 @@ mod tests {
     #[test]
     fn a_test_build_refuses_without_the_marker_and_proceeds_only_with_the_opt_in() {
         let command = argv(&["sudo", "-n", "true"]);
-        assert!(refusal_with(&command, "site", &lookup(&[])).is_some());
+        let refused = refusal_with(&command, "site", &lookup(&[])).unwrap();
+        assert!(
+            refused.contains("(sudo -n true) inside a unit-test build; state: nothing ran."),
+            "{refused}"
+        );
         assert_eq!(
             refusal_with(&command, "site", &lookup(&[(ALLOW_ENV, "1")])),
             None

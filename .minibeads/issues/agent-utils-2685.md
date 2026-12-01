@@ -26,7 +26,7 @@ Approved design, in three slices (one gate each):
 Slice 1: the seam, the session guard and the proof.
 - One policy per edition, asked immediately before every sudo exec: `wrkslots.privexec` and `rs/wrkslotsd/src/privexec.rs`, with the same words.
   - In a run marked `WRKSLOTS_TEST_NO_SUDO=1`, every site refuses before it runs anything, unless `WRKSLOTS_ALLOW_ROOT_TESTS=1`: `privileged-exec-refused: <site> would run sudo (<argv>) inside a test run (WRKSLOTS_TEST_NO_SUDO=1); state: nothing ran. remedy: ...`. A mapped user namespace refuses too.
-  - Production never sets the marker. In a Rust test build (`cargo test`) every run counts as marked; a unit test that needs real sudo is `#[ignore]`d by name and runs only with the opt-in.
+  - Production never sets the marker. The Rust crate's own unit-test code (a `cfg(test)` build of the library) counts as marked, and a unit test that needs real sudo is `#[ignore]`d by name and runs only with the opt-in. Not covered by that: integration-test binaries and Python children a unit test starts (they see only their inherited environment).
   - Python sites: `cli._run_root_owned_command`, `worktreesimage._run(sudo=True)`, `imagecmd._cmd_limits`, `sandbox.check_sudo`, `slotimage.sudo_available` (a probe that reads a refusal as "unavailable"), and `supervise.run_command` (a defense-in-depth check at the exec point). The argv builders `slotimage._privileged_argv` and `sandbox.root_helper` run nothing, so they stay inspectable; their exec points ask for any argv that runs sudo, wrapped or not: `slotimage._run`, `slotimage.trim` and `sandbox._exec_root_helper`.
   - Rust exec points: `validation_exclusion::root_command_as`, `remove_write::run_mount_command`, and `image_dispatch::SubprocessRunner` (every privileged spec, wrapped or not, including the `sudo -n true` probe).
 - A refusal is recorded as one JSON line `{site, argv, test, pid}` in `WRKSLOTS_TEST_SUDO_CANARY_LOG`.
@@ -34,7 +34,7 @@ Slice 1: the seam, the session guard and the proof.
   - they mark the run and own (or share) the canary file;
   - a session in which any test reached a sudo site FAILS, naming each entry;
   - in `py/wrkslots/tests` the guard also sets `PR_SET_NO_NEW_PRIVS` on the pytest process: a kernel backstop no environment scrub undoes. A test that needs a setuid helper (fusermount3, newuidmap) fails there rather than running privileged; by-name skips ("needs setuid helper; NNP backstop") come with the slice 3 inventory;
-  - every session prints one header line naming the guard's state: on, off for the gate interim, or off by opt-in, with a leaked gate id named.
+  - every session prints one line naming the guard's state in its terminal summary (kept by `-q`): on, off for the gate interim, or off by opt-in, with a leaked gate id named. Inside an admitted gate run a marker or canary inherited from the starting shell is removed, and the line says so.
 - INTERIM until the owner decides: inside an admitted gate run the guard stays off, so gates run exactly as before. The run is trusted only as gate.py trusts it: `GATE_ADMISSION_RUN_ID` names a run whose `runs/<id>.json` exists; a leaked id leaves the guard on.
 - Proof:
   - liveness tests: each Python site refuses before its exec path, which is patched to fail the test if reached; each Rust exec point refuses before any lookup, through an injected environment; a nested session that reached a site fails;

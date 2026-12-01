@@ -24,7 +24,8 @@ trusted only as gate.py trusts it: ``GATE_ADMISSION_RUN_ID`` names a run whose
 leaks into unrelated children of a running gate, and a leaked one leaves the
 guard ON. Plain local test runs are guarded at once.
 
-Every session prints one header line naming the guard's state.
+Every session prints one line naming the guard's state, in its terminal summary
+(which ``-q`` keeps).
 """
 
 from __future__ import annotations
@@ -80,6 +81,7 @@ class SudoGuard:
     gate_run: str | None = None
     opted_in: bool = False
     leaked_gate_run: str | None = None
+    removed_inherited_marker: bool = False
 
     @classmethod
     def start(
@@ -91,7 +93,12 @@ class SudoGuard:
         env = os.environ if environ is None else environ
         gate_run = admitted_gate_run(env)
         if gate_run is not None:
-            return cls(active=False, gate_run=gate_run)  # INTERIM: see the module docstring
+            # INTERIM (see the module docstring): the run is exactly as before #2685, so a
+            # marker or canary inherited from the shell that started the gate is removed, or
+            # every sudo site would refuse while the header said OFF.
+            inherited = env.pop(privexec.NO_SUDO_ENV, None) is not None
+            env.pop(privexec.CANARY_ENV, None)
+            return cls(active=False, gate_run=gate_run, removed_inherited_marker=inherited)
         leaked = env.get(GATE_RUN_ENV, "").strip() or None
         env[privexec.NO_SUDO_ENV] = "1"
         existing = env.get(privexec.CANARY_ENV)
@@ -119,9 +126,14 @@ class SudoGuard:
         """One session-header line naming the guard's state."""
 
         if not self.active:
+            removed = (
+                f"; an inherited {privexec.NO_SUDO_ENV}=1 was removed"
+                if self.removed_inherited_marker
+                else ""
+            )
             return (
                 f"sudo guard (#2685): OFF for the gate interim (admitted gate run "
-                f"{self.gate_run}); gates run as before until the owner decides"
+                f"{self.gate_run}); gates run as before until the owner decides{removed}"
             )
         if self.opted_in:
             state = (
