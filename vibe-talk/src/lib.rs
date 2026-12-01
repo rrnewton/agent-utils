@@ -121,6 +121,7 @@ pub mod search_cli;
 pub mod search_query;
 pub mod send_approval;
 pub mod send_intent;
+pub mod send_outbox;
 pub mod send_refusal;
 pub mod server_search;
 pub mod service_health;

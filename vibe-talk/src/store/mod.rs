@@ -2226,6 +2226,36 @@ pub trait StateStore: Send + Sync {
     /// failure.
     async fn kept_post_keys(&self, since_ms: i64) -> Result<Vec<(String, i64)>, StoreError>;
 
+    /// File one durable-outbox post under its key, replacing what the key named before.
+    /// `#2644 vibe-talk-send-backlog-server-drain`; see [`crate::send_outbox`]. `record` is
+    /// that record as JSON, opaque here. A record holds the owner's own words, as a
+    /// post-key record does, and the purge takes it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on
+    /// a write failure.
+    async fn keep_outbox_post(&self, key: &str, record: &str, at_ms: i64)
+        -> Result<(), StoreError>;
+
+    /// Every durable-outbox post on file, as `(record, at_ms)`, oldest first. `#2644`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on
+    /// failure.
+    async fn kept_outbox_posts(&self) -> Result<Vec<(String, i64)>, StoreError>;
+
+    /// Forget one durable-outbox post by its key: it settled and its outcome is filed with
+    /// the send log, or the reader dismissed it. Forgetting a key not on file is no error.
+    /// `#2644`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on
+    /// failure.
+    async fn drop_outbox_post(&self, key: &str) -> Result<(), StoreError>;
+
     /// File that `message`, which this server posted in `channel`, answers `parent`, replacing what
     /// it filed for `message` before. `#934 voice-page-reply-parent-arrow`; see
     /// [`crate::reply_pointers`]. In the same write, the oldest past [`MAX_REPLY_POINTERS`] are
@@ -3937,6 +3967,44 @@ pub(crate) mod lattice_checks {
         );
         store.purge_everything().await.expect("purge");
         assert!(store.kept_post_keys(0).await.expect("read").is_empty());
+    }
+
+    /// Durable-outbox posts are filed by key, replaced by a later filing of the key, read
+    /// back oldest first, dropped one at a time, and taken by the purge. `#2644
+    /// vibe-talk-send-backlog-server-drain`.
+    pub(crate) async fn outbox_posts_are_kept_and_dropped(store: &dyn StateStore) {
+        let now = 1_790_000_000_000;
+        store
+            .keep_outbox_post("a", "{\"first\":1}", now - 10)
+            .await
+            .expect("file a");
+        store
+            .keep_outbox_post("b", "{\"b\":1}", now - 5)
+            .await
+            .expect("file b");
+        store
+            .keep_outbox_post("a", "{\"first\":2}", now)
+            .await
+            .expect("file a again");
+        assert_eq!(
+            store.kept_outbox_posts().await.expect("read"),
+            [
+                ("{\"b\":1}".to_owned(), now - 5),
+                ("{\"first\":2}".to_owned(), now)
+            ],
+            "a later filing replaces the key's record"
+        );
+        store.drop_outbox_post("a").await.expect("drop a");
+        store
+            .drop_outbox_post("a")
+            .await
+            .expect("dropping a key not on file is no error");
+        assert_eq!(
+            store.kept_outbox_posts().await.expect("read"),
+            [("{\"b\":1}".to_owned(), now - 5)]
+        );
+        store.purge_everything().await.expect("purge");
+        assert!(store.kept_outbox_posts().await.expect("read").is_empty());
     }
 
     /// Reply pointers are filed by message, replaced by a later filing of the message, read back

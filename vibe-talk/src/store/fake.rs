@@ -61,6 +61,8 @@ struct State {
     read_epochs: BTreeMap<String, i64>,
     /// Key to `(record, at_ms)`. `#471 replication-c5-post-keys`.
     post_keys: BTreeMap<String, (String, i64)>,
+    /// Key to `(record, at_ms)` for the durable send outbox. `#2644`.
+    outbox_posts: BTreeMap<String, (String, i64)>,
     /// Message to `(channel, parent, at_ms)`. `#934 voice-page-reply-parent-arrow`.
     reply_pointers: BTreeMap<String, (String, String, i64)>,
     summaries: BTreeMap<(String, String, String, String), FakeSummary>,
@@ -657,6 +659,35 @@ impl StateStore for FakeStore {
             .collect();
         kept.sort_by_key(|(_, at)| *at);
         Ok(kept)
+    }
+
+    async fn keep_outbox_post(
+        &self,
+        key: &str,
+        record: &str,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        state
+            .outbox_posts
+            .insert(key.to_owned(), (record.to_owned(), at_ms));
+        Ok(())
+    }
+
+    async fn kept_outbox_posts(&self) -> Result<Vec<(String, i64)>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        let mut kept: Vec<(String, i64)> = state.outbox_posts.values().cloned().collect();
+        kept.sort_by_key(|(_, at)| *at);
+        Ok(kept)
+    }
+
+    async fn drop_outbox_post(&self, key: &str) -> Result<(), StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        state.outbox_posts.remove(key);
+        Ok(())
     }
 
     async fn keep_reply_pointer(
@@ -2133,6 +2164,7 @@ impl StateStore for FakeStore {
         state.marks.clear();
         state.read_epochs.clear();
         state.post_keys.clear();
+        state.outbox_posts.clear();
         state.reply_pointers.clear();
         state.summaries.clear();
         state.dismissals.clear();
@@ -2191,6 +2223,7 @@ mod tests {
         super::super::lattice_checks::evicted_hues_come_back(&store).await;
         super::super::lattice_checks::a_stale_mark_cannot_undo_a_forget(&store).await;
         super::super::lattice_checks::post_keys_are_kept_and_bounded(&FakeStore::new()).await;
+        super::super::lattice_checks::outbox_posts_are_kept_and_dropped(&FakeStore::new()).await;
         super::super::lattice_checks::reply_pointers_are_kept_in_order(&FakeStore::new()).await;
     }
 

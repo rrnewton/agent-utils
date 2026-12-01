@@ -6601,6 +6601,111 @@ fn reply_answer_timed(
     }
 }
 
+/// One post of a batch hand-over (`#2644`): the reply's own fields, its channel, and the
+/// key that names it on every attempt.
+#[derive(Debug, Deserialize)]
+pub struct BatchPostRequest {
+    /// The channel to post to.
+    pub channel_id: String,
+    /// The exact text.
+    pub text: String,
+    /// The message it answers, when any.
+    pub reply_to: Option<String>,
+    /// The thread it goes in, when any.
+    pub thread_id: Option<String>,
+    /// Land top-level answering `reply_to` by edge only. Absent is the ordinary post.
+    #[serde(default)]
+    pub post_to_main: bool,
+    /// Post the words exactly as typed, marked raw. Absent is the ordinary post.
+    #[serde(default)]
+    pub raw: bool,
+    /// The post's idempotency key: required, as the batch files and drains by it.
+    pub idempotency_key: String,
+}
+
+/// A batch hand-over (`#2644`): the page's whole backlog, at most
+/// [`crate::send_outbox::BATCH_MAX_POSTS`] posts.
+#[derive(Debug, Deserialize)]
+pub struct BatchRequest {
+    /// Every post handed over, in the order written.
+    pub posts: Vec<BatchPostRequest>,
+}
+
+/// What `POST /api/v1/reply/batch` answers: the keys taken, in the order given.
+#[derive(Debug, Serialize)]
+pub struct BatchResponse {
+    /// Always `"accepted"`: filed durably, posted by the drainer, settled on the stream.
+    pub state: &'static str,
+    /// The idempotency keys filed, in request order.
+    pub accepted: Vec<String>,
+}
+
+/// `POST /api/v1/reply/batch` — hand the whole backlog over at once (`#2644
+/// vibe-talk-send-backlog-server-drain`). Every post is filed durably before the answer;
+/// the drainer posts them per destination in the order written, and each settle streams
+/// back on the live stream. Nothing posts inside this request.
+pub async fn reply_batch(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Json(request): Json<BatchRequest>,
+) -> Result<Response, ApiError> {
+    if request.posts.len() > crate::send_outbox::BATCH_MAX_POSTS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!(
+                "a batch hands over at most {} posts; this one carries {}",
+                crate::send_outbox::BATCH_MAX_POSTS,
+                request.posts.len()
+            ),
+        ));
+    }
+    let posts = request
+        .posts
+        .into_iter()
+        .map(|post| crate::send_outbox::OutboxPost {
+            key: post.idempotency_key,
+            channel: post.channel_id,
+            thread: post.thread_id,
+            reply_to: post.reply_to,
+            text: post.text,
+            top_level: post.post_to_main,
+            raw: post.raw,
+            seq: 0,
+            state: crate::send_outbox::OutboxState::Queued,
+            detail: String::new(),
+        })
+        .collect();
+    let accepted = ops::accept_outbox(&state, posts).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(BatchResponse {
+            state: "accepted",
+            accepted,
+        }),
+    )
+        .into_response())
+}
+
+/// What `GET /api/v1/reply/outbox/count` answers: the queued posts a rollback must
+/// account for first (`#2644` rules (b) and (d)).
+#[derive(Debug, Serialize)]
+pub struct OutboxCountResponse {
+    /// Posts filed and not yet settled.
+    pub queued: usize,
+}
+
+/// `GET /api/v1/reply/outbox/count` — how many handed-over posts this server still owns.
+pub async fn reply_outbox_count(
+    State(state): State<AppState>,
+    _scope: ReadScope,
+) -> Result<Response, ApiError> {
+    Ok(Json(OutboxCountResponse {
+        queued: ops::outbox_queued_count(&state).await,
+    })
+    .into_response())
+}
+
 /// The longest `POST .../reply/outcome` waits for a post in flight, in seconds. Under the usual
 /// 30-second proxy idle timeout, as [`PROPOSAL_WAIT_MAX_SECONDS`] is.
 pub const OUTCOME_WAIT_MAX_SECONDS: u64 = 25;

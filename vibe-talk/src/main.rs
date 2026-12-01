@@ -1036,6 +1036,11 @@ async fn main() -> anyhow::Result<()> {
         Err(vibe_talk::store::StoreError::Unavailable(_)) => {}
         Err(error) => tracing::warn!(%error, "could not restore the send log's settled posts"),
     }
+    // `#2644 vibe-talk-send-backlog-server-drain`, rollback rule (a): the drainer runs at
+    // startup, so posts filed before a restart — or before a rollback away and back — are
+    // posted by the server that owns them, each under its own key, and a post the send log
+    // already settled is answered from it, never posted again.
+    vibe_talk::ops::wake_outbox_drain(state.clone());
     // `#934 voice-page-reply-parent-arrow`. Which message each reply posted before this restart
     // answers, so it is drawn with its arrow still.
     match state.restore_reply_pointers().await {

@@ -1772,6 +1772,28 @@ pub struct LiveLabelsEvent {
     pub revision: i64,
 }
 
+/// One queued post's settle, published on the live streams the moment it lands (`#2644
+/// vibe-talk-send-backlog-server-drain`): the post's idempotency key, and whether it posted,
+/// landed in part, or failed. Carried as SSE event `send_settled`, with no `id`, so it never
+/// moves a resume cursor. A page settles the outbox row the key names from this event; a
+/// page that missed it learns the same outcome from the send log it already asks about.
+/// It carries no message text: `detail` says why a failed post failed, in the server's own
+/// refusal words, and a posted post's parts reach the page as the messages themselves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveSendSettledEvent {
+    /// The post's idempotency key: the sending page's outbox entry id.
+    pub key: String,
+    /// The channel the post went to.
+    pub channel_id: ChannelId,
+    /// `posted`, `partial` or `failed`.
+    pub state: String,
+    /// How many parts landed; 0 for a post that failed before any part could.
+    pub posted: usize,
+    /// Why a failed post failed. Absent for a post that landed whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// `GET /api/v1/channels/{channel_id}/message-labels` (`#2279`): every message of the channel
 /// that carries a label added from its menu, each with its labels as served now. The list is
 /// COMPLETE for the channel: a page bringing its copies current after a missed event applies each
@@ -2481,6 +2503,8 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<ThreadLayoutResponse>(),
         // `#2426` R5a. Appended, for the same reason.
         generator.subschema_for::<ChannelLayoutResponse>(),
+        // `#2644 vibe-talk-send-backlog-server-drain`. Appended, for the same reason.
+        generator.subschema_for::<LiveSendSettledEvent>(),
     ]
 }
 

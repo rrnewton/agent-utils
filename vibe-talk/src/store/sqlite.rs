@@ -531,6 +531,18 @@ pub const MIGRATIONS: &[&str] = &[
         revision   INTEGER NOT NULL
     ) STRICT;
     ",
+    // v27 — the durable send outbox. `#2644 vibe-talk-send-backlog-server-drain`. One row
+    // per idempotency key: the post as filed (`crate::send_outbox::OutboxPost` as JSON)
+    // and when. It holds the owner's own words, as `post_keys` does; the purge takes it.
+    // An older binary opens the database and never reads this table, so a rollback leaves
+    // every queued post exactly where it was.
+    "
+    CREATE TABLE send_outbox (
+        key    TEXT    PRIMARY KEY NOT NULL,
+        record TEXT    NOT NULL,
+        at_ms  INTEGER NOT NULL
+    ) STRICT;
+    ",
 ];
 
 /// A [`StateStore`] backed by one SQLite file.
@@ -2092,6 +2104,54 @@ impl StateStore for SqliteStore {
                 })
                 .map_err(backend)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(backend)
+        })
+        .await
+    }
+
+    async fn keep_outbox_post(
+        &self,
+        key: &str,
+        record: &str,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let key = key.to_owned();
+        let record = record.to_owned();
+        self.with_connection(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO send_outbox (key, record, at_ms) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET record = excluded.record,
+                        at_ms = excluded.at_ms",
+                    rusqlite::params![key, record, at_ms],
+                )
+                .map_err(backend)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn kept_outbox_posts(&self) -> Result<Vec<(String, i64)>, StoreError> {
+        self.with_connection(move |connection| {
+            let mut statement = connection
+                .prepare("SELECT record, at_ms FROM send_outbox ORDER BY at_ms ASC")
+                .map_err(backend)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(backend)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(backend)
+        })
+        .await
+    }
+
+    async fn drop_outbox_post(&self, key: &str) -> Result<(), StoreError> {
+        let key = key.to_owned();
+        self.with_connection(move |connection| {
+            connection
+                .execute("DELETE FROM send_outbox WHERE key = ?1", [key])
+                .map_err(backend)?;
+            Ok(())
         })
         .await
     }
@@ -4297,6 +4357,10 @@ impl StateStore for SqliteStore {
             // `#471 replication-c5-post-keys`.
             transaction
                 .execute("DELETE FROM post_keys", [])
+                .map_err(backend)?;
+            // The durable outbox holds the owner's words too. `#2644`.
+            transaction
+                .execute("DELETE FROM send_outbox", [])
                 .map_err(backend)?;
             // `#934 voice-page-reply-parent-arrow`: and which message each reply answered.
             transaction
@@ -9232,6 +9296,7 @@ mod tests {
         super::super::lattice_checks::evicted_hues_come_back(&store).await;
         super::super::lattice_checks::a_stale_mark_cannot_undo_a_forget(&store).await;
         super::super::lattice_checks::post_keys_are_kept_and_bounded(&store).await;
+        super::super::lattice_checks::outbox_posts_are_kept_and_dropped(&store).await;
         super::super::lattice_checks::reply_pointers_are_kept_in_order(&store).await;
         // Both survive a restart: they are rows, not memory.
         let channel = ChannelId("1111111111".to_owned());

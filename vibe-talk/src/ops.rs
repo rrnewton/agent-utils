@@ -6449,6 +6449,271 @@ pub async fn reply_accepted(
     Ok((server_ms, parts))
 }
 
+/// How many filed posts the drainer still owns: queued, under their own keys. The count a
+/// rollback checks first (`#2644` rules (b) and (d)): an older binary leaves these posts
+/// untouched, so a non-zero count is work only a server with the outbox can finish.
+pub async fn outbox_queued_count(state: &AppState) -> usize {
+    filed_outbox(state)
+        .await
+        .into_iter()
+        .filter(crate::send_outbox::OutboxPost::owned)
+        .count()
+}
+
+/// One drainer at a time in this process: a second wake while one runs adds nothing,
+/// because each pass reads the whole filed outbox again. `#2644`.
+static OUTBOX_DRAIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// File a batch of posts handed over at once (`#2644`), each durably, before anything is
+/// posted, and wake the drainer. Answers the keys taken, in the order given. A post this
+/// server refuses — an unknown or read-only channel, a key that is not a key — refuses the
+/// whole batch and files nothing, so the page keeps every row it handed over; a post under
+/// a key already on file is filed again only while it is still queued, and a settled one
+/// is answered by the send log, never filed for a second post.
+///
+/// # Errors
+///
+/// As [`reply_scoped`]'s refusals, for the first post refused.
+pub async fn accept_outbox(
+    state: &AppState,
+    mut posts: Vec<crate::send_outbox::OutboxPost>,
+) -> Result<Vec<String>, OpError> {
+    let filed = filed_outbox(state).await;
+    let mut settled_keys: Vec<String> = Vec::new();
+    for post in &posts {
+        let info = allowed(state, &post.channel).await?;
+        if !info.writable {
+            return Err(OpError::ChannelNotWritable);
+        }
+        validate_idempotency_key(&post.key)?;
+        if let Some(thread) = &post.thread {
+            validate_thread_id(thread)?;
+        }
+        // A key already settled is the send log's to answer; filing it again could only
+        // post it twice, which rule (e) of the rollback rules forbids.
+        if filed
+            .iter()
+            .any(|held| held.key == post.key && !held.owned())
+        {
+            settled_keys.push(post.key.clone());
+        }
+    }
+    posts.retain(|post| !settled_keys.contains(&post.key));
+    let mut next_seq: std::collections::HashMap<(String, Option<String>), u64> =
+        std::collections::HashMap::new();
+    for held in &filed {
+        let slot = next_seq.entry(held.destination()).or_default();
+        *slot = (*slot).max(held.seq + 1);
+    }
+    let mut keys = Vec::with_capacity(posts.len() + settled_keys.len());
+    for post in &mut posts {
+        let slot = next_seq.entry(post.destination()).or_default();
+        post.seq = *slot;
+        *slot += 1;
+        post.state = crate::send_outbox::OutboxState::Queued;
+        file_outbox_post(state, post).await;
+        keys.push(post.key.clone());
+    }
+    // Already settled before this batch: taken, and answered by the send log.
+    keys.extend(settled_keys);
+    wake_outbox_drain(state.clone());
+    Ok(keys)
+}
+
+/// Every post the durable outbox holds, read back from its filed records. A record that
+/// does not read is skipped with a warning: one bad record must not strand the rest.
+async fn filed_outbox(state: &AppState) -> Vec<crate::send_outbox::OutboxPost> {
+    let kept = match state.store.kept_outbox_posts().await {
+        Ok(kept) => kept,
+        Err(error) => {
+            tracing::warn!(%error, "the durable outbox could not be read; nothing drains");
+            return Vec::new();
+        }
+    };
+    let mut posts = Vec::with_capacity(kept.len());
+    for (record, _) in kept {
+        match serde_json::from_str(&record) {
+            Ok(post) => posts.push(post),
+            Err(error) => {
+                tracing::warn!(%error, "a durable outbox record did not read; skipped");
+            }
+        }
+    }
+    posts
+}
+
+/// File `post` as it stands. A write failure is logged, not hidden: the post stays the
+/// page's, which still holds it pending, and a later batch files it again.
+async fn file_outbox_post(state: &AppState, post: &crate::send_outbox::OutboxPost) {
+    match serde_json::to_string(post) {
+        Ok(record) => {
+            if let Err(error) = state
+                .store
+                .keep_outbox_post(&post.key, &record, crate::store::now_ms())
+                .await
+            {
+                tracing::warn!(key = %post.key, %error, "a queued post was not filed in the durable outbox");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(key = %post.key, %error, "a queued post did not file");
+        }
+    }
+}
+
+/// Start the drainer if it is not running: at startup, and whenever a batch lands.
+pub fn wake_outbox_drain(state: AppState) {
+    tokio::spawn(async move {
+        let _drain = OUTBOX_DRAIN.lock().await;
+        drain_outbox(&state).await;
+    });
+}
+
+/// How long the drainer waits before taking a destination whose head failed for a
+/// moment again, within one run. The provider client's own `Retry-After` runs inside
+/// each post, as it always has; this only paces the next whole-post attempt.
+const OUTBOX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Post everything the durable outbox holds: per destination in the order filed, one
+/// post at a time, while different destinations run in parallel (`#2644`). Each settle is
+/// filed off the outbox and published on the live stream at the moment it lands. A head
+/// that fails for a moment stays queued and holds only its own destination; the run
+/// takes it again after [`OUTBOX_RETRY_WAIT`] while any destination is still settling,
+/// and leaves it queued for the next wake when nothing settles any more.
+pub async fn drain_outbox(state: &AppState) {
+    loop {
+        let filed = filed_outbox(state).await;
+        let mut destinations: std::collections::HashMap<
+            (String, Option<String>),
+            Vec<crate::send_outbox::OutboxPost>,
+        > = std::collections::HashMap::new();
+        for post in filed
+            .into_iter()
+            .filter(crate::send_outbox::OutboxPost::owned)
+        {
+            destinations
+                .entry(post.destination())
+                .or_default()
+                .push(post);
+        }
+        if destinations.is_empty() {
+            return;
+        }
+        let mut chains = Vec::with_capacity(destinations.len());
+        for (_, mut queue) in destinations {
+            queue.sort_by_key(|post| post.seq);
+            let state = state.clone();
+            chains.push(tokio::spawn(async move {
+                let mut settled = 0usize;
+                for post in queue {
+                    match drain_one(state.clone(), post).await {
+                        DrainStep::Settled => settled += 1,
+                        DrainStep::Held => break,
+                    }
+                }
+                settled
+            }));
+        }
+        let mut settled = 0usize;
+        for chain in chains {
+            if let Ok(count) = chain.await {
+                settled += count;
+            }
+        }
+        if settled == 0 {
+            // Nothing settled: every remaining head is held for a moment. One more pass
+            // after the wait, then this run ends and the next wake takes them.
+            tokio::time::sleep(OUTBOX_RETRY_WAIT).await;
+            let remaining = filed_outbox(state).await;
+            if !remaining.iter().any(crate::send_outbox::OutboxPost::owned) {
+                return;
+            }
+            let mut again = filed_outbox(state).await;
+            again.retain(crate::send_outbox::OutboxPost::owned);
+            if again.is_empty() {
+                return;
+            }
+            // Fall through to one final pass over what is still queued.
+            let mut destinations: std::collections::HashMap<
+                (String, Option<String>),
+                Vec<crate::send_outbox::OutboxPost>,
+            > = std::collections::HashMap::new();
+            for post in again {
+                destinations
+                    .entry(post.destination())
+                    .or_default()
+                    .push(post);
+            }
+            let mut chains = Vec::with_capacity(destinations.len());
+            for (_, mut queue) in destinations {
+                queue.sort_by_key(|post| post.seq);
+                let state = state.clone();
+                chains.push(tokio::spawn(async move {
+                    for post in queue {
+                        if drain_one(state.clone(), post).await == DrainStep::Held {
+                            break;
+                        }
+                    }
+                }));
+            }
+            for chain in chains {
+                let _ = chain.await;
+            }
+            return;
+        }
+    }
+}
+
+/// What one post's drain attempt came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainStep {
+    /// Posted, landed in part, or permanently refused: filed off and published.
+    Settled,
+    /// Failed for a moment: still queued, and its destination waits behind it.
+    Held,
+}
+
+/// Post one filed post through the ordinary post path, under its own key, and settle it:
+/// file it off the outbox and publish its settle on the live stream.
+async fn drain_one(state: AppState, post: crate::send_outbox::OutboxPost) -> DrainStep {
+    let channel = crate::model::ChannelId(post.channel.clone());
+    let (result, _) = post_settled(
+        &state,
+        Post {
+            channel_id: &post.channel,
+            text: &post.text,
+            reply_to: post.reply_to.as_deref(),
+            thread_id: post.thread.as_deref(),
+            post_to_main: post.top_level,
+            raw: post.raw,
+            idempotency_key: Some(&post.key),
+        },
+        None,
+    )
+    .await;
+    let (settled_state, posted, detail) = match &result {
+        Ok((_, _, parts)) => ("posted", parts.len(), None),
+        Err(OpError::PartiallyPosted { posted, cause, .. }) => {
+            ("partial", *posted, Some(cause.clone()))
+        }
+        Err(OpError::Chat(cause)) if cause.is_transient() => return DrainStep::Held,
+        Err(error) => ("failed", 0, Some(error.to_string())),
+    };
+    if let Err(error) = state.store.drop_outbox_post(&post.key).await {
+        tracing::warn!(key = %post.key, %error, "a settled post stayed in the durable outbox");
+    }
+    state
+        .live
+        .publish_send_settled(crate::contract::LiveSendSettledEvent {
+            key: post.key.clone(),
+            channel_id: channel,
+            state: settled_state.to_owned(),
+            posted,
+            detail,
+        });
+    DrainStep::Settled
+}
+
 /// [`reply`] for a send the post gate keeps in its send memory (`#270 voice-transcript-markers`):
 /// a confirmed proposal's, or one the voice agent sent at once. `binding` is what to post, and
 /// `ticket` the send's place in the memory. Returns the post's answer, and the `send_seq` the send

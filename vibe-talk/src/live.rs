@@ -518,6 +518,10 @@ pub struct LiveHub {
     /// carried on the same streams, as an event of its own name with no cursor. No replay tail:
     /// a page that missed one reads the labels with the message next time, merged at serve time.
     labels: broadcast::Sender<crate::contract::LiveLabelsEvent>,
+    /// A queued post settled (`#2644 vibe-talk-send-backlog-server-drain`): carried on the
+    /// same streams, as an event of its own name with no cursor. No replay tail: a page
+    /// that missed one asks the send log what became of its key, as it already does.
+    send_settled: broadcast::Sender<crate::contract::LiveSendSettledEvent>,
     /// How many reaction updates and corrections this hub has published: the uniqueness of
     /// their event ids. A subscriber resumes after the LAST event of the id it names, so an
     /// update or correction reusing its message's create id would silently swallow everything
@@ -577,6 +581,7 @@ impl LiveHub {
             settings: settings_sender,
             older: broadcast::channel(OLDER_CAPACITY).0,
             labels: broadcast::channel(LABELS_CAPACITY).0,
+            send_settled: broadcast::channel(SEND_SETTLED_CAPACITY).0,
             reaction_memory: Mutex::new(BTreeMap::new()),
             updates: std::sync::atomic::AtomicU64::new(0),
         }
@@ -636,6 +641,20 @@ impl LiveHub {
     pub fn publish_labels(&self, event: crate::contract::LiveLabelsEvent) {
         // No subscriber is not an error: nobody is open to tell.
         let _ = self.labels.send(event);
+    }
+
+    /// Tell every open page that a queued post settled (`#2644`), at the moment it lands.
+    pub fn publish_send_settled(&self, event: crate::contract::LiveSendSettledEvent) {
+        // No subscriber is not an error: nobody is open to tell.
+        let _ = self.send_settled.send(event);
+    }
+
+    /// Queued posts' settles from now on, for one stream to carry (`#2644`).
+    #[must_use]
+    pub fn subscribe_send_settled(
+        &self,
+    ) -> broadcast::Receiver<crate::contract::LiveSendSettledEvent> {
+        self.send_settled.subscribe()
     }
 
     /// Label changes from now on, for one stream to carry (`#2279`).
@@ -1868,6 +1887,13 @@ const OLDER_CAPACITY: usize = 64;
 /// vibe-talk-post-facto-labels`.
 pub const EVENT_LABELS: &str = "labels";
 
+/// The SSE event name for a queued post's settle. `#2644 vibe-talk-send-backlog-server-drain`.
+pub const EVENT_SEND_SETTLED: &str = "send_settled";
+
+/// How many settles one slow subscriber may fall behind before it skips some: a backlog
+/// drains at the provider's rate, and a page further behind than this asks the send log.
+const SEND_SETTLED_CAPACITY: usize = 256;
+
 /// How many `labels` events one slow subscriber may fall behind before it skips some: each is
 /// one owner tap, so a page this far behind is reading a fresh copy anyway.
 const LABELS_CAPACITY: usize = 256;
@@ -1935,12 +1961,15 @@ pub fn events(
         older_receiver: broadcast::Receiver<crate::contract::LiveOlderEvent>,
         /// Label changes, this channel's carried (`#2279`).
         labels_receiver: broadcast::Receiver<crate::contract::LiveLabelsEvent>,
+        /// Queued posts' settles, this channel's carried (`#2644`).
+        send_settled_receiver: broadcast::Receiver<crate::contract::LiveSendSettledEvent>,
     }
     let markup = crate::render::markup_for(&app.config, &channel);
     let profiles = crate::render::profile_base_for(&app.config, &channel);
     let settings_receiver = app.live.subscribe_settings();
     let older_receiver = app.live.subscribe_older();
     let labels_receiver = app.live.subscribe_labels();
+    let send_settled_receiver = app.live.subscribe_send_settled();
     let start = State {
         replay: subscription.replay.into_iter().collect(),
         receiver: subscription.receiver,
@@ -1956,6 +1985,7 @@ pub fn events(
         settings_receiver,
         older_receiver,
         labels_receiver,
+        send_settled_receiver,
     };
     futures_util::stream::unfold(start, |mut state| async move {
         if state.reset_on_attach {
@@ -2047,6 +2077,18 @@ pub fn events(
                             }
                         }
                     }
+                    settled = state.send_settled_receiver.recv() => {
+                        match settled {
+                            Ok(event) if event.channel_id == state.channel => {
+                                return Some((Ok(send_settled_event(&event)), state));
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {
+                                state.send_settled_receiver = state.app.live.subscribe_send_settled();
+                            }
+                        }
+                    }
                 }
             };
             match next {
@@ -2124,10 +2166,13 @@ pub fn all_events(
         older_receiver: broadcast::Receiver<crate::contract::LiveOlderEvent>,
         /// Label changes, for listed channels (`#2279`).
         labels_receiver: broadcast::Receiver<crate::contract::LiveLabelsEvent>,
+        /// Queued posts' settles (`#2644`).
+        send_settled_receiver: broadcast::Receiver<crate::contract::LiveSendSettledEvent>,
     }
     let settings_receiver = app.live.subscribe_settings();
     let older_receiver = app.live.subscribe_older();
     let labels_receiver = app.live.subscribe_labels();
+    let send_settled_receiver = app.live.subscribe_send_settled();
     let start = State {
         start: subscription.start,
         replay: subscription.replay.into_iter().collect(),
@@ -2139,6 +2184,7 @@ pub fn all_events(
         settings_receiver,
         older_receiver,
         labels_receiver,
+        send_settled_receiver,
     };
     futures_util::stream::unfold(start, |mut state| async move {
         if state.reset_on_attach {
@@ -2191,6 +2237,18 @@ pub fn all_events(
                             Err(broadcast::error::RecvError::Lagged(_))
                             | Err(broadcast::error::RecvError::Closed) => {
                                 state.labels_receiver = state.app.live.subscribe_labels();
+                            }
+                        }
+                    }
+                    settled = state.send_settled_receiver.recv() => {
+                        match settled {
+                            Ok(event) if state.app.channel(event.channel_id.as_str()).is_some() => {
+                                return Some((Ok(send_settled_event(&event)), state));
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {
+                                state.send_settled_receiver = state.app.live.subscribe_send_settled();
                             }
                         }
                     }
@@ -2416,6 +2474,21 @@ fn labels_event(event: &crate::contract::LiveLabelsEvent) -> axum::response::sse
         .unwrap_or_else(|_| {
             axum::response::sse::Event::default()
                 .event(EVENT_LABELS)
+                .data("{}")
+        })
+}
+
+/// A live stream `send_settled` event (`#2644`): no `id`, as a settings event has none, so
+/// it never moves a subscriber's resume cursor.
+fn send_settled_event(event: &crate::contract::LiveSendSettledEvent) -> axum::response::sse::Event {
+    axum::response::sse::Event::default()
+        .event(EVENT_SEND_SETTLED)
+        .json_data(event)
+        // A key, a state and counts: serialization cannot fail. If it ever could, the page
+        // asks the send log for the key; nothing here ends the stream.
+        .unwrap_or_else(|_| {
+            axum::response::sse::Event::default()
+                .event(EVENT_SEND_SETTLED)
                 .data("{}")
         })
 }
