@@ -30,3 +30,5 @@ Landing 2 (operator surface): `agentctl queue list/show/replay` over one agent's
 # Notes
 
 Landing 1 and landing 2 are separate commits with separate gates. The quarantined-input count feeds the per-lead boot receipt in #2669 boot-receipt-message-per-revived-lead.
+
+Test gap (filed at landing-1 review): no full serve-protocol batch fixture yet. The wrapper test fakes speak the Claude stream-json protocol; a Muse serve batch — combined prompt in the journal, members invisible one by one — is covered indirectly (batch queued/settled guards through an id-blind transcript, plus proof-flag unit tests for serve vs exec) but not end-to-end through a serve fake that writes combined-prompt journal intakes. Add that fixture when the serve fake next changes.
