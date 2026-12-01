@@ -464,10 +464,10 @@ fn check_size(
     let limit = ctx.declaration.max_bytes;
     // Both the raw and the escaped lengths matter (#2566 review): a
     // short body of controls renders many times larger in the pane.
-    if body.len() <= limit && crate::envelope::escape_body_lines(body).0.len() <= limit {
+    let escaped_len0 = crate::envelope::escape_body_lines(body).0.len();
+    if body.len() <= limit && escaped_len0 <= limit {
         return;
     }
-    let escaped_len0 = crate::envelope::escape_body_lines(body).0.len();
     let mut warning = format!(
         "{} bytes ({} escaped), over this team's max_bytes {limit}",
         body.len(),
@@ -747,6 +747,10 @@ fn accept_checked_with(
             }
         }
     }
+    // Host-bound on both branches (#2566 review): a fence bars a
+    // message only from the host that recorded it, whatever the ID
+    // kind. The receiver keeps no copy either way; the refusal detail
+    // names both hosts, and a fence-refused notice is written below.
     // A fence recorded for a different origin host stands (#2566
     // review): this message is refused, the fence is never deleted by
     // another host's delivery attempt.

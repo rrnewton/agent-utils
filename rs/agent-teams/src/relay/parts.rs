@@ -672,6 +672,24 @@ fn recorded_parts(doc: &Value) -> Vec<usize> {
     out
 }
 
+/// Delivered union possibly (never intent): what an intent field is
+/// reset to when a set is settled (#2566 review round 11).
+fn settled_parts(doc: &Value) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for field in ["delivered_parts", "possibly_parts"] {
+        if let Some(list) = doc[field].as_array() {
+            for n in list.iter().filter_map(Value::as_u64) {
+                let n = n as usize;
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// Tell the receiving team about possibly-delivered parts (#2566
 /// review): a notice file its coordinator is told about, plus the log.
 fn note_possibly(state: &Path, team: &str, id: &str, parts: &[usize]) {
@@ -682,13 +700,24 @@ fn note_possibly(state: &Path, team: &str, id: &str, parts: &[usize]) {
         "at": format_rfc3339_ms(now_unix_ms()),
     });
     crate::sender::log_event(state, &notice);
+    // One file per (id, part set) so a new set is told as new (#2566
+    // review); written atomically into the private notices dir.
     let dir = state.join("teams.d").join(team).join("notices");
-    let _ = std::fs::create_dir_all(&dir);
-    let safe = crate::envelope::delivered_id(&json!({"id": id, "from": {"team": team}}));
-    let _ = std::fs::write(
-        dir.join(format!("{safe}-possibly-parts.json")),
-        format!("{notice}\n"),
-    );
+    if crate::jsonfile::create_private_dir_all(&dir).is_ok() {
+        let safe = crate::envelope::delivered_id(&json!({"id": id, "from": {"team": team}}));
+        let set_hash = sha256_hex(
+            parts
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+                .as_bytes(),
+        );
+        let _ = crate::jsonfile::write_json_atomic(
+            &dir.join(format!("{safe}-possibly-parts-{}.json", &set_hash[..8])),
+            &notice,
+        );
+    }
 }
 
 /// Settle intent recorded before a handover whose outcome was never
@@ -735,8 +764,28 @@ fn reconcile_intent(state: &Path, doc: &Value, id: &str) -> Value {
             .join(",")
             .as_bytes(),
     );
-    let key = format!("{delivered}-rest-{}", &set_hash[..12]);
-    match deliverer.contains(&key) {
+    // Both key shapes a handover may have used (#2566 review): the
+    // verified late-parts key, and the unverified-post key.
+    let keys = [format!("{delivered}-rest-{}", &set_hash[..12]), {
+        let part_text = joined(doc, &outstanding, false);
+        let why = format!("late parts of {id}, whose first delivery was not accepted");
+        format!(
+            "unverified-{}",
+            &sha256_hex(format!("{id}\n{why}\n{part_text}").as_bytes())[..12]
+        )
+    }];
+    let mut contains: Option<bool> = Some(false);
+    for key in &keys {
+        match deliverer.contains(key) {
+            Some(true) => {
+                contains = Some(true);
+                break;
+            }
+            Some(false) => {}
+            None => contains = None,
+        }
+    }
+    match contains {
         Some(true) => {
             let _ = mark(state, id, |doc| {
                 let mut all = ints("delivered_parts");
@@ -746,12 +795,12 @@ fn reconcile_intent(state: &Path, doc: &Value, id: &str) -> Value {
                     }
                 }
                 doc["delivered_parts"] = json!(all);
-                doc["intent_parts"] = json!(recorded_parts(doc));
+                doc["intent_parts"] = json!(settled_parts(doc));
             });
         }
         Some(false) => {
             let _ = mark(state, id, |doc| {
-                doc["intent_parts"] = json!(recorded_parts(doc));
+                doc["intent_parts"] = json!(settled_parts(doc));
             });
         }
         None => {
@@ -764,7 +813,7 @@ fn reconcile_intent(state: &Path, doc: &Value, id: &str) -> Value {
                     }
                 }
                 doc["possibly_parts"] = json!(all);
-                doc["intent_parts"] = json!(recorded_parts(doc));
+                doc["intent_parts"] = json!(settled_parts(doc));
             });
             note_possibly(state, &team, id, &outstanding);
         }
@@ -778,6 +827,31 @@ fn progress(
     id: &str,
     now: i64,
 ) -> DataResult<Option<RelayInResult>> {
+    // One sweep per assembly at a time (#2566 review): reconcile,
+    // delivery and marking hold this file lock together, so a racing
+    // relay-in and pump can never both hand a part over.
+    let lock_path = assembly_dir(state).join(format!(
+        "{}.lock",
+        assembly_path(state, id)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("assembly")
+    ));
+    let _assembly_lock = match crate::jsonfile::create_private_dir_all(
+        lock_path.parent().unwrap_or(state),
+    )
+    .and_then(|()| {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        use fs2::FileExt as _;
+        file.try_lock_exclusive().map(|()| file)
+    }) {
+        Ok(file) => file,
+        Err(_) => return Ok(None),
+    };
     let Some(doc) = load_assembly(state, id) else {
         return Ok(None);
     };
@@ -796,6 +870,7 @@ fn progress(
         {
             deliver_partial(state, this_host, doc, forced.as_deref()).map(Some)
         }
+        "refused-kept" => Ok(None),
         "partial" => {
             // Outstanding intent with no recorded result (#2566
             // review): ask the deliverer before anything is lost.
@@ -1027,7 +1102,7 @@ fn deliver_rest(
     // Intent recorded before any handover (crash between handover and
     // mark never retypes a part).
     mark(state, &id, |doc| {
-        doc["intent_parts"] = json!(recorded_parts(doc)
+        doc["intent_parts"] = json!(settled_parts(doc)
             .into_iter()
             .chain(late.iter().copied())
             .collect::<Vec<_>>());
@@ -1068,13 +1143,14 @@ fn deliver_rest(
         if matches!(outcome.outcome.as_str(), "accepted" | "known") {
             mark(state, &id, |doc| {
                 doc["delivered_parts"] = json!(delivered_mark);
-                doc["intent_parts"] = json!(recorded_parts(doc));
+                doc["intent_parts"] = json!(settled_parts(doc));
             })?;
         } else if outcome.outcome == "possibly-delivered" {
             mark(state, &id, |doc| {
                 doc["possibly_parts"] = json!(possibly_mark);
-                doc["intent_parts"] = json!(recorded_parts(doc));
+                doc["intent_parts"] = json!(settled_parts(doc));
             })?;
+            note_possibly(state, &declaration.team, &id, late);
         }
         return Ok(outcome);
     }
@@ -1133,8 +1209,9 @@ fn deliver_rest(
         // the assembly keeps its texts for a human to reconcile.
         mark(state, &id, |doc| {
             doc["possibly_parts"] = json!(possibly_mark);
-            doc["intent_parts"] = json!(recorded_parts(doc));
+            doc["intent_parts"] = json!(settled_parts(doc));
         })?;
+        note_possibly(state, &declaration.team, &id, late);
         return Ok(result(
             "possibly-delivered",
             format!(
@@ -1151,6 +1228,24 @@ fn deliver_rest(
                 .chain(ints("possibly_parts"))
                 .collect::<Vec<_>>());
         });
+        let attempts = doc["rest_attempts"].as_u64().unwrap_or(0) + 1;
+        if attempts >= 3 {
+            let _ = mark(state, &id, |doc| {
+                doc["state"] = json!("refused-kept");
+                doc["rest_attempts"] = json!(attempts);
+            });
+            note_possibly(state, &declaration.team, &id, late);
+            return Ok(result(
+                "refused-kept",
+                format!(
+                    "late parts {} of {parts} of {id} refused 3 times ({outcome:?}); kept and notified, no longer retried",
+                    ranges(late)
+                ),
+            ));
+        }
+        let _ = mark(state, &id, |doc| {
+            doc["rest_attempts"] = json!(attempts);
+        });
         return Ok(result(
             "deferred",
             format!(
@@ -1161,7 +1256,7 @@ fn deliver_rest(
     }
     mark(state, &id, |doc| {
         doc["delivered_parts"] = json!(delivered_mark);
-        doc["intent_parts"] = json!(recorded_parts(doc));
+        doc["intent_parts"] = json!(settled_parts(doc));
         if verified.len() == parts && possibly_before.is_empty() {
             doc["state"] = json!("complete");
             clear_texts(doc);
@@ -1284,12 +1379,33 @@ pub fn deliver_due_assemblies(state: &Path, this_host: &str) -> usize {
                 state,
                 &json!({"event": "assembly-expired", "id": id, "state": "partial"}),
             );
-            let outstanding = recorded_parts(&doc);
-            if !outstanding.is_empty() {
+            // Possibly/intent outstanding: the assembly is KEPT
+            // (#2566 review) — its texts are the only record — and
+            // the team is told (per part set). Only a partial with
+            // nothing possibly outstanding expires as before.
+            let possibly_or_intent: Vec<usize> = {
+                let mut all = settled_parts(&doc);
+                for n in recorded_parts(&doc) {
+                    if !all.contains(&n) {
+                        all.push(n);
+                    }
+                }
+                all.retain(|n| {
+                    doc["possibly_parts"]
+                        .as_array()
+                        .is_some_and(|l| l.iter().any(|v| v.as_u64() == Some(*n as u64)))
+                        || doc["intent_parts"]
+                            .as_array()
+                            .is_some_and(|l| l.iter().any(|v| v.as_u64() == Some(*n as u64)))
+                });
+                all
+            };
+            if possibly_or_intent.is_empty() {
+                remove_assembly(state, &id);
+            } else {
                 let team = doc["to_team"].as_str().unwrap_or_default().to_string();
-                note_possibly(state, &team, &id, &outstanding);
+                note_possibly(state, &team, &id, &possibly_or_intent);
             }
-            remove_assembly(state, &id);
         }
     }
     delivered
@@ -1379,5 +1495,160 @@ mod recorded_tests {
             .filter(|index| !recorded_parts(&doc).contains(index))
             .collect();
         assert_eq!(late, vec![5]);
+    }
+}
+
+#[cfg(test)]
+mod intent_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture(deliverer_kind: &str) -> (PathBuf, String, Value) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let state = std::env::temp_dir().join(format!(
+            "at-intent-{}-{}-{}",
+            std::process::id(),
+            now_unix_ms(),
+            FIXTURE_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+        let decl_dir = state.join("teams.d/tools");
+        std::fs::create_dir_all(&decl_dir).unwrap();
+        let deliverer = if deliverer_kind == "hook-inbox" {
+            json!({"kind": "hook-inbox"})
+        } else {
+            json!({"kind": "command", "argv": ["/nonexistent-parts-deliverer"]})
+        };
+        std::fs::write(
+            decl_dir.join("declaration.json"),
+            serde_json::to_string(&json!({
+                "schema": "agent-teams-declaration/v1",
+                "team": "tools",
+                "deliverer": deliverer,
+                "coordinator": {"designation": "pinned", "harness_identity": {"boot_id": "x", "pid": 1, "starttime_ticks": 1}},
+                "accepts_from": [{"sender": "sim", "kinds": ["info"]}],
+                "limits": {"max_bytes": 8192, "max_ttl_seconds": 604800},
+                "default_ttl_seconds": 7200,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let id = "tm-sim-0123456789abcdef".to_string();
+        let body = "part-one part-two";
+        let mut envelope = crate::envelope::build_envelope(
+            &id,
+            "k",
+            "sim",
+            "host-a",
+            1,
+            "harness-ancestry",
+            "tools",
+            "host-a",
+            "info",
+            None,
+            &[],
+            false,
+            0,
+            4_102_444_800_000,
+            None,
+            body,
+        );
+        envelope["body_parts"] = json!(2);
+        envelope["part_sha256"] = json!([sha256_hex(b"part-one"), sha256_hex(b"part-two")]);
+        let mut doc = new_assembly(&id, "relay-x", "UBOT", "C1", now_unix_ms());
+        doc["to_team"] = json!("tools");
+        doc["envelope"] = envelope;
+        doc["state"] = json!("partial");
+        doc["parts"] = json!({"1": "part-one", "2": "part-two"});
+        doc["delivered_parts"] = json!([1]);
+        doc["intent_parts"] = json!([1, 2]);
+        save_assembly(&state, &id, &doc).unwrap();
+        let ledger_dir = state.join("teams.d/tools/ledger");
+        std::fs::create_dir_all(&ledger_dir).unwrap();
+        std::fs::write(
+            ledger_dir.join(format!("{id}.json")),
+            serde_json::to_string(&json!({"id": id, "state": "accepted", "body_sha256": doc["envelope"]["body_sha256"]})).unwrap(),
+        )
+        .unwrap();
+        (state, id, doc)
+    }
+
+    fn hook_items(state: &Path) -> Vec<String> {
+        let dir = state.join("teams.d/tools/hook-inbox");
+        std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn kill_after_intent_redelivers_exactly_once() {
+        // Intent recorded, nothing handed over: the next sweep hands
+        // part 2 over once; the sweep after that hands nothing.
+        let (state, id, _doc) = fixture("hook-inbox");
+        let now = now_unix_ms();
+        progress(&state, "host-a", &id, now).unwrap();
+        let items = hook_items(&state);
+        assert_eq!(items.len(), 1, "{items:?}");
+        let after = load_assembly(&state, &id).unwrap();
+        assert_eq!(after["delivered_parts"], json!([1, 2]));
+        progress(&state, "host-a", &id, now).unwrap();
+        assert_eq!(hook_items(&state).len(), 1, "never twice");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn kill_after_handover_marks_present_without_duplicate() {
+        // The -rest- item is already in the hook inbox: reconcile marks
+        // it delivered and hands nothing new over.
+        let (state, id, doc) = fixture("hook-inbox");
+        let delivered = crate::envelope::delivered_id(&doc["envelope"]);
+        let set_hash = sha256_hex("2".as_bytes());
+        let key = format!("{delivered}-rest-{}", &set_hash[..12]);
+        let inbox = state.join("teams.d/tools/hook-inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join(format!("{key}.json")), "{\"text\":\"x\"}").unwrap();
+        progress(&state, "host-a", &id, now_unix_ms()).unwrap();
+        let after = load_assembly(&state, &id).unwrap();
+        assert_eq!(after["delivered_parts"], json!([1, 2]));
+        assert_eq!(hook_items(&state).len(), 1, "no duplicate handover");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn unknown_contains_marks_possibly_and_tells_the_team() {
+        // A command deliverer cannot prove presence: possibly + notice.
+        let (state, id, _doc) = fixture("command");
+        progress(&state, "host-a", &id, now_unix_ms()).unwrap();
+        let after = load_assembly(&state, &id).unwrap();
+        assert_eq!(after["possibly_parts"], json!([2]), "{after}");
+        let notices = state.join("teams.d/tools/notices");
+        let told: Vec<String> = std::fs::read_dir(&notices)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            told.iter().any(|name| name.contains("possibly-parts")),
+            "{told:?}"
+        );
+        // Expiry with possibly outstanding keeps the assembly.
+        let mut aged = after.clone();
+        aged["last_at"] = json!(0);
+        save_assembly(&state, &id, &aged).unwrap();
+        deliver_due_assemblies(&state, "host-a");
+        assert!(
+            load_assembly(&state, &id).is_some(),
+            "kept for reconciliation"
+        );
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

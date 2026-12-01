@@ -19,10 +19,11 @@ const TEAM_NOTICE_LINES: usize = 20;
 /// The agent-teams notice events that are alarms, not refusals (#2420 relay-never-lossy): a
 /// message delivered more than 30 days late as unverified, a runaway sender paced, a message
 /// still undelivered a day past its `not_after`.
-const TEAM_ALARM_EVENTS: [&str; 3] = [
+const TEAM_ALARM_EVENTS: [&str; 4] = [
     "replay-unproven-notice",
     "rate-paced-notice",
     "overdue-notice",
+    "possibly-parts-notice",
 ];
 
 /// One team notice: its file and its contents, borrowed from the pass's list.

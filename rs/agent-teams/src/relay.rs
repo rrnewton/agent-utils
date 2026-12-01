@@ -2931,10 +2931,10 @@ fn deliver_unparseable_confirmed(
     let body = if raw_cut {
         match save_raw_post(state, &key, &stripped) {
             Some(path) => format!(
-                "{body}[relay warning: full text saved: {}]\n",
+                "{body}[relay saved-text: full text at {}]\n",
                 path.display()
             ),
-            None => body,
+            None => format!("{body}[relay warning: the full text could not be saved]\n"),
         }
     } else {
         body
@@ -3219,7 +3219,7 @@ fn deliver_raw_unverified(
     let saved_note = if raw_cut {
         save_raw_post(state, key, raw)
             .map(|path| format!("; full text at {}", path.display()))
-            .unwrap_or_default()
+            .unwrap_or_else(|| "; the full text could not be saved".to_string())
     } else {
         String::new()
     };
