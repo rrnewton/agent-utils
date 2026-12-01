@@ -104,21 +104,44 @@ def test_abort_own_explicit_owner_pid_refuses_a_guessed_live_pid(
     assert checkout(project).exists()
 
 
-def test_abort_own_explicit_owner_pid_refuses_a_reused_pid_generation(
-    tmp_path: Path,
+def test_abort_own_explicit_owner_pid_refuses_a_different_live_ancestor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """#2602: same pid, different start ticks (a reused pid) refuses."""
+    """#2602: naming a different live ancestor fails the exact-match check.
+
+    The journal owner is this test process. Naming its parent (a live
+    process in the caller's ancestry, so the caller-ancestry proof alone
+    would pass) must refuse at the journal-owner comparison itself.
+    """
     project, journal = _failed_create(tmp_path)
-    import json
 
-    raw = json.loads(journal.read_text(encoding="utf-8"))
-    raw["owner"]["pid"] = os.getpid()
-    raw["owner"]["start_ticks"] = int(raw["owner"]["start_ticks"]) + 1
-    journal.write_text(json.dumps(raw))
-
-    denied = _recover(project, "--abort-create", "--owner-pid", str(os.getpid()))
+    denied = _recover(
+        project, "--abort-create", "--owner-pid", str(os.getppid())
+    )
 
     assert denied != 0
+    assert "does not match the create journal owner" in capsys.readouterr().err
+    assert journal.is_file()
+    assert checkout(project).exists()
+
+
+def test_abort_own_owner_pid_refused_on_other_recover_routes(
+    tmp_path: Path,
+) -> None:
+    """#2602 review NIT: --owner-pid outside the abort-own route refuses."""
+    project, journal = _failed_create(tmp_path)
+
+    assert (
+        _recover(
+            project,
+            "--abort-create",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--owner-pid",
+            str(os.getpid()),
+        )
+        != 0
+    )
     assert journal.is_file()
     assert checkout(project).exists()
 

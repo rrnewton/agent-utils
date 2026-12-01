@@ -108893,6 +108893,15 @@ def _cmd_recover(
     _reset_dead_mount_findings()
     seal_override: dict[str, object] | None = None
     config = _load_config(args.project_root, args.machine)
+    if getattr(args, "owner_pid", None) is not None and not (
+        getattr(args, "abort_create", False)
+        and getattr(args, "coordinator_pid", None) is None
+        and getattr(args, "slot", None) is not None
+    ):
+        raise Refusal(
+            "--owner-pid applies only with --abort-create --slot SLOT and "
+            "no --coordinator-pid; it unlocks no other recover mode"
+        )
     if (
         getattr(args, "abort_create", False)
         and getattr(args, "coordinator_pid", None) is None
@@ -113738,7 +113747,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
         formatter_class=_HelpFormatter,
     )
     recover.add_argument("--coordinator-pid", type=int, metavar="PID", help="live current coordinator PID recorded with recovery; may be omitted only with --abort-create --slot SLOT (the caller then proves itself against the recorded create journal's owner)")
-    recover.add_argument("--owner-pid", type=int, metavar="PID", help="with --abort-create --slot SLOT and no --coordinator-pid only: explicit owner proof; must match the recorded create journal's owner process exactly (pid plus generation) and the caller must be that process or its descendant. Ignored on the coordinator route; unlocks no other recover mode")
+    recover.add_argument("--owner-pid", type=int, metavar="PID", help="with --abort-create --slot SLOT and no --coordinator-pid only: explicit owner proof; must match the recorded create journal's owner process exactly (pid plus start ticks) and the caller must be that process or its descendant. Refused on every other recover route; unlocks no other recover mode")
     recover.add_argument(
         "--slot",
         metavar="SLOT",
