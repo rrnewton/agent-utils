@@ -9,7 +9,7 @@ labels:
 - validate
 - reclamation
 created_at: 2026-11-27T11:58:00-05:00
-updated_at: 2026-11-30T22:38:00-05:00
+updated_at: 2026-12-01T03:10:00-05:00
 ---
 
 # Description
@@ -127,3 +127,8 @@ Related: #2376 (named census causes, parked), #1883, #2379, #2380.
   - an error after a registration's move puts it back, or parks it as `.kept`;
   - the leftover pass never deletes a locked entry.
 - Open elsewhere: #2619 (propagation, the reclaim marker, record-first order, the post-delete deleted-list check), #2406 (branches), and Rust parity for the state-home and registration writers (C4). The three follow-ups named in the Notes above have their own issues: #2641 wrkslots-reap-stray-worktrees-repo-wide-prune, #2642 wrkslots-seal-phase-supervised-failure-escapes and #2643 wrkslots-test-b6-unkillable-child-identity-timing.
+
+[opus 5] cl-census, 2026-12-01 (tracked follow-ups from the last cold check of the recover deletion proof, landed through 6d07dffb; NOT yet coded):
+- Intermediate components: `_missing_on_mount`, `_plain_absence_unproven` and `_absent_beneath` open each path with `O_NOFOLLOW`, which guards only the LAST component. A symlink planted in an intermediate directory below the control directory is followed; the mount-id check confines the result to the control mount. Follow-up: open one component at a time, or use `openat2(RESOLVE_NO_SYMLINKS)` where the kernel has it.
+- The fenced-generation target match: the refusal for a bind record that targets the slot compares the target with this generation's fenced path and the canonical path EXACTLY. `_worktrees_bind_slot` accepts any generation's fenced sibling by pattern. Check whether a record can target a fenced sibling of another generation; if it can, match the fenced pattern there too.
+- Tests still to add for exit 4's ancestor walk: a missing parent more than one level deep (a multi-level walk), a slot path outside the control directory (refuses), and a missing control directory (refuses).
