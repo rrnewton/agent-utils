@@ -32,6 +32,7 @@ import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qs, urlsplit
 
 import browser_waits
 import offline_cache_browser as fixture
@@ -87,7 +88,20 @@ class FarApi(fixture.FakeApi):
         limit = int(query.get("limit", ["50"])[0])
         before = query.get("before", [None])[0]
         after = query.get("after", [None])[0]
+        around = query.get("around", [None])[0]
         rows = list(self.messages)
+        if around is not None:
+            # The island shape: below/above counts around one held row.
+            anchor = int(around)
+            below = int(query.get("below", ["0"])[0])
+            above = int(query.get("above", ["0"])[0])
+            older = [one for one in rows if int(str(one["id"])) < anchor]
+            newer = [one for one in rows if int(str(one["id"])) > anchor]
+            held = [one for one in rows if int(str(one["id"])) == anchor]
+            page = (older[-below:] if below else []) + held + newer[:above]
+            return {**answer, "messages": page, "has_more": len(older) > below,
+                    "next_before": str(page[0]["id"]) if page and len(older) > below else None,
+                    "returned": len(page)}
         if before is not None:
             rows = [one for one in rows if int(str(one["id"])) < int(before)]
             page = rows[-limit:]
@@ -235,10 +249,22 @@ def main() -> int:
 
             # Scrollback: to the head, so an older page is asked for and lands.
             scrollback_began = float(page.evaluate("() => performance.now()"))
+            requests_before_scrollback = len(api.requests)
             page.evaluate("""() => { const area = document.getElementById('scroll-area');
                 area.scrollTop = 0; area.dispatchEvent(new Event('scroll', {bubbles: true})); }""")
-            until(page, f"() => document.querySelectorAll('#discord-log > li').length > {rows_after_newest}",
-                  "scrollback never loaded an older page", seconds=30)
+            try:
+                until(page, f"() => document.querySelectorAll('#discord-log > li').length > {rows_after_newest}",
+                      "scrollback never loaded an older page")
+            except AssertionError:
+                shapes = []
+                for request in api.requests[requests_before_scrollback:]:
+                    if "/timeline?" not in request:
+                        continue
+                    query = parse_qs(urlsplit(request.split(" ", 1)[1]).query)
+                    shapes.append("around" if "around" in query else "before" if "before" in query
+                                  else "after" if "after" in query else "newest")
+                check(False, "scrollback never loaded an older page; the page sent "
+                             f"{shapes or 'no timeline read'} after the scroll to the head")
             paint_scrollback_ms = painted_at(page) - scrollback_began
             rows_after_scrollback = page.evaluate(
                 "() => document.querySelectorAll('#discord-log > li').length")
