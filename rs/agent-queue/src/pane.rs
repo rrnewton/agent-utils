@@ -38,7 +38,11 @@ pub fn line_needs_escape(line: &str) -> bool {
     let trimmed = line.trim_start_matches(|c: char| {
         c.is_whitespace() || is_default_ignorable(c) || c == '\u{2800}'
     });
-    trimmed.starts_with('[') || trimmed.starts_with("```reply") || trimmed.starts_with(":::reply")
+    trimmed.starts_with('[')
+        || trimmed.starts_with('\u{ff3b}')
+        || trimmed.starts_with('\u{27e6}')
+        || trimmed.starts_with("```reply")
+        || trimmed.starts_with(":::reply")
 }
 
 /// Escape one field for a header line: controls, separators and

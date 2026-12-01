@@ -108,13 +108,14 @@ pub fn handle_verb(
             if !ns_ok {
                 return json!({"outcome": "error", "detail": "fence ID namespace does not belong to a team this peer speaks for"});
             }
-            match crate::ledger::fence_from(
+            match crate::ledger::fence_from_peer(
                 state,
                 team,
                 id,
                 not_after,
                 payload["body_sha256"].as_str(),
                 Some(ns_for_fence.as_str()),
+                Some(peer),
             ) {
                 Ok(value) => value,
                 Err(e) => json!({"outcome": "error", "detail": e.to_string()}),

@@ -3065,19 +3065,33 @@ fn save_raw_post(state: &Path, key: &str, raw: &str) -> Option<PathBuf> {
     // existing identical file is the same post, already saved.
     let digest = sha256_hex(raw.as_bytes());
     let path = dir.join(format!("{digest}.txt"));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-    {
-        Ok(mut file) => {
-            file.write_all(raw.as_bytes()).ok()?;
-            file.sync_all().ok()?;
+    if path.exists() {
+        // Refresh its age so an active post is not pruned (#2566 review).
+        if let Ok(file) = std::fs::File::open(&path) {
+            let _ = file.set_modified(std::time::SystemTime::now());
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return None,
+        return Some(path);
     }
+    // Temp plus hard link (#2566 review): a failed write never leaves a
+    // partial file at the final path to be mistaken for the whole post.
+    let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), &digest[..12]));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(raw.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        match std::fs::hard_link(&tmp, &path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    written.ok()?;
     let _ = key;
     Some(path)
 }
@@ -3183,7 +3197,7 @@ fn deliver_raw_unverified(
     let (raw_body, raw_escaped, raw_cut) = indented_raw_body(raw);
     let saved_note = if raw_cut {
         save_raw_post(state, key, raw)
-            .map(|path| format!("; full text saved: {}", path.display()))
+            .map(|path| format!("; full text at {}", path.display()))
             .unwrap_or_default()
     } else {
         String::new()

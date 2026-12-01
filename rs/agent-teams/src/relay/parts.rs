@@ -653,6 +653,25 @@ fn check_part(doc: &Value, index: usize, of: usize, text: &str) -> PartCheck {
 /// Deliver what an assembly is due: the whole message once every part is verified, the verified
 /// parts once a part is PARTIAL_AFTER_MS late (or a bound set it aside), and after a partial
 /// delivery the late parts as a second delivery. Returns the delivery's result, when one ran.
+/// Parts already handed over (delivered, or possibly delivered and
+/// therefore never retried blind): excluded from every later late set
+/// (#2566 review round 8).
+fn recorded_parts(doc: &Value) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for field in ["delivered_parts", "possibly_parts"] {
+        if let Some(list) = doc[field].as_array() {
+            for n in list.iter().filter_map(Value::as_u64) {
+                let n = n as usize;
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 fn progress(
     state: &Path,
     this_host: &str,
@@ -678,15 +697,7 @@ fn progress(
             deliver_partial(state, this_host, doc, forced.as_deref()).map(Some)
         }
         "partial" => {
-            let delivered: Vec<usize> = doc["delivered_parts"]
-                .as_array()
-                .map(|list| {
-                    list.iter()
-                        .filter_map(Value::as_u64)
-                        .map(|n| n as usize)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let delivered = recorded_parts(&doc);
             let late: Vec<usize> = verified
                 .iter()
                 .copied()
@@ -871,10 +882,10 @@ fn deliver_rest(
     );
     // Marked delivered only after an Accepted handover below (#2566
     // review): marking first made a refused late part vanish.
-    let mut delivered_after = doc["delivered_parts"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let mut delivered_after: Vec<Value> = recorded_parts(&doc)
+        .into_iter()
+        .map(|index| json!(index))
+        .collect();
     delivered_after.extend(late.iter().map(|index| json!(index)));
     let Some(declaration) = declaration_for_team(state, doc["to_team"].as_str().unwrap_or(""))
     else {
@@ -897,7 +908,7 @@ fn deliver_rest(
     let body = joined(&doc, late, false);
     if !first_delivered {
         let why = format!("late parts of {id}, whose first delivery was not accepted");
-        return unverified_part(
+        let outcome = unverified_part(
             state,
             this_host,
             &route,
@@ -906,7 +917,15 @@ fn deliver_rest(
             &id,
             &body,
             &why,
-        );
+        )?;
+        // Record what was handed over (#2566 review round 8): these
+        // parts are never in a later late set.
+        if matches!(outcome.outcome.as_str(), "accepted" | "known") {
+            mark(state, &id, |doc| {
+                doc["delivered_parts"] = json!(delivered_after);
+            })?;
+        }
+        return Ok(outcome);
     }
     let mut rest = doc["envelope"].clone();
     rest["body"] = json!(body);
@@ -958,9 +977,12 @@ fn deliver_rest(
         &json!({ "event": "relay-in", "outcome": "parts-rest-delivered", "id": id, "late": late, "handover": format!("{outcome:?}") }),
     );
     if matches!(outcome, crate::deliver::Handover::PossiblySubmitted(_)) {
-        // Possibly delivered (#2566 review): never retried blind and
-        // never marked delivered. The assembly keeps its texts; a
-        // human reconciles, as with a ledger possibly_submitted.
+        // Possibly delivered (#2566 review): recorded as possibly
+        // delivered (never retried blind, never in a later late set);
+        // the assembly keeps its texts for a human to reconcile.
+        mark(state, &id, |doc| {
+            doc["possibly_parts"] = json!(delivered_after);
+        })?;
         return Ok(result(
             "possibly-delivered",
             format!(
@@ -1137,5 +1159,28 @@ mod tests {
             normal.ends_with("tm-sim-0123456789abcdef.json"),
             "{normal:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod recorded_tests {
+    use super::*;
+
+    #[test]
+    fn delivered_and_possibly_parts_leave_later_sets() {
+        // #2566 round 8: a part handed over in one sweep (delivered or
+        // possibly delivered) is never in a later late set.
+        let doc = json!({
+            "delivered_parts": [3],
+            "possibly_parts": [4],
+        });
+        assert_eq!(recorded_parts(&doc), vec![3, 4]);
+        let verified = [3, 4, 5];
+        let late: Vec<usize> = verified
+            .iter()
+            .copied()
+            .filter(|index| !recorded_parts(&doc).contains(index))
+            .collect();
+        assert_eq!(late, vec![5]);
     }
 }

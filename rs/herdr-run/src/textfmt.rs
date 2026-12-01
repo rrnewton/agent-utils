@@ -59,6 +59,10 @@ pub const FORMAT_CHARACTER_RANGES: &[(u32, u32)] = &[
 /// Longest completion marker accepted.
 pub const MAX_EXIT_MARKER_BYTES: usize = 128;
 
+/// NOTE (#2566): the shared pane sanitizer owns the canonical
+/// version of this table; this copy exists because this crate does
+/// not depend on it. Keep the ranges in step with the shared one.
+///
 /// Unicode `Default_Ignorable_Code_Point`, written out as of Unicode 16.0: characters a renderer
 /// shows as nothing at all unless it supports them specially. Besides most format characters it
 /// holds the combining grapheme joiner (U+034F), the Khmer inherent vowels (U+17B4, U+17B5), the

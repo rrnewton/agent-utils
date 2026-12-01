@@ -466,7 +466,10 @@ fn check_size(
         return;
     }
     let mut warning = format!("{} bytes, over this team's max_bytes {limit}", body.len());
-    if body.len() > limit.max(PANE_INLINE_MAX_BYTES) {
+    // The cap is on what reaches the pane (#2566 review): measure the
+    // escaped rendering, where one control byte becomes ~7 bytes.
+    let rendered_len = crate::envelope::escape_body_lines(body).0.len();
+    if rendered_len > limit.max(PANE_INLINE_MAX_BYTES) {
         match save_body(ctx.state, team, id, body) {
             Ok((path, digest)) => {
                 let signed = envelope["body_sha256"].as_str().unwrap_or_default();
@@ -705,6 +708,19 @@ fn accept_checked_with(
                         findings: Vec::new(),
                     });
                 }
+            }
+        }
+    }
+    // A fence recorded for a different origin host never bars this
+    // message (#2566 review): drop it and accept normally.
+    if let Some(existing) = read_entry(ctx.state, team, &id) {
+        if entry_state(&existing) == "fenced" {
+            let host_matches = existing
+                .get("peer_host")
+                .and_then(Value::as_str)
+                .is_none_or(|host| host == envelope["from"]["host"].as_str().unwrap_or_default());
+            if !host_matches {
+                let _ = fs::remove_file(entry_path(ctx.state, team, &id));
             }
         }
     }
@@ -1376,6 +1392,20 @@ pub fn fence_from(
     body_sha256: Option<&str>,
     sender: Option<&str>,
 ) -> DataResult<Value> {
+    fence_from_peer(state, team, id, not_after, body_sha256, sender, None)
+}
+
+/// [`fence_from`] with the authenticated fencing peer host (#2566
+/// review): accept honours the fence only for a message from that host.
+pub fn fence_from_peer(
+    state: &Path,
+    team: &str,
+    id: &str,
+    not_after: &str,
+    body_sha256: Option<&str>,
+    sender: Option<&str>,
+    peer_host: Option<&str>,
+) -> DataResult<Value> {
     if !crate::model::valid_team_name(team) {
         return Ok(json!({"outcome": "error", "detail": "bad team or message ID"}));
     }
@@ -1405,6 +1435,9 @@ pub fn fence_from(
     }
     if let Some(sender) = sender {
         entry["sender"] = json!(sender);
+    }
+    if let Some(peer_host) = peer_host {
+        entry["peer_host"] = json!(peer_host);
     }
     let written = write_new_atomic(
         &entry_path(state, team, id),
