@@ -633,9 +633,15 @@ def _proof(manager: ManagedAgents, record: AgentRecord) -> dict[str, object]:
             raise AgentDeliveryError(refusal)
         if not record.pane_id or not record.tab_id or not record.workspace_id:
             raise AgentDeliveryError("record lacks its owned pane, tab, or workspace")
-        # Keep the validated, repeated census (F4).
+        # Keep the validated, repeated census (F4). A restored entry proved
+        # gone (#2662) still sits in it: that pane alone is not an appearance.
+        gone_entry = manager._recorded_pane_gone_entry(record)
         for panes in (_census(manager), _census(manager)):
-            if any(pane.pane_id == record.pane_id or pane.tab_id == record.tab_id for pane in panes):
+            if any(
+                (pane.pane_id == record.pane_id and not gone_entry)
+                or (pane.tab_id == record.tab_id and pane.pane_id != record.pane_id)
+                for pane in panes
+            ):
                 raise AgentDeliveryError("recorded presentation changed during the missing-pane proof")
         return {
             "kind": "missing", "pane_id": record.pane_id, "tab_id": record.tab_id,

@@ -2940,22 +2940,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if let Some(refusal) = self.revive_holder_refusal(record) {
                 return Err(fail(refusal));
             }
+            // A restored entry proved gone (#2662) still sits in the census: excuse
+            // exactly that pane item. Any other pane in the recorded tab still refuses.
+            let gone_entry = self.recorded_pane_gone_entry(record);
+            let appears = |panes: &[Pane]| {
+                panes.iter().any(|item| {
+                    (item.pane_id == pane && !gone_entry)
+                        || (item.tab_id == tab && item.pane_id != pane)
+                })
+            };
             let panes = self.client.panes()?;
             validate_census(&panes)?;
-            if panes
-                .iter()
-                .any(|item| item.pane_id == pane || item.tab_id == tab)
-            {
+            if appears(&panes) {
                 return Err(fail(
                     "missing pane or its recorded tab still appears in the pane census",
                 ));
             }
             let repeated = self.client.panes()?;
             validate_census(&repeated)?;
-            if repeated
-                .iter()
-                .any(|item| item.pane_id == pane || item.tab_id == tab)
-            {
+            if appears(&repeated) {
                 return Err(fail(
                     "missing pane presentation changed during recovery proof",
                 ));
@@ -5868,7 +5871,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let panes = self.client.panes()?;
         validate_census(&panes)?;
-        let tab_closed = !panes.iter().any(|pane| pane.tab_id == journal.proof.tab_id);
+        // A restored entry proved gone (#2662) leaves its pane and tab objects in the
+        // census with no process behind them: that pane alone does not count as the
+        // tab reappearing (lifecycle paths close panes, never whole tabs). Any other
+        // pane in the recorded tab still does.
+        let gone_entry = self.recorded_pane_gone_entry(old);
+        let tab_closed = !panes.iter().any(|pane| {
+            pane.tab_id == journal.proof.tab_id
+                && !(gone_entry && pane.pane_id == journal.proof.pane_id)
+        });
         if !tab_closed && !keep_pane {
             return Err(fail(
                 "stale revive tab reappeared during cleanup; journal retained",

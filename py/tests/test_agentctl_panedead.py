@@ -114,6 +114,56 @@ def test_retire_same_boot_missing_pane_refuses_with_remedy(
     assert (manager._directory("worker") / "agent.json").exists()
 
 
+def test_retire_previous_boot_restored_entry_archives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2662: Herdr restored the pane object (census still lists it, pane get
+    # still answers) with no process behind it; only the gone-entry proof carries.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    record = manager.get("worker")
+    assert record.pane_id is not None
+    mutated = manager.get("worker")
+    assert mutated.harness_anchor is not None
+    object.__setattr__(mutated.harness_anchor, "boot_id", OLD_BOOT)
+    manager._save(mutated)
+    fake.gone_entries.add(record.pane_id)
+    assert fake.agent_pane("worker") == record.pane_id
+    result = _retire(manager)
+    assert result["retired_dead_native"] is True
+    assert not (manager._directory("worker") / "agent.json").exists()
+
+
+def test_retire_same_boot_restored_entry_refuses_with_remedy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2662: a gone entry alone is never proof in the current boot (#1944's rule).
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    record = manager.get("worker")
+    assert record.pane_id is not None and record.harness_anchor is not None
+    object.__setattr__(record.harness_anchor, "boot_id", _current_boot())
+    manager._save(record)
+    fake.gone_entries.add(record.pane_id)
+    with pytest.raises(AgentDeliveryError, match="remedy"):
+        _retire(manager)
+    assert (manager._directory("worker") / "agent.json").exists()
+
+
+def test_revive_previous_boot_restored_entry_revives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2662: previous boot + an entry Herdr restored with no process behind it
+    # (the pane stays in the census) revives like a missing pane does.
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch, harness="claude")
+    assert old.pane_id is not None and old.harness_anchor is not None
+    object.__setattr__(old.harness_anchor, "boot_id", OLD_BOOT)
+    manager._save(old)
+    fake.gone_entries.add(old.pane_id)
+    result = manager.revive("worker", expected_token=old.token)
+    assert result["revived"] is True
+
+
 def test_retire_name_at_other_live_pane_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

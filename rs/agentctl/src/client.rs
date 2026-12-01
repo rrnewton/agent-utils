@@ -1215,6 +1215,17 @@ pub struct Pane {
     pub workspace_id: String,
 }
 
+/// One recorded Herdr agent entry and its restore counters (#2662).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentEntry {
+    /// The pane the entry names.
+    pub pane_id: String,
+    /// Entry revision; zero until the entry is first revised after a restore.
+    pub revision: u64,
+    /// Entry state-change sequence; zero until the entry first changes state.
+    pub state_change_seq: u64,
+}
+
 /// Identity and readiness fields for one interactive-agent pane.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentPaneInfo {
@@ -3473,6 +3484,40 @@ impl HerdrClient {
             )));
         }
         required_string(info, "pane_id", "agent get")
+    }
+    /// The recorded Herdr agent entry for `name`, with its restore counters
+    /// (#2662). Unlike [`Self::agent_pane`], the counters are required: a
+    /// Herdr that does not report them proves nothing here.
+    pub fn agent_entry(&self, name: &str) -> Result<AgentEntry> {
+        let result = self.call_with_cancellation(
+            &strings(&["agent", "get", name]),
+            &format!("agent get {name:?}"),
+            &|| false,
+        )?;
+        let info = required_object(&result, "agent", "agent get")?;
+        if required_string(info, "name", "agent get")? != name {
+            return Err(AdapterError::unavailable(format!(
+                "agent get: returned a different agent name for {name:?}"
+            )));
+        }
+        Ok(AgentEntry {
+            pane_id: required_string(info, "pane_id", "agent get")?,
+            revision: required_u64(info, "revision", "agent get")?,
+            state_change_seq: required_u64(info, "state_change_seq", "agent get")?,
+        })
+    }
+    /// Whether Herdr's own process lookup positively answers `pane_not_found`
+    /// for `pane_id` (#2662). A live process, or any other answer, proves nothing.
+    #[must_use]
+    pub fn pane_process_missing(&self, pane_id: &str) -> bool {
+        self.call_with_cancellation(
+            &strings(&["pane", "process-info", "--pane", pane_id]),
+            &format!("pane process-info {pane_id}"),
+            &|| false,
+        )
+        .is_err_and(|error| {
+            herdr_error_code(&error.to_string()).as_deref() == Some("pane_not_found")
+        })
     }
     /// Invoke and validate the corresponding Herdr agent-control operation.
     pub fn report_agent_session(

@@ -1307,6 +1307,61 @@ fn dead_native_retirement_same_boot_missing_pane_refuses_with_remedy() {
         .exists());
 }
 
+fn previous_boot_restored_entry(fixture: &Fixture) -> AgentRecord {
+    // #2662: Herdr restored the pane object after reboot (the census still lists it and
+    // pane get still answers) with no process behind it; only the gone-entry proof carries.
+    let mut record = fixture.manager().load("worker").unwrap();
+    let pane = record.pane_id.clone().unwrap();
+    record.harness_identity.as_mut().unwrap().boot_id =
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned();
+    fixture.manager().save(&record).unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    fixture.client.gone_entries.lock().unwrap().insert(pane);
+    record
+}
+
+#[test]
+fn dead_native_retirement_previous_boot_restored_entry_archives() {
+    let _procs = super::pretend_processes(Vec::new());
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let record = previous_boot_restored_entry(&fixture);
+    let result = fixture
+        .manager()
+        .stop_with_options("worker", native_options(&fixture, &record))
+        .unwrap();
+    assert_eq!(result["retired_dead_native"], true);
+    assert!(!fixture.root.join("registry/agents/worker").exists());
+}
+
+#[test]
+fn dead_native_retirement_same_boot_restored_entry_refuses_with_remedy() {
+    // #2662: a gone entry alone is never proof in the current boot (#1944's rule).
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let mut record = fixture.manager().load("worker").unwrap();
+    let pane = record.pane_id.clone().unwrap();
+    record.harness_identity.as_mut().unwrap().boot_id =
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .to_owned();
+    fixture.manager().save(&record).unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    fixture.client.gone_entries.lock().unwrap().insert(pane);
+    let error = fixture
+        .manager()
+        .stop_with_options("worker", native_options(&fixture, &record))
+        .unwrap_err();
+    assert!(error.to_string().contains("still exists"), "{error}");
+    assert!(error.to_string().contains("remedy"), "{error}");
+    assert!(error.to_string().contains("current boot"), "{error}");
+    assert!(fixture
+        .root
+        .join("registry/agents/worker/agent.json")
+        .exists());
+}
+
 fn previous_boot_missing_pane(fixture: &Fixture) -> AgentRecord {
     let mut record = fixture.manager().load("worker").unwrap();
     let pane = record.pane_id.clone().unwrap();

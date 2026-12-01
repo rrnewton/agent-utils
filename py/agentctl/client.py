@@ -971,6 +971,15 @@ class Pane:
 
 
 @dataclass(frozen=True)
+class AgentEntry:
+    """One recorded Herdr agent entry and its restore counters (#2662)."""
+
+    pane_id: str
+    revision: int
+    state_change_seq: int
+
+
+@dataclass(frozen=True)
 class ProcessInfo:
     """A pane's live foreground-process state, as reported by ``herdr pane process-info``."""
 
@@ -3047,6 +3056,51 @@ class HerdrClient:
             return get_str(info, "pane_id", "agent get")
         except TypeError as exc:
             raise HerdrUnavailable(f"agent get: invalid Herdr response: {exc}") from exc
+
+    def agent_entry(self, name: str) -> AgentEntry:
+        """The recorded Herdr agent entry for ``name``, with restore counters (#2662).
+
+        Unlike :meth:`agent_pane`, the counters are required: a Herdr that
+        does not report them proves nothing here.
+        """
+        result = self._call(["agent", "get", name], f"agent get {name!r}")
+        try:
+            info = as_mapping(result.get("agent"), "agent get")
+            if get_str(info, "name", "agent get") != name:
+                raise HerdrUnavailable(f"agent get: returned a different agent name for {name!r}")
+            return AgentEntry(
+                pane_id=get_str(info, "pane_id", "agent get"),
+                revision=get_int(info, "revision", "agent get"),
+                state_change_seq=get_int(info, "state_change_seq", "agent get"),
+            )
+        except TypeError as exc:
+            raise HerdrUnavailable(f"agent get: invalid Herdr response: {exc}") from exc
+
+    def pane_process_missing(self, pane_id: str) -> bool:
+        """Whether Herdr's process lookup positively answers ``pane_not_found`` (#2662)."""
+        try:
+            self._call(
+                ["pane", "process-info", "--pane", pane_id],
+                f"pane process-info {pane_id}",
+            )
+        except HerdrUnavailable as exc:
+            return herdr_error_code(str(exc)) == "pane_not_found"
+        except Exception:
+            return False
+        return False
+
+    def agent_entry_gone(self, name: str, pane_id: str) -> bool:
+        """Whether Herdr proves the named entry never restored (#2662)."""
+        try:
+            entry = self.agent_entry(name)
+        except Exception:
+            return False
+        return (
+            entry.pane_id == pane_id
+            and entry.revision == 0
+            and entry.state_change_seq == 0
+            and self.pane_process_missing(pane_id)
+        )
 
     def report_agent_session(self, name: str, pane_id: str, kind: str, session_id: str) -> None:
         """Publish an explicitly supplied native session identity on its named pane."""

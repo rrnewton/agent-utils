@@ -103,6 +103,8 @@ class FakeManagedClient:
         self.keys_sent: list[tuple[str, str]] = []
         #: ``/proc/PID/cmdline`` of pinned harness processes, by pid; absent reads fail.
         self.command_lines: dict[int, tuple[str, ...]] = {}
+        #: Panes Herdr restored as entries with no process behind them (#2662).
+        self.gone_entries: set[str] = set()
 
     def workspace_id_for_label(self, label: str) -> str | None:
         if label == "project-agents":
@@ -315,6 +317,9 @@ class FakeManagedClient:
         if self.offline or not matches:
             raise HerdrUnavailable("server unavailable or named agent missing")
         return matches[-1]
+
+    def agent_entry_gone(self, name: str, pane_id: str) -> bool:
+        return pane_id in self.gone_entries
 
     def pane_info(self, pane_id: str) -> AgentPaneInfo:
         self.pane_info_calls += 1

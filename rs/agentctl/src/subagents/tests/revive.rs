@@ -1194,6 +1194,23 @@ fn revive_previous_boot_missing_pane_with_stale_agent_revives() {
 }
 
 #[test]
+fn revive_previous_boot_restored_entry_revives() {
+    // #2662: previous boot + an entry Herdr restored with no process behind it (the pane
+    // stays in the census and pane get still answers) revives like a missing pane does.
+    let (fixture, mut old) = recoverable("claude", false);
+    let pane = old.pane_id.clone().unwrap();
+    old.harness_identity.as_mut().unwrap().boot_id =
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned();
+    fixture.manager().save(&old).unwrap();
+    fixture.client.gone_entries.lock().unwrap().insert(pane);
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true);
+}
+
+#[test]
 fn revive_same_boot_missing_pane_refuses_with_remedy() {
     // #1944: same boot + missing pane is not proof; the refusal names the remedy.
     let (fixture, mut old) = recoverable("claude", false);

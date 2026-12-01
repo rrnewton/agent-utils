@@ -1108,6 +1108,14 @@ pub trait ManagedApi: AgentApi {
     fn adopt_adapter(&self) -> String {
         "herdr-foreign".to_owned()
     }
+    /// Whether Herdr proves the named agent entry never restored (#2662):
+    /// the entry for `name` still names `pane` with revision and
+    /// state-change counters at zero, and the pane's process lookup
+    /// answers `pane_not_found`. Any doubt is `false`. Backends without
+    /// restored entries never prove it.
+    fn agent_entry_gone(&self, _name: &str, _pane: &str) -> crate::error::Result<bool> {
+        Ok(false)
+    }
     /// The workspace this client's own process runs in, when it knows one.
     fn inherited_workspace(&self) -> Option<String> {
         std::env::var("HERDR_WORKSPACE_ID")
@@ -1684,6 +1692,13 @@ pub trait ManagedApi: AgentApi {
 }
 
 impl ManagedApi for HerdrClient {
+    fn agent_entry_gone(&self, name: &str, pane: &str) -> crate::error::Result<bool> {
+        let entry = HerdrClient::agent_entry(self, name)?;
+        Ok(entry.pane_id == pane
+            && entry.revision == 0
+            && entry.state_change_seq == 0
+            && HerdrClient::pane_process_missing(self, pane))
+    }
     fn pretrust_muse_hooks(
         &self,
         environment: &[String],
@@ -18096,14 +18111,28 @@ its drain would also type, so it was not queued",
             .is_ok_and(|panes| !panes.iter().any(|item| item.pane_id == pane))
     }
 
-    /// Census absence plus Herdr's own positive pane_not_found for the pane.
+    /// Herdr restored the recorded entry with no process behind it (#2662):
+    /// the entry still names the recorded pane at zero restore counters, and
+    /// the pane process lookup answers pane_not_found. The pane stays in the
+    /// census and pane get still answers, so neither classic leg can see it.
+    fn recorded_pane_gone_entry(&self, record: &AgentRecord) -> bool {
+        record.pane_id.as_deref().is_some_and(|pane| {
+            self.client
+                .agent_entry_gone(&record.name, pane)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Census absence plus Herdr's own positive pane_not_found for the pane,
+    /// or a restored entry proved gone (#2662).
     fn recorded_pane_proven_missing(&self, record: &AgentRecord) -> bool {
-        self.recorded_pane_missing(record)
+        let census_missing = self.recorded_pane_missing(record)
             && record.pane_id.as_deref().is_some_and(|pane| {
                 self.client
                     .pane_info(pane)
                     .is_err_and(|error| missing_target(&error).is_some())
-            })
+            });
+        census_missing || self.recorded_pane_gone_entry(record)
     }
 
     /// A native agent is gone only when Herdr's own lookup says so. Any other
@@ -18134,10 +18163,15 @@ its drain would also type, so it was not queued",
             {
                 Ok(())
             }
-            Ok(_) if self.recorded_pane_missing(record) => Err(fail(format!(
-                "the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then retry `agentctl stop {} --retire-dead-native --expected-token {} --expected-record-sha256 <sha256-of-agent.json>`, or revive it with `agentctl revive {}` once its process is gone",
-                record.name, record.token, record.name
-            ))),
+            Ok(_)
+                if self.recorded_pane_missing(record)
+                    || self.recorded_pane_gone_entry(record) =>
+            {
+                Err(fail(format!(
+                    "the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then retry `agentctl stop {} --retire-dead-native --expected-token {} --expected-record-sha256 <sha256-of-agent.json>`, or revive it with `agentctl revive {}` once its process is gone",
+                    record.name, record.token, record.name
+                )))
+            }
             Ok(_) => Err(fail("the recorded Herdr agent still exists")),
             Err(error)
                 if crate::client::herdr_error_code(&error.to_string()).as_deref()
@@ -19152,6 +19186,7 @@ pub(crate) mod tests {
                     fail_rename_tab: AtomicBool::new(false),
                     agent_get_missing: AtomicBool::new(false),
                     herdr_closed: Mutex::new(BTreeSet::new()),
+                    gone_entries: Mutex::new(BTreeSet::new()),
                     print_after: Mutex::new(None),
                     reveal_scrollback: Mutex::new(None),
                     printing: Mutex::new(Vec::new()),
@@ -19726,6 +19761,9 @@ pub(crate) mod tests {
         agent_get_missing: AtomicBool,
         /// Workspaces and panes Herdr has closed: lookups fail with its not-found codes.
         pub(crate) herdr_closed: Mutex<BTreeSet<String>>,
+        /// Panes Herdr restored as entries with no process behind them (#2662):
+        /// still in the census, proved gone by `agent_entry_gone`.
+        pub(crate) gone_entries: Mutex<BTreeSet<String>>,
         /// How long after its submission a prompt shows in the pane's scrollback, as a harness
         /// that is still starting prints it; `None` shows it at once, `Duration::MAX` never.
         pub(crate) print_after: Mutex<Option<Duration>>,
@@ -20312,6 +20350,9 @@ pub(crate) mod tests {
         }
     }
     impl ManagedApi for Fake {
+        fn agent_entry_gone(&self, _name: &str, pane: &str) -> AdapterResult<bool> {
+            Ok(self.gone_entries.lock().unwrap().contains(pane))
+        }
         fn pretrust_muse_hooks(
             &self,
             environment: &[String],

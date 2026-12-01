@@ -3135,16 +3135,26 @@ class ManagedAgents:
         except Exception:
             return False
 
-    def _recorded_pane_proven_missing(self, record: AgentRecord) -> bool:
-        if not self._recorded_pane_missing(record):
+    def _recorded_pane_gone_entry(self, record: AgentRecord) -> bool:
+        """Herdr restored the recorded entry with no process behind it (#2662)."""
+        if not record.pane_id:
             return False
         try:
-            self.client.pane_info(record.pane_id)  # type: ignore[arg-type]
-        except HerdrUnavailable as exc:
-            return _missing_target(exc) in ("pane-missing", "workspace-missing", "tab-missing")
+            return bool(self.client.agent_entry_gone(record.name, record.pane_id))
         except Exception:
             return False
-        return False
+
+    def _recorded_pane_proven_missing(self, record: AgentRecord) -> bool:
+        census_missing = False
+        if self._recorded_pane_missing(record):
+            try:
+                self.client.pane_info(record.pane_id)  # type: ignore[arg-type]
+            except HerdrUnavailable as exc:
+                census_missing = _missing_target(exc) in (
+                    "pane-missing", "workspace-missing", "tab-missing")
+            except Exception:
+                census_missing = False
+        return census_missing or self._recorded_pane_gone_entry(record)
 
     def _boot_override(self, record: AgentRecord) -> tuple[str, str | None]:
         """Previous-boot override (#1944 F1): (applies|not|refuse, message)."""
@@ -3286,7 +3296,7 @@ class ManagedAgents:
             if herdr_error_code(str(exc)) == "agent_not_found":
                 return
             raise AgentDeliveryError(f"cannot prove the recorded Herdr agent is gone: {exc}") from exc
-        if self._recorded_pane_missing(record):
+        if self._recorded_pane_missing(record) or self._recorded_pane_gone_entry(record):
             raise AgentDeliveryError(
                 f"the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then retry `agentctl stop {record.name} --retire-dead-native --expected-token {record.token} --expected-record-sha256 <sha256-of-agent.json>`, or revive it with `agentctl revive {record.name}` once its process is gone"
             )
