@@ -750,6 +750,13 @@ fn a_slash_command_waits_for_a_boundary_even_when_aged() {
         "urgent three",
         json!({"priority": "urgent", "deliver": "now"}),
     );
+    // An owner line is never held, so it can end the turn the held
+    // urgents cannot: the boundary the slash command waits for arrives.
+    fixture.enqueue(
+        "end1",
+        "owner ender",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now"}),
+    );
     fixture.wait("compact started at a boundary", || {
         fixture.has_event("input.started", |data| {
             data["queue_id"] == "compact1" && data["mid_turn"] == false
@@ -830,12 +837,13 @@ fn an_aged_normal_that_starts_discharges_the_fairness_debt() {
 
 #[test]
 fn an_owner_urgent_goes_before_the_aged_normal() {
-    // #2590 SHOULD4: while an owner urgent item is pending, the aged
-    // normal does not take the harness first.
+    // #2590 SHOULD4: fairness is already due (the urgent starter's
+    // boundary counted urgent-only while the normal waited) BEFORE the
+    // owner item arrives in the next turn; while it is pending, the aged
+    // normal must not take the harness first. Removing the owner check
+    // makes the aged normal queue first in that same scan and fails here.
     let fixture = Fixture::new("owner-first", "defermid");
     let handle = fixture.start();
-    // An urgent starter: its boundary already counts as urgent-only while
-    // the normal waits, so the aged path is due one turn sooner.
     fixture.enqueue(
         "start1",
         "SLOW start",
@@ -846,11 +854,6 @@ fn an_owner_urgent_goes_before_the_aged_normal() {
     });
     fixture.enqueue("n1", "normal one", json!({}));
     fixture.enqueue(
-        "own1",
-        "owner urgent",
-        json!({"from": "owner", "priority": "urgent", "deliver": "now"}),
-    );
-    fixture.enqueue(
         "u1",
         "SLOW urgent one",
         json!({"priority": "urgent", "deliver": "now"}),
@@ -858,6 +861,16 @@ fn an_owner_urgent_goes_before_the_aged_normal() {
     fixture.wait("u1 started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "u1")
     });
+    fixture.enqueue(
+        "own1",
+        "owner urgent",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now"}),
+    );
+    fixture.enqueue(
+        "u2",
+        "SLOW urgent two",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
     fixture.wait("both queued", || {
         fixture.has_event("input.queued", |data| data["queue_id"] == "own1")
             && fixture.has_event("input.queued", |data| data["queue_id"] == "n1")
@@ -871,6 +884,116 @@ fn an_owner_urgent_goes_before_the_aged_normal() {
             .seq
     };
     assert!(queued_seq("own1") < queued_seq("n1"));
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_owner_console_line_goes_before_the_aged_normal() {
+    // #2590: a console line (from "console:<user>", urgent+now, no chat
+    // id or human@ header) is an owner item for the fairness check:
+    // fairness is already due when it arrives, and it goes first.
+    let fixture = Fixture::new("console-first", "defermid");
+    let handle = fixture.start();
+    fixture.enqueue(
+        "start1",
+        "SLOW start",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    fixture.enqueue("n1", "normal one", json!({}));
+    fixture.enqueue(
+        "u1",
+        "SLOW urgent one",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    });
+    let answer = control::request(
+        &control::socket_path(&fixture.agent_directory),
+        &json!({"op": "console.input", "text": "owner check-in", "user": "alice", "tty": "/dev/pts/7"}),
+        Duration::from_secs(20),
+    )
+    .unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    let console_id = answer["queue_id"].as_str().unwrap().to_owned();
+    fixture.enqueue(
+        "u2",
+        "SLOW urgent two",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("both queued", || {
+        fixture.has_event("input.queued", |data| data["queue_id"] == console_id)
+            && fixture.has_event("input.queued", |data| data["queue_id"] == "n1")
+    });
+    let events = fixture.events();
+    let queued_seq = |id: &str| {
+        events
+            .iter()
+            .find(|event| event.kind == "input.queued" && event.data["queue_id"] == id)
+            .unwrap()
+            .seq
+    };
+    assert!(queued_seq(&console_id) < queued_seq("n1"));
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_special_head_item_holds_non_owner_urgents_until_a_boundary() {
+    // #2590: when fairness is due and the oldest normal is a slash
+    // command, non-owner urgents are held mid-turn so the command and
+    // everything behind it reach a real boundary instead of starving.
+    let fixture = Fixture::new("special-hold", "manystream");
+    let handle = fixture.start();
+    fixture.enqueue("start1", "SLOW start", json!({}));
+    fixture.wait("starter started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "start1")
+    });
+    fixture.enqueue("compact1", "/compact", json!({}));
+    fixture.enqueue("n2", "normal behind", json!({}));
+    for id in ["u1", "u2", "u3"] {
+        fixture.enqueue(
+            id,
+            "urgent",
+            json!({"priority": "urgent", "deliver": "now"}),
+        );
+        fixture.wait("urgent started mid-turn", || {
+            fixture.has_event("input.started", |data| {
+                data["queue_id"] == id && data["mid_turn"] == true
+            })
+        });
+    }
+    fixture.enqueue(
+        "u4",
+        "urgent four",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.enqueue(
+        "end1",
+        "ENDTURN owner line",
+        json!({"from": "owner", "priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("compact started at a boundary", || {
+        fixture.has_event("input.started", |data| {
+            data["queue_id"] == "compact1" && data["mid_turn"] == false
+        })
+    });
+    let events = fixture.events();
+    let started_seq = |id: &str| {
+        events
+            .iter()
+            .find(|event| event.kind == "input.started" && event.data["queue_id"] == id)
+            .map(|event| event.seq)
+    };
+    let _ = started_seq;
+    assert!(
+        !fixture.has_event("input.started", |data| {
+            data["queue_id"] == "u4" && data["mid_turn"] == true
+        }),
+        "u4 must not start mid-turn while the special item is held"
+    );
     fixture.stop(handle);
 }
 
@@ -890,6 +1013,23 @@ fn a_now_normal_does_not_overtake_an_older_normal() {
         "u1",
         "urgent one",
         json!({"priority": "urgent", "deliver": "now"}),
+    );
+    // Force a full busy scan in the next turn (u2's delivery proves one
+    // ran with b1 pending): on the old logic b1 is written in that scan.
+    fixture.wait("u1 started", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "u1")
+    });
+    fixture.enqueue(
+        "u2",
+        "urgent two",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("u2 queued in the next turn", || {
+        fixture.has_event("input.queued", |data| data["queue_id"] == "u2")
+    });
+    assert!(
+        !fixture.has_event("input.queued", |data| data["queue_id"] == "b1"),
+        "b1 was written mid-turn ahead of the older a1"
     );
     fixture.wait("b1 started at a boundary", || {
         fixture.has_event("input.started", |data| {

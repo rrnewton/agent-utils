@@ -218,9 +218,11 @@ fn priority_name(priority: Priority) -> &'static str {
 /// Whether a queue item came from the owner (#1479, keeping #698's intent):
 /// owner items go first in a turn-boundary batch and keep their own heading.
 fn is_owner_item(path: &Path, document: &Map<String, Value>) -> bool {
+    let from = document.get("from").and_then(Value::as_str).unwrap_or("");
     queue::message_id_from_path(path)
         .is_ok_and(|identifier| crate::agent::owner_prompt(&identifier, document))
-        || document.get("from").and_then(Value::as_str) == Some("owner")
+        || from == "owner"
+        || from.starts_with("console:")
 }
 
 /// Whether an item may join a combined turn-boundary prompt (#1479). A
@@ -1074,22 +1076,47 @@ impl Wrapper {
                     }
                 }
             }
-            // Mid-turn only `now` items go, one at a time, as before; a
-            // `now` item never overtakes an older unexpired item of its
-            // own priority.
-            for (index, (path, document)) in pending.iter().enumerate() {
+            // When fairness is due but the head normal item is special
+            // (a slash command or handoff that must wait for a boundary),
+            // non-owner urgents are held too: letting them keep starting
+            // mid-turn would starve everything behind the special item
+            // exactly as before. Owner items still go at once.
+            let head_special = fairness_due
+                && pending
+                    .iter()
+                    .find(|(_, document)| priority_of(document) == Priority::Normal)
+                    .is_some_and(|(_, document)| !is_batchable(document));
+            // Mid-turn only `now` items go, one at a time; owner items
+            // first, and a `now` item never overtakes an older unexpired
+            // item of its own priority that is still waiting.
+            let mut order: Vec<usize> = (0..pending.len()).collect();
+            order.sort_by_key(|index| !is_owner_item(&pending[*index].0, &pending[*index].1));
+            let mut cleared: Vec<usize> = Vec::new();
+            for index in order {
+                let (path, document) = &pending[index];
                 if !delivers_now(document) {
                     continue;
                 }
-                let overtakes_older_peer = pending[..index].iter().any(|(_, older)| {
-                    priority_of(older) == priority_of(document)
-                        && !matches!(older.get("not_after").and_then(Value::as_u64),
-                                     Some(deadline) if deadline <= queue::now_millis())
-                });
+                if head_special && !is_owner_item(path, document) {
+                    continue;
+                }
+                let owner = is_owner_item(path, document);
+                let overtakes_older_peer = !owner
+                    && pending[..index]
+                        .iter()
+                        .enumerate()
+                        .any(|(older_index, (_, older))| {
+                            !cleared.contains(&older_index)
+                                && priority_of(older) == priority_of(document)
+                                && !matches!(older.get("not_after").and_then(Value::as_u64),
+                                             Some(deadline) if deadline <= queue::now_millis())
+                        });
                 if overtakes_older_peer {
                     continue;
                 }
-                if self.deliver(path, document.clone())? {
+                let delivered = self.deliver(path, document.clone())?;
+                cleared.push(index);
+                if delivered {
                     return Ok(());
                 }
             }
