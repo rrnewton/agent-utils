@@ -2280,15 +2280,14 @@ test("`#193 compose-draft-loss`: a send that may already be in the channel offer
   assert.deepEqual(posted(keyed).map((body) => body.idempotency_key), [key, key], "the second attempt went under another key");
   assert.equal(outgoingRows(keyed).length, 0);
 
-  // Where no provider promises one post per key, the same: the row says to check the channel, and
-  // Edit would hide that warning in a box that knows nothing of it.
+  // Where no provider promises one post per key, the same while it waits to go again: no Edit,
+  // which would drop the key its next attempt must carry.
   const page = newPage();
   await signIn(page);
   await showDiscord(page, []);
   const unconfirmed = await failedSend(page, "this may be there too", 502);
-  assert.equal(unconfirmed.getAttribute("data-send-state"), "unconfirmed");
-  assert.match(unconfirmed.text(), /Check history before retrying/);
-  assert.deepEqual(outgoingActions(unconfirmed), ["Retry", "Dismiss"]);
+  assert.equal(unconfirmed.getAttribute("data-send-state"), "retrying");
+  assert.deepEqual(outgoingActions(unconfirmed), ["Retry now", "Dismiss"]);
 
   // Refused on its Retry, it is no less possibly in the channel from its first attempt: still no
   // Edit, and none after a reload.
@@ -2790,7 +2789,7 @@ test("a send timeout stops spinning and a late acknowledgement cannot silently r
   await page.settle();
   assert.equal(outgoingRows(page)[0].getAttribute("data-send-state"), "unconfirmed");
   assert.equal(outgoingSpinner(outgoingRows(page)[0]), undefined);
-  assert.match(outgoingRows(page)[0].text(), /timed out/i);
+  assert.match(outgoingRows(page)[0].text(), /May have posted\. Check the thread, then Retry or Discard\./);
   finish(json(200, { posted: message({ id: "9201", content: "mobile connection stalled" }) }));
   await page.settle();
   assert.equal(page.repliesPosted.length, 1);
@@ -3078,12 +3077,12 @@ test("...not once it has failed, and still while it is waiting to go again on it
   // Its answer lost, and nothing sending it again: a reply only once a read brings it.
   const lost = newPage();
   await signIn(lost);
-  lost.replyResponse = errorResponse(502, "discord_error", "nope");
+  lost.replyResponse = async () => ({ ok: false, status: 504, text: async () => "<html>Gateway Timeout</html>" });
   await openReplyOn(lost, conversation(), 2);
   lost.el("reply-text").value = "on it";
   await lost.el("reply-send").click();
   await lost.settle();
-  assert.match(outgoingRows(lost)[0].text(), /Delivery unconfirmed/);
+  assert.match(outgoingRows(lost)[0].text(), /May have posted\. Check the thread, then Retry or Discard\./);
   assert.equal(replyLabel(rowWithId(lost, "1000000000000000003")), "Reply", "a send nobody knows arrived was counted");
 
   const retrying = newPage();
@@ -5121,7 +5120,7 @@ test("`#277 reply-in-column` with `#467 inline-send-in-place`: a reply sent from
     ["left", () => rowWithId(page, "200"), left, "jump-newest", "jump-newest-label", errorResponse(422, "chat_error", "Google Chat returned HTTP 400"),
       { status: /^Your reply was not sent\. Retry is under the message it answers\.$/ }, "pane-discord"],
     ["right", () => sideRow(page, "202"), right, "side-jump-newest", "side-jump-newest-label", errorResponse(502, "chat_error", "Google Chat returned HTTP 502"),
-      { status: /^Your reply may not have been posted\. Check it under the message it answers\.$/ }, "side-pane"],
+      { status: /^Your reply is not sent yet\. The page tries again in a moment\.$/ }, "side-pane"],
   ]) {
     area.scrollTop = 0;
     await area.dispatch("scroll");

@@ -144,6 +144,8 @@ export interface OutboxDispatchDependencies {
   renderOutgoing(): void;
   renderRows(): void;
   placeReplyTarget(entry: DispatchEntry): Promise<string | null>;
+  /** The thread the page already holds for `entry`'s parent, null for the main channel, undefined where unknown (`#2614`). */
+  parentThreadOf?(entry: DispatchEntry): string | null | undefined;
   postsOnce(channel: string): boolean;
   serviceOf(channel: string): string;
   readableFailure(error: DispatchFailure, service: string): string;
@@ -402,9 +404,22 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       if (other.channel !== entry.channel || other.state === "sent" || !other.remaining) continue;
       if (needsPlacing(other)) {
         // `#2614 vibe-talk-send-auto-retry`. An unplaced reply once held its whole channel. It now
-        // holds only sends answering the same parent, which may share its thread; every other
-        // thread and channel goes at once, so a stuck placing never queues the rest.
-        if (earlier && sameReplyParent(entry, other)) return other;
+        // holds only what may share its destination: sends answering the same parent, sends bound
+        // for the thread its parent is already held in (the main channel where that is none), and
+        // a reply being placed while this one places (one read places both). Every other thread
+        // and channel goes at once, so a stuck placing never queues the rest.
+        if (!earlier) continue;
+        if (sameReplyParent(entry, other)) return other;
+        if (lanes === null && other.state === "sending") return other;
+        if (lanes !== null && attempting(other.id)) return other;
+        if (lanes !== null && deps.parentThreadOf) {
+          const parentThread = deps.parentThreadOf(other);
+          if (parentThread !== undefined && parentThread === (entry.threadId || null)) return other;
+          // Unknown, and its placing already failed: where it goes is still anybody's guess,
+          // so what follows in its channel waits for the reader or its next try, as at a reload
+          // whose held messages are not read yet.
+          if (parentThread === undefined && other.state === "failed") return other;
+        }
         continue;
       }
       if (lanes === null) {

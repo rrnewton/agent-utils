@@ -8448,6 +8448,11 @@ const outboxDispatch = createOutboxDispatch({
   originView: () => selection().view, persist: () => persistOutgoingMessages(),
   renderOutgoing: () => renderOutgoingEverywhere(), renderRows: () => eachColumn(renderChannelRows),
   placeReplyTarget: timelineView.placeReplyTarget,
+  parentThreadOf: (entry) => {
+    if (!entry.replyTo) return undefined;
+    const held = heldMessage(entry.replyTo);
+    return held ? threadOf(held) : undefined;
+  },
   // Per channel, by its own provider where several are described (`#195 send-resilience`): one
   // owner in web/src/core/channels/providerfacts.ts (`channelPostsOnce`, `#624 voice-page-modularity`).
   postsOnce: (channel) => channelPostsOnce(channel, providerOfChannel, channelDirectory.providers().size, channelDirectory.capabilities()),
