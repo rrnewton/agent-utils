@@ -41,32 +41,46 @@ pub fn handle_verb(
             let team = payload["team"].as_str().unwrap_or_default();
             let id = payload["id"].as_str().unwrap_or_default();
             let not_after = payload["not_after"].as_str().unwrap_or_default();
-            // A peer may fence only IDs in a namespace it speaks for
-            // (#2566 review): a sender this team's declaration accepts,
-            // the team itself or its service form. The map is the
-            // receiving declaration's own accepts list — never the
-            // payload's say-so — so one sender cannot bar another's.
-            let declarations = load_declarations(state).unwrap_or_default();
-            let accepted: Vec<String> = declarations
-                .iter()
-                .find(|(name, _, _)| name == team)
-                .map(|(_, _, declaration)| {
-                    declaration
-                        .accepts_from
-                        .iter()
-                        .map(|rule| rule.sender.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            // The authenticated peer speaks for a namespace only when
-            // this team's declaration accepts that sender; the team's
-            // own namespace belongs to this host, so a remote peer
-            // (peer != this_host) never speaks for it (#2566 review).
+            // A fence from authenticated host H may name only
+            // namespaces routed to H in the teams data (#2566 review,
+            // option A): the namespace's team entries name their hosts,
+            // and a service namespace names hosts registering it. The
+            // local peer (this host) may fence its own declared teams.
+            // No topology host for a namespace refuses the fence; the
+            // local CLI fence is unchanged. This relies on the teams
+            // file being correct: a topology edit is now a
+            // security-relevant change (noted in #2566).
+            let teams_path = std::env::var("AGENT_TEAMS_FILE")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| crate::proof::config_dir().join("teams.json"));
+            let teams_file = crate::model::load_teams(&teams_path).ok();
+            let hosts_for = |ns: &str| -> Vec<String> {
+                let Some(file) = &teams_file else {
+                    return Vec::new();
+                };
+                let mut hosts = Vec::new();
+                if let Some(service) = ns.strip_prefix("svc.") {
+                    for (host, record) in &file.hosts {
+                        if record.services.contains_key(service) {
+                            hosts.push(host.clone());
+                        }
+                    }
+                }
+                if let Some(record) = file.teams.get(ns) {
+                    for entry in &record.entries {
+                        hosts.push(entry.host.clone());
+                    }
+                }
+                hosts
+            };
             let speaks_for = |ns: &str| {
-                (peer == this_host && (ns == team || ns == format!("svc.{team}")))
-                    || accepted.iter().any(|sender| {
-                        crate::envelope::sender_namespace(sender) == ns || sender == ns
-                    })
+                hosts_for(ns).iter().any(|host| host == peer)
+                    || (peer == this_host
+                        && load_declarations(state).is_ok_and(|decls| {
+                            decls
+                                .iter()
+                                .any(|(name, _, _)| name == ns || ns == format!("svc.{name}"))
+                        }))
             };
             let claimed = id
                 .strip_prefix("tm-")

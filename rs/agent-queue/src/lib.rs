@@ -136,6 +136,7 @@
 pub mod error;
 pub mod fsio;
 pub mod identity;
+pub mod pane;
 pub mod queue;
 pub mod registry;
 pub mod schema;

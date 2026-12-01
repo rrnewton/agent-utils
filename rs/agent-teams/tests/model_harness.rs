@@ -2371,3 +2371,51 @@ fn serve_fence_requires_the_peers_namespace() {
     assert_eq!(allowed["outcome"], "fenced", "{allowed}");
     let _ = std::fs::remove_dir_all(&state);
 }
+
+#[test]
+fn serve_fence_follows_the_topology_host_map() {
+    // #2566 MUST2 (option A): a fence from host H may name only
+    // namespaces routed to H in the teams data; no topology host
+    // refuses; a remote host fences its own routed namespace.
+    let _env_guard = FAKE_BIN_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let state = temp_state("serve-fence-topology");
+    declaration_for(&state, "tools", "sim");
+    let teams_file = state.join("teams.json");
+    std::fs::write(
+        &teams_file,
+        r#"{"schema": "agent-teams-teams/v1", "hosts": {"host-a": {"routes": ["local"]}, "host-b": {"routes": ["ssh"]}}, "teams": {"sim": {"entries": [{"host": "host-b", "contacts": [{"kind": "host"}]}]}, "tools": {"entries": [{"host": "host-a", "contacts": [{"kind": "host"}]}]}}}"#,
+    )
+    .expect("teams fixture");
+    unsafe { std::env::set_var("AGENT_TEAMS_FILE", &teams_file) };
+    let fence = |peer: &str, id: &str| {
+        handle_verb(
+            &state,
+            "host-a",
+            peer,
+            "fence",
+            &json!({"team": "tools", "id": id, "not_after": "2999-01-01T00:00:00Z"}),
+        )
+    };
+    // A remote host fences its own routed namespace: allowed.
+    assert_eq!(
+        fence("host-b", "tm-sim-0123456789abcdef")["outcome"],
+        "fenced",
+        "remote host fences its own routed namespace"
+    );
+    // A peer with no topology entry for the namespace: refused.
+    assert_eq!(
+        fence("host-c", "tm-sim-fedcba9876543210")["outcome"],
+        "error",
+        "no topology host refuses"
+    );
+    // Sender B cannot bar a different accepted sender's predictable ID:
+    // sim is the only sender routed to host-b; other belongs to nobody there.
+    assert_eq!(
+        fence("host-b", "tm-other-0123456789abcdef")["outcome"],
+        "error"
+    );
+    unsafe { std::env::remove_var("AGENT_TEAMS_FILE") };
+    let _ = std::fs::remove_dir_all(&state);
+}

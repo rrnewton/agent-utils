@@ -913,7 +913,16 @@ fn deliver_rest(
     // The reply line and the queue key name the ID this host recorded
     // (#2566 review): a raw peer ID is refused by queue validation.
     let delivered = crate::envelope::delivered_id(&rest);
-    let key = format!("{delivered}-rest-{}", late.first().copied().unwrap_or(0));
+    // Key from the whole late set (#2566 review): two different sets
+    // never share a queue key, so one can never swallow the other.
+    let set_hash = sha256_hex(
+        late.iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+            .as_bytes(),
+    );
+    let key = format!("{delivered}-rest-{}", &set_hash[..12]);
     rest["id"] = json!(delivered);
     strip_chunk_fields(&mut rest);
     let team_dir = state.join("teams.d").join(&declaration.team);
@@ -930,9 +939,12 @@ fn deliver_rest(
         Some(&head),
         None,
     );
+    // A content hash of the rendered text, so the queue's duplicate
+    // check can tell this notice from a different set's (#2566 review).
     let notice = json!({
         "id": key, "not_after": format_rfc3339_ms(now_unix_ms() + 86_400_000),
         "topic": "late-body-parts",
+        "body_sha256": sha256_hex(rendered.text.as_bytes()),
     });
     let outcome = crate::deliver::handover_sanitized(
         deliverer.as_ref(),
@@ -945,6 +957,18 @@ fn deliver_rest(
         state,
         &json!({ "event": "relay-in", "outcome": "parts-rest-delivered", "id": id, "late": late, "handover": format!("{outcome:?}") }),
     );
+    if matches!(outcome, crate::deliver::Handover::PossiblySubmitted(_)) {
+        // Possibly delivered (#2566 review): never retried blind and
+        // never marked delivered. The assembly keeps its texts; a
+        // human reconciles, as with a ledger possibly_submitted.
+        return Ok(result(
+            "possibly-delivered",
+            format!(
+                "late parts {} of {parts} of {id} may have been delivered ({outcome:?}); not marked, not retried — reconfirm before acting",
+                ranges(late)
+            ),
+        ));
+    }
     if !matches!(outcome, crate::deliver::Handover::Accepted) {
         // Not marked: the assembly keeps its parts for the next retry.
         return Ok(result(

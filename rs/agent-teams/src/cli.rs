@@ -2186,9 +2186,9 @@ fn cmd_body(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     // refuse without --out or an explicit --raw.
     {
         use std::io::IsTerminal as _;
-        let has_controls = body
-            .chars()
-            .any(|c| c.is_control() && c != '\n' && c != '\t');
+        let has_controls = body.chars().any(|c| {
+            (c.is_control() && c != '\n' && c != '\t') || crate::envelope::is_default_ignorable(c)
+        });
         if has_controls && !raw && std::io::stdout().is_terminal() {
             return Err(err(
                 "refused",
@@ -2665,7 +2665,7 @@ fn cmd_hook(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                 if !text
                     .lines()
                     .next()
-                    .is_some_and(|first| first.contains("late: its not_after"))
+                    .is_some_and(|first| first.contains("· warning: late:"))
                 {
                     text = crate::envelope::add_header_warning(&text, &late);
                 }
@@ -2956,13 +2956,14 @@ fn cmd_relay_quarantine(globals: &Globals, args: &[String]) -> Result<i32, DataE
                 println!("quarantine is empty");
             }
             for post in &posts {
+                // Stored peer fields: escaped, never raw (#2566 review).
                 println!(
                     "{} from {} on {} ({}): {}",
-                    post["id"].as_str().unwrap_or("?"),
-                    post["peer_sender"].as_str().unwrap_or("?"),
-                    post["route"].as_str().unwrap_or("?"),
-                    post["quarantined_at"].as_str().unwrap_or("?"),
-                    post["reason"].as_str().unwrap_or("?"),
+                    crate::envelope::escape_field(post["id"].as_str().unwrap_or("?")),
+                    crate::envelope::escape_field(post["peer_sender"].as_str().unwrap_or("?")),
+                    crate::envelope::escape_field(post["route"].as_str().unwrap_or("?")),
+                    crate::envelope::escape_field(post["quarantined_at"].as_str().unwrap_or("?")),
+                    crate::envelope::escape_field(post["reason"].as_str().unwrap_or("?")),
                 );
             }
             Ok(0)

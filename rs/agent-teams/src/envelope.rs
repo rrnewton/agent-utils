@@ -98,63 +98,11 @@ pub fn delivered_id(envelope: &Value) -> String {
     }
 }
 
-/// Whether `c` is a Unicode Default_Ignorable_Code_Point (DerivedCore
-/// Properties, Unicode 16.0): the Cf set plus variation selectors,
-/// combining marks and fillers that render invisibly. This, not Cf
-/// alone, is what must never ride invisibly into a pane (#2566 review).
-pub fn is_default_ignorable(c: char) -> bool {
-    matches!(u32::from(c),
-        0x00ad | 0x034f | 0x061c | 0x115f..=0x1160 | 0x17b4..=0x17b5 | 0x180b..=0x180f
-        | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f
-        | 0x3164 | 0xfe00..=0xfe0f | 0xfeff | 0xffa0
-        | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a
-        | 0xe0000..=0xe0fff)
-        || is_format_char(c)
-}
-
-/// Whether `c` is an invisible format character (Unicode Cf plus the
-/// usual invisible separators and tag characters) that must not hide
-/// a header or ride invisibly into a pane (#2566 review).
-pub fn is_format_char(c: char) -> bool {
-    // The assigned Cf set (Unicode 16.0) plus the tag characters and
-    // interlinear anchors: every invisible format code point, by range,
-    // not a hand-picked few (#2566 review).
-    matches!(u32::from(c),
-        0x00ad | 0x034f | 0x061c | 0x180e
-        | 0x0600..=0x0605 | 0x06dd | 0x070f | 0x0890..=0x0891 | 0x08e2
-        | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 | 0x2066..=0x206f
-        | 0xfeff | 0xfff0..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f
-        | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a
-        | 0xe0000..=0xe007f)
-}
-
-/// Escape one peer-supplied field for display in a prompt (#2566
-/// review): CR, LF, TAB, Unicode line separators, zero-width/format
-/// characters and other controls become visible escapes, and the
-/// header brackets and separator become parentheses/spaces, so the
-/// field can never form or break a header line. Identity on ordinary
-/// team, host and ID strings.
-pub fn escape_field(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '[' => out.push('('),
-            ']' => out.push(')'),
-            '·' => out.push(' '),
-            '\u{0085}' | '\u{2028}' | '\u{2029}' => {
-                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
-            }
-            c if c.is_control() || is_default_ignorable(c) => {
-                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
+pub use agent_queue::pane::escape_field;
+pub use agent_queue::pane::is_default_ignorable;
+/// The sanitizer lives in one place (#2566 review): `agent_queue::pane`.
+/// These re-exports keep agent-teams' call sites and tests on it.
+pub use agent_queue::pane::is_format_char;
 
 /// Build an envelope value (`agent-teams-message/v1`).
 #[allow(clippy::too_many_arguments)]
@@ -328,12 +276,7 @@ pub fn render_with_headers(
 /// whitespace and zero-width/format characters do not hide a header
 /// (#2566 review): both are stripped for the test.
 pub fn body_line_needs_escape(line: &str) -> bool {
-    // Blank filler characters render as whitespace in a pane, so they
-    // count as whitespace for hiding a header (#2566 review).
-    let trimmed = line.trim_start_matches(|c: char| {
-        c.is_whitespace() || is_default_ignorable(c) || c == '\u{2800}'
-    });
-    trimmed.starts_with('[') || trimmed.starts_with("```reply") || trimmed.starts_with(":::reply")
+    agent_queue::pane::line_needs_escape(line)
 }
 
 /// What escaping a body for display changed (#2566 review): header-like
@@ -423,62 +366,17 @@ pub struct RenderedText {
     pub header_lines: usize,
 }
 
-/// The delivery sink (#2566 review, round 5): the last function every
-/// text passes through before a deliverer types it into a pane. Every
-/// control except `\n` and `\t`, and every Default_Ignorable code
-/// point, becomes a visible `\u{..}`; any remaining line that, after
-/// stripping whitespace and ignorables, starts with `[` is indented
-/// unless it is one of the renderers' own header lines above. A path
-/// that missed an escape at source is made harmless here; the stored
-/// body is never touched (`agent-teams body` returns it byte-exact).
-pub fn sanitize_pane_text(text: &str) -> String {
-    sanitize_pane_text_with_headers(text, 0)
-}
+/// The delivery sink lives in one place (#2566 review):
+/// `agent_queue::pane`, shared with agentctl. These keep agent-teams'
+/// call sites on it.
+pub use agent_queue::pane::sanitize_pane_text;
+pub use agent_queue::pane::sanitize_pane_text_with_headers;
 
 /// Controls-only sanitize for text already composed (and indented) by
 /// a renderer — for example hook items queued before the sink existed,
-/// sanitized again at print time (#2566 review). Header-like lines are
-/// left as composed; controls and ignorables still become escapes.
+/// sanitized again at print time (#2566 review).
 pub fn sanitize_controls(text: &str) -> String {
     sanitize_pane_text_with_headers(text, usize::MAX)
-}
-
-/// [`sanitize_pane_text`] for a renderer-composed delivery: the first
-/// `header_lines` lines are renderer-built (tagged at composition, see
-/// [`RenderedText`]) and are only control-escaped, never indented;
-/// every later header-like line is indented, even one byte-identical
-/// to a real header.
-pub fn sanitize_pane_text_with_headers(text: &str, header_lines: usize) -> String {
-    let mut out = String::with_capacity(text.len());
-    for (index, line) in text.split('\n').enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        // Already indented lines (the renderers indent by two) are safe;
-        // only a column-0 header-like line beyond the tagged headers is.
-        // The one trailer the renderers append after a body is exempt by
-        // its exact command shape; a body cannot produce it unindented
-        // past escape_body_lines, so the exemption forges nothing.
-        let needs_indent = index >= header_lines
-            && !line.starts_with([' ', '\t'])
-            && body_line_needs_escape(line)
-            && !line.starts_with("[reply: agent-teams reply ");
-        if needs_indent {
-            out.push_str("  ");
-        }
-        for c in line.chars() {
-            if c != '\t'
-                && (c.is_control()
-                    || is_default_ignorable(c)
-                    || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}'))
-            {
-                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
-            } else {
-                out.push(c);
-            }
-        }
-    }
-    out
 }
 
 fn render_plain(

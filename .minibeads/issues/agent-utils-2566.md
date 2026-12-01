@@ -36,4 +36,6 @@ The same indent rule is implemented in more than one rendering path, so the path
 
 # Notes
 
+The serve fence check relies on the teams file being correct (its sender-to-host routing is now security-relevant, since a fence may name only namespaces routed to the authenticated host).
+
 Reported 2026-11-29. Related: the warn-and-deliver rule for relay checks, under which a body that differs from its signed hash is delivered as received with a warning and never held.

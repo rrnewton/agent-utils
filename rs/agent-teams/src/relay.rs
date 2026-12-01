@@ -2927,8 +2927,8 @@ fn deliver_unparseable_confirmed(
         }
     }
     let from = relay_sender_label(state, declaration, route, peer_sender);
-    let (body, raw_escaped) = indented_raw_body(&stripped);
-    let body = if stripped.len() > MAX_UNPARSEABLE_DELIVERED_BYTES {
+    let (body, raw_escaped, raw_cut) = indented_raw_body(&stripped);
+    let body = if raw_cut {
         match save_raw_post(state, &key, &stripped) {
             Some(path) => format!(
                 "{body}[relay warning: full text saved: {}]\n",
@@ -2989,6 +2989,7 @@ fn deliver_unparseable_confirmed(
             "key": key, "peer_sender": peer_sender, "route": route,
             "local_team": declaration.team, "at": format_rfc3339_ms(now_unix_ms()),
         }));
+        prune_raw_posts(state);
         if posts.len() > MAX_UNPARSEABLE_DELIVERED {
             let excess = posts.len() - MAX_UNPARSEABLE_DELIVERED;
             posts.drain(0..excess);
@@ -3031,14 +3032,16 @@ fn relay_sender_label(
 /// could pass for a header or a reply block escaped by the one shared
 /// [`crate::envelope::escape_body_lines`] (#2566). Returns the text and
 /// how many lines were escaped, so the caller's warning can say so.
-fn indented_raw_body(stripped: &str) -> (String, crate::envelope::BodyEscape) {
+fn indented_raw_body(stripped: &str) -> (String, crate::envelope::BodyEscape, bool) {
     let mut body = String::new();
     let mut escape = crate::envelope::BodyEscape::default();
+    let mut cut = false;
     for line in stripped.lines() {
         let (shown, line_escape) = crate::envelope::escape_body_lines(line);
         let shown = shown.trim_end_matches('\n');
         if body.len() + shown.len() + 1 > MAX_UNPARSEABLE_DELIVERED_BYTES {
             body.push_str("[relay warning: the rest of this post was cut at 32 KiB]\n");
+            cut = true;
             break;
         }
         escape.lines += line_escape.lines;
@@ -3046,19 +3049,55 @@ fn indented_raw_body(stripped: &str) -> (String, crate::envelope::BodyEscape) {
         body.push_str(shown);
         body.push('\n');
     }
-    (body, escape)
+    (body, escape, cut)
 }
 
 /// Keep a raw post's full text retrievable (#2566 review): the pane
 /// copy is cut at 32 KiB, so the whole post is saved under
 /// `relay/raw-posts/` and its path rides in the warning.
 fn save_raw_post(state: &Path, key: &str, raw: &str) -> Option<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     let dir = state.join("relay").join("raw-posts");
     crate::jsonfile::create_private_dir_all(&dir).ok()?;
-    let digest = sha256_hex(key.as_bytes());
-    let path = dir.join(format!("{}.txt", &digest[..16]));
-    std::fs::write(&path, raw).ok()?;
+    // Named by the full content hash (#2566 review): no key collision
+    // can overwrite another post. Created exclusively at 0600; an
+    // existing identical file is the same post, already saved.
+    let digest = sha256_hex(raw.as_bytes());
+    let path = dir.join(format!("{digest}.txt"));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            file.write_all(raw.as_bytes()).ok()?;
+            file.sync_all().ok()?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let _ = key;
     Some(path)
+}
+
+/// Prune saved raw posts older than 30 days (#2566 review), called
+/// where the unparseable-delivered record itself is pruned.
+fn prune_raw_posts(state: &Path) {
+    let dir = state.join("relay").join("raw-posts");
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|mtime| mtime < cutoff);
+            if old {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// The escaped-lines note folded into a raw delivery's existing warning (#2566).
@@ -3141,8 +3180,8 @@ fn deliver_raw_unverified(
         ));
     };
     let from = relay_sender_label(state, declaration, route, peer_sender);
-    let (raw_body, raw_escaped) = indented_raw_body(raw);
-    let saved_note = if raw.len() > MAX_UNPARSEABLE_DELIVERED_BYTES {
+    let (raw_body, raw_escaped, raw_cut) = indented_raw_body(raw);
+    let saved_note = if raw_cut {
         save_raw_post(state, key, raw)
             .map(|path| format!("; full text saved: {}", path.display()))
             .unwrap_or_default()

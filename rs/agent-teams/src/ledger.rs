@@ -1328,6 +1328,14 @@ pub fn resolve_local_id(state: &Path, team: &str, id: &str) -> String {
     if crate::envelope::peer_id_is_renderable(id) {
         return id.to_string();
     }
+    // Fast path before any scan (#2566 review): the sender-unknown
+    // mint is a direct file probe.
+    let peer_mint = crate::envelope::local_id_for_peer(id, "");
+    if let Some(entry) = read_entry(state, team, &peer_mint) {
+        if entry.get("peer_id_raw").and_then(Value::as_str) == Some(id) {
+            return peer_mint;
+        }
+    }
     // Unrenderable: keyed on (sender team, raw ID) (#2566 review):
     // the entry whose stored sender mints exactly its recorded local
     // ID from this raw ID. A second sender sharing the raw ID has a
