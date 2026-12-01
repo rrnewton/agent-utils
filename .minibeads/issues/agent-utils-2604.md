@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-11-30T13:26:00-05:00
-updated_at: 2026-11-30T20:21:00-05:00
+updated_at: 2026-11-30T21:13:00-05:00
 ---
 
 # Description
@@ -63,3 +63,4 @@ Fixed in 5de62fd94 (2026-11-30, cl-flaketriage), with #2487. It landed as 470dd7
 - Gate pass on 470dd703d: 54 path-selected steps, none failed, incomplete or known-red; the #2604 test and `rust.agent-queue.test` ok. Cold review: READY, nothing at MUST or SHOULD.
 - Evidence: agent-queue 40/40; the #2604 test alone 20/20; `queue_retire::` 20/20; `agent::tests::` 5/5; `headless::wrapper::` 3/3; full 316-thread library runs 5/5. Main also passed those slower full runs; the deterministic test carries the cause.
 - Review nits, for a follow-up commit: the new test can hang if the fork itself fails (close ready_write on the spawn error so the read sees EOF), the pipe fds leak on a panic, and agentctl's test lock holders could use the new guard.
+- Follow-up landed as b8ba96ffb (gated as d77cd6284, test file identical): the fork-window test closes the child's pipe ends when the spawn returns, so a failed fork gives end-of-file instead of a hang (negative: the old version hung until a 60 s timeout), and every pipe end is owned and closed on every path. The review's optional nit 3 (agentctl's test lock holders) was not taken.
