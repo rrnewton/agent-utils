@@ -795,9 +795,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = sessions.move_to_project_workspace(name)
         elif args.command == "list":
             result = sessions.list(show_argv=args.show_argv, no_probe=args.no_probe)
-            # Flush before interpreter shutdown joins the probe pool:
-            # a probe that timed out runs until its current Herdr call
-            # returns, and a reader of a pipe must not wait for it.
+            # Flush at once: the listing is complete (every probe was
+            # joined inside list()), and a reader of a pipe should see
+            # it without waiting for interpreter shutdown.
             print(json.dumps(result, indent=2, sort_keys=True), flush=True)
             return 1 if any(row.get("record_error") is True for row in result) else 0
         elif args.command == "status":

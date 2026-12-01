@@ -86,11 +86,7 @@ LIST_PROBE_WORKERS = 8
 LIST_PROBE_TIMEOUT = 15.0
 
 
-def probe_timeout_message(timeout: float) -> str:
-    """The `probe_error` of a `list` row whose probe passed its deadline."""
-    if timeout >= 1:
-        return f"probe timed out after {int(timeout)}s"
-    return f"probe timed out after {round(timeout * 1000)}ms"
+probe_timeout_message = agent.probe_timeout_message
 
 
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
@@ -5346,7 +5342,8 @@ class ManagedAgents:
             )
             if deadline is not None and time.monotonic() >= deadline:
                 raise HerdrRunError(probe_timeout_message(timeout))
-            resolved = agent.resolve_target(client, self._target(record))
+            resolved = agent.resolve_target(
+                client, self._target(record), deadline=deadline, timeout=timeout)
             if deadline is not None and time.monotonic() >= deadline:
                 raise HerdrRunError(probe_timeout_message(timeout))
             result.update(agent.status(
@@ -5479,11 +5476,10 @@ class ManagedAgents:
                         other_name, counts, show_argv, timeout))
             return rows
         finally:
-            # Not joining a timed-out probe here: it holds no lock and
-            # runs only until its current Herdr subprocess call returns
-            # (each is bounded by the client). The CLI flushes the
-            # printed listing before interpreter shutdown joins the
-            # pool, so a reader of a pipe is not held by it either.
+            # Every submitted probe was joined above, so no probe
+            # outlives the listing; shutdown only releases the pool's
+            # idle threads and cancels futures never submitted to a
+            # worker (none, once the loop has run).
             executor.shutdown(wait=False, cancel_futures=True)
 
     def _list_timeout_row(self, name: str, counts: dict[str, int],
@@ -5502,6 +5498,16 @@ class ManagedAgents:
         row["agent_status"] = "unknown"
         row["probe_error"] = message
         row["probe_timed_out"] = True
+        try:
+            record = self._load(name)
+        except HerdrRunError:
+            record = None
+        if record is not None:
+            problem = self._queue_binding_problem(record)
+            if problem is not None:
+                row["queue_binding_mismatch"] = problem
+            if (drift := self._profile_drift(record)) is not None:
+                row["profile_drift"] = drift
         return row
 
     def _auto_repin_resumed(self, name: str) -> None:

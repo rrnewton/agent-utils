@@ -135,21 +135,43 @@ def test_list_converts_a_future_timeout_to_a_timeout_row(
 def test_list_keeps_a_late_answer_and_marks_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The probe's profile-drift read takes 0.3 s (fixture latency,
-    six times the 0.5 s deadline) after the last deadline check, so
-    the probe finishes late with a complete answer, kept and marked
-    late. (A slow pane read trips the deadline checks instead, which
-    the zero-deadline test covers.)"""
+    """The probe's drift read waits on a condition until the test
+    releases it after the (seconds-long) deadline has passed, so no
+    stage ever has to beat a timer: however long the earlier stages
+    take, the probe is still inside the read when its deadline
+    passes, then finishes with a complete answer, kept and marked
+    late. The release is sent only after the read has entered (which
+    is after the probe started) plus a wait longer than the deadline,
+    so the ordering is guaranteed, not timed."""
+    import threading as _threading
     import time as _time
 
     sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["fleet-a"])
+    entered = _threading.Event()
+    release = _threading.Event()
 
-    def slow_drift(_record: object) -> None:
-        _time.sleep(3.0)
+    def gated_drift(_record: object) -> None:
+        entered.set()
+        release.wait()
         return None
 
-    monkeypatch.setattr(sessions, "_profile_drift", slow_drift)
-    rows = sessions.list(timeout=0.5)
+    monkeypatch.setattr(sessions, "_profile_drift", gated_drift)
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        outcome["rows"] = sessions.list(timeout=5)
+
+    thread = _threading.Thread(target=run)
+    thread.start()
+    try:
+        assert entered.wait(timeout=30), "the probe never reached its drift read"
+        _time.sleep(6)
+    finally:
+        release.set()
+    thread.join()
+    raw = outcome["rows"]
+    assert isinstance(raw, list)
+    rows = cast(list[dict[str, object]], raw)
     assert len(rows) == 1
     assert rows[0]["probe_late"] is True
     assert rows[0]["probe_error"] is None

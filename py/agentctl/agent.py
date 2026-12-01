@@ -262,7 +262,15 @@ def _validate(client: HerdrClient, info: AgentPaneInfo, target: Target) -> None:
         raise AgentDeliveryError(f"refusing pane {info.pane_id}: " + "; ".join(failures))
 
 
-def resolve_target(client: HerdrClient, target: Target) -> AgentPaneInfo:
+def probe_timeout_message(timeout: float) -> str:
+    """The `probe_error` of a `list` row whose probe passed its deadline
+    (the Rust edition builds the same string)."""
+    if timeout >= 1:
+        return f"probe timed out after {int(timeout)}s"
+    return f"probe timed out after {round(timeout * 1000)}ms"
+
+
+def resolve_target(client: HerdrClient, target: Target, *, deadline: float | None = None, timeout: float = 15.0) -> AgentPaneInfo:
     """Resolve by stable session when supplied, then revalidate every asserted field."""
     if not (target.pane_id or target.session_value):
         raise AgentDeliveryError("target needs --pane or a stable session value")
@@ -271,6 +279,8 @@ def resolve_target(client: HerdrClient, target: Target) -> AgentPaneInfo:
     if target.session_value is not None:
         matches: list[str] = []
         for pane in client.panes():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise AgentDeliveryError(probe_timeout_message(timeout))
             info = client.pane_info(pane.pane_id)
             # A pane that reports no session can still be the target when its
             # foreground harness argv resumes the session (#947); a reported
@@ -301,6 +311,8 @@ def resolve_target(client: HerdrClient, target: Target) -> AgentPaneInfo:
             )
     if pane_id is None:
         raise AgentDeliveryError("target needs --pane or a stable session value")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise AgentDeliveryError(probe_timeout_message(timeout))
     info = client.pane_info(pane_id)
     # Validate against the argv-derived session when the pane reports none
     # (#947); the returned info keeps Herdr's reported fields untouched.

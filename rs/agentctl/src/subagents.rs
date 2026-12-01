@@ -14240,7 +14240,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// its own bound (the client's 30 s control timeout, which kills the
     /// subprocess) past the deadline, so the true per-agent worst case
     /// is the deadline plus one call. A probe that finishes late keeps
-    /// its real answer, marked `probe_late: true`. The probe holds no
+    /// its real answer, marked `probe_late: true` (its `turn` view,
+    /// read only before the deadline, may be absent). The probe holds no
     /// lifecycle lock (it only reads panes and queue files), so a
     /// timed-out probe leaves nothing behind. Children counts come from
     /// one control view for the whole pass, not one registry re-read
@@ -19047,6 +19048,11 @@ pub(crate) mod tests {
                     focused: Mutex::new(Vec::new()),
                     fail_panes: AtomicBool::new(false),
                     read_delay_ms: AtomicU64::new(0),
+                    read_gate_armed: AtomicBool::new(false),
+                    read_gate: Arc::new((
+                        Mutex::new(ReadGate::default()),
+                        std::sync::Condvar::new(),
+                    )),
                     probe_gate_armed: AtomicBool::new(false),
                     probe_gate_target: AtomicU64::new(0),
                     probe_gate: Arc::new((
@@ -19520,6 +19526,14 @@ pub(crate) mod tests {
         pub(crate) released: bool,
     }
 
+    /// State of [`Fake`]'s read gate: how many gated reads have
+    /// entered, and whether the test has released them.
+    #[derive(Default)]
+    pub(crate) struct ReadGate {
+        pub(crate) entered: usize,
+        pub(crate) released: bool,
+    }
+
     pub(crate) struct Fake {
         root: PathBuf,
         panes: Mutex<Vec<Pane>>,
@@ -19549,6 +19563,11 @@ pub(crate) mod tests {
         /// Simulated Herdr latency of one screen read, in milliseconds,
         /// for the fleet-listing deadline tests (#2573).
         pub(crate) read_delay_ms: AtomicU64,
+        /// Condition gate for one screen read: while armed, a read
+        /// waits until the test releases it, so a deadline test never
+        /// needs a stage to beat a timer (#2573 review).
+        pub(crate) read_gate_armed: AtomicBool,
+        pub(crate) read_gate: Arc<(Mutex<ReadGate>, std::sync::Condvar)>,
         /// Probe gate for the fleet-listing tests (#2573): while armed, a
         /// `pane_info` call waits until `probe_gate_target` probes are in
         /// flight at once or the gate is released, so a test proves probes
@@ -20138,6 +20157,15 @@ pub(crate) mod tests {
             let delay = self.read_delay_ms.load(Ordering::Relaxed);
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
+            }
+            if self.read_gate_armed.load(Ordering::SeqCst) {
+                let (lock, released) = &*self.read_gate;
+                let mut gate = lock.lock().unwrap();
+                gate.entered += 1;
+                released.notify_all();
+                while !gate.released {
+                    gate = released.wait(gate).unwrap();
+                }
             }
             self.read_sources.lock().unwrap().push(source.to_owned());
             self.read_instants.lock().unwrap().push(Instant::now());
@@ -25431,21 +25459,40 @@ fi
 
     #[test]
     fn list_keeps_a_late_answer_and_marks_it() {
-        // #2573: the fake's screen read takes 300 ms (fixture latency,
-        // six times the 50 ms deadline); every deadline check sits
-        // before that read, so the probe finishes late with a complete
-        // answer, which the row keeps, marked late.
+        // #2573: the fake's screen read waits on a condition until the
+        // test releases it after the (seconds-long) deadline has
+        // passed, so no stage ever has to beat a timer: however long
+        // the stages before the read take, the probe is still inside
+        // the read when its deadline passes, then finishes with a
+        // complete answer, which the row keeps, marked late. The
+        // release is sent only after the read has entered (which is
+        // after the probe started) plus a wait longer than the
+        // deadline, so the ordering is guaranteed, not timed.
         let fixture = Fixture::new();
         fixture.adopt();
-        fixture.client.read_delay_ms.store(300, Ordering::Relaxed);
-        let rows = fixture
-            .manager()
-            .list_bounded(false, false, 2, Duration::from_millis(50))
-            .unwrap();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["probe_late"], true, "{rows:?}");
-        assert!(rows[0]["probe_error"].is_null(), "{rows:?}");
-        assert_ne!(rows[0]["agent_status"], "unknown", "{rows:?}");
+        fixture.client.read_gate_armed.store(true, Ordering::SeqCst);
+        let manager = fixture.manager();
+        let gate = Arc::clone(&fixture.client.read_gate);
+        std::thread::scope(|scope| {
+            let listing =
+                scope.spawn(|| manager.list_bounded(false, false, 2, Duration::from_secs(5)));
+            let (lock, released) = &*gate;
+            let mut state = lock.lock().unwrap();
+            while state.entered == 0 {
+                state = released.wait(state).unwrap();
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_secs(6));
+            let mut state = lock.lock().unwrap();
+            state.released = true;
+            released.notify_all();
+            drop(state);
+            let rows = listing.join().unwrap().unwrap();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0]["probe_late"], true, "{rows:?}");
+            assert!(rows[0]["probe_error"].is_null(), "{rows:?}");
+            assert_ne!(rows[0]["agent_status"], "unknown", "{rows:?}");
+        });
     }
 
     #[test]
