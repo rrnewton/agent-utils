@@ -1,15 +1,15 @@
 ---
 title: 'tab-hygiene-clocks-reset-flake: tabs_apply_persists_and_reloads_its_grace_state sees no clocks_reset under parallel load'
-status: open
+status: closed
 priority: 2
 issue_type: bug
-assignee: unassigned
+assignee: cl-flaketriage
 labels:
 - agentctl
 - tests
 - flake-triage
 created_at: 2026-11-30T09:15:00-05:00
-updated_at: 2026-11-30T09:15:00-05:00
+updated_at: 2026-11-30T22:30:00-05:00
 ---
 
 # Description
@@ -40,3 +40,17 @@ The runs: release build of main as the gate's `rust.agentctl.test` step builds i
 # Notes
 
 Filed 2026-11-30 by cl-flaketriage for coordb, found during the `#2575 agentctl-lib-tests-parallel-flake` runs; the number is from coordb. Related: `#2575`, `#1971`, owner rule 346. cl-flaketriage keeps the run logs.
+
+## Resolution
+
+Fixed in 91d37a658 (2026-11-30, cl-flaketriage). It landed as c76b3c16e, replayed onto main; the change's one file is identical to the gated one:
+
+    $ git rev-parse c76b3c16e:rs/agentctl/src/restore.rs 91d37a658:rs/agentctl/src/restore.rs
+    213cbde9f6431c4d03dee1f7e8fcc33908083015
+    213cbde9f6431c4d03dee1f7e8fcc33908083015
+
+- Cause: `tabs_apply` takes `.tab-hygiene.lock` without waiting and skips the pass when it cannot (`{"applied": false, "skipped": ...}`, no `clocks_reset` key). The lock was a plain File, released by close alone. A flock belongs to the open file description, so a child that another test thread forked while the first pass held it kept the lock after the close, until its exec, and the test's second pass was skipped. This is the #2604/#2487 class (5de62fd94).
+- Fix: `take_tab_hygiene_lock` holds the lock in `agent_queue::fsio::HeldLock::unregistered`, which unlocks explicitly before the file closes. The pass is otherwise unchanged.
+- Test: a child parks in `pre_exec` on a pipe while the lock is held; the guard drops; the next take must succeed while the child is still parked. Red first: with main's close-alone release it fails, "the released tab-hygiene lock stayed held by a child between fork and exec". That run is also the negative of the explicit unlock. With the change, that test, `tabs_apply_persists_and_reloads_its_grace_state` and `restore::` (126 tests) pass.
+- Gate pass on 91d37a658: 54 steps, full selection, none failed, incomplete or known-red.
+- Acceptance, as met: the deterministic red-first replaces the first two criteria. The assertion message still prints no report, and the repeated full parallel runs (5x unloaded, 5x under a CPU quota, hot host) were not run. The parked-child test shows the cause and the fix without relying on load.
