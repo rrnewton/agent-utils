@@ -236,11 +236,7 @@ fn is_owner_item(path: &Path, document: &Map<String, Value>) -> bool {
 /// Whether an item may join a combined turn-boundary prompt (#1479). A
 /// turnover handoff must reach the new session as its own first input, and a
 /// slash command opens a harness menu: both always go alone.
-fn is_batchable(document: &Map<String, Value>) -> bool {
-    let from = document
-        .get("from")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+fn is_batchable(path: &Path, document: &Map<String, Value>) -> bool {
     let text = document
         .get("text")
         .and_then(Value::as_str)
@@ -248,9 +244,14 @@ fn is_batchable(document: &Map<String, Value>) -> bool {
     let sender = crate::sender_header::parse(text.lines().next().unwrap_or_default())
         .map(|header| header.sender)
         .unwrap_or_default();
-    !from.contains("turnover")
-        && !sender.contains("turnover")
-        && !text.trim_start().starts_with('/')
+    // Only a real turnover handoff is special: its queue id is
+    // `turnover-<nonce>` or its sender is exactly `agentctl-turnover`.
+    // A routine notice from a sender merely containing "turnover"
+    // (a turnover-timer) is an ordinary batchable item.
+    let handoff = queue::message_id_from_path(path)
+        .is_ok_and(|identifier| identifier.starts_with("turnover-"))
+        || sender == "agentctl-turnover";
+    !handoff && !text.trim_start().starts_with('/')
 }
 
 /// The text handed to the harness for one item: its stored text under the queue's text rule,
@@ -1070,7 +1071,7 @@ impl Wrapper {
                     .iter()
                     .find(|(_, document)| priority_of(document) == Priority::Normal);
                 let aged = oldest_normal.filter(|(path, document)| {
-                    is_batchable(document)
+                    is_batchable(path, document)
                         && queue::message_id_from_path(path).is_ok_and(|identifier| {
                             self.normal_seen_at
                                 .get(&identifier)
@@ -1093,7 +1094,7 @@ impl Wrapper {
                 && pending
                     .iter()
                     .find(|(_, document)| priority_of(document) == Priority::Normal)
-                    .is_some_and(|(_, document)| !is_batchable(document));
+                    .is_some_and(|(path, document)| !is_batchable(path, document));
             // Mid-turn only `now` items go, one at a time; owner items
             // first, and a `now` item never overtakes an older unexpired
             // item of its own priority that is still waiting.
@@ -1155,7 +1156,7 @@ impl Wrapper {
             let owner_first = items
                 .first()
                 .is_some_and(|(path, document)| is_owner_item(path, document));
-            if !is_batchable(&special_document)
+            if !is_batchable(&special_path, &special_document)
                 && (aged || self.urgent_only_boundaries >= 1)
                 && !owner_first
             {
@@ -1167,7 +1168,7 @@ impl Wrapper {
         // alone, in order, ahead of any batch behind it.
         if items
             .first()
-            .is_some_and(|(_, document)| !is_batchable(document))
+            .is_some_and(|(path, document)| !is_batchable(path, document))
         {
             let (path, document) = items.into_iter().next().expect("first item");
             self.deliver(&path, document)?;
@@ -1177,7 +1178,7 @@ impl Wrapper {
         // for its own delivery at the next boundary.
         let prefix_len = items
             .iter()
-            .take_while(|(_, document)| is_batchable(document))
+            .take_while(|(path, document)| is_batchable(path, document))
             .count();
         let _rest = items.split_off(prefix_len);
         let Some(group) = batch_groups(items).into_iter().next() else {

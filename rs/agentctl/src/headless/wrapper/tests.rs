@@ -789,10 +789,36 @@ fn a_slash_command_waits_for_a_boundary_even_when_aged() {
 }
 
 #[test]
+fn a_turnover_timer_notice_is_batchable_and_a_real_handoff_is_not() {
+    let notice = json!({"from": "turnover-timer", "text": "[from turnover-timer via agentctl]\nroutine turnover notice"});
+    assert!(is_batchable(
+        &PathBuf::from("/q/inbox.v2/notice-1.json"),
+        notice.as_object().unwrap()
+    ));
+    let handoff_by_id = json!({"from": "agentctl", "text": "handoff body"});
+    assert!(!is_batchable(
+        &PathBuf::from("/q/inbox.v2/turnover-nonce1.json"),
+        handoff_by_id.as_object().unwrap()
+    ));
+    let handoff_by_sender =
+        json!({"from": "agentctl", "text": "[from agentctl-turnover via agentctl]\nhandoff body"});
+    assert!(!is_batchable(
+        &PathBuf::from("/q/inbox.v2/req-1.json"),
+        handoff_by_sender.as_object().unwrap()
+    ));
+    let slash = json!({"from": "agentctl", "text": "/compact"});
+    assert!(!is_batchable(
+        &PathBuf::from("/q/inbox.v2/c1.json"),
+        slash.as_object().unwrap()
+    ));
+}
+
+#[test]
 fn a_special_head_item_starts_within_bounded_boundaries_under_a_stream() {
-    // #2590: one urgent per turn, forever: the slash command at the head
-    // of the normal queue (and the normal behind it) must still start
-    // within a bounded number of turn boundaries.
+    // #2590: one urgent arrives per turn for five turns while a slash
+    // command heads the normal queue: the command (and the normal
+    // behind it) still starts within a bounded number of boundaries,
+    // and a held urgent never jumps it.
     let fixture = Fixture::new("special-stream", "defermid");
     let handle = fixture.start();
     fixture.enqueue("start1", "SLOW start", json!({}));
@@ -817,36 +843,46 @@ fn a_special_head_item_starts_within_bounded_boundaries_under_a_stream() {
     fixture.wait("u2 started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "u2")
     });
-    fixture.enqueue(
-        "u3",
-        "urgent three",
-        json!({"priority": "urgent", "deliver": "now"}),
-    );
-    fixture.enqueue(
-        "end1",
-        "owner ender",
-        json!({"from": "owner", "priority": "urgent", "deliver": "now"}),
-    );
+    // Three more urgent turns; from here fairness is due, so each
+    // non-owner urgent is held and an owner line ends the turn instead.
+    for (urgent, ender) in [("u3", "end3"), ("u4", "end4"), ("u5", "end5")] {
+        fixture.enqueue(
+            urgent,
+            "urgent",
+            json!({"priority": "urgent", "deliver": "now"}),
+        );
+        fixture.enqueue(
+            ender,
+            "owner ender",
+            json!({"from": "owner", "priority": "urgent", "deliver": "now"}),
+        );
+    }
     fixture.wait("compact started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "compact1")
     });
     let events = fixture.events();
-    let compact = events
-        .iter()
-        .find(|event| event.kind == "input.started" && event.data["queue_id"] == "compact1")
-        .unwrap();
+    let started = |id: &str| {
+        events
+            .iter()
+            .find(|event| event.kind == "input.started" && event.data["queue_id"] == id)
+            .cloned()
+    };
+    let compact = started("compact1").expect("compact started");
     assert_eq!(compact.data["mid_turn"], false);
     let boundaries = events
         .iter()
         .filter(|event| event.kind == "turn.completed" && event.seq < compact.seq)
         .count();
-    // Due after the second boundary; the owner ender spends one turn
-    // ending the held turn; the special item goes at the first free
-    // boundary after that (without the fix an urgent spends it first).
     assert!(
-        boundaries <= 4,
+        boundaries <= 6,
         "compact started after {boundaries} boundaries under a continuous urgent stream"
     );
+    if let Some(u5) = started("u5") {
+        assert!(
+            u5.seq > compact.seq,
+            "a held urgent started before the slash command it was held behind"
+        );
+    }
     fixture.wait("n2 started", || {
         fixture.has_event("input.started", |data| data["queue_id"] == "n2")
     });
@@ -1115,6 +1151,16 @@ fn a_now_normal_does_not_overtake_an_older_normal() {
         }),
         "b1 must not start mid-turn ahead of a1"
     );
+    // b1 arrived in the same boundary batch turn as a1, not in a1's turn.
+    let events = fixture.events();
+    let turn_of = |id: &str| {
+        events
+            .iter()
+            .find(|event| event.kind == "input.started" && event.data["queue_id"] == id)
+            .map(|event| event.turn)
+    };
+    assert_eq!(turn_of("a1"), turn_of("b1"));
+    assert_ne!(turn_of("a1"), turn_of("start1"));
     fixture.stop(handle);
 }
 
