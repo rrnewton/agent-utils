@@ -4500,3 +4500,16 @@ operations, hash-chain corruption, missing compatibility views, and later-partic
 
 The default test run uses a PID namespace for tests that only need isolated process evidence and
 runs five host-visible process tests separately. This changes test cost, not coverage or assertions.
+
+**No test reaches real sudo (#2685).** The test suites mark their run with
+`WRKSLOTS_TEST_NO_SUDO=1`, and every place wrkslots would run `sudo` (the privileged census and
+validation exclusion, image mounts, unit-proof teardown, slice limits, the sandbox's root helper,
+in both editions) refuses before it runs anything in a marked run, with
+`privileged-exec-refused: <site> would run sudo (...)`. The only opt-in is
+`WRKSLOTS_ALLOW_ROOT_TESTS=1`, where the owner allows root tests. Each refusal is recorded in the
+session's canary file (`WRKSLOTS_TEST_SUDO_CANARY_LOG`), and a session in which any test reached
+a sudo site fails, naming each test. The wrkslots suite also sets the kernel's no-new-privileges
+flag for its own process tree, so no setuid program gains privilege there; a test that needs a
+setuid helper skips by name. Production never sets the marker. For now, inside a gate the marker
+and the flag stay off, so gates run as they did before, until the owner chooses how gates handle
+root tests.

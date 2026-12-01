@@ -25,11 +25,24 @@ type Result<T> = std::result::Result<T, String>;
 /// `PrivilegedRunner` seam.
 pub(crate) struct SubprocessRunner;
 
+/// The #2685 test-run refusal for one spec, if it runs sudo (possibly wrapped).
+fn spec_refusal(argv: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if !crate::privexec::runs_sudo(argv) {
+        return None;
+    }
+    crate::privexec::refusal_with(argv, "wrkslotsd image_dispatch::SubprocessRunner", env)
+}
+
 impl PrivilegedRunner for SubprocessRunner {
     fn run(&self, spec: &CommandSpec) -> Result<RunOutcome> {
         let Some((program, args)) = spec.argv.split_first() else {
             return Err("cannot run an empty command".to_string());
         };
+        // #2685: every privileged spec (sudo, possibly wrapped) asks the
+        // test-run policy at this, its only exec point.
+        if let Some(refused) = spec_refusal(&spec.argv, &|key| std::env::var(key).ok()) {
+            return Err(refused);
+        }
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -1512,4 +1525,40 @@ pub(crate) fn image_status_cli(
         &runner,
         report.as_ref(),
     ))
+}
+
+#[cfg(test)]
+mod privexec_tests {
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    /// #2685: a privileged spec, wrapped or not, refuses in a test run; an
+    /// unprivileged one and every spec outside a test run proceed.
+    #[test]
+    fn privileged_specs_refuse_in_a_test_run() {
+        let test_run = |key: &str| (key == crate::privexec::NO_SUDO_ENV).then(|| "1".to_string());
+        let production = |_key: &str| None;
+        let wrapped = argv(&[
+            "systemd-run",
+            "--user",
+            "--wait",
+            "/usr/bin/sudo",
+            "-n",
+            "true",
+        ]);
+        let refused = super::spec_refusal(&wrapped, &test_run).unwrap();
+        assert!(
+            refused.starts_with(
+                "privileged-exec-refused: wrkslotsd image_dispatch::SubprocessRunner would run sudo"
+            ),
+            "{refused}"
+        );
+        assert!(super::spec_refusal(&argv(&["sudo", "-n", "true"]), &test_run).is_some());
+        assert_eq!(
+            super::spec_refusal(&argv(&["fstrim", "/m"]), &test_run),
+            None
+        );
+        assert_eq!(super::spec_refusal(&wrapped, &production), None);
+    }
 }

@@ -532,6 +532,7 @@
         "py/wrkslots/tests/test_pair_state_rust.py",
         "py/wrkslots/tests/test_partial_update_in_flight.py",
         "py/wrkslots/tests/test_prevalidated_mutation.py",
+        "py/wrkslots/tests/test_privexec.py",
         "py/wrkslots/tests/test_proc_scan_bound.py",
         "py/wrkslots/tests/test_proc_status.py",
         "py/wrkslots/tests/test_quarantine_journal_rust.py",

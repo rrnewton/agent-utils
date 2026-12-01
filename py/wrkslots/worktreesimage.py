@@ -40,7 +40,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
-from wrkslots import slotimage, supervise
+from wrkslots import privexec, slotimage, supervise
 
 SCHEMA = "wrkslots-worktrees-image/v1"
 MIN_SIZE_BYTES = 1024**3
@@ -580,6 +580,10 @@ def _run(
     argv: list[str], *, sudo: bool = False, timeout: float | None = None
 ) -> subprocess.CompletedProcess[str]:
     command = (["sudo", "-n"] if sudo else []) + argv
+    if sudo:
+        refused = privexec.refusal(command, "worktreesimage._run")  # #2685
+        if refused is not None:
+            raise WorktreesImageError(refused)
     # #2659: an unprivileged sbin tool (btrfs here) is resolved through PATH,
     # then /usr/sbin and /sbin, since a service unit's PATH may lack them. A
     # privileged command keeps its bare name (sudo resolves it through its own

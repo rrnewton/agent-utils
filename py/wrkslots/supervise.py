@@ -711,6 +711,11 @@ def run_command(
     scope_state = _SCOPE.get()
     if scope_state is not None and scope_state.abandoned:
         raise Tainted(op, scope_state.abandoned[0])
+    # #2685: the exec point's own check (the building site asked as well).
+    from wrkslots import privexec
+
+    if privexec.runs_sudo(argv):
+        privexec.check(argv, "supervise.run_command")
     privileged = list(argv[2:]) if list(argv[:2]) == ["sudo", "-n"] else list(argv)
     entry = _launch_entry(op, privileged, result)
     returncode, stdout, stderr, _identity = _recorded_spawn(

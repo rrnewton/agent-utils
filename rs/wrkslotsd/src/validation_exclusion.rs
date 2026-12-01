@@ -384,6 +384,31 @@ fn root_command_as(
     allow_stdout: bool,
     sudo: &str,
 ) -> Result<Vec<u8>> {
+    root_command_checked(program, args, label, allow_stdout, sudo, &|key| {
+        std::env::var(key).ok()
+    })
+}
+
+/// `root_command_as` over an injected environment lookup (#2685): a test run
+/// refuses here, before any executable lookup or exec.
+fn root_command_checked(
+    program: &str,
+    args: &[String],
+    label: &str,
+    allow_stdout: bool,
+    sudo: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<u8>> {
+    let mut command = vec![sudo.to_string(), "-n".to_string(), "-u".to_string()];
+    command.extend(["root".to_string(), "--".to_string(), program.to_string()]);
+    command.extend(args.iter().cloned());
+    if let Some(refused) = crate::privexec::refusal_with(
+        &command,
+        "wrkslotsd validation_exclusion::root_command_as",
+        env,
+    ) {
+        return Err(refused);
+    }
     for candidate in [sudo, program] {
         let metadata = std::fs::metadata(candidate).map_err(|error| {
             format!("cannot inspect root-owned executable {candidate}: {error}")
@@ -1607,5 +1632,45 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod privexec_tests {
+    /// #2685: in a test run the policy refuses before any executable lookup
+    /// or exec: a sudo path that does not exist is never even inspected.
+    #[test]
+    fn a_test_run_refuses_before_any_lookup_or_exec() {
+        let env = |key: &str| (key == crate::privexec::NO_SUDO_ENV).then(|| "1".to_string());
+        let refused = super::root_command_checked(
+            "/usr/bin/id",
+            &["-u".to_string()],
+            "identify itself",
+            true,
+            "/nonexistent/sudo",
+            &env,
+        )
+        .unwrap_err();
+        assert!(
+            refused.starts_with(
+                "privileged-exec-refused: wrkslotsd validation_exclusion::root_command_as would \
+                 run sudo (/nonexistent/sudo -n -u root -- /usr/bin/id -u)"
+            ),
+            "{refused}"
+        );
+        let production = |_key: &str| None;
+        let error = super::root_command_checked(
+            "/usr/bin/id",
+            &["-u".to_string()],
+            "identify itself",
+            true,
+            "/nonexistent/sudo",
+            &production,
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("cannot inspect root-owned executable"),
+            "{error}"
+        );
     }
 }

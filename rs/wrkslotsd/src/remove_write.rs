@@ -84,6 +84,19 @@ fn mount_id_at(path: &Path) -> Option<i64> {
 /// Run one privileged mount command, mirroring Python
 /// `worktreesimage._run(argv, sudo=True)` (`sudo -n` + argv).
 fn run_mount_command(argv: &[String]) -> Result<()> {
+    run_mount_command_checked(argv, &|key| std::env::var(key).ok())
+}
+
+/// `run_mount_command` over an injected environment lookup (#2685): a test
+/// run refuses here, before anything runs.
+fn run_mount_command_checked(argv: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+    let mut command = vec!["sudo".to_string(), "-n".to_string()];
+    command.extend(argv.iter().cloned());
+    if let Some(refused) =
+        crate::privexec::refusal_with(&command, "wrkslotsd remove_write::run_mount_command", env)
+    {
+        return Err(refused);
+    }
     let output = Command::new("sudo")
         .arg("-n")
         .args(argv)
@@ -6784,5 +6797,23 @@ mod submodule_tests {
         assert!(has_initialized_submodule(
             "U3333333333333333333333333333333333333333 c\n"
         ));
+    }
+}
+
+#[cfg(test)]
+mod privexec_tests {
+    /// #2685: in a test run the privileged mount command refuses before it runs.
+    #[test]
+    fn a_test_run_refuses_the_mount_command_before_it_runs() {
+        let env = |key: &str| (key == crate::privexec::NO_SUDO_ENV).then(|| "1".to_string());
+        let argv = vec!["umount".to_string(), "/nonexistent/mount".to_string()];
+        let refused = super::run_mount_command_checked(&argv, &env).unwrap_err();
+        assert!(
+            refused.starts_with(
+                "privileged-exec-refused: wrkslotsd remove_write::run_mount_command would run \
+                 sudo (sudo -n umount /nonexistent/mount)"
+            ),
+            "{refused}"
+        );
     }
 }

@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
-from wrkslots import sandbox, slotimage, worktreesimage
+from wrkslots import privexec, sandbox, slotimage, worktreesimage
 
 if TYPE_CHECKING:
     from wrkslots import cli
@@ -2825,8 +2825,12 @@ def _cmd_limits(args: argparse.Namespace) -> int:
             properties = [f"MemoryMax={memory}", "MemorySwapMax=0", f"CPUQuota={cpu}%"]
         else:
             properties = ["MemoryMax=infinity", "MemorySwapMax=infinity", "CPUQuota="]
+        limits_argv = ["sudo", "-n", "systemctl", "set-property", "--runtime", unit, *properties]
+        refused = privexec.refusal(limits_argv, "imagecmd.limits")  # #2685
+        if refused is not None:
+            raise _refuse(refused)
         result = subprocess.run(
-            ["sudo", "-n", "systemctl", "set-property", "--runtime", unit, *properties],
+            limits_argv,
             capture_output=True,
             text=True,
             check=False,

@@ -153,6 +153,13 @@ import os as _os  # noqa: E402
 
 _os.environ.setdefault("WRKSLOTS_INIT_REPRESENTATION", "worktree")
 
+# No test reaches real sudo (#2685 wrkslots-tests-reach-real-sudo): wrkslots
+# sudo sites refuse in this marked run and refusals fail the session.
+# INTERIM: off inside a gate until the owner decides (see sudo_guard.py).
+from wrkslots.tests.sudo_guard import SudoGuard, summary_lines  # noqa: E402
+
+_sudo_guard = SudoGuard.start(no_new_privs=False)
+
 
 #: Opt-in for load-quarantined cases (#1403 restore-drill-load-flake).
 _QUARANTINE_ENV = "AGENTCTL_INCLUDE_QUARANTINED"
@@ -203,6 +210,11 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     del exitstatus
+    sudo_entries = _sudo_guard.entries()
+    _sudo_guard.cleanup()
+    if sudo_entries:
+        session.config._sudo_guard_entries = sudo_entries  # type: ignore[attr-defined]
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
     if _gitconfig_guard is None:
         return
     try:
@@ -218,6 +230,11 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    sudo_entries = getattr(terminalreporter.config, "_sudo_guard_entries", [])
+    if sudo_entries:
+        terminalreporter.write_sep("=", "sudo guard (#2685): FAILED")
+        for line in summary_lines(sudo_entries):
+            terminalreporter.write_line(line)
     guard_result = getattr(terminalreporter.config, "_gitconfig_guard_result", None)
     if guard_result is not None:
         status, message = guard_result

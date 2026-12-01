@@ -1,0 +1,58 @@
+---
+title: 'wrkslots-tests-reach-real-sudo: no test reaches real sudo; every sudo site refuses in a marked test run unless WRKSLOTS_ALLOW_ROOT_TESTS=1'
+status: open
+priority: 1
+issue_type: bug
+assignee: cl-census
+labels:
+- wrkslots
+- safety
+created_at: 2026-12-01T11:50:00-05:00
+updated_at: 2026-12-01T11:50:00-05:00
+---
+
+# Description
+
+wrkslots runs `sudo` in production: the privileged census, ownerless-validation exclusion, image mounts, unit-proof teardown, slice limits and the sandbox's root helper. `_run_root_owned_command` (Python) and `root_command_as` (Rust) run `/usr/bin/sudo` by ABSOLUTE path, so a refusing `sudo` placed first on PATH does not stop them.
+
+The lifecycle validation-exclusion fixture (`install_validation_exclusion_fixture`) and the production census and exclusion paths take that route when pytest runs as an ordinary user outside a mapped user namespace. So a plain local focused test run executed REAL `sudo -n /usr/bin/id -u` and `sudo -n /usr/bin/mkdir --mode=1777 -- /tmp/.wrkslots-validation-exclusion.<token>`. That happened on 2026-12-01 at 10:49 AM ET and left a root-owned, empty mode-1777 directory in /tmp.
+
+A read-only audit (2026-12-01) found every sudo exec site in both editions. It also found that the gate's host-visible shards run such tests for real by design. The owner decision on gates is pending: either no sudo in gates (an injected namespace-root runner), or a visible `WRKSLOTS_ALLOW_ROOT_TESTS=1` opt-in in the gate's host steps.
+
+# Design
+
+Approved design, in three slices (one gate each):
+
+Slice 1: the seam, the session guard and the proof.
+- One policy per edition, asked immediately before every sudo exec: `wrkslots.privexec` and `rs/wrkslotsd/src/privexec.rs`, with the same words.
+  - In a run marked `WRKSLOTS_TEST_NO_SUDO=1`, every site refuses before it runs anything, unless `WRKSLOTS_ALLOW_ROOT_TESTS=1`: `privileged-exec-refused: <site> would run sudo (<argv>) inside a test run (WRKSLOTS_TEST_NO_SUDO=1); state: nothing ran. remedy: ...`. A mapped user namespace refuses too.
+  - Production never sets the marker.
+  - Python sites: `cli._run_root_owned_command`, `worktreesimage._run(sudo=True)`, `imagecmd._cmd_limits`, `sandbox.check_sudo`, `slotimage.sudo_available` (a probe that reads a refusal as "unavailable"), and `supervise.run_command` (a defense-in-depth check at the exec point). The argv builders `slotimage._privileged_argv` and `sandbox.root_helper` run nothing, so they stay inspectable; their exec points ask for any argv that runs sudo, wrapped or not: `slotimage._run`, `slotimage.trim` and `sandbox._exec_root_helper`.
+  - Rust exec points: `validation_exclusion::root_command_as`, `remove_write::run_mount_command`, and `image_dispatch::SubprocessRunner` (every privileged spec, wrapped or not, including the `sudo -n true` probe).
+- A refusal is recorded as one JSON line `{site, argv, test, pid}` in `WRKSLOTS_TEST_SUDO_CANARY_LOG`.
+- The test conftests (`py/wrkslots/tests`, `py/tests`) start a session guard at import:
+  - they mark the run and own (or share) the canary file;
+  - a session in which any test reached a sudo site FAILS, naming each entry;
+  - in `py/wrkslots/tests` the guard also sets `PR_SET_NO_NEW_PRIVS` on the pytest process: a kernel backstop no environment scrub undoes. A test that needs a setuid helper (fusermount3, newuidmap) skips by name: "needs setuid helper; NNP backstop".
+- INTERIM until the owner decides: inside a gate (`GATE_ADMISSION_RUN_ID` set) the guard stays off, so gates run exactly as before.
+- Proof:
+  - liveness tests: each Python site refuses before its exec path, which is patched to fail the test if reached; each Rust exec point refuses before any lookup, through an injected environment; a nested session that reached a site fails;
+  - a contract test: every sudo literal in `py/wrkslots/*.py` and `rs/wrkslotsd/src/*.rs` outside test code sits in a listed exec site, builder or non-exec reference; every listed exec site and exec point asks the policy.
+
+Slice 2:
+- The fixture picks its branch by a PROVEN mapping: `/proc/self/uid_map` parsed strictly, no row mapping host uid 0, euid 0 inside; parse errors refuse; euid alone never decides. The sudo branch runs only with the opt-in; otherwise it skips by name outside a gate and FAILS inside one (the #2465 pattern).
+- The namespace shards' silent identity-namespace fallback fails loudly instead.
+
+Slice 3 (after slice 1 lands, with the liaison's OK): a canary inventory run under `setpriv --no-new-privs` names every test that reaches a site. Those tests get skip-by-name or fake-exec handling and the setuid-helper skips. The owner's gate choice is then wired: (a) the marker on inside gates, or (b) a visible opt-in in the host steps.
+
+# Acceptance Criteria
+
+- In a marked run without the opt-in, every sudo exec site in both editions refuses before it runs anything, names itself, and records a canary line; with the opt-in, or in production, it proceeds.
+- A test session in which any test reached a sudo site fails, naming each test.
+- The wrkslots suite sets the no-new-privileges flag outside gates, never with the opt-in.
+- The contract test fails when a sudo literal appears outside the listed sites or a listed exec site stops asking the policy.
+- Gates behave exactly as before until the owner decides.
+
+# Notes
+
+[opus 5] Filed 2026-12-01 by coordb (cl-census's disclosure of the 10:49 AM ET run); design approved by coordb and the liaison the same day. Owner decision pending on gate handling (no sudo in gates, recommended, vs a visible WRKSLOTS_ALLOW_ROOT_TESTS=1 opt-in). The root-owned /tmp marker directory stays where it is; nobody touches it.

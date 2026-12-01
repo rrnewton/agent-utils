@@ -25,6 +25,15 @@ os.environ["WRKSLOTS_LOCK_ORDER_CHECK"] = "1"
 
 import pytest  # noqa: E402
 
+# No test reaches real sudo (#2685 wrkslots-tests-reach-real-sudo): the run is
+# marked so every wrkslots sudo site refuses before it runs anything, refusals
+# fail the session, and PR_SET_NO_NEW_PRIVS backs it in the kernel. Started
+# before collection so every subprocess inherits it. INTERIM: off inside a
+# gate until the owner decides (see sudo_guard.py).
+from wrkslots.tests.sudo_guard import SudoGuard, summary_lines  # noqa: E402
+
+_sudo_guard = SudoGuard.start(no_new_privs=True)
+
 from gitconfig_guard import GlobalGitConfigGuard  # noqa: E402
 
 # A git stand-in first on PATH for the whole session, so no process a git call
@@ -202,6 +211,11 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     del exitstatus
+    sudo_entries = _sudo_guard.entries()
+    _sudo_guard.cleanup()
+    if sudo_entries:
+        session.config._sudo_guard_entries = sudo_entries  # type: ignore[attr-defined]
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
     # Read the stand-in's call log before its directory goes; the terminal
     # summary is written after this hook.
     session.config._git_stand_in_summary = _git_stand_in.summary()  # type: ignore[attr-defined]
@@ -221,6 +235,11 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    sudo_entries = getattr(terminalreporter.config, "_sudo_guard_entries", [])
+    if sudo_entries:
+        terminalreporter.write_sep("=", "sudo guard (#2685): FAILED")
+        for line in summary_lines(sudo_entries):
+            terminalreporter.write_line(line)
     stand_in = getattr(terminalreporter.config, "_git_stand_in_summary", "")
     if stand_in:
         terminalreporter.write_sep("=", "git stand-in (#2065)")

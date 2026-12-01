@@ -50,7 +50,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
 
-from wrkslots import __version__, eden, imagecmd, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
+from wrkslots import __version__, eden, imagecmd, privexec, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
 
 VERSION = __version__
 
@@ -100542,6 +100542,13 @@ def _run_root_owned_command(
     input_limit: int = 1024 * 1024,
     budget: _ReadOnlyCommandBudget | None = None,
 ) -> tuple[int, bytes, bytes]:
+    # #2685: a test run refuses here, before any sudo or executable lookup.
+    refused = privexec.refusal(
+        ["/usr/bin/sudo", "-n", "-u", "root", "--", str(program), *arguments],
+        "cli._run_root_owned_command",
+    )
+    if refused is not None:
+        raise Refusal(refused)
     sudo = _root_owned_executable(Path("/usr/bin/sudo"), "sudo")
     executable = _root_owned_executable(program, program.name)
     command = [

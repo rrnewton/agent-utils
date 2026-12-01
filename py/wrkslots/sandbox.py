@@ -3758,12 +3758,20 @@ def root_helper() -> list[str]:
             f"no installed root helper at {_INSTALLED_HELPER}; refusing the "
             "user-writable checkout copy (set WRKSLOTS_ALLOW_CHECKOUT_HELPER=1 to opt in)"
         )
+    # #2685: run only through _exec_root_helper, the exec point that asks privexec.
     return ["sudo", "-n", "--", _interpreter(), "-I", "-B", "-S", str(script), "enter-root"]
 
 
 def _exec_root_helper(argv: Sequence[str], spec_file: str, environment: Mapping[str, str]) -> None:
     """Exec the root helper with the spec file as its stdin (never its argv)."""
 
+    # #2685: imported here, not at the top: this file also runs standalone as
+    # the root helper script (-I -S), where the package is not importable.
+    from wrkslots import privexec
+
+    refused = privexec.refusal_if_sudo(argv, "sandbox._exec_root_helper")
+    if refused is not None:
+        raise SandboxError(refused)
     descriptor = os.open(spec_file, os.O_RDONLY | os.O_CLOEXEC)
     try:
         os.dup2(descriptor, 0)
@@ -3781,6 +3789,11 @@ def check_sudo(*, deadline_ns: int | None = None) -> None:
 
     if shutil.which("sudo") is None:
         raise SandboxError("isolation root needs sudo, which is not installed")
+    from wrkslots import privexec  # #2685; see _exec_root_helper for why it is imported here
+
+    refused = privexec.refusal(["sudo", "-n", "true"], "sandbox.check_sudo")
+    if refused is not None:
+        raise SandboxError(refused)
     what = "`sudo -n true`"
     try:
         result = subprocess.run(

@@ -51,7 +51,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from wrkslots import sandbox
+from wrkslots import privexec, sandbox
 
 SCHEMA = "wrkslots-slot-image/v1"
 IMAGES_DIRECTORY = "slot-images"
@@ -468,6 +468,9 @@ def admin_program(name: str) -> str:
 
 
 def _run(argv: Sequence[str], *, cwd: Path | None = None, timeout: float = 120.0) -> str:
+    refused = privexec.refusal_if_sudo(argv, "slotimage._run")  # #2685
+    if refused is not None:
+        raise ImageError(refused)
     try:
         result = subprocess.run(
             [admin_program(argv[0]), *argv[1:]],
@@ -733,6 +736,7 @@ def rename_mount_point(source: Path, destination: Path, anchor: Path | None = No
 def _privileged_argv() -> list[str]:
     helper = Path(__file__).resolve().with_name("imagehelper.py")
     sudo = shutil.which("sudo") or "sudo"
+    # #2685: run only through _run or trim, the exec points that ask privexec.
     return [sudo, "-n", "--", os.path.realpath(sys.executable), "-I", str(helper)]
 
 
@@ -745,8 +749,11 @@ def _privileged(operation: str, *arguments: str, anchor: Path | None = None, tim
 def sudo_available() -> bool:
     """Whether `sudo -n` works without a password prompt (where image mounts run)."""
 
+    probe = [shutil.which("sudo") or "sudo", "-n", "true"]
+    if privexec.refusal(probe, "slotimage.sudo_available") is not None:
+        return False  # #2685: a test run never probes sudo; it is unavailable here
     try:
-        argv = _host_argv([shutil.which("sudo") or "sudo", "-n", "true"])
+        argv = _host_argv(probe)
         return subprocess.run(argv, capture_output=True, timeout=30, check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired, ImageError):
         return False
@@ -1910,6 +1917,9 @@ def trim(image: SlotImage) -> list[str]:
             )
         else:
             argv = ["fstrim", str(mount_point)]
+        refused = privexec.refusal_if_sudo(argv, "slotimage.trim")  # #2685
+        if refused is not None:
+            raise ImageError(refused)
         result = subprocess.run(argv, capture_output=True, text=True, check=False)
         done.append(f"{mount_point}: {'trimmed' if result.returncode == 0 else result.stderr.strip()}")
     return done
