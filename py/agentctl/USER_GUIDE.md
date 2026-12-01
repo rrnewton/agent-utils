@@ -3637,9 +3637,13 @@ The next item is written only after the previous one started. Items with
 `priority: urgent` (`send --urgent`) or `deliver: now` are written mid-turn and
 start between tool calls; the default, `turn-boundary`, waits for the running
 turn to end. On start, an `inflight/` item that was written before a crash is
-looked up in Claude Code's transcript: one the model received moves to
-`processed/` with `recovered: transcript`; the rest are quarantined, never
-replayed. An unexpected harness exit is restarted with `--resume` (backoff, at
+looked up in the harness transcript: one the model received moves to
+`processed/` with `recovered: transcript`; one the harness exited before
+queueing, with the transcript proving no turn began, goes back to its lane
+(`input.repended`); only the rest, whose proof is ambiguous, are quarantined,
+never replayed. The same settle runs before a harness restart without
+quarantining, so a crash-looping harness never consumes one queued input per
+attempt. An unexpected harness exit is restarted with `--resume` (backoff, at
 most 5 in 10 minutes, then exit 1 for the supervisor). When the harness died
 inside a turn, or the previous wrapper stopped uncleanly, the agent gets one
 notice telling it to re-read its records. The running harness's kernel identity

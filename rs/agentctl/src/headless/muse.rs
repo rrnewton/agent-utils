@@ -1093,6 +1093,29 @@ impl HarnessAdapter for MuseHarness {
         matches == 1
     }
 
+    fn transcript_proves_absent(&self, transcript: &Path, uuid: &str, text: &str) -> bool {
+        // The journal path is found by search, so a missing journal
+        // proves nothing (unlike a deterministic transcript path).
+        if text.is_empty() || uuid.is_empty() {
+            return false;
+        }
+        let Ok(journal) = std::fs::read_to_string(transcript) else {
+            return false;
+        };
+        if journal.contains(uuid) {
+            return false;
+        }
+        // Zero intakes of this prompt prove absence; one proves receipt
+        // and several are ambiguous, and both defeat the proof here. A
+        // torn record still carrying the prompt defeats it too.
+        !journal.lines().any(|row| {
+            let Ok(record) = serde_json::from_str::<Value>(row) else {
+                return row.contains(text);
+            };
+            record["payload"]["record"]["command"]["prompt"].as_str() == Some(text)
+        })
+    }
+
     fn preview_lines(&self) -> usize {
         claude::PREVIEW_LINES
     }
@@ -1699,6 +1722,13 @@ mod tests {
         assert!(h.transcript_received_for(&journal, "u-other", "hello once"));
         assert!(!h.transcript_received_for(&journal, "u-other", "twice"));
         assert!(!h.transcript_received_for(&journal, "u-other", "never sent"));
+        // #2668: zero intakes of a prompt prove absence; a recorded prompt, a recorded
+        // command id, a missing journal and an empty prompt all prove nothing.
+        assert!(h.transcript_proves_absent(&journal, "u-new", "never sent"));
+        assert!(!h.transcript_proves_absent(&journal, "u-new", "hello once"));
+        assert!(!h.transcript_proves_absent(&journal, "u-exec", "never sent"));
+        assert!(!h.transcript_proves_absent(&dir.join("absent.jsonl"), "u-new", "never sent"));
+        assert!(!h.transcript_proves_absent(&journal, "u-new", ""));
         std::fs::remove_dir_all(&dir).ok();
     }
 

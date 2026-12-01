@@ -837,8 +837,9 @@ fn restart_resumes_the_session_and_recovery_settles_inflight_items() {
     });
     fixture.stop(handle);
     let transcript = fixture.config.transcript().unwrap();
-    // Three items a crashed wrapper left in inflight/: one the transcript proves, one written but
-    // unproven, one provably never written.
+    // Four items a crashed wrapper left in inflight/: one the transcript proves, one the harness
+    // queued but never started (ambiguous), one written to a harness that died before queueing it
+    // (#2668: provably unread), one provably never written.
     let inflight = fixture.queue().join("inflight");
     fs::write(&transcript, {
         let mut text = fs::read_to_string(&transcript).unwrap();
@@ -858,7 +859,13 @@ fn restart_resumes_the_session_and_recovery_settles_inflight_items() {
         (
             "unproven",
             json!({"paste_tracking": true, "inflight_from": "inbox.v2", "paste_started_at": 1.0,
-                            "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000002"}),
+                            "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000002",
+                            "harness_queued_at": 1.0}),
+        ),
+        (
+            "prequeue",
+            json!({"paste_tracking": true, "inflight_from": "inbox.v2", "paste_started_at": 1.0,
+                            "harness_input_id": "0e0e0e0e-0000-4000-8000-000000000003"}),
         ),
         (
             "unwritten",
@@ -876,6 +883,14 @@ fn restart_resumes_the_session_and_recovery_settles_inflight_items() {
     fixture.wait("unwritten delivered", || {
         fixture.state("unwritten") == Some(queue::MessageState::Processed)
     });
+    // #2668: written to a harness that died before queueing it, with no transcript turn: the
+    // item returns to its lane and is delivered, never quarantined.
+    fixture.wait("prequeue delivered", || {
+        fixture.state("prequeue") == Some(queue::MessageState::Processed)
+    });
+    assert!(fixture.has_event("input.repended", |data| data["queue_id"] == "prequeue"));
+    let prequeue = queue::load_message(&fixture.queue().join("processed/prequeue.json")).unwrap();
+    assert!(prequeue.get("recovered").is_none(), "{prequeue:?}");
     assert_eq!(
         fixture.state("proven"),
         Some(queue::MessageState::Processed)
@@ -902,7 +917,7 @@ fn restart_resumes_the_session_and_recovery_settles_inflight_items() {
 }
 
 #[test]
-fn a_harness_crash_after_writing_quarantines_the_item_and_restarts_with_resume() {
+fn a_harness_crash_before_queueing_repends_the_item_and_a_healthy_generation_delivers_it_once() {
     let mut fixture = Fixture::new("crash", "crash");
     fixture.config.max_restarts = 1;
     let config = fixture.config.clone();
@@ -919,17 +934,98 @@ fn a_harness_crash_after_writing_quarantines_the_item_and_restarts_with_resume()
             .count()
             == 2
     });
-    fixture.wait("doomed quarantined", || {
-        fixture.state("doomed") == Some(queue::MessageState::Failed)
+    // #2668: the fake exits on its first input, before `queued`. The harness never queued the
+    // item and no transcript exists, so recovery returns it to its lane instead of consuming it
+    // as possibly submitted (the old expectation this test used to encode).
+    fixture.wait("repended", || {
+        fixture.has_event("input.repended", |data| data["queue_id"] == "doomed")
     });
-    fixture.enqueue("second", "anything", json!({}));
+    assert!(fixture.state("doomed") != Some(queue::MessageState::Failed));
+    assert!(!fixture.queue().join("failed/doomed.json").exists());
     assert_eq!(handle.join().unwrap().unwrap(), 1);
     assert!(fixture.has_event("lifecycle.stopped", |data| data["cause"] == "restart-limit"));
-    // The wrapper that gave up left a restart notice for the next generation.
+    assert!(fixture.state("doomed") != Some(queue::MessageState::Failed));
+    // A healthy generation (the failure gone) delivers it exactly once.
+    for argument in &mut fixture.config.command {
+        if argument == "FAKE_MODE=crash" {
+            *argument = "FAKE_MODE=normal".to_owned();
+        }
+    }
+    assert!(fixture
+        .config
+        .command
+        .iter()
+        .any(|a| a == "FAKE_MODE=normal"));
     let handle = fixture.start();
+    fixture.wait("delivered", || {
+        fixture.state("doomed") == Some(queue::MessageState::Processed)
+    });
+    // The wrapper that gave up left a restart notice for the next generation.
     fixture.wait("notice queued", || fixture.state("restart-g2").is_some());
-    let _ = fixture.request("stop");
-    let _ = handle.join();
+    assert_eq!(
+        fixture
+            .events()
+            .iter()
+            .filter(|event| event.kind == "input.started" && event.data["queue_id"] == "doomed")
+            .count(),
+        1
+    );
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_crash_loop_never_quarantines_and_pending_survive_to_a_healthy_generation() {
+    let mut fixture = Fixture::new("crashloop", "crash");
+    fixture.config.max_restarts = 3;
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &NoHooks));
+    fixture.wait("idle", || {
+        fixture.has_event("status", |data| data["status"] == "idle")
+    });
+    for id in ["loop-a", "loop-b", "loop-c"] {
+        fixture.enqueue(id, "anything", json!({}));
+    }
+    // Every generation dies on its first input, before queueing it. Recovery per restart used
+    // to eat one fresh input per attempt; now the loop gives up with everything still queued.
+    assert_eq!(handle.join().unwrap().unwrap(), 1);
+    assert!(fixture.has_event("lifecycle.stopped", |data| data["cause"] == "restart-limit"));
+    for id in ["loop-a", "loop-b", "loop-c"] {
+        assert!(
+            fixture.state(id) != Some(queue::MessageState::Failed),
+            "{id} was quarantined by the crash loop"
+        );
+        assert!(!fixture.queue().join(format!("failed/{id}.json")).exists());
+        assert!(!fixture
+            .queue()
+            .join(format!("failed/{id}.json.error"))
+            .exists());
+    }
+    for argument in &mut fixture.config.command {
+        if argument == "FAKE_MODE=crash" {
+            *argument = "FAKE_MODE=normal".to_owned();
+        }
+    }
+    assert!(fixture
+        .config
+        .command
+        .iter()
+        .any(|a| a == "FAKE_MODE=normal"));
+    let handle = fixture.start();
+    for id in ["loop-a", "loop-b", "loop-c"] {
+        fixture.wait("delivered", || {
+            fixture.state(id) == Some(queue::MessageState::Processed)
+        });
+        assert_eq!(
+            fixture
+                .events()
+                .iter()
+                .filter(|event| event.kind == "input.started" && event.data["queue_id"] == id)
+                .count(),
+            1,
+            "{id} started more than once"
+        );
+    }
+    fixture.stop(handle);
 }
 
 #[test]

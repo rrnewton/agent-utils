@@ -830,6 +830,33 @@ pub fn transcript_received(path: &Path, uuid: &str) -> bool {
     false
 }
 
+/// Whether the transcript proves no turn ever began for input `uuid`
+/// (#2668): the input id appears nowhere in it. The scan is stricter
+/// than [`transcript_received`]'s turn matching on purpose — any
+/// record naming the input, even a lone queue operation, defeats the
+/// proof, because a resumed harness might still surface it. A missing
+/// transcript proves absence: its path is deterministic for the
+/// session, the wrapper refuses a second writer on the session, and
+/// only a harness that started a turn creates the file. Any other
+/// read error proves nothing.
+#[must_use]
+pub fn transcript_proves_absent(path: &Path, uuid: &str) -> bool {
+    if uuid.is_empty() {
+        return false;
+    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    };
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { return false };
+        if line.contains(uuid) {
+            return false;
+        }
+    }
+    true
+}
+
 /// A `--claude-bin` resolved to the real harness binary (#1221).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedHarnessBinary {
@@ -1072,6 +1099,10 @@ impl super::adapter::HarnessAdapter for ClaudeHarness {
 
     fn transcript_received(&self, transcript: &Path, uuid: &str) -> bool {
         transcript_received(transcript, uuid)
+    }
+
+    fn transcript_proves_absent(&self, transcript: &Path, uuid: &str, _text: &str) -> bool {
+        transcript_proves_absent(transcript, uuid)
     }
 
     fn preview_lines(&self) -> usize {
@@ -1501,6 +1532,16 @@ mod tests {
         assert!(transcript_received(&path, "u-mid"));
         assert!(!transcript_received(&path, "u-lone"));
         assert!(!transcript_received(&dir.join("absent.jsonl"), "u-idle"));
+        // #2668 absence is stricter: any mention of the id — even the lone queue operation
+        // that does not prove receipt — defeats it; a missing transcript proves it.
+        assert!(transcript_proves_absent(&path, "u-never"));
+        assert!(!transcript_proves_absent(&path, "u-idle"));
+        assert!(!transcript_proves_absent(&path, "u-lone"));
+        assert!(transcript_proves_absent(
+            &dir.join("absent.jsonl"),
+            "u-idle"
+        ));
+        assert!(!transcript_proves_absent(&path, ""));
         assert_eq!(
             transcript_path(Path::new("/tmp/a.b"), "s", Path::new("/c")),
             PathBuf::from("/c/projects/-tmp-a-b/s.jsonl")

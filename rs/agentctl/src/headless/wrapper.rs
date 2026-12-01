@@ -21,17 +21,20 @@
 //! `turn-boundary` items (the default) wait until the running turn ends. Higher `priority`
 //! (`urgent`, `normal`, `low`) goes first, then queue order.
 //!
-//! On start, before draining, an `inflight/` item with `paste_started_at` is looked up in Claude
-//! Code's transcript; one the model received moves to `processed/` (`recovered: transcript`),
-//! and the rest go through the queue's standard recovery, which never replays a guess. When the
-//! harness exits unexpectedly it is restarted with `--resume SESSION`, with backoff, up to a
-//! limit; then the wrapper exits nonzero and its supervisor decides.
+//! On start, before draining, an `inflight/` item with `paste_started_at` is looked up in the
+//! harness transcript; one the model received moves to `processed/` (`recovered: transcript`),
+//! one written to a harness that exited before queueing it — no `harness_queued_at`, and the
+//! transcript proving no turn began — returns to its lane (#2668), and only the rest, whose
+//! proof is ambiguous, are quarantined. The same settle runs before a harness restart without
+//! quarantining, so a crash loop never eats one queued input per attempt. When the harness
+//! exits unexpectedly it is restarted with `--resume SESSION`, with backoff, up to a limit;
+//! then the wrapper exits nonzero and its supervisor decides.
 //!
 //! Permission prompts are held for the owner's answer and denied when none comes in time
 //! ([`super::approval`], `#671 headless-approval-surface`); a call the harness or a hook refused
 //! is logged with its full refusal text.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -700,15 +703,33 @@ impl Wrapper {
         }
     }
 
-    /// Settle `inflight/` items before the first drain: proven by the transcript, returned to
-    /// their lane when provably never written, or quarantined.
-    fn recover(&mut self) -> Result<()> {
+    /// Settle `inflight/` items before a harness gets anything: proven by the transcript to
+    /// `processed/`, provably unread back to their lane (#2668), the rest quarantined only
+    /// when `quarantine` is set. Only wrapper start quarantines; before a harness restart an
+    /// ambiguous item stays inflight instead of being consumed on a guess once per attempt.
+    fn recover(&mut self, quarantine: bool) -> Result<()> {
         let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
         let transcript = self.config.transcript();
+        let mut items = Vec::new();
         for path in queue::json_paths(&self.directories.inflight)? {
-            let Ok(mut document) = queue::load_message(&path) else {
+            let Ok(document) = queue::load_message(&path) else {
                 continue;
             };
+            items.push((path, document));
+        }
+        // Batch members share one harness input id, but only the head item is stamped when the
+        // harness queues it: a queued stamp anywhere in the group blocks returning any of it.
+        let queued_groups: HashSet<String> = items
+            .iter()
+            .filter(|(_, document)| document.contains_key("harness_queued_at"))
+            .filter_map(|(_, document)| {
+                document
+                    .get("harness_input_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        for (path, mut document) in items {
             let uuid = document
                 .get("harness_input_id")
                 .and_then(Value::as_str)
@@ -726,6 +747,52 @@ impl Wrapper {
                 _ => false,
             };
             if !proven {
+                // #2668: written to a harness that exited before queueing it (no queued stamp
+                // anywhere in its group) with the transcript proving no turn began: the model
+                // provably never read it, so it returns to its lane. Anything less than that
+                // proof — no transcript to consult, a queued stamp, any transcript record of
+                // the input — stays for the sweep or a later settle, never replayed on a guess.
+                let unread = written
+                    && !document.contains_key("harness_queued_at")
+                    && match (&uuid, &transcript) {
+                        (Some(uuid), Some(transcript)) => {
+                            !queued_groups.contains(uuid)
+                                && self
+                                    .config
+                                    .adapter
+                                    .transcript_proves_absent(transcript, uuid, text)
+                        }
+                        _ => false,
+                    };
+                if unread {
+                    let lane = match document.get("inflight_from").and_then(Value::as_str) {
+                        Some("inbox") => self.directories.inbox.clone(),
+                        Some("inbox.v2") => self.directories.inbox_v2.clone(),
+                        _ => continue,
+                    };
+                    if !lane.is_dir() {
+                        continue;
+                    }
+                    let queue_id = queue::message_id_from_path(&path)?;
+                    strip_stamps(&mut document);
+                    document.remove("possibly_submitted");
+                    document.remove("inflight_at");
+                    document.remove("harness_queued_at");
+                    document.insert("delivery_state".to_owned(), json!("pending"));
+                    atomic_json(&path, &Value::Object(document))?;
+                    let filename = path
+                        .file_name()
+                        .expect("listed path has a file name")
+                        .to_owned();
+                    transition(&path, &lane.join(&filename))?;
+                    queue::remove_claim_lock(&self.directories, &filename);
+                    self.emit(
+                        "input.repended",
+                        Some(&queue_id),
+                        json!({"queue_id": queue_id, "harness_input_id": uuid.clone(),
+                               "reason": "the harness exited before queueing it and no transcript turn exists; returned to its lane"}),
+                    )?;
+                }
                 continue;
             }
             let queue_id = queue::message_id_from_path(&path)?;
@@ -742,13 +809,15 @@ impl Wrapper {
                 json!({"queue_id": queue_id, "harness_input_id": uuid, "recovered": "transcript"}),
             )?;
         }
-        for queue_id in recover_inflight(&self.directories)? {
-            self.emit(
-                "error",
-                Some(&queue_id),
-                json!({"class": "possibly_submitted", "queue_id": queue_id,
-                       "message": "an input written before a restart is not in the transcript; quarantined, never replayed"}),
-            )?;
+        if quarantine {
+            for queue_id in recover_inflight(&self.directories)? {
+                self.emit(
+                    "error",
+                    Some(&queue_id),
+                    json!({"class": "possibly_submitted", "queue_id": queue_id,
+                           "message": "an input written before a restart is not in the transcript; quarantined, never replayed"}),
+                )?;
+            }
         }
         Ok(())
     }
@@ -3024,7 +3093,7 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
             "approval_timeout_s": wrapper.config.approval_timeout.as_secs(),
         }),
     )?;
-    wrapper.recover()?;
+    wrapper.recover(true)?;
     if unclean && generation > 1 {
         let text = wrapper.restart_text("Your headless wrapper restarted after an unclean stop");
         wrapper.enqueue_notice(&format!("restart-g{generation}"), &text)?;
@@ -3088,7 +3157,7 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         }
         if wrapper.harness.is_none() && wrapper.restart_at.is_some_and(|at| Instant::now() >= at) {
             wrapper.restart_at = None;
-            wrapper.recover()?;
+            wrapper.recover(false)?;
             wrapper.spawn_harness(hooks)?;
             wrapper.idle_since = Instant::now();
             wrapper.set_status("idle")?;

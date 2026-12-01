@@ -161,6 +161,17 @@ pub trait HarnessAdapter: std::fmt::Debug + Send + Sync {
         self.transcript_received(transcript, uuid)
     }
 
+    /// Whether the transcript proves no turn ever began for the input
+    /// with this `uuid` and queue `text` (#2668). `true` is a positive
+    /// proof of absence: the transcript was genuinely consulted and
+    /// holds no turn for the input, so the input may return to its
+    /// pending lane. Any doubt — an unreadable or unlocatable
+    /// transcript, a torn record, an ambiguous match — is `false`, and
+    /// the caller fails closed. The default proves nothing.
+    fn transcript_proves_absent(&self, _transcript: &Path, _uuid: &str, _text: &str) -> bool {
+        false
+    }
+
     /// Lines of each tool result kept as its preview by default.
     fn preview_lines(&self) -> usize;
 
