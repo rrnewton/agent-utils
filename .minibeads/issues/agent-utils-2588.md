@@ -39,3 +39,5 @@ Candidate shared resources the tests contend on, to be confirmed by whoever pick
 # Notes
 
 Observed 2026-11-29 and 2026-11-30 during unrelated team-messaging work: full-suite runs intermittently lost one health test while the focused health subset stayed green, and the portable gate stayed green on the same commits. Filed as its own issue so the flake is fixed rather than carried as a known red.
+
+Same signature seen 2026-12-01 in the sibling coordinator crate's library suite: one chat-runtime bridge test failed in a full parallel library run (3,173 passed, 1 failed) and passed in isolation repeatedly, including at reduced thread counts. Whether it shares this issue's root cause is unproven; it is recorded here because the pass-isolated / fail-in-full-run shape matches, and whoever confirms the shared resource should check both suites.
