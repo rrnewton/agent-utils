@@ -415,3 +415,36 @@ def test_snapshot_from_another_image_config_is_never_served(
     with cli._event_memo_scope():
         cli._states_from_events(other, other.machine)
     assert "wrkslots: event snapshot unusable (config)" in capsys.readouterr().err
+
+
+def test_snapshot_holding_an_unnameable_record_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A hash-valid snapshot a stricter validator rejects still falls back.
+
+    The record below fails _validate_name; serving it would refuse the
+    read, so the load declines to a cold replay of the untouched log.
+    """
+
+    _project, config = _write_snapshot(tmp_path, monkeypatch)
+    path = _snapshot_path(config)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["fold"]["active_records"] = [["bad slot!", payload["fold"]["active_records"][0][1]]] if payload["fold"]["active_records"] else [["bad slot!", {}]]
+    payload.pop("sha256", None)
+    payload["sha256"] = cli._event_digest(payload)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with cli._event_memo_scope():
+        result = cli._states_from_events(config, config.machine)
+    assert result == _cold_fold(config)
+    assert "wrkslots: event snapshot unusable" in capsys.readouterr().err
+
+
+def test_snapshot_written_when_every_companion_is_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Positive control: companions at the tip, the snapshot freezes."""
+
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    _project, config = _project_with_events(tmp_path, count=6)
+    _locked_fold(config)
+    assert _snapshot_path(config).exists()

@@ -11298,8 +11298,9 @@ def _snapshot_config_digest(config: Config, machine: str) -> str:
     The fold quarantines archive records and checks record paths against
     the configured layout, roots and landed ref, so a snapshot folded
     under one configuration must never serve under another. The machine
-    is the shard's, not the reader's, so one host may serve another
-    shard's snapshot when the rest of the configuration agrees.
+    is the shard's, not the reader's; the derived Eden mount root still
+    names the writing host's machine, so in practice a snapshot serves
+    only on the host that wrote it.
     """
 
     return _event_digest(
@@ -11540,7 +11541,7 @@ def _snapshot_identity(value: object) -> _EventFileIdentity | None:
 
 
 def _load_event_snapshot(
-    config: Config, machine: str
+    config: Config, machine: str, *, remember: bool = True
 ) -> tuple[int, str, _ReplayFold, tuple[_EventFileIdentity | None, ...]] | None:
     """A verified snapshot's (count, tip, fold, identities), or None.
 
@@ -11563,7 +11564,7 @@ def _load_event_snapshot(
         raw = _as_mapping(
             json.loads(path.read_text(encoding="utf-8")), "event snapshot"
         )
-    except (OSError, ValueError, StateError):
+    except (OSError, ValueError, Refusal, RecursionError):
         _warn_snapshot_unusable(machine, "corrupt")
         return None
     payload = {key: value for key, value in raw.items() if key != "sha256"}
@@ -11597,11 +11598,11 @@ def _load_event_snapshot(
             _warn_snapshot_unusable(machine, "stale")
             return None
         fold, companions = _snapshot_fold_from_obj(raw["fold"])
-    except (IndexError, KeyError, StateError, TypeError, ValueError):
+    except (IndexError, KeyError, OSError, Refusal, TypeError, ValueError):
         _warn_snapshot_unusable(machine, "corrupt")
         return None
     _recheck_replay_repositories(config, fold)
-    if _ACTIVE_EVENT_MEMO:
+    if remember and _ACTIVE_EVENT_MEMO:
         specs = {spec.name: spec for spec in _COMPANION_FOLDS}
         for name, state in companions.items():
             spec = specs.get(name)
@@ -11665,7 +11666,7 @@ def _write_event_snapshot(
     if _outstanding_journals(config, {machine}):
         return
     path = _snapshot_path(config, machine)
-    verified = _load_event_snapshot(config, machine)
+    verified = _load_event_snapshot(config, machine, remember=False)
     existing = 0 if verified is None else verified[0]
     if count - existing < max(_SNAPSHOT_MIN_TAIL, existing // 10):
         return
