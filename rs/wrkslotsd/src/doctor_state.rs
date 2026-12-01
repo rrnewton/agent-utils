@@ -213,6 +213,9 @@ pub(crate) fn parse_doctor(
         } else if let Some(finding) = owner_live_heartbeat_expired(record, slot, machine) {
             findings.push(finding);
         }
+        if let Some(finding) = unbound_owner(record, slot, machine) {
+            findings.push(finding);
+        }
     }
     let journals = parse_journals(root)?;
     if let Some(names) = journals.get("journals").and_then(Value::as_array) {
@@ -334,6 +337,56 @@ fn owner_live_heartbeat_expired(
     finding["remedy"] = json!(
         "if that process is a leftover of the slot's agent, stop it by its PID (never by a name pattern) or have the owner release the slot; if it is the real owner, have it renew its heartbeat; diagnosis alone authorizes no mutation"
     );
+    Some(finding)
+}
+
+/// An agent slot still unbound this long after its create is reported
+/// (#2645), as the Python edition's `_UNBOUND_OWNER_FINDING_SECONDS`.
+const UNBOUND_OWNER_FINDING_SECONDS: i64 = 15 * 60;
+
+/// Python `_unbound_owner_finding`: an `unbound-owner` note for an agent
+/// slot whose owner is still unbound more than
+/// [`UNBOUND_OWNER_FINDING_SECONDS`] after create, with the exact `adopt`
+/// command. The detail carries no live age, so both editions print the
+/// same words at any time.
+fn unbound_owner(record: &Value, slot: Option<&str>, machine: Option<&str>) -> Option<Value> {
+    if !crate::status_state::owner_unbound(record) {
+        return None;
+    }
+    let created_at = record.get("created_at").and_then(Value::as_str)?;
+    let stamp = crate::schema::parse_timestamp_instant(created_at, "created_at").ok()?;
+    let now_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let age = (now_millis - stamp.timestamp_millis()) as f64 / 1000.0;
+    if age <= UNBOUND_OWNER_FINDING_SECONDS as f64 {
+        return None;
+    }
+    let adopt = format!(
+        "wrkslots adopt {} --agent {} --owner-pid \"$PPID\" --expected-generation {}",
+        slot.unwrap_or_default(),
+        record
+            .get("agent")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        record
+            .get("generation")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+    );
+    let mut finding = note(
+        "unbound-owner",
+        slot,
+        machine,
+        format!(
+            "owner {} more than {UNBOUND_OWNER_FINDING_SECONDS}s after create (created {created_at}): its agent never bound itself, so nothing can prove it alive or dead and sweeps must treat the slot as unknown; bind it from the agent's own tool shell with: {adopt}",
+            crate::status_state::UNBOUND_OWNER_TEXT,
+        ),
+    );
+    finding["remedy"] = json!(format!(
+        "from the agent's own tool shell ($PPID is its harness process): {adopt}; if the agent has exited, see 'wrkslots recover-unbound-owner --help'; diagnosis alone authorizes no mutation"
+    ));
     Some(finding)
 }
 
@@ -607,6 +660,9 @@ fn doctor_cli_once(
                 ),
             ));
         } else if let Some(finding) = owner_live_heartbeat_expired(record, slot, machine) {
+            findings.push(finding);
+        }
+        if let Some(finding) = unbound_owner(record, slot, machine) {
             findings.push(finding);
         }
         if let Some(release) = release_for(record) {

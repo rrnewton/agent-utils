@@ -31328,6 +31328,85 @@ def _owner_live_heartbeat_expired_finding(
     return finding
 
 
+#: An agent slot whose owner is still unbound this long after its create is
+#: flagged by doctor (#2645). ``create`` leaves the owner unbound by design:
+#: the coordinator creates, and the agent binds itself with ``wrkslots adopt``
+#: from its own process. A launch that skipped adopt leaves a row that nothing
+#: can prove alive or dead, and a sweep must never read it as dead.
+_UNBOUND_OWNER_FINDING_SECONDS = 15 * 60
+
+#: The words every output uses for a row with no bound owner (#2645).
+UNBOUND_OWNER_TEXT = "unbound (not dead)"
+
+
+def _with_owner_binding(value: dict[str, object]) -> dict[str, object]:
+    """A status row with ``owner_binding``/``owner_binding_detail`` when its owner is unbound.
+
+    Only an unbound agent row gains the keys (#2645): bound rows, validate rows
+    (their run, not an owner process, is their liveness authority), and every
+    row an older wrkslots writes carry no ``owner_binding``, so a consumer reads
+    its absence as "not reported unbound", never as a binding answer.
+    """
+
+    if (
+        value.get("owner") is not None
+        or "owner" not in value
+        or value.get("slot_type", "agent") != "agent"
+    ):
+        return value
+    return {
+        **value,
+        "owner_binding": "unbound",
+        "owner_binding_detail": (
+            f"{UNBOUND_OWNER_TEXT}: no owner process is recorded; the slot was created "
+            "and its agent has not bound itself with 'wrkslots adopt'. Treat it as "
+            "unknown, never as dead"
+        ),
+    }
+
+
+def _adopt_command(record: ActiveRecord) -> str:
+    """The exact adopt command for ``record``, run from its agent's own tool shell."""
+
+    return (
+        f'wrkslots adopt {record.slot} --agent {record.agent} --owner-pid "$PPID" '
+        f"--expected-generation {record.generation}"
+    )
+
+
+def _unbound_owner_finding(
+    record: ActiveRecord, machine: str, *, now: dt.datetime | None = None
+) -> dict[str, object] | None:
+    """Doctor's finding for an agent slot still unbound past the threshold (#2645), or None."""
+
+    if record.owner is not None or record.slot_type != "agent":
+        return None
+    created = _parse_timestamp(record.created_at, f"slot {record.slot} created_at")
+    current = now if now is not None else dt.datetime.now(dt.timezone.utc)
+    age = (current - created).total_seconds()
+    if age <= _UNBOUND_OWNER_FINDING_SECONDS:
+        return None
+    finding = _operational_finding(
+        "unbound-owner",
+        record.slot,
+        machine,
+        # No live age in the detail: consumers relay details into posts, and
+        # the Rust edition must print the same words (as for the
+        # owner-live-heartbeat-expired finding).
+        f"owner {UNBOUND_OWNER_TEXT} more than {_UNBOUND_OWNER_FINDING_SECONDS}s "
+        f"after create (created {record.created_at}): "
+        "its agent never bound itself, so nothing can prove it alive or dead and "
+        "sweeps must treat the slot as unknown; bind it from the agent's own tool "
+        f"shell with: {_adopt_command(record)}",
+    )
+    finding["remedy"] = (
+        f"from the agent's own tool shell ($PPID is its harness process): "
+        f"{_adopt_command(record)}; if the agent has exited, see "
+        "'wrkslots recover-unbound-owner --help'; diagnosis alone authorizes no mutation"
+    )
+    return finding
+
+
 def _host_id() -> str:
     candidates = (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id"))
     failures: list[str] = []
@@ -71393,6 +71472,14 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
     records_started = metrics.start()
 
     def judge(record: ActiveRecord) -> tuple[dict[str, object], bool]:
+        row, running = _judge_record(record)
+        if record.owner is None and record.slot_type == "agent":
+            # #2645, output only (added outside _audit_record, whose rows the
+            # Rust edition mirrors): an unbound owner is unknown, never dead.
+            row = {**row, "owner_binding": "unbound"}
+        return row, running
+
+    def _judge_record(record: ActiveRecord) -> tuple[dict[str, object], bool]:
         return _audit_record(
             config,
             record,
@@ -72931,6 +73018,9 @@ def _slot_findings(
                 live_expired = _owner_live_heartbeat_expired_finding(record, state.machine)
                 if live_expired is not None:
                     findings.append(live_expired)
+            unbound = _unbound_owner_finding(record, state.machine)
+            if unbound is not None:
+                findings.append(unbound)
             released = releases.get((record.machine, record.slot))
             if released is not None:
                 release, void_reason = released
@@ -73377,6 +73467,9 @@ def _doctor_quick(args: argparse.Namespace, config: Config) -> int:
                     )
                     if live_expired is not None:
                         findings.append(live_expired)
+                unbound = _unbound_owner_finding(record, state.machine)
+                if unbound is not None:
+                    findings.append(unbound)
         journal_paths = [
             *_outstanding_journals(config),
             *_validate_batch_seal_journals(config),
@@ -74369,6 +74462,10 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
     eden_section = (
         _eden_cap_section(config, states) if partial_detail is None else None
     )
+    # #2645, output only: an unbound owner is said explicitly, beside the
+    # unchanged owner/owner_state fields (added here, outside _status_record,
+    # whose rows the Rust edition mirrors).
+    records = [_with_owner_binding(value) for value in records]
     # Every outstanding journal, with its actor's liveness (#1700): a
     # dead actor's interrupted mutation must be visible here, not only
     # when an unrelated command later refuses on it.
@@ -74468,6 +74565,8 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
             f"held={'yes' if value['held'] is True else 'no'} "
             f"inconsistencies={len(row_inconsistencies)}"
         )
+        if value.get("owner_binding") == "unbound":
+            print(f"  owner: {_as_str(value['owner_binding_detail'], 'status owner_binding_detail')}")
         release_value = value.get("owner_release")
         if release_value is not None:
             release_obj = _as_mapping(release_value, "status owner_release")

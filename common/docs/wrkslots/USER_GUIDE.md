@@ -393,6 +393,22 @@ the registered liveness command for an agent row) -- beside `owner_state`, which
 recorded owner process's evidence and can read `indeterminate` where the authority answers
 `alive`, for example an ownerless validation row with a live run.
 
+**An unbound owner is not a dead owner (#2645).** `create` without `--owner-pid` publishes the row
+with no owner on purpose: the coordinator creates the slot and the agent then binds itself with
+`wrkslots adopt SLOT --agent AGENT --owner-pid "$PPID" --expected-generation N` from its own tool
+shell. Until it does, the row's `owner` is null and `owner_state` is `indeterminate`. Nothing can
+prove such a row alive or dead, so a sweep or cleanup job must treat it as **unknown** and never as
+dead (a launch that skipped `adopt` once had its live slot's caches swept on exactly that misreading).
+`status` says so explicitly for an agent slot: its JSON row carries `owner_binding: "unbound"` with
+an `owner_binding_detail`, and its text adds an `owner: unbound (not dead): ...` line under the row;
+`audit` JSON rows carry `owner_binding: "unbound"` too. Bound rows, validate rows (their run is
+their liveness authority), and every row an older wrkslots reports carry no `owner_binding`, so its
+absence means "not reported unbound", never a binding answer; the existing fields keep their types
+and meanings. Nothing new is persisted. Both editions print the same words. `doctor`
+reports an agent slot still unbound more than 15 minutes after its create as `unbound-owner`,
+with the exact `adopt` command to run from the agent's own shell (or, if the agent has exited,
+see `wrkslots recover-unbound-owner --help`).
+
 By default `audit`, like `status` and `doctor`, reads only the local machine's shard. A shard
 recorded by another machine (a stale copy, usually) is named in a NOTE -- with its machine and
 modification time, and in the JSON payload's `foreign_shards` -- but never read, so it cannot skew

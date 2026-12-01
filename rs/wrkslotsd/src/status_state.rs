@@ -671,6 +671,41 @@ pub(crate) fn process_state(identity: Option<&Identity>) -> (String, String) {
 /// (#2466), as the Python edition's `_OWNER_ARGV_DISPLAY_LIMIT`.
 const OWNER_ARGV_DISPLAY_LIMIT: usize = 300;
 
+/// The words every output uses for a row with no bound owner (#2645), as
+/// the Python edition's `UNBOUND_OWNER_TEXT`.
+pub(crate) const UNBOUND_OWNER_TEXT: &str = "unbound (not dead)";
+
+/// Whether a stored or status row is an agent slot whose owner is unbound
+/// (#2645): its `owner` key is present and null. Validate rows never are:
+/// their run, not an owner process, is their liveness authority.
+pub(crate) fn owner_unbound(record: &Value) -> bool {
+    record.as_object().is_some_and(owner_unbound_object)
+}
+
+fn owner_unbound_object(object: &Map<String, Value>) -> bool {
+    object.get("owner").is_some_and(Value::is_null)
+        && object
+            .get("slot_type")
+            .and_then(Value::as_str)
+            .unwrap_or("agent")
+            == "agent"
+}
+
+/// Python `_with_owner_binding`: an unbound agent row gains
+/// `owner_binding`/`owner_binding_detail`; every other row is unchanged,
+/// so the keys' absence means "not reported unbound". Output only.
+fn insert_owner_binding(object: &mut Map<String, Value>) {
+    if owner_unbound_object(object) {
+        object.insert("owner_binding".to_string(), json!("unbound"));
+        object.insert(
+            "owner_binding_detail".to_string(),
+            json!(format!(
+                "{UNBOUND_OWNER_TEXT}: no owner process is recorded; the slot was created and its agent has not bound itself with 'wrkslots adopt'. Treat it as unknown, never as dead"
+            )),
+        );
+    }
+}
+
 /// A JSON value as Python's f-string shows it: strings bare, null as None.
 pub(crate) fn display_value(value: Option<&Value>) -> String {
     match value {
@@ -1121,6 +1156,8 @@ fn status_cli_once(
             .collect();
         if let Some(object) = record.as_object_mut() {
             object.insert("storage_inconsistencies".to_string(), Value::Array(mine));
+            // #2645, output only, as Python adds it beside the shared row.
+            insert_owner_binding(object);
         }
         records.push(record);
     }
@@ -1210,6 +1247,9 @@ fn status_cli_once(
             if flag("held") { "yes" } else { "no" },
             row_inconsistencies,
         ));
+        if record.get("owner_binding").and_then(Value::as_str) == Some("unbound") {
+            out.push_str(&format!("  owner: {}\n", text("owner_binding_detail")));
+        }
         if let Some(release) = record.get("owner_release").filter(|value| !value.is_null()) {
             out.push_str(&format!(
                 "  {} (event {})\n",

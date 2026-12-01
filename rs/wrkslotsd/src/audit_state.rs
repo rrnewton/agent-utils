@@ -7873,7 +7873,14 @@ pub(crate) fn parse_audit(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let sealed = seal_by_slot.get(&(machine.to_string(), slot.to_string()));
-        let (row, running) = verdict?;
+        let (mut row, running) = verdict?;
+        if crate::status_state::owner_unbound(record) {
+            // #2645, output only (outside audit_record, as Python adds it
+            // outside _audit_record): an unbound owner is unknown, never dead.
+            if let Some(object) = row.as_object_mut() {
+                object.insert("owner_binding".to_string(), json!("unbound"));
+            }
+        }
         running_agent_count += i64::from(running);
         if let Some((generation, _path)) = sealed {
             represented_seals.insert((machine.to_string(), slot.to_string(), *generation));
