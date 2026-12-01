@@ -6183,6 +6183,21 @@ def _checkout_deletion_unproven(
         bind = _worktrees_bind_slot(config, path)
         if bind is not None:
             return f"its worktrees-image bind record ({bind}) still exists"
+    if config.worktrees_image is not None and not config.worktrees_image.direct:
+        # A record found by its target, whatever its key (a relocated
+        # unrecorded mount is recorded under its mount root's name), still
+        # names storage for this slot (follow-up 5 cold check SHOULD-1).
+        try:
+            records = worktreesimage.load_bind_records(config.control)
+        except worktreesimage.WorktreesImageError as exc:
+            return f"the worktrees-image bind records cannot be read ({exc})"
+        slot_paths = {os.path.abspath(fenced_slot), os.path.abspath(canonical)}
+        for key, bind_record in sorted(records.items()):
+            if bind_record.target is not None and os.path.abspath(bind_record.target) in slot_paths:
+                return (
+                    f"the worktrees-image bind record {key} (subvolume {bind_record.subvolume}) "
+                    f"still targets {bind_record.target}"
+                )
     for path in (canonical, fenced_slot):
         image = _slot_image_at(config, path)
         if image is not None:
@@ -6271,6 +6286,50 @@ def _absent_beneath(
         os.close(fd)
 
 
+def _missing_on_mount(control: Path, path: Path, expected: int) -> str | None:
+    """None when ``path`` is provably absent on the control directory's own mount.
+
+    Walks up from ``path`` to its nearest existing ancestor at or below
+    ``control``, opens it ``O_NOFOLLOW``, requires its mount id to be
+    ``expected`` (the control directory's), and confirms the first missing
+    component is absent through that descriptor. A path outside ``control``,
+    or an ancestor on another mount, refuses.
+    """
+
+    control_abs = Path(os.path.abspath(control))
+    missing = Path(os.path.abspath(path))
+    if missing != control_abs and control_abs not in missing.parents:
+        return f"{path} is not inside the control directory {control}, so its absence cannot be checked on its mount"
+    while missing != control_abs:
+        ancestor = missing.parent
+        try:
+            fd = os.open(ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            missing = ancestor
+            continue
+        except OSError as exc:
+            return f"{ancestor} cannot be opened to check {path}'s absence ({exc})"
+        try:
+            reached = _fd_mount_id(fd, str(ancestor))
+            if reached != expected:
+                return (
+                    f"{ancestor} reaches mount {reached}, not the control directory's mount {expected}: "
+                    f"another mount covers it or one of its parents, so {path} missing proves nothing"
+                )
+            try:
+                os.stat(missing.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                return f"{missing} cannot be checked ({exc})"
+            return f"{missing} exists through the control directory's mount but could not be opened"
+        except Refusal as exc:
+            return str(exc)
+        finally:
+            os.close(fd)
+    return f"the control directory {control} itself is missing"
+
+
 def _plain_absence_unproven(
     config: Config, fenced_slot: Path, canonical: Path, relative: str
 ) -> str | None:
@@ -6287,7 +6346,7 @@ def _plain_absence_unproven(
     """
 
     try:
-        control_fd = os.open(config.control, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        control_fd = os.open(config.control, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except OSError as exc:
         return f"the control directory {config.control} cannot be opened ({exc})"
     try:
@@ -6301,7 +6360,12 @@ def _plain_absence_unproven(
         try:
             parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
         except FileNotFoundError:
-            continue  # no parent, so no slot directory and no checkout there
+            # A missing parent proves nothing by itself: a mount over a higher
+            # directory hides it just the same (follow-up 5 cold check MUST-1).
+            missing = _missing_on_mount(config.control, parent, expected)
+            if missing is not None:
+                return missing
+            continue
         except OSError as exc:
             return f"{parent} cannot be opened to check the slot's absence ({exc})"
         try:

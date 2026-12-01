@@ -5066,6 +5066,73 @@ def test_a_plain_directory_checkout_is_proven_gone_only_through_its_own_mount(
         assert why is not None and expected in why, why
 
 
+@pytest.mark.parametrize("covered", (False, True))
+def test_a_missing_slot_parent_is_judged_on_the_control_directorys_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, covered: bool
+) -> None:
+    """#2392 follow-up 5 cold check MUST-1 (plain directories): when the slot's parent directory
+    is missing, the proof used to `continue` for both slot paths and return "proven". Now the
+    nearest existing ancestor must be on the control directory's own mount, and the missing
+    component is looked up through it. A mount over that ancestor (simulated: it reports another
+    mount id) refuses; on 5d9c3996 it was proven. Uncovered is the control."""
+
+    import dataclasses as _dataclasses
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    config = _dataclasses.replace(config, worktrees=config.control / "wt" / "slots")
+    record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
+    ancestor = canonical.parent.parent
+    ancestor.mkdir(parents=True, exist_ok=True)
+    assert not canonical.parent.exists()  # the validate directory itself is missing
+    if covered:
+        real = wrkslots._fd_mount_id
+        label = str(ancestor)
+        monkeypatch.setattr(wrkslots, "_fd_mount_id", lambda fd, shown: real(fd, shown) + (5 if shown == label else 0))
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product")
+    if covered:
+        assert why is not None and "another mount covers it or one of its parents" in why, why
+    else:
+        assert why is None, why
+
+
+def test_a_bind_record_found_by_its_target_refuses_whatever_its_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 follow-up 5 cold check SHOULD-1 (bind layout): a relocated unrecorded mount is
+    recorded under its mount root's name, so a record keyed X with subvolume X can target this
+    slot's canonical path. <image>/<slot> is absent, but <image>/X holds the live checkout; the
+    proof used to look only for a record keyed by the slot's name and proved it deleted (on
+    5d9c3996). Now any record whose target is the fenced or canonical path refuses."""
+
+    import dataclasses as _dataclasses
+
+    config = _image_config(tmp_path, direct=False)
+    config = _dataclasses.replace(config, worktrees=config.control / "slots")
+    assert config.worktrees_image is not None
+    image = config.worktrees_image.image_file(config.root)
+    image.write_bytes(b"")
+    point = worktreesimage.image_mount_dir(config.control)
+    (point / "X" / "product").mkdir(parents=True)  # the live checkout, in subvolume X
+    record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
+    worktreesimage.save_bind_records(
+        config.control, {"X": worktreesimage.BindRecord(subvolume="X", target=str(canonical))}
+    )
+    entries = [slotimage.MountEntry(mount_point=point, fstype="btrfs", source="/dev/loop7", device="0:77",
+                                    root="/", mount_id=_real_mount_id(point), parent_id=1)]
+    sysblock = tmp_path / "sysblock"
+    (sysblock / "loop7" / "loop").mkdir(parents=True)
+    (sysblock / "loop7" / "loop" / "backing_file").write_text(f"{image}\n", encoding="utf-8")
+    monkeypatch.setattr(slotimage, "SYS_BLOCK", sysblock)
+    monkeypatch.setattr(slotimage, "mount_table", lambda: list(entries))
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product")
+    assert why is not None and "the worktrees-image bind record X (subvolume X) still targets" in why, why
+
+
 def test_recovery_reads_the_deletion_proof_again_right_before_the_retirement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
