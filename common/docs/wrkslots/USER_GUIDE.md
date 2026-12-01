@@ -1187,7 +1187,11 @@ the image mount itself (the topmost mount there by the mount-id chain, with no o
 over it or over one of its parents); the directory that holds the slot is opened and must be on
 that same mount, and the slot's names are looked up through that open directory. A mount at the
 slot path itself counts only if it is the slot's own storage (its bind of the image subvolume, or
-its per-slot image) and is what a lookup of the path reaches. Otherwise recover refuses
+its per-slot image shown from its root), is what a lookup of the path reaches, and the checkout is
+absent when looked up through it. Plain-directory slots need the same kind of proof: the
+directory holding the slot must be on the control directory's own mount, nothing may be mounted on
+the slot directory, and the checkout must be absent at both the fenced and the canonical path. A
+per-slot image record whose image file is gone refuses. Otherwise recover refuses
 `checkout-not-proven-deleted` and changes no lock or registration. The per-file emptying walks are skipped, so a
 large validation tree goes in one operation instead of file by file. Slots without that backing
 (per-slot disk images, plain directories, and image slots with initialized submodules) keep the

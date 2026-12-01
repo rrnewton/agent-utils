@@ -4746,7 +4746,7 @@ def test_a_missing_slot_checkout_is_proven_deleted_only_by_this_projects_mounted
         else:
             canonical.mkdir(parents=True)
     _image_world(tmp_path, monkeypatch, config, mounts, backed_by)
-    why = wrkslots._checkout_deletion_unproven(config, record, fenced)
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product")
     if expected is None:
         assert why is None, why
     else:
@@ -4828,7 +4828,7 @@ def test_the_direct_layout_proof_reads_the_topmost_mount_and_this_images_own_loo
         )
     backing = f"{image} (deleted)" if case == "backing-file-deleted" else str(image)
     _direct_world(tmp_path, monkeypatch, config, entries, backing)
-    why = wrkslots._checkout_deletion_unproven(config, record, fenced)
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product")
     if case == "single-proper-bind":
         assert why is None, why
         return
@@ -4873,7 +4873,7 @@ def test_a_mount_stacked_on_the_image_point_decides_by_its_topmost_layer(
     fenced = wrkslots._slot_directory(config, "val1", "validate").parent / f".val1.fenced.1.{'0' * 32}"
     for table in ([lower, upper], [upper, lower]):
         monkeypatch.setattr(slotimage, "mount_table", lambda table=table: list(table))
-        why = wrkslots._checkout_deletion_unproven(config, record, fenced)
+        why = wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product")
         assert why is not None and "is tmpfs, not the btrfs worktrees image" in why, why
 
 
@@ -4914,7 +4914,7 @@ def test_a_mount_at_the_slot_path_decides_only_as_the_slots_own_visible_storage(
     (sysblock / "loop7" / "loop" / "backing_file").write_text(f"{image}\n", encoding="utf-8")
     monkeypatch.setattr(slotimage, "SYS_BLOCK", sysblock)
     monkeypatch.setattr(slotimage, "mount_table", lambda: list(entries))
-    why = wrkslots._checkout_deletion_unproven(config, record, fenced)
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product")
     if case == "the-slots-own-bind":
         assert why is None, why
     else:
@@ -4950,7 +4950,7 @@ def test_a_mount_over_the_directory_between_the_image_and_the_slot_refuses(
     (sysblock / "loop7" / "loop" / "backing_file").write_text(f"{image}\n", encoding="utf-8")
     monkeypatch.setattr(slotimage, "SYS_BLOCK", sysblock)
     monkeypatch.setattr(slotimage, "mount_table", lambda: list(entries))
-    assert wrkslots._checkout_deletion_unproven(config, record, fenced) is None  # control: nothing covers it
+    assert wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product") is None  # control: nothing covers it
     real_fd_mount_id = wrkslots._fd_mount_id
     covered = str(canonical.parent)
 
@@ -4958,8 +4958,112 @@ def test_a_mount_over_the_directory_between_the_image_and_the_slot_refuses(
         return real + 5 if label == covered else real_fd_mount_id(fd, label)
 
     monkeypatch.setattr(wrkslots, "_fd_mount_id", covering)
-    why = wrkslots._checkout_deletion_unproven(config, record, fenced)
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product")
     assert why is not None and "another mount covers it or one of its parents" in why, why
+
+
+def test_the_slots_own_bind_at_canonical_proves_nothing_while_the_checkout_is_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2392 follow-up 4 cold check SHOULD-2 (bind layout): the caller saw the checkout missing
+    under the FENCED path, but the slot's live, visible bind sits at CANONICAL with the checkout
+    in it. The storage mount now decides only with the checkout absent THROUGH that verified
+    mount; here it is present, so it refuses (on ec2eac91 it was proven deleted)."""
+
+    import dataclasses as _dataclasses
+
+    config = _image_config(tmp_path, direct=False)
+    config = _dataclasses.replace(config, worktrees=config.control / "slots")
+    assert config.worktrees_image is not None
+    image = config.worktrees_image.image_file(config.root)
+    image.write_bytes(b"")
+    point = worktreesimage.image_mount_dir(config.control)
+    record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
+    (canonical / "product").mkdir(parents=True)  # the LIVE checkout, in the slot's bind
+    entries = [
+        slotimage.MountEntry(mount_point=point, fstype="btrfs", source="/dev/loop7", device="0:77",
+                             root="/", mount_id=_real_mount_id(point), parent_id=1),
+        slotimage.MountEntry(mount_point=canonical, fstype="btrfs", source="/dev/loop7", device="0:77",
+                             root="/val1", mount_id=_real_mount_id(canonical), parent_id=2),
+    ]
+    sysblock = tmp_path / "sysblock"
+    (sysblock / "loop7" / "loop").mkdir(parents=True)
+    (sysblock / "loop7" / "loop" / "backing_file").write_text(f"{image}\n", encoding="utf-8")
+    monkeypatch.setattr(slotimage, "SYS_BLOCK", sysblock)
+    monkeypatch.setattr(slotimage, "mount_table", lambda: list(entries))
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product")
+    assert why is not None and f"its checkout {canonical / 'product'} still exists" in why, why
+    (canonical / "product").rmdir()
+    assert wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product") is None
+
+
+@pytest.mark.parametrize("root", ("/sub", "/"))
+def test_a_per_slot_image_mount_counts_only_at_the_image_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str
+) -> None:
+    """#2392 follow-up 4 cold check SHOULD-1: a bind of an EMPTY SUBDIRECTORY of the slot's own
+    per-slot image laid over the slot path is the same loop device, and a lookup reaches it;
+    it must refuse (on ec2eac91 it proved the live checkout underneath deleted). The image root
+    is the control."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    image = tmp_path / "slot.img"
+    image.write_bytes(b"")
+    monkeypatch.setattr(wrkslots, "_slot_image_at", lambda _c, _p: types.SimpleNamespace(slot_image=image))
+    record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
+    entries = [slotimage.MountEntry(mount_point=fenced, fstype="ext4", source="/dev/loop7", device="7:7",
+                                    root=root, mount_id=_real_mount_id(fenced), parent_id=1)]
+    sysblock = tmp_path / "sysblock"
+    (sysblock / "loop7" / "loop").mkdir(parents=True)
+    (sysblock / "loop7" / "loop" / "backing_file").write_text(f"{image}\n", encoding="utf-8")
+    monkeypatch.setattr(slotimage, "SYS_BLOCK", sysblock)
+    monkeypatch.setattr(slotimage, "mount_table", lambda: list(entries))
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product")
+    if root == "/":
+        assert why is None, why
+    else:
+        assert why is not None and "shows /sub of the slot's image, not its root" in why, why
+
+
+@pytest.mark.parametrize("case", ("tmpfs-over-the-validate-dir", "image-record-without-its-file",
+                                  "checkout-at-canonical", "plain-and-gone"))
+def test_a_plain_directory_checkout_is_proven_gone_only_through_its_own_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """#2392 follow-up 4 cold check SHOULD-3: with no worktrees image the function used to prove
+    deletion with no check at all. Now a tmpfs over the slots (validate) directory refuses, a
+    per-slot image record whose file is gone refuses, and a checkout still present at the
+    canonical path refuses; a plain checkout really gone is proven (the control). On ec2eac91
+    the first three were proven deleted."""
+
+    project, _repository, _remote = t.make_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    record = cast("wrkslots.ActiveRecord", types.SimpleNamespace(slot="val1", slot_type="validate"))
+    canonical = wrkslots._slot_directory(config, "val1", "validate")
+    fenced = canonical.parent / f".val1.fenced.1.{'0' * 32}"
+    fenced.mkdir(parents=True)  # the fenced slot directory, its checkout gone
+    expected = None
+    if case == "tmpfs-over-the-validate-dir":
+        real = wrkslots._fd_mount_id
+        covered = str(canonical.parent)
+        monkeypatch.setattr(wrkslots, "_fd_mount_id", lambda fd, label: real(fd, label) + (5 if label == covered else 0))
+        expected = "not the control directory's mount"
+    elif case == "image-record-without-its-file":
+        monkeypatch.setattr(wrkslots, "_slot_image_at", lambda _c, _p: types.SimpleNamespace(slot_image=tmp_path / "gone.img"))
+        expected = "which is gone; refusing rather than proving"
+    elif case == "checkout-at-canonical":
+        (canonical / "product").mkdir(parents=True)
+        expected = f"its checkout {canonical / 'product'} still exists"
+    why = wrkslots._checkout_deletion_unproven(config, record, fenced, fenced / "product")
+    if expected is None:
+        assert why is None, why
+    else:
+        assert why is not None and expected in why, why
 
 
 def test_recovery_reads_the_deletion_proof_again_right_before_the_retirement(
@@ -4980,7 +5084,7 @@ def test_recovery_reads_the_deletion_proof_again_right_before_the_retirement(
     _shutil.rmtree(fenced)
     calls: list[int] = []
 
-    def proof(_config: object, _record: object, _fenced: object) -> str | None:
+    def proof(_config: object, _record: object, _fenced: object, _checkout: object) -> str | None:
         calls.append(1)
         return None if len(calls) == 1 else "the test made the proof fail at the re-read"
 

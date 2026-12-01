@@ -6121,7 +6121,9 @@ def _worktrees_bind_slot(config: Config, path: Path) -> str | None:
     return None
 
 
-def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slot: Path) -> str | None:
+def _checkout_deletion_unproven(
+    config: Config, record: ActiveRecord, fenced_slot: Path, checkout_path: Path
+) -> str | None:
     """Why a validate checkout missing from this mount view is NOT proven deleted, or None.
 
     A missing path proves deletion only where the slot's storage cannot be
@@ -6143,37 +6145,55 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
     """
 
     canonical = _slot_directory(config, record.slot, record.slot_type)
+    relative = os.path.relpath(checkout_path, fenced_slot)
+    if relative.startswith(".."):
+        return f"the checkout path {checkout_path} is not inside {fenced_slot}"
     try:
         table = slotimage.mount_table()
     except slotimage.ImageError as exc:
         return f"the mount table cannot be read ({exc})"
+    # Exit 1: the slot's own storage is mounted at the fenced or canonical
+    # path. It decides only when the topmost layer there is what a lookup
+    # reaches, is provably this slot's own storage, and the checkout is
+    # absent THROUGH that verified mount (follow-up 3/4 cold checks SHOULD-A,
+    # SHOULD-2): every listed mount at either path must pass, and at least one.
+    saw_storage = False
     for path in (fenced_slot, canonical):
         target = Path(os.path.abspath(path))
         if not any(entry.mount_point == target for entry in table):
             continue
-        # A mount listed at the slot path decides (the storage is here and the
-        # checkout is gone from it) only when its topmost layer is what a
-        # lookup of the path reaches AND is provably this slot's own storage;
-        # anything else (a tmpfs over the live bind, or alone) refuses
-        # (follow-up 3 cold check SHOULD-A).
         top, why = _topmost_mount_at(table, path)
         if top is None:
             return why
         hidden = _mount_visible_at(top, path)
         if hidden is not None:
             return hidden
-        return _slot_storage_mismatch(config, record, path, top)
+        mismatch = _slot_storage_mismatch(config, record, path, top)
+        if mismatch is not None:
+            return mismatch
+        if relative == ".":
+            return f"the slot's own storage is mounted at {path}, and that is the checkout itself"
+        absent = _absent_beneath(path, [relative], top, what="its checkout")
+        if absent is not None:
+            return absent
+        saw_storage = True
+    if saw_storage:
+        return None
     for path in (fenced_slot, canonical):
         bind = _worktrees_bind_slot(config, path)
         if bind is not None:
             return f"its worktrees-image bind record ({bind}) still exists"
     for path in (canonical, fenced_slot):
         image = _slot_image_at(config, path)
-        if image is not None and os.path.lexists(image.slot_image):
-            return f"its per-slot image {image.slot_image} still exists"
+        if image is not None:
+            if os.path.lexists(image.slot_image):
+                return f"its per-slot image {image.slot_image} still exists"
+            # A record whose image file is gone proves nothing (SHOULD-3).
+            return f"its per-slot image record names {image.slot_image}, which is gone; refusing rather than proving"
     settings = config.worktrees_image
     if settings is None:
-        return None
+        # Exit 4: plain directories (SHOULD-3).
+        return _plain_absence_unproven(config, fenced_slot, canonical, relative)
     image_entry, not_mounted = _configured_image_mount(config, settings)
     if image_entry is None:
         return f"{not_mounted}, so its slot subvolume cannot be seen"
@@ -6210,7 +6230,9 @@ def _checkout_deletion_unproven(config: Config, record: ActiveRecord, fenced_slo
     return _absent_beneath(worktreesimage.image_mount_dir(config.control), [record.slot], image_entry)
 
 
-def _absent_beneath(parent: Path, names: Sequence[str], layer: slotimage.MountEntry) -> str | None:
+def _absent_beneath(
+    parent: Path, names: Sequence[str], layer: slotimage.MountEntry, *, what: str = "its slot subvolume"
+) -> str | None:
     """None when ``parent`` is reached on exactly ``layer`` and no name in ``names`` exists in it.
 
     Follow-up 3 cold check SHOULD-B and NIT1: the directory between the image
@@ -6241,12 +6263,81 @@ def _absent_beneath(parent: Path, names: Sequence[str], layer: slotimage.MountEn
                 continue
             except OSError as exc:
                 return f"{parent / name} cannot be checked ({exc})"
-            return f"its slot subvolume {parent / name} still exists in the mounted image"
+            return f"{what} {parent / name} still exists in the mounted storage"
         return None
     except Refusal as exc:
         return str(exc)
     finally:
         os.close(fd)
+
+
+def _plain_absence_unproven(
+    config: Config, fenced_slot: Path, canonical: Path, relative: str
+) -> str | None:
+    """Exit 4: a plain-directory slot's checkout is proven gone only through its own mount.
+
+    Follow-up 4 cold check SHOULD-3: with no worktrees image and no per-slot
+    image, the slot directories live on the control directory's file system.
+    Each slot path's parent is opened (``O_NOFOLLOW``) and must be on the
+    control directory's own mount (a tmpfs over the slots directory, or over
+    a parent, refuses); the slot directory, when present, is opened through
+    it and must be on that mount too (nothing mounted on it); and the
+    checkout is looked up through that descriptor. A checkout found at
+    either path refuses.
+    """
+
+    try:
+        control_fd = os.open(config.control, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        return f"the control directory {config.control} cannot be opened ({exc})"
+    try:
+        expected = _fd_mount_id(control_fd, str(config.control))
+    except Refusal as exc:
+        return str(exc)
+    finally:
+        os.close(control_fd)
+    for slot_path in dict.fromkeys((fenced_slot, canonical)):
+        parent = slot_path.parent
+        try:
+            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue  # no parent, so no slot directory and no checkout there
+        except OSError as exc:
+            return f"{parent} cannot be opened to check the slot's absence ({exc})"
+        try:
+            reached = _fd_mount_id(parent_fd, str(parent))
+            if reached != expected:
+                return (
+                    f"{parent} reaches mount {reached}, not the control directory's mount {expected}: "
+                    "another mount covers it or one of its parents"
+                )
+            try:
+                slot_fd = os.open(
+                    slot_path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent_fd
+                )
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                return f"{slot_path} cannot be opened to check the checkout's absence ({exc})"
+            try:
+                if _fd_mount_id(slot_fd, str(slot_path)) != expected:
+                    return f"something is mounted on {slot_path}"
+                if relative == ".":
+                    return f"the checkout directory {slot_path} still exists"
+                try:
+                    os.stat(relative, dir_fd=slot_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    return f"{slot_path / relative} cannot be checked ({exc})"
+                return f"its checkout {slot_path / relative} still exists"
+            finally:
+                os.close(slot_fd)
+        except Refusal as exc:
+            return str(exc)
+        finally:
+            os.close(parent_fd)
+    return None
 
 
 def _loop_backing_mismatch(source: str, image_file: Path, point: Path) -> str | None:
@@ -6274,6 +6365,10 @@ def _slot_storage_mismatch(
 
     image = _slot_image_at(config, path)
     if image is not None:
+        if posixpath.normpath(top.root) != "/":
+            # A bind of a subdirectory of the slot's own image is the same
+            # loop device but not the slot's storage (follow-up 4 SHOULD-1).
+            return f"the mount at {path} shows {top.root} of the slot's image, not its root"
         return _loop_backing_mismatch(top.source, image.slot_image, path)
     settings = config.worktrees_image
     if settings is not None and not settings.direct:
@@ -6287,6 +6382,8 @@ def _slot_storage_mismatch(
                 subvolume = worktreesimage.load_bind_records(config.control)[bind].subvolume
             except (worktreesimage.WorktreesImageError, KeyError) as exc:
                 return f"the bind record of {path} cannot be read ({exc})"
+            if not subvolume or subvolume in (".", "..") or "/" in subvolume or os.path.isabs(subvolume):
+                return f"the bind record of {path} names an invalid subvolume {subvolume!r}"
         wanted = posixpath.join(image_entry.root, subvolume)
         if top.device != image_entry.device or posixpath.normpath(top.root) != wanted:
             return (
@@ -73161,7 +73258,11 @@ def _drop_retirement_proof(retired_fd: int, moved: str) -> str | None:
             0o600,
             dir_fd=retired_fd,
         )
-        os.close(fd)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(retired_fd)
     except OSError as exc:
         return (
             f"its proof marker could not be removed ({unlink_error}) and no veto could be "
@@ -74233,7 +74334,7 @@ def _finish_remove_paths_in_policy(
             # #2392 cold review: "not visible here" is not "deleted": while
             # the slot's storage may still exist where this command cannot
             # see it, nothing about its registration changes.
-            unproven = _checkout_deletion_unproven(config, record, fenced_slot)
+            unproven = _checkout_deletion_unproven(config, record, fenced_slot, path)
             if unproven is not None:
                 raise Refusal(
                     f"checkout-not-proven-deleted: checkout {checkout.name} of validate "
@@ -74318,7 +74419,7 @@ def _finish_remove_paths_in_policy(
                     if retire is not None:
                         # Round-3 follow-up NIT: the proof is read again right
                         # before the retirement, not only before the unlock.
-                        again = _checkout_deletion_unproven(config, record, fenced_slot)
+                        again = _checkout_deletion_unproven(config, record, fenced_slot, paths_to_judge[0])
                         if again is not None:
                             print(
                                 f"wrkslots: registration-pending: checkout {checkout.name} of "
