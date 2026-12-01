@@ -1179,7 +1179,11 @@ runs and no branch is deleted (#2392). After the delete has returned, exactly th
 registration is retired in every repository that registers it (`registration-removed:`), the
 same exact retirement as on the file-by-file path below; one that cannot be retired is reported
 `registration-pending:`. Each branch stays and is reported `branch-pending:` (#2406). Recovery
-of an interrupted removal does the same once the checkout is proven gone. The per-file emptying walks are skipped, so a
+of an interrupted removal does the same once the checkout is proven gone. With a worktrees image,
+"proven gone" means that this project's image is mounted at its configured place (btrfs from a
+loop device backed by the project's image file; in the direct layout, the validate directory bound
+from the image), and that the slot's subvolume is absent from it. Otherwise recover refuses
+`checkout-not-proven-deleted` and changes no lock or registration. The per-file emptying walks are skipped, so a
 large validation tree goes in one operation instead of file by file. Slots without that backing
 (per-slot disk images, plain directories, and image slots with initialized submodules) keep the
 file-by-file path: `git worktree remove` in the recorded repository, then, in every other
@@ -1188,7 +1192,11 @@ nothing else (#2392): only the administrative directory whose `gitdir` names thi
 fenced or recorded path, unlocked, with the path still missing; it is moved out of
 `.git/worktrees/` (to `.git/wrkslots-retired-worktrees/`), the path is checked again, and only
 then deleted, never through a symlink or across a mount. A locked one, or one whose path exists
-again, is kept and reported `registration-pending:`. No removal route runs a repository-wide
+again, is kept and reported `registration-pending:`. The directory moved must be the one inspected:
+it is re-read after the move, and anything unexpected (a reused name, a lock taken meanwhile, an
+error) moves it back. If its name was taken again it is parked as `<name>.<hex>.kept` in
+`.git/wrkslots-retired-worktrees/`, which wrkslots reports and never deletes. A leftover there from
+an interrupted retirement is deleted later only while it is unlocked and its path is still missing. No removal route runs a repository-wide
 `git worktree prune`, which would also drop other slots' unlocked registrations whose paths are
 unavailable at that moment (an unmounted image). `reap-stray-worktrees` is not a removal route
 and still runs its own prune.
