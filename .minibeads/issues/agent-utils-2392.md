@@ -9,7 +9,7 @@ labels:
 - validate
 - reclamation
 created_at: 2026-11-27T11:58:00-05:00
-updated_at: 2026-11-30T17:49:00-05:00
+updated_at: 2026-11-30T20:52:00-05:00
 ---
 
 # Description
@@ -87,3 +87,16 @@ Related: #2376 (named census causes, parked), #1883, #2379, #2380.
 - The kill step refuses `slice-has-child-slices` (new result name) when the slot's slice nests other slices.
 - REMAINING repository-wide prune, not a removal route: `wrkslots reap-stray-worktrees` (both editions: Python `_cmd_reap_stray_worktrees`, Rust `reap_strays.rs`) still runs `git worktree prune --expire now` in each source repository, behind its own guard (dry run by default; `--apply` refuses live or unpushed work and preserves a rescue ref first). It can drop an unlocked registration whose path is unavailable at that moment. Follow-up: give it the same exact retirement (a new issue, to be numbered by coordb).
 - The lead, 2026-11-30 4:51 PM ET, reversing D3 for this case only: after the PROVEN subvolume delete (and in recovery once the checkout is proven gone), exactly this checkout's registration is retired with the same exact helper. Branches stay branch-pending (C10). This is one separate commit, so it can be dropped.
+
+[opus 5] cl-census, 2026-11-30 (the lead's teardown design input, 7:54 PM ET; the split agreed with coordb the same evening). Evidence: six validate checkouts from 11-17/18 were deleted while still mounted, as private binds in the host namespace. Mount namespaces cloned from the host kept copies, so the btrfs cleaner could not free their subvolumes. The requirements for a deterministic teardown:
+1. propagation that reaches cloned namespaces (shared or slave), or sandboxes that do not clone the validate mounts;
+2. every view unmounted before the subvolume delete, with the bind record dropped first, under the `RECLAIM.<slot>.lock` marker (#2238);
+3. a post-delete check that the subvolume left btrfs's deleted list, or a named report of what still pins it.
+
+- #2392 covers part of (2). The unit-proof teardown kills the validation's slice, then unmounts every host view once, without lazy. `EBUSY` refuses with nothing deleted, and content beneath the bind refuses and re-binds, so a deleted subvolume still bound in the host namespace cannot come out of this path. Config loads do not re-bind the slot during the teardown, because its removal is journaled (`ensure_binds` skips journaled and fenced slots).
+- Moved to #2619, after a scratch probe decides shared or unbindable:
+  - all of (1);
+  - the rest of (2): views in cloned namespaces; the `RECLAIM.<slot>.lock` marker on the unit-proof path, held from before the unmount until the record is dropped; and the record dropped before the delete and put back on a refused delete (today the unit-proof path drops it after the delete, so that a refused delete can re-bind);
+  - all of (3): it needs a new privileged read (`btrfs subvolume list -d`, or `btrfs subvolume sync` with a backstop), and naming what pins it needs the namespace scan that slice 8 dropped.
+- The user guide's worktrees-image `binds` bullet says a namespace that starts later "does not inherit a copy". That is wrong for a namespace cloned while the bind exists: it gets a copy at clone time, and a later unmount in the host does not reach a private copy. #2392 leaves that sentence alone; #2619 corrects it with the probe's outcome.
+- Correction to the slot-state home line above: "every route" means every route that deletes the home (the ordinary remove tail and `reclaim-orphan-state`). The unit-proof teardown keeps the home and reports `state-home-kept`.
