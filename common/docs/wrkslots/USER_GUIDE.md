@@ -1182,7 +1182,9 @@ same exact retirement as on the file-by-file path below; one that cannot be reti
 of an interrupted removal does the same once the checkout is proven gone. With a worktrees image,
 "proven gone" means that this project's image is mounted at its configured place (btrfs from a
 loop device backed by the project's image file; in the direct layout, the validate directory bound
-from the image), and that the slot's subvolume is absent from it. Otherwise recover refuses
+from the image), and that the slot's subvolume is absent from it. A lookup of that place must reach
+the image mount itself (the topmost mount there by the mount-id chain, with no other mount laid
+over it or over one of its parents). Otherwise recover refuses
 `checkout-not-proven-deleted` and changes no lock or registration. The per-file emptying walks are skipped, so a
 large validation tree goes in one operation instead of file by file. Slots without that backing
 (per-slot disk images, plain directories, and image slots with initialized submodules) keep the
@@ -1194,7 +1196,7 @@ fenced or recorded path, unlocked, with the path still missing; it is moved out 
 then deleted, never through a symlink or across a mount. A locked one, or one whose path exists
 again, is kept and reported `registration-pending:`. The directory moved must be the one inspected:
 it is re-read after the move, and anything unexpected (a reused name, a lock taken meanwhile, an
-error) moves it back. If its name was taken again it is parked as `<name>.<hex>.kept` in
+error) moves it back; retirements in one repository take turns. If its name was taken again it is parked as `<name>.<hex>.kept` in
 `.git/wrkslots-retired-worktrees/`, which wrkslots reports and never deletes. A retirement deletes
 the directory only after writing a proof marker (`<name>.<hex>.proven`, its device and inode)
 once every check after the move passed. A leftover from an interrupted retirement is deleted later
