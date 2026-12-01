@@ -1128,7 +1128,13 @@ impl HarnessAdapter for MuseHarness {
         })
     }
 
-    fn transcript_verdict(&self, transcript: &Path, uuid: &str, text: &str) -> TranscriptVerdict {
+    fn transcript_verdict(
+        &self,
+        transcript: &Path,
+        uuid: &str,
+        text: &str,
+        _written_at: Option<f64>,
+    ) -> TranscriptVerdict {
         // One journal read for both proofs. The journal read is the
         // recorded session's own file; a journal rotated by session
         // compaction is a different session's file and proves nothing
@@ -1140,7 +1146,10 @@ impl HarnessAdapter for MuseHarness {
             return TranscriptVerdict::Unknown;
         };
         let id_mentioned = journal.contains(uuid);
-        let escaped = serde_json::to_string(text).unwrap_or_default();
+        // Torn-row matching compares the trimmed text too: what the
+        // harness queues is trimmed, a `--file` text is not.
+        let trimmed = text.trim();
+        let escaped = serde_json::to_string(trimmed).unwrap_or_default();
         let escaped_inner = escaped
             .strip_prefix('"')
             .and_then(|inner| inner.strip_suffix('"'))
@@ -1161,7 +1170,10 @@ impl HarnessAdapter for MuseHarness {
                     }
                 }
                 Err(_) => {
-                    if row.contains(text) || row.contains(escaped_inner) {
+                    if row.contains(text)
+                        || (!trimmed.is_empty() && row.contains(trimmed))
+                        || row.contains(escaped_inner)
+                    {
                         torn_prompt = true;
                     }
                 }
@@ -1796,19 +1808,19 @@ mod tests {
         assert!(!h.transcript_proves_absent(&dir.join("absent.jsonl"), "u-new", "never sent"));
         assert!(!h.transcript_proves_absent(&journal, "u-new", ""));
         assert_eq!(
-            h.transcript_verdict(&journal, "u-exec", "anything"),
+            h.transcript_verdict(&journal, "u-exec", "anything", None),
             TranscriptVerdict::Received
         );
         assert_eq!(
-            h.transcript_verdict(&journal, "u-new", "never sent"),
+            h.transcript_verdict(&journal, "u-new", "never sent", None),
             TranscriptVerdict::Absent
         );
         assert_eq!(
-            h.transcript_verdict(&journal, "u-other", "twice"),
+            h.transcript_verdict(&journal, "u-other", "twice", None),
             TranscriptVerdict::Unknown
         );
         assert_eq!(
-            h.transcript_verdict(&dir.join("absent.jsonl"), "u-new", "never sent"),
+            h.transcript_verdict(&dir.join("absent.jsonl"), "u-new", "never sent", None),
             TranscriptVerdict::Unknown
         );
         assert!(!MuseHarness::serve().transcript_proof_names_input_id());

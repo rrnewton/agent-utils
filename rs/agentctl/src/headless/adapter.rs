@@ -221,8 +221,19 @@ pub trait HarnessAdapter: std::fmt::Debug + Send + Sync {
     /// Received, absent or unknown for one input, judged in one
     /// transcript read where the harness supports it (recovery over a
     /// crash-loop backlog must not re-read a large transcript per
-    /// item). The default composes the two proofs above.
-    fn transcript_verdict(&self, transcript: &Path, uuid: &str, text: &str) -> TranscriptVerdict {
+    /// item). `written_at` is when the wrapper wrote the input (unix
+    /// seconds), when the queue item records it: transcript activity
+    /// that can only be ordered against the write (a queued-input
+    /// record carrying no input id) is judged against it, and unknown
+    /// ordering fails closed. The default composes the two proofs above
+    /// and ignores the write time.
+    fn transcript_verdict(
+        &self,
+        transcript: &Path,
+        uuid: &str,
+        text: &str,
+        _written_at: Option<f64>,
+    ) -> TranscriptVerdict {
         if self.transcript_received_for(transcript, uuid, text) {
             TranscriptVerdict::Received
         } else if self.transcript_proves_absent(transcript, uuid, text) {

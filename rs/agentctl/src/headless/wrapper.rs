@@ -759,7 +759,8 @@ impl Wrapper {
         if !inflight_batches.is_empty() {
             // Bound the settled scan (#2668 review): a settled or quarantined head was
             // written no earlier than its members were claimed, so older files cannot
-            // name an inflight batch. Without a usable claim stamp on every batch
+            // name an inflight batch. Ten minutes of margin covers clock steps and
+            // coarse file timestamps. Without a usable claim stamp on every batch
             // item, scan everything. Metadata doubt includes the file.
             let batch_items: Vec<&Map<String, Value>> = items
                 .iter()
@@ -776,7 +777,9 @@ impl Wrapper {
                     .iter()
                     .filter_map(|document| document.get("inflight_at").and_then(Value::as_f64))
                     .reduce(f64::min)
-                    .map(|seconds| std::time::UNIX_EPOCH + Duration::from_secs_f64(seconds))
+                    .map(|seconds| {
+                        std::time::UNIX_EPOCH + Duration::from_secs_f64((seconds - 600.0).max(0.0))
+                    })
             } else {
                 None
             };
@@ -804,26 +807,29 @@ impl Wrapper {
                 }
             }
         }
-        // One transcript verdict per (input id, text): id-exact proofs share it across a
-        // batch group, prompt-based proofs still judge each member's own text.
-        let mut verdicts: HashMap<(String, String), TranscriptVerdict> = HashMap::new();
+        // One transcript verdict per (input id, text, write second): id-exact proofs
+        // share it across a batch group, prompt-based proofs still judge each
+        // member's own text, and enqueue ordering is judged at second granularity.
+        let mut verdicts: HashMap<(String, String, Option<i64>), TranscriptVerdict> =
+            HashMap::new();
         for (path, mut document) in items {
             let uuid = document
                 .get("harness_input_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let written = document.contains_key("paste_started_at");
+            let written_at = document.get("paste_started_at").and_then(Value::as_f64);
             let text = document
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let verdict = match (&uuid, &transcript) {
                 (Some(uuid), Some(transcript)) if written => *verdicts
-                    .entry((uuid.clone(), text.to_owned()))
+                    .entry((uuid.clone(), text.to_owned(), written_at.map(|s| s as i64)))
                     .or_insert_with(|| {
                         self.config
                             .adapter
-                            .transcript_verdict(transcript, uuid, text)
+                            .transcript_verdict(transcript, uuid, text, written_at)
                     }),
                 _ => TranscriptVerdict::Unknown,
             };

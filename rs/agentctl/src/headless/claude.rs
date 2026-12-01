@@ -848,16 +848,23 @@ pub fn transcript_received(path: &Path, uuid: &str) -> bool {
 /// What the transcript proves about input `uuid` with queue `text`, in
 /// one scan (#2668). Absence is stricter than [`transcript_received`]'s
 /// turn matching on purpose: any record naming the input id defeats it,
-/// and so does a `queue-operation` `enqueue` record carrying the input
-/// text — real enqueue records carry `{timestamp, sessionId, content}`
-/// with no input id at all (only `remove` carries `commandUuid`), so an
-/// input Claude read and queued but never started is visible only by
-/// its text, combined batch text included. A missing transcript proves
+/// and so does a `queue-operation` `enqueue` record at or after the
+/// write: real enqueue records carry `{timestamp, sessionId}` and, for
+/// interactively queued text, `content` — never an input id (only
+/// `remove` carries `commandUuid`) — and headless (`sdk-cli`) enqueues
+/// mostly have no content at all, so the record's timestamp against
+/// `written_at` is the attribution available; unknown ordering fails
+/// closed. A missing transcript proves
 /// absence: its path is deterministic for the session, the wrapper
 /// refuses a second writer on the session, and only a harness that
 /// started a turn creates the file. Any other read error proves nothing.
 #[must_use]
-pub fn transcript_verdict(path: &Path, uuid: &str, text: &str) -> TranscriptVerdict {
+pub fn transcript_verdict(
+    path: &Path,
+    uuid: &str,
+    text: &str,
+    written_at: Option<f64>,
+) -> TranscriptVerdict {
     if uuid.is_empty() {
         return TranscriptVerdict::Unknown;
     }
@@ -868,6 +875,9 @@ pub fn transcript_verdict(path: &Path, uuid: &str, text: &str) -> TranscriptVerd
         }
         Err(_) => return TranscriptVerdict::Unknown,
     };
+    // Queued text is compared trimmed: Claude trims what it queues, and a
+    // `--file` text commonly ends in a newline.
+    let text = text.trim();
     let escaped = serde_json::to_string(text).unwrap_or_default();
     let escaped_inner = escaped
         .strip_prefix('"')
@@ -894,12 +904,21 @@ pub fn transcript_verdict(path: &Path, uuid: &str, text: &str) -> TranscriptVerd
         };
         if entry.get("type").and_then(Value::as_str) == Some("queue-operation")
             && entry.get("operation").and_then(Value::as_str) == Some("enqueue")
-            && entry
-                .get("content")
-                .and_then(Value::as_str)
-                .is_some_and(|content| !text.is_empty() && content.contains(text))
         {
-            mentioned = true;
+            // Any enqueue at or after the write (or of unknown order)
+            // defeats absence, content or not: headless enqueues mostly
+            // carry no content to compare (landing 1b).
+            let enqueued_at = entry
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(rfc3339_unix_seconds);
+            let after_write = match (written_at, enqueued_at) {
+                (Some(written), Some(enqueued)) => enqueued >= written,
+                _ => true,
+            };
+            if after_write {
+                mentioned = true;
+            }
             continue;
         }
         if !names_id {
@@ -924,11 +943,81 @@ pub fn transcript_verdict(path: &Path, uuid: &str, text: &str) -> TranscriptVerd
     }
 }
 
+/// Unix seconds for an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]`
+/// with `Z` or a `±HH:MM` offset), the spellings transcripts carry.
+/// Anything else proves nothing and returns `None`.
+fn rfc3339_unix_seconds(text: &str) -> Option<f64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| -> Option<i64> { text.get(range)?.parse().ok() };
+    let (year, month, day) = (field(0..4)?, field(5..7)?, field(8..10)?);
+    let (hour, minute, second) = (field(11..13)?, field(14..16)?, field(17..19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour >= 24
+        || minute >= 60
+        || second > 60
+    {
+        return None;
+    }
+    let mut rest = &text[19..];
+    let mut fraction = 0.0_f64;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits: String = after_dot
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            return None;
+        }
+        fraction = format!("0.{digits}").parse().ok()?;
+        rest = &after_dot[digits.len()..];
+    }
+    let offset = match rest {
+        "Z" | "z" => 0_i64,
+        _ if rest.len() == 6
+            && (rest.starts_with('+') || rest.starts_with('-'))
+            && rest.as_bytes()[3] == b':' =>
+        {
+            let sign = if rest.starts_with('-') { -1 } else { 1 };
+            let hours: i64 = rest.get(1..3)?.parse().ok()?;
+            let minutes: i64 = rest.get(4..6)?.parse().ok()?;
+            if hours >= 24 || minutes >= 60 {
+                return None;
+            }
+            sign * (hours * 3600 + minutes * 60)
+        }
+        _ => return None,
+    };
+    // Days from civil date (Howard Hinnant's algorithm), epoch 1970-01-01.
+    let shifted_year = if month <= 2 { year - 1 } else { year };
+    let era = if shifted_year >= 0 {
+        shifted_year
+    } else {
+        shifted_year - 399
+    } / 400;
+    let year_of_era = shifted_year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some((days * 86_400 + hour * 3600 + minute * 60 + second - offset) as f64 + fraction)
+}
+
 /// Whether the transcript proves no turn ever began for input `uuid`
-/// with queue `text`.
+/// with queue `text`, without a write time to order queue records
+/// against (any enqueue then defeats absence).
 #[must_use]
 pub fn transcript_proves_absent(path: &Path, uuid: &str, text: &str) -> bool {
-    transcript_verdict(path, uuid, text) == TranscriptVerdict::Absent
+    transcript_verdict(path, uuid, text, None) == TranscriptVerdict::Absent
 }
 
 /// A `--claude-bin` resolved to the real harness binary (#1221).
@@ -1179,8 +1268,14 @@ impl super::adapter::HarnessAdapter for ClaudeHarness {
         transcript_proves_absent(transcript, uuid, text)
     }
 
-    fn transcript_verdict(&self, transcript: &Path, uuid: &str, text: &str) -> TranscriptVerdict {
-        transcript_verdict(transcript, uuid, text)
+    fn transcript_verdict(
+        &self,
+        transcript: &Path,
+        uuid: &str,
+        text: &str,
+        written_at: Option<f64>,
+    ) -> TranscriptVerdict {
+        transcript_verdict(transcript, uuid, text, written_at)
     }
 
     fn transcript_proof_names_input_id(&self) -> bool {
@@ -1608,11 +1703,14 @@ mod tests {
             &path,
             [
                 // Sanitized real queue-operation shapes: enqueue carries the queued
-                // text and no input id; only remove carries commandUuid.
-                json!({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-01T00:00:00.000Z", "sessionId": "s-test", "content": "lone text"}).to_string(),
-                json!({"type": "queue-operation", "operation": "remove", "timestamp": "2026-12-01T00:00:01.000Z", "sessionId": "s-test", "commandUuid": "u-removed", "deliveryId": "d-test", "reason": "cancelled", "content": "removed text"}).to_string(),
+                // text and no input id; only remove carries commandUuid; headless
+                // (sdk-cli) enqueue records mostly carry no content at all.
+                json!({"type": "queue-operation", "operation": "enqueue", "timestamp": "2001-09-09T01:46:40.000Z", "sessionId": "s-test", "content": "lone text"}).to_string(),
+                json!({"type": "queue-operation", "operation": "remove", "timestamp": "2001-09-09T01:46:41.000Z", "sessionId": "s-test", "commandUuid": "u-removed", "deliveryId": "d-test", "reason": "cancelled", "content": "removed text"}).to_string(),
+                json!({"type": "queue-operation", "operation": "enqueue", "timestamp": "2001-09-09T01:46:42.000Z", "sessionId": "s-test"}).to_string(),
                 json!({"type": "user", "uuid": "u-idle"}).to_string(),
                 json!({"type": "attachment", "attachment": {"type": "queued_command", "source_uuid": "u-mid"}}).to_string(),
+                "{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"content\":\"torn tex".to_owned(),
             ]
             .join("\n"),
         )
@@ -1621,9 +1719,10 @@ mod tests {
         assert!(transcript_received(&path, "u-mid"));
         assert!(!transcript_received(&path, "u-removed"));
         assert!(!transcript_received(&dir.join("absent.jsonl"), "u-idle"));
-        // #2668 absence: an enqueue carrying the text (no id in the record) and a
-        // remove naming the id both defeat it; a missing transcript proves it.
-        assert!(transcript_proves_absent(&path, "u-never", "never sent"));
+        // #2668 absence: without a write time any enqueue defeats it (enqueue
+        // records carry no id, headless ones mostly no content either); a
+        // remove naming the id defeats it; a missing transcript proves it.
+        assert!(!transcript_proves_absent(&path, "u-never", "never sent"));
         assert!(!transcript_proves_absent(&path, "u-idle", "x"));
         assert!(!transcript_proves_absent(&path, "u-other", "lone text"));
         assert!(!transcript_proves_absent(&path, "u-removed", "x"));
@@ -1634,19 +1733,31 @@ mod tests {
         ));
         assert!(!transcript_proves_absent(&path, "", "x"));
         assert_eq!(
-            transcript_verdict(&path, "u-idle", "x"),
+            transcript_verdict(&path, "u-idle", "x", None),
             TranscriptVerdict::Received
         );
+        // Written before both enqueues: each is at or after the write.
         assert_eq!(
-            transcript_verdict(&path, "u-other", "lone text"),
+            transcript_verdict(&path, "u-other", "lone text", Some(999_999_999.0)),
+            TranscriptVerdict::Unknown
+        );
+        // Written after every enqueue: none of them can be this input.
+        assert_eq!(
+            transcript_verdict(&path, "u-never", "never sent", Some(1_000_000_003.0)),
+            TranscriptVerdict::Absent
+        );
+        // The contentless sdk-cli enqueue after the write still defeats absence.
+        assert_eq!(
+            transcript_verdict(&path, "u-never", "never sent", Some(1_000_000_001.0)),
+            TranscriptVerdict::Unknown
+        );
+        // A torn record carrying the trimmed text defeats it at any write time.
+        assert_eq!(
+            transcript_verdict(&path, "u-never", "torn tex\n", Some(1_000_000_003.0)),
             TranscriptVerdict::Unknown
         );
         assert_eq!(
-            transcript_verdict(&path, "u-never", "never sent"),
-            TranscriptVerdict::Absent
-        );
-        assert_eq!(
-            transcript_verdict(&dir.join("absent.jsonl"), "u-idle", "x"),
+            transcript_verdict(&dir.join("absent.jsonl"), "u-idle", "x", None),
             TranscriptVerdict::Absent
         );
         assert_eq!(
@@ -1654,6 +1765,25 @@ mod tests {
             PathBuf::from("/c/projects/-tmp-a-b/s.jsonl")
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rfc3339_timestamps_parse_to_unix_seconds() {
+        assert_eq!(
+            rfc3339_unix_seconds("2001-09-09T01:46:40.000Z"),
+            Some(1_000_000_000.0)
+        );
+        assert_eq!(
+            rfc3339_unix_seconds("2001-09-09T02:46:40.500+01:00"),
+            Some(1_000_000_000.5)
+        );
+        assert_eq!(
+            rfc3339_unix_seconds("2001-09-09T00:46:40.000-01:00"),
+            Some(1_000_000_000.0)
+        );
+        assert_eq!(rfc3339_unix_seconds("2001-09-09 01:46:40"), None);
+        assert_eq!(rfc3339_unix_seconds("garbage"), None);
+        assert_eq!(rfc3339_unix_seconds("2001-13-09T01:46:40.000Z"), None);
     }
 
     #[test]
