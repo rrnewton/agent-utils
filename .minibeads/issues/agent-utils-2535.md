@@ -2,6 +2,7 @@
 title: 'screenshots-agent-replies-jump-timeout: the screenshot walk sometimes times out walking into state 82-agent-replies-jump'
 status: open
 priority: 2
+assignee: cl-flaketriage
 issue_type: bug
 labels:
 - vibe-talk
@@ -9,7 +10,7 @@ labels:
 - flake-triage
 - known-red
 created_at: 2026-11-28T20:44:00-05:00
-updated_at: 2026-11-28T20:44:00-05:00
+updated_at: 2026-12-01T07:50:00-05:00
 ---
 
 # Description
@@ -38,3 +39,5 @@ The screenshot harness steps (`vibe-talk.shots.screenshots-desks`, and the phone
 # Notes
 
 Filed 2026-11-28 at the lead coordinator's request (number allocated by the coordinator). It becomes a known-red signature once filed (liaison 1229). Related: #2175 (browser-load family), #2483 (the A/B used as the main control), #2536 (known-red entries by signature).
+
+2026-12-01 (cl-flaketriage): taken under #2655. Kept reds show a 45 s wait_for_function timeout (the harness multiplies a 15 s wait by 3); the red walks ran at normal pace up to this scene. From reading the code (inference): the scene scrolls once to the foot and waits for the jump chip, without the settle and re-scroll that scene 81 does. Next: the instrumented focused walks name the failing wait and the page state, then the wait gets fixed.

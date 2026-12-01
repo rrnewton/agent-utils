@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T01:30:00-05:00
-updated_at: 2026-12-01T04:30:00-05:00
+updated_at: 2026-12-01T07:50:00-05:00
 ---
 
 # Description
@@ -45,3 +45,5 @@ Filed 2026-12-01 by cl-flaketriage for coordb; the number is from coordb. Main-c
 None is a Page.screenshot timeout, and the TargetClosedError lines appear in green logs too. The red walks ran at the normal pace up to the failing scene. Trees that touch the page, server or harness fail at the same rate as others. Overlap with other gates roughly doubles the odds, without significance (desks p 0.17, phones p 0.08) and with no dose-response. Other gates' browser walks are not the cause: the six main controls ran beside them and passed. Inference: the in-gate CPU box (the step's 4-CPU limit inside the gate's 48-CPU scope) matters more. The browser cap is per gate only.
 From reading the code (inference): scene 82 scrolls once and waits for the jump chip, without the settle and re-scroll that scene 81 does; scenes 153/154 call scroll_into_view_if_needed once on the last row, with no retry; and walk_profile keeps only the first error line, so the failing wait is never named.
 Plan: instrument the failing waits (name each one, record the page state, save a failure screenshot); run the focused scenes 20-30 times solo, under CPU quotas, and concurrently; fix the scene waits where a setup reproduces it.
+
+2026-12-01 (cl-flaketriage): this issue is the umbrella for the concurrency and CPU-box question and for the harness instrumentation (91661067c: a failed scene names its last wait, records the page state, and saves a failure screenshot). The scene-wait fixes go under the scene issues, now assigned to cl-flaketriage: #2535 (82-agent-replies-jump timeout) and #2540 (153/154-label-longpress detached). The focused walks run after the instrumentation lands. A solo run is truly solo, and load1 is recorded per run; under CPU quotas when the host is busy.

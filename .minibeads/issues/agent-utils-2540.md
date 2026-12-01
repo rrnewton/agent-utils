@@ -2,6 +2,7 @@
 title: 'screenshots-label-longpress-detached: the phone screenshot walk sometimes fails walking into state 153-label-longpress-sheet with "Element is not attached to the DOM"'
 status: open
 priority: 2
+assignee: cl-flaketriage
 issue_type: bug
 labels:
 - vibe-talk
@@ -9,7 +10,7 @@ labels:
 - flake-triage
 - hot-host
 created_at: 2026-11-28T21:47:00-05:00
-updated_at: 2026-11-28T21:47:00-05:00
+updated_at: 2026-12-01T07:50:00-05:00
 ---
 
 # Description
@@ -46,3 +47,5 @@ updated_at: 2026-11-28T21:47:00-05:00
 # Notes
 
 Filed by `cl-rule346` at the lead coordinator's request (2026-11-28; number pre-assigned), from the nightly main-tip gate on 0dbaf822. Issue only, no code. Related: #2175 (browser-load family), #2535 (scene 82, a different signature), #2531 (the still-list wait pattern), #2279 (the label long-press feature these states show).
+
+2026-12-01 (cl-flaketriage): taken under #2655. Kept reds fail about 2 s after the previous capture with "Element is not attached to the DOM" (a race, not a timeout). One was on a main-tip gate (0dbaf8220, state 153). From reading the code (inference): the scene calls scroll_into_view_if_needed once on the last row, with no retry, and a re-render right after load detaches it. Next: the instrumented focused walks, then a locator that re-resolves and retries.
