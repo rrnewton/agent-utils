@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import cast
 
 from playwright.sync_api import Locator, Page, Route, sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 import browser_waits
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -116,6 +117,46 @@ RAW_FILES: dict[str, str] = {
 }
 NEXT_KEY = "github:octo/widgets@main:docs/next.md"
 NEXT_URL = "https://github.com/octo/widgets/blob/main/docs/next.md"
+# guide.md is the document on screen, drawn with its link to next.md carrying next.md's GitHub
+# address (`#2674`): its OWN heading, not merely a heading. Going back to the list and opening
+# guide.md leaves the previous document's heading in the reader until guide.md is drawn, so a
+# wait for "#doc-body h1" alone was met by the wrong document.
+GUIDE_READY_JS = """(url) => {
+  const body = document.getElementById('doc-body');
+  const heading = body && body.querySelector('h1');
+  const link = body && [...body.querySelectorAll('a')].find((a) => a.textContent.includes('the next document'));
+  return !!heading && heading.textContent.trim() === 'Guide index' && !!link && link.getAttribute('href') === url;
+}"""
+# What the reader showed and what a click hit, for a popup that never came (`#2674`).
+CLICK_PROBE_JS = """() => {
+  window.__docClicks = [];
+  document.addEventListener('click', (event) => {
+    const t = event.target instanceof Element ? event.target : null;
+    window.__docClicks.push({tag: t ? t.tagName : String(event.target), text: t ? t.textContent.trim().slice(0, 60) : '',
+      href: t && t.closest('a') ? t.closest('a').getAttribute('href') : null, ctrl: event.ctrlKey});
+  }, {capture: true});
+}"""
+READER_STATE_JS = """() => {
+  const body = document.getElementById('doc-body');
+  const link = body && [...body.querySelectorAll('a')].find((a) => a.textContent.includes('the next document'));
+  return {heading: body && body.querySelector('h1') ? body.querySelector('h1').textContent.trim() : null,
+          href: link ? link.getAttribute('href') : null, clicks: window.__docClicks || []};
+}"""
+
+
+def check_guide_ready_controls(page: Page) -> None:
+    """`#2674`: GUIDE_READY_JS refuses the previous document's heading still up, guide.md's heading
+    before its link is drawn, and a link without its GitHub address; it accepts guide.md drawn."""
+    cases = (
+        ("<div id='doc-body'><h1>Demo deployment report</h1><p>Reading.</p></div>", False),
+        ("<div id='doc-body'><h1>Guide index</h1><p>Start with the next document</p></div>", False),
+        ("<div id='doc-body'><h1>Guide index</h1><a href='next.md'>the next document</a></div>", False),
+        (f"<div id='doc-body'><h1>Guide index</h1><a href='{NEXT_URL}'>the next document</a></div>", True),
+    )
+    for html, ready in cases:
+        page.set_content(html)
+        check(bool(page.evaluate(GUIDE_READY_JS, NEXT_URL)) is ready,
+              f"the guide-ready wait {'refused' if ready else 'accepted'} {html!r}")
 
 
 class RawHandler(BaseHTTPRequestHandler):
@@ -553,6 +594,7 @@ def main() -> int:
                 page = ctx.new_page()
                 browser_waits.hot_host_timeouts(page)
                 ctx.set_default_timeout(HANG_BACKSTOP_MS)
+                check_guide_ready_controls(page)
                 page.add_init_script(
                     f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)}); }} catch (e) {{}}")
                 page.goto(base + "/?v=docs", wait_until="load")
@@ -936,11 +978,18 @@ def main() -> int:
                 dctx.route("https://example.com/**",
                            lambda route: route.fulfill(status=200, body="example stub"))
                 dpage.locator("#documents-list .doc-card", has_text="guide.md").click()
-                dpage.wait_for_selector("#doc-body h1", timeout=HANG_BACKSTOP_MS)
-                with dctx.expect_page(timeout=HANG_BACKSTOP_MS) as popup_info:
-                    dpage.locator("#doc-body a", has_text="the next document") \
-                        .click(modifiers=["Control"])
-                popup = popup_info.value
+                # guide.md's own heading and its link with next.md's GitHub address (`#2674`).
+                dpage.wait_for_function(GUIDE_READY_JS, arg=NEXT_URL, timeout=HANG_BACKSTOP_MS)
+                dpage.evaluate(CLICK_PROBE_JS)
+                try:
+                    with dctx.expect_page(timeout=HANG_BACKSTOP_MS) as popup_info:
+                        dpage.locator("#doc-body a", has_text="the next document") \
+                            .click(modifiers=["Control"])
+                    popup = popup_info.value
+                except PlaywrightTimeoutError:
+                    raise AssertionError(
+                        "the ctrl+click on the guide's link opened no page by the hang backstop; the reader "
+                        f"and what the click hit: {dpage.evaluate(READER_STATE_JS)}") from None
                 deadline = time.time() + 10
                 while not github_requests and popup.url == "about:blank" and time.time() < deadline:
                     time.sleep(0.1)
