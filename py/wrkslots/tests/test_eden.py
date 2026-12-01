@@ -446,10 +446,20 @@ def test_remove_sequence_cleans_and_stops() -> None:
     ) in calls
     # The slot's own daemon unit is stopped, disabled and verified
     # gone (#1702); no other unit and no shared daemon is named.
+    # The disable carries --no-reload (#2694): a plain disable reloads
+    # the user manager implicitly. stop/is-active keep their exact
+    # argv (neither reloads).
     unit = eden.unit_name("/slot/.eden-state")
     assert ("systemctl", "--user", "stop", unit) in calls
-    assert ("systemctl", "--user", "disable", unit) in calls
+    assert ("systemctl", "--user", "disable", "--no-reload", unit) in calls
     assert ("systemctl", "--user", "is-active", unit) in calls
+    # No implicit-reload verb runs without --no-reload (#2694).
+    reload_verbs = {"enable", "disable", "link", "mask", "preset", "revert"}
+    for call in calls:
+        if call[:2] == ("systemctl", "--user") and len(call) > 2:
+            assert call[2] != "daemon-reload"
+            if call[2] in reload_verbs:
+                assert "--no-reload" in call, call
     assert unit.startswith("edenfs@") and unit.endswith(".service")
     assert all(
         "/slot/.eden-state" in eden.unit_name("/slot/.eden-state")
@@ -466,6 +476,25 @@ def test_remove_sequence_cleans_and_stops() -> None:
     assert eden.remove_sequence(
         failing, "/slot/.eden-state", "/slot/checkout", (), (), 0
     ) == ("eden remove failed: busy",)
+
+
+def test_remove_sequence_disable_failure_names_no_reload_argv() -> None:
+    unit = eden.unit_name("/slot/.eden-state")
+
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        if "remove" in argv:
+            return (0, "", "")
+        if tuple(argv) == ("systemctl", "--user", "disable", "--no-reload", unit):
+            return (1, "", "boom")
+        return (0, "", "")
+
+    problems = eden.remove_sequence(
+        _guarded(runner), "/slot/.eden-state", "/slot/checkout", (), (), 0
+    )
+    assert problems == (
+        f"cannot disable the slot's daemon unit {unit}: "
+        f"boom; run 'systemctl --user disable --no-reload {unit}'",
+    )
 
 
 def test_provision_clone_info_redirects() -> None:

@@ -1144,13 +1144,21 @@ def remove_sequence(
     # (#1702): `eden stop` alone leaves the systemd unit able to
     # restart the daemon, which the removal census then refuses.
     # The shared default daemon (no --config-dir) is never named.
+    # `disable` passes --no-reload (#2694): a plain disable reloads
+    # the user manager implicitly, which can lose other teams'
+    # metered runs; --no-reload still removes the enablement
+    # symlinks, and the is-active census below reads live state.
     unit = unit_name(config_dir)
     for verb in ("stop", "disable"):
-        rc, _out, stderr = runner(["systemctl", "--user", verb, unit])
+        argv = ["systemctl", "--user", verb]
+        if verb == "disable":
+            argv.append("--no-reload")
+        argv.append(unit)
+        rc, _out, stderr = runner(argv)
         if rc != 0 and "not loaded" not in stderr:
             return (
                 f"cannot {verb} the slot's daemon unit {unit}: "
-                f"{stderr.strip()}; run 'systemctl --user {verb} {unit}'",
+                f"{stderr.strip()}; run '{' '.join(argv)}'",
             )
     rc, stdout, _err = runner(["systemctl", "--user", "is-active", unit])
     if stdout.strip() == "active":
