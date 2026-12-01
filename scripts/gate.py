@@ -1858,21 +1858,54 @@ KNOWN_RED_MAX_DAYS = 14
 KNOWN_RED_TAIL_BYTES = 64 * 1024
 
 
-def _known_red_signatures(entry: dict[str, object]) -> list[re.Pattern[str]]:
-    raw = entry.get("signature")
+def _known_red_patterns(entry: dict[str, object], key: str, what: str) -> list[re.Pattern[str]]:
+    """The compiled regular expressions of `entry[key]` (one, or a list of
+    them). Refused: none, one that does not compile, and one that matches
+    the empty string, which would match any short or empty text."""
+    raw = entry.get(key)
     sources = [raw] if isinstance(raw, str) else raw
     if not isinstance(sources, list) or not sources \
             or not all(isinstance(one, str) and one for one in sources):
-        raise ValueError("needs signature: one regular expression, or a list of them, "
-                         "matched against the failed step's log tail")
+        raise ValueError(f"needs {key}: one regular expression, or a list of them, {what}")
     patterns: list[re.Pattern[str]] = []
     for one in sources:
         assert isinstance(one, str)
         try:
-            patterns.append(re.compile(one, re.MULTILINE))
+            pattern = re.compile(one, re.MULTILINE)
         except re.error as exc:
-            raise ValueError(f"its signature {one!r} is not a regular expression: {exc}") from exc
+            raise ValueError(f"its {key} {one!r} is not a regular expression: {exc}") from exc
+        if pattern.search("") is not None:
+            raise ValueError(f"its {key} {one!r} matches the empty string, so any text would match")
+        patterns.append(pattern)
     return patterns
+
+
+@dataclasses.dataclass(frozen=True)
+class _KnownRedForm:
+    """One loaded known-red entry: either a log form (`signatures`, and the
+    failing tests it covers in `tests`) or a CPU-timeout form (`culprit`,
+    matched against the run journal)."""
+    entry: dict[str, object]
+    signatures: list[re.Pattern[str]]
+    culprit: list[re.Pattern[str]]
+    tests: list[str]
+
+
+def _known_red_form(entry: dict[str, object]) -> _KnownRedForm:
+    cpu = entry.get("cpu_timeout", False)
+    if not isinstance(cpu, bool):
+        raise ValueError("cpu_timeout must be true or false")
+    tests = entry.get("tests", [])
+    if not isinstance(tests, list) or not all(isinstance(one, str) and one for one in tests):
+        raise ValueError("tests must be a list of test names or fnmatch globs")
+    if cpu:
+        if "signature" in entry:
+            raise ValueError("a cpu_timeout entry is matched in the run journal, not by a signature")
+        culprit = _known_red_patterns(entry, "culprit", "matched against the test the run "
+                                      "journal names as running when the step ran out of CPU time")
+        return _KnownRedForm(entry, [], culprit, tests)
+    signatures = _known_red_patterns(entry, "signature", "matched against the failed step's log tail")
+    return _KnownRedForm(entry, signatures, [], tests)
 
 
 def known_red_entries() -> tuple[list[dict[str, object]], str | None]:
@@ -1880,18 +1913,22 @@ def known_red_entries() -> tuple[list[dict[str, object]], str | None]:
 
     Each entry needs `step` (an exact name or an fnmatch glob), `issue`,
     `main_control` (how the failure was shown on main), `expires` (an
-    ISO date at most KNOWN_RED_MAX_DAYS ahead) and `signature`. A
+    ISO date, compared with today's UTC date, at most KNOWN_RED_MAX_DAYS
+    ahead), and its form: `signature` (regular expressions matched
+    against the failed step's log tail, with `tests` naming the failing
+    tests the form covers), or `cpu_timeout = true` with `culprit` (the
+    test the run journal names when the step ran out of CPU time). A
     missing file means no known-red steps. A list with any entry that
-    lacks one of these, or whose signature does not compile, is
-    malformed: it labels NOTHING (an unknown red must never become
-    known-red by accident), and the problem, naming the entry, is
-    reported for the gate log."""
+    lacks one of these, or whose expressions do not compile or match the
+    empty string, is malformed: it labels NOTHING (an unknown red must
+    never become known-red by accident), and the problem, naming the
+    entry, is reported for the gate log."""
     loaded, problem = _known_red_load()
-    return [entry for entry, _patterns in loaded], problem
+    return [form.entry for form in loaded], problem
 
 
-def _known_red_load() -> tuple[list[tuple[dict[str, object], list[re.Pattern[str]]]], str | None]:
-    """`known_red_entries`, each entry with its compiled signatures."""
+def _known_red_load() -> tuple[list[_KnownRedForm], str | None]:
+    """`known_red_entries`, each entry loaded with its compiled form."""
     path = known_red_path()
     try:
         text = path.read_text(encoding="utf-8")
@@ -1906,7 +1943,7 @@ def _known_red_load() -> tuple[list[tuple[dict[str, object], list[re.Pattern[str
         if not isinstance(entries, list):
             raise ValueError("known-red must be [[known-red]] entries")
         latest = _known_red_today() + dt.timedelta(days=KNOWN_RED_MAX_DAYS)
-        out: list[tuple[dict[str, object], list[re.Pattern[str]]]] = []
+        out: list[_KnownRedForm] = []
         for entry in entries:
             if not isinstance(entry, dict) or not isinstance(entry.get("step"), str):
                 raise ValueError("each entry needs a step")
@@ -1919,47 +1956,70 @@ def _known_red_load() -> tuple[list[tuple[dict[str, object], list[re.Pattern[str
                 raise ValueError(f"{name} expires {expires}, more than {KNOWN_RED_MAX_DAYS} "
                                  f"days ahead (at most {latest})")
             try:
-                patterns = _known_red_signatures(entry)
+                out.append(_known_red_form(entry))
             except ValueError as exc:
                 raise ValueError(f"{name}: {exc}") from exc
-            out.append((entry, patterns))
         return out, None
     except Exception as exc:
         return [], f"known-red list {path} is malformed: {exc}"
 
 
 def _step_failure_text(log_dir: Path | None, step: str) -> str | None:
-    """The text a known-red signature is matched against: the tail of
-    the step's log in the run's log directory, then a line
-    "CPU-TIMEOUT >Ns cpu" when the run journal says the step ran out of
-    CPU time (dagrun records that only in the journal, so a log alone
-    cannot show it). None when there is neither."""
+    """The text a known-red signature is matched against: the last
+    KNOWN_RED_TAIL_BYTES of the step's log in the run's log directory,
+    under dagrun's file name for the step. None when it cannot be read."""
     if log_dir is None:
         return None
-    text: str | None = None
     try:
-        with open(log_dir / f"{step}.log", "rb") as handle:
+        with open(log_dir / dagrun_log_name(step), "rb") as handle:
             handle.seek(0, os.SEEK_END)
             handle.seek(max(0, handle.tell() - KNOWN_RED_TAIL_BYTES))
-            text = handle.read().decode("utf-8", errors="replace")
+            return handle.read().decode("utf-8", errors="replace")
     except OSError:
-        pass
+        return None
+
+
+def _step_end_event(log_dir: Path | None, step: str) -> dict[str, object] | None:
+    """The run journal's last step_end event for `step`, or None."""
+    if log_dir is None:
+        return None
+    found: dict[str, object] | None = None
     try:
         with open(log_dir / "journal.jsonl", encoding="utf-8", errors="replace") as journal:
             for line in journal:
-                if f'"{step}"' not in line or "cpu_timed_out" not in line:
+                if '"step_end"' not in line:
                     continue
                 try:
                     event = json.loads(line)
                 except ValueError:
                     continue
-                if event.get("event") == "step_end" and event.get("step") == step \
-                        and str(event.get("cpu_timed_out")).lower() == "true":
-                    marker = f"CPU-TIMEOUT >{event.get('cpu_limit_s', '?')}s cpu"
-                    text = f"{text or ''}\n{marker}\n"
+                if isinstance(event, dict) and event.get("event") == "step_end" \
+                        and event.get("step") == step:
+                    found = event
     except OSError:
-        pass
-    return text
+        return None
+    return found
+
+
+# The failing tests a step log names: libtest's "test X ... FAILED" and its closing "failures:" list,
+# nextest's "FAIL [time] X", and pytest's short summary "FAILED X".
+_FAILING_TEST_LINES = (
+    re.compile(r"^test (\S+) \.\.\. FAILED\b", re.MULTILINE),
+    re.compile(r"^\s*FAIL \[[^\]]*\]\s+(\S.*?)\s*$", re.MULTILINE),
+    re.compile(r"^FAILED (\S+?)(?: - .*)?$", re.MULTILINE),
+)
+
+
+def _failing_tests(text: str) -> set[str]:
+    failing = {match.group(1) for pattern in _FAILING_TEST_LINES for match in pattern.finditer(text)}
+    lines = text.splitlines()
+    for at, line in enumerate(lines):
+        if line == "failures:":
+            for listed in lines[at + 1:]:
+                if not listed.startswith("    ") or not listed.strip() or " " in listed.strip():
+                    break
+                failing.add(listed.strip())
+    return failing
 
 
 def _failure_line(text: str) -> str:
@@ -1969,6 +2029,43 @@ def _failure_line(text: str) -> str:
         if re.search(r"Error|FAIL|assert|panicked|TIMEOUT|was NOT reached", line):
             return line[:300]
     return lines[-1][:300] if lines else ""
+
+
+def _known_red_hit(
+    live: list[_KnownRedForm], text: str | None, end: dict[str, object] | None,
+) -> tuple[_KnownRedForm | None, str]:
+    """The first of a step's live entries whose form the failure shows, and,
+    when none does, why a signature that matched was not enough.
+
+    A CPU-timeout form matches only the run journal: the step's step_end
+    says cpu_timed_out and names a culprit test the entry expects; text in
+    the log can never stand in for it. A log form matches when one of its
+    signatures matches the log tail AND the tail names no failing test the
+    form does not cover: every failing test must match the entry's `tests`,
+    or, without `tests`, at most one test may fail, so a known flake beside
+    a new failure in the same step is not known-red."""
+    why = ""
+    for form in live:
+        if form.culprit:
+            if end is None or str(end.get("cpu_timed_out")).lower() != "true":
+                continue
+            culprit = str(end.get("culprit_test") or "")
+            if culprit and any(p.search(culprit) for p in form.culprit):
+                return form, ""
+            continue
+        if text is None or not any(p.search(text) for p in form.signatures):
+            continue
+        failing = _failing_tests(text)
+        if form.tests:
+            other = sorted(t for t in failing
+                           if not any(fnmatch.fnmatchcase(t, one) for one in form.tests))
+        else:
+            other = sorted(failing) if len(failing) > 1 else []
+        if other:
+            why = f"its signature matched, but other tests failed too: {', '.join(other)[:250]}"
+            continue
+        return form, ""
+    return None, why
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1987,11 +2084,12 @@ def known_red_decide(
 ) -> KnownRedVerdict:
     """The known-red verdict for a gate's failed steps (#2114, #2536).
 
-    For each failed step that an unexpired entry names, its failure text
-    (`_step_failure_text`) is matched against the signatures of every
-    such entry: `matched` (labelled known-red, with that entry's issue)
-    when one matches, `new-signature` when none does, `no-text` when the
-    text cannot be read. Only matched steps are known. A step that only
+    For each failed step that an unexpired entry names, the failure is
+    checked against every such entry's form (`_known_red_hit`): `matched`
+    (labelled known-red, with that entry's issue) when one fits,
+    `new-signature` when none does, `no-text` when the step's log cannot
+    be read and no entry is a CPU-timeout form. Only matched steps are
+    known. A step that only
     expired entries name is unknown and listed as expired, so the entry
     gets renewed or removed."""
     entries, problem = _known_red_load()
@@ -2000,22 +2098,22 @@ def known_red_decide(
     expired: list[str] = []
     match: dict[str, dict[str, str]] = {}
     for step in sorted(failed):
-        named = [(e, ps) for e, ps in entries if fnmatch.fnmatchcase(step, str(e["step"]))]
-        live = [(e, ps) for e, ps in named if dt.date.fromisoformat(str(e["expires"])) >= day]
+        named = [form for form in entries if fnmatch.fnmatchcase(step, str(form.entry["step"]))]
+        live = [form for form in named if dt.date.fromisoformat(str(form.entry["expires"])) >= day]
         if not live:
             if named:
                 expired.append(step)
             continue
         text = _step_failure_text(log_dir, step)
-        if text is None:
+        end = _step_end_event(log_dir, step)
+        hit, why = _known_red_hit(live, text, end)
+        if hit is not None:
+            match[step] = {"verdict": "matched", "issue": str(hit.entry["issue"])}
+            known.append(step)
+        elif text is None and all(form.signatures for form in live):
             match[step] = {"verdict": "no-text"}
-            continue
-        hit = next((e for e, ps in live if any(p.search(text) for p in ps)), None)
-        if hit is None:
-            match[step] = {"verdict": "new-signature", "line": _failure_line(text)}
-            continue
-        match[step] = {"verdict": "matched", "issue": str(hit["issue"])}
-        known.append(step)
+        else:
+            match[step] = {"verdict": "new-signature", "line": why or _failure_line(text or "")}
     unknown = sorted(set(failed) - set(known))
     return KnownRedVerdict(known, unknown, expired, match, problem)
 

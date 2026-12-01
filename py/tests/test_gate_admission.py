@@ -3202,26 +3202,82 @@ def test_known_red_two_entries_for_one_step_pick_the_one_whose_signature_matches
     assert verdict.known == ["v.read-aloud"]
 
 
-def test_known_red_reads_a_cpu_timeout_from_the_run_journal(
+def _cpu_entry(step: str, issue: str, culprit: str) -> str:
+    return (f'[[known-red]]\nstep = "{step}"\nissue = "{issue}"\nexpires = "2026-12-10"\n'
+            f"cpu_timeout = true\nculprit = '{culprit}'\nmain_control = \"main-tip gate row 1\"\n")
+
+
+def _journal(logs: Path, step: str, cpu_timed_out: str, culprit: str = "") -> None:
+    (logs / "journal.jsonl").write_text("[1, 2]\n" + json.dumps({
+        "event": "step_end", "step": step, "ok": False, "cpu_timed_out": cpu_timed_out,
+        "cpu_limit_s": "1200", "culprit_test": culprit}) + "\n")
+
+
+def test_known_red_cpu_timeout_form_is_matched_only_in_the_run_journal(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
-    """#2536: dagrun records a CPU timeout only in the run journal, so the gate adds a
-    "CPU-TIMEOUT >Ns cpu" line to the failure text it matches; without the journal's flag
-    the same log is a new form."""
+    """#2536: a CPU-timeout form is matched in the run journal: the step ran out of CPU time
+    AND the journal's culprit test is the expected one. Text in the log cannot forge it, and
+    a different culprit (a test that now hangs) is a new form. A non-object journal line is
+    skipped."""
     gate = _gate_module()
     monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(
-        tmp_path, _known_red_entry("w.debug", "#2065", signature="CPU-TIMEOUT >[0-9]+s cpu"))))
-    logs = _step_logs(tmp_path, {"w.debug": "running 812 tests\n"})
-    journal = logs / "journal.jsonl"
-    journal.write_text(json.dumps({"event": "step_end", "step": "w.debug", "ok": False,
-                                   "cpu_timed_out": "false", "cpu_limit_s": "1200"}) + "\n")
+        tmp_path, _cpu_entry("w.debug", "#2065", r"^sandbox_exec::tests::slow_case$"))))
+    logs = _step_logs(tmp_path, {"w.debug": "running 812 tests\nCPU-TIMEOUT >1200s cpu\n"})
+    _journal(logs, "w.debug", "false")
     assert gate.known_red_decide({"w.debug"}, log_dir=logs).match["w.debug"]["verdict"] \
         == "new-signature"
-    journal.write_text(json.dumps({"event": "step_end", "step": "w.debug", "ok": False,
-                                   "cpu_timed_out": "true", "cpu_limit_s": "1200"}) + "\n")
+    _journal(logs, "w.debug", "true", "sandbox_exec::tests::slow_case")
     assert gate.known_red_decide({"w.debug"}, log_dir=logs).match["w.debug"] \
         == {"verdict": "matched", "issue": "#2065"}
+    _journal(logs, "w.debug", "true", "image_status::tests::new_hang")
+    assert gate.known_red_decide({"w.debug"}, log_dir=logs).known == []
+    _journal(logs, "w.debug", "true", "")
+    assert gate.known_red_decide({"w.debug"}, log_dir=logs).known == []
+    # The log is not needed: the journal decides.
+    _journal(logs, "w.debug", "true", "sandbox_exec::tests::slow_case")
     (logs / "w.debug.log").unlink()
     assert gate.known_red_decide({"w.debug"}, log_dir=logs).known == ["w.debug"]
+
+
+def test_known_red_signature_does_not_cover_other_failing_tests(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
+    """#2536: in a many-test step, a known flake's signature matching does not label the step
+    when other tests failed too: every failing test must be in the entry's `tests`, or,
+    without `tests`, only one test may fail (libtest, nextest and pytest forms)."""
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(tmp_path, "".join([
+        _known_red_entry("r.libtest", "#1", signature="the collision was not observed",
+                         ) + 'tests = ["resource_caps_shared::*collide*"]\n',
+        _known_red_entry("r.bare", "#2", signature="a dead monitor must be audible"),
+    ]))))
+    one = ("test resource_caps_shared::two_processes_collide ... FAILED\n"
+           "the collision was not observed and handled\n"
+           "failures:\n    resource_caps_shared::two_processes_collide\n\n")
+    two = one.replace("failures:\n", "test sched::new_regression ... FAILED\nfailures:\n")
+    logs = _step_logs(tmp_path, {"r.libtest": one})
+    assert gate.known_red_decide({"r.libtest"}, log_dir=logs).known == ["r.libtest"]
+    logs = _step_logs(tmp_path, {"r.libtest": two})
+    verdict = gate.known_red_decide({"r.libtest"}, log_dir=logs)
+    assert verdict.known == []
+    assert verdict.match["r.libtest"]["verdict"] == "new-signature"
+    assert "other tests failed too: sched::new_regression" in verdict.match["r.libtest"]["line"]
+    # Without `tests`: one failing test is fine, two are not (nextest and pytest summaries).
+    logs = _step_logs(tmp_path, {"r.bare": "        FAIL [   0.1s] sched::dead_monitor\n"
+                                           "a dead monitor must be audible exactly once\n"})
+    assert gate.known_red_decide({"r.bare"}, log_dir=logs).known == ["r.bare"]
+    logs = _step_logs(tmp_path, {"r.bare": "a dead monitor must be audible exactly once\n"
+                                           "FAILED tests/x.py::test_a - AssertionError\n"
+                                           "FAILED tests/x.py::test_b - AssertionError\n"})
+    assert gate.known_red_decide({"r.bare"}, log_dir=logs).known == []
+
+
+def test_known_red_reads_the_step_log_under_dagruns_file_name(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None) -> None:
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_KNOWN_RED", str(_known_red_file(tmp_path, _known_red_entry("x/y step"))))
+    logs = _step_logs(tmp_path, {})
+    (logs / gate.dagrun_log_name("x/y step")).write_text("the known form\n")
+    assert gate.known_red_decide({"x/y step"}, log_dir=logs).known == ["x/y step"]
 
 
 @pytest.mark.parametrize(("entry", "named"), [
@@ -3234,6 +3290,16 @@ def test_known_red_reads_a_cpu_timeout_from_the_run_journal(
      "not a regular expression"),
     ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = []\nmain_control = "row 1"\n',
      "signature"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = ".*"\nmain_control = "row 1"\n',
+     "matches the empty string"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\nsignature = ["real form", "x|"]\n'
+     'main_control = "row 1"\n', "matches the empty string"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\ncpu_timeout = true\nmain_control = "row 1"\n',
+     "needs culprit"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\ncpu_timeout = true\nculprit = "t"\n'
+     'signature = "x"\nmain_control = "row 1"\n', "not by a signature"),
+    ('step = "a"\nissue = "#1"\nexpires = "2026-12-10"\ncpu_timeout = true\nculprit = "^"\n'
+     'main_control = "row 1"\n', "matches the empty string"),
 ])
 def test_known_red_list_with_an_incomplete_entry_labels_nothing(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_red_today: None,
