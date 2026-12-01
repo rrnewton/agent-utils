@@ -56,6 +56,7 @@ const SUITES: &[&str] = &[
     "tests/js/view/voice-readingacts.test.mjs",
     "tests/js/view/readcore.test.mjs",
     "tests/js/view/jumpanchor.test.mjs",
+    "tests/js/view/targetlanding.test.mjs",
     "tests/js/view/composer.test.mjs",
     "tests/js/view/documents.test.mjs",
     "tests/js/view/documents-blocks.test.mjs",
