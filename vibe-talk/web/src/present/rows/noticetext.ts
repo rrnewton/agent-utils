@@ -44,14 +44,16 @@ export function staleWords(
   if (state === "failed") {
     return refreshing ? `Showing ${noun} from ${at} · refreshing…` : `Refresh failed · showing ${noun} from ${at}`;
   }
+  // `#2582` (liaison 1369): the reason stands first and short, so at phone width the
+  // ellipsis takes the time at the end, never the reason the pill exists to say.
   if (state === "stale") {
-    if (reason === "refreshing") return `Showing ${noun} from ${at} · refreshing…`;
-    if (reason === "provider_rate_limited") return `Showing ${noun} from ${at} · server waiting to re-read ${serviceName()}`;
-    return `Showing ${noun} from ${at} · server last read ${serviceName()} ${agoWords(atMs, nowMs)}`;
+    if (reason === "refreshing") return `Re-reading ${serviceName()} now · since ${at}`;
+    if (reason === "provider_rate_limited") return `Waiting to re-read ${serviceName()} · since ${at}`;
+    return `Last read ${serviceName()} ${agoWords(atMs, nowMs)}`;
   }
   if (state === "slow") {
-    if (reason === "provider_refused") return `${sentenceStart(serviceName())} could not answer · showing ${noun} from ${at}`;
-    return `${sentenceStart(serviceName())} is slow to answer · showing ${noun} from ${at}`;
+    if (reason === "provider_refused") return `${sentenceStart(serviceName())} could not answer · since ${at}`;
+    return `${sentenceStart(serviceName())} slow to answer · since ${at}`;
   }
   return "";
 }

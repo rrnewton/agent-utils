@@ -4063,7 +4063,7 @@ test("the pill says live after a delta, and stale without blame when the server 
   const when = new Date(asOf);
   const at = `${String(when.getHours()).padStart(2, "0")}:${String(when.getMinutes()).padStart(2, "0")}`;
   assert.equal(freshness(page).getAttribute("data-state"), "stale");
-  assert.equal(freshness(page).textContent, `Showing messages from ${at} · server last read Discord 10 min ago`);
+  assert.equal(freshness(page).textContent, "Last read Discord 10 min ago");
   server.asOf = null;
   await pollOnce(page);
   assert.equal(freshness(page).getAttribute("data-state"), "fresh", "a current answer still said stale");

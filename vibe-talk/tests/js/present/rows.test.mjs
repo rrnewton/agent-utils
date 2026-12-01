@@ -572,7 +572,7 @@ test("`#624 voice-page-modularity`: how fresh the rows are said to be, and All's
   const { staleWords, allNoticeWords } = ROWS;
   assert.match(staleWords("saved", Date.UTC(2026, 0, 1), false, "messages", () => "Slack"), /^Showing messages saved /);
   assert.equal(staleWords("fresh", Date.UTC(2026, 0, 1), false, "messages", () => "Slack"), "");
-  assert.match(staleWords("slow", Date.UTC(2026, 0, 1), false, "messages", () => "Slack"), /is slow to answer/);
+  assert.match(staleWords("slow", Date.UTC(2026, 0, 1), false, "messages", () => "Slack"), /slow to answer/);
   const notice = "Some threads' replies are not in All";
   assert.equal(allNoticeWords(notice, { threading: false, view: "flat", messages: [], tally: () => ({ threads: new Map() }) }), notice);
   assert.equal(allNoticeWords("other words", { threading: true, view: "flat", messages: [], tally: () => ({ threads: new Map() }) }), "other words");
@@ -587,28 +587,28 @@ test("`#2582 freshness-pill-blames-provider`: stale words blame the provider onl
   // No reason (including an older server that sends no stale_reason) and not_scheduled: the
   // fact only, in minutes under an hour and in hours from sixty minutes.
   assert.equal(staleWords("stale", at, false, "messages", slack, null, at + 5 * min),
-    `Showing messages from ${hhmm(at)} · server last read Slack 5 min ago`);
+    "Last read Slack 5 min ago");
   assert.equal(staleWords("stale", at, false, "messages", slack, undefined, at + 5 * min),
-    `Showing messages from ${hhmm(at)} · server last read Slack 5 min ago`, "an older server was blamed");
+    "Last read Slack 5 min ago", "an older server was blamed");
   assert.equal(staleWords("stale", at, false, "messages", slack, "not_scheduled", at + 12 * min),
-    `Showing messages from ${hhmm(at)} · server last read Slack 12 min ago`);
+    "Last read Slack 12 min ago");
   assert.equal(staleWords("stale", at, false, "messages", slack, null, at + 65 * min),
-    `Showing messages from ${hhmm(at)} · server last read Slack 1 h ago`);
+    "Last read Slack 1 h ago");
   assert.equal(staleWords("stale", at, false, "messages", slack, null, at + 3 * 60 * min),
-    `Showing messages from ${hhmm(at)} · server last read Slack 3 h ago`);
+    "Last read Slack 3 h ago");
   assert.doesNotMatch(staleWords("stale", at, false, "messages", slack, null, at + 5 * min), /slow to answer|could not answer/);
-  // Each server reason in its own words.
+  // Each server reason in its own words, reason first so a phone's ellipsis takes the time.
   assert.equal(staleWords("stale", at, false, "messages", slack, "refreshing", at + 5 * min),
-    `Showing messages from ${hhmm(at)} · refreshing…`);
+    `Re-reading Slack now · since ${hhmm(at)}`);
   assert.equal(staleWords("stale", at, false, "messages", slack, "provider_rate_limited", at + 5 * min),
-    `Showing messages from ${hhmm(at)} · server waiting to re-read Slack`);
+    `Waiting to re-read Slack · since ${hhmm(at)}`);
   assert.equal(staleWords("slow", at, false, "messages", slack, "provider_timeout", at + 5 * min),
-    `Slack is slow to answer · showing messages from ${hhmm(at)}`);
+    `Slack slow to answer · since ${hhmm(at)}`);
   assert.equal(staleWords("slow", at, false, "messages", slack, "provider_refused", at + 5 * min),
-    `Slack could not answer · showing messages from ${hhmm(at)}`);
+    `Slack could not answer · since ${hhmm(at)}`);
   // A read that itself timed out (the page's own evidence, no server reason) keeps the blame.
   assert.equal(staleWords("slow", at, false, "messages", slack, null, at + 5 * min),
-    `Slack is slow to answer · showing messages from ${hhmm(at)}`);
+    `Slack slow to answer · since ${hhmm(at)}`);
   // The refresh-failure words are unchanged.
   assert.equal(staleWords("failed", at, false, "messages", slack, null, at + 5 * min),
     `Refresh failed · showing messages from ${hhmm(at)}`);

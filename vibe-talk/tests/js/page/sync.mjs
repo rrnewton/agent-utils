@@ -1739,7 +1739,7 @@ test("a background refresh the chat service is too slow for says so in the pill,
   assert.equal(page.el("error").hidden, true,
     `a refresh nobody asked for raised a banner: ${page.el("error").textContent}`);
   assert.match(freshness(page).textContent,
-    /^Example Chat is slow to answer · showing messages from \d{2}:\d{2}$/);
+    /^Example Chat slow to answer · since \d{2}:\d{2}$/);
   assert.equal(freshness(page).getAttribute("data-state"), "slow");
 
   // A failure that is not a timeout is still the pill's to say.
@@ -1785,7 +1785,7 @@ test("a read of the newest messages gives up after a bound, says so, and the nex
   assert.equal(page.pageReads, reads + 1);
   assert.equal(page.expireTimers(CHANNEL_READ_TIMEOUT_MS), 1, "nothing bounded the read");
   await page.settle();
-  assert.match(freshness(page).textContent, /^Example Chat is slow to answer · showing messages from/);
+  assert.match(freshness(page).textContent, /^Example Chat slow to answer · since /);
   assert.equal(page.el("error").hidden, true);
   page.channelPage = healthy;
   // The next poll is armed when the read is given up on, so it comes past the server's own bound.
@@ -1803,7 +1803,7 @@ test("a read of the newest messages gives up after a bound, says so, and the nex
   await reReadChannel(threaded);
   assert.equal(threaded.expireTimers(CHANNEL_READ_TIMEOUT_MS), 1, "a timeline read was not bounded");
   await threaded.settle();
-  assert.match(freshness(threaded).textContent, /is slow to answer · showing messages from/);
+  assert.match(freshness(threaded).textContent, /slow to answer · since /);
 });
 
 test("a send the chat service was too slow to confirm goes again on its own, under the same key", async () => {
@@ -3174,7 +3174,7 @@ test("`remote-ops-audit` W7: on a channel without threads the late answer of a r
   page.setClock(sent + CHANNEL_READ_TIMEOUT_MS);
   assert.equal(page.expireTimers(CHANNEL_READ_TIMEOUT_MS), 1, "nothing bounded the read");
   await page.settle();
-  assert.match(freshness(page).textContent, /is slow to answer/);
+  assert.match(freshness(page).textContent, /slow to answer · since /);
   page.messages.push(message({ id: "1946", content: "arrived while the server was slow" }));
   page.setClock(sent + 60000);
   for (const answer of waiting.splice(0)) answer();
