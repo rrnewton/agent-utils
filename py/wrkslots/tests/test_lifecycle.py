@@ -7250,6 +7250,64 @@ def test_recover_resumed_fenced_journal_refuses_on_the_locked_path(
     assert not fenced.exists()
 
 
+def test_recover_discard_partial_still_discards_before_a_pre_lock_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _repository, _remote = make_project(tmp_path)
+    target = project / "ignored" / "validate" / "cargo-homes" / "validate-cargo-old"
+    target.mkdir(parents=True)
+    target.chmod(0o700)
+    (target / "cache-entry").write_text("regenerable\n", encoding="utf-8")
+    record = prepare_terminal_validation_record(project, target, field="cargo_home")
+    monkeypatch.setattr(
+        wrkslots, "_OWNERLESS_VALIDATION_EXCLUSION_ROOTS", (tmp_path / "missing",)
+    )
+    _fake_home_mount_records(monkeypatch, project)
+    argv = validation_exclusion_command_arguments(
+        project,
+        (
+            "recover",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--ownerless-validate-cargo-home",
+            target.relative_to(project).as_posix(),
+            "--completed-record",
+            record.relative_to(project).as_posix(),
+        ),
+        add_coordinator_authorization=True,
+    )
+    child = os.fork()
+    if child == 0:
+        os.environ["WRKSLOTS_TEST_INTERRUPT"] = "after-ownerless-validate-journal"
+        try:
+            wrkslots.main(argv)
+        except BaseException:
+            os._exit(255)
+        os._exit(0)
+    _pid, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 86
+    # Both exclusion routes refuse this home now.
+    (project / "ignored" / "validate").chmod(0o775)
+    leftover = control_directory(project) / "ACTIVE.testhost.json.tmp.999"
+    leftover.write_text("partial\n", encoding="utf-8")
+    monkeypatch.setattr(
+        wrkslots,
+        "_capture_same_uid_process_path_census",
+        lambda paths, **_kwargs: wrkslots._ProcessPathCensus((), ()),
+    )
+    refused = _in_process_main(
+        project,
+        ("recover", "--coordinator-pid", str(os.getpid()), "--discard-partial"),
+        coordinator_authorized=False,
+    )
+    assert refused.returncode == 3, refused.stderr
+    assert "validation exclusion found no trusted" in refused.stderr
+    # --discard-partial runs first (base behaviour): the pre-lock
+    # verdict must not skip it.
+    assert not leftover.exists()
+    assert target.is_dir()
+
+
 def test_validation_exclusion_fixture_is_selected_only_in_process(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

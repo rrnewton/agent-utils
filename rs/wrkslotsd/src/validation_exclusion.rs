@@ -347,10 +347,12 @@ fn open_dir_at(parent: &std::fs::File, name: &std::ffi::OsStr) -> Option<std::fs
 
 /// Python `_same_user_private_home_verdict`: (dev, ino, mount id)
 /// when `fenced` is a caller-owned private home under a non-shared
-/// chain to the filesystem root (#2597), else None. The chain is
-/// walked descriptor-relative from the opened filesystem root, so a
-/// symlinked home or parent component refuses instead of being
-/// followed.
+/// chain from the home up to the root of the filesystem (mount)
+/// containing its parent (#2597), else None. The chain is walked
+/// descriptor-relative from that opened mount root, so a symlinked
+/// home or parent component refuses instead of being followed;
+/// removal then binds to the authorized inode through held
+/// descriptors, never to the path.
 pub(crate) fn same_user_private_home_verdict(fenced: &Path, euid: u32) -> Option<(u64, u64, u64)> {
     let records = mount_records().ok()?;
     let mount = record_for_path(&records, fenced.parent()?, "validation path").ok()?;

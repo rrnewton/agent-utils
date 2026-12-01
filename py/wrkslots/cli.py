@@ -96047,12 +96047,14 @@ def _same_user_private_home_verdict(
     swapping paths during an ownerless cleanup. That defence is only
     needed across a directory another user can write: a home owned by
     the caller, mode 0700, under a chain of caller- or root-owned
-    directories with no group- or other-write bit up to the filesystem
-    root has no such exposure (#2597). The chain is walked
-    descriptor-relative: the filesystem root is opened once and every
-    component below it is opened ``O_NOFOLLOW|O_DIRECTORY`` from its
-    parent's descriptor, so a symlinked home or parent component
-    refuses instead of being followed. Returns None for anything else;
+    directories with no group- or other-write bit from the home up to
+    the root of the filesystem (mount) containing its parent has no
+    such exposure (#2597). The chain is walked descriptor-relative:
+    that mount root is opened once and every component below it is
+    opened ``O_NOFOLLOW|O_DIRECTORY`` from its parent's descriptor,
+    so a symlinked home or parent component refuses instead of being
+    followed; removal then binds to the authorized inode through held
+    descriptors, never to the path. Returns None for anything else;
     the caller keeps today's sticky refusal.
     """
 
@@ -115452,6 +115454,7 @@ def _cmd_recover(
         and not getattr(args, "abort_create", False)
         and not getattr(args, "abort_import", False)
         and not getattr(args, "discard_stale_image_copy", False)
+        and not getattr(args, "discard_partial", False)
     ):
         _refuse_unremovable_cargo_home_before_lock(config)
     with _mutation_locks(config, args.wait_lock):
