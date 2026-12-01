@@ -353,6 +353,9 @@ pub(crate) fn recover_main(
     }
     let (cfg, selected) = load_cfg(root, machine_override)?;
     validate_name(&selected, "machine")?;
+    if !requested_ownerless && slot.is_none() && !abort_import && !discard_stale_image_copy {
+        crate::validation_exclusion::refuse_unremovable_cargo_home_before_lock(&cfg)?;
+    }
     // Keeps the configuration locks while queueing (#2000): the recovery rewrites rows judged from the configuration's layout and remotes.
     let _locks = acquire_mutation_locks(root, machine_override, &cfg, &selected)?;
     // #1007: roll a lagging scoped journal forward before any other

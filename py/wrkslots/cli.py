@@ -96014,6 +96014,428 @@ def _trusted_validation_exclusion_root(
     )
 
 
+def _same_user_home_metadata_accepted(metadata: os.stat_result, euid: int) -> bool:
+    """The removed home itself: caller-owned and private (mode 0700)."""
+
+    return (
+        stat.S_ISDIR(metadata.st_mode)
+        and metadata.st_uid == euid
+        and stat.S_IMODE(metadata.st_mode) == 0o700
+    )
+
+
+def _same_user_ancestor_metadata_accepted(
+    metadata: os.stat_result, euid: int
+) -> bool:
+    """One ancestor: caller- or root-owned, never group/other-writable."""
+
+    return (
+        stat.S_ISDIR(metadata.st_mode)
+        and metadata.st_uid in (euid, 0)
+        and stat.S_IMODE(metadata.st_mode) & 0o022 == 0
+    )
+
+
+def _same_user_private_home_verdict(
+    fenced: Path,
+    *,
+    euid: int | None = None,
+) -> tuple[int, int, int] | None:
+    """(dev, ino, mount id) when ``fenced`` is a caller-owned private home.
+
+    The root-owned sticky exclusion root defends against another user
+    swapping paths during an ownerless cleanup. That defence is only
+    needed across a directory another user can write: a home owned by
+    the caller, mode 0700, under a chain of caller- or root-owned
+    directories with no group- or other-write bit up to the filesystem
+    root has no such exposure (#2597). The chain is walked
+    descriptor-relative: the filesystem root is opened once and every
+    component below it is opened ``O_NOFOLLOW|O_DIRECTORY`` from its
+    parent's descriptor, so a symlinked home or parent component
+    refuses instead of being followed. Returns None for anything else;
+    the caller keeps today's sticky refusal.
+    """
+
+    caller = os.geteuid() if euid is None else euid
+    try:
+        records = _self_mountinfo_records()
+        mount = _mountinfo_record_for_path(fenced.parent, records, "validation path")
+    except (OSError, Refusal):
+        return None
+    mount_point = mount[3]
+    try:
+        relative = fenced.relative_to(mount_point)
+    except ValueError:
+        return None
+    if not relative.parts:
+        return None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        current_fd = os.open(mount_point, flags)
+    except OSError:
+        return None
+    try:
+        metadata = os.fstat(current_fd)
+        if not _same_user_ancestor_metadata_accepted(metadata, caller):
+            return None
+        device = metadata.st_dev
+        identity: tuple[int, int, int] | None = None
+        for depth, part in enumerate(relative.parts):
+            try:
+                next_fd = os.open(part, flags, dir_fd=current_fd)
+            except OSError:
+                return None
+            os.close(current_fd)
+            current_fd = next_fd
+            metadata = os.fstat(current_fd)
+            if metadata.st_dev != device:
+                return None
+            if depth == len(relative.parts) - 1:
+                if not _same_user_home_metadata_accepted(metadata, caller):
+                    return None
+                identity = (
+                    metadata.st_dev,
+                    metadata.st_ino,
+                    _fd_mount_id(current_fd, str(fenced)),
+                )
+            elif not _same_user_ancestor_metadata_accepted(metadata, caller):
+                return None
+        return identity
+    except OSError:
+        return None
+    finally:
+        os.close(current_fd)
+
+
+_OWNERLESS_VALIDATION_EXCLUSION_ROUTES = frozenset({"root-sticky", "same-user"})
+
+
+def _validation_exclusion_route(
+    config: Config | None,
+    fenced: Path,
+    active: Path,
+    *,
+    target_kind: str,
+    roots: Sequence[Path] | None = None,
+) -> str:
+    """The exclusion route for one fenced validation path.
+
+    ``"root-sticky"`` when a trusted root-owned sticky parent accepts
+    the path (today's behaviour, tried first), else ``"same-user"``
+    when ``active`` is a caller-owned private home a same-user cleanup
+    may remove itself (#2597). When neither accepts, the sticky
+    selection's refusal is raised unchanged, byte for byte.
+    """
+
+    candidates = (
+        _effective_validation_exclusion_roots(config) if roots is None else roots
+    )
+    try:
+        _trusted_validation_exclusion_root(fenced, candidates)
+    except Refusal as sticky_refusal:
+        if (
+            target_kind == "cargo-home"
+            and _same_user_private_home_verdict(active) is not None
+        ):
+            return "same-user"
+        raise sticky_refusal
+    return "root-sticky"
+
+
+def _recorded_validation_exclusion_route(
+    raw: Mapping[str, object],
+) -> str | None:
+    """The route a journal recorded in its extension slot, if any.
+
+    Written under ``x`` (#1124) so older readers ignore it; a value
+    this reader does not know is no recording, and selection runs
+    again under the full verdicts either way.
+    """
+
+    extension = raw.get("x")
+    if not isinstance(extension, Mapping):
+        return None
+    route = extension.get("exclusion_route")
+    return route if route in _OWNERLESS_VALIDATION_EXCLUSION_ROUTES else None
+
+
+@dataclasses.dataclass
+class _SameUserValidationHome:
+    """A caller-owned private home held open for fd-relative removal."""
+
+    fenced: Path
+    parent_fd: int
+    home_fd: int
+    identity: tuple[int, int, int]
+
+    def close(self) -> None:
+        for descriptor in (self.home_fd, self.parent_fd):
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+
+
+def _open_same_user_validation_home(
+    fenced: Path,
+    *,
+    expected_identity: tuple[int, int, int],
+    expected_parent_identity: tuple[int, int, int],
+    euid: int | None = None,
+) -> _SameUserValidationHome:
+    """Open a private home and its parent, both bound to recorded ids.
+
+    The parent is opened against the authorization's recorded parent
+    identity and the home through that descriptor with ``O_NOFOLLOW``;
+    the same-user verdict must still accept the path and name the same
+    home, so a swapped home or parent refuses instead of being removed.
+    """
+
+    parent_fd, name, _mount_id = _open_parent_directory(
+        fenced.parent,
+        fenced,
+        "same-user validation home",
+        expected_root_identity=expected_parent_identity,
+    )
+    try:
+        try:
+            home_fd = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                dir_fd=parent_fd,
+            )
+        except OSError as exc:
+            raise Refusal(
+                f"cannot safely open same-user validation home {fenced}: {exc}"
+            ) from exc
+        try:
+            metadata = os.fstat(home_fd)
+            identity = (
+                metadata.st_dev,
+                metadata.st_ino,
+                _fd_mount_id(home_fd, str(fenced)),
+            )
+            if not stat.S_ISDIR(metadata.st_mode) or identity != expected_identity:
+                raise Refusal(
+                    "same-user validation home identity changed before cleanup: "
+                    f"{fenced}"
+                )
+            verdict = _same_user_private_home_verdict(fenced, euid=euid)
+            if verdict != expected_identity:
+                raise Refusal(
+                    "validation home is no longer a caller-owned private home "
+                    f"under a non-shared parent chain: {fenced}"
+                )
+        except BaseException:
+            os.close(home_fd)
+            raise
+    except BaseException:
+        os.close(parent_fd)
+        raise
+    return _SameUserValidationHome(
+        fenced=fenced, parent_fd=parent_fd, home_fd=home_fd, identity=identity
+    )
+
+
+def _assert_same_user_validation_home_bound(
+    removal: _SameUserValidationHome,
+    target: Path,
+    authorization: ValidationRecoveryAuthorization,
+) -> None:
+    """Recheck the held home and its parent entry before deletion."""
+
+    metadata = os.fstat(removal.home_fd)
+    identity = (
+        metadata.st_dev,
+        metadata.st_ino,
+        _fd_mount_id(removal.home_fd, str(removal.fenced)),
+    )
+    if identity != authorization.identity or identity != removal.identity:
+        raise Refusal(
+            "same-user validation home identity changed before cleanup: "
+            f"{removal.fenced}"
+        )
+    try:
+        entry = os.stat(
+            removal.fenced.name, dir_fd=removal.parent_fd, follow_symlinks=False
+        )
+    except OSError as exc:
+        raise Refusal(
+            f"cannot inspect same-user validation home {removal.fenced}: {exc}"
+        ) from exc
+    if (
+        not stat.S_ISDIR(entry.st_mode)
+        or (entry.st_dev, entry.st_ino) != removal.identity[:2]
+    ):
+        raise Refusal(
+            "same-user validation home entry changed before cleanup: "
+            f"{removal.fenced}"
+        )
+    _assert_parent_entry_absent(
+        removal.parent_fd, target.parent, target, "canonical validation path"
+    )
+
+
+def _assert_current_process_only_holds_same_user_home(
+    removal: _SameUserValidationHome,
+    target: Path,
+    fenced: Path,
+) -> tuple[int, str, str, str] | None:
+    """Permit only the remover's exact home descriptor in its own process."""
+
+    paths = (fenced, target)
+    targets = {path: str(path) for path in paths}
+    base = Path("/proc/self")
+    for name in ("cwd", "root", "exe"):
+        try:
+            raw = os.readlink(base / name)
+        except FileNotFoundError:
+            continue
+        observed = Path(os.path.normpath(raw.removesuffix(" (deleted)")))
+        if _matching_absent_validate_target(observed, targets) is not None:
+            raise Refusal(
+                f"cleanup process unexpectedly uses validation home path: {name}={raw}"
+            )
+    expected_seen = False
+    expected_census_match: tuple[int, str, str, str] | None = None
+    try:
+        descriptors = tuple((base / "fd").iterdir())
+    except OSError as exc:
+        raise Refusal(f"cannot inspect cleanup process descriptors: {exc}") from exc
+    for descriptor in descriptors:
+        try:
+            raw = os.readlink(descriptor)
+        except FileNotFoundError:
+            continue
+        if descriptor.name == str(removal.home_fd):
+            metadata = os.fstat(removal.home_fd)
+            if (metadata.st_dev, metadata.st_ino) != removal.identity[:2]:
+                raise Refusal("cleanup process home descriptor changed identity")
+            expected_seen = True
+            observed = Path(os.path.normpath(raw.removesuffix(" (deleted)")))
+            matched = _matching_absent_validate_target(observed, targets)
+            if matched is not None:
+                _target, slot = matched
+                expected_census_match = (os.getpid(), slot, "link", raw)
+            continue
+        observed = Path(os.path.normpath(raw.removesuffix(" (deleted)")))
+        if _matching_absent_validate_target(observed, targets) is None:
+            continue
+        raise Refusal(
+            "cleanup process has an unexpected descriptor into the validation "
+            f"home path: fd/{descriptor.name}={raw}"
+        )
+    if not expected_seen:
+        raise Refusal("cleanup process lost its validation home descriptor")
+    try:
+        maps = (base / "maps").read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError as exc:
+        raise Refusal(f"cannot inspect cleanup process mappings: {exc}") from exc
+    for line in maps.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) != 6 or not fields[5].startswith("/"):
+            continue
+        observed = Path(os.path.normpath(fields[5].removesuffix(" (deleted)")))
+        if _matching_absent_validate_target(observed, targets) is not None:
+            raise Refusal(
+                "cleanup process maps a file from the validation home path"
+            )
+    return expected_census_match
+
+
+def _assert_same_user_validation_unused(
+    removal: _SameUserValidationHome,
+    target: Path,
+    fenced: Path,
+    batch_cleanup: _OwnerlessValidationBatchContext | None,
+) -> None:
+    """Census that no process uses the home before its fd-relative removal."""
+
+    if batch_cleanup is None:
+        budget = _ReadOnlyCommandBudget.start(
+            timeout_seconds=_VALIDATE_REMOVE_BATCH_CENSUS_SECONDS,
+            stdout_limit=_PROCESS_CENSUS_OUTPUT_BYTES_LIMIT,
+            stderr_limit=64 * 1024,
+            input_limit=_MOUNTINFO_CENSUS_BYTES_LIMIT,
+        )
+    else:
+        batch_cleanup.same_uid_census_count += 1
+        budget = _ReadOnlyCommandBudget.start(
+            timeout_seconds=batch_cleanup.census_budget.remaining_seconds(),
+            stdout_limit=_PROCESS_CENSUS_OUTPUT_BYTES_LIMIT,
+            stderr_limit=64 * 1024,
+            input_limit=_MOUNTINFO_CENSUS_BYTES_LIMIT,
+            rerun_census_seconds=batch_cleanup.census_budget.rerun_census_seconds,
+        )
+    expected_match = _assert_current_process_only_holds_same_user_home(
+        removal, target, fenced
+    )
+    census_paths = tuple(dict.fromkeys((fenced, target)))
+    fresh = _capture_same_uid_process_path_census(census_paths, budget=budget)
+    matches = list(fresh.matches)
+    if expected_match is not None and expected_match in matches:
+        matches.remove(expected_match)
+    filtered = dataclasses.replace(fresh, matches=tuple(matches))
+    for census_path in census_paths:
+        filtered.assert_slot_unused(
+            census_path,
+            None,
+            ignore_current_process=False,
+        )
+    _assert_current_process_only_holds_same_user_home(removal, target, fenced)
+    if batch_cleanup is not None:
+        batch_cleanup.census_budget.remaining_seconds()
+
+
+def _remove_same_user_validation_home(removal: _SameUserValidationHome) -> int:
+    """Empty the held home descriptor-relative, then remove its entry.
+
+    Contents are deleted through the held descriptor (every child is
+    opened ``O_NOFOLLOW`` from its parent's descriptor, identities are
+    rechecked around each recursion, and a mount crossing refuses), so
+    a subdirectory swapped for a symlink is unlinked as a symlink and
+    what it names survives. The home's own entry is removed last, by
+    name from the held parent descriptor, after its (dev, inode) is
+    proven still the opened one.
+    """
+
+    _original, _mount_id, size = _clear_bound_cache_directory(
+        removal.home_fd,
+        removal.fenced,
+        allow_git_metadata=True,
+        expected_identity=removal.identity,
+        expected_stable_identity=None,
+    )
+    metadata = os.fstat(removal.home_fd)
+    if (metadata.st_dev, metadata.st_ino) != removal.identity[:2]:
+        raise Refusal(
+            "same-user validation home identity changed during cleanup: "
+            f"{removal.fenced}"
+        )
+    try:
+        entry = os.stat(
+            removal.fenced.name, dir_fd=removal.parent_fd, follow_symlinks=False
+        )
+    except OSError as exc:
+        raise Refusal(
+            f"cannot inspect same-user validation home {removal.fenced}: {exc}"
+        ) from exc
+    if (
+        not stat.S_ISDIR(entry.st_mode)
+        or (entry.st_dev, entry.st_ino) != removal.identity[:2]
+    ):
+        raise Refusal(
+            "same-user validation home entry changed during cleanup: "
+            f"{removal.fenced}"
+        )
+    try:
+        os.rmdir(removal.fenced.name, dir_fd=removal.parent_fd)
+    except OSError as exc:
+        raise Refusal(
+            f"cannot remove same-user validation home {removal.fenced}: {exc}"
+        ) from exc
+    os.fsync(removal.parent_fd)
+    return size
+
+
 def _root_validation_exclusion_command(
     program: Path,
     arguments: Sequence[str],
@@ -96913,6 +97335,18 @@ def _recover_ownerless_validation(
         live_use_recheck=selected_live_use_recheck,
     )
     journal = dict(raw)
+    if (
+        authorization.target_kind == "cargo-home"
+        and active is not None
+        and "exclusion" not in journal
+        and _recorded_validation_exclusion_route(journal) is None
+    ):
+        # Decide the exclusion verdict before the rechecks and censuses
+        # below (#2597): a home both routes refuse refuses here, in
+        # O(chain depth) stats, not after minutes under the shared lock.
+        _validation_exclusion_route(
+            config, fenced, active, target_kind=authorization.target_kind
+        )
     absent_finalize = active is None and authorization.target_kind == "cargo-home"
     if absent_finalize:
         _remove_dangling_cargo_home_links(target)
@@ -97044,6 +97478,22 @@ def _recover_ownerless_validation(
                 repository=repository,
             )
             _interrupt_for_test("after-ownerless-validation-proof-recheck")
+        route = _recorded_validation_exclusion_route(journal)
+        if route is None:
+            route = (
+                _validation_exclusion_route(
+                    config, fenced, fenced, target_kind=authorization.target_kind
+                )
+                if authorization.target_kind == "cargo-home"
+                else "root-sticky"
+            )
+            if authorization.target_kind == "cargo-home":
+                extension = journal.get("x")
+                extension = (
+                    dict(extension) if isinstance(extension, Mapping) else {}
+                )
+                extension["exclusion_route"] = route
+                journal["x"] = extension
         journal["phase"] = "removing"
         _write_journal(config, journal)
         _interrupt_for_test("after-ownerless-validate-removing")
@@ -97053,39 +97503,70 @@ def _recover_ownerless_validation(
         else:
             assert authorization.parent_identity is not None
             exclusion: _OwnerlessValidationExclusion | None = None
+            same_user_home: _SameUserValidationHome | None = None
             destructive_started = False
             try:
-                exclusion = _begin_ownerless_validation_exclusion(
-                    config, target, fenced, authorization, journal
-                )
-                _assert_excluded_validation_unused(
-                    exclusion, target, fenced, batch_cleanup
-                )
-                _recheck_excluded_validation_proof(
-                    config,
-                    authorization,
-                    target,
-                    repository,
-                    exclusion.payload_fd,
-                )
-                _interrupt_for_test("after-ownerless-validate-final-check")
-                _assert_excluded_validation_tree_bound(
-                    exclusion, target, fenced, authorization
-                )
-                _assert_current_process_only_holds_excluded_payload(
-                    exclusion, target, fenced
-                )
-                destructive_started = True
-                _remove_excluded_validation_tree(
-                    config, exclusion, target, fenced, authorization
-                )
+                if route == "same-user":
+                    same_user_home = _open_same_user_validation_home(
+                        fenced,
+                        expected_identity=authorization.identity,
+                        expected_parent_identity=authorization.parent_identity,
+                    )
+                    _assert_same_user_validation_unused(
+                        same_user_home, target, fenced, batch_cleanup
+                    )
+                    _recheck_excluded_validation_proof(
+                        config,
+                        authorization,
+                        target,
+                        repository,
+                        same_user_home.home_fd,
+                    )
+                    _interrupt_for_test("after-ownerless-validate-final-check")
+                    _assert_same_user_validation_home_bound(
+                        same_user_home, target, authorization
+                    )
+                    _assert_current_process_only_holds_same_user_home(
+                        same_user_home, target, fenced
+                    )
+                    destructive_started = True
+                    _remove_same_user_validation_home(same_user_home)
+                else:
+                    exclusion = _begin_ownerless_validation_exclusion(
+                        config, target, fenced, authorization, journal
+                    )
+                    _assert_excluded_validation_unused(
+                        exclusion, target, fenced, batch_cleanup
+                    )
+                    _recheck_excluded_validation_proof(
+                        config,
+                        authorization,
+                        target,
+                        repository,
+                        exclusion.payload_fd,
+                    )
+                    _interrupt_for_test("after-ownerless-validate-final-check")
+                    _assert_excluded_validation_tree_bound(
+                        exclusion, target, fenced, authorization
+                    )
+                    _assert_current_process_only_holds_excluded_payload(
+                        exclusion, target, fenced
+                    )
+                    destructive_started = True
+                    _remove_excluded_validation_tree(
+                        config, exclusion, target, fenced, authorization
+                    )
             except (Refusal, StateError) as exc:
                 if exclusion is not None:
                     exclusion.close()
                     exclusion = None
+                if same_user_home is not None:
+                    same_user_home.close()
+                    same_user_home = None
                 if not destructive_started:
                     try:
-                        _restore_ownerless_validation_exclusion(config, journal)
+                        if route != "same-user":
+                            _restore_ownerless_validation_exclusion(config, journal)
                         _rollback_validation_fence(
                             config,
                             target,
@@ -97102,6 +97583,8 @@ def _recover_ownerless_validation(
             finally:
                 if exclusion is not None:
                     exclusion.close()
+                if same_user_home is not None:
+                    same_user_home.close()
             journal.pop("exclusion", None)
         journal["phase"] = "removed"
         _write_journal(config, journal)
@@ -114707,6 +115190,50 @@ def _cmd_recover_abort_own(args: argparse.Namespace, config: Config) -> int:
         return 0
 
 
+def _refuse_unremovable_cargo_home_before_lock(config: Config) -> None:
+    """Refuse a recorded cargo-home cleanup both exclusion routes reject.
+
+    Runs read-only before the shared mutation locks are taken (#2597):
+    when the single outstanding journal is an ownerless cargo-home
+    removal whose authorized home is still in place, the exclusion
+    verdict is decided here, so a refused home refuses without the
+    lock and without the same-UID censuses the locked path runs first.
+    Anything this pass cannot judge exactly as the locked path would
+    (no journal, several journals, another kind, a changed identity)
+    falls through to the locked path unchanged.
+    """
+
+    try:
+        if len(_outstanding_journals(config)) != 1:
+            return
+        _path, raw = _load_journal(config)
+        if raw.get("kind") != "ownerless-validate-remove":
+            return
+        if "exclusion" in raw or _recorded_validation_exclusion_route(raw) is not None:
+            return
+        authorization, target, fenced, phase = _ownerless_validation_paths(
+            config, raw
+        )
+        if authorization.target_kind != "cargo-home" or phase == "removed":
+            return
+        active = (
+            target
+            if target.exists() or target.is_symlink()
+            else fenced
+            if fenced.exists() or fenced.is_symlink()
+            else None
+        )
+        if active is None or active.is_symlink() or not active.is_dir():
+            return
+        if _open_directory_identity(active, "validation path") != authorization.identity:
+            return
+    except (Refusal, StateError, OSError, KeyError, TypeError, ValueError):
+        return
+    _validation_exclusion_route(
+        config, fenced, active, target_kind=authorization.target_kind
+    )
+
+
 def _cmd_recover(
     args: argparse.Namespace,
     *,
@@ -114857,6 +115384,29 @@ def _cmd_recover(
     # locks (#2824): recovery resumes under the locks, and no Eden
     # salvage runs under them.
     _recover_eden_salvage_before_locks(config, coordinator=coordinator)
+    # The cargo-home verdict below is provisional, read-only and
+    # refusal-only (#2597): it runs on the unpinned configuration, its
+    # route is discarded, and the locked body re-judges after the fence.
+    if (
+        ownerless_batch_cleanup is None
+        and getattr(args, "slot", None) is None
+        and not any(
+            getattr(args, name, None) is not None
+            for name in (
+                "legacy_validate_checkout",
+                "ownerless_validate_checkout",
+                "ownerless_validate_cargo_home",
+                "frozen_validate_checkout",
+                "completed_record",
+                "repository",
+                "validation_proof_manifest",
+            )
+        )
+        and not getattr(args, "abort_create", False)
+        and not getattr(args, "abort_import", False)
+        and not getattr(args, "discard_stale_image_copy", False)
+    ):
+        _refuse_unremovable_cargo_home_before_lock(config)
     with _mutation_locks(config, args.wait_lock):
         _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
         recovered_partial = _recover_partial_updates(config, args.discard_partial)

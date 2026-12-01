@@ -6729,6 +6729,391 @@ def test_trusted_validation_exclusion_root_picks_first_qualifying(
     assert selected == Path("/tmp")
 
 
+def _fake_home_mount_records(
+    monkeypatch: pytest.MonkeyPatch, mount_point: Path
+) -> None:
+    """Declare ``mount_point`` the filesystem root for exclusion checks."""
+    records = ((99, "0:99", Path("/"), mount_point, "btrfs", "/dev/md9"),)
+    monkeypatch.setattr(wrkslots, "_self_mountinfo_records", lambda: records)
+
+
+def _make_private_cargo_home(base: Path) -> Path:
+    home = (
+        base
+        / "project"
+        / "ignored"
+        / "validate"
+        / "cargo-homes"
+        / ".validate-cargo-old.ownerless-validate.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    )
+    home.mkdir(parents=True)
+    home.chmod(0o700)
+    (home / "cache-entry").write_text("regenerable\n", encoding="utf-8")
+    return home
+
+
+def test_same_user_private_home_verdict_accepts_private_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    _fake_home_mount_records(monkeypatch, base)
+    identity = wrkslots._same_user_private_home_verdict(home)
+    assert identity is not None
+    metadata = home.stat()
+    assert identity[:2] == (metadata.st_dev, metadata.st_ino)
+
+
+def test_same_user_private_home_verdict_refuses_group_writable_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    (base / "project" / "ignored" / "validate").chmod(0o775)
+    _fake_home_mount_records(monkeypatch, base)
+    assert wrkslots._same_user_private_home_verdict(home) is None
+
+
+def test_same_user_private_home_verdict_refuses_other_writable_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    (base / "project" / "ignored").chmod(0o777)
+    _fake_home_mount_records(monkeypatch, base)
+    assert wrkslots._same_user_private_home_verdict(home) is None
+
+
+def test_same_user_private_home_verdict_refuses_non_private_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    home.chmod(0o755)
+    _fake_home_mount_records(monkeypatch, base)
+    assert wrkslots._same_user_private_home_verdict(home) is None
+
+
+def test_same_user_private_home_verdict_refuses_other_uid_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    _fake_home_mount_records(monkeypatch, base)
+    # The check seam: judge as a different effective uid, never sudo.
+    assert (
+        wrkslots._same_user_private_home_verdict(home, euid=os.geteuid() + 1)
+        is None
+    )
+
+
+def test_same_user_private_home_verdict_refuses_symlinked_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    real = home.with_name("real-home")
+    home.rename(real)
+    home.symlink_to(real, target_is_directory=True)
+    _fake_home_mount_records(monkeypatch, base)
+    assert wrkslots._same_user_private_home_verdict(home) is None
+
+
+def test_same_user_private_home_verdict_refuses_symlinked_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    homes = home.parent
+    real_homes = homes.with_name("real-cargo-homes")
+    homes.rename(real_homes)
+    homes.symlink_to(real_homes, target_is_directory=True)
+    _fake_home_mount_records(monkeypatch, base)
+    assert wrkslots._same_user_private_home_verdict(home) is None
+
+
+def test_same_user_chain_metadata_rules() -> None:
+    euid = os.geteuid()
+
+    def fabricated(uid: int, mode: int) -> os.stat_result:
+        return os.stat_result(
+            (stat.S_IFDIR | mode, 7, 3, 1, uid, gid_of(euid), 0, 0, 0, 0)
+        )
+
+    def gid_of(uid: int) -> int:
+        return uid
+
+    assert wrkslots._same_user_ancestor_metadata_accepted(fabricated(0, 0o755), euid)
+    assert wrkslots._same_user_ancestor_metadata_accepted(
+        fabricated(euid, 0o755), euid
+    )
+    assert not wrkslots._same_user_ancestor_metadata_accepted(
+        fabricated(euid, 0o775), euid
+    )
+    assert not wrkslots._same_user_ancestor_metadata_accepted(
+        fabricated(euid, 0o757), euid
+    )
+    assert not wrkslots._same_user_ancestor_metadata_accepted(
+        fabricated(euid, 0o1777), euid
+    )
+    assert not wrkslots._same_user_ancestor_metadata_accepted(
+        fabricated(euid + 1, 0o755), euid
+    )
+    assert wrkslots._same_user_home_metadata_accepted(fabricated(euid, 0o700), euid)
+    assert not wrkslots._same_user_home_metadata_accepted(
+        fabricated(euid, 0o770), euid
+    )
+    assert not wrkslots._same_user_home_metadata_accepted(fabricated(0, 0o700), euid)
+
+
+def test_validation_exclusion_route_falls_back_to_same_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    _fake_home_mount_records(monkeypatch, base)
+    route = wrkslots._validation_exclusion_route(
+        None, home, home, target_kind="cargo-home", roots=(tmp_path / "missing",)
+    )
+    assert route == "same-user"
+
+
+def test_validation_exclusion_route_refusal_matches_sticky_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    (base / "project" / "ignored" / "validate").chmod(0o775)
+    _fake_home_mount_records(monkeypatch, base)
+    missing = tmp_path / "missing"
+    with pytest.raises(wrkslots.Refusal) as direct:
+        wrkslots._trusted_validation_exclusion_root(home, (missing,))
+    with pytest.raises(wrkslots.Refusal) as routed:
+        wrkslots._validation_exclusion_route(
+            None, home, home, target_kind="cargo-home", roots=(missing,)
+        )
+    assert str(routed.value) == str(direct.value)
+    assert routed.value.remedy == direct.value.remedy
+
+
+def test_same_user_home_removal_survives_subdirectory_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    _fake_home_mount_records(monkeypatch, base)
+    sub = home / "sub"
+    sub.mkdir()
+    (sub / "entry").write_text("cached\n", encoding="utf-8")
+    sentinel = base / "sentinel"
+    sentinel.mkdir()
+    (sentinel / "keep").write_text("real work\n", encoding="utf-8")
+    removal = wrkslots._open_same_user_validation_home(
+        home,
+        expected_identity=wrkslots._open_directory_identity(home, "test home"),
+        expected_parent_identity=wrkslots._open_directory_identity(
+            home.parent, "test home parent"
+        ),
+    )
+    swapped = home / "sub-real"
+    sub.rename(swapped)
+    sub.symlink_to(sentinel, target_is_directory=True)
+    try:
+        wrkslots._remove_same_user_validation_home(removal)
+    finally:
+        removal.close()
+    assert (sentinel / "keep").read_text(encoding="utf-8") == "real work\n"
+    assert not home.exists()
+    assert home.parent.is_dir()
+
+
+def test_same_user_home_removal_refuses_mount_crossing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "fsroot"
+    home = _make_private_cargo_home(base)
+    _fake_home_mount_records(monkeypatch, base)
+    sub = home / "sub"
+    sub.mkdir()
+    (sub / "entry").write_text("cached\n", encoding="utf-8")
+    removal = wrkslots._open_same_user_validation_home(
+        home,
+        expected_identity=wrkslots._open_directory_identity(home, "test home"),
+        expected_parent_identity=wrkslots._open_directory_identity(
+            home.parent, "test home parent"
+        ),
+    )
+    real_mount_id = wrkslots._fd_mount_id
+
+    def fake_mount_id(descriptor: int, label: str) -> int:
+        if label.endswith("sub"):
+            return real_mount_id(descriptor, label) + 999
+        return real_mount_id(descriptor, label)
+
+    monkeypatch.setattr(wrkslots, "_fd_mount_id", fake_mount_id)
+    try:
+        with pytest.raises(wrkslots.Refusal, match="mount"):
+            wrkslots._remove_same_user_validation_home(removal)
+    finally:
+        removal.close()
+    assert (sub / "entry").read_text(encoding="utf-8") == "cached\n"
+    assert home.is_dir()
+
+
+def _in_process_main(
+    project: Path, args: Sequence[str], *, coordinator_authorized: bool = True
+) -> subprocess.CompletedProcess[str]:
+    argv = validation_exclusion_command_arguments(
+        project, args, add_coordinator_authorization=coordinator_authorized
+    )
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        returncode = wrkslots.main(argv)
+    return subprocess.CompletedProcess(
+        [sys.executable, "-m", "wrkslots", *argv],
+        returncode,
+        stdout.getvalue(),
+        stderr.getvalue(),
+    )
+
+
+def test_recover_ownerless_validate_cargo_home_same_user_without_trusted_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _repository, _remote = make_project(tmp_path)
+    target = project / "ignored" / "validate" / "cargo-homes" / "validate-cargo-old"
+    target.mkdir(parents=True)
+    target.chmod(0o700)
+    (target / "cache-entry").write_text("regenerable\n", encoding="utf-8")
+    lease_link = target.parent / "slot-0"
+    lease_link.symlink_to(target)
+    record = prepare_terminal_validation_record(project, target, field="cargo_home")
+    monkeypatch.setattr(
+        wrkslots, "_OWNERLESS_VALIDATION_EXCLUSION_ROOTS", (tmp_path / "missing",)
+    )
+    _fake_home_mount_records(monkeypatch, project)
+    # The live census cannot close on a busy host (#2081); the same-UID
+    # inventory is doubled empty, as the forked crash launcher doubles it.
+    monkeypatch.setattr(
+        wrkslots,
+        "_capture_same_uid_process_path_census",
+        lambda paths, **_kwargs: wrkslots._ProcessPathCensus((), ()),
+    )
+    recovered = _in_process_main(
+        project,
+        (
+            "recover",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--ownerless-validate-cargo-home",
+            target.relative_to(project).as_posix(),
+            "--completed-record",
+            record.relative_to(project).as_posix(),
+        ),
+    )
+    assert recovered.returncode == 0, recovered.stderr
+    assert not target.exists()
+    assert active_slots(project) == []
+    wrkslots._remove_dangling_cargo_home_links(target)
+    assert not lease_link.is_symlink()
+
+
+def test_recover_refuses_rejected_cargo_home_before_lock_and_census(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _repository, _remote = make_project(tmp_path)
+    target = project / "ignored" / "validate" / "cargo-homes" / "validate-cargo-old"
+    target.mkdir(parents=True)
+    target.chmod(0o700)
+    (target / "cache-entry").write_text("regenerable\n", encoding="utf-8")
+    record = prepare_terminal_validation_record(project, target, field="cargo_home")
+    monkeypatch.setattr(
+        wrkslots, "_OWNERLESS_VALIDATION_EXCLUSION_ROOTS", (tmp_path / "missing",)
+    )
+    _fake_home_mount_records(monkeypatch, project)
+    argv = validation_exclusion_command_arguments(
+        project,
+        (
+            "recover",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--ownerless-validate-cargo-home",
+            target.relative_to(project).as_posix(),
+            "--completed-record",
+            record.relative_to(project).as_posix(),
+        ),
+        add_coordinator_authorization=True,
+    )
+    child = os.fork()
+    if child == 0:
+        os.environ["WRKSLOTS_TEST_INTERRUPT"] = "after-ownerless-validate-journal"
+        try:
+            wrkslots.main(argv)
+        except BaseException:
+            os._exit(255)
+        os._exit(0)
+    _pid, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 86
+    # The home is now one a same-user cleanup must refuse: a
+    # group-writable ancestor appeared after the journal was written.
+    (project / "ignored" / "validate").chmod(0o775)
+
+    def forbidden_census(*args: object, **kwargs: object) -> object:
+        raise AssertionError("census ran before the exclusion verdict")
+
+    monkeypatch.setattr(
+        wrkslots, "_capture_same_uid_process_path_census", forbidden_census
+    )
+    real_locks = wrkslots._mutation_locks
+    real_route = wrkslots._validation_exclusion_route
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def tracking_locks(
+        config: wrkslots.Config,
+        wait_seconds: float,
+        *,
+        deadline: float | None = None,
+        shared: bool = False,
+        release_config_after_check: bool = False,
+    ) -> Iterator[None]:
+        events.append("lock")
+        with real_locks(
+            config,
+            wait_seconds,
+            deadline=deadline,
+            shared=shared,
+            release_config_after_check=release_config_after_check,
+        ):
+            yield
+
+    def tracking_route(
+        config: wrkslots.Config | None,
+        fenced: Path,
+        active: Path,
+        *,
+        target_kind: str,
+        roots: Sequence[Path] | None = None,
+    ) -> str:
+        events.append("verdict")
+        return real_route(config, fenced, active, target_kind=target_kind, roots=roots)
+
+    monkeypatch.setattr(wrkslots, "_mutation_locks", tracking_locks)
+    monkeypatch.setattr(wrkslots, "_validation_exclusion_route", tracking_route)
+    refused = _in_process_main(
+        project,
+        ("recover", "--coordinator-pid", str(os.getpid())),
+        coordinator_authorized=False,
+    )
+    assert refused.returncode == 3, refused.stderr
+    assert "validation exclusion found no trusted" in refused.stderr
+    # The verdict is decided before the shared lock is ever taken (the
+    # one later lock entry is the post-refusal hold release, #2392).
+    assert events[0] == "verdict"
+    assert target.is_dir()
+
+
 def test_validation_exclusion_fixture_is_selected_only_in_process(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -288,6 +288,646 @@ fn trusted_root(fenced: &Path, roots: &[PathBuf]) -> Result<ExclusionEntry> {
     ))
 }
 
+/// Python `_same_user_home_metadata_accepted`: the removed home
+/// itself is caller-owned and private (mode 0700).
+fn same_user_home_metadata_accepted(metadata: &std::fs::Metadata, euid: u32) -> bool {
+    metadata.is_dir() && metadata.uid() == euid && metadata.permissions_mode() == 0o700
+}
+
+/// Python `_same_user_ancestor_metadata_accepted`: one ancestor is
+/// caller- or root-owned and never group/other-writable.
+fn same_user_ancestor_metadata_accepted(metadata: &std::fs::Metadata, euid: u32) -> bool {
+    metadata.is_dir()
+        && (metadata.uid() == euid || metadata.uid() == 0)
+        && metadata.permissions_mode() & 0o022 == 0
+}
+
+/// Python `_fd_mount_id` for an already-open directory.
+fn fd_mount_id(file: &std::fs::File) -> Result<u64> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
+        .map_err(|error| format!("cannot determine mount identity: {error}"))?;
+    for line in fdinfo.lines() {
+        let Some((key, raw)) = line.split_once(':') else {
+            continue;
+        };
+        if key == "mnt_id" {
+            let value: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid mount identity: {raw:?}"))?;
+            if value > 0 {
+                return Ok(value);
+            }
+        }
+    }
+    Err("cannot determine mount identity: mnt_id is absent".to_string())
+}
+
+/// Open one directory component from a held parent descriptor,
+/// never following a symlink (Python's `O_NOFOLLOW|O_DIRECTORY`
+/// component opens in `_same_user_private_home_verdict`).
+fn open_dir_at(parent: &std::fs::File, name: &std::ffi::OsStr) -> Option<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let c_name = std::ffi::CString::new(name.as_bytes()).ok()?;
+    let fd = rustix::fs::openat(
+        parent,
+        c_name,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    Some(std::fs::File::from(fd))
+}
+
+/// Python `_same_user_private_home_verdict`: (dev, ino, mount id)
+/// when `fenced` is a caller-owned private home under a non-shared
+/// chain to the filesystem root (#2597), else None. The chain is
+/// walked descriptor-relative from the opened filesystem root, so a
+/// symlinked home or parent component refuses instead of being
+/// followed.
+pub(crate) fn same_user_private_home_verdict(fenced: &Path, euid: u32) -> Option<(u64, u64, u64)> {
+    let records = mount_records().ok()?;
+    let mount = record_for_path(&records, fenced.parent()?, "validation path").ok()?;
+    same_user_verdict_from_mount(fenced, euid, &mount.point)
+}
+
+/// The descriptor-relative chain walk of
+/// `same_user_private_home_verdict`, from an opened filesystem root.
+fn same_user_verdict_from_mount(
+    fenced: &Path,
+    euid: u32,
+    mount_point: &Path,
+) -> Option<(u64, u64, u64)> {
+    let relative = fenced.strip_prefix(mount_point).ok()?;
+    relative.components().next()?;
+    let mut current = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(mount_point)
+            .ok()?
+    };
+    let metadata = current.metadata().ok()?;
+    if !same_user_ancestor_metadata_accepted(&metadata, euid) {
+        return None;
+    }
+    let device = metadata.dev();
+    let parts: Vec<std::ffi::OsString> = relative
+        .components()
+        .map(|part| part.as_os_str().to_os_string())
+        .collect();
+    let mut identity = None;
+    for (depth, part) in parts.iter().enumerate() {
+        current = open_dir_at(&current, part)?;
+        let metadata = current.metadata().ok()?;
+        if metadata.dev() != device {
+            return None;
+        }
+        if depth == parts.len() - 1 {
+            if !same_user_home_metadata_accepted(&metadata, euid) {
+                return None;
+            }
+            identity = Some((metadata.dev(), metadata.ino(), fd_mount_id(&current).ok()?));
+        } else if !same_user_ancestor_metadata_accepted(&metadata, euid) {
+            return None;
+        }
+    }
+    identity
+}
+
+/// Which exclusion route may remove one fenced validation path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExclusionRoute {
+    /// Today's trusted root-owned sticky parent.
+    RootSticky,
+    /// A caller-owned private cargo home removed descriptor-relative.
+    SameUser,
+}
+
+/// Python `_validation_exclusion_route`: the sticky route is tried
+/// first; a caller-owned private cargo home falls back to the
+/// same-user route; when neither accepts, the sticky refusal is
+/// returned unchanged, byte for byte.
+pub(crate) fn exclusion_route(
+    fenced: &Path,
+    active: &Path,
+    target_kind: &str,
+    roots: &[PathBuf],
+) -> Result<ExclusionRoute> {
+    let verdict = same_user_private_home_verdict(active, rustix::process::getuid().as_raw());
+    exclusion_route_with_verdict(fenced, target_kind, roots, verdict)
+}
+
+/// `exclusion_route` with the same-user verdict already taken.
+fn exclusion_route_with_verdict(
+    fenced: &Path,
+    target_kind: &str,
+    roots: &[PathBuf],
+    verdict: Option<(u64, u64, u64)>,
+) -> Result<ExclusionRoute> {
+    match trusted_root(fenced, roots) {
+        Ok(_) => Ok(ExclusionRoute::RootSticky),
+        Err(sticky_refusal) => {
+            if target_kind == "cargo-home" && verdict.is_some() {
+                Ok(ExclusionRoute::SameUser)
+            } else {
+                Err(sticky_refusal)
+            }
+        }
+    }
+}
+
+/// Python `_recorded_validation_exclusion_route`: the route a
+/// journal recorded under `x`, if any.
+pub(crate) fn recorded_route(journal: &serde_json::Map<String, Value>) -> Option<ExclusionRoute> {
+    match journal
+        .get("x")
+        .and_then(Value::as_object)
+        .and_then(|extension| extension.get("exclusion_route"))
+        .and_then(Value::as_str)
+    {
+        Some("root-sticky") => Some(ExclusionRoute::RootSticky),
+        Some("same-user") => Some(ExclusionRoute::SameUser),
+        _ => None,
+    }
+}
+
+/// Python `_refuse_unremovable_cargo_home_before_lock`: refuse a
+/// recorded cargo-home cleanup both routes reject, read-only, before
+/// the shared mutation locks are taken. Anything this pass cannot
+/// judge exactly as the locked path would falls through unchanged.
+pub(crate) fn refuse_unremovable_cargo_home_before_lock(cfg: &Cfg) -> Result<()> {
+    let mut journals: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&cfg.control) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if (name.starts_with("ACTIVE.")
+                || name.starts_with("CREATE.")
+                || name.starts_with("FINISH."))
+                && name.ends_with(".journal")
+            {
+                journals.push(entry.path());
+            }
+        }
+    }
+    journals.sort();
+    if journals.len() != 1 {
+        return Ok(());
+    }
+    let Ok(text) = std::fs::read_to_string(&journals[0]) else {
+        return Ok(());
+    };
+    let Ok(raw) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    let Some(journal) = raw.as_object() else {
+        return Ok(());
+    };
+    if journal.get("kind").and_then(Value::as_str) != Some("ownerless-validate-remove")
+        || journal.contains_key("exclusion")
+        || recorded_route(journal).is_some()
+    {
+        return Ok(());
+    }
+    let Ok((authorization, target, fenced, phase)) =
+        crate::validation_recovery::ownerless_validation_paths(cfg, journal)
+    else {
+        return Ok(());
+    };
+    if authorization.target_kind != "cargo-home" || phase == "removed" {
+        return Ok(());
+    }
+    let active: &Path = if target.exists() || target.is_symlink() {
+        &target
+    } else if fenced.exists() || fenced.is_symlink() {
+        &fenced
+    } else {
+        return Ok(());
+    };
+    if active.is_symlink() || !active.is_dir() {
+        return Ok(());
+    }
+    if crate::validation_recovery::open_directory_identity(active, "validation path").ok()
+        != Some(authorization.identity)
+    {
+        return Ok(());
+    }
+    exclusion_route(&fenced, active, "cargo-home", &exclusion_roots(cfg))?;
+    Ok(())
+}
+
+/// Python `_SameUserValidationHome`: a caller-owned private home
+/// held open for descriptor-relative removal.
+pub(crate) struct SameUserHome {
+    /// The fenced home path (for messages and the census).
+    pub fenced: PathBuf,
+    parent: std::fs::File,
+    home: std::fs::File,
+    identity: (u64, u64, u64),
+}
+
+/// Python `_open_same_user_validation_home`: open a private home
+/// and its parent, both bound to the recorded identities, with the
+/// same-user verdict still accepting the same home.
+pub(crate) fn open_same_user_home(
+    fenced: &Path,
+    expected_identity: (u64, u64, u64),
+    expected_parent_identity: (u64, u64, u64),
+) -> Result<SameUserHome> {
+    let records = mount_records()?;
+    let mount = record_for_path(
+        &records,
+        fenced.parent().unwrap_or(fenced),
+        "validation path",
+    )?;
+    open_same_user_home_at(
+        fenced,
+        expected_identity,
+        expected_parent_identity,
+        &mount.point,
+    )
+}
+
+/// `open_same_user_home` with the filesystem root named directly.
+fn open_same_user_home_at(
+    fenced: &Path,
+    expected_identity: (u64, u64, u64),
+    expected_parent_identity: (u64, u64, u64),
+    mount_point: &Path,
+) -> Result<SameUserHome> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let parent_path = fenced.parent().unwrap_or(fenced);
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent_path)
+        .map_err(|error| {
+            format!(
+                "cannot safely open same-user validation home {}: {error}",
+                fenced.display()
+            )
+        })?;
+    let parent_metadata = parent
+        .metadata()
+        .map_err(|error| format!("cannot inspect validation home parent: {error}"))?;
+    if (
+        parent_metadata.dev(),
+        parent_metadata.ino(),
+        fd_mount_id(&parent)?,
+    ) != expected_parent_identity
+    {
+        return Err(format!(
+            "same-user validation home parent identity changed before cleanup: {}",
+            parent_path.display()
+        ));
+    }
+    let name = fenced.file_name().ok_or_else(|| {
+        format!(
+            "same-user validation home has no name: {}",
+            fenced.display()
+        )
+    })?;
+    let home = open_dir_at(&parent, name).ok_or_else(|| {
+        format!(
+            "cannot safely open same-user validation home {}",
+            fenced.display()
+        )
+    })?;
+    let metadata = home
+        .metadata()
+        .map_err(|error| format!("cannot inspect same-user validation home: {error}"))?;
+    let identity = (metadata.dev(), metadata.ino(), fd_mount_id(&home)?);
+    if !metadata.is_dir() || identity != expected_identity {
+        return Err(format!(
+            "same-user validation home identity changed before cleanup: {}",
+            fenced.display()
+        ));
+    }
+    if same_user_verdict_from_mount(fenced, rustix::process::getuid().as_raw(), mount_point)
+        != Some(expected_identity)
+    {
+        return Err(format!(
+            "validation home is no longer a caller-owned private home under a non-shared parent chain: {}",
+            fenced.display()
+        ));
+    }
+    Ok(SameUserHome {
+        fenced: fenced.to_path_buf(),
+        parent,
+        home,
+        identity,
+    })
+}
+
+/// Python `_assert_same_user_validation_home_bound`.
+fn assert_same_user_home_bound(
+    removal: &SameUserHome,
+    target: &Path,
+    authorization: &crate::validation_recovery::Authorization,
+) -> Result<()> {
+    let metadata = removal
+        .home
+        .metadata()
+        .map_err(|error| format!("cannot inspect same-user validation home: {error}"))?;
+    let identity = (metadata.dev(), metadata.ino(), fd_mount_id(&removal.home)?);
+    if identity != authorization.identity || identity != removal.identity {
+        return Err(format!(
+            "same-user validation home identity changed before cleanup: {}",
+            removal.fenced.display()
+        ));
+    }
+    let name = removal
+        .fenced
+        .file_name()
+        .ok_or_else(|| "same-user validation home has no name".to_string())?;
+    let entry = rustix::fs::statat(
+        &removal.parent,
+        name.to_string_lossy().into_owned(),
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(|error| format!("cannot inspect same-user validation home: {error}"))?;
+    if entry.st_dev != removal.identity.0 || entry.st_ino != removal.identity.1 {
+        return Err(format!(
+            "same-user validation home entry changed before cleanup: {}",
+            removal.fenced.display()
+        ));
+    }
+    if target.symlink_metadata().is_ok() {
+        return Err(format!(
+            "canonical validation path reappeared before cleanup: {}",
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Python `_assert_current_process_only_holds_same_user_home`.
+fn assert_current_process_only_holds_home(
+    removal: &SameUserHome,
+    target: &Path,
+    fenced: &Path,
+) -> Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let paths = [fenced.to_path_buf(), target.to_path_buf()];
+    let hits = |raw: &str| -> bool {
+        let observed = PathBuf::from(raw.strip_suffix(" (deleted)").unwrap_or(raw));
+        paths
+            .iter()
+            .any(|path| observed == *path || observed.starts_with(path))
+    };
+    for name in ["cwd", "root", "exe"] {
+        if let Ok(raw) = std::fs::read_link(format!("/proc/self/{name}")) {
+            if hits(&raw.to_string_lossy()) {
+                return Err(format!(
+                    "cleanup process unexpectedly uses validation home path: {name}={}",
+                    raw.display()
+                ));
+            }
+        }
+    }
+    let home_fd = removal.home.as_raw_fd();
+    let mut expected_seen = false;
+    let entries = std::fs::read_dir("/proc/self/fd")
+        .map_err(|error| format!("cannot inspect cleanup process descriptors: {error}"))?;
+    for entry in entries.flatten() {
+        let Ok(raw) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let fd_name = entry.file_name().to_string_lossy().into_owned();
+        if fd_name == home_fd.to_string() {
+            let metadata = rustix::fs::fstat(&removal.home).map_err(|error| {
+                format!("cannot inspect cleanup process home descriptor: {error}")
+            })?;
+            if (metadata.st_dev, metadata.st_ino) != (removal.identity.0, removal.identity.1) {
+                return Err("cleanup process home descriptor changed identity".to_string());
+            }
+            expected_seen = true;
+            continue;
+        }
+        if hits(&raw.to_string_lossy()) {
+            return Err(format!(
+                "cleanup process has an unexpected descriptor into the validation home path: fd/{fd_name}={}",
+                raw.display()
+            ));
+        }
+    }
+    if !expected_seen {
+        return Err("cleanup process lost its validation home descriptor".to_string());
+    }
+    let maps = std::fs::read_to_string("/proc/self/maps")
+        .map_err(|error| format!("cannot inspect cleanup process mappings: {error}"))?;
+    for line in maps.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if let Some(path) = fields.get(5) {
+            if path.starts_with('/') && hits(path) {
+                return Err("cleanup process maps a file from the validation home path".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Python `_assert_same_user_validation_unused` (fresh census).
+fn assert_same_user_unused(removal: &SameUserHome, target: &Path, fenced: &Path) -> Result<()> {
+    assert_current_process_only_holds_home(removal, target, fenced)?;
+    let census_paths = [fenced.to_path_buf(), target.to_path_buf()];
+    let snapshot = crate::remove_write::capture_process_snapshot(
+        i64::from(std::process::id()),
+        &census_paths,
+    )?;
+    snapshot.assert_unused_paths(&census_paths)?;
+    assert_current_process_only_holds_home(removal, target, fenced)
+}
+
+/// Python `_clear_open_directory` in its same-user form: empty one
+/// directory through its held descriptor, rechecking the identity of
+/// every child around its recursion and refusing any mount crossing,
+/// so a swapped-in symlink is unlinked as a symlink and what it names
+/// survives.
+fn clear_private_home_dir(
+    dir: &std::fs::File,
+    device: u64,
+    mount_id: u64,
+    path: &Path,
+) -> Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let metadata = rustix::fs::fstat(dir)
+        .map_err(|error| format!("cannot inspect validation home {}: {error}", path.display()))?;
+    if metadata.st_dev != device {
+        return Err(format!(
+            "cache path crossed onto another filesystem: {}",
+            path.display()
+        ));
+    }
+    if fd_mount_id(dir)? != mount_id {
+        return Err(format!(
+            "cache path crossed a mount point: {}",
+            path.display()
+        ));
+    }
+    let listing =
+        std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|error| {
+            format!(
+                "cannot enumerate validation home {}: {error}",
+                path.display()
+            )
+        })?;
+    let mut names: Vec<String> = listing
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    for name in names {
+        let child_path = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), name);
+        let child_display = path.join(&name);
+        let child_metadata = std::fs::symlink_metadata(&child_path).map_err(|error| {
+            format!(
+                "cannot inspect validation home entry {}: {error}",
+                child_display.display()
+            )
+        })?;
+        if child_metadata.is_dir() && !Path::new(&child_path).is_symlink() {
+            let child = rustix::fs::openat(
+                dir,
+                &name,
+                rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|error| {
+                format!(
+                    "cache directory changed during cleanup: {}: {error}",
+                    child_display.display()
+                )
+            })?;
+            let child_file = std::fs::File::from(child);
+            let opened = rustix::fs::fstat(&child_file).map_err(|error| {
+                format!(
+                    "cannot inspect validation home entry {}: {error}",
+                    child_display.display()
+                )
+            })?;
+            if (opened.st_dev, opened.st_ino) != (child_metadata.dev(), child_metadata.ino()) {
+                return Err(format!(
+                    "cache directory changed during cleanup: {}",
+                    child_display.display()
+                ));
+            }
+            if fd_mount_id(&child_file)? != mount_id {
+                return Err(format!(
+                    "cache path crossed a mount point: {}",
+                    child_display.display()
+                ));
+            }
+            clear_private_home_dir(&child_file, device, mount_id, &child_display)?;
+            let current = std::fs::symlink_metadata(&child_path).map_err(|error| {
+                format!(
+                    "cannot inspect validation home entry {}: {error}",
+                    child_display.display()
+                )
+            })?;
+            if !current.is_dir()
+                || (current.dev(), current.ino()) != (child_metadata.dev(), child_metadata.ino())
+            {
+                return Err(format!(
+                    "cache directory changed during cleanup: {}",
+                    child_display.display()
+                ));
+            }
+            rustix::fs::unlinkat(dir, &name, rustix::fs::AtFlags::REMOVEDIR).map_err(|error| {
+                format!(
+                    "cannot remove validation home directory {}: {error}",
+                    child_display.display()
+                )
+            })?;
+        } else {
+            rustix::fs::unlinkat(dir, &name, rustix::fs::AtFlags::empty()).map_err(|error| {
+                format!(
+                    "cannot remove validation home entry {}: {error}",
+                    child_display.display()
+                )
+            })?;
+        }
+    }
+    let remaining =
+        std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|error| {
+            format!(
+                "cannot enumerate validation home {}: {error}",
+                path.display()
+            )
+        })?;
+    if remaining.count() != 0 {
+        return Err(format!(
+            "cache directory changed while it was being cleaned: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Python `_remove_same_user_validation_home`: empty the held home
+/// descriptor-relative, then remove its own entry last from the held
+/// parent descriptor after its (dev, inode) is proven unchanged.
+pub(crate) fn remove_same_user_home(removal: &SameUserHome) -> Result<()> {
+    clear_private_home_dir(
+        &removal.home,
+        removal.identity.0,
+        removal.identity.2,
+        &removal.fenced,
+    )?;
+    let metadata = rustix::fs::fstat(&removal.home)
+        .map_err(|error| format!("cannot inspect same-user validation home: {error}"))?;
+    if (metadata.st_dev, metadata.st_ino) != (removal.identity.0, removal.identity.1) {
+        return Err(format!(
+            "same-user validation home identity changed during cleanup: {}",
+            removal.fenced.display()
+        ));
+    }
+    let name = removal
+        .fenced
+        .file_name()
+        .ok_or_else(|| "same-user validation home has no name".to_string())?;
+    let entry = rustix::fs::statat(
+        &removal.parent,
+        name.to_string_lossy().into_owned(),
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(|error| format!("cannot inspect same-user validation home: {error}"))?;
+    if (entry.st_dev, entry.st_ino) != (removal.identity.0, removal.identity.1) {
+        return Err(format!(
+            "same-user validation home entry changed during cleanup: {}",
+            removal.fenced.display()
+        ));
+    }
+    rustix::fs::unlinkat(
+        &removal.parent,
+        name.to_string_lossy().into_owned(),
+        rustix::fs::AtFlags::REMOVEDIR,
+    )
+    .map_err(|error| {
+        format!(
+            "cannot remove same-user validation home {}: {error}",
+            removal.fenced.display()
+        )
+    })?;
+    removal
+        .parent
+        .sync_all()
+        .map_err(|error| format!("cannot sync validation home parent: {error}"))?;
+    Ok(())
+}
+
 /// Doctor warning details: one per validate filesystem with no
 /// qualifying exclusion root. A warning, not a failure.
 pub(crate) fn doctor_details(cfg: &Cfg) -> Vec<String> {
@@ -1272,6 +1912,17 @@ pub(crate) fn execute_ownerless_validation(
     restore_exclusion(cfg, journal, roots)?;
     let (authorization, target, fenced, active, _repository) =
         ownerless_validation_inputs(cfg, config, journal, false)?;
+    // Decide the exclusion verdict before the rechecks and censuses
+    // below (#2597): a home both routes refuse refuses here, in
+    // O(chain depth) stats, not after minutes under the shared lock.
+    if authorization.target_kind == "cargo-home"
+        && journal.get("exclusion").is_none()
+        && recorded_route(journal).is_none()
+    {
+        if let Some(active_path) = active.clone() {
+            exclusion_route(&fenced, &active_path, "cargo-home", roots)?;
+        }
+    }
     let (_auth, _t, _f, _a, _r) = (
         authorization.clone(),
         target.clone(),
@@ -1330,13 +1981,69 @@ pub(crate) fn execute_ownerless_validation(
         if active_now != fenced {
             return Err("validation cleanup did not establish its path fence".to_string());
         }
+        let route = match recorded_route(journal) {
+            Some(recorded) => recorded,
+            None => {
+                let selected = if authorization.target_kind == "cargo-home" {
+                    exclusion_route(&fenced, &fenced, "cargo-home", roots)?
+                } else {
+                    ExclusionRoute::RootSticky
+                };
+                if authorization.target_kind == "cargo-home" {
+                    let mut extension = journal
+                        .get("x")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    extension.insert(
+                        "exclusion_route".to_string(),
+                        Value::String(
+                            match selected {
+                                ExclusionRoute::RootSticky => "root-sticky",
+                                ExclusionRoute::SameUser => "same-user",
+                            }
+                            .to_string(),
+                        ),
+                    );
+                    journal.insert("x".to_string(), Value::Object(extension));
+                }
+                selected
+            }
+        };
         journal.insert("phase".to_string(), Value::String("removing".to_string()));
         let journal_value = Value::Object(journal.clone());
         crate::remove_write::write_journal(cfg, &cfg.machine, &journal_value)?;
-        let exclusion = begin_exclusion(cfg, journal, roots)?;
-        assert_excluded_unused(&exclusion, &target, &fenced)?;
-        remove_excluded_tree(cfg, &exclusion, &target, &fenced, &authorization)?;
-        drop(exclusion);
+        match route {
+            ExclusionRoute::SameUser => {
+                let parent_identity = authorization.parent_identity.ok_or_else(|| {
+                    "validation exclusion authorization has no parent identity".to_string()
+                })?;
+                let removal =
+                    match open_same_user_home(&fenced, authorization.identity, parent_identity) {
+                        Ok(removal) => removal,
+                        Err(error) => {
+                            let _ = rollback_validation_fence(cfg, journal);
+                            return Err(error);
+                        }
+                    };
+                if let Err(error) = assert_same_user_unused(&removal, &target, &fenced)
+                    .and_then(|()| assert_same_user_home_bound(&removal, &target, &authorization))
+                    .and_then(|()| {
+                        assert_current_process_only_holds_home(&removal, &target, &fenced)
+                    })
+                {
+                    let _ = rollback_validation_fence(cfg, journal);
+                    return Err(error);
+                }
+                remove_same_user_home(&removal)?;
+            }
+            ExclusionRoute::RootSticky => {
+                let exclusion = begin_exclusion(cfg, journal, roots)?;
+                assert_excluded_unused(&exclusion, &target, &fenced)?;
+                remove_excluded_tree(cfg, &exclusion, &target, &fenced, &authorization)?;
+                drop(exclusion);
+            }
+        }
         journal.remove("exclusion");
         journal.insert("phase".to_string(), Value::String("removed".to_string()));
         let journal_value = Value::Object(journal.clone());
@@ -1634,6 +2341,144 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn same_user_home(base: &Path) -> PathBuf {
+        let home = base
+            .join("project/ignored/validate/cargo-homes")
+            .join(".validate-cargo-old.ownerless-validate.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        std::fs::create_dir_all(&home).expect("home dirs");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).expect("home mode");
+        std::fs::write(home.join("cache-entry"), "regenerable\n").expect("entry");
+        home
+    }
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "wrkslotsd-same-user-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("base");
+        base
+    }
+
+    #[test]
+    fn same_user_verdict_accepts_a_private_chain() {
+        // The temp base stands in for the filesystem root (the walk
+        // seam): every ancestor it visits is test-owned and 0755.
+        let base = temp_base("accept");
+        let home = same_user_home(&base);
+        let euid = rustix::process::getuid().as_raw();
+        let identity = same_user_verdict_from_mount(&home, euid, &base).expect("identity");
+        let metadata = home.metadata().expect("home metadata");
+        assert_eq!((identity.0, identity.1), (metadata.dev(), metadata.ino()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_user_verdict_refuses_group_writable_and_other_uid() {
+        let base = temp_base("refuse");
+        let home = same_user_home(&base);
+        let euid = rustix::process::getuid().as_raw();
+        // The check seam: judge as a different effective uid, never sudo.
+        assert_eq!(same_user_verdict_from_mount(&home, euid + 1, &base), None);
+        let validate = base.join("project/ignored/validate");
+        std::fs::set_permissions(&validate, std::fs::Permissions::from_mode(0o775))
+            .expect("group writable");
+        assert_eq!(same_user_verdict_from_mount(&home, euid, &base), None);
+        std::fs::set_permissions(&validate, std::fs::Permissions::from_mode(0o755))
+            .expect("restore");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))
+            .expect("non-private home");
+        assert_eq!(same_user_verdict_from_mount(&home, euid, &base), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_user_verdict_refuses_symlinked_home_and_parent() {
+        let base = temp_base("links");
+        let home = same_user_home(&base);
+        let euid = rustix::process::getuid().as_raw();
+        let real_home = home.with_file_name("real-home");
+        std::fs::rename(&home, &real_home).expect("rename home");
+        std::os::unix::fs::symlink(&real_home, &home).expect("home link");
+        assert_eq!(same_user_verdict_from_mount(&home, euid, &base), None);
+        std::fs::remove_file(&home).expect("unlink");
+        std::fs::rename(&real_home, &home).expect("restore home");
+        let homes = home.parent().expect("parent").to_path_buf();
+        let real_homes = homes.with_file_name("real-cargo-homes");
+        std::fs::rename(&homes, &real_homes).expect("rename parent");
+        std::os::unix::fs::symlink(&real_homes, &homes).expect("parent link");
+        assert_eq!(same_user_verdict_from_mount(&home, euid, &base), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_user_removal_survives_a_subdirectory_swap() {
+        let base = temp_base("swap");
+        let home = same_user_home(&base);
+        let sub = home.join("sub");
+        std::fs::create_dir(&sub).expect("sub");
+        std::fs::write(sub.join("entry"), "cached\n").expect("sub entry");
+        let sentinel = base.join("sentinel");
+        std::fs::create_dir(&sentinel).expect("sentinel");
+        std::fs::write(sentinel.join("keep"), "real work\n").expect("sentinel entry");
+        let identity = crate::validation_recovery::open_directory_identity(&home, "test home")
+            .expect("identity");
+        let parent_identity = crate::validation_recovery::open_directory_identity(
+            home.parent().expect("parent"),
+            "test parent",
+        )
+        .expect("parent identity");
+        let removal =
+            open_same_user_home_at(&home, identity, parent_identity, &base).expect("open home");
+        let swapped = home.join("sub-real");
+        std::fs::rename(&sub, &swapped).expect("swap out");
+        std::os::unix::fs::symlink(&sentinel, &sub).expect("swap in link");
+        remove_same_user_home(&removal).expect("remove");
+        assert_eq!(
+            std::fs::read_to_string(sentinel.join("keep")).expect("sentinel read"),
+            "real work\n"
+        );
+        assert!(!home.exists());
+        assert!(home.parent().expect("parent").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exclusion_route_falls_back_and_refusal_is_the_sticky_one() {
+        let base = temp_base("route");
+        let home = same_user_home(&base);
+        let missing = base.join("missing-root");
+        let euid = rustix::process::getuid().as_raw();
+        assert_eq!(
+            exclusion_route_with_verdict(
+                &home,
+                "cargo-home",
+                std::slice::from_ref(&missing),
+                same_user_verdict_from_mount(&home, euid, &base),
+            )
+            .expect("route"),
+            ExclusionRoute::SameUser
+        );
+        let validate = base.join("project/ignored/validate");
+        std::fs::set_permissions(&validate, std::fs::Permissions::from_mode(0o777))
+            .expect("other writable");
+        let direct =
+            trusted_root(&home, std::slice::from_ref(&missing)).expect_err("sticky refusal");
+        let routed = exclusion_route_with_verdict(
+            &home,
+            "cargo-home",
+            &[missing],
+            same_user_verdict_from_mount(&home, euid, &base),
+        )
+        .expect_err("routed refusal");
+        assert_eq!(routed, direct);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
