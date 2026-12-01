@@ -677,7 +677,18 @@ def test_f4_remaining_task_listing_is_bounded(tmp_path: Path) -> None:
     assert unitproof._remaining_tasks(cgroup, lambda: next(ticks))[-1] == "(listing stopped at its bound)"
 
 
-def test_f4_qgroup_telemetry_commands_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_f4_qgroup_telemetry_commands_are_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #2659: the unprivileged rootid read resolves btrfs before it spawns, so
+    # give it one outside an empty PATH: the test never depends on the host.
+    sbin = tmp_path / "sbin"
+    sbin.mkdir()
+    (sbin / "btrfs").write_text("#!/bin/sh\nexit 0\n")
+    (sbin / "btrfs").chmod(0o755)
+    (tmp_path / "empty").mkdir()
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setattr(slotimage, "_ADMIN_TOOL_FALLBACK_DIRS", (sbin,))
     seen: list[object] = []
 
     def fake_run(command: list[str], **kwargs: object) -> types.SimpleNamespace:

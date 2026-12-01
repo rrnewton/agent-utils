@@ -413,26 +413,37 @@ def image_for_location(control: Path, location: Path) -> SlotImage | None:
 
 #: Where an unprivileged admin tool is looked for after PATH (#2659). A service
 #: unit's PATH (agentctl restore runs ``wrkslots image status`` from one) often
-#: lacks the sbin directories that hold btrfs, losetup, e2fsck and resize2fs.
+#: lacks the sbin directories.
 _ADMIN_TOOL_FALLBACK_DIRS: tuple[Path, ...] = (Path("/usr/sbin"), Path("/sbin"))
+
+#: The tools wrkslots runs WITHOUT sudo that live in an sbin directory (#2659):
+#: the worktrees image's ``btrfs inspect-internal`` probes, and the per-slot
+#: image's ``mkfs.ext4``, ``e2fsck`` and ``resize2fs``. Only these names are
+#: resolved; every other program (cp, fuse2fs, chattr, the root launcher and
+#: its sudo) runs exactly as before.
+SBIN_ADMIN_TOOLS: frozenset[str] = frozenset({"btrfs", "mkfs.ext4", "e2fsck", "resize2fs"})
 
 
 class AdminToolMissing(FileNotFoundError):
     """An admin tool found neither on PATH nor in any fallback directory.
 
-    A ``FileNotFoundError``, as the spawn failure it replaces was, and never a
-    ``WorktreesImageError`` or ``ImageError``: callers that turn a failed
-    probe into a quiet answer ("quotas off", "no simple-quota flag") must not
-    hide a missing tool, so the command that needed it still fails visibly.
+    A ``FileNotFoundError``, as the spawn failure it replaces was. The
+    worktrees image raises it as is, never as a ``WorktreesImageError``, so a
+    probe there that turns a failure into a quiet answer ("quotas off", "no
+    simple-quota flag") cannot hide a missing tool; only the qgroup telemetry,
+    documented as None when unavailable, catches it. The per-slot image's
+    ``_run`` wraps it in its ``ImageError``, as it always wrapped a spawn
+    failure.
     """
 
 
 def resolve_admin_tool(name: str) -> str:
     """The program to run for admin tool ``name``: PATH first, then ``/usr/sbin``, then ``/sbin``.
 
-    A name that already holds a directory is returned as given. Only
-    unprivileged commands are resolved here; a ``sudo -n`` command keeps the
-    bare name, which sudo resolves through its own secure path.
+    A name that already holds a directory is returned as given. Callers use
+    :func:`admin_program`, which resolves only :data:`SBIN_ADMIN_TOOLS`, and
+    only for unprivileged commands; a ``sudo -n`` command keeps the bare
+    name, which sudo resolves through its own secure path.
     """
 
     if os.sep in name:
@@ -450,10 +461,16 @@ def resolve_admin_tool(name: str) -> str:
     )
 
 
+def admin_program(name: str) -> str:
+    """``name`` resolved by :func:`resolve_admin_tool` when it is one of :data:`SBIN_ADMIN_TOOLS`, else unchanged."""
+
+    return resolve_admin_tool(name) if name in SBIN_ADMIN_TOOLS else name
+
+
 def _run(argv: Sequence[str], *, cwd: Path | None = None, timeout: float = 120.0) -> str:
     try:
         result = subprocess.run(
-            [resolve_admin_tool(argv[0]), *argv[1:]],
+            [admin_program(argv[0]), *argv[1:]],
             cwd=cwd,
             capture_output=True,
             text=True,

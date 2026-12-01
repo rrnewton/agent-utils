@@ -580,11 +580,13 @@ def _run(
     argv: list[str], *, sudo: bool = False, timeout: float | None = None
 ) -> subprocess.CompletedProcess[str]:
     command = (["sudo", "-n"] if sudo else []) + argv
-    # #2659: an unprivileged tool is resolved through PATH, then /usr/sbin and
-    # /sbin, since a service unit's PATH may lack them; a privileged command
-    # keeps its bare name (sudo resolves it through its own secure path) and
-    # its exact command line. Messages keep naming the command as written.
-    executed = command if sudo else [slotimage.resolve_admin_tool(argv[0]), *argv[1:]]
+    # #2659: an unprivileged sbin tool (btrfs here) is resolved through PATH,
+    # then /usr/sbin and /sbin, since a service unit's PATH may lack them. A
+    # privileged command keeps its bare name (sudo resolves it through its own
+    # secure path) and its exact command line. An unprivileged command under
+    # supervision is journaled with the resolved path, which is also the argv
+    # of the process it starts. Messages keep naming the command as written.
+    executed = command if sudo else [slotimage.admin_program(argv[0]), *argv[1:]]
     bound = timeout if timeout is not None else (_SUDO_TIMEOUT_SECONDS if sudo else None)
     if supervise.active() and bound is not None:
         # #2392 seat B6: a killable child with a hard deadline; a timeout
@@ -663,7 +665,10 @@ def qgroup_referenced_bytes(
             sudo=True,
             timeout=bound,
         ).stdout
-    except WorktreesImageError:
+    except (WorktreesImageError, slotimage.AdminToolMissing):
+        # Telemetry, None when unavailable (#2659): a btrfs found nowhere is
+        # unavailable too, and must never escape into the supervised removal
+        # step that reads this (it would skip that step's own refusal path).
         return None
     if not rootid.isdigit():
         return None

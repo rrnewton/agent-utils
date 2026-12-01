@@ -19,9 +19,10 @@ The call chain was `status_report` -> `quota_mode_at` -> `_simple_quota_flag`, w
 # Design
 
 - `slotimage.resolve_admin_tool(name)` returns the program to run. It looks on PATH first, then in `/usr/sbin`, then in `/sbin`, and picks only executable files. A name that already contains a directory is returned as given.
-- A tool found nowhere raises `AdminToolMissing`, a `FileNotFoundError` whose message names every place searched. It is deliberately neither a `WorktreesImageError` nor an `ImageError`. Callers that turn a failed probe into a quiet answer (quotas "none", no simple-quota flag) therefore cannot hide a missing tool, and the command still fails visibly, as it did before.
-- `worktreesimage._run` resolves argv[0] for unprivileged commands only: `btrfs inspect-internal dump-super`, `btrfs inspect-internal rootid` and `chattr`. Privileged commands keep the bare name and their exact command line, in both the plain and the supervised (#2392) paths. Error messages still name the command as written.
-- `slotimage._run` (the per-slot image's `e2fsck` and `resize2fs`, both in `/usr/sbin`) resolves the same way. A tool found nowhere is still its own `ImageError` ("... failed to run"), as any spawn failure was.
+- Only the sbin tools wrkslots runs without sudo are resolved (`slotimage.SBIN_ADMIN_TOOLS`, through `admin_program`): `btrfs`, `mkfs.ext4`, `e2fsck` and `resize2fs`. Every other program (`cp`, `fuse2fs`, `chattr`, the root launcher and its `sudo`) runs by the name it is given, as before.
+- A tool found nowhere raises `AdminToolMissing`, a `FileNotFoundError` whose message names every place searched. The worktrees image raises it as is, never as a `WorktreesImageError`. Callers that turn a failed probe into a quiet answer (quotas "none", no simple-quota flag) therefore cannot hide a missing tool, and the command still fails visibly, as it did before. The per-slot image's `_run` wraps it in its `ImageError`, as it always wrapped a spawn failure.
+- One exception, from the cold review: `qgroup_referenced_bytes` is telemetry, documented as None when unavailable, and the unit-proof teardown's supervised delete step reads it. It returns None for `AdminToolMissing` too. Before this change, a missing `btrfs` there failed inside the supervised spawn and read as None. An escaping `FileNotFoundError` would have skipped that step's own refusal path (re-bind and refuse) after the journal said "removing".
+- `worktreesimage._run` resolves only unprivileged commands: `btrfs inspect-internal dump-super` and `rootid`. Privileged commands keep the bare name and their exact command line, in both the plain and the supervised (#2392) paths. The supervisor records an unprivileged command's argv, so the supervised `rootid` read is now journaled with the resolved path (for example `/usr/sbin/btrfs`). That is also the argv of the process it starts, so the liveness match still holds. Error messages still name the command as written.
 - The restore report keeps showing the real step result. Restore records the command's exit status and stderr; this change does not touch it. With the fix the step runs. If a tool really is missing, the step still fails, and its message names where wrkslots looked.
 
 # Acceptance Criteria
@@ -31,10 +32,13 @@ The call chain was `status_report` -> `quota_mode_at` -> `_simple_quota_flag`, w
   - the missing-tool error: its type, and that it names every place searched;
   - the restore failure itself: `status_report` reports `quota_mode: simple` from a fake `btrfs` found only in the sbin fallback, with PATH holding no programs;
   - that unprivileged commands run the resolved path while `sudo -n` commands keep the bare name;
+  - that only the named sbin tools are resolved;
+  - that the qgroup telemetry returns None, spawning nothing, when `btrfs` is found nowhere;
   - that failure messages still name the command as written;
   - the per-slot image helper's resolution;
   - the default fallback list.
 - On main these tests fail. The regression test fails with the original `FileNotFoundError: ... 'btrfs'`. With the change they pass.
+- `test_unit_proof_teardown.py::test_f4_qgroup_telemetry_commands_are_bounded` runs with an empty PATH and a scratch fallback directory, so it never depends on a host `btrfs`.
 
 # Notes
 

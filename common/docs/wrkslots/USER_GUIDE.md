@@ -3827,12 +3827,16 @@ WantedBy=default.target
 Order your restore unit `After=` this one (or rely on its `Before=`), so a failed mount is a
 failed boot step with a journal entry, not a team revived into empty directories.
 
-A service unit's PATH often lacks the sbin directories, so wrkslots looks for each unprivileged
-admin tool on PATH first, then in `/usr/sbin`, then in `/sbin` (#2659). These tools are the image
-status's quota probe (`btrfs inspect-internal`), `chattr`, and the per-slot image's `e2fsck` and
-`resize2fs`. A tool found in none of them still fails, and the error names every place searched.
-Privileged commands pass the bare name to `sudo -n`, which resolves it through its own secure
-path, so their command lines are unchanged.
+A service unit's PATH often lacks the sbin directories, so wrkslots looks for each sbin tool it
+runs without sudo on PATH first, then in `/usr/sbin`, then in `/sbin` (#2659). These are exactly
+`btrfs` (the worktrees image's `inspect-internal` probes: the image status's quota mode and the
+qgroup telemetry) and the per-slot image's `mkfs.ext4`, `e2fsck` and `resize2fs`; every other
+program runs by the name it is given. A tool found in none of them still fails, and the error names
+every place searched; only the qgroup telemetry, which is documented as unavailable on any failure,
+reads a missing `btrfs` as unavailable. Privileged commands pass the bare name to `sudo -n`, which
+resolves it through its own secure path, so their command lines are unchanged. An unprivileged
+`btrfs` read run under removal supervision is journaled with its resolved path, which is also the
+command line of the process it starts.
 
 ### Reclaiming a bound slot: the reclaim marker
 

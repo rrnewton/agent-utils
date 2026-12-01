@@ -3,9 +3,11 @@
 ``agentctl restore`` runs ``wrkslots image status`` from a service unit whose PATH lacks the sbin
 directories. The status report's unprivileged quota probe (``btrfs inspect-internal dump-super``)
 then died with ``FileNotFoundError: 'btrfs'``, and the restore report showed that step as failed.
-An unprivileged admin tool is now resolved through PATH first, then ``/usr/sbin``, then ``/sbin``.
-Privileged commands keep the bare name: ``sudo`` resolves it through its own secure path, and their
-command lines stay exactly as before. A tool found nowhere still fails, naming every place searched.
+An unprivileged sbin tool (btrfs, mkfs.ext4, e2fsck, resize2fs) is now resolved through PATH first,
+then ``/usr/sbin``, then ``/sbin``; every other program runs by the name it was given. Privileged
+commands keep the bare name: ``sudo`` resolves it through its own secure path, and their command
+lines stay exactly as before. A tool found nowhere still fails, naming every place searched, except
+in the qgroup telemetry, which reads it as unavailable.
 """
 
 from __future__ import annotations
@@ -139,9 +141,56 @@ def test_slot_image_helpers_resolve_their_tools_the_same_way(
     _tool(sbin, "e2fsck", f": > {marker}")  # a shell builtin: PATH holds no programs here
     slotimage._run(["e2fsck", "-p", "-f", "/x.img"])
     assert marker.is_file()
-    # A tool found nowhere is still the helper's own ImageError, as any spawn failure was.
-    with pytest.raises(slotimage.ImageError, match="absent-tool failed to run"):
-        slotimage._run(["absent-tool"])
+    # A named tool found nowhere is still the helper's own ImageError, as any
+    # spawn failure was, and it says where it looked.
+    with pytest.raises(slotimage.ImageError, match="resize2fs failed to run") as caught:
+        slotimage._run(["resize2fs", "/x.img"])
+    assert "resize2fs: not found on PATH or in" in str(caught.value)
+
+
+def test_only_the_named_sbin_tools_are_resolved(
+    monkeypatch: pytest.MonkeyPatch, bare_path: tuple[Path, Path, Path]
+) -> None:
+    assert slotimage.SBIN_ADMIN_TOOLS == {"btrfs", "mkfs.ext4", "e2fsck", "resize2fs"}
+    _on_path, usr_sbin, _sbin = bare_path
+    # Any other program runs by the name it was given, even when an sbin
+    # directory happens to hold one: here it is not found, exactly as before.
+    _tool(usr_sbin, "probe-tool")
+    with pytest.raises(slotimage.ImageError, match="probe-tool failed to run"):
+        slotimage._run(["probe-tool"])
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("wrkslots.worktreesimage.subprocess.run", fake_run)
+    worktreesimage._run(["chattr", "+C", "/x.img"])
+    assert commands == [["chattr", "+C", "/x.img"]]
+
+
+def test_qgroup_telemetry_is_none_when_btrfs_is_found_nowhere(
+    monkeypatch: pytest.MonkeyPatch, bare_path: tuple[Path, Path, Path]
+) -> None:
+    """The cold review's MUST: the supervised removal step reads this telemetry.
+
+    A btrfs found nowhere must read as "unavailable" (None), as a failed spawn
+    did, and never escape as a FileNotFoundError past that step's own refusal
+    path. Nothing is spawned: not the rootid read, not the privileged qgroup read.
+    """
+
+    spawned: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        spawned.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "5\n", "")
+
+    monkeypatch.setattr("wrkslots.worktreesimage.subprocess.run", fake_run)
+    for bound in (None, 10.0):  # the plain form and the teardown's bounded form
+        assert worktreesimage.qgroup_referenced_bytes(
+            Path("/m"), Path("/m/s"), timeout_seconds=bound
+        ) is None
+    assert spawned == []
 
 
 def test_the_default_fallbacks_are_usr_sbin_then_sbin() -> None:
