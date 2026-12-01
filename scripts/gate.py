@@ -385,9 +385,12 @@ before its ticket), or refuses at once with --no-wait-hold (exit 79);
 parent and every already-running gate are untouched. An expired hold is
 reaped and ignored. `gate status` and bare `gate hold` show the hold with
 its reason and end time. A hold file that is present but cannot be read
-as a hold (empty, partial, malformed) counts as a hold until released: the
-hold fails closed (#1954). $GATE_HOLD_NOW (ISO 8601) overrides the clock
-for tests.
+as a hold (empty, partial, malformed, or a read error that persists over
+the re-reads) counts as a hold until released: the hold fails closed
+(#1954, #2660). Version skew: a gate.py copy older than #1954 (a pinned
+snapshot, another lane's checkout) reads such a file as no hold, so a hold
+is only fail-closed for gates that run this code. $GATE_HOLD_NOW (ISO 8601)
+overrides the clock for tests.
 """
 from __future__ import annotations
 
@@ -1146,8 +1149,9 @@ def read_state_json(path: Path, *, settle: bool) -> tuple[dict[str, object] | No
     """One JSON-object state file (#1954): (data, None) when it is whole;
     (None, None) when it is absent, including a file that vanishes while it
     is read; (None, why) when it cannot be used. With `settle` (a reader
-    without the admission lock), an empty or partial body is re-read until
-    it parses or the file is gone, at most ADMISSION_SETTLE_READS times."""
+    without the admission lock), an empty or partial body or a read error
+    (out of descriptors, EIO) is re-read until it parses or the file is
+    gone, at most ADMISSION_SETTLE_READS times."""
 
     why = STATE_EMPTY
     for attempt in range(ADMISSION_SETTLE_READS if settle else 1):
@@ -1158,7 +1162,8 @@ def read_state_json(path: Path, *, settle: bool) -> tuple[dict[str, object] | No
         except FileNotFoundError:
             return None, None
         except OSError as exc:
-            return None, f"unreadable ({exc.strerror or exc})"
+            why = f"unreadable ({exc.strerror or exc})"
+            continue
         if not raw.strip():
             why = STATE_EMPTY
             continue
@@ -1283,8 +1288,8 @@ def _read_hold(settle: bool = True) -> dict[str, object] | None:
     if data is None or until is None:
         why = why or 'no finite "until"'
         _state_note(path, why, f"counted as a hold until released ({HOLD_RELEASE_COMMAND}):")
-        return {"until": math.inf, "reason": f"unusable hold file: {why}", "set_at": None,
-                "unusable": why}
+        return {"until": math.inf, "reason": f"unusable hold file {path}: {why}",
+                "set_at": None, "unusable": why}
     reason = data.get("reason")
     return {"until": until, "reason": reason if isinstance(reason, str) else "",
             "set_at": data.get("set_at")}
@@ -1355,9 +1360,11 @@ def _wait_for_hold(args: argparse.Namespace) -> int | None:
     if hold is None:
         return None
     if getattr(args, "no_wait_hold", False):
+        lifts = (" (an unusable hold file has no end)" if hold.get("unusable")
+                 else " or wait for it to expire")
         print(f"gate: admission hold active {_hold_text(hold)}; refusing "
-              "(--no-wait-hold). Release it with `gate.py hold --release` "
-              "or wait for it to expire", flush=True)
+              f"(--no-wait-hold). Release it with `{HOLD_RELEASE_COMMAND}`{lifts}",
+              flush=True)
         return HOLD_EXIT
     print(f"gate: admission hold active {_hold_text(hold)}; waiting before "
           "the preflight (--no-wait-hold refuses instead)", flush=True)

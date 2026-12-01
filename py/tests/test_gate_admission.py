@@ -3955,3 +3955,77 @@ def test_a_run_record_of_another_json_shape_blocks_grants_and_is_named(
     assert odd.exists()
     odd.unlink()
     assert adm.try_grant("200-mine", "shared") is True
+
+
+def test_a_transient_hold_read_error_is_reread_before_it_counts_as_held(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2660: an EIO or out-of-descriptors error reading hold.json is re-read
+    like a torn body; when the re-read finds no hold file there is no hold.
+    A read error that persists still counts as held (fail closed), naming
+    the file."""
+    gate = _gate_module()
+    root = tmp_path / "admission"
+    root.mkdir()
+    monkeypatch.setenv("GATE_ADMISSION_DIR", str(root))
+    hold_file = root / "hold.json"
+    real_read_bytes = Path.read_bytes
+    failures = [OSError(5, "Input/output error", str(hold_file))]
+
+    def read_bytes(path: Path) -> bytes:
+        if path == hold_file and failures:
+            raise failures.pop()
+        return real_read_bytes(path)
+
+    pauses: list[int] = []
+    monkeypatch.setattr(gate, "_settle_pause", lambda: pauses.append(1), raising=False)
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", read_bytes)
+        assert gate.active_hold(now=1000.0) is None
+    assert pauses == [1]
+
+    def always_failing(path: Path) -> bytes:
+        if path == hold_file:
+            raise OSError(24, "Too many open files", str(path))
+        return real_read_bytes(path)
+
+    hold_file.write_text(json.dumps({"until": 1.0, "reason": "over", "set_at": 0}))
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", always_failing)
+        held = gate.active_hold(now=1000.0)
+    assert held is not None and str(hold_file) in str(held["reason"])
+    assert "Too many open files" in str(held["reason"])
+
+
+def test_a_no_wait_hold_refusal_names_the_unusable_hold_file_and_the_release(
+        tmp_path: Path) -> None:
+    """#2660: a hold.json that cannot be read at all (here a directory) is a
+    hold with no end; the --no-wait-hold refusal names the file and the
+    release command instead of suggesting it will expire."""
+    state = tmp_path / "admission"
+    (state / "hold.json").mkdir(parents=True)
+    env = {**_env(tmp_path), "GATE_PREFLIGHT_COMMAND": "true"}
+    env.pop("GATE_HOLD_NOW", None)
+    refused = subprocess.run([PY, str(GATE), "--no-wait-hold", "--", PY, "-c", "pass"],
+                             env=env, capture_output=True, text=True, timeout=120)
+    assert refused.returncode == 79, refused.stdout + refused.stderr
+    assert f"unusable hold file {state / 'hold.json'}" in refused.stdout, refused.stdout
+    assert "Release it with `gate.py hold --release` (an unusable hold file has no end)" \
+        in refused.stdout
+    assert "wait for it to expire" not in refused.stdout
+
+
+def test_loadgen_counts_only_published_run_records(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2660: cross/loadgen.py counts running gates from runs/; a record's
+    publish temporary (".<name>.<pid>.<token>.tmp") is not a gate."""
+    runs = tmp_path / "admission" / "runs"
+    runs.mkdir(parents=True)
+    (runs / "100-a.json").write_text("{}")
+    (runs / ".200-b.json.4242.0123abcd.tmp").write_text("{")
+    monkeypatch.setenv("GATE_ADMISSION_DIR", str(tmp_path / "admission"))
+    spec = importlib.util.spec_from_file_location(
+        "loadgen_under_test", GATE.parents[1] / "cross" / "loadgen.py")
+    assert spec and spec.loader
+    loadgen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loadgen)
+    assert loadgen._own_gates_running() == 1

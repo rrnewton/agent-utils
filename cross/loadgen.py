@@ -134,9 +134,10 @@ def _host_quiet() -> bool:
 
 
 def _own_gates_running() -> int:
-    """Gates currently admitted on this host (gate admission runs files)."""
+    """Gates currently admitted on this host: the gate admission runs/*.json
+    records, never the temporary files a record is published through."""
     try:
-        return sum(1 for _ in GATE_RUNS_DIR.iterdir())
+        return sum(1 for _ in GATE_RUNS_DIR.glob("*.json"))
     except OSError:
         return 0
 
