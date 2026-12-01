@@ -108850,7 +108850,7 @@ def _cmd_recover_abort_own(args: argparse.Namespace, config: Config) -> int:
         owner_pid = getattr(args, "owner_pid", None)
         if owner_pid is not None:
             # Explicit owner proof (#2602): the named process must match
-            # the journal's recorded owner exactly (pid plus generation),
+            # the journal's recorded owner exactly (pid plus start ticks),
             # and the caller must be that process or its descendant, the
             # same caller-ancestry proof release and heartbeat use. A
             # guessed pid or a reused pid (different start ticks) refuses.
@@ -108858,7 +108858,7 @@ def _cmd_recover_abort_own(args: argparse.Namespace, config: Config) -> int:
             if supplied != owner:
                 raise Refusal(
                     f"--owner-pid {owner_pid} does not match the create "
-                    f"journal owner for slot {slot} (pid plus generation); "
+                    f"journal owner for slot {slot} (pid plus start ticks); "
                     "run 'wrkslots recover --coordinator-pid PID "
                     "--abort-create' instead"
                 )

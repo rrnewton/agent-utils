@@ -413,7 +413,7 @@ block: `status` and `doctor` list it as FAILED-CREATE with the cleanup command
 `wrkslots recover --coordinator-pid PID --slot SLOT --abort-create`. The lane that started
 that create may instead abort it without a coordinator in its ancestry: `wrkslots recover
 --slot SLOT --abort-create --owner-pid PID`, where the pid must match the create journal's
-recorded owner process exactly (pid plus generation) and the caller must be that process or
+recorded owner process exactly (pid plus start ticks) and the caller must be that process or
 its descendant; omitting `--owner-pid` keeps the older form of the same proof, against the
 recorded owner alone. That proof unlocks only this abort, only for a create journal with no
 durable row yet: resuming a create, `--abort-import` and every other recover mode still take

@@ -126,7 +126,7 @@ def test_abort_own_explicit_owner_pid_refuses_a_different_live_ancestor(
 
 
 def test_abort_own_owner_pid_refused_on_other_recover_routes(
-    tmp_path: Path,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """#2602 review NIT: --owner-pid outside the abort-own route refuses."""
     project, journal = _failed_create(tmp_path)
@@ -141,6 +141,10 @@ def test_abort_own_owner_pid_refused_on_other_recover_routes(
             str(os.getpid()),
         )
         != 0
+    )
+    assert (
+        "--owner-pid applies only with --abort-create"
+        in capsys.readouterr().err
     )
     assert journal.is_file()
     assert checkout(project).exists()
