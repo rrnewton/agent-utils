@@ -1,0 +1,23 @@
+steps:
+  # `#2605 vibe-talk-after-poll-cursor-expired`: a poll whose forward cursor
+  # the server refuses (410 cursor_expired) is recovered by forgetting the
+  # cursor and reading the newest page in the same hold. The walk forces that
+  # refusal on an invented fixture and asserts only conditions and counts
+  # (owner rule 346): exactly one newest read follows the refusal, the reading
+  # row moves at most 0.5 px, the mounted row ids are unchanged, no reload,
+  # no page errors. Every wait is a condition wait, so a hot host cannot red
+  # this step by being slow.
+  - group: check
+    job: cursor-expired-recovery-browser
+    desc: a refused after poll recovers with one newest read, reading row within 0.5 px and rows unchanged, in current Chromium at 412x915
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/cursor_expired_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 600
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 45
+      classification: latency-bound
+      rss_baseline_bytes: 1073741824
