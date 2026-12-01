@@ -1741,14 +1741,33 @@ mod tests {
     }
 
     /// Lets a child parked between fork and exec go on to exec (and exit) when dropped, so a
-    /// failing assertion never leaves it holding a copy of the delivery lock's description.
-    struct ReleaseChild(libc::c_int);
+    /// failing assertion never leaves it holding a copy of the delivery lock's description. It
+    /// owns the write end of the child's go pipe and closes it after the go.
+    struct ReleaseChild(std::os::fd::OwnedFd);
 
     impl Drop for ReleaseChild {
         fn drop(&mut self) {
-            // SAFETY: a plain write of one byte to a pipe this test owns.
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: a plain write of one byte to a pipe this guard owns.
             unsafe {
-                libc::write(self.0, [1_u8].as_ptr().cast(), 1);
+                libc::write(self.0.as_raw_fd(), [1_u8].as_ptr().cast(), 1);
+            }
+        }
+    }
+
+    /// The pipe ends the spawning thread hands to the child (its ready pipe's write end and its
+    /// go pipe's read end), closed in this process once the spawn has returned, however it
+    /// returned: after a failed spawn the parent's read of the ready pipe then sees end-of-file
+    /// at once instead of waiting for a write that will never come.
+    struct ChildEnds([libc::c_int; 2]);
+
+    impl Drop for ChildEnds {
+        fn drop(&mut self) {
+            // SAFETY: closing descriptors only this guard closes.
+            unsafe {
+                for descriptor in self.0 {
+                    libc::close(descriptor);
+                }
             }
         }
     }
@@ -1775,8 +1794,16 @@ mod tests {
             assert_eq!(libc::pipe(go.as_mut_ptr()), 0);
         }
         let (ready_read, ready_write, go_read, go_write) = (ready[0], ready[1], go[0], go[1]);
-        let release = ReleaseChild(go_write);
+        // SAFETY: each descriptor was just made by pipe(2) and is owned here alone.
+        let (ready_read, release) = unsafe {
+            use std::os::fd::FromRawFd as _;
+            (
+                std::os::fd::OwnedFd::from_raw_fd(ready_read),
+                ReleaseChild(std::os::fd::OwnedFd::from_raw_fd(go_write)),
+            )
+        };
         let spawner = std::thread::spawn(move || {
+            let _child_ends = ChildEnds([ready_write, go_read]);
             let mut command = std::process::Command::new("true");
             // SAFETY: the closure makes only async-signal-safe calls (write and read on pipes)
             // and allocates nothing.
@@ -1792,8 +1819,12 @@ mod tests {
             command.status()
         });
         let mut byte = [0_u8; 1];
-        // SAFETY: a plain read of one byte from a pipe this test owns.
-        let readied = unsafe { libc::read(ready_read, byte.as_mut_ptr().cast(), 1) };
+        // SAFETY: a plain read of one byte from a pipe this test owns. If the spawn fails, the
+        // spawning thread closes the write end and this read returns 0 (end-of-file).
+        let readied = unsafe {
+            use std::os::fd::AsRawFd as _;
+            libc::read(ready_read.as_raw_fd(), byte.as_mut_ptr().cast(), 1)
+        };
         assert_eq!(readied, 1, "the child reached pre_exec");
         // The child now holds copies of every descriptor, the delivery lock's included.
         drop(held);
@@ -1803,12 +1834,6 @@ mod tests {
         drop(release);
         let status = spawner.join().unwrap().unwrap();
         assert!(status.success(), "{status}");
-        // SAFETY: closing descriptors this test owns.
-        unsafe {
-            for descriptor in [ready_read, ready_write, go_read, go_write] {
-                libc::close(descriptor);
-            }
-        }
         assert!(
             freed,
             "the released delivery lock stayed held by a child between fork and exec"
