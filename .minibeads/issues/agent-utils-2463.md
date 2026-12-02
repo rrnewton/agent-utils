@@ -1,13 +1,14 @@
 ---
 title: 'search-typing-foot-jump: once in a gate, typing a search moved the phone row being read 110 px at the foot (unreproduced)'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
 - vibe-talk
 - search
 created_at: 2026-11-28T08:11:00-05:00
-updated_at: 2026-11-28T18:00:00-05:00
+updated_at: 2026-12-02T17:00:00-05:00
+closed_at: 2026-12-02T17:00:00-05:00
 ---
 
 # Description
@@ -50,3 +51,7 @@ On a passing trace the walk stands at the list's foot throughout (`scrollHeight 
 - Cause named 2026-11-29 (mu-typingstays, CPUQuota reproduction): the settled pass's seam draw stamps `data-seam` room (36 px, `--seam-room`) on every standing row in one frame; the log grows 680 px, 596 of it above the row being read, while the list can only scroll 509 of it at the foot. `keepFilterHold` restored the held row with a bare nudge, the browser clamped the write to the foot, and the row fell the unlanded rest (+87 desk, +104 phone). A page bug (rule 370 / R12), accepted by the liaison (1298) on the owner fast track. Fix: a kept hold whose place is out of reach is held with the room the list lacks (`holdRowAt`), as `placeFilterAnchor` already did (`#2346`); a reachable place is nudged as before.
 - Recurred again in gate 1796058729098010074-61abfe36 on 0bce05935 (`#2426` R5a, no page logic; 2026-11-30 12:48 PM ET; liaison 1332): `light-desk-nokeyboard-big-foot-slow-discuss`, frame 8 (query `ne`), row 392 moved +87.00 px, numbers identical to the earlier desk hits (scrollTop 2234 -> 2743, height 2984 -> 3493, reading row handed 392 -> 388). Fifth gate occurrence; the gate log is copied in the lane evidence (`gate-1796058729098010074/`). The fix covers this Discuss profile unchanged (3/3 runs at CPUQuota 25% on the fixed tree, worst 0.34 px).
 - The three known-red signatures filed for this issue are retired when the fix lands. From then on this failure must go red wherever it appears: a recurrence is a regression, not a known red.
+
+## Resolution
+
+2026-12-02: closed. Landed on main as 91834ae5a (a kept filter hold lands its row even where the list cannot scroll to it) and 04b704d28 (follow-newest scenes for the typing walk). The fix is live on the team's vibe-talk instance since 4:56 PM ET 2026-12-02 (release d1bcbd04, deploy acf78340 -> d1bcbd04; liaison verified). As noted above, a recurrence of this failure is a regression, not a known red.

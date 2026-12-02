@@ -8,7 +8,7 @@ labels:
 - documents
 assignee: mu-docs502
 created_at: 2026-11-30T21:16:00-05:00
-updated_at: 2026-12-01T12:11:00-05:00
+updated_at: 2026-12-02T17:00:00-05:00
 closed_at: 2026-12-01T12:11:00-05:00
 ---
 
@@ -53,3 +53,5 @@ What changed: the GitHub documents fetcher builds from the shared egress client 
 Not verified: the owner's own deployment (its location is unknown and it was never touched). The deploy waits in the certificate batch.
 
 Follow-up candidate (not part of this fix): the advisory design review found the documents list's broken-row reason is clipped mid-word on phone widths with no ellipsis and no reachable full text (UI rule R6; the GitHub-500 row reason). It predates this change — the changed reader wording wraps in full — and wants its own issue if the owner wants it fixed.
+
+2026-12-02: the fix (1a95c78e5, above) is live on the team's vibe-talk instance since 4:56 PM ET 2026-12-02 (release d1bcbd04, deploy acf78340 -> d1bcbd04; liaison verified).

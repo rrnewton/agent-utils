@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-nested-chunk-navigator: nested chunks with thin group outlines; small arrows step inner chunks, big arrows jump to the first chunk of the next or previous group'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: mu-chunknav
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - ui
 created_at: 2026-11-30T17:43:00-05:00
-updated_at: 2026-11-30T17:43:00-05:00
+updated_at: 2026-12-02T17:00:00-05:00
+closed_at: 2026-12-02T17:00:00-05:00
 ---
 
 # Description
@@ -35,3 +36,7 @@ The rule replaced is `#627 scrubber-thumb-arrows` as revised by `#2266 vibe-talk
 Owner-UI fast-track. Stacked first on the shared read-aloud owner; the autoplay back-arrow lane rebases onto this change and runs these walks. Find what the big arrows do today and name it in the commit: `#627` as revised by `#2266`, above.
 
 The document-surface dark/Discuss/keyboard screenshot gap is a pre-existing failure of the documents-read browser screenshots on main, filed as `#2656 vibe-talk-documents-read-browser-screenshots-channel-cell`; it does not block this change.
+
+## Resolution
+
+2026-12-02: closed. Landed on main as 108b8cf8f (nested read chunks in outlined groups; small arrows step inner chunks, big arrows jump to the first chunk of the next or previous group), 0bfdb813c (browser walks for nested groups) and 5e82ec1c2 (group gaps on the 4px scale). The change is live on the team's vibe-talk instance since 4:56 PM ET 2026-12-02 (release d1bcbd04, deploy acf78340 -> d1bcbd04; liaison verified).

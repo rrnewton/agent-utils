@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - ui
 created_at: 2026-11-30T16:53:54-05:00
-updated_at: 2026-11-30T16:53:54-05:00
+updated_at: 2026-12-02T17:00:00-05:00
+closed_at: 2026-12-01T12:26:18-05:00
 ---
 
 # Description
@@ -39,3 +40,7 @@ Replace the dot's jump with the gather the "N replies" chip already does (`#215 
 Owner request 2026-11-30. Old rule named on purpose so it is replaced, not drifted from: `#228 reply-visible`. Touches the dot's use of the jump/landing code; coordinated with the jump-stay lane so changes stack, not race. Local fixtures only, never the live page.
 
 Closed: landed in fb913316e (gated a8253e38e, owner gate row 1796138756598965774-cc545f2a green, 265 steps). The dot gathers via gathering.ts toggleDotGather; evidence in the lane's scratch (EVIDENCE.md, shots3). Deploy waits in the owner's cert batch.
+
+## Resolution
+
+2026-12-02: landed in fb913316e (see the note above); the deploy that waited in the owner's cert batch is done, and the change is live on the team's vibe-talk instance since 4:56 PM ET 2026-12-02 (release d1bcbd04, deploy acf78340 -> d1bcbd04; liaison verified).
