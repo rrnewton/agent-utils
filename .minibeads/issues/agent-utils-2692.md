@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T13:14:00-05:00
-updated_at: 2026-12-01T13:14:00-05:00
+updated_at: 2026-12-01T21:18:00-05:00
 ---
 
 # Description
@@ -31,3 +31,5 @@ Sightings: the phone walk, noted in #2404's Notes (2026-11-27, "noted, not filed
 # Notes
 
 Filed 2026-12-01 by cl-flaketriage for coordb; the number is from coordb. Related: #2404, #2540, owner rule 346.
+
+2026-12-01 (cl-flaketriage): design settled from the code. `STATE_S` (30 s) bounds every condition poll in the offline-cache walk (45 waits: the jump offer, the room under the composer, parking, geometry settles, cache and service-worker state, and more); each polls the condition and fails by name when the bound runs out, and none expects the bound to run out (checked: every loop is followed by a check of its condition). So the fix is to make that bound the shared hang backstop (`browser_waits.HANG_BACKSTOP_MS`, 120 s) instead of a 30 s budget: a pass still takes as long as the page does, and only a wedged page fails, by the same named message. Other walks keep their own 30 s `STATE_S` (collapse_anchor_browser.py, empty_messages_browser.py); they are left for their own sightings.

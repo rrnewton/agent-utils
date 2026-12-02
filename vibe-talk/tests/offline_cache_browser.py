@@ -232,11 +232,13 @@ GLASS_MIN_PX = 36
 # type, about 8.5px each, a word or two of a query. Measured where a reader's own settings narrow the
 # line (`BAR_SCALES`), where buttons sized in rem once left it none at all.
 FIELD_TEXT_MIN_PX = 60
-# The most a jump-offer wait (4b2 below) waits for the drawn state it expects (#1250
+# The most a condition poll in this walk waits for the drawn state it expects (#1250
 # vibe-talk-timing-robust, the STATE_S precedent of the read-aloud checks). Every such wait polls
-# the jump as drawn — shown or gone, its gap, its geometry problems — so a pass takes as long as
-# the page does on a hot host and this only bounds a failure; no verdict is taken from a clock.
-STATE_S = 30.0
+# the state as drawn, so a pass takes as long as the page does on a hot host and this only bounds a
+# failure. `#2692`: it is the shared hang backstop, not a 30 s budget: on a loaded host 30 s ran out
+# before the page caught up ("the room under the composer never caught up with the chip row", on the
+# phone and the desk), and a bound that a working page can outlast is a verdict from a clock.
+STATE_S = browser_waits.HANG_BACKSTOP_MS / 1000
 Json = dict[str, object]
 
 
@@ -2725,7 +2727,8 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                       f"{label}: the jump to the newest message never {'came up' if up else 'went away'}")
 
             def wait_room() -> None:
-                """Until the room under the composer has caught up with the chip row, STATE_S at most."""
+                """Until the room under the composer has caught up with the chip row, STATE_S (the hang backstop,
+                `#2692`) at most."""
                 deadline = time.monotonic() + STATE_S
                 while time.monotonic() < deadline and not page.evaluate(ROOM_SETTLED_JS):
                     page.wait_for_timeout(50)
