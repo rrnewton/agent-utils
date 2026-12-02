@@ -12,6 +12,8 @@ import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
+import dataclasses
+
 import pytest
 
 from wrkslots import cli
@@ -110,6 +112,7 @@ def _make_slot(tmp_path: Path) -> tuple[cli.Config, cli.ActiveRecord, Path, Path
     config = _config(tmp_path)
     remote = tmp_path / "remote.git"
     subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    config = dataclasses.replace(config, salvage_push_remotes=(str(remote),))
     repo = config.worktrees / "slot-f" / "repo"
     repo.mkdir(parents=True)
     _git(repo, "init", "-q")

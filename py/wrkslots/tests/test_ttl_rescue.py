@@ -9,9 +9,12 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import dataclasses
+
 import pytest
 
 from wrkslots import cli
+from wrkslots.tests.test_census_cost import _config
 
 
 def _git(path: Path, *args: str) -> str:
@@ -33,6 +36,12 @@ def _repo(tmp_path: Path) -> tuple[Path, Path]:
     return repo, remote
 
 
+def _allow(tmp_path: Path, remote: Path) -> cli.Config:
+    return dataclasses.replace(
+        _config(tmp_path), salvage_push_remotes=(str(remote),)
+    )
+
+
 def _remote_ref(remote: Path, ref: str) -> str:
     return subprocess.run(
         ["git", f"--git-dir={remote}", "rev-parse", ref],
@@ -48,6 +57,7 @@ def test_dirty_branch_is_wip_committed_and_pushed_to_dated_rescue_ref(tmp_path: 
     receipt = cli._execute_ttl_rescue(
         repo, slot="slot-a", date_str="20261114", remote="origin",
         bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+        config=_allow(tmp_path, remote),
     )
 
     entries = {entry["branch"]: entry for entry in receipt["rescued"]}
@@ -93,6 +103,7 @@ def test_override_root_keeps_rescues_as_branches(tmp_path: Path) -> None:
         repo, slot="slot-j", date_str="20261114", remote="origin",
         bundle_path=tmp_path / "bundles" / "slot-j.bundle",
         rescue_ref_root="refs/heads/rescue",
+        config=_allow(tmp_path, remote),
     )
 
     entries = {entry["branch"]: entry for entry in receipt["rescued"]}
@@ -106,10 +117,12 @@ def test_existing_ref_with_the_same_target_is_reused(tmp_path: Path) -> None:
     first = cli._execute_ttl_rescue(
         repo, slot="slot-k", date_str="20261114", remote="origin",
         bundle_path=tmp_path / "bundles" / "slot-k.bundle",
+        config=_allow(tmp_path, remote),
     )
     second = cli._execute_ttl_rescue(
         repo, slot="slot-k", date_str="20261114", remote="origin",
         bundle_path=tmp_path / "bundles" / "slot-k.bundle",
+        config=_allow(tmp_path, remote),
     )
     first_refs = {entry["branch"]: entry["rescue_ref"] for entry in first["rescued"]}
     second_refs = {entry["branch"]: entry["rescue_ref"] for entry in second["rescued"]}
@@ -138,6 +151,7 @@ def test_existing_ref_with_a_different_target_is_suffixed_not_overwritten(
     receipt = cli._execute_ttl_rescue(
         repo, slot="slot-l", date_str="20261114", remote="origin",
         bundle_path=tmp_path / "bundles" / "slot-l.bundle",
+        config=_allow(tmp_path, remote),
     )
 
     entries = {entry["branch"]: entry for entry in receipt["rescued"]}
@@ -158,6 +172,7 @@ def test_hook_renames_refs_and_words_the_wip_commit(tmp_path: Path) -> None:
     receipt = cli._execute_ttl_rescue(
         repo, slot="slot-h", date_str="20261114", remote="origin",
         bundle_path=tmp_path / "bundles" / "slot-h.bundle", hook=hook,
+        config=_allow(tmp_path, remote),
     )
 
     entries = {entry["branch"]: entry for entry in receipt["rescued"]}
@@ -180,6 +195,7 @@ def test_a_failing_hook_falls_back_to_deterministic_names(tmp_path: Path) -> Non
     receipt = cli._execute_ttl_rescue(
         repo, slot="slot-i", date_str="20261114", remote="origin",
         bundle_path=tmp_path / "bundles" / "slot-i.bundle", hook=hook,
+        config=_allow(tmp_path, remote),
     )
 
     entries = {entry["branch"]: entry for entry in receipt["rescued"]}
@@ -187,52 +203,67 @@ def test_a_failing_hook_falls_back_to_deterministic_names(tmp_path: Path) -> Non
     assert _remote_ref(remote, "refs/rescue/slot-i/20261114/feat/x")
 
 
-def test_linked_worktree_layout_refuses_and_leaves_others_untouched(
-    tmp_path: Path,
-) -> None:
+def test_shared_layout_rescues_only_the_slots_own_worktree(tmp_path: Path) -> None:
     repo, remote = _repo(tmp_path)
-    _git(repo, "checkout", "-q", "-b", "slot-a")
+    slot_wt = tmp_path / "slot-a-wt"
+    other_wt = tmp_path / "slot-b-wt"
+    _git(repo, "worktree", "add", "-q", "-b", "slot-a", str(slot_wt))
+    _git(repo, "worktree", "add", "-q", "-b", "slot-b", str(other_wt))
+    (slot_wt / "a.txt").write_text("slot a work\n", encoding="utf-8")
+    (other_wt / "b.txt").write_text("slot b work\n", encoding="utf-8")
+    (repo / "main.txt").write_text("tracked\n", encoding="utf-8")
+    _git(repo, "add", "main.txt")
+    _git(repo, "-c", "user.name=fixture", "-c", "user.email=f@x.invalid",
+         "commit", "-q", "-m", "track main.txt")
+    (repo / "main.txt").write_text("coordinator work\n", encoding="utf-8")
+    _git(repo, "stash", "push", "-q", "-m", "shared stash")
+    stash_sha = _git(repo, "rev-parse", "refs/stash")
+    head_other = _git(other_wt, "rev-parse", "HEAD")
+    head_main = _git(repo, "rev-parse", "HEAD")
+    status_other = _git(other_wt, "status", "--porcelain")
+    status_main = _git(repo, "status", "--porcelain")
+
+    receipt = cli._execute_ttl_rescue(
+        slot_wt, slot="slot-a", date_str="20261114", remote="origin",
+        bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+        config=_allow(tmp_path, remote),
+    )
+
+    entries = receipt["rescued"]
+    assert [entry["branch"] for entry in entries] == ["slot-a"]
+    entry = entries[0]
+    assert entry["pushed"] is True
+    assert entry["wip_commit"] == _git(slot_wt, "rev-parse", "HEAD")
+    assert _remote_ref(remote, entry["rescue_ref"]) == entry["wip_commit"]
+    assert _git(other_wt, "rev-parse", "HEAD") == head_other
+    assert _git(other_wt, "status", "--porcelain") == status_other
+    assert _git(repo, "rev-parse", "HEAD") == head_main
+    assert _git(repo, "status", "--porcelain") == status_main
+    assert _git(repo, "rev-parse", "refs/stash") == stash_sha
+    refs = subprocess.run(
+        ["git", f"--git-dir={remote}", "for-each-ref", "--format=%(refname)"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert "refs/rescue/slot-a/20261114/slot-a" in refs
+    assert "slot-b" not in refs
+    assert "stash" not in refs
+
+
+def test_shared_main_worktree_refuses(tmp_path: Path) -> None:
+    repo, _remote = _repo(tmp_path)
     linked = tmp_path / "linked-b"
     _git(repo, "worktree", "add", "-q", "-b", "slot-b", str(linked))
-    (repo / "a.txt").write_text("slot a work\n", encoding="utf-8")
-    (linked / "b.txt").write_text("slot b work\n", encoding="utf-8")
-    head_a = _git(repo, "rev-parse", "HEAD")
-    head_b = _git(linked, "rev-parse", "HEAD")
-    status_a = _git(repo, "status", "--porcelain")
-    status_b = _git(linked, "status", "--porcelain")
+    head = _git(repo, "rev-parse", "HEAD")
+    status = _git(repo, "status", "--porcelain")
 
-    with pytest.raises(cli.Refusal, match="shared-worktree layout"):
+    with pytest.raises(cli.Refusal, match="main worktree of a shared repository"):
         cli._execute_ttl_rescue(
             repo, slot="slot-a", date_str="20261114", remote="origin",
             bundle_path=tmp_path / "bundles" / "slot-a.bundle",
         )
 
-    assert _git(repo, "rev-parse", "HEAD") == head_a
-    assert _git(repo, "status", "--porcelain") == status_a
-    assert _git(linked, "rev-parse", "HEAD") == head_b
-    assert _git(linked, "status", "--porcelain") == status_b
-    refs = subprocess.run(
-        ["git", f"--git-dir={remote}", "for-each-ref", "--format=%(refname)"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    assert "refs/rescue/" not in refs
-
-
-def test_linked_worktree_side_refuses(tmp_path: Path) -> None:
-    repo, _remote = _repo(tmp_path)
-    linked = tmp_path / "linked-b"
-    _git(repo, "worktree", "add", "-q", "-b", "slot-b", str(linked))
-    (linked / "b.txt").write_text("slot b work\n", encoding="utf-8")
-    head_b = _git(linked, "rev-parse", "HEAD")
-
-    with pytest.raises(cli.Refusal, match="shared-worktree layout"):
-        cli._execute_ttl_rescue(
-            linked, slot="slot-b", date_str="20261114", remote="origin",
-            bundle_path=tmp_path / "bundles" / "slot-b.bundle",
-        )
-
-    assert _git(linked, "rev-parse", "HEAD") == head_b
-    assert "b.txt" in _git(linked, "status", "--porcelain")
+    assert _git(repo, "rev-parse", "HEAD") == head
+    assert _git(repo, "status", "--porcelain") == status
 
 
 def test_missing_dotgit_inside_parent_repo_refuses(tmp_path: Path) -> None:
@@ -243,7 +274,7 @@ def test_missing_dotgit_inside_parent_repo_refuses(tmp_path: Path) -> None:
     head = _git(repo, "rev-parse", "HEAD")
     status = _git(repo, "status", "--porcelain")
 
-    with pytest.raises(cli.Refusal, match="not the slot's own checkout"):
+    with pytest.raises(cli.Refusal, match="own checkout"):
         cli._execute_ttl_rescue(
             slotlike, slot="slot-c", date_str="20261114", remote="origin",
             bundle_path=tmp_path / "bundles" / "slot-c.bundle",
@@ -251,3 +282,170 @@ def test_missing_dotgit_inside_parent_repo_refuses(tmp_path: Path) -> None:
 
     assert _git(repo, "rev-parse", "HEAD") == head
     assert _git(repo, "status", "--porcelain") == status
+
+
+def test_shared_bundle_fallback_holds_only_own_refs(tmp_path: Path) -> None:
+    repo, _remote = _repo(tmp_path)
+    slot_wt = tmp_path / "slot-a-wt"
+    other_wt = tmp_path / "slot-b-wt"
+    _git(repo, "worktree", "add", "-q", "-b", "slot-a", str(slot_wt))
+    _git(repo, "worktree", "add", "-q", "-b", "slot-b", str(other_wt))
+    (slot_wt / "a.txt").write_text("slot a work\n", encoding="utf-8")
+    (other_wt / "b.txt").write_text("slot b committed\n", encoding="utf-8")
+    _git(other_wt, "add", "b.txt")
+    _git(other_wt, "-c", "user.name=fixture", "-c", "user.email=f@x.invalid",
+         "commit", "-q", "-m", "slot b own work")
+    head_other = _git(other_wt, "rev-parse", "HEAD")
+
+    receipt = cli._execute_ttl_rescue(
+        slot_wt, slot="slot-a", date_str="20261114", remote="missing-remote",
+        bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+    )
+
+    assert receipt["bundle"] is not None
+    own_head = _git(slot_wt, "rev-parse", "HEAD")
+    listed = subprocess.run(
+        ["git", "-C", str(slot_wt), "bundle", "list-heads", str(receipt["bundle"])],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert own_head in listed
+    assert head_other not in listed
+
+
+def test_every_rescue_git_call_sets_no_lazy_fetch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, _remote = _repo(tmp_path)
+    seen: list[tuple[Path, list[str], object]] = []
+    original = cli._GitVcs._run
+
+    def recording(repository: Path, args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append((repository, list(args), kwargs.get("env_overrides")))
+        return original(repository, args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli._GitVcs, "_run", staticmethod(recording))
+    cli._execute_ttl_rescue(
+        repo, slot="slot-a", date_str="20261114", remote="origin",
+        bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+    )
+
+    assert any(a[:1] == ["symbolic-ref"] for _r, a, _o in seen)
+    # The rescue's own calls run in the checkout; the shared bundle-verify
+    # probe (--path-format) and its scratch repositories are excluded.
+    own = [
+        (a, o) for r, a, o in seen
+        if r == repo and "--path-format=absolute" not in a
+    ]
+    assert own
+    for _args, overrides in own:
+        assert overrides == {"GIT_NO_LAZY_FETCH": "1"}
+
+
+def test_shared_push_gated_off_writes_bundle_only(tmp_path: Path) -> None:
+    repo, remote = _repo(tmp_path)
+    slot_wt = tmp_path / "slot-a-wt"
+    other_wt = tmp_path / "slot-b-wt"
+    _git(repo, "worktree", "add", "-q", "-b", "slot-a", str(slot_wt))
+    _git(repo, "worktree", "add", "-q", "-b", "slot-b", str(other_wt))
+    (slot_wt / "a.txt").write_text("slot a work\n", encoding="utf-8")
+    config = _config(tmp_path)
+    assert config.salvage_push_remotes == ()
+
+    receipt = cli._execute_ttl_rescue(
+        slot_wt, slot="slot-a", date_str="20261114", remote="origin",
+        bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+        config=config,
+    )
+
+    assert all(entry["pushed"] is False for entry in receipt["rescued"])
+    bundle = Path(str(receipt["bundle"]))
+    assert bundle.is_file()
+    own_head = _git(slot_wt, "rev-parse", "HEAD")
+    listed = subprocess.run(
+        ["git", "-C", str(slot_wt), "bundle", "list-heads", str(bundle)],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert own_head in listed
+    refs = subprocess.run(
+        ["git", f"--git-dir={remote}", "for-each-ref", "--format=%(refname)"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert "refs/rescue/" not in refs
+
+
+def test_standalone_push_gated_off_writes_bundle_only(tmp_path: Path) -> None:
+    repo, remote = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "feat/x")
+    (repo / "work.txt").write_text("stranded\n", encoding="utf-8")
+    config = _config(tmp_path)
+
+    receipt = cli._execute_ttl_rescue(
+        repo, slot="slot-a", date_str="20261114", remote="origin",
+        bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+        config=config,
+    )
+
+    assert all(entry["pushed"] is False for entry in receipt["rescued"])
+    assert receipt["bundle"] is not None
+    assert Path(str(receipt["bundle"])).is_file()
+    refs = subprocess.run(
+        ["git", f"--git-dir={remote}", "for-each-ref", "--format=%(refname)"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert "refs/rescue/" not in refs
+
+
+def test_shared_push_allowed_by_config(tmp_path: Path) -> None:
+    repo, remote = _repo(tmp_path)
+    slot_wt = tmp_path / "slot-a-wt"
+    _git(repo, "worktree", "add", "-q", "-b", "slot-a", str(slot_wt))
+    (slot_wt / "a.txt").write_text("slot a work\n", encoding="utf-8")
+    config = dataclasses.replace(_config(tmp_path), salvage_push_remotes=(str(remote),))
+
+    receipt = cli._execute_ttl_rescue(
+        slot_wt, slot="slot-a", date_str="20261114", remote="origin",
+        bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+        config=config,
+    )
+
+    entry = receipt["rescued"][0]
+    assert entry["pushed"] is True
+    assert _remote_ref(remote, entry["rescue_ref"]) == entry["wip_commit"]
+    assert receipt["bundle"] is None
+
+
+def test_branch_checked_out_elsewhere_refuses(tmp_path: Path) -> None:
+    repo, _remote = _repo(tmp_path)
+    slot_wt = tmp_path / "slot-a-wt"
+    twin_wt = tmp_path / "twin-wt"
+    _git(repo, "worktree", "add", "-q", "-b", "slot-a", str(slot_wt))
+    _git(repo, "worktree", "add", "-q", "--force", str(twin_wt), "slot-a")
+    (slot_wt / "a.txt").write_text("slot a work\n", encoding="utf-8")
+    head = _git(slot_wt, "rev-parse", "HEAD")
+
+    with pytest.raises(cli.Refusal, match="also checked out in another worktree"):
+        cli._execute_ttl_rescue(
+            slot_wt, slot="slot-a", date_str="20261114", remote="origin",
+            bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+        )
+
+    assert _git(slot_wt, "rev-parse", "HEAD") == head
+
+
+def test_existing_bundle_is_never_overwritten(tmp_path: Path) -> None:
+    repo, _remote = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "feat/x")
+    (repo / "work.txt").write_text("stranded\n", encoding="utf-8")
+    bundle_path = tmp_path / "bundles" / "slot-a.bundle"
+    first = cli._execute_ttl_rescue(
+        repo, slot="slot-a", date_str="20261114", remote="missing-remote",
+        bundle_path=bundle_path,
+    )
+    assert first["bundle"] == str(bundle_path)
+    before = bundle_path.read_bytes()
+
+    with pytest.raises(cli.Refusal, match="already exists"):
+        cli._execute_ttl_rescue(
+            repo, slot="slot-a", date_str="20261114", remote="missing-remote",
+            bundle_path=bundle_path,
+        )
+
+    assert bundle_path.read_bytes() == before

@@ -33767,17 +33767,24 @@ def _ttl_hook_ref_name(
     return _ttl_rescue_ref(slot, date_str, branch, root)
 
 
-def _ttl_rescue_standalone_worktree(checkout_dir: Path, slot: str) -> Path:
-    """The checkout's sole worktree, or a by-name refusal (#2727).
+def _ttl_rescue_layout(
+    checkout_dir: Path, slot: str
+) -> tuple[Path, bool, frozenset[str]]:
+    """(the slot's own worktree, standalone?) or a by-name refusal (#2727).
 
-    Read-only layout proof for the interim guard: ``git worktree list``
-    from ``checkout_dir`` must list exactly one worktree, that entry
-    must be ``checkout_dir`` itself, and the repository toplevel must
-    agree. Without its own ``.git``, Git searches upward and would
-    otherwise name (and rescue) an enclosing repository.
+    Read-only layout proof: ``git worktree list`` from ``checkout_dir``
+    must list the checkout itself exactly once. Without its own
+    ``.git``, Git searches upward and would otherwise name (and
+    rescue) an enclosing repository, so an unlisted checkout refuses.
+    A shared repository's main worktree (the first listed entry when
+    several are listed) also refuses: in the wrkslots layout that is
+    the coordinator's own checkout, never a slot's linked worktree.
+    (Round-2 review: no rev-parse cross-check — with ``.git`` present
+    it cannot disagree, and without it the listed-path check refuses.)
     """
     listing = _GitVcs._run(
-        checkout_dir, ["worktree", "list", "--porcelain"], check=False
+        checkout_dir, ["worktree", "list", "--porcelain"], check=False,
+        env_overrides={"GIT_NO_LAZY_FETCH": "1"},
     )
     worktrees = [
         Path(line[len("worktree "):])
@@ -33788,39 +33795,40 @@ def _ttl_rescue_standalone_worktree(checkout_dir: Path, slot: str) -> Path:
         raise Refusal(
             f"ttl rescue refused for slot {slot}: no Git worktree is "
             f"listed at {checkout_dir}; the checkout cannot be "
-            "identified as a standalone clone. state: REFUSED -- no "
+            "identified. state: REFUSED -- no checkout was rescued "
+            "or removed. remedy: restore the checkout's Git metadata"
+        )
+    branch_of: dict[Path, str] = {}
+    current: Path | None = None
+    for line in listing.stdout.splitlines():
+        if line.startswith("worktree "):
+            current = Path(line[len("worktree "):])
+        elif current is not None and line.startswith("branch refs/heads/"):
+            branch_of[current] = line[len("branch refs/heads/"):]
+    own = [w for w in worktrees if w.resolve() == checkout_dir.resolve()]
+    if len(own) != 1:
+        raise Refusal(
+            f"ttl rescue refused for slot {slot}: the worktrees listed "
+            f"at {checkout_dir} ({', '.join(str(w) for w in worktrees)}) "
+            "do not include the slot's own checkout exactly once; the "
+            "layout cannot be scoped safely. state: REFUSED -- no "
             "checkout was rescued or removed. remedy: restore the "
-            "checkout's Git metadata, or wait for the scoped rescue "
-            "(#2727 wrkslots-ttl-rescue-unscoped)"
+            "checkout's Git metadata"
         )
-    if len(worktrees) != 1:
+    if len(worktrees) > 1 and worktrees[0].resolve() == checkout_dir.resolve():
         raise Refusal(
-            f"ttl rescue refused for slot {slot}: shared-worktree layout "
-            f"at {checkout_dir} lists {len(worktrees)} worktrees "
-            f"({', '.join(str(worktree) for worktree in worktrees)}); "
-            "only a standalone clone with exactly one worktree can be "
-            "rescued safely. state: REFUSED -- no checkout was rescued "
-            "or removed. remedy: tear down from a standalone clone, or "
-            "wait for the scoped rescue (#2727 wrkslots-ttl-rescue-unscoped)"
+            f"ttl rescue refused for slot {slot}: {checkout_dir} is the "
+            f"main worktree of a shared repository listing "
+            f"{len(worktrees)} worktrees; a slot's linked worktree is "
+            "never the main worktree. state: REFUSED -- no checkout "
+            "was rescued or removed. remedy: tear down the slot's own "
+            "linked worktree, not the shared repository's main checkout"
         )
-    listed = worktrees[0]
-    toplevel = _GitVcs._run(
-        checkout_dir, ["rev-parse", "--show-toplevel"], check=False
+    others = frozenset(
+        branch for path, branch in branch_of.items()
+        if path.resolve() != checkout_dir.resolve()
     )
-    if (
-        listed.resolve() != checkout_dir.resolve()
-        or toplevel.returncode != 0
-        or Path(toplevel.stdout.strip()).resolve() != checkout_dir.resolve()
-    ):
-        raise Refusal(
-            f"ttl rescue refused for slot {slot}: the worktree listed "
-            f"at {checkout_dir} is {listed}, not the slot's own "
-            "checkout; the layout cannot be scoped safely. state: "
-            "REFUSED -- no checkout was rescued or removed. remedy: "
-            "restore the checkout's Git metadata, or wait for the "
-            "scoped rescue (#2727 wrkslots-ttl-rescue-unscoped)"
-        )
-    return listed
+    return own[0], len(worktrees) == 1, others
 
 
 def _execute_ttl_rescue(
@@ -33832,29 +33840,52 @@ def _execute_ttl_rescue(
     bundle_path: Path,
     hook: TtlRescueHook | None = None,
     rescue_ref_root: str = _TTL_RESCUE_REF_ROOT_DEFAULT,
+    config: Config | None = None,
 ) -> _TtlRescueReceipt:
     """Deterministic code-based rescue for one checkout (#1293 slice 3).
 
-    Every worktree of the checkout is rescued: uncommitted changes become
-    a WIP commit, then its branch (or detached HEAD) is pushed to the
-    dated rescue ref on ``remote``; every other local branch and a stash,
-    when present, are pushed the same way. When any push fails, a
-    verified bundle holding every ref is written to ``bundle_path``
-    instead. The caller decides teardown; this function only preserves.
-    ``hook`` may rename refs and word the WIP commit (slice 5); it cannot
-    veto anything.
+    Scoped rescue (#2727 wrkslots-ttl-rescue-unscoped): exactly the
+    slot's own worktree is rescued — its uncommitted changes become a
+    WIP commit there, then its HEAD is pushed to the dated rescue ref
+    on ``remote``. No other worktree is committed in or pushed.
 
-    Interim safety guard (#2727 wrkslots-ttl-rescue-unscoped): refuse
-    unless the checkout is a standalone clone — ``git worktree list``
-    from the checkout must list exactly one worktree, and that entry
-    must be this checkout (see _ttl_rescue_standalone_worktree). A
-    shared repository with linked worktrees would otherwise rescue
-    (commit and push) every other lane's worktree. The full scoped
-    rescue supersedes this guard.
+    Branch ownership is proven, never assumed. In a standalone clone
+    (one worktree, see _ttl_rescue_layout) the whole repository is the
+    slot's own, so every local branch and the stash are rescued as
+    before. In a shared repository only the branch checked out in the
+    slot's own worktree is its own; branches checked out elsewhere or
+    nowhere, and the shared stash, are never pushed. Layouts that
+    cannot be scoped (checkout not listed, the shared repository's
+    main worktree) refuse by name before any write. When any push
+    fails, a verified bundle is written to ``bundle_path`` instead:
+    ``--all`` for a standalone store (its refs are all the slot's
+    own), only the slot's own HEAD commit for a shared store.
+    Every Git call here runs with GIT_NO_LAZY_FETCH=1 so a missing
+    object on a partial clone fails closed instead of fetching.
+    Pushes obey the same gate as removal salvage, fail closed:
+    nothing is pushed unless a ``config`` is given whose
+    ``salvage_push_remotes`` lists the remote
+    (_salvage_push_allowed); otherwise the work is held by the
+    verified local bundle instead. Once #2728's public-remote
+    classifier lands it composes with this gate; no second
+    classifier is added here.
+    ``hook`` may rename refs and word the WIP commit (slice 5); it
+    cannot widen the scope or veto anything.
     """
 
-    def git(path: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        return _GitVcs._run(path, list(args), check=check)
+    def git(
+        path: Path, *args: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        return _GitVcs._run(
+            path, list(args), check=check,
+            env_overrides={"GIT_NO_LAZY_FETCH": "1"},
+        )
+
+    own, standalone, other_branches = _ttl_rescue_layout(checkout_dir, slot)
+    push_allowed = False
+    if config is not None:
+        authority = _GitVcs().remote_authority(checkout_dir, remote)
+        push_allowed = _salvage_push_allowed(config, authority)
 
     def available_ref(worktree: Path, ref: str, source: str) -> str:
         """``ref``, or a suffixed variant the remote does not hold otherwise.
@@ -33862,8 +33893,11 @@ def _execute_ttl_rescue(
         A rescue ref that already names the source commit is reused; one
         naming a different commit is never overwritten — the push goes
         to ``<ref>-2``, ``<ref>-3``, ... and the receipt names the ref
-        actually used (#1368).
+        actually used (#1368). With pushes gated off, no remote is
+        consulted and the deterministic name is used.
         """
+        if not push_allowed:
+            return ref
         target = git(worktree, "rev-parse", source).stdout.strip()
         candidate, suffix = ref, 1
         while True:
@@ -33876,21 +33910,42 @@ def _execute_ttl_rescue(
             suffix += 1
             candidate = f"{ref}-{suffix}"
 
-    worktrees = [_ttl_rescue_standalone_worktree(checkout_dir, slot)]
-    branches = [
-        line
-        for line in git(
-            checkout_dir, "for-each-ref", "--format=%(refname:short)", "refs/heads"
-        ).stdout.splitlines()
-        if line
-    ]
+    def push_ref(worktree: Path, source: str, ref: str) -> bool:
+        if not push_allowed:
+            return False
+        result = git(worktree, "push", remote, f"{source}:{ref}", check=False)
+        return result.returncode == 0
+
+    branch_proc = git(own, "symbolic-ref", "--short", "-q", "HEAD", check=False)
+    own_checked: str | None = branch_proc.stdout.strip() or None
+    if branch_proc.returncode != 0:
+        own_checked = None
+    if own_checked is not None and own_checked in other_branches:
+        raise Refusal(
+            f"ttl rescue refused for slot {slot}: branch {own_checked} "
+            f"is also checked out in another worktree of the shared "
+            f"repository at {checkout_dir}; a WIP commit here would "
+            "move that worktree's branch under it. state: REFUSED -- "
+            "no checkout was rescued or removed. remedy: uncheckout "
+            "the branch elsewhere, then retry"
+        )
+    if standalone:
+        branches = [
+            line
+            for line in git(
+                checkout_dir, "for-each-ref", "--format=%(refname:short)", "refs/heads"
+            ).stdout.splitlines()
+            if line
+        ]
+    else:
+        branches = [own_checked] if own_checked is not None else []
     decision = _call_ttl_rescue_hook(
         hook,
         {
             "slot": slot,
             "date": date_str,
-            "branches": branches,
-            "worktrees": [str(worktree) for worktree in worktrees],
+            "branches": branches if standalone else ([own_checked] if own_checked else ["HEAD"]),
+            "worktrees": [str(own)],
         },
     )
     wip_message = decision.get("wip_message") or (
@@ -33898,93 +33953,99 @@ def _execute_ttl_rescue(
     )
     rescued: list[_TtlRescueEntry] = []
     operations = 0
-    checked_out: set[str] = set()
-    for worktree in worktrees:
-        dirty = bool(git(worktree, "status", "--porcelain").stdout.strip())
+    dirty = bool(git(own, "status", "--porcelain").stdout.strip())
+    operations += 1
+    wip_commit: str | None = None
+    if dirty:
+        git(own, "add", "-A")
+        git(
+            own,
+            "-c", "user.name=wrkslots-rescue",
+            "-c", "user.email=wrkslots-rescue@localhost",
+            "commit", "-q", "-m", wip_message,
+        )
+        operations += 2
+        wip_commit = git(own, "rev-parse", "HEAD").stdout.strip()
+    if own_checked is not None:
+        own_branch = own_checked
+    else:
+        short = git(own, "rev-parse", "--short", "HEAD").stdout.strip()
+        own_branch = f"detached-{short}"
+    ref = available_ref(
+        own,
+        _ttl_hook_ref_name(decision, own_branch, slot, date_str, rescue_ref_root),
+        "HEAD",
+    )
+    if push_allowed:
         operations += 1
-        wip_commit: str | None = None
-        if dirty:
-            git(worktree, "add", "-A")
-            git(
-                worktree,
-                "-c", "user.name=wrkslots-rescue",
-                "-c", "user.email=wrkslots-rescue@localhost",
-                "commit", "-q", "-m", wip_message,
+    rescued.append(
+        {
+            "worktree": str(own),
+            "branch": own_branch,
+            "rescue_ref": ref,
+            "pushed": push_ref(own, "HEAD", ref),
+            "wip_commit": wip_commit,
+        }
+    )
+    if standalone:
+        for branch in branches:
+            if own_checked is not None and branch == own_checked:
+                continue
+            ref = available_ref(
+                checkout_dir,
+                _ttl_hook_ref_name(decision, branch, slot, date_str, rescue_ref_root),
+                f"refs/heads/{branch}",
             )
-            operations += 2
-            wip_commit = git(worktree, "rev-parse", "HEAD").stdout.strip()
-        branch_proc = git(
-            worktree, "symbolic-ref", "--short", "-q", "HEAD", check=False
-        )
-        branch = branch_proc.stdout.strip()
-        if branch_proc.returncode != 0 or not branch:
-            short = git(worktree, "rev-parse", "--short", "HEAD").stdout.strip()
-            branch = f"detached-{short}"
-        else:
-            checked_out.add(branch)
-        ref = available_ref(
-            worktree,
-            _ttl_hook_ref_name(decision, branch, slot, date_str, rescue_ref_root),
-            "HEAD",
-        )
-        push = git(worktree, "push", remote, f"HEAD:{ref}", check=False)
-        operations += 1
-        rescued.append(
-            {
-                "worktree": str(worktree),
-                "branch": branch,
-                "rescue_ref": ref,
-                "pushed": push.returncode == 0,
-                "wip_commit": wip_commit,
-            }
-        )
-    for branch in branches:
-        if branch in checked_out:
-            continue
-        ref = available_ref(
-            checkout_dir,
-            _ttl_hook_ref_name(decision, branch, slot, date_str, rescue_ref_root),
-            f"refs/heads/{branch}",
-        )
-        push = git(
-            checkout_dir, "push", remote, f"refs/heads/{branch}:{ref}", check=False
-        )
-        operations += 1
-        rescued.append(
-            {
-                "worktree": str(checkout_dir),
-                "branch": branch,
-                "rescue_ref": ref,
-                "pushed": push.returncode == 0,
-                "wip_commit": None,
-            }
-        )
+            if push_allowed:
+                operations += 1
+            rescued.append(
+                {
+                    "worktree": str(checkout_dir),
+                    "branch": branch,
+                    "rescue_ref": ref,
+                    "pushed": push_ref(checkout_dir, f"refs/heads/{branch}", ref),
+                    "wip_commit": None,
+                }
+            )
     priority = decision.get("priority") or []
     if priority:
         order = {name: index for index, name in enumerate(priority)}
         rescued.sort(key=lambda entry: order.get(entry["branch"], len(order)))
-    stash = git(checkout_dir, "rev-parse", "-q", "--verify", "refs/stash", check=False)
-    if stash.returncode == 0 and stash.stdout.strip():
-        ref = available_ref(
-            checkout_dir,
-            _ttl_hook_ref_name(decision, "stash", slot, date_str, rescue_ref_root),
-            "refs/stash",
-        )
-        push = git(checkout_dir, "push", remote, f"refs/stash:{ref}", check=False)
-        operations += 1
-        rescued.append(
-            {
-                "worktree": str(checkout_dir),
-                "branch": "stash",
-                "rescue_ref": ref,
-                "pushed": push.returncode == 0,
-                "wip_commit": None,
-            }
-        )
+    if standalone:
+        stash = git(checkout_dir, "rev-parse", "-q", "--verify", "refs/stash", check=False)
+        if stash.returncode == 0 and stash.stdout.strip():
+            ref = available_ref(
+                checkout_dir,
+                _ttl_hook_ref_name(decision, "stash", slot, date_str, rescue_ref_root),
+                "refs/stash",
+            )
+            if push_allowed:
+                operations += 1
+            rescued.append(
+                {
+                    "worktree": str(checkout_dir),
+                    "branch": "stash",
+                    "rescue_ref": ref,
+                    "pushed": push_ref(checkout_dir, "refs/stash", ref),
+                    "wip_commit": None,
+                }
+            )
     bundle: str | None = None
     if any(not entry["pushed"] for entry in rescued):
         bundle_path.parent.mkdir(parents=True, exist_ok=True)
-        git(checkout_dir, "bundle", "create", str(bundle_path), "--all")
+        if bundle_path.exists():
+            raise Refusal(
+                f"ttl rescue refused for slot {slot}: rescue bundle "
+                f"{bundle_path} already exists; an earlier rescue is "
+                "never overwritten. state: REFUSED -- the existing "
+                "bundle is preserved. remedy: move it aside under a "
+                "new name, then retry"
+            )
+        if standalone:
+            git(checkout_dir, "bundle", "create", str(bundle_path), "--all")
+        else:
+            own_ref = f"refs/heads/{own_checked}" if own_checked else "HEAD"
+            git(checkout_dir, "bundle", "create", str(bundle_path), own_ref)
         git(checkout_dir, "bundle", "verify", str(bundle_path))
         _assert_bundle_verifies_against_surviving_stores(
             _GitVcs(), checkout_dir, bundle_path
@@ -34007,14 +34068,15 @@ def _execute_ttl_teardown(
     date_str: str,
     remote: str,
     bundle_path: Path,
+    config: Config | None = None,
 ) -> _TtlTeardownReceipt:
     """Deterministic teardown for one past-T+3 d checkout (#1293 slice 4).
 
     Rescue runs first: whatever rescue could not push is held by the
     verified bundle the rescue wrote, the outcome is recorded in the
     receipt, and the checkout tree is then removed. Refusals: no Git
-    checkout at the path, and — under the #2727 interim guard — any
-    layout that is not a standalone clone. Real slot removal wires
+    checkout at the path, and any layout the scoped rescue cannot
+    identify (#2727). Real slot removal wires
     this through the removal machinery and its lock pattern; this
     executor is the fixture-proven core that wiring calls.
     """
@@ -34022,7 +34084,7 @@ def _execute_ttl_teardown(
         raise Refusal(f"ttl teardown needs a Git checkout at {checkout_dir}")
     rescue = _execute_ttl_rescue(
         checkout_dir, slot=slot, date_str=date_str,
-        remote=remote, bundle_path=bundle_path,
+        remote=remote, bundle_path=bundle_path, config=config,
     )
     shutil.rmtree(checkout_dir)
     return {"slot": slot, "rescue": rescue, "removed": True, "path": str(checkout_dir)}
@@ -34078,10 +34140,10 @@ def _execute_ttl_slot_rescue(
             f"slot {record.slot} is not past its TTL; ttl rescue does nothing"
         )
     date_str = now.astimezone(dt.timezone.utc).strftime("%Y%m%d")
-    # Interim guard (#2727): prove every checkout's layout before any
+    # Scoped rescue (#2727): prove every checkout's layout before any
     # rescue side effect, so a refusal never follows a partial rescue.
     for checkout in record.checkouts:
-        _ttl_rescue_standalone_worktree(
+        _ttl_rescue_layout(
             _stored_path(config, checkout.path, "checkout path"), record.slot
         )
     receipts: list[_TtlRescueReceipt] = []
@@ -34095,10 +34157,13 @@ def _execute_ttl_slot_rescue(
                 date_str=date_str,
                 remote=checkout.remote,
                 bundle_path=(
-                    config.control / "ttl-rescue" / f"{record.slot}-{safe_name}.bundle"
+                    config.control
+                    / "ttl-rescue"
+                    / f"{record.slot}-{safe_name}-{record.generation}-{date_str}.bundle"
                 ),
                 hook=hook,
                 rescue_ref_root=rescue_ref_root,
+                config=config,
             )
         )
     return {
@@ -34145,7 +34210,7 @@ def _execute_ttl_slot_teardown(
 
     Rescue runs first (outside any registry lock, as the lock-narrowing
     pattern requires of slow work), then the slot tree is removed. A
-    rescue refusal (including the #2727 interim layout guard) keeps the
+    rescue refusal (including the #2727 layout scoping) keeps the
     slot. Since #1491 a live owner or an
     active HOLD refuses before any rescue side effect, exactly as
     ``remove`` refuses. Archiving the registry row stays with the
@@ -34403,9 +34468,15 @@ def _cmd_ttl_teardown(args: argparse.Namespace) -> int:
     slot_path = _slot_directory(config, before.slot, before.slot_type)
     if slot_path.exists():
         shutil.rmtree(slot_path)
+    bundles = [
+        str(checkout["bundle"])
+        for checkout in rescue["checkouts"]
+        if checkout["bundle"] is not None
+    ]
     print(
         f"ttl-teardown slot={before.slot} generation={before.generation} "
-        f"stage={stage} removed={slot_path} rescue_checkouts={len(rescue['checkouts'])}"
+        f"stage={stage} removed={slot_path} rescue_checkouts={len(rescue['checkouts'])} "
+        f"bundles={bundles}"
     )
     return 0
 
