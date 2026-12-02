@@ -177,21 +177,26 @@ def walk_through(walk: Walk) -> None:
     page.wait_for_selector("#search-toggle", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     walk.until("() => document.querySelectorAll('#discord-log > li[data-id]').length === 9",
                "the channel did not open with its nine messages")
-    page.wait_for_timeout(400)
+    # No fixed settle (owner rule 346): wait until no row has a running animation or
+    # transition, so a hot host never reads a row mid-fade.
+    walk.until("() => [...document.querySelectorAll('#discord-log > li[data-id]')]"
+               ".every((li) => li.getAnimations().length === 0)",
+               "the rows never came to rest")
     rows = walk.rows()
     walk.check(rows["200"]["seam"] == "day", "the first row carries no day seam")
-    # The four plain states, at their depths.
-    walk.depth(rows["201"], 0.68, True, "pinned archived")
-    walk.depth(rows["202"], 0.42, True, "unpinned archived")
-    walk.depth(rows["203"], 1, False, "pinned unarchived")
-    walk.depth(rows["204"], 1, False, "unpinned unarchived")
-    # The veil-drawn rows: seam and reply, archived against unarchived.
+    # The veil-drawn rows FIRST, so a page without the fix fails here, on the owner's
+    # symptom (a veil row at full strength, its veil taken by the gold edge).
     walk.veiled(rows["200"], 0.32, "seam pinned archived")
     walk.veiled(rows["205"], 0.32, "reply pinned archived")
     walk.veiled(rows["206"], 0.0, "reply pinned unarchived")
     # The thread root carries its thread strip in this flat list, over its veil.
     walk.check(rows["207"]["strip"], f"the thread root carries no strip: {rows['207']}")
     walk.veiled(rows["207"], 0.32, "thread-strip pinned archived")
+    # Then the four plain states, at their depths.
+    walk.depth(rows["201"], 0.68, True, "pinned archived")
+    walk.depth(rows["202"], 0.42, True, "unpinned archived")
+    walk.depth(rows["203"], 1, False, "pinned unarchived")
+    walk.depth(rows["204"], 1, False, "unpinned unarchived")
     walk.shot("1-main")
     # Selected, a pinned archived row comes all the way back.
     page.locator('#discord-log > li[data-id="201"] .body').click()
