@@ -658,7 +658,7 @@ fn check_part(doc: &Value, index: usize, of: usize, text: &str) -> PartCheck {
 /// (#2566 review round 8).
 fn recorded_parts(doc: &Value) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
-    for field in ["delivered_parts", "possibly_parts", "intent_parts"] {
+    for field in ["delivered_parts", "possibly_parts", "intent_parts", "dismissed_parts"] {
         if let Some(list) = doc[field].as_array() {
             for n in list.iter().filter_map(Value::as_u64) {
                 let n = n as usize;
@@ -676,7 +676,7 @@ fn recorded_parts(doc: &Value) -> Vec<usize> {
 /// reset to when a set is settled (#2566 review round 11).
 fn settled_parts(doc: &Value) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
-    for field in ["delivered_parts", "possibly_parts"] {
+    for field in ["delivered_parts", "possibly_parts", "dismissed_parts"] {
         if let Some(list) = doc[field].as_array() {
             for n in list.iter().filter_map(Value::as_u64) {
                 let n = n as usize;
@@ -898,6 +898,69 @@ fn reconcile_intent(state: &Path, doc: &Value, id: &str) -> Value {
     load_assembly(state, id).unwrap_or_else(|| doc.clone())
 }
 
+/// Expiry, decided AFTER reconciliation and any delivery attempt on
+/// the freshly loaded doc (#2566 review round 14): verified parts not
+/// yet delivered, and possibly parts, keep the assembly (told
+/// truthfully per kind); everything else 24 h idle is removed.
+/// Returns true when this sweep is finished either way.
+fn expire_if_due(state: &Path, id: &str, now: i64) -> bool {
+    let Some(doc) = load_assembly(state, id) else {
+        return true;
+    };
+    if doc["state"].as_str() != Some("partial") && doc["state"].as_str() != Some("refused-kept") {
+        return false;
+    }
+    if now - doc["last_at"].as_i64().unwrap_or(now) < ASSEMBLY_KEEP_MS {
+        return false;
+    }
+    let settled = settled_parts(&doc);
+    let possibly: Vec<usize> = doc["possibly_parts"]
+        .as_array()
+        .map(|l| l.iter().filter_map(Value::as_u64).map(|n| n as usize).collect())
+        .unwrap_or_default();
+    let undelivered: Vec<usize> = verified_parts(&doc)
+        .into_iter()
+        .filter(|n| !settled.contains(n) && !possibly.contains(n))
+        .collect();
+    if possibly.is_empty() && undelivered.is_empty() {
+        crate::sender::log_event(
+            state,
+            &json!({"event": "assembly-expired", "id": id, "state": doc["state"]}),
+        );
+        remove_assembly(state, id);
+        return true;
+    }
+    if !possibly.is_empty() {
+        note_possibly(state, &doc, id, &possibly);
+    }
+    if !undelivered.is_empty() {
+        note_refused(state, &doc, id, &undelivered);
+    }
+    true
+}
+
+
+/// The per-assembly sweep lock (#2566 review), shared by progress
+/// and the possibly-dismiss command so they can never interleave.
+fn assembly_lock(state: &Path, id: &str) -> std::io::Result<std::fs::File> {
+    let lock_path = assembly_dir(state).join(format!(
+        "{}.lock",
+        assembly_path(state, id)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("assembly")
+    ));
+    crate::jsonfile::create_private_dir_all(lock_path.parent().unwrap_or(state))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    use fs2::FileExt as _;
+    file.try_lock_exclusive()?;
+    Ok(file)
+}
+
 fn progress(
     state: &Path,
     this_host: &str,
@@ -907,25 +970,7 @@ fn progress(
     // One sweep per assembly at a time (#2566 review): reconcile,
     // delivery and marking hold this file lock together, so a racing
     // relay-in and pump can never both hand a part over.
-    let lock_path = assembly_dir(state).join(format!(
-        "{}.lock",
-        assembly_path(state, id)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("assembly")
-    ));
-    let _assembly_lock = match crate::jsonfile::create_private_dir_all(
-        lock_path.parent().unwrap_or(state),
-    )
-    .and_then(|()| {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        use fs2::FileExt as _;
-        file.try_lock_exclusive().map(|()| file)
-    }) {
+    let _assembly_lock = match assembly_lock(state, id) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -934,38 +979,6 @@ fn progress(
         return Ok(None);
     };
     if doc["envelope"].is_null() {
-        return Ok(None);
-    }
-    // Expiry decided here, on this freshly loaded doc under the lock
-    // (#2566 review): never on a caller's stale snapshot. Verified
-    // parts not yet delivered (and possibly/unsettled-intent parts)
-    // keep the assembly; everything else 24 h idle is removed.
-    if (doc["state"].as_str() == Some("partial") || doc["state"].as_str() == Some("refused-kept"))
-        && now - doc["last_at"].as_i64().unwrap_or(now) >= ASSEMBLY_KEEP_MS
-    {
-        let settled = settled_parts(&doc);
-        let mut keep: Vec<usize> = verified_parts(&doc)
-            .into_iter()
-            .filter(|n| !settled.contains(n))
-            .collect();
-        for n in settled_parts(&doc) {
-            if doc["possibly_parts"]
-                .as_array()
-                .is_some_and(|l| l.iter().any(|v| v.as_u64() == Some(n as u64)))
-                && !keep.contains(&n)
-            {
-                keep.push(n);
-            }
-        }
-        if keep.is_empty() {
-            crate::sender::log_event(
-                state,
-                &json!({"event": "assembly-expired", "id": id, "state": doc["state"]}),
-            );
-            remove_assembly(state, id);
-            return Ok(None);
-        }
-        note_possibly(state, &doc, id, &keep);
         return Ok(None);
     }
     let parts = part_count(&doc);
@@ -997,8 +1010,13 @@ fn progress(
             let quiet = now - doc["last_at"].as_i64().unwrap_or(now) >= PARTIAL_AFTER_MS;
             let backoff_due = now >= doc["rest_next_at"].as_i64().unwrap_or(0);
             if !late.is_empty() && backoff_due && (all || quiet || forced.is_some()) {
-                deliver_rest(state, this_host, doc, &late).map(Some)
+                let attempted = deliver_rest(state, this_host, doc, &late);
+                // Expiry is evaluated after the attempt, on the
+                // reloaded doc (#2566 review round 14).
+                let _ = expire_if_due(state, id, now);
+                attempted.map(Some)
             } else {
+                let _ = expire_if_due(state, id, now);
                 Ok(None)
             }
         }
@@ -1255,6 +1273,14 @@ fn deliver_rest(
         // Record what was handed over (#2566 review round 8): these
         // parts are never in a later late set.
         if matches!(outcome.outcome.as_str(), "accepted" | "known") {
+            // A manual quarantine retry plus this delivery must not
+            // deliver twice (#2566 review): drop the quarantine entry
+            // for this exact unverified post now that it is delivered.
+            let qid = format!(
+                "unparseable-{}",
+                &sha256_hex(crate::relay::strip_provider_notes(&body).as_bytes())[..12]
+            );
+            let _ = super::remove_quarantined(state, &qid, peer_sender);
             mark(state, &id, |doc| {
                 doc["delivered_parts"] = json!(delivered_mark);
                 doc["intent_parts"] = json!(settled_parts(doc));
@@ -1542,6 +1568,9 @@ pub fn assembly_summary(state: &Path) -> (usize, usize) {
 /// record (delivered and intent records are untouched). Returns the
 /// texts, or None when the assembly holds no possibly parts.
 pub fn dismiss_possibly(state: &Path, id: &str) -> Option<Vec<(usize, String)>> {
+    // Same lock as a sweep (#2566 review): a mid-run deliver_rest can
+    // never rebuild possibly from a stale copy under us.
+    let _lock = assembly_lock(state, id).ok()?;
     let doc = load_assembly(state, id)?;
     let possibly = ints_of(&doc, "possibly_parts");
     if possibly.is_empty() {
@@ -1560,8 +1589,22 @@ pub fn dismiss_possibly(state: &Path, id: &str) -> Option<Vec<(usize, String)>> 
         })
         .collect();
     let _ = mark(state, id, |doc| {
+        // Dismissed counts as settled (#2566 review round 14): never
+        // late again, and completion clears once all is covered.
+        let mut dismissed = ints_of(doc, "dismissed_parts");
+        for n in &possibly {
+            if !dismissed.contains(n) {
+                dismissed.push(*n);
+            }
+        }
+        doc["dismissed_parts"] = json!(dismissed);
         doc["possibly_parts"] = json!([]);
         doc["intent_parts"] = json!(settled_parts(doc));
+        let covered = settled_parts(doc);
+        if (1..=part_count(doc)).all(|n| covered.contains(&n)) {
+            doc["state"] = json!("complete");
+            clear_texts(doc);
+        }
     });
     Some(texts)
 }
@@ -1680,6 +1723,10 @@ mod intent_tests {
         std::fs::create_dir_all(&decl_dir).unwrap();
         let deliverer = if deliverer_kind == "hook-inbox" {
             json!({"kind": "hook-inbox"})
+        } else if deliverer_kind == "refused" {
+            let file = state.join("inbox-as-file");
+            std::fs::write(&file, "not a directory").unwrap();
+            json!({"kind": "hook-inbox", "inbox_dir": file.to_string_lossy()})
         } else {
             json!({"kind": "command", "argv": ["/nonexistent-parts-deliverer"]})
         };
@@ -1848,6 +1895,54 @@ mod intent_tests {
             load_assembly(&state, &id).is_some(),
             "kept for reconciliation"
         );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn expiry_inside_a_backoff_window_keeps_and_never_delivers() {
+        // MUST2 test (round 14): inside rest_next_at's window, an aged
+        // assembly is kept and nothing is handed over; on 37c0ac020
+        // this fixture's part 2 was delivered by the old expiry path.
+        let (state, id, mut doc) = fixture("refused");
+        doc["rest_attempts"] = json!(3);
+        doc["rest_next_at"] = json!(now_unix_ms() + 3_600_000);
+        doc["last_at"] = json!(0);
+        save_assembly(&state, &id, &doc).unwrap();
+        deliver_due_assemblies(&state, "host-a");
+        let after = load_assembly(&state, &id).expect("kept inside backoff");
+        assert_eq!(after["rest_attempts"], json!(3), "no attempt inside the window: {after}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn dismiss_settles_possibly_and_never_retypes() {
+        // MUST2 (round 14): dismissed parts count as settled; a later
+        // sweep types nothing, and completion clears the texts.
+        let (state, id, _doc) = fixture("command");
+        progress(&state, "host-a", &id, now_unix_ms()).unwrap();
+        let after = load_assembly(&state, &id).unwrap();
+        assert_eq!(after["possibly_parts"], json!([2]), "{after}");
+        let texts = dismiss_possibly(&state, &id).expect("possibly held");
+        assert_eq!(texts.len(), 1);
+        let after = load_assembly(&state, &id).unwrap();
+        assert_eq!(after["possibly_parts"], json!([]));
+        assert_eq!(after["dismissed_parts"], json!([2]));
+        assert_eq!(after["state"], json!("complete"), "{after}");
+        progress(&state, "host-a", &id, now_unix_ms()).unwrap();
+        let after = load_assembly(&state, &id).unwrap();
+        assert_eq!(after["state"], json!("complete"), "never re-handed: {after}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn refused_attempt_counts_and_success_resets() {
+        // MUST3 (round 14): a refused sweep counts and backs off; a
+        // later success resets the counter.
+        let (state, id, _doc) = fixture("refused");
+        progress(&state, "host-a", &id, now_unix_ms()).unwrap();
+        let after = load_assembly(&state, &id).unwrap();
+        assert_eq!(after["rest_attempts"], json!(1), "{after}");
+        assert!(after["rest_next_at"].as_i64().unwrap_or(0) > now_unix_ms());
         let _ = std::fs::remove_dir_all(&state);
     }
 

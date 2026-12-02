@@ -749,11 +749,9 @@ fn accept_checked_with(
     }
     // Host-bound on both branches (#2566 review): a fence bars a
     // message only from the host that recorded it, whatever the ID
-    // kind. The receiver keeps no copy either way; the refusal detail
-    // names both hosts, and a fence-refused notice is written below.
-    // A fence recorded for a different origin host stands (#2566
-    // review): this message is refused, the fence is never deleted by
-    // another host's delivery attempt.
+    // kind, and is never deleted by another host's delivery attempt.
+    // The receiver keeps no copy of a refused message; the sender is
+    // told in the refusal detail, which names both hosts (escaped).
     if let Some(existing) = read_entry(ctx.state, team, &id) {
         if entry_state(&existing) == "fenced" {
             let host_matches = existing
