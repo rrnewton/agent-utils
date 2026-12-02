@@ -42,7 +42,13 @@ steps:
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-agentctl]
     timeout: 19200
-    cpu_timeout: 2400
+    # Rule: budget = hot measurement + about 30%. This is a hang backstop, not a cost
+    # verdict. Measured (dagrun CPU accounting, load-invariant): a full gate on main
+    # ran the whole suite in 1802 CPU-s (3293 tests, about 0.55 per test, calm host);
+    # two later full gates were killed at the old 2400 limit after about 2845 tests
+    # (about 0.84 per test on a hot host, projecting about 2750 CPU-s for the suite).
+    # 3600 = hot 2750 + about 30%.
+    cpu_timeout: 3600
     hint: &rust_test_hint
       resources: {cargo-target: 1}
       est_duration_s: 180
