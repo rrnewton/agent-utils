@@ -9,6 +9,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from wrkslots import cli
 
 
@@ -183,3 +185,32 @@ def test_a_failing_hook_falls_back_to_deterministic_names(tmp_path: Path) -> Non
     entries = {entry["branch"]: entry for entry in receipt["rescued"]}
     assert entries["feat/x"]["pushed"] is True
     assert _remote_ref(remote, "refs/rescue/slot-i/20261114/feat/x")
+
+
+def test_linked_worktree_layout_refuses_and_leaves_others_untouched(
+    tmp_path: Path,
+) -> None:
+    repo, remote = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "slot-a")
+    linked = tmp_path / "linked-b"
+    _git(repo, "worktree", "add", "-q", "-b", "slot-b", str(linked))
+    (repo / "a.txt").write_text("slot a work\n", encoding="utf-8")
+    (linked / "b.txt").write_text("slot b work\n", encoding="utf-8")
+    head_a = _git(repo, "rev-parse", "HEAD")
+    head_b = _git(linked, "rev-parse", "HEAD")
+    status_b = _git(linked, "status", "--porcelain")
+
+    with pytest.raises(cli.Refusal, match="shared-worktree layout"):
+        cli._execute_ttl_rescue(
+            repo, slot="slot-a", date_str="20261114", remote="origin",
+            bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+        )
+
+    assert _git(repo, "rev-parse", "HEAD") == head_a
+    assert _git(linked, "rev-parse", "HEAD") == head_b
+    assert _git(linked, "status", "--porcelain") == status_b
+    refs = subprocess.run(
+        ["git", f"--git-dir={remote}", "for-each-ref", "--format=%(refname)"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert "refs/rescue/" not in refs

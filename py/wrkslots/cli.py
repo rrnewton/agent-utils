@@ -33784,10 +33784,16 @@ def _execute_ttl_rescue(
     dated rescue ref on ``remote``; every other local branch and a stash,
     when present, are pushed the same way. When any push fails, a
     verified bundle holding every ref is written to ``bundle_path``
-    instead. Heuristics are deliberate here: rescue never refuses, it
-    only reports what it could not push. The caller decides teardown;
-    this function only preserves. ``hook`` may rename refs and word the
-    WIP commit (slice 5); it cannot veto anything.
+    instead. The caller decides teardown; this function only preserves.
+    ``hook`` may rename refs and word the WIP commit (slice 5); it cannot
+    veto anything.
+
+    Interim safety guard (#2727 wrkslots-ttl-rescue-unscoped): refuse
+    unless the checkout is a standalone clone — ``git worktree list``
+    from the checkout must list exactly one worktree. A shared
+    repository with linked worktrees would otherwise rescue (commit
+    and push) every other lane's worktree. The full scoped rescue
+    supersedes this guard.
     """
 
     def git(path: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -33819,6 +33825,16 @@ def _execute_ttl_rescue(
         for line in listing.splitlines()
         if line.startswith("worktree ")
     ] or [checkout_dir]
+    if len(worktrees) != 1:
+        raise Refusal(
+            f"ttl rescue refused for slot {slot}: shared-worktree layout "
+            f"at {checkout_dir} lists {len(worktrees)} worktrees "
+            f"({', '.join(str(worktree) for worktree in worktrees)}); "
+            "only a standalone clone with exactly one worktree can be "
+            "rescued safely. state: REFUSED -- no checkout was rescued "
+            "or removed. remedy: tear down from a standalone clone, or "
+            "wait for the scoped rescue (#2727 wrkslots-ttl-rescue-unscoped)"
+        )
     branches = [
         line
         for line in git(
