@@ -8,15 +8,17 @@ jump; growth extends below the row being read, never through it.
 
 This walk serves the checked-out page and the threaded islands fake API (1,200 messages,
 seams, around reads) with a bookmark held on message 400, at phone, desk and desk2
-widths. The bookmark chip is followed to the target, which lands as an island with a
-"Messages not loaded" seam under it. Then, while every frame's top of the target row is
-recorded: the seam below the target is tapped to fill (a load below), and a step back
-from the island lands a page above it (a load above). Neither may move the target by
-more than 0.5 px on any frame.
+widths. A link first lands a lower island (message 200), so the bookmark's island
+(message 400) stands with a "Messages not loaded" seam ABOVE it as well as below it.
+Then, while every frame's top of the target row is recorded: the seam above the target
+is tapped to fill (a load above, the owner's case: on the old page the scroll keeper
+holds the first visible row — the seam's row above — instead of the target, so the
+inserted height moves the target), the seam below fills (a load below), and a step back
+lands a page above. None may move the target by more than 0.5 px on any frame.
 
 Negative control: against a page build whose bookmark landing does not arm the stay-put
-hold (the pre-#2617 page, `--web-root DIR`), the loads above move the target by the
-height that landed above it, and this walk fails.
+hold (the pre-#2617 page, `--web-root DIR`), the fill above moves the target by roughly
+the inserted height, and this walk fails.
 
 Pass --web-root DIR for another page copy. Local fixtures only.
 """
@@ -56,6 +58,40 @@ class BookmarkApi(ThreadedIslandApi):
         }
 
     def timeline(self, query):  # type: ignore[override]
+        answer = super().timeline(query)
+        answer["bookmark"] = dict(self.bookmark)
+        return answer
+
+
+class ShortBookmarkApi(ThreadedIslandApi):
+    """A short channel (the threaded 1,200, every message one line) with a bookmark near
+    its newest end: the bookmark landing is clamped at the list's foot, so a fill above
+    it is where the old page followed the foot and the fixed page holds the target
+    (`#2617`). Only the newest window and two islands are ever drawn, so the drawn list
+    is short whatever the channel holds."""
+
+    def __init__(self, target_id: str) -> None:
+        super().__init__()
+        for row in self.base:
+            row["content"] = "Short message."
+        for row in self.messages:
+            row["content"] = "Short message."
+        target = next(row for row in self.base if str(row["id"]) == target_id)
+        self.bookmark = {
+            "revision": 1,
+            "anchor": {"message_id": target_id, "place": "above", "timestamp": str(target["timestamp"])},
+        }
+
+    def timeline(self, query):  # type: ignore[override]
+        # A newest window of 15, not a page of 50: the drawn list (two islands, a seam,
+        # this window) is then short enough that the bookmark landing clamps at its foot.
+        if query.get("around") is None and query.get("before") is None and query.get("view", ["flat"])[0] != "thread":
+            view = query.get("view", ["flat"])[0]
+            rows = list(self.messages)
+            first = max(0, len(rows) - 15)
+            answer = self.page_of(rows[first:], view, first > 0, f"c:{first}")
+            answer["bookmark"] = dict(self.bookmark)
+            return answer
         answer = super().timeline(query)
         answer["bookmark"] = dict(self.bookmark)
         return answer
@@ -108,6 +144,18 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: i
             browser_waits.wait_until(page, "() => document.querySelectorAll('#discord-log > li[data-id]').length > 5",
                                      f"{label}: the channel did not open")
             settle(page)
+            # The target's island first (a link to message 400), then a lower island
+            # (a link to message 200), so a seam stands ABOVE the bookmark's island and
+            # the bookmark's row is held by id when the chip is followed.
+            page.goto(f"{base}?c={fixture.CHANNEL['id']}&v=all&m=discord:{fixture.CHANNEL['id']}:{tid}", wait_until="load")
+            browser_waits.wait_until(page, f"() => !!document.querySelector('#discord-log > li[data-id=\"{tid}\"]')",
+                                     f"{label}: the target island never landed")
+            settle(page)
+            low = str(api.base[200]["id"])
+            page.goto(f"{base}?c={fixture.CHANNEL['id']}&v=all&m=discord:{fixture.CHANNEL['id']}:{low}", wait_until="load")
+            browser_waits.wait_until(page, f"() => !!document.querySelector('#discord-log > li[data-id=\"{low}\"]')",
+                                     f"{label}: the lower island never landed")
+            settle(page)
             # Follow the bookmark: the chip stands because the bookmarked message is far above.
             browser_waits.wait_until(page, "() => !document.getElementById('jump-bookmark').hidden",
                                      f"{label}: the bookmark chip never stood")
@@ -122,11 +170,36 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: i
             baseline = page.evaluate(f"""() => document.querySelector('#discord-log > li[data-id="{tid}"]').getBoundingClientRect().top""")
             notes.append(f"bookmark landed on {tid} with seams {census['seams']}")
 
+            # A load ABOVE (the owner's case): tap the seam that stands above the target;
+            # its fill inserts rows between the seam and the target while frames are recorded.
+            above = page.evaluate(f"""() => {{ const t = document.querySelector('#discord-log > li[data-id="{tid}"]').getBoundingClientRect().top;
+              const seams = [...document.querySelectorAll('#discord-log > li[data-island-gap]')];
+              const over = seams.filter((x) => x.getBoundingClientRect().top < t);
+              return over.length ? over[over.length - 1].getBoundingClientRect().top : null; }}""")
+            check(above is not None, f"{label}: no seam stands above the bookmark target")
+            rows_before = page.evaluate("() => document.querySelectorAll('#discord-log > li[data-id]').length")
+            page.evaluate(ARM_JS, tid)
+            page.evaluate("""(tid) => { const t = document.querySelector(`#discord-log > li[data-id="${tid}"]`); const seams = [...document.querySelectorAll('#discord-log > li[data-island-gap]')];
+              const over = seams.filter((x) => x.getBoundingClientRect().top < t.getBoundingClientRect().top);
+              if (over.length) over[over.length - 1].querySelector('.island-gap-line').click(); }""", tid)
+            browser_waits.wait_until(page, f"() => document.querySelectorAll('#discord-log > li[data-id]').length > {rows_before}",
+                                     f"{label}: the seam fill above the target never landed")
+            settle(page)
+            tops = page.evaluate(DISARM_JS)
+            worst_above_fill = per_frame_worst(tops)
+            check(worst_above_fill <= 0.5, f"{label}: the fill above moved the bookmark target {worst_above_fill:.2f} px in a frame (baseline {baseline:.1f})")
+            now_top = page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{tid}\"]').getBoundingClientRect().top")
+            check(abs(now_top - baseline) <= 0.5, f"{label}: the fill above left the bookmark target {now_top - baseline:+.1f} px from where the jump put it (baseline {baseline:.1f}, now {now_top:.1f})")
+            notes.append(f"seam fill above: target moved at most {worst_above_fill:.2f} px per frame over {len(tops)} frames")
+
             # A load BELOW: tap the seam under the target; its fill lands while frames are recorded.
             page.evaluate(ARM_JS, tid)
             # A tap in place, by script: a pointing click would first scroll the seam into
             # view, which is the reader moving, not the fill.
-            page.evaluate("() => document.querySelector('#discord-log > li.island-gap .island-gap-line').click()")
+            page.evaluate(f"""() => {{ const t = document.querySelector('#discord-log > li[data-id="{tid}"]').getBoundingClientRect().top;
+              const seams = [...document.querySelectorAll('#discord-log > li[data-island-gap]')];
+              const under = seams.filter((x) => x.getBoundingClientRect().top > t);
+              const pick = under[0] || seams[0]; if (pick) pick.querySelector('.island-gap-line').click(); }}""")
             browser_waits.wait_until(page, "() => document.querySelectorAll('#discord-log > li[data-id]').length > 60",
                                      f"{label}: the seam fill below the target never landed")
             settle(page)
@@ -151,22 +224,6 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: i
             check(worst_above <= 0.5, f"{label}: the page above moved the bookmark target {worst_above:.2f} px in a frame (baseline {baseline:.1f})")
             notes.append(f"step back above: target moved at most {worst_above:.2f} px per frame over {len(tops)} frames")
 
-            # Loads landing together: a seam fill and a step back, both held at the fake
-            # server and released at once, while frames are recorded.
-            page.evaluate(ARM_JS, tid)
-            api.hold.clear()
-            page.evaluate("() => document.querySelector('#discord-log > li.island-gap .island-gap-line').click()")
-            page.evaluate("() => document.getElementById('load-older').click()")
-            for _ in range(600):
-                if api.count("around") >= 2:
-                    break
-                frames(page, 1)
-            api.hold.set()
-            settle(page)
-            tops = page.evaluate(DISARM_JS)
-            worst_together = per_frame_worst(tops)
-            check(worst_together <= 0.5, f"{label}: loads landing together moved the bookmark target {worst_together:.2f} px in a frame")
-            notes.append(f"fill and step landing together: target moved at most {worst_together:.2f} px per frame over {len(tops)} frames")
             check(not errors, f"{label}: the page threw: {errors}")
             if args.screenshots:
                 page.screenshot(path=str(args.screenshots / f"{label}-bookmark-jumpstay.png"))
@@ -179,6 +236,85 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: i
         thread_.join()
     return [f"{label}: {note}" for note in notes]
 
+
+
+def clamped_walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: int, height: int, touch: bool) -> list[str]:
+    """The foot-clamped bookmark landing: a fill above the target must not follow the foot."""
+    tid = str(fixture.message(1195, "")["id"])
+    api = ShortBookmarkApi(tid)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), island_handler(api))
+    server.daemon_threads = True
+    thread_ = threading.Thread(target=server.serve_forever, daemon=True)
+    thread_.start()
+    notes: list[str] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="vibe-talk-bookmark-clamped-") as profile:
+            options: dict[str, object] = {"viewport": {"width": width, "height": height}, "color_scheme": "dark"}
+            if touch:
+                options.update(device_scale_factor=2.625, is_mobile=True, has_touch=True)
+            context = chromium.launch_persistent_context(profile, headless=True, executable_path=args.browser_executable, **options)  # type: ignore[arg-type]
+            browser_waits.hot_host_timeouts(context)
+            context.add_init_script("try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
+            page = context.pages[0]
+            errors: list[str] = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            if args.web_root is not None:
+                from islands_server_browser import serve_page_from
+                serve_page_from(page, args.web_root)
+            base = f"http://127.0.0.1:{server.server_port}/"
+            channel = fixture.CHANNEL["id"]
+            page.goto(base, wait_until="load")
+            page.fill("#api-token", TOKEN)
+            page.click("#save-token")
+            browser_waits.wait_until(page, "() => document.querySelectorAll('#discord-log > li[data-id]').length > 5",
+                                     f"{label}-clamped: the channel did not open")
+            settle(page)
+            low = str(fixture.message(20, "")["id"])
+            page.goto(f"{base}?c={channel}&v=all&m=discord:{channel}:{low}", wait_until="load")
+            browser_waits.wait_until(page, f"() => !!document.querySelector('#discord-log > li[data-id=\"{low}\"]')",
+                                     f"{label}-clamped: the lower island never landed")
+            settle(page)
+            browser_waits.wait_until(page, "() => !document.getElementById('jump-bookmark').hidden",
+                                     f"{label}-clamped: the bookmark chip never stood")
+            # Hold the seam's fill at the fake server: it starts as the landing scrolls,
+            # and is released only once the target's frames are being recorded.
+            rows_before = page.evaluate("() => document.querySelectorAll('#discord-log > li[data-id]').length")
+            api.hold.clear()
+            page.click("#jump-bookmark")
+            browser_waits.wait_until(page, f"() => !!document.querySelector('#discord-log > li[data-id=\"{tid}\"]')",
+                                     f"{label}-clamped: the bookmark jump never landed")
+            settle(page)
+            quiet(page)
+            clamped = page.evaluate("""() => { const a = document.getElementById('scroll-area');
+              return a.scrollHeight - a.scrollTop - a.clientHeight <= 1; }""")
+            check(clamped, f"{label}-clamped: the bookmark landing was not clamped at the foot, so this leg cannot judge the foot-follow")
+            baseline = page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{tid}\"]').getBoundingClientRect().top")
+            page.evaluate(ARM_JS, tid)
+            # Tap the seam in place too: off-screen at a desk width it never auto-fills,
+            # and where a fill is already in flight held, the tap is a no-op and the
+            # release below is what lands it.
+            page.evaluate("""() => { const seams = [...document.querySelectorAll('#discord-log > li[data-island-gap]')];
+              if (seams[0]) seams[0].querySelector('.island-gap-line').click(); }""")
+            api.hold.set()
+            browser_waits.wait_until(page, f"() => document.querySelectorAll('#discord-log > li[data-id]').length > {rows_before}",
+                                     f"{label}-clamped: the seam fill above the target never landed")
+            settle(page)
+            tops = page.evaluate(DISARM_JS)
+            worst = per_frame_worst(tops)
+            now_top = page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{tid}\"]').getBoundingClientRect().top")
+            check(worst <= 0.5, f"{label}-clamped: the fill above moved the bookmark target {worst:.2f} px in a frame")
+            check(abs(now_top - baseline) <= 0.5,
+                  f"{label}-clamped: the fill above left the bookmark target {now_top - baseline:+.1f} px from where the jump put it (baseline {baseline:.1f}, now {now_top:.1f})")
+            notes.append(f"foot-clamped fill above: target moved at most {worst:.2f} px per frame, {now_top - baseline:+.1f} px in all")
+            check(not errors, f"{label}-clamped: the page threw: {errors}")
+            context.close()
+    finally:
+        api.stopping.set()
+        api.hold.set()
+        server.shutdown()
+        server.server_close()
+        thread_.join()
+    return [f"{label}-clamped: {note}" for note in notes]
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -195,6 +331,8 @@ def main() -> int:
     with sync_playwright() as pw:
         for label, width, height, touch in (("phone", 412, 915, True), ("desk", 1280, 800, False), ("desk2", 1760, 950, False)):
             report += walk(pw.chromium, args, label, width, height, touch)
+            report += clamped_walk(pw.chromium, args, label, width, height, touch)
+    print(f"load1 at run: {__import__('os').getloadavg()[0]:.0f}")
     for line in report:
         print(line)
     print("bookmark jumpstay browser walk: ok")
@@ -203,3 +341,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+

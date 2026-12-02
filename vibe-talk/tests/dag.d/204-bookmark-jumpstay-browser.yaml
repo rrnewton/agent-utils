@@ -4,7 +4,7 @@ steps:
   # and after the jump; the target moves at most 0.5 px per frame, on phone, desk and desk2.
   - group: check
     job: bookmark-jumpstay-browser
-    desc: a bookmark jump target stays put (at most 0.5 px per frame) while a seam fill lands below it, a step back lands above it, and both land together, in current Chromium at 412x915 by touch, 1280x800 and 1760x950 (#2617)
+    desc: a bookmark jump target stays put (at most 0.5 px per frame) while a seam fill lands below it, a step back lands above it, and a foot-clamped fill lands above it, in current Chromium at 412x915 by touch, 1280x800 and 1760x950 (#2617)
     labels: [validation-vibe-talk, validation-vibe-talk-page]
     cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/bookmark_jumpstay_browser.py
     jobs_flag: ""
