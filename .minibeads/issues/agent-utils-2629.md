@@ -31,3 +31,5 @@ Contract (Step 0 approved): every `agentctl chat reply N` post carries Slack mes
 Prior work: #204 reply-arrow (closed), #465 replication-c6-op-key-marker (closed), #658 chat-bridge-permalinks (open), #1705 chat-permalink-qualified-ids (open), #2035 agent-teams-service-reply-to (open; different name, no collision). Deferred header idea filed as #2631 chat-reply-slack-header.
 
 [watermelon-full-preview] 2026-11-30: during #2629 validation, `chat_service::tests::the_owner_loop_queues_a_headless_coordinators_requests_without_herdr` failed once in a full `cargo test -p agentctl --lib` run (3157 passed) and passed solo in 0.58s; untouched by this change (same family as #2563). Recorded here so a later red on it is not read as a #2629 regression.
+
+[watermelon-full-preview] 2026-12-02: landed on main as 58d8f43b0 (gated tree from 9cd5cf62f, owner-priority gate PASS, 280 steps). The relay half goes live after the bridge refresh; the vibe-talk half goes live after the next vibe-talk deploy, which waits for the owner cert. Status stays open until the liaison verifies it live.
