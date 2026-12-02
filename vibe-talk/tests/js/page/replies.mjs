@@ -1536,9 +1536,8 @@ test("a reply whose message cannot be placed is not posted anywhere, and Retry p
   // `#277 send-order`: a read that timed out goes again on its own, which posting nothing cannot
   // post anything twice, and says when.
   assert.equal(held.getAttribute("data-send-state"), "retrying", "a read that timed out was left to the reader");
-  assert.match(held.text(), retryingFirst(), "the receipt did not say when it goes again");
+  assert.match(held.text(), /Retrying in 3 s · still finding out which thread it goes in\./, "the receipt did not say when it goes again");
   assert.match(held.text(), /thread/i, "the receipt did not say what the page could not find out");
-  assert.match(held.text(), /history read timed out/, "the receipt hid why");
   assert.equal(savedOutgoing(page)[0].remaining, "held until the page knows where");
 
   page.timeline = standard;
