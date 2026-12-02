@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import shlex
 from collections.abc import Sequence
 from typing import cast
 from pathlib import Path
@@ -453,12 +454,13 @@ def test_remove_sequence_cleans_and_stops() -> None:
     assert ("systemctl", "--user", "stop", unit) in calls
     assert ("systemctl", "--user", "disable", "--no-reload", unit) in calls
     assert ("systemctl", "--user", "is-active", unit) in calls
-    # No implicit-reload verb runs without --no-reload (#2694).
+    # No implicit-reload verb runs without --no-reload (#2694),
+    # wherever systemctl sits in the argv (e.g. behind sudo -n).
     reload_verbs = {"enable", "disable", "link", "mask", "preset", "revert"}
     for call in calls:
-        if call[:2] == ("systemctl", "--user") and len(call) > 2:
-            assert call[2] != "daemon-reload"
-            if call[2] in reload_verbs:
+        if "systemctl" in call:
+            assert "daemon-reload" not in call, call
+            if reload_verbs.intersection(call):
                 assert "--no-reload" in call, call
     assert unit.startswith("edenfs@") and unit.endswith(".service")
     assert all(
@@ -491,9 +493,11 @@ def test_remove_sequence_disable_failure_names_no_reload_argv() -> None:
     problems = eden.remove_sequence(
         _guarded(runner), "/slot/.eden-state", "/slot/checkout", (), (), 0
     )
+    # The hint is shell-quoted (shlex.join): the unit name carries a
+    # literal \x2d escape that an unquoted paste would mangle (#2694).
     assert problems == (
         f"cannot disable the slot's daemon unit {unit}: "
-        f"boom; run 'systemctl --user disable --no-reload {unit}'",
+        f"boom; run {shlex.join(['systemctl', '--user', 'disable', '--no-reload', unit])}",
     )
 
 

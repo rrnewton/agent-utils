@@ -15,6 +15,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import time
@@ -1158,13 +1159,13 @@ def remove_sequence(
         if rc != 0 and "not loaded" not in stderr:
             return (
                 f"cannot {verb} the slot's daemon unit {unit}: "
-                f"{stderr.strip()}; run '{' '.join(argv)}'",
+                f"{stderr.strip()}; run {shlex.join(argv)}",
             )
     rc, stdout, _err = runner(["systemctl", "--user", "is-active", unit])
     if stdout.strip() == "active":
         return (
             f"daemon unit {unit} is still active after stop; "
-            f"run 'systemctl --user stop {unit}'",
+            f"run {shlex.join(['systemctl', '--user', 'stop', unit])}",
         )
     rc, stdout, stderr = runner(["eden", "--config-dir", config_dir, "list"])
     if rc != 0:
