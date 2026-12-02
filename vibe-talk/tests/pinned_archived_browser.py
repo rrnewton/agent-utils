@@ -33,7 +33,7 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, cast
 
 import offline_cache_browser as fixture
 from offline_cache_browser import TOKEN, FakeApi, Json, check, handler_for, message
@@ -148,23 +148,23 @@ class Walk:
             self.page.wait_for_timeout(25)
         self.check(bool(self.page.evaluate(script)), why)
 
-    def rows(self, list_id: str = "discord-log") -> dict[str, dict]:
-        return {row["id"]: row for row in self.page.evaluate(ROW_JS, list_id)}
+    def rows(self, list_id: str = "discord-log") -> dict[str, Json]:
+        return {cast(str, row["id"]): row for row in cast(list[Json], self.page.evaluate(ROW_JS, list_id))}
 
-    def depth(self, row: dict, want_opacity: float, want_grey: bool, why: str) -> None:
+    def depth(self, row: Json, want_opacity: float, want_grey: bool, why: str) -> None:
         """A plain row: its own opacity and grey, as its state says."""
-        self.check(abs(row["opacity"] - want_opacity) < 0.01,
+        self.check(abs(cast(float, row["opacity"]) - want_opacity) < 0.01,
                    f"{why}: opacity is {row['opacity']}, not {want_opacity}")
         self.check((row["filter"] == "grayscale(1)") == want_grey,
                    f"{why}: filter is {row['filter']}")
 
-    def veiled(self, row: dict, want_alpha: float, why: str) -> None:
+    def veiled(self, row: Json, want_alpha: float, why: str) -> None:
         """A box-drawn row: a veil of (1 - depth) over it, gold edge inside."""
-        alpha = veil_alpha(row["afterBackground"])
+        alpha = veil_alpha(cast(str, row["afterBackground"]))
         self.check(alpha is not None and abs(alpha - want_alpha) < 0.03,
                    f"{why}: veil is {row['afterBackground']}, not alpha {want_alpha}")
-        self.check(row["afterBorderRight"].startswith("4px")
-                   and "rgba(0, 0, 0, 0)" not in row["afterBorderRight"],
+        self.check(cast(str, row["afterBorderRight"]).startswith("4px")
+                   and "rgba(0, 0, 0, 0)" not in cast(str, row["afterBorderRight"]),
                    f"{why}: the gold edge is not the veil's right border: {row['afterBorderRight']}")
         want_filter = "grayscale(1)" if want_alpha > 0 else "none"
         self.check(row["bodyFilter"] == want_filter,
@@ -190,7 +190,7 @@ def walk_through(walk: Walk) -> None:
     walk.veiled(rows["205"], 0.32, "reply pinned archived")
     walk.veiled(rows["206"], 0.0, "reply pinned unarchived")
     # The thread root carries its thread strip in this flat list, over its veil.
-    walk.check(rows["207"]["strip"], f"the thread root carries no strip: {rows['207']}")
+    walk.check(cast(bool, rows["207"]["strip"]), f"the thread root carries no strip: {rows['207']}")
     walk.veiled(rows["207"], 0.32, "thread-strip pinned archived")
     # Then the four plain states, at their depths.
     walk.depth(rows["201"], 0.68, True, "pinned archived")
@@ -248,7 +248,7 @@ def walk_through(walk: Walk) -> None:
     page.keyboard.press("Control+2")
     page.wait_for_timeout(800)
     rows = walk.rows()
-    walk.check(rows.get("207", {}).get("strip", False),
+    walk.check(cast(bool, rows.get("207", {}).get("strip", False)),
                f"the thread root carries no strip in All: {rows.get('207')}")
     walk.veiled(rows["207"], 0.32, "thread-strip pinned archived in All")
     walk.shot("5-all")
@@ -266,7 +266,8 @@ def main() -> None:
         from playwright.sync_api import sync_playwright
     except ImportError:
         raise SystemExit("playwright is not installed: python3 -m playwright install chromium")
-    sizes = (("desk-dark", 1280, 800, False, "dark"), ("phone-light", 412, 915, True, "light"))
+    sizes: tuple[tuple[str, int, int, bool, Literal["dark", "light"]], ...] = (
+        ("desk-dark", 1280, 800, False, "dark"), ("phone-light", 412, 915, True, "light"))
     with sync_playwright() as playwright:
         for label, width, height, touch, theme in sizes:
             api = PinnedArchivedApi()
