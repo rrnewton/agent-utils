@@ -4027,6 +4027,9 @@ fn capture_direct<A: ManagedApi + ?Sized>(
     for refusal in &capture.refused {
         report.note(refusal);
     }
+    if !capture.late_written.is_empty() {
+        log_late_deliveries(&[(key.clone(), capture.late_written.clone())]);
+    }
     if !capture.ordinals.is_empty() {
         report.captured.push((key.clone(), capture.ordinals));
         let transcript = [(key.clone(), capture.transcript_ordinals)];
@@ -7878,6 +7881,27 @@ const HEADLESS_REMINDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// comes from the transcript source. Captured replies are then sent by `process_keys`, as in
 /// the pane loop. The poll that capture performs also refreshes where replies are read from,
 /// so the next prompt's reply mode follows the log's presence.
+/// Log each late block a capture delivered (#2205 liaison condition d), so a
+/// deploy report can state how many went out and to which threads.
+fn log_late_deliveries(late_blocks: &[(String, Vec<u64>)]) {
+    for (key, written) in late_blocks {
+        for at in written {
+            service_log(format_args!(
+                "agentctl: LATE BLOCK DELIVERED: a reply block written at {} for request {}                  was delivered at first capture after this process began (#2205)",
+                chat_runtime::utc_timestamp(*at),
+                key.get(..12).unwrap_or(key)
+            ));
+        }
+    }
+    let total: usize = late_blocks.iter().map(|(_, times)| times.len()).sum();
+    if total > 0 {
+        service_log(format_args!(
+            "agentctl: LATE BLOCKS DELIVERED: {total} late block(s) across {} thread(s) this pass (#2205)",
+            late_blocks.len()
+        ));
+    }
+}
+
 fn capture_headless_replies<A: ManagedApi + ?Sized>(
     state: &BridgeState,
     manager: &ManagedAgents<'_, A>,
@@ -7894,6 +7918,7 @@ fn capture_headless_replies<A: ManagedApi + ?Sized>(
     if capture.replies.is_empty() {
         return Ok(());
     }
+    log_late_deliveries(&capture.late_blocks);
     let keys: Vec<String> = capture.replies.iter().map(|(key, _)| key.clone()).collect();
     log_captured(
         control,
@@ -18011,6 +18036,76 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             .expect("second stored")
             .contains("third text"));
         assert_eq!(roots.posts.len(), 1, "one warning: {:?}", roots.posts);
+        fs::remove_dir_all(root).ok();
+    }
+
+    // #2205: two blocks under the SAME id at the SAME time in one message (the
+    // pattern the prompt asks for) are told apart by body: both are posted.
+    #[test]
+    fn two_blocks_under_one_id_at_one_time_are_both_posted() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        let at = Some(candidate.delivered_at_millis);
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let state = state
+            .with_transcript_replies(Box::new(HeldBlocks(vec![
+                chat_runtime::TranscriptBlock {
+                    identifier: "001".into(),
+                    body: "second A".into(),
+                    at_millis: at,
+                },
+                chat_runtime::TranscriptBlock {
+                    identifier: "001".into(),
+                    body: "second B".into(),
+                    at_millis: at,
+                },
+            ])))
+            .with_reply_source(source);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(Duration::ZERO, 0);
+        let mut roots = RecordingRoots::default();
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(
+            state.inspect_request(&key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .len(),
+            2
+        );
+        assert!(state
+            .reply_body(&key, 1)
+            .expect("first stored")
+            .contains("second A"));
+        assert!(state
+            .reply_body(&key, 2)
+            .expect("second stored")
+            .contains("second B"));
+        assert!(roots.posts.is_empty(), "no warning: {:?}", roots.posts);
         fs::remove_dir_all(root).ok();
     }
 

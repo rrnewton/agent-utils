@@ -229,11 +229,23 @@ pub(crate) fn find_never_printed(
             }) {
                 return None;
             }
+            // The FIRST turn end at or after delivery is the boundary, and it
+            // must itself not predate this watch: picking the first end after a
+            // restart instead would flood every old unanswered request at the
+            // first turn end after it. The end must also come after the first
+            // tool call after delivery, so a request typed while the previous
+            // turn was ending is judged by its own turn, not that turn's end.
+            let first_tool = tool_times
+                .iter()
+                .copied()
+                .filter(|at| *at >= delivered)
+                .min()?;
             let boundary = end_times
                 .iter()
                 .copied()
-                .filter(|at| *at >= delivered && *at >= began_at_millis)
-                .min()?;
+                .filter(|at| *at >= delivered && *at > first_tool)
+                .min()
+                .filter(|at| *at >= began_at_millis)?;
             (now_millis.saturating_sub(boundary) >= grace).then(|| Miss {
                 key: candidate.key.clone(),
                 reply_id: candidate.reply_id.clone(),
@@ -275,10 +287,13 @@ pub(crate) struct ReplySourceWatch {
     held_notice: Option<Notice>,
     /// The reply runaways the owner has been told of, by thread and mark time (#2420 D1).
     runaways_told: BTreeSet<String>,
-    /// When this watch first stepped: a printed-but-unsent block already past the
-    /// grace at that moment is not judged, so a first deploy never posts or alarms
-    /// on old sequential-ID blocks still in the reader's window (#2205; pre-watch
-    /// captures are #781's stale hold, not this watch's).
+    /// When this watch first stepped, on the BRIDGE HOST's clock: a block or turn
+    /// end already past the grace at that moment is not judged, so a first deploy
+    /// never posts or alarms on old sequential-ID blocks still in the reader's
+    /// window (#2205; pre-watch captures are #781's stale hold, not this watch's).
+    /// Transcript times can come from another clock (an agentcloud session's
+    /// history), so a skewed transcript only shifts these warnings; capture
+    /// itself never consults `began`.
     began_at_millis: Option<u64>,
 }
 
@@ -937,15 +952,29 @@ mod tests {
             }]
         );
         // A turn that ended before this watch began (boundary 12 < began 13) is
-        // never judged: a restart floods nobody with old unanswered requests.
+        // never judged: a restart floods nobody with old unanswered requests,
+        // even when a later turn end (25) exists after the restart.
         assert!(find_never_printed(
             &candidates,
             &[],
             &[11 * minute],
-            &[12 * minute],
-            15 * minute,
+            &[12 * minute, 25 * minute],
+            30 * minute,
             CAPTURE_MISS_GRACE,
             13 * minute
+        )
+        .is_empty());
+        // An end before the first tool call after delivery (the previous turn
+        // ending as this request was typed, its own turn still running) is not
+        // this request's boundary.
+        assert!(find_never_printed(
+            &candidates,
+            &[],
+            &[11 * minute],
+            &[10 * minute + 30_000],
+            15 * minute,
+            CAPTURE_MISS_GRACE,
+            0
         )
         .is_empty());
     }

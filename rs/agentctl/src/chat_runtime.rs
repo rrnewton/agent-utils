@@ -6013,6 +6013,9 @@ pub struct ReplyCapture {
     /// The ordinals among `ordinals` whose text came from the coordinator's transcript rather
     /// than its screen (#710 chat-transcript-extraction).
     pub transcript_ordinals: Vec<u32>,
+    /// When the late blocks among `ordinals` were written (before this process
+    /// began, #2205): the service logs and counts each late delivery.
+    pub late_written: Vec<u64>,
 }
 
 /// A complete reply block read from the coordinator's own transcript, the file its harness
@@ -6132,6 +6135,9 @@ pub struct SnapshotCapture {
     /// Request key and the ordinals among `replies` whose text came from the coordinator's
     /// transcript rather than its screen.
     pub transcript_replies: Vec<(String, Vec<u32>)>,
+    /// Request key and when its late blocks were written (#2205): the service
+    /// logs and counts each late delivery at first deploy.
+    pub late_blocks: Vec<(String, Vec<u64>)>,
 }
 
 /// One exact active fencing route used to arm a line-local terminal subscription.
@@ -6704,6 +6710,11 @@ pub struct BridgeState {
     /// A reply sent this long or longer after it was captured carries a late tag (#2420 D3);
     /// `None` never tags. Replaces holding stale replies back at start (#781).
     late_reply_after: Option<Duration>,
+    /// When this process opened the state, host clock: transcript blocks written
+    /// before it are LATE at first deploy (#2205 liaison conditions: delivered
+    /// exactly once, only for retained open unanswered requests, and counted).
+    /// Process-local, like the other reply-capture marks.
+    began_at_millis: u64,
     #[cfg(test)]
     admission_fault_after: Arc<std::sync::Mutex<Option<usize>>>,
     #[cfg(test)]
@@ -6851,6 +6862,7 @@ impl BridgeState {
             latency_headless: false,
             turn_marks: None,
             late_reply_after: Some(held_replies::DEFAULT_HOLD_REPLIES_OLDER_THAN),
+            began_at_millis: unix_millis(),
             #[cfg(test)]
             admission_fault_after: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -6971,6 +6983,7 @@ impl BridgeState {
             latency_headless: false,
             turn_marks: None,
             late_reply_after: Some(held_replies::DEFAULT_HOLD_REPLIES_OLDER_THAN),
+            began_at_millis: unix_millis(),
             #[cfg(test)]
             admission_fault_after: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -7101,6 +7114,13 @@ impl BridgeState {
         marks: crate::chat_transcript::SharedTurnMarks,
     ) -> Self {
         self.turn_marks = Some(marks);
+        self
+    }
+
+    /// Pretend this process opened the state at `millis` (tests: late blocks).
+    #[cfg(test)]
+    pub(crate) fn with_began_at_millis(mut self, millis: u64) -> Self {
+        self.began_at_millis = millis;
         self
     }
 
@@ -12573,6 +12593,7 @@ and the replies captured for them. The provider's own thread is the complete rec
                 inline_overflowed: false,
                 route_entries: Vec::new(),
                 transcript_replies: Vec::new(),
+                late_blocks: Vec::new(),
             });
         }
         // The transcript is read before the state lock is taken, so its reads never hold it.
@@ -12684,6 +12705,7 @@ and the replies captured for them. The provider's own thread is the complete rec
                 aliases: &aliases,
                 settled: &settled,
                 started: &started,
+                began_at_millis: self.began_at_millis,
             },
         );
         let mut burn_seen = scan.unknown_aliases.clone();
@@ -12721,6 +12743,7 @@ and the replies captured for them. The provider's own thread is the complete rec
         };
         let mut covered = Vec::new();
         let mut transcript_replies = Vec::new();
+        let mut late_blocks = Vec::new();
         for (nonce, found) in scan.by_nonce {
             let Some(key) = nonce_to_key.get(&nonce) else {
                 // Closed retained requests stay recognized so a stale terminal marker is a no-op.
@@ -12752,6 +12775,9 @@ and the replies captured for them. The provider's own thread is the complete rec
             }
             if !capture.transcript_ordinals.is_empty() {
                 transcript_replies.push((key.clone(), capture.transcript_ordinals.clone()));
+            }
+            if !capture.late_written.is_empty() {
+                late_blocks.push((key.clone(), capture.late_written.clone()));
             }
             if let Some(last) = capture.ordinals.last() {
                 next_by_nonce.insert(nonce, last.saturating_add(1));
@@ -12820,6 +12846,7 @@ and the replies captured for them. The provider's own thread is the complete rec
             inline_overflowed: scan.inline_overflowed,
             route_entries,
             transcript_replies,
+            late_blocks,
         })
     }
 
@@ -15188,6 +15215,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 aliases: &all_aliases,
                 settled: &settled,
                 started: &started,
+                began_at_millis: self.began_at_millis,
             },
         );
         let found = scan
@@ -15296,6 +15324,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         let mut captured = Vec::new();
         let mut unwritten: Vec<(PathBuf, ReplyRecord)> = Vec::new();
         let mut transcript_ordinals = Vec::new();
+        let mut late_written = Vec::new();
         let mut checkpoint = self.read_checkpoint()?;
         // The texts this request stored before this capture, read only when a block that only
         // the transcript holds is about to be stored.
@@ -15490,6 +15519,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 checkpoint.reply_bytes = next_state_bytes;
                 if from_transcript {
                     transcript_ordinals.push(expected);
+                    if let Some(written) = transcript.late.get(body) {
+                        late_written.push(*written);
+                    }
                 }
                 if parts.len() > 1 {
                     known.insert(ReplyIdentity::of(part));
@@ -15541,6 +15573,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             unknown_ids,
             refused,
             transcript_ordinals,
+            late_written,
         })
     }
 
@@ -20879,7 +20912,7 @@ impl KnownReplies {
 /// evicted from the reader's window still names its request. Requests without an
 /// assigned short ID have no continuation numbers.
 fn started_runs(
-    records: impl Iterator<Item = (String, u64)>,
+    records: impl Iterator<Item = (String, u32)>,
     aliases: &BTreeMap<String, String>,
 ) -> BTreeMap<String, u64> {
     let assigned_by_nonce: BTreeMap<&str, u64> = aliases
@@ -20893,8 +20926,13 @@ fn started_runs(
             if next_reply_ordinal <= 1 {
                 return None;
             }
-            let assigned = assigned_by_nonce.get(nonce.as_str())?;
-            Some((nonce, assigned + (next_reply_ordinal - 1)))
+            // A request with no assigned short ID is still marked started (its
+            // ceiling is meaningless): the late-block rule reads presence as
+            // "a reply is already stored".
+            let ceiling = assigned_by_nonce
+                .get(nonce.as_str())
+                .map_or(0, |assigned| assigned + u64::from(next_reply_ordinal - 1));
+            Some((nonce, ceiling))
         })
         .collect()
 }
@@ -20922,16 +20960,22 @@ fn transcript_block_nonces<'a>(
     started: &BTreeMap<String, u64>,
 ) -> Vec<Option<&'a str>> {
     let mut running: BTreeSet<&str> = started.keys().map(String::as_str).collect();
-    let mut next_number: BTreeMap<&str, u64> = started
-        .iter()
-        .map(|(nonce, next)| (nonce.as_str(), *next))
-        .collect();
-    // The seed ceiling of each started run: stored records count reply PARTS as
-    // well as replies (#2439), so the next real continuation may sit anywhere
-    // from the assigned number up to the seed, not only exactly at it (#2205).
+    // A started run's walk starts at its assigned number + 1; the seed is only
+    // the CAP: stored records count reply PARTS as well as replies (#2439), so
+    // the next real continuation may sit anywhere from assigned+1 up to the
+    // seed, not only exactly at it (#2205).
     let ceiling: BTreeMap<&str, u64> = started
         .iter()
         .map(|(nonce, next)| (nonce.as_str(), *next))
+        .collect();
+    let mut next_number: BTreeMap<&str, u64> = aliases
+        .iter()
+        .filter_map(|(identifier, nonce)| {
+            if !started.contains_key(nonce) {
+                return None;
+            }
+            parse_reply_alias(identifier).map(|assigned| (nonce.as_str(), assigned + 1))
+        })
         .collect();
     transcript
         .iter()
@@ -20991,7 +21035,9 @@ fn continuation_numbers(
         .iter()
         .zip(transcript)
         .filter_map(|(named, block)| {
-            named?;
+            if named.is_none() {
+                return None;
+            }
             if aliases.contains_key(&block.identifier) {
                 return None;
             }
@@ -21010,6 +21056,8 @@ struct TranscriptAttribution<'a> {
     aliases: &'a BTreeMap<String, String>,
     settled: &'a BTreeSet<[u8; 32]>,
     started: &'a BTreeMap<String, u64>,
+    /// When this process opened the state: blocks written before it are late.
+    began_at_millis: u64,
 }
 
 /// Weigh the coordinator's transcript against one capture's scan (#710
@@ -21053,6 +21101,12 @@ fn merge_transcript_blocks(
             let nonce = (*named)?;
             let (key, admitted) = attribution.open_since.get(nonce)?;
             let at = source.at_millis?;
+            // A late block (written before this process began) is delivered only
+            // for a retained open request with no reply stored yet (#2205
+            // liaison conditions); for an answered one it is left to the watch.
+            if at < attribution.began_at_millis && attribution.started.contains_key(nonce) {
+                return None;
+            }
             (at >= *admitted).then(|| {
                 let seen = attribution
                     .settled
@@ -21141,6 +21195,11 @@ fn merge_transcript_blocks(
         let text = merged.entry((*nonce).to_owned()).or_default();
         text.only.insert(source.body.clone());
         text.consumed.insert(source.body.clone());
+        if let Some(at) = source.at_millis {
+            if at < attribution.began_at_millis {
+                text.late.insert(source.body.clone(), at);
+            }
+        }
     }
     merged
 }
@@ -21164,6 +21223,9 @@ struct TranscriptText {
     only: BTreeSet<String>,
     /// Every transcript text this capture weighed for the request, settled once it is stored.
     consumed: BTreeSet<String>,
+    /// When each only-transcript text was written, when it predates this process
+    /// (a late block at first deploy, #2205): body to its transcript time.
+    late: BTreeMap<String, u64>,
     /// The blocks are a screen's and a transcript is followed, so a screen block the transcript
     /// does not pair is held back (#783 chat-reply-capture-miss): see [`SCREEN_FALLBACK_AFTER`].
     hold_screen: bool,
@@ -36627,6 +36689,63 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
     }
 
     #[test]
+    fn a_late_block_is_delivered_once_for_an_open_unanswered_request_and_never_for_an_answered_one()
+    {
+        // #2205 liaison conditions (a)+(b): a block written before this process
+        // began goes out exactly once for a retained open unanswered request,
+        // and not at all for an answered one, even across a restart.
+        let (state, key, nonce, root) = open_request("late-block");
+        let id = format!("{nonce}_1");
+        // Written after delivery (which with_transcript stamps now) but before
+        // this process began: a late block.
+        let at = Some(unix_millis() + 30_000);
+        let state = with_transcript(&state, vec![transcript_block(&id, "written earlier", at)]);
+        let began = unix_millis() + 60_000;
+        let state = state.with_began_at_millis(began);
+        let capture = state.capture_snapshot("").expect("capture");
+        assert_eq!(capture.replies, [(key.clone(), vec![1])], "{capture:?}");
+        assert_eq!(capture.late_blocks.len(), 1, "{capture:?}");
+        // Again in this process, and again after a restart: nothing more.
+        assert!(state
+            .capture_snapshot("")
+            .expect("again")
+            .replies
+            .is_empty());
+        let reopened = BridgeState::open(&root)
+            .expect("reopen")
+            .with_transcript_replies(Box::new(FixedTranscript {
+                blocks: vec![transcript_block(&id, "written earlier", at)],
+                ..FixedTranscript::default()
+            }))
+            .with_began_at_millis(began);
+        assert!(reopened
+            .capture_snapshot("")
+            .expect("after restart")
+            .replies
+            .is_empty());
+        assert_eq!(
+            reopened.read_reply(&key, 1).expect("reply").body,
+            "written earlier"
+        );
+        // Answered: a second, late, block for the same request is not delivered
+        // by capture; the capture-miss watch judges it instead.
+        let id2 = format!("{nonce}_2");
+        let reopened = BridgeState::open(&root)
+            .expect("reopen again")
+            .with_transcript_replies(Box::new(FixedTranscript {
+                blocks: vec![transcript_block(&id2, "late second", at)],
+                ..FixedTranscript::default()
+            }))
+            .with_began_at_millis(began);
+        assert!(reopened
+            .capture_snapshot("")
+            .expect("answered capture")
+            .replies
+            .is_empty());
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
     fn a_screen_block_the_transcript_does_not_render_keeps_its_screen_text() {
         let (state, key, nonce, root) = open_request("transcript-other-text");
         let id = format!("{nonce}_1");
@@ -39414,6 +39533,7 @@ bridge: nothing you write reaches the chat, so write no reply markers."
                 inline_overflowed: false,
                 route_entries: Vec::new(),
                 transcript_replies: Vec::new(),
+                late_blocks: Vec::new(),
             }
         );
         fs::remove_dir_all(root).expect("cleanup");
