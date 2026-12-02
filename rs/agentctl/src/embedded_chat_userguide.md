@@ -953,7 +953,13 @@ reports is refused), at the next scan that finds the record's locks free: the
 bridge never waits for them. A transcript found only by its content is read but never
 bound. At each scan the bridge also looks for capture misses: a request
 delivered and not answered whose reply block the transcript has held for 2
-minutes or more. Each is logged as `CAPTURE MISS`, posted to the channel once
+minutes or more; a printed block that was never stored, for an answered
+request too or under a number no request can be named for; and a request that
+was never printed at all, when its turn has ended with tool calls after its
+delivery and no reply block for it (a reply written only in thinking is never
+printed). A held block is posted from the transcript with a warning line;
+the rest are warned about, never held, dropped or delayed. Each is logged as
+`CAPTURE MISS`, posted to the channel once
 as a `[chat-bridge WARNING]`, and told once to the coordinator, as a reply
 reminder is typed (only while it is ready, never behind another prompt), with
 the `chat reply` command that sends the reply; a notice it was not given is

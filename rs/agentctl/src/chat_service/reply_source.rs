@@ -69,7 +69,13 @@ struct Notice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Miss {
     pub(crate) key: String,
+    /// The assigned reply ID of the request (its printed ID when no request can be
+    /// named for it): the ID posting and resending use, never a continuation number
+    /// another request may own (#2205).
     pub(crate) reply_id: String,
+    /// The ID its marker lines carry, as printed; equal to `reply_id` except for a
+    /// continuation block attributed to a request with a different assigned ID.
+    pub(crate) block_id: String,
     /// When the transcript recorded the block, in Unix milliseconds.
     pub(crate) block_at_millis: u64,
 }
@@ -96,20 +102,21 @@ pub(crate) fn find_misses(
             (now_millis.saturating_sub(block_at_millis) >= grace).then(|| Miss {
                 key: candidate.key.clone(),
                 reply_id: candidate.reply_id.clone(),
+                block_id: candidate.reply_id.clone(),
                 block_at_millis,
             })
         })
         .collect()
 }
 
-/// The `told` map's key for `miss`: its request key, or, for a block no request can be
-/// named for (#2205), its reply ID, so two such blocks are told separately.
+/// The `told` map's key for `miss`: one entry per printed block (request, assigned
+/// ID, printed ID and block time), never one per request (#2205): a second block for
+/// a request already told about is told, and posted, on its own.
 fn told_key(miss: &Miss) -> String {
-    if miss.key.is_empty() {
-        format!("unattributed:{}", miss.reply_id)
-    } else {
-        miss.key.clone()
-    }
+    format!(
+        "{}|{}|{}|{}",
+        miss.key, miss.reply_id, miss.block_id, miss.block_at_millis
+    )
 }
 
 /// Store a capture miss's transcript block as its request's reply, with a warning line, so the
@@ -120,8 +127,10 @@ fn post_missed_block(
     blocks: &[TranscriptBlock],
     now: u64,
 ) -> bool {
+    // The block is found by the ID it was printed under; it is posted under the
+    // request's assigned ID (`miss.reply_id`), which `submit_reply` recognizes.
     let Some(block) = blocks.iter().find(|block| {
-        block.identifier == miss.reply_id && block.at_millis == Some(miss.block_at_millis)
+        block.identifier == miss.block_id && block.at_millis == Some(miss.block_at_millis)
     }) else {
         return false;
     };
@@ -176,37 +185,57 @@ enum Kind {
 }
 
 /// The never-printed misses among `candidates` at `now_millis` (#2205): delivered and
-/// unanswered requests whose reply ID heads no transcript block recorded since delivery,
-/// while a tool call was recorded at or after delivery (the coordinator worked on, in a
-/// turn that moved past the request) and the delivery is at least `grace` old. A request
-/// with a block is `find_misses`' concern, not this one's; with no tool call recorded the
-/// coordinator may simply not have reached the request, so nothing is inferred.
+/// unanswered requests whose reply ID heads no transcript block recorded since
+/// delivery, whose turn has ENDED (a turn end at or after delivery, or a later prompt
+/// recorded more than `grace` after delivery) with tool calls at or after delivery
+/// in it, and whose turn end is at least `grace` old. The grace is a reply latency
+/// measured from the turn's end, not a capture lag from delivery: a request still
+/// being investigated in a running turn, however long, is never one. A request with
+/// a block is `find_misses`' concern; with no boundary recorded the coordinator may
+/// simply not have reached the request, so nothing is inferred.
 pub(crate) fn find_never_printed(
     candidates: &[ReminderCandidate],
     blocks: &[TranscriptBlock],
     tool_times: &[u64],
+    end_times: &[u64],
+    prompt_times: &[u64],
     now_millis: u64,
     grace: Duration,
 ) -> Vec<Miss> {
     let grace = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
     candidates
         .iter()
-        .filter(|candidate| {
-            now_millis.saturating_sub(candidate.delivered_at_millis) >= grace
-                && tool_times
-                    .iter()
-                    .any(|at| *at >= candidate.delivered_at_millis)
-                && !blocks.iter().any(|block| {
-                    block.identifier == candidate.reply_id
-                        && block
-                            .at_millis
-                            .is_some_and(|at| at >= candidate.delivered_at_millis)
-                })
-        })
-        .map(|candidate| Miss {
-            key: candidate.key.clone(),
-            reply_id: candidate.reply_id.clone(),
-            block_at_millis: candidate.delivered_at_millis,
+        .filter_map(|candidate| {
+            let delivered = candidate.delivered_at_millis;
+            if !tool_times.iter().any(|at| *at >= delivered) {
+                return None;
+            }
+            if blocks.iter().any(|block| {
+                block.identifier == candidate.reply_id
+                    && block.at_millis.is_some_and(|at| at >= delivered)
+            }) {
+                return None;
+            }
+            // The first turn boundary after delivery: a turn end, or a later prompt
+            // (which only starts once the previous turn ended) more than the grace
+            // after delivery, so the request's own prompt never counts.
+            let boundary = end_times
+                .iter()
+                .copied()
+                .filter(|at| *at >= delivered)
+                .chain(
+                    prompt_times
+                        .iter()
+                        .copied()
+                        .filter(|at| at.saturating_sub(delivered) > grace),
+                )
+                .min()?;
+            (now_millis.saturating_sub(boundary) >= grace).then(|| Miss {
+                key: candidate.key.clone(),
+                reply_id: candidate.reply_id.clone(),
+                block_id: candidate.reply_id.clone(),
+                block_at_millis: delivered,
+            })
         })
         .collect()
 }
@@ -241,6 +270,11 @@ pub(crate) struct ReplySourceWatch {
     held_notice: Option<Notice>,
     /// The reply runaways the owner has been told of, by thread and mark time (#2420 D1).
     runaways_told: BTreeSet<String>,
+    /// When this watch first stepped: a printed-but-unsent block already past the
+    /// grace at that moment is not judged, so a first deploy never posts or alarms
+    /// on old sequential-ID blocks still in the reader's window (#2205; pre-watch
+    /// captures are #781's stale hold, not this watch's).
+    began_at_millis: Option<u64>,
 }
 
 impl Default for ReplySourceWatch {
@@ -253,6 +287,7 @@ impl Default for ReplySourceWatch {
             held_told: BTreeSet::new(),
             held_notice: None,
             runaways_told: BTreeSet::new(),
+            began_at_millis: None,
         }
     }
 }
@@ -263,6 +298,16 @@ impl ReplySourceWatch {
     pub(super) fn with_grace(grace: Duration) -> Self {
         Self {
             grace,
+            ..Self::default()
+        }
+    }
+
+    /// This watch as if it began at `began_at_millis` (tests: no stale window).
+    #[cfg(test)]
+    pub(super) fn with_grace_and_began(grace: Duration, began_at_millis: u64) -> Self {
+        Self {
+            grace,
+            began_at_millis: Some(began_at_millis),
             ..Self::default()
         }
     }
@@ -282,6 +327,7 @@ impl ReplySourceWatch {
             return;
         };
         let now = chat_runtime::unix_millis();
+        let began = *self.began_at_millis.get_or_insert(now);
         if source.evidence == crate::chat_transcript::HEADLESS_NO_LOG_EVIDENCE
             || source.evidence == crate::chat_transcript::RESTING_EVIDENCE
         {
@@ -311,15 +357,20 @@ impl ReplySourceWatch {
         match state.printed_unsent_blocks(now, self.grace) {
             Ok(unsent) => {
                 for entry in unsent {
+                    // A block already past the grace when this watch began is never
+                    // judged here: a first deploy must not post or alarm on old
+                    // blocks in the reader's window (#2205).
+                    let grace_millis = u64::try_from(self.grace.as_millis()).unwrap_or(u64::MAX);
+                    if entry.block_at_millis.saturating_add(grace_millis) < began {
+                        continue;
+                    }
                     let miss = Miss {
                         key: entry.key,
                         reply_id: entry.reply_id,
+                        block_id: entry.block_id,
                         block_at_millis: entry.block_at_millis,
                     };
-                    if !misses
-                        .iter()
-                        .any(|held| held.key == miss.key && held.reply_id == miss.reply_id)
-                    {
+                    if !misses.iter().any(|held| told_key(held) == told_key(&miss)) {
                         misses.push(miss);
                     }
                 }
@@ -331,10 +382,13 @@ impl ReplySourceWatch {
         // Asked, worked on, never printed (#2205, second cause): no block exists to post
         // from the transcript, so the owner and the coordinator are only told, and nothing
         // is held, dropped or delayed (warn-and-deliver).
+        let (end_times, prompt_times) = state.transcript_boundary_times();
         let never_printed = find_never_printed(
             &candidates,
             &state.transcript_blocks(),
             &state.transcript_tool_times(),
+            &end_times,
+            &prompt_times,
             now,
             self.grace,
         );
@@ -351,7 +405,14 @@ impl ReplySourceWatch {
         for refusal in state.take_screen_refusals() {
             // A screen table is posted with its warning (#2420 C3), so its request is answered
             // by then: the notice goes out whether or not the request is still a candidate.
-            if self.told.contains_key(&refusal.key) {
+            // Told per block (#2205), so a later block for the same request is told too.
+            let refusal_miss = Miss {
+                key: refusal.key.clone(),
+                reply_id: refusal.identifier.clone(),
+                block_id: refusal.identifier.clone(),
+                block_at_millis: refusal.first_seen_millis,
+            };
+            if self.told.contains_key(&told_key(&refusal_miss)) {
                 continue;
             }
             service_log(format_args!(
@@ -371,13 +432,9 @@ impl ReplySourceWatch {
                 refusal.identifier
             ));
             self.told.insert(
-                refusal.key.clone(),
+                told_key(&refusal_miss),
                 Told {
-                    miss: Miss {
-                        key: refusal.key,
-                        reply_id: refusal.identifier,
-                        block_at_millis: refusal.first_seen_millis,
-                    },
+                    miss: refusal_miss,
                     kind: Kind::ScreenTable,
                     coordinator: false,
                     tried_at_millis: None,
@@ -693,7 +750,9 @@ impl ReplySourceWatch {
                     },
                     "reply_id": told.miss.reply_id,
                     "block_at_millis": told.miss.block_at_millis,
-                    "coordinator_told": told.coordinator,
+                    // An unattributed block has no coordinator notice (nobody to
+                    // prompt), whatever the in-memory skip flag says (#2205).
+                    "coordinator_told": told.coordinator && !told.miss.key.is_empty(),
                 })
             })
             .collect();
@@ -837,6 +896,7 @@ mod tests {
             [Miss {
                 key: "a".into(),
                 reply_id: "31".into(),
+                block_id: "31".into(),
                 block_at_millis: 12 * minute,
             }]
         );
@@ -846,47 +906,80 @@ mod tests {
     #[test]
     fn a_worked_on_request_with_no_block_printed_is_a_never_printed_miss() {
         let minute = 60_000;
-        let candidates = [
-            // Worked on (tool after delivery), past grace, no block: a miss.
-            candidate("a", "31", 10 * minute),
-            // No tool call at or after its (later) delivery: never reached, no inference.
-            candidate("b", "32", 12 * minute),
-            // A block exists since delivery: find_misses' concern, not this one's.
-            candidate("c", "33", 10 * minute),
-            // Within the grace: the coordinator may still print it.
-            candidate("d", "34", 14 * minute),
-        ];
-        let blocks = [block("33", Some(12 * minute))];
-        // Tools at 11 (after a/c delivery, before b's) and 5 (before every delivery here).
-        let tools = [5 * minute, 11 * minute];
+        // Delivered at 10, worked on at 11, turn ended at 12, judged at 15: the
+        // grace (2 min) is a reply latency from the turn's end, so it is a miss.
+        let candidates = [candidate("a", "31", 10 * minute)];
         assert_eq!(
             find_never_printed(
                 &candidates,
-                &blocks,
-                &tools,
+                &[],
+                &[11 * minute],
+                &[12 * minute],
+                &[],
                 15 * minute,
                 CAPTURE_MISS_GRACE
             ),
             [Miss {
                 key: "a".into(),
                 reply_id: "31".into(),
+                block_id: "31".into(),
                 block_at_millis: 10 * minute,
             }]
         );
-        // No tool recorded at or after delivery: nothing is inferred.
+        // A later prompt (13, more than the grace after delivery) is a boundary too.
+        assert_eq!(
+            find_never_printed(
+                &candidates,
+                &[],
+                &[11 * minute],
+                &[],
+                &[13 * minute],
+                16 * minute,
+                CAPTURE_MISS_GRACE
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_busy_turn_that_has_not_ended_is_never_a_never_printed_miss() {
+        let minute = 60_000;
+        let candidates = [candidate("a", "31", 10 * minute)];
+        // Investigated with tools for an hour, turn still running: no boundary, no
+        // alarm however old the delivery is (the 2026-12-02 false-alarm shape).
         assert!(find_never_printed(
             &candidates,
-            &blocks,
+            &[],
+            &[11 * minute, 40 * minute, 70 * minute],
+            &[],
+            &[],
+            71 * minute,
+            CAPTURE_MISS_GRACE
+        )
+        .is_empty());
+        // Turn ended a minute ago: still within the reply latency, no alarm yet.
+        assert!(find_never_printed(
+            &candidates,
+            &[],
+            &[11 * minute],
+            &[70 * minute],
+            &[],
+            71 * minute,
+            CAPTURE_MISS_GRACE
+        )
+        .is_empty());
+        // No tool call at or after delivery: never reached, no inference.
+        assert!(find_never_printed(
+            &candidates,
+            &[],
             &[5 * minute],
+            &[12 * minute],
+            &[],
             15 * minute,
             CAPTURE_MISS_GRACE
         )
         .is_empty());
-        // No tools at all (no transcript followed): nothing is inferred.
-        assert!(
-            find_never_printed(&candidates, &blocks, &[], 15 * minute, CAPTURE_MISS_GRACE)
-                .is_empty()
-        );
     }
 
     #[test]
@@ -894,8 +987,18 @@ mod tests {
         let minute = 60_000;
         let candidates = [candidate("a", "31", 10 * minute)];
         let tools = [11 * minute];
+        let ends = [12 * minute];
         assert_eq!(
-            find_never_printed(&candidates, &[], &tools, 15 * minute, CAPTURE_MISS_GRACE).len(),
+            find_never_printed(
+                &candidates,
+                &[],
+                &tools,
+                &ends,
+                &[],
+                15 * minute,
+                CAPTURE_MISS_GRACE
+            )
+            .len(),
             1
         );
         // The block printed (even uncaptured): find_misses judges it, this watch does not.
@@ -904,6 +1007,8 @@ mod tests {
             &candidates,
             &blocks,
             &tools,
+            &ends,
+            &[],
             15 * minute,
             CAPTURE_MISS_GRACE
         )
@@ -911,7 +1016,16 @@ mod tests {
         // A block from before delivery (an earlier request's reused ID) does not clear it.
         let stale = [block("31", Some(5 * minute))];
         assert_eq!(
-            find_never_printed(&candidates, &stale, &tools, 15 * minute, CAPTURE_MISS_GRACE).len(),
+            find_never_printed(
+                &candidates,
+                &stale,
+                &tools,
+                &ends,
+                &[],
+                15 * minute,
+                CAPTURE_MISS_GRACE
+            )
+            .len(),
             1
         );
     }

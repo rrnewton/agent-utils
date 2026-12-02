@@ -738,8 +738,8 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
         .unwrap_or_default();
     if running && !misses.is_empty() {
         problems.degraded.push(format!(
-            "{} reply block(s) in {}'s transcript were never captured (reply ID {}); the owner \
-             and {} were warned",
+            "{} reply block(s) in {}'s transcript were never captured or never printed \
+             (reply ID {}); warnings were sent",
             misses.len(),
             configuration.agent_name,
             misses
@@ -747,8 +747,7 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
                 .take(MAX_LISTED)
                 .map(|miss| miss["reply_id"].as_str().unwrap_or("?"))
                 .collect::<Vec<_>>()
-                .join(", "),
-            configuration.agent_name
+                .join(", ")
         ));
     }
 
@@ -1730,7 +1729,9 @@ mod tests {
         );
         assert_eq!(health.verdict, "degraded", "{}", health.text);
         assert!(
-            health.text.contains("never captured (reply ID 31)"),
+            health
+                .text
+                .contains("never captured or never printed (reply ID 31)"),
             "{}",
             health.text
         );

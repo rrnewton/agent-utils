@@ -17864,6 +17864,148 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         fs::remove_dir_all(root).ok();
     }
 
+    // #2205 MUST 2+3: two continuation blocks of an answered request are each posted
+    // from the transcript under the request's ASSIGNED id (never the printed number,
+    // which another request may own), and telling about one never suppresses the other.
+    #[test]
+    fn two_continuation_blocks_of_an_answered_request_are_each_posted_under_its_assigned_id() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        state
+            .submit_reply(&key, "001", "first")
+            .expect("store first");
+        let at = Some(candidate.delivered_at_millis);
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let state = state
+            .with_transcript_replies(Box::new(HeldBlocks(vec![
+                chat_runtime::TranscriptBlock {
+                    identifier: "002".into(),
+                    body: "second text".into(),
+                    at_millis: at,
+                },
+                chat_runtime::TranscriptBlock {
+                    identifier: "003".into(),
+                    body: "third text".into(),
+                    at_millis: at,
+                },
+            ])))
+            .with_reply_source(source);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(Duration::ZERO, 0);
+        let mut roots = RecordingRoots::default();
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        // Both blocks posted (as replies 2 and 3), neither left to an owner warning.
+        assert_eq!(
+            state.inspect_request(&key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .len(),
+            3
+        );
+        assert!(state
+            .reply_body(&key, 2)
+            .expect("second")
+            .contains("second text"));
+        assert!(state
+            .reply_body(&key, 3)
+            .expect("third")
+            .contains("third text"));
+        assert!(
+            roots.posts.is_empty(),
+            "no owner warning: {:?}",
+            roots.posts
+        );
+        fs::remove_dir_all(root).ok();
+    }
+
+    // #2205 MUST 5 (step join): a delivered request whose turn ended with tool calls
+    // and no printed block warns the owner once and is recorded; a still-running
+    // turn (no boundary in the marks) warns nobody.
+    #[test]
+    fn a_never_printed_reply_warns_once_after_its_turn_ends_and_never_while_it_runs() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        let delivered = candidate.delivered_at_millis;
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let marks = crate::chat_transcript::SharedTurnMarks::default();
+        {
+            let mut held = marks.lock().unwrap();
+            held.following = true;
+            held.tools.push_back(delivered + 1_000);
+        }
+        let running = state
+            .clone()
+            .with_transcript_replies(Box::new(FollowedEmpty))
+            .with_reply_source(source.clone())
+            .with_turn_marks(marks.clone());
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch = reply_source::ReplySourceWatch::with_grace(Duration::ZERO);
+        let mut roots = RecordingRoots::default();
+        watch.step(&running, &manager, &stop, delivery, Some(&mut roots));
+        assert!(roots.posts.is_empty(), "running turn: {:?}", roots.posts);
+        // The turn ends; the next step warns once, and records the miss.
+        marks.lock().unwrap().ends.push_back(delivered + 2_000);
+        watch.step(&running, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
+        assert!(
+            roots.posts[0].1.contains("nothing was posted"),
+            "{}",
+            roots.posts[0].1
+        );
+        let record = running.reply_source_record().expect("recorded");
+        assert_eq!(record["capture_misses"][0]["kind"], "uncaptured");
+        assert_eq!(record["capture_misses"][0]["reply_id"], candidate.reply_id);
+        watch.step(&running, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "told once: {:?}", roots.posts);
+        fs::remove_dir_all(root).ok();
+    }
+
     /// #783 chat-reply-capture-miss, changed by #2420 C4: a reply block the coordinator's
     /// transcript holds while the bridge holds no reply to its request is posted from the
     /// transcript with a warning line (it used to wait for the coordinator to resend it, with an
@@ -18867,6 +19009,114 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(count(&keys[1]), 2);
     }
 
+    // #2205 MUST 1: the single-request capture (capture_direct's path) judges
+    // numbers against the full assignment: 002 belongs to the second request, so
+    // capturing the first request must not take the second's text as its
+    // continuation, and each request then holds only its own reply.
+    #[test]
+    fn a_single_request_capture_never_takes_another_requests_assigned_id() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let state = headless_worker_state_with_log(&fixture);
+        let manager = fixture.manager();
+        let keys = [
+            admitted_worker_message(&state, 1, "one"),
+            admitted_worker_message(&state, 2, "two"),
+        ];
+        for key in &keys {
+            state
+                .put_delivery_phase(key, chat_runtime::RequestPhase::Delivered, None)
+                .expect("deliver");
+        }
+        assert!(state
+            .prompt(&keys[0], "")
+            .expect("prompt one")
+            .contains("<CHAT_REPLY_001>"));
+        assert!(state
+            .prompt(&keys[1], "")
+            .expect("prompt two")
+            .contains("<CHAT_REPLY_002>"));
+        let events = crate::headless::events::directory(&manager.agent_directory("worker"));
+        let mut writer =
+            crate::headless::events::EventWriter::open(&events, "worker").expect("event log");
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_001>\nfor one\n</CHAT_REPLY_001>\n<CHAT_REPLY_002>\nfor two\n</CHAT_REPLY_002>"}),
+            )
+            .expect("append");
+        let gate = chat_runtime::PromptGate::default();
+        let first = state
+            .capture_replies_with_gate(&keys[0], "", &gate)
+            .expect("capture one");
+        assert_eq!(first.ordinals, vec![1], "{first:?}");
+        assert_eq!(state.reply_body(&keys[0], 1).expect("one body"), "for one");
+        assert!(state.reply_body(&keys[0], 2).is_err());
+        let second = state
+            .capture_replies_with_gate(&keys[1], "", &gate)
+            .expect("capture two");
+        assert_eq!(second.ordinals, vec![1], "{second:?}");
+        assert_eq!(state.reply_body(&keys[1], 1).expect("two body"), "for two");
+    }
+
+    // #2205 MUST 4: the assigned reply sent by `chat reply` leaves no transcript
+    // block, yet the run has started, so the next printed number still names its
+    // request and is captured.
+    #[test]
+    fn a_continuation_after_a_reply_sent_by_command_still_names_its_request() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let state = headless_worker_state_with_log(&fixture);
+        let manager = fixture.manager();
+        let key = admitted_worker_message(&state, 1, "one");
+        state
+            .put_delivery_phase(&key, chat_runtime::RequestPhase::Delivered, None)
+            .expect("deliver");
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        state
+            .submit_reply(&key, "001", "first by command")
+            .expect("store first");
+        let events = crate::headless::events::directory(&manager.agent_directory("worker"));
+        let mut writer =
+            crate::headless::events::EventWriter::open(&events, "worker").expect("event log");
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_002>\nsecond printed\n</CHAT_REPLY_002>"}),
+            )
+            .expect("append");
+        let mut routes = RouteCache::from_entries(state.reply_route_entries().expect("routes"));
+        let mut notes = NoteLog::default();
+        let mut transport = None;
+        let mut control = PassControl {
+            transport: &mut transport,
+            stop: None,
+        };
+        capture_headless_replies(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut notes,
+            &mut control,
+        )
+        .expect("capture");
+        assert_eq!(
+            state.inspect_request(&key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .len(),
+            2
+        );
+        assert_eq!(
+            state.reply_body(&key, 2).expect("second body"),
+            "second printed"
+        );
+    }
+
     // #2205 on a TUI target: its transcript is read the same way as a headless
     // event log, so sequential IDs there are captured; a screen-only sequential
     // block still matches no request and is reported, never guessed.
@@ -18948,20 +19198,25 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         state
             .submit_reply(&key, "001", "first")
             .expect("store first");
-        let _ = state.transcript_blocks();
-        let now = chat_runtime::unix_millis() + 3 * 60_000;
+        // Judge from the blocks' own recorded times, never the wall clock (rule 346).
+        let block_at = state
+            .transcript_blocks()
+            .iter()
+            .filter_map(|block| block.at_millis)
+            .max()
+            .expect("block times");
+        let now = block_at + 3 * 60_000;
         let unsent = state
             .printed_unsent_blocks(now, reply_source::CAPTURE_MISS_GRACE)
             .expect("printed unsent");
         assert_eq!(unsent.len(), 1, "{unsent:?}");
         assert_eq!(unsent[0].key, key);
-        assert_eq!(unsent[0].reply_id, "002");
+        // Posting/resending use the assigned ID; the printed ID is kept separately.
+        assert_eq!(unsent[0].reply_id, "001");
+        assert_eq!(unsent[0].block_id, "002");
         // Within the grace, and once stored, it is no miss.
         assert!(state
-            .printed_unsent_blocks(
-                chat_runtime::unix_millis(),
-                reply_source::CAPTURE_MISS_GRACE
-            )
+            .printed_unsent_blocks(block_at + 60_000, reply_source::CAPTURE_MISS_GRACE)
             .expect("young")
             .is_empty());
         // Once a capture stores it, it is no miss.

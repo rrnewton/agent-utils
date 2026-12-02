@@ -127,6 +127,9 @@ pub(crate) struct TurnMarks {
     pub(crate) prompts: VecDeque<u64>,
     /// When tool calls were recorded, Unix milliseconds.
     pub(crate) tools: VecDeque<u64>,
+    /// When turns ended, Unix milliseconds (#2205: a never-printed reply is judged
+    /// only once a turn has ended, or a later prompt started, after its delivery).
+    pub(crate) ends: VecDeque<u64>,
 }
 
 /// Most times of each kind kept.
@@ -143,6 +146,7 @@ impl TurnMarks {
             match event {
                 Event::Prompt { .. } => &mut self.prompts,
                 Event::ToolCall { .. } => &mut self.tools,
+                Event::TurnEnd { .. } => &mut self.ends,
                 _ => return,
             },
         ) else {
