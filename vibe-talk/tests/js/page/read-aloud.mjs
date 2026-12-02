@@ -4847,7 +4847,7 @@ test("a failed standalone send keeps its text in a retryable row and its compose
   await page.el("channel-send").click();
   assert.equal(page.el("channel-compose-text").value, "");
   assert.match(outgoingRows(page)[0].text(), /do not lose this/);
-  assert.match(outgoingRows(page)[0].text(), /Google Chat returned HTTP 502/);
+  assert.match(outgoingRows(page)[0].text(), /Discord didn't answer/);
   assert.equal(savedOutgoing(page)[0].remaining, "do not lose this");
   assert.ok(outgoingRetry(outgoingRows(page)[0]));
   assert.equal(page.el("channel-send").disabled, false);
