@@ -1446,7 +1446,7 @@ test("a failed Google Chat send names the backend and retains the message outsid
   assert.equal(page.el("reply-text").value, "");
   const held = outgoingRows(page)[0];
   assert.match(held.text(), /this took a while to write/);
-  assert.match(held.text(), /Google Chat returned HTTP 502/);
+  assert.match(held.text(), /Google Chat didn't answer/);
   assert.doesNotMatch(held.text(), /discord/i);
   assert.ok(outgoingRetry(held), "the failed message offers no way to retry");
   assert.equal(savedOutgoing(page)[0].remaining, "this took a while to write",

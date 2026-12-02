@@ -76,6 +76,10 @@ export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: Outgoin
       return `${prefix}Sending… Retrying for ${minutes} min · ${who} didn't answer.`;
     }
     const seconds = Math.max(1, Math.round((waiting.at - now) / 1000));
+    // A reply still being placed failed at reading, not at posting: say that instead.
+    if (entry.detail && entry.detail.includes("could not be found out")) {
+      return `${prefix}Retrying in ${seconds} s · still finding out which thread it goes in.`;
+    }
     return `${prefix}Retrying in ${seconds} s · ${who} didn't answer.`;
   }
   if (entry.outcomeUnknown) {
