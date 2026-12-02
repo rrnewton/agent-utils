@@ -531,13 +531,13 @@ test("`#277 send-order`: an attempt that took longer to fail than its wait goes 
     return json(502, { error: "chat_error", detail: SLOW_SEND });
   };
   await sendChannel(page, "slow to fail");
-  assert.match(outgoingRows(page)[0].text(), new RegExp(`Retrying in ${RETRY_FLOOR_MS / 1000} s\\.`));
+  assert.match(outgoingRows(page)[0].text(), new RegExp(`Retrying in ${RETRY_FLOOR_MS / 1000} s · .* didn't answer\\.`));
   // The next fails at once, and waits its own wait from when it started.
   page.replyResponse = errorResponse(502, "chat_error", BRIDGE_FAILED);
   assert.equal(page.expireTimers(RETRY_FLOOR_MS), 1, "the retry waited more than the floor");
   await settleSend(page);
   assert.equal(page.repliesPosted.length, 2);
-  assert.match(outgoingRows(page)[0].text(), new RegExp(`Retrying in ${retryWait(1) / 1000} s\\.`));
+  assert.match(outgoingRows(page)[0].text(), new RegExp(`Retrying in ${retryWait(1) / 1000} s · .* didn't answer\\.`));
 });
 
 test("`#277 send-order`: the rest of a post continuing in a thread holds a message written into that thread after it", async () => {

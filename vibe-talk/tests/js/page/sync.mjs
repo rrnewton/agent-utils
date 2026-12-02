@@ -1843,14 +1843,14 @@ test("automatic retries wait 3, 6 and 12 seconds, then 20 at most, and never sto
   await sendChannel(page, "keep trying");
   for (let attempt = 0; attempt < RETRY_ATTEMPTS; attempt += 1) {
     const wait = retryWait(attempt);
-    assert.match(outgoingRows(page)[0].text(), new RegExp(`Retrying in ${wait / 1000} s\\.`));
+    assert.match(outgoingRows(page)[0].text(), new RegExp(`Retrying in ${wait / 1000} s · .* didn't answer\\.`));
     assert.ok(page.expireTimers(wait) >= 1, `no retry was armed for ${wait} ms`);
     await settleSend(page);
     assert.equal(page.repliesPosted.length, attempt + 2, `the retry after ${wait} ms did not go out`);
   }
   const row = outgoingRows(page)[0];
   assert.equal(row.getAttribute("data-send-state"), "retrying", "the retries stopped at a count");
-  assert.match(row.text(), new RegExp(`Retrying in ${retryWait(RETRY_ATTEMPTS) / 1000} s\\.`));
+  assert.match(row.text(), new RegExp(`Retrying in ${retryWait(RETRY_ATTEMPTS) / 1000} s · .* didn't answer\\.`));
   assert.equal(outgoingRetry(row).textContent, "Retry now");
   page.expireTimers(retryWait(RETRY_ATTEMPTS));
   await settleSend(page);
