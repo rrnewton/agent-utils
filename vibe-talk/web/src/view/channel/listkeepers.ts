@@ -232,7 +232,18 @@ export function mountListKeepers<Column>(deps: ListKeepersDependencies<Column>):
       if (grew > 0 && atBottom(area, BOTTOM_SLACK_PX + grew)) {
         deps.toFoot(area);
       }
-    }).observe(el("scroll-area"));
+    });
+    // The watcher above is placed on the scroller, and on the list itself (`#2617`): a row
+    // above a jump's landed target settling taller outside any keeper mutation (a summary
+    // or an image arriving in a row already drawn) changes the list's own height and moves
+    // the target with it, and only the jump anchor's re-place — asked first in that
+    // callback — puts it back. The dock reckoning in the same callback reads only the
+    // scroller's and the dock's heights, so a list-height report changes nothing there.
+    const dockWatch = watchers[watchers.length - 1] as SizeWatcher;
+    dockWatch.observe(el("scroll-area"));
+    try {
+      dockWatch.observe(el("discord-log"));
+    } catch { /* a list this page has not drawn */ }
     // `#229 desktop-two-column`. The same for the right column's reader, under the same dock.
     //
     // `#281 view-keys` x `#280 scroll-stability`. And for the cards, beside Main or across the window as the
