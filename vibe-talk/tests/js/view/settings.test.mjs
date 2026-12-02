@@ -471,6 +471,7 @@ test("`#624 voice-page-modularity`: client-config puts its facts and settings in
     channelSettings: owner("channelSettings"),
     fillChannelSelect: act("fill"), restoreChannelComposer: act("restoreComposer"),
     summaryRows: owner("summaries", { disabledByServer: () => "", mode: () => false }),
+    healthBanner: owner("healthBanner"),
     setSummaryMode: act("summaryMode"), storedSummarizeCollapsed: () => false,
     renderScrollTools: act("scrollTools"), applyChannelProvider: act("applyProvider"),
     upstreamClearBox: owner("upstream"), callResume: owner("resume"),
