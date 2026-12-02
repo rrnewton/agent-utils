@@ -811,6 +811,112 @@ test("`#1135 raw-message-page`: a raw ask rides the wire once, is pinned there, 
   assert.equal(savedWire({ text: "w" }).raw, false);
 });
 
+test("`#2730 offline-send`: a browser that reports offline does not stop a send to a server that answers; a real failure still holds", async () => {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const calls = [];
+  let reachable = true;
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (_path, options) => {
+      calls.push(options.body);
+      // What the page's api wrapper throws when the request never reached the server.
+      if (!reachable) throw Object.assign(new TypeError("Failed to fetch"), { network: true });
+      return { parts: [{ id: `p${calls.length}`, content: options.body.text, channel_id: "c", author_id: "me" }] };
+    },
+    // What a phone browser can report while the server is reachable: navigator.onLine === false.
+    token: () => "tok", identity: () => "me", online: () => false,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  await dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "from the phone", marksRead: null });
+  assert.deepStrictEqual(calls.map((body) => body.text), ["from the phone"],
+    "the send was held as offline instead of being attempted");
+  const sent = [...store.values()].find((held) => held.text === "from the phone");
+  assert.equal(sent.state, "sent", "the send did not post");
+  assert.equal(dispatch.retryOf(sent.id), undefined, "the posted send was held for the connection");
+  // A real network failure still holds the send for the connection, as before.
+  reachable = false;
+  await dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "into a tunnel", marksRead: null });
+  assert.equal(calls[1].text, "into a tunnel", "the second send was not attempted");
+  const lost = [...store.values()].find((held) => held.text === "into a tunnel");
+  assert.ok(lost, "a failed send left the outbox");
+  const retry = dispatch.retryOf(lost.id);
+  assert.ok(retry, "a failed send was not held to go again");
+  assert.equal(retry.offline, true, "a failed send was not held for the connection");
+});
+
+test("`#2730 offline-send`: a send held for the connection is tried again on its own wait, and the send behind it follows", async () => {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const calls = [];
+  const timers = [];
+  let reachable = false;
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: (fn) => { const timer = { fn }; timers.push(timer); return timer; },
+      clearTimeout: (timer) => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); } },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (_path, options) => {
+      calls.push(options.body);
+      if (!reachable) throw Object.assign(new TypeError("Failed to fetch"), { network: true });
+      return { parts: [{ id: `p${calls.length}`, content: options.body.text, channel_id: "c", author_id: "me" }] };
+    },
+    // The browser still says offline, and no `online` event will come to wake the hold.
+    token: () => "tok", identity: () => "me", online: () => false,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  await dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "A", marksRead: null });
+  const a = [...store.values()].find((held) => held.text === "A");
+  assert.ok(dispatch.retryOf(a.id), "the failed send was not held");
+  // Not awaited: it settles only once B has gone, which is what is in question.
+  void dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "B", marksRead: null });
+  const b = [...store.values()].find((held) => held.text === "B");
+  assert.equal(dispatch.blocker(b), a, "B was not waiting behind A");
+  // The server answers again; the hold's own wait runs out.
+  reachable = true;
+  const keyA = a.id;
+  assert.ok(timers.length > 0, "the hold for the connection armed no wait of its own");
+  for (const timer of timers.splice(0)) timer.fn();
+  for (let turn = 0; turn < 50 && b.state !== "sent"; turn += 1) await new Promise((done) => setImmediate(done));
+  assert.equal(a.state, "sent", "the held send never went again");
+  assert.equal(b.state, "sent", "the send behind the held one never went");
+  const posted = calls.filter((body) => body.text === "A");
+  assert.ok(posted.every((body) => body.idempotency_key === keyA), "A went again under a new key");
+  assert.deepStrictEqual(calls.filter((body) => body.text === "B").length, 1);
+});
+
 test("`#624 voice-page-modularity`: the outbox composition makes the store, the dismissed sends and the Undo together, and the connection coming back resumes retries", () => {
   const { createOutboxComposition } = OUTBOX;
   const log = [];

@@ -452,9 +452,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
 
   /**
    * Whether `entry` cannot go now, saying why on the entry: the sign-in it was queued under is gone,
-   * its channel is read-only, or the device is offline — `#195 send-resilience`: held for the
-   * connection instead of failed. Nothing has left the device, so sending it when the connection
-   * returns cannot post it twice, through any provider, keyed or not.
+   * or its channel is read-only. The browser's own idea of the connection is not asked: a phone can
+   * report offline while the server answers (`#2730`), so the send is attempted, and a real network
+   * failure is held for the connection by the attempt (`planOutgoingRetry`).
    */
   function outgoingCannotGo(entry: DispatchEntry, job: DispatchJob): boolean {
     if (!job.credential || currentCredential() !== job.credential) {
@@ -465,12 +465,6 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     if (!deps.channelWritable(entry.channel)) {
       entry.state = "failed";
       entry.detail = "This channel is read-only.";
-      return true;
-    }
-    if (!deps.online()) {
-      entry.state = "failed";
-      entry.detail = "This device is offline.";
-      holdOutgoingMessage(entry, { at: now(), offline: true, unsent: true });
       return true;
     }
     return false;
@@ -978,12 +972,17 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     return true;
   }
 
-  /** Hold `entry` for an automatic send: at `at`, or when the connection returns. */
+  /**
+   * Hold `entry` for an automatic send: at `at`, or sooner when the connection returns. A hold for the
+   * connection keeps its own wait too (`#2730`): the browser's word on the connection can be wrong, and
+   * its `online` event may never come, so a hold that waited for that alone kept the send, and every
+   * send behind it, forever.
+   */
   function holdOutgoingMessage(entry: DispatchEntry, { at, offline, unsent }: { at: number; offline: boolean; unsent: boolean }): void {
     cancelOutgoingRetry(entry.id);
     const delay = Math.max(0, at - now());
     const waiting: OutgoingRetryHold = { at, offline, unsent, identity: deps.identity(), timer: null };
-    if (!offline) waiting.timer = deps.clock.setTimeout(() => fireOutgoingRetry(entry.id), delay);
+    waiting.timer = deps.clock.setTimeout(() => fireOutgoingRetry(entry.id), delay);
     outgoingRetries.set(entry.id, waiting);
   }
 
@@ -994,18 +993,13 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     outgoingRetries.delete(id);
   }
 
-  /** The wait is over. Still offline: wait for the connection instead. */
+  /** The wait is over: go again, whatever the browser says of the connection (`#2730`); a real failure holds it again. */
   function fireOutgoingRetry(id: string): void {
     const waiting = outgoingRetries.get(id);
     const entry = outbox.get(id);
     if (!waiting || !entry) return;
     if (waiting.timer !== null) deps.clock.clearTimeout(waiting.timer);
     waiting.timer = null;
-    if (!deps.online()) {
-      waiting.offline = true;
-      renderOutgoingEverywhere();
-      return;
-    }
     // Signed in as someone else since: this is not a send that person made.
     if (waiting.identity !== deps.identity()) {
       outgoingRetries.delete(id);
@@ -1022,7 +1016,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   /** The connection is back, or the page is in view again after its timers were held. */
   function resumeOutgoingRetries(): void {
     for (const [id, waiting] of [...outgoingRetries]) {
-      const due = waiting.offline ? deps.online() : waiting.at <= now();
+      const due = waiting.offline || waiting.at <= now();
       if (due) fireOutgoingRetry(id);
     }
   }

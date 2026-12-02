@@ -1993,25 +1993,19 @@ test("where no provider promises one post per key, a lost send waits for the rea
     "the other provider's guarantee was borrowed");
 });
 
-test("a message written while the device is offline waits for the connection, then goes", async () => {
-  // Nothing left the device, so this is safe through any provider: no key is needed.
+test("`#2730 offline-send`: a message written while the browser says offline is sent, not held", async () => {
+  // A phone can report offline while the server answers: the send is tried, and it posts.
   const page = newPage();
   await signIn(page);
   await showDiscord(page, []);
   await page.setOnline(false);
   await sendChannel(page, "written in a tunnel");
-  assert.equal(page.repliesPosted.length, 0, "an offline device tried to send");
-  const row = outgoingRows(page)[0];
-  assert.equal(row.getAttribute("data-send-state"), "retrying");
-  assert.match(row.text(), /Offline\. Will send when online\./);
-  assert.equal(savedOutgoing(page)[0].state, "failed", "a reload would claim it might have been sent");
-  await page.setOnline(true);
   await settleSend(page);
   assert.deepEqual(posted(page).map(sentWithoutKey), [{ text: "written in a tunnel" }]);
   assert.equal(outgoingRows(page).length, 0);
 });
 
-test("a retry that comes due while offline waits for the connection instead", async () => {
+test("`#2730 offline-send`: a retry that comes due while the browser says offline is tried anyway; a failure waits again, and the connection coming back sends it", async () => {
   const page = await keyedChannel();
   page.replyResponse = async () => { throw new TypeError("Failed to fetch"); };
   await sendChannel(page, "sent as the signal dropped");
@@ -2019,13 +2013,13 @@ test("a retry that comes due while offline waits for the connection instead", as
   await page.setOnline(false);
   page.expireTimers(RETRY_FIRST_MS);
   await settleSend(page);
-  assert.equal(page.repliesPosted.length, 1, "a retry was attempted with no connection");
+  assert.equal(page.repliesPosted.length, 2, "the browser's word held a retry that was due");
   assert.match(outgoingRows(page)[0].text(), /Sending… Will retry when online\./);
   page.replyResponse = sentOk;
   await page.setOnline(true);
   await settleSend(page);
-  assert.equal(page.repliesPosted.length, 2, "the connection came back and nothing was sent");
-  assert.deepEqual(posted(page)[1], posted(page)[0]);
+  assert.equal(page.repliesPosted.length, 3, "the connection came back and nothing was sent");
+  assert.deepEqual(posted(page)[2], posted(page)[0]);
   assert.equal(outgoingRows(page).length, 0);
 });
 

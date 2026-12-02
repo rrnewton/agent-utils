@@ -2581,31 +2581,36 @@ test("`#193 compose-draft-loss`: Undo puts back a send's wait to go again on its
   assert.deepEqual(posted(page).map((body) => body.idempotency_key), [key, key]);
   assert.equal(outgoingRows(page).length, 0);
 
-  // Written offline, dismissed, and taken back: it waits for the connection again.
-  const offline = newPage();
-  await signIn(offline);
-  await showDiscord(offline, []);
+  // Lost with the connection, dismissed, and taken back: it waits for the connection again. (`#2730`:
+  // the browser saying offline no longer holds a send that was never tried; a real failure does.)
+  const lostFetch = async () => { throw new TypeError("Failed to fetch"); };
+  const offline = await keyedChannel();
+  offline.replyResponse = lostFetch;
   await offline.setOnline(false);
   await sendChannel(offline, "written in a tunnel");
   await outgoingDismiss(outgoingRows(offline)[0]).click();
   await offline.el("undo-send-dismiss").click();
-  assert.match(outgoingRows(offline)[0].text(), /Offline\. Will send when online\./);
+  assert.match(outgoingRows(offline)[0].text(), /Sending… Will retry when online\./);
+  offline.replyResponse = sentOk;
   await offline.setOnline(true);
   await settleSend(offline);
-  assert.deepEqual(posted(offline).map(sentWithoutKey), [{ text: "written in a tunnel" }]);
+  assert.deepEqual(posted(offline).map((body) => body.text), ["written in a tunnel", "written in a tunnel"]);
+  assert.equal(posted(offline)[1].idempotency_key, posted(offline)[0].idempotency_key);
   assert.equal(outgoingRows(offline).length, 0);
-  // ...and one whose connection came back while it was dismissed goes at once, not on an `online`
+  // ...and one whose connection came back while it was dismissed goes on its wait, not on an `online`
   // that has already fired.
+  offline.replyResponse = lostFetch;
   await offline.setOnline(false);
   await sendChannel(offline, "written in the next tunnel");
   await outgoingDismiss(outgoingRows(offline)[0]).click();
+  offline.replyResponse = sentOk;
   await offline.setOnline(true);
   await settleSend(offline);
-  assert.equal(offline.repliesPosted.length, 1, "a dismissed send went when the connection came back");
+  assert.equal(offline.repliesPosted.length, 3, "a dismissed send went when the connection came back");
   await offline.el("undo-send-dismiss").click();
-  assert.equal(offline.expireTimers(0), 1, "the send taken back was left waiting for a connection it has");
+  assert.equal(offline.expireTimers(RETRY_FIRST_MS), 1, "the send taken back was left waiting for a connection it has");
   await settleSend(offline);
-  assert.deepEqual(sentWithoutKey(posted(offline)[1]), { text: "written in the next tunnel" });
+  assert.equal(posted(offline)[3].text, "written in the next tunnel");
   assert.equal(outgoingRows(offline).length, 0);
 
   // Put back once the chip has gone is a decision of the reader's for later: Retry, not a wait.
@@ -5156,10 +5161,15 @@ test("`#277 reply-in-column` with `#467 inline-send-in-place`: a reply sent from
 });
 
 test("`#277 reply-in-column`: a reply sent from a column that the page sends by itself later says it is waiting and leaves the chip alone; sent, nothing more is said of it", async () => {
-  const { page } = await tallReplyColumnsPage();
+  // Keyed, so a lost answer may go again by itself.
+  const { page } = await twoColumnServer((at, data) => { tallColumns(at, data); at.idempotentPostsSupported = true; });
+  await threadBadge(rowWithId(page, "201")).click();
+  await page.settle();
   const left = page.el("scroll-area");
   left.scrollTop = 0;
   await left.dispatch("scroll");
+  // `#2730`: a real failure while the browser says offline, not the browser's word alone, holds it.
+  page.replyResponse = async () => { throw new TypeError("Failed to fetch"); };
   await page.setOnline(false);
   await replyButton(rowWithId(page, "200")).click();
   await page.el("reply-text").setValue("when the wifi is back");
@@ -5167,6 +5177,7 @@ test("`#277 reply-in-column`: a reply sent from a column that the page sends by 
   await page.settle();
   assert.match(page.el("status").textContent, /^Your reply is not sent yet: this device is offline\./,
     "a reply held while offline was not said to be waiting");
+  page.replyResponse = sentOk;
   assert.notEqual(page.el("jump-newest-label").textContent, "Reply not sent", "a reply that goes by itself was called not sent");
   assert.equal(page.el("jump-newest").hasAttribute("data-unsent"), false);
   page.el("status").textContent = "";
