@@ -4846,36 +4846,84 @@ fn directory_device(path: &Path) -> Option<u64> {
         .map(|metadata| metadata.dev())
 }
 
+/// CPU backstop for one scan, mirroring the Python default (#2718).
+const UNDECLARED_SCAN_CPU_SECONDS: f64 = 600.0;
+
 /// Scan for an undeclared nested linked worktree without descending
 /// across a mount boundary (#2718, mirroring the Python scan).
 ///
-/// Returns the first candidate `(path, repository, common)` and every
-/// undeclared mount root crossed. A declared mount root is probed (its
-/// own `.git` file only, no descent); any other crossed mount is
-/// reported so the caller refuses it fail-closed by name. Accepted
-/// residual, as in Python: a linked worktree of a repository declared
-/// by no record, hidden deep inside a *declared* mount, is not seen.
+/// Returns the first candidate `(path, repository, common)`, every
+/// undeclared mount root crossed, and a budget refusal when the CPU
+/// backstop (or its wall hang backstop) is spent. Only the slot's own
+/// declared checkout may be pruned at a mount boundary; any other
+/// crossed mount — and any directory whose device cannot be read
+/// (other than one that vanished) — is reported so the caller refuses
+/// it fail-closed by name. Accepted residual, as in Python: a linked
+/// worktree of a repository declared by no record, hidden deep inside
+/// a *declared* mount, is not seen.
 fn scan_undeclared_nested_linked(
     slot_dir: &Path,
     declared: &BTreeSet<PathBuf>,
     device_of: &dyn Fn(&Path) -> Option<u64>,
-) -> (Option<(PathBuf, PathBuf, PathBuf)>, Vec<PathBuf>) {
+) -> (
+    Option<(PathBuf, PathBuf, PathBuf)>,
+    Vec<PathBuf>,
+    Option<String>,
+) {
+    let cpu_started = crate::audit_state::process_cpu_seconds();
+    let wall_started = std::time::Instant::now();
     let root_device = device_of(slot_dir);
     let mut candidates: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     let mut unreadable: Vec<PathBuf> = Vec::new();
     let mut mounts: Vec<PathBuf> = Vec::new();
     let mut pending: Vec<PathBuf> = vec![slot_dir.to_path_buf()];
+    let mut visited: usize = 0;
     while let Some(directory) = pending.pop() {
-        let crossed = directory != slot_dir
-            && matches!(
-                (root_device, device_of(&directory)),
-                (Some(root), Some(device)) if device != root
-            );
-        if crossed && !declared.contains(&directory) {
+        visited += 1;
+        if visited % 256 == 0 {
+            let cpu = crate::audit_state::process_cpu_seconds() - cpu_started;
+            let wall = wall_started.elapsed().as_secs_f64();
+            if cpu > UNDECLARED_SCAN_CPU_SECONDS
+                || wall > (10.0 * UNDECLARED_SCAN_CPU_SECONDS).max(300.0)
+            {
+                return (
+                    None,
+                    mounts,
+                    Some(format!(
+                        "this removal's undeclared nested linked worktree scan exceeded its {UNDECLARED_SCAN_CPU_SECONDS:g}-second CPU work budget (CPU {cpu:.1} seconds, wall {wall:.1} seconds); nothing in the slot was deleted and the slot was kept; retry the removal"
+                    )),
+                );
+            }
+        }
+        let crossed = if directory == slot_dir {
+            false
+        } else {
+            match (root_device, device_of(&directory)) {
+                (Some(root), Some(device)) => device != root,
+                _ => {
+                    // Unreadable device (a dead FUSE mount, say)
+                    // cannot be proven disposable: fail closed. A
+                    // directory that vanished outright is skipped.
+                    match std::fs::symlink_metadata(&directory) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        _ => {
+                            mounts.push(directory);
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+        if crossed {
+            if declared.contains(&directory) {
+                // Own declared checkout: prune without descending,
+                // exactly as the Python scan does (#2718 Step A).
+                continue;
+            }
             mounts.push(directory);
             continue;
         }
-        if !crossed {
+        {
             let entries = match std::fs::read_dir(&directory) {
                 Ok(entries) => entries,
                 Err(_) => continue,
@@ -4962,7 +5010,7 @@ fn scan_undeclared_nested_linked(
             .min()
             .map(|path| (path.clone(), path.clone(), path))
     });
-    (found, mounts)
+    (found, mounts, None)
 }
 
 /// Refuse an undeclared nested linked worktree inside the slot (#2309).
@@ -4971,9 +5019,9 @@ fn scan_undeclared_nested_linked(
 /// names lives under a `worktrees` directory of the owning repository's
 /// common directory. Submodule pointers name a gitdir under `modules`
 /// instead and keep their existing judging. Declared checkout paths
-/// are exempt. The full Python scan (with its item CPU budget) stays
-/// with the Python edition for now; this edition refuses explicitly
-/// with the same case-A wording so it never deletes cases B, C or D.
+/// are exempt. This edition runs the same mount-pruned scan as Python
+/// with its own CPU backstop (#2718); it refuses explicitly with the
+/// same case-A wording so it never deletes cases B, C or D.
 fn refuse_undeclared_nested_linked_worktree(
     cfg: &Cfg,
     record: &Value,
@@ -4989,7 +5037,11 @@ fn refuse_undeclared_nested_linked_worktree(
             }
         }
     }
-    let (found, mounts) = scan_undeclared_nested_linked(&slot_dir, &declared, &directory_device);
+    let (found, mounts, budget_refusal) =
+        scan_undeclared_nested_linked(&slot_dir, &declared, &directory_device);
+    if let Some(refusal) = budget_refusal {
+        return Err(refusal);
+    }
     if let Some((path, repository, common)) = found {
         return Err(format!(
             "source repository {} (Git common directory {}) registers unexpected path {} inside target slot {slot}; declare the worktree with 'wrkslots adopt-checkout SLOT --repo <name>=<path> --coordinator-pid PID --expected-generation N' or move it out of the slot with 'git worktree move' before retrying removal; undeclared nested linked worktree removal stays with the Python edition for now",
@@ -5000,7 +5052,7 @@ fn refuse_undeclared_nested_linked_worktree(
     }
     if let Some(mount) = mounts.iter().min() {
         return Err(format!(
-            "mounted tree {} inside target slot {slot} is declared by no record; its contents were not walked and cannot be proven disposable; declare the worktree with 'wrkslots adopt-checkout SLOT --repo <name>=<path> --coordinator-pid PID --expected-generation N' or move it out of the slot with 'git worktree move' before retrying removal; if the mounted tree is not a worktree, unmount it or move it out of the slot before retrying removal",
+            "mounted tree {} inside target slot {slot} is declared by no record; its contents were not walked and cannot be proven disposable; declare the worktree with 'wrkslots adopt-checkout SLOT --repo <name>=<path> --coordinator-pid PID --expected-generation N' or move it out of the slot with 'git worktree move' before retrying removal; if the mounted tree is not a worktree, delete the mounted tree or move it out of the slot before retrying removal",
             mount.display()
         ));
     }
@@ -6858,22 +6910,27 @@ mod nested_scan_tests {
         std::fs::write(inner.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
         let mount_root = mount.clone();
         let fake_device = move |path: &Path| -> Option<u64> {
-            if path == mount_root {
+            if path == mount_root || path.starts_with(&mount_root) {
                 Some(2)
             } else {
                 Some(1)
             }
         };
         // Undeclared mount: reported, never descended into.
-        let (found, mounts) = scan_undeclared_nested_linked(&slot, &BTreeSet::new(), &fake_device);
+        let (found, mounts, refusal) =
+            scan_undeclared_nested_linked(&slot, &BTreeSet::new(), &fake_device);
         assert!(found.is_none());
         assert_eq!(mounts, vec![mount.clone()]);
-        // Declared mount: only its root .git is probed, and it refuses.
+        assert!(refusal.is_none());
+        // Declared mount (the slot's own checkout): pruned, never
+        // descended into, and its root .git does not refuse (#2718).
         std::fs::write(mount.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
         let declared: BTreeSet<PathBuf> = [mount.clone()].into_iter().collect();
-        let (found, mounts) = scan_undeclared_nested_linked(&slot, &declared, &fake_device);
-        assert_eq!(found.map(|item| item.0), Some(mount.clone()));
+        let (found, mounts, refusal) =
+            scan_undeclared_nested_linked(&slot, &declared, &fake_device);
+        assert!(found.is_none());
         assert!(mounts.is_empty());
+        assert!(refusal.is_none());
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

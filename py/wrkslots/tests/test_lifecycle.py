@@ -42630,7 +42630,7 @@ def _fake_mount_stat(mount: Path) -> Callable[[Path], os.stat_result]:
 
     def stat_fn(path: Path) -> os.stat_result:
         result = real_lstat(path)
-        if Path(path) == mount:
+        if Path(path) == mount or mount in Path(path).parents:
             return os.stat_result(
                 (
                     result.st_mode,
@@ -42650,14 +42650,14 @@ def _fake_mount_stat(mount: Path) -> Callable[[Path], os.stat_result]:
     return stat_fn
 
 
-def test_undeclared_scan_prunes_mounts_and_probes_declared_root(
-    tmp_path: Path,
+def test_undeclared_scan_never_descends_across_a_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#2718: the scan never descends across a mount boundary.
+    """#2718: an undeclared mount is reported, never walked (Step A).
 
-    A linked worktree deep inside a crossed mount is judged by the mount,
-    not walked: an undeclared mount is reported for a fail-closed refusal,
-    and a declared mount gets only its root .git probed (one level).
+    Uses only the pre-#2718 call shape plus a patched os.lstat, so on
+    the old code — which consults no device at all — the walk descends
+    and finds the nested worktree; the fixed scan prunes at the mount.
     """
 
     slot = tmp_path / "slot"
@@ -42668,21 +42668,47 @@ def test_undeclared_scan_prunes_mounts_and_probes_declared_root(
     admin = common / "worktrees" / "linked"
     admin.mkdir(parents=True)
     (inner / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    real_lstat = os.lstat
+
+    def fake_lstat(path: object) -> os.stat_result:
+        result = real_lstat(path)  # type: ignore[arg-type]
+        candidate = Path(path)  # type: ignore[arg-type]
+        if candidate == mount or mount in candidate.parents:
+            return os.stat_result(
+                (
+                    result.st_mode,
+                    result.st_ino,
+                    result.st_dev + 1_000_003,
+                    result.st_nlink,
+                    result.st_uid,
+                    result.st_gid,
+                    result.st_size,
+                    0,
+                    0,
+                    0,
+                )
+            )
+        return result
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    # Pre-#2718 call shape: the old walk returns the nested worktree
+    # inside the mount; the fixed scan reports the mount itself.
+    found = wrkslots._undeclared_nested_linked_worktree(slot, {}, frozenset(), {})
+    assert found is not None and found[0] == mount
+
+
+def test_undeclared_scan_probes_declared_mount_root(tmp_path: Path) -> None:
+    """#2718: a declared mount is pruned; only its root .git is probed."""
+
+    slot = tmp_path / "slot"
+    mount = slot / "checkout"
+    mount.mkdir(parents=True)
+    common = tmp_path / "outside" / ".git"
+    admin = common / "worktrees" / "linked"
+    admin.mkdir(parents=True)
+    (mount / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
     stat_fn = _fake_mount_stat(mount)
 
-    mounts: list[Path] = []
-    found = wrkslots._undeclared_nested_linked_worktree(
-        slot,
-        {},
-        frozenset(),
-        {},
-        stat_fn=stat_fn,
-        undeclared_mounts=mounts,
-    )
-    assert found is None
-    assert mounts == [mount]
-
-    (mount / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
     probed_mounts: list[Path] = []
     probed = wrkslots._undeclared_nested_linked_worktree(
         slot,
@@ -42731,13 +42757,24 @@ def test_undeclared_scan_budget_refuses_fail_closed(tmp_path: Path) -> None:
     assert slot.is_dir()
 
 
+@pytest.mark.parametrize(
+    ("interrupt", "sealed"),
+    (
+        # Seal written, no target sealed yet (empty seal shape).
+        ("after-validate-batch-seal-journal", False),
+        # Killed inside the locked scan after the target was sealed
+        # (populated seal shape).
+        ("during-undeclared-nested-linked-scan", True),
+    ),
+)
 def test_validate_complete_kill_mid_scan_recovers_and_retries(
-    tmp_path: Path,
+    tmp_path: Path, interrupt: str, sealed: bool
 ) -> None:
-    """#2718: a validate remove killed mid-scan recovers; a retry removes."""
+    """#2718: both seal shapes recover after a mid-remove kill; retry removes."""
 
     project, _repository, _remote = make_project(tmp_path)
     slot_path = prepare_dead_validate_slots(project, ("slot01",))["slot01"]
+    original_mode = stat.S_IMODE(slot_path.stat().st_mode)
     for index in range(300):
         (slot_path / f"scan{index:03d}").mkdir()
     interrupted = raw_command_with_census_authority_stub(
@@ -42750,14 +42787,24 @@ def test_validate_complete_kill_mid_scan_recovers_and_retries(
         str(os.getpid()),
         "--expected-generation",
         "1",
-        env={"WRKSLOTS_TEST_INTERRUPT": "during-undeclared-nested-linked-scan"},
+        env={"WRKSLOTS_TEST_INTERRUPT": interrupt},
     )
     assert interrupted.returncode == 86, interrupted.stderr
     assert slot_path.is_dir()
+    config = wrkslots._load_config(str(project), "testhost")
+    seal_path = wrkslots._validate_batch_seal_journal_path(config)
+    assert seal_path.is_file()
+    seal = json.loads(seal_path.read_text(encoding="utf-8"))
+    assert bool(seal["targets"]) is sealed
+    assert stat.S_IMODE(slot_path.stat().st_mode) == (
+        0o700 if sealed else original_mode
+    )
 
     recovered = command(project, "recover", "--coordinator-pid", str(os.getpid()))
     assert recovered.returncode == 0, recovered.stderr
     assert slot_path.is_dir()
+    assert stat.S_IMODE(slot_path.stat().st_mode) == original_mode
+    assert not seal_path.exists()
 
     removed = raw_command_with_census_authority_stub(
         project,
@@ -42772,58 +42819,6 @@ def test_validate_complete_kill_mid_scan_recovers_and_retries(
     )
     assert removed.returncode == 0, removed.stderr
     assert not slot_path.exists()
-
-
-def test_status_runs_while_validate_scan_is_lock_free(tmp_path: Path) -> None:
-    """#2718: read-only status is not blocked by a running validate scan."""
-
-    project, _repository, _remote = make_project(tmp_path)
-    slot_path = prepare_dead_validate_slots(project, ("slot01",))["slot01"]
-    ready = tmp_path / "scan-ready"
-    release = tmp_path / "scan-release"
-    environment = source_environment(
-        {
-            "WRKSLOTS_TEST_BLOCK": "during-undeclared-nested-linked-scan",
-            "WRKSLOTS_TEST_BLOCK_READY": str(ready),
-            "WRKSLOTS_TEST_BLOCK_RELEASE": str(release),
-        }
-    )
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "wrkslots.tests.idle_validation_host",
-            "--project-root",
-            str(project),
-            "remove",
-            "slot01",
-            "--validate-complete",
-            "--coordinator-authorized",
-            "--coordinator-pid",
-            str(os.getpid()),
-            "--expected-generation",
-            "1",
-        ],
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        for _ in range(600):
-            if ready.exists():
-                break
-            time.sleep(0.1)
-        assert ready.exists(), "the validate scan never reached its block point"
-        status = command(project, "status", timeout=60)
-        assert status.returncode == 0, status.stderr
-    finally:
-        release.touch()
-        process.terminate()
-        process.communicate(timeout=60)
-    recovered = command(project, "recover", "--coordinator-pid", str(os.getpid()))
-    assert recovered.returncode == 0, recovered.stderr
-    assert slot_path.is_dir()
 
 
 def test_remove_declared_nested_worktree_still_removes(

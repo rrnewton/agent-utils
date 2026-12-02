@@ -19715,7 +19715,6 @@ def _assert_target_record_storage_consistent(
     tolerate_absent_slot_directory: bool = False,
     tolerate_foreign_registrations: tuple[dict[str, str], ...] = (),
     refuse_undeclared_nested_linked: bool = False,
-    skip_undeclared_walk: bool = False,
     scan_seconds: float | None = None,
 ) -> bool:
     """Refuse physical or Git drift attributable to one requested record.
@@ -19793,7 +19792,6 @@ def _assert_target_record_storage_consistent(
             (config.root / path).absolute() for path in foreign_paths
         },
         refuse_undeclared_nested_linked=refuse_undeclared_nested_linked,
-        skip_undeclared_walk=skip_undeclared_walk,
         scan_seconds=scan_seconds,
     )
     return absent_tolerated
@@ -19806,7 +19804,7 @@ def _undeclared_nested_linked_worktree(
     cache_patterns_by_checkout: Mapping[Path, tuple[str, ...]],
     *,
     declared_paths: AbstractSet[Path] = frozenset(),
-    stat_fn: Callable[[Path], os.stat_result] = os.lstat,
+    stat_fn: Callable[[Path], os.stat_result] | None = None,
     undeclared_mounts: list[Path] | None = None,
 ) -> tuple[Path, Path, Path] | None:
     """First undeclared linked worktree inside ``target_slot`` (#2309).
@@ -19827,16 +19825,18 @@ def _undeclared_nested_linked_worktree(
     The walk never descends across a mount boundary (#2718): a
     subdirectory on a different filesystem than the slot root (an
     Eden/FUSE checkout is its own mount) is judged without descending.
-    A declared mount root gets only its own ``.git`` file probed, one
-    lstat, no descent (a tolerated mount root is forgiven outright);
-    any other mount root is
-    appended to ``undeclared_mounts`` so the caller refuses it
-    fail-closed by name.  Accepted residual: a linked worktree of a
-    repository declared by no record, hidden deep inside a *declared*
-    mount, is seen by neither this probe nor the registration loop;
-    descending a declared Eden tree is the defect #2718 fixes.  Every
-    256 directories spends the active CPU budget (#2219 machinery, see
-    ``_item_seconds_left``) and every 4096 reports progress on stderr.
+    Only the slot's own declared checkout may be pruned that way (its
+    root ``.git`` file is still probed, one lstat, no descent); every
+    other mount root — and any directory whose lstat fails with
+    anything but ENOENT — is appended to ``undeclared_mounts`` so the
+    caller refuses it fail-closed by name.  Accepted residual: a
+    linked worktree of a repository declared by no record, hidden deep
+    inside a *declared* mount, is seen by neither this probe nor the
+    registration loop; descending a declared Eden tree is the defect
+    #2718 fixes.  Every 256 directories spends the active CPU budget
+    (#2219 machinery, see ``_item_seconds_left``) and every 4096
+    reports progress on stderr.  ``stat_fn`` is the device seam
+    (``os.lstat`` when not given), resolved at call time.
     """
 
     candidates: list[tuple[Path, Path, Path]] = []
@@ -19916,9 +19916,9 @@ def _undeclared_nested_linked_worktree(
         repository = common.parent if common.name == ".git" else common
         candidates.append((candidate, repository, common))
 
-    _block_for_test("during-undeclared-nested-linked-scan")
+    device_stat = os.lstat if stat_fn is None else stat_fn
     try:
-        root_device: int | None = stat_fn(target_slot).st_dev
+        root_device: int | None = device_stat(target_slot).st_dev
     except OSError:
         root_device = None
     visited = 0
@@ -19950,18 +19950,22 @@ def _undeclared_nested_linked_worktree(
             child = base / name
             if root_device is not None:
                 try:
-                    child_device = stat_fn(child).st_dev
-                except OSError:
-                    child_device = root_device
+                    child_device = device_stat(child).st_dev
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT:
+                        kept.append(name)
+                        continue
+                    # An unstatable directory (a dead FUSE mount,
+                    # say) cannot be proven disposable: fail closed.
+                    mounts.append(child.absolute())
+                    continue
                 if child_device != root_device:
                     absolute = child.absolute()
-                    if absolute in tolerated_paths:
-                        continue
                     if (
                         absolute in declared_paths
                         or absolute in expected_common_by_path
                     ):
-                        # Declared mount: probe its root only (#2718).
+                        # Own declared checkout: probe its root only.
                         classify(absolute, probe=True)
                         continue
                     mounts.append(absolute)
@@ -19987,17 +19991,9 @@ def _assert_no_cross_repository_target_registrations(
     before_any_change: bool = False,
     tolerated_paths: AbstractSet[Path] = frozenset(),
     refuse_undeclared_nested_linked: bool = False,
-    skip_undeclared_walk: bool = False,
     scan_seconds: float | None = None,
 ) -> None:
-    """Reject any available repository registration entering the target slot.
-
-    ``skip_undeclared_walk`` is set only by a caller that already ran
-    the #2718 lock-free scan for this exact record (the seal boundary
-    recheck, whose record-equality proof precedes it); the registration
-    loop above always runs, so a worktree registered between the scan
-    and the lock is still refused here.
-    """
+    """Reject any available repository registration entering the target slot."""
 
     vcs = _GitVcs()
     target_slot = _slot_directory(config, record.slot, record.slot_type).absolute()
@@ -20055,7 +20051,7 @@ def _assert_no_cross_repository_target_registrations(
                 record,
                 before_any_change=before_any_change,
             )
-    if refuse_undeclared_nested_linked and not skip_undeclared_walk:
+    if refuse_undeclared_nested_linked:
         # #2309: a linked worktree whose repository no active record
         # declares is invisible to the registration loop above, wherever
         # that repository lives (outside the slot, or created inside it:
@@ -20131,39 +20127,12 @@ def _assert_no_cross_repository_target_registrations(
                 "--repo <name>=<path> --coordinator-pid PID "
                 "--expected-generation N' or move it out of the slot with "
                 "'git worktree move' before retrying removal; if the "
-                "mounted tree is not a worktree, unmount it or move it "
-                "out of the slot before retrying removal",
+                "mounted tree is not a worktree, delete the mounted tree "
+                "or move it out of the slot before retrying removal",
                 record,
                 before_any_change=before_any_change,
             )
 
-
-def _assert_undeclared_nested_lockfree(
-    config: Config,
-    record: ActiveRecord,
-    *,
-    scan_seconds: float | None = None,
-) -> None:
-    """The #2718 lock-free pre-scan for one record, before any lock is taken.
-
-    Runs the full cross-registration check (registration loop plus the
-    mount-pruned, budgeted nested-worktree scan) against a lock-free
-    snapshot.  The locked recheck for the same record afterwards only
-    repeats the registration loop (``skip_undeclared_walk``): a
-    worktree created between the scan and the lock is still refused
-    there whenever its repository is registered anywhere, and the
-    caller's record-equality proof binds the scan to the exact record
-    being removed.
-    """
-
-    states, _archives = _validate_global_state(config, require_repository=False)
-    _assert_no_cross_repository_target_registrations(
-        config,
-        states,
-        record,
-        refuse_undeclared_nested_linked=True,
-        scan_seconds=scan_seconds,
-    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -47908,32 +47877,20 @@ def _load_journal(
     return path, raw
 
 
+_INTERRUPT_HITS: dict[str, int] = {}
+
+
 def _interrupt_for_test(point: str) -> None:
-    if os.environ.get("WRKSLOTS_TEST_INTERRUPT") == point:
+    if os.environ.get("WRKSLOTS_TEST_INTERRUPT") != point:
+        return
+    hit = _INTERRUPT_HITS.get(point, 0) + 1
+    _INTERRUPT_HITS[point] = hit
+    try:
+        wanted = int(os.environ.get("WRKSLOTS_TEST_INTERRUPT_HIT", "1"))
+    except ValueError:
+        wanted = 1
+    if hit >= max(1, wanted):
         os._exit(86)
-
-
-def _block_for_test(point: str) -> None:
-    """Park at ``point`` until the test releases it (test-only, env-gated).
-
-    Touches the ``WRKSLOTS_TEST_BLOCK_READY`` file, then waits for the
-    ``WRKSLOTS_TEST_BLOCK_RELEASE`` file (bounded, so a dead test cannot
-    park a command forever).  Inert unless ``WRKSLOTS_TEST_BLOCK``
-    names this exact point.
-    """
-
-    if os.environ.get("WRKSLOTS_TEST_BLOCK") != point:
-        return
-    ready = os.environ.get("WRKSLOTS_TEST_BLOCK_READY")
-    release = os.environ.get("WRKSLOTS_TEST_BLOCK_RELEASE")
-    if not ready or not release:
-        return
-    Path(ready).touch()
-    deadline = time.monotonic() + 300.0
-    while not Path(release).exists():
-        if time.monotonic() > deadline:
-            return
-        time.sleep(0.05)
 
 
 def _assignments(values: Sequence[str] | None, label: str) -> dict[str, str]:
@@ -57882,7 +57839,6 @@ def _could_not_determine_row(
 
 
 def _cmd_retire_pending(args: argparse.Namespace) -> int:
-    _UNDECLARED_SCAN_SECONDS.set(getattr(args, "scan_seconds", None))
     if args.limit <= 0 or args.limit > RETIRE_PENDING_LIMIT:
         raise Refusal(
             f"--limit must be between 1 and {RETIRE_PENDING_LIMIT}"
@@ -78082,7 +78038,6 @@ def _cmd_remove_in_scope(
     emit: bool,
     agent_batch: _AgentRemoveBatchContext | None,
 ) -> int:
-    _UNDECLARED_SCAN_SECONDS.set(getattr(args, "scan_seconds", None))
     config = _load_config(args.project_root, args.machine)
     _assert_not_retire_frozen(config, "remove")
     _validate_name(args.slot, "slot")
@@ -79354,34 +79309,12 @@ def _seal_validate_batch_targets(
     *,
     single_validate_complete: bool = False,
     unit_proof: bool = False,
-    scan_seconds: float | None = None,
 ) -> None:
     """Preflight and seal each eligible target while the mutation locks are held.
 
     ``owned_seal`` receives the exact seal file this invocation publishes.
-    For a single validate-complete removal the undeclared-nested scan
-    runs lock-free first (#2718); the locked boundary recheck below
-    then only repeats the registration loop for the proven-identical
-    record.
     """
 
-    pre_scanned = False
-    if single_validate_complete and len(requested) == 1:
-        pre_slot, pre_generation = requested[0]
-        pre_states, _pre_archives = _validate_global_state(
-            config, require_repository=False
-        )
-        pre_state = next(
-            state for state in pre_states if state.machine == config.machine
-        )
-        pre_record = next(
-            (item for item in pre_state.slots if item.slot == pre_slot), None
-        )
-        if pre_record is not None and pre_record.generation == pre_generation:
-            _assert_undeclared_nested_lockfree(
-                config, pre_record, scan_seconds=scan_seconds
-            )
-            pre_scanned = True
     # Keeps the configuration locks while queueing (#2000): the batch seal is judged from the
     # configuration's validation layout and exclusion policy.
     with _mutation_locks(config, wait_seconds):
@@ -79604,7 +79537,6 @@ def _seal_validate_batch_targets(
                 boundary_states,
                 boundary_record,
                 refuse_undeclared_nested_linked=True,
-                skip_undeclared_walk=pre_scanned,
             )
             _recheck_disjoint_create_journals_for_record(
                 config,
@@ -80027,7 +79959,6 @@ def _remove_validate_batch(
 def _remove_validate_batch_in_scope(
     args: argparse.Namespace, *, single_validate_complete: bool = False
 ) -> dict[str, object]:
-    _UNDECLARED_SCAN_SECONDS.set(getattr(args, "scan_seconds", None))
     requested = tuple(_parse_validate_batch_slot(raw) for raw in args.slots)
     unit_proof = bool(getattr(args, "unit_proof", False))
     unit_proof_reports: dict[str, dict[str, object]] = {}
@@ -80146,7 +80077,6 @@ def _remove_validate_batch_in_scope(
             owned_seal,
             single_validate_complete=single_validate_complete,
             unit_proof=unit_proof,
-            scan_seconds=getattr(args, "scan_seconds", None),
         )
         # Lock acquisition and the exact seal/preflight establish which paths
         # the census must cover, but are not census work.  Starting this budget
@@ -114342,8 +114272,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     try:
-        with _event_memo_scope():
-            result = handler(args)
+        if getattr(args, "scan_seconds", None) is not None:
+            _resolve_scan_seconds(args.scan_seconds)
+        _scan_token = _UNDECLARED_SCAN_SECONDS.set(
+            getattr(args, "scan_seconds", None)
+        )
+        try:
+            with _event_memo_scope():
+                result = handler(args)
+        finally:
+            _UNDECLARED_SCAN_SECONDS.reset(_scan_token)
     except Refusal as exc:
         remedy = _refusal_remedy(args, exc)
         if isinstance(exc, _JournalBusy):
