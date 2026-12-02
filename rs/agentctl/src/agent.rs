@@ -6831,6 +6831,9 @@ fn deliver_one<A: AgentApi + ?Sized>(
     // A confirmation key (such as a goal-replacement Enter) can itself misroute.
     let misrouted = |error: &AdapterError| -> Option<std::result::Result<Delivered, Undelivered>> {
         match error.kind() {
+            // A confirmation wait that took its own staged prompt back out of the
+            // composer proved nothing was submitted (#2683): the prompt stays pending.
+            AdapterErrorKind::NotStaged => Some(Ok(Delivered::NotStaged(error.to_string()))),
             AdapterErrorKind::MisrouteRecovered => {
                 Some(Ok(Delivered::Misrouted(error.to_string())))
             }

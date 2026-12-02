@@ -230,6 +230,71 @@ fn a_follow_up_muse_never_accepts_is_taken_back_out_and_stays_pending() {
 }
 
 #[test]
+fn a_prompt_an_idle_muse_never_accepts_is_taken_back_out_and_stays_pending() {
+    // #2683: the idle path staged the prompt and pressed Enter; Muse never
+    // accepted it (its editor ignores Enter, as when a foreground shell
+    // command owns the pane). Past the submission deadline the text is taken
+    // back out of the editor — cleared, never submitted — so the prompt stays
+    // pending and the next delivery finds an empty editor.
+    let fixture = Fixture::new();
+    let manager = start_busy_muse(&fixture, false);
+    *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+    fixture
+        .client
+        .muse_editor
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .busy = false;
+    fixture
+        .client
+        .muse_editor
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .ignore_enter = true;
+    let error = manager
+        .send_identified_with_runtime(
+            "worker",
+            "never taken idle",
+            held(),
+            "never-idle",
+            &Clock::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(error.exit_code(), 75);
+    assert!(error.to_string().contains("taken back out"), "{error}");
+    assert!(
+        keys(&fixture).iter().any(|key| key == "ctrl+u"),
+        "the editor was not cleared: {:?}",
+        keys(&fixture)
+    );
+    assert!(
+        fixture
+            .client
+            .muse_editor
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .staged()
+            .is_none(),
+        "the next delivery would not find an empty editor"
+    );
+    let retained = agent::read_private_json(&error.undelivered().unwrap().artifact).unwrap();
+    assert_eq!(retained["delivery_state"], "pending");
+    assert!(retained.get("possibly_submitted").is_none());
+    assert!(!manager
+        .queue("worker")
+        .unwrap()
+        .join("failed/never-idle.json")
+        .exists());
+}
+
+#[test]
 fn an_operator_draft_an_approval_form_or_a_slash_command_holds_the_prompt_untyped() {
     let fixture = Fixture::new();
     let manager = start_busy_muse(&fixture, false);
@@ -549,7 +614,8 @@ fn a_later_send_to_an_input_stalled_pane_queues_untyped_and_both_land_once_muse_
     let queue = manager.queue("worker").unwrap();
     assert!(queue.join("inbox/owner.json").is_file());
     // An urgent send, which types only its own prompt, waits too, and says why; no turn is
-    // interrupted.
+    // interrupted (#2683: the outcome itself carries the urgent object, pending
+    // with the reason, instead of an error with no urgent record).
     let urgent = manager
         .send_urgent(
             "worker",
@@ -558,10 +624,14 @@ fn a_later_send_to_an_input_stalled_pane_queues_untyped_and_both_land_once_muse_
             Some("urgent"),
             Duration::ZERO,
         )
-        .unwrap_err();
-    assert_eq!(urgent.exit_code(), 75, "{urgent}");
+        .unwrap();
+    assert_eq!(urgent["outcome"], "pending", "{urgent}");
+    assert_eq!(urgent["urgent"]["interrupted"], false, "{urgent}");
     assert!(
-        urgent.to_string().contains("pane input stalled"),
+        urgent["blocked"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stays pending"),
         "{urgent}"
     );
     assert_eq!(fixture.client.literal_pastes.lock().unwrap().len(), 1);

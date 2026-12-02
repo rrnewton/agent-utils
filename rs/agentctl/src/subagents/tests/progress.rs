@@ -224,6 +224,183 @@ fn an_urgent_send_the_harness_takes_at_once_interrupts_nothing() {
 }
 
 #[test]
+fn an_urgent_send_into_a_busy_pane_interrupts_and_stays_pending_with_its_reason() {
+    // #2683 (addendum): a pane running a foreground shell command never reads as
+    // ready. The urgent send must not wait out its deadline for readiness: it
+    // interrupts the turn, retries once, and when the pane still will not take
+    // the prompt the outcome is pending, carries its urgent object, and says why.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-busy-2683");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "working", "$ sleep 3600\nsome shell output\n");
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let started = std::time::Instant::now();
+    let result = manager
+        .send_urgent(
+            "worker",
+            "urgent: break the shell",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(5)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-busy"),
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the urgent send waited for readiness: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(result["outcome"], "pending", "{result}");
+    assert_eq!(result["pending"], json!(["urgent-busy"]), "{result}");
+    assert_eq!(result["urgent"]["interrupted"], true, "{result}");
+    assert!(
+        result["blocked"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("still was not delivered"),
+        "{result}"
+    );
+    let queue = manager.queue("worker").unwrap();
+    assert_eq!(
+        agent::message_state(&queue, "urgent-busy").unwrap(),
+        Some(agent::QueueMessageState::Pending)
+    );
+    assert!(
+        fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "no interrupt was pressed"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("break the shell")),
+        "the prompt was typed into a pane that never took it"
+    );
+}
+
+#[test]
+fn an_urgent_send_delivers_after_interrupting_a_busy_pane() {
+    // #2683: Escape stops the foreground shell command, the composer comes
+    // back, and the urgent prompt is typed into it — delivered, with the
+    // interrupt reported, exactly once however the watcher raced it.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-escape-2683");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "working", "$ sleep 3600\nsome shell output\n");
+    *fixture.client.screen_after_escape.lock().unwrap() =
+        Some("• done\n\n» Ask Codex to do anything\n".to_owned());
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let result = manager
+        .send_urgent(
+            "worker",
+            "urgent: break the shell",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(30)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-escape"),
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(result["outcome"], "delivered", "{result}");
+    assert_eq!(result["delivered"], json!(["urgent-escape"]), "{result}");
+    assert_eq!(result["urgent"]["interrupted"], true, "{result}");
+    let runs = fixture.client.runs.lock().unwrap().clone();
+    assert_eq!(
+        runs.iter()
+            .filter(|run| run.contains("break the shell"))
+            .count(),
+        1,
+        "{runs:?}"
+    );
+}
+
+#[test]
+fn a_watcher_drain_yields_its_agents_lock_to_an_urgent_waiter() {
+    // #2683, the test that matters most for the lock: the watcher's drain
+    // re-takes the agent's lifecycle lock between probes while an urgent send
+    // waits for it as a priority sender. The drain yields at its next release,
+    // the urgent send is handed the lock, and no two holders ever type into
+    // the pane: the busy pane takes nothing, and both leave the prompt pending.
+    let fixture = Fixture::new();
+    fixture.use_pane("watcher-yield-2683");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "working", "$ sleep 3600\nsome shell output\n");
+    fixture.client.keys_sent.lock().unwrap().clear();
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            manager.drain(
+                "worker",
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(60),
+                    working_timeout: Duration::from_millis(50),
+                    deadline: Some(Duration::from_secs(60)),
+                    deliver_while_working: true,
+                    ..DrainOptions::default()
+                },
+            )
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let urgent = scope.spawn(|| {
+            manager.send_urgent(
+                "worker",
+                "urgent: break the shell",
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(300),
+                    working_timeout: Duration::from_millis(50),
+                    deadline: Some(Duration::from_secs(30)),
+                    ..DrainOptions::default()
+                },
+                Some("urgent-yield"),
+                Duration::ZERO,
+            )
+        });
+        let drained = watcher.join().unwrap().unwrap();
+        assert!(
+            drained
+                .blocked
+                .as_deref()
+                .unwrap_or_default()
+                .contains("yielding the agent lock to a priority waiter"),
+            "{drained:?}"
+        );
+        let urgent = urgent.join().unwrap().unwrap();
+        assert_eq!(urgent["outcome"], "pending", "{urgent}");
+        assert!(urgent.get("urgent").is_some(), "{urgent}");
+    });
+    let queue = manager.queue("worker").unwrap();
+    assert_eq!(
+        agent::message_state(&queue, "urgent-yield").unwrap(),
+        Some(agent::QueueMessageState::Pending)
+    );
+    assert!(
+        fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|run| !run.contains("break the shell")),
+        "a holder typed into the busy pane"
+    );
+}
+
+#[test]
 fn an_urgent_send_jumps_the_backlog_and_leaves_it_pending() {
     // #697 send-muse-while-working: --urgent types its own prompt first; the queued
     // backlog stays for the normal paced path instead of flushing ahead of it.
