@@ -145,6 +145,8 @@ struct State {
     /// A post that fails once this many messages have been posted in all, and how: the middle of
     /// a long message, which `fail_with` cannot reach because the first part takes it.
     fail_post_at: Option<(usize, PostFailure)>,
+    /// Every post fails until this is cleared: a provider outage (`#2644`'s drain walk).
+    post_outage: bool,
     /// Whether this fake's account has revoked the token it is being called with.
     ///
     /// Sticky rather than one-shot, unlike `fail_with`: a revoked credential does not heal on the
@@ -664,6 +666,11 @@ impl FakeDiscord {
         self.lock().authors.get(author).cloned()
     }
 
+    /// Fail every post until cleared, as a provider outage does (`#2644`).
+    pub fn set_post_outage(&self, outage: bool) {
+        self.lock().post_outage = outage;
+    }
+
     /// Make the next operation fail, so error handling can be tested.
     pub fn fail_next(&self, detail: &str) {
         self.lock().fail_with = Some(detail.to_owned());
@@ -735,6 +742,9 @@ impl FakeDiscord {
     /// it is for.
     fn take_post_failure(&self) -> Option<PostFailure> {
         let mut state = self.lock();
+        if state.post_outage {
+            return Some(PostFailure::Transport("the provider is out".to_owned()));
+        }
         let posted = state.posted.len();
         if state
             .fail_post_at

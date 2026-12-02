@@ -20,15 +20,15 @@ use vibe_talk::contract::{
     ClientSettings, CommittedPostResponse, ComposerDraft, ComposerDrafts,
     DeleteComposerDraftRequest, DraftScope, LabelCount, LabelGroupRequest, LabelGroupsResponse,
     LabelsResponse, LiveDeleteEvent, LiveDelivery, LiveLabelsEvent, LiveMessageEvent,
-    LiveOlderEvent, LiveResetEvent, MessageCacheHistory, MessageCacheRequest, MessageCacheStatus,
-    MessageLabelChangeResponse, MessageLabelRequest, MessageLabelsResponse, MessagesResponse,
-    NoiseRules, PendingPost, PendingPostResponse, PinChangeResponse, PinsResponse, ProposalSettled,
-    ProviderDescription, ReplayUnavailable, ReplyDismissals, SearchResponse, SearchScope,
-    ThreadLayoutEntry, ThreadLayoutFlags, ThreadLayoutResponse, ThreadPinChangeResponse,
-    ThreadPinsResponse, TimelineAround, TimelineResponse, TokenScope, TranscriptRole,
-    TranscriptThreadInfo, TranscriptsResponse, UpstreamClearAttemptView, UpstreamClearNowOutcome,
-    UpstreamClearNowResponse, UpstreamClearState, VibeTalkV1ClientFrame, VibeTalkV1ServerFrame,
-    VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
+    LiveOlderEvent, LiveResetEvent, LiveSendSettledEvent, MessageCacheHistory, MessageCacheRequest,
+    MessageCacheStatus, MessageLabelChangeResponse, MessageLabelRequest, MessageLabelsResponse,
+    MessagesResponse, NoiseRules, PendingPost, PendingPostResponse, PinChangeResponse,
+    PinsResponse, ProposalSettled, ProviderDescription, ReplayUnavailable, ReplyDismissals,
+    SearchResponse, SearchScope, ThreadLayoutEntry, ThreadLayoutFlags, ThreadLayoutResponse,
+    ThreadPinChangeResponse, ThreadPinsResponse, TimelineAround, TimelineResponse, TokenScope,
+    TranscriptRole, TranscriptThreadInfo, TranscriptsResponse, UpstreamClearAttemptView,
+    UpstreamClearNowOutcome, UpstreamClearNowResponse, UpstreamClearState, VibeTalkV1ClientFrame,
+    VibeTalkV1ServerFrame, VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
 };
 use vibe_talk::contract::{ChannelHistoryState, HistoryModeChoice, HistoryModeRequest};
 use vibe_talk::contract::{PromptDelivery, PromptTransport, SessionPrompt};
@@ -934,6 +934,28 @@ fn samples() -> Value {
                 manual_labels: Vec::new(),
                 derived: false,
                 revision: 1_790_000_000_001,
+            }),
+        ],
+        // `#2644 vibe-talk-send-backlog-server-drain`: a settle that landed, and one that
+        // failed before any part could.
+        "LiveSendSettledEvent": [
+            to(&LiveSendSettledEvent {
+                key: "outgoing-m1-1-a".into(),
+                channel_id: vibe_talk::model::ChannelId("100".into()),
+                state: "posted".into(),
+                posted: 1,
+                parts: Vec::new(),
+                unsent: None,
+                detail: None,
+            }),
+            to(&LiveSendSettledEvent {
+                key: "outgoing-m1-2-b".into(),
+                channel_id: vibe_talk::model::ChannelId("100".into()),
+                state: "failed".into(),
+                posted: 0,
+                parts: Vec::new(),
+                unsent: None,
+                detail: Some("the provider refused the post".into()),
             }),
         ],
         "MessageLabelsResponse": [

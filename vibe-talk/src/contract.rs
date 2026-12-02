@@ -1789,6 +1789,13 @@ pub struct LiveSendSettledEvent {
     pub state: String,
     /// How many parts landed; 0 for a post that failed before any part could.
     pub posted: usize,
+    /// The parts that landed, as the post's own answer carried them: a page settles its
+    /// row from the event alone, with no round trip per message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<crate::model::Message>,
+    /// The text that did not land, for a post that landed in part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsent: Option<String>,
     /// Why a failed post failed. Absent for a post that landed whole.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,

@@ -6691,13 +6691,22 @@ async fn drain_one(state: AppState, post: crate::send_outbox::OutboxPost) -> Dra
         None,
     )
     .await;
-    let (settled_state, posted, detail) = match &result {
-        Ok((_, _, parts)) => ("posted", parts.len(), None),
-        Err(OpError::PartiallyPosted { posted, cause, .. }) => {
-            ("partial", *posted, Some(cause.clone()))
-        }
+    let (settled_state, posted, parts, unsent, detail) = match &result {
+        Ok((_, _, parts)) => ("posted", parts.len(), parts.clone(), None, None),
+        Err(OpError::PartiallyPosted {
+            posted,
+            unsent,
+            cause,
+            ..
+        }) => (
+            "partial",
+            *posted,
+            Vec::new(),
+            Some(unsent.clone()),
+            Some(cause.clone()),
+        ),
         Err(OpError::Chat(cause)) if cause.is_transient() => return DrainStep::Held,
-        Err(error) => ("failed", 0, Some(error.to_string())),
+        Err(error) => ("failed", 0, Vec::new(), None, Some(error.to_string())),
     };
     if let Err(error) = state.store.drop_outbox_post(&post.key).await {
         tracing::warn!(key = %post.key, %error, "a settled post stayed in the durable outbox");
@@ -6709,6 +6718,8 @@ async fn drain_one(state: AppState, post: crate::send_outbox::OutboxPost) -> Dra
             channel_id: channel,
             state: settled_state.to_owned(),
             posted,
+            parts,
+            unsent,
             detail,
         });
     DrainStep::Settled

@@ -88,6 +88,8 @@ export interface LiveStreamDependencies {
   ownSend?(id: string): boolean;
   noteOutgoingEcho(id: string): void;
   settleFromServer(id: string): void;
+  /** A queued post settled on the server (`#2644`): settle its outbox row from the event. */
+  noteSendSettled?(event: { key: string; state: string; posted: number; parts: unknown[]; unsent?: string | null; detail?: string | null }): void;
   noteSelfAuthor(authorId: unknown): void;
   loadState(): { freshness: string; freshAt: number; generation: number };
   renderChannelFreshness(): void;
@@ -226,6 +228,18 @@ function onStreamFrame(frame: LiveFrame): void {
       return;
     }
     if (deps.contractIs("LiveOlderEvent", event)) deps.onOlderEvent(event);
+    return;
+  }
+  // `#2644 vibe-talk-send-backlog-server-drain`. A queued post settled on the server: its
+  // row settles from this event, with its parts, and no round trip per message.
+  if (frame.event === "send_settled") {
+    let event = null;
+    try {
+      event = JSON.parse(frame.data || "null");
+    } catch (_error) {
+      return;
+    }
+    if (deps.contractIs("LiveSendSettledEvent", event)) deps.noteSendSettled?.(event);
     return;
   }
   // `#2279 vibe-talk-post-facto-labels`. A message's labels changed from a message menu, here or

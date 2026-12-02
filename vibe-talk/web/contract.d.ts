@@ -1690,6 +1690,47 @@ declare namespace VibeTalk {
   }
 
   /**
+   * One queued post's settle, published on the live streams the moment it lands (`#2644
+   * vibe-talk-send-backlog-server-drain`): the post's idempotency key, and whether it posted,
+   * landed in part, or failed. Carried as SSE event `send_settled`, with no `id`, so it never
+   * moves a resume cursor. A page settles the outbox row the key names from this event; a
+   * page that missed it learns the same outcome from the send log it already asks about.
+   * It carries no message text: `detail` says why a failed post failed, in the server's own
+   * refusal words, and a posted post's parts reach the page as the messages themselves.
+   */
+  interface LiveSendSettledEvent {
+    /**
+     * The channel the post went to.
+     */
+    channel_id: ChannelId;
+    /**
+     * Why a failed post failed. Absent for a post that landed whole.
+     */
+    detail?: string | null;
+    /**
+     * The post's idempotency key: the sending page's outbox entry id.
+     */
+    key: string;
+    /**
+     * The parts that landed, as the post's own answer carried them: a page settles its
+     * row from the event alone, with no round trip per message.
+     */
+    parts?: Message[];
+    /**
+     * How many parts landed; 0 for a post that failed before any part could.
+     */
+    posted: number;
+    /**
+     * `posted`, `partial` or `failed`.
+     */
+    state: string;
+    /**
+     * The text that did not land, for a post that landed in part.
+     */
+    unsent?: string | null;
+  }
+
+  /**
    * One chat message as the rest of the server sees it.
    */
   interface Message {
@@ -4296,6 +4337,7 @@ declare namespace VibeTalk {
     MessageLabelsResponse: MessageLabelsResponse;
     ThreadLayoutResponse: ThreadLayoutResponse;
     ChannelLayoutResponse: ChannelLayoutResponse;
+    LiveSendSettledEvent: LiveSendSettledEvent;
   }
 
   /** A contract type a peer may extend with new `type` tags. */

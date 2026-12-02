@@ -957,3 +957,72 @@ test("`#624 voice-page-modularity`: the outbox composition makes the store, the 
   composition.resumeOnOnline();
   assert.equal(log.at(-1), "resume", "the connection coming back did not resume retries");
 });
+
+test("`#2644 vibe-talk-send-backlog-server-drain`: the whole backlog goes in one batch, rows stay pending until their settle events, and an older server falls back", async () => {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const flush = async () => { for (let i = 0; i < 30; i += 1) await Promise.resolve(); };
+  const makeDispatch = (batch, calls) => {
+    const saved = new Map();
+    const storage = {
+      getItem: (key) => saved.get(key) ?? null,
+      setItem: (key, value) => saved.set(key, value),
+      removeItem: (key) => saved.delete(key),
+    };
+    const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+    const dispatch = createOutboxDispatch({
+      store, observations: new Map(), now: () => 100000,
+      clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+      cancellation: { create: () => null }, random: () => 0.5,
+      api: async (_path, options) => {
+        calls.push(options.body.text);
+        return { parts: [{ id: `${options.body.text}-1`, content: options.body.text, channel_id: "c", author_id: "me" }] };
+      },
+      batch,
+      token: () => "tok", identity: () => "me", online: () => true,
+      channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+      renderOutgoing: () => {}, renderRows: () => {},
+      placeReplyTarget: async () => "thread",
+      postsOnce: () => true, serviceOf: () => "upstream",
+      readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+      refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+      noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+      followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+      scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+      columnReplies: new Map(), quietly: (run) => run(),
+    });
+    return { store, dispatch };
+  };
+
+  // One batch, in the order written, and no per-message POST at all.
+  const batches = [];
+  const singleCalls = [];
+  const { store, dispatch } = makeDispatch(async (posts) => {
+    batches.push(posts.map((post) => post.text));
+    return { accepted: posts.map((post) => post.idempotency_key) };
+  }, singleCalls);
+  const request = (text, threadId) => ({ channel: "c", threadId, replyTo: null, text, marksRead: null });
+  void dispatch.queue(request("A", "t1"));
+  void dispatch.queue(request("B", "t1"));
+  void dispatch.queue(request("C", "t2"));
+  await flush();
+  assert.deepStrictEqual(batches, [["A", "B", "C"]], "the backlog did not go in one batch, in order");
+  assert.deepStrictEqual(singleCalls, [], "a handed-over post also went one at a time");
+  const entries = [...store.values()];
+  assert.ok(entries.every((entry) => entry.state === "sending" && entry.phase === "handed"),
+    "a handed-over row did not stay visibly pending until its settle event");
+  // Settles arrive out of order across threads; each row settles from its own event alone.
+  for (const entry of [...entries].reverse()) {
+    dispatch.noteSendSettled(entry.id, {
+      state: "posted", posted: 1,
+      parts: [{ id: `${entry.text}-1`, content: entry.text, channel_id: "c", author_id: "me" }],
+    });
+  }
+  assert.ok(entries.every((entry) => entry.state === "sent"), "a settle event did not settle its row");
+
+  // An older server (no batch route): the pump sends one at a time, as before.
+  const fallbackCalls = [];
+  const older = makeDispatch(async () => null, fallbackCalls);
+  void older.dispatch.queue(request("A", "t1"));
+  await flush();
+  assert.deepStrictEqual(fallbackCalls, ["A"], "an older server did not get the one-at-a-time send");
+});

@@ -5195,3 +5195,157 @@ async fn the_page_and_its_json_go_out_compressed_and_a_live_stream_does_not() {
         None
     );
 }
+
+/// Wait until the durable outbox holds nothing queued: a condition, never a duration.
+async fn outbox_drained(harness: &Harness) {
+    for _ in 0..400 {
+        let (_, count) = call(
+            harness,
+            "GET",
+            "/api/v1/reply/outbox/count",
+            Some(READ_TOKEN),
+            None,
+        )
+        .await;
+        if count["queued"] == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the durable outbox never drained");
+}
+
+#[tokio::test]
+async fn a_batch_backlog_drains_exactly_once_in_order_per_destination() {
+    let harness = harness();
+    seed_lead_channel(&harness);
+    // The second destination: replies to one root, which queue as their own thread.
+    let root = harness
+        .discord
+        .seed(&ChannelId(WRITE_CHANNEL.to_owned()), "owner", "walk root");
+    // A fake provider outage: every post fails until it is restored.
+    harness.discord.set_post_outage(true);
+    let mut posts = Vec::new();
+    for destination in ["main", "thread"] {
+        for index in 0..15 {
+            let mut post = serde_json::json!({
+                "channel_id": WRITE_CHANNEL,
+                "text": format!("{destination}-{index}"),
+                "idempotency_key": format!("walk-{destination}-{index}"),
+            });
+            if destination == "thread" {
+                post["reply_to"] = serde_json::json!(root.0);
+            }
+            posts.push(post);
+        }
+    }
+    let (status, answer) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": posts })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "the batch was not accepted: {answer}"
+    );
+    assert_eq!(answer["accepted"].as_array().map(Vec::len), Some(30));
+    let (_, count) = call(
+        &harness,
+        "GET",
+        "/api/v1/reply/outbox/count",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        count["queued"], 30,
+        "the filed backlog was not durable at once"
+    );
+    assert!(
+        harness.discord.posted().is_empty(),
+        "a post went out during the outage"
+    );
+
+    // The provider returns: the drain finishes every post exactly once, each
+    // destination in the order written, with no further page request but the wake.
+    harness.discord.set_post_outage(false);
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    outbox_drained(&harness).await;
+    let posted = harness.discord.posted();
+    assert_eq!(
+        posted.len(),
+        30,
+        "not every queued post landed exactly once: {posted:?}"
+    );
+    for destination in ["main", "thread"] {
+        let landed: Vec<&str> = posted
+            .iter()
+            .map(|post| post.content.as_str())
+            .filter(|text| text.starts_with(destination))
+            .collect();
+        let expected: Vec<String> = (0..15)
+            .map(|index| format!("{destination}-{index}"))
+            .collect();
+        assert_eq!(
+            landed,
+            expected.iter().map(String::as_str).collect::<Vec<_>>(),
+            "{destination} did not drain in the order written"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_filed_backlog_survives_until_a_later_drain_takes_it() {
+    // The restart leg at the boundary a restart crosses: posts filed durably while the
+    // provider is out are still the server's afterwards, and a drain that starts later
+    // (as the startup drain does) posts each exactly once.
+    let harness = harness();
+    seed_lead_channel(&harness);
+    harness.discord.set_post_outage(true);
+    let posts: Vec<Value> = (0..3)
+        .map(|index| {
+            serde_json::json!({
+                "channel_id": WRITE_CHANNEL,
+                "text": format!("held-{index}"),
+                "idempotency_key": format!("walk-held-{index}"),
+            })
+        })
+        .collect();
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": posts })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    harness.discord.set_post_outage(false);
+    // A later wake, as the startup drain is after a restart, takes the filed posts.
+    let _ = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [] })),
+    )
+    .await;
+    outbox_drained(&harness).await;
+    assert_eq!(
+        harness.discord.posted().len(),
+        3,
+        "a filed post was lost or doubled"
+    );
+}

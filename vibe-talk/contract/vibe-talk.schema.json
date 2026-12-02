@@ -2218,6 +2218,57 @@
       ],
       "type": "object"
     },
+    "LiveSendSettledEvent": {
+      "description": "One queued post's settle, published on the live streams the moment it lands (`#2644\nvibe-talk-send-backlog-server-drain`): the post's idempotency key, and whether it posted,\nlanded in part, or failed. Carried as SSE event `send_settled`, with no `id`, so it never\nmoves a resume cursor. A page settles the outbox row the key names from this event; a\npage that missed it learns the same outcome from the send log it already asks about.\nIt carries no message text: `detail` says why a failed post failed, in the server's own\nrefusal words, and a posted post's parts reach the page as the messages themselves.",
+      "properties": {
+        "channel_id": {
+          "$ref": "#/$defs/ChannelId",
+          "description": "The channel the post went to."
+        },
+        "detail": {
+          "description": "Why a failed post failed. Absent for a post that landed whole.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "The post's idempotency key: the sending page's outbox entry id.",
+          "type": "string"
+        },
+        "parts": {
+          "description": "The parts that landed, as the post's own answer carried them: a page settles its\nrow from the event alone, with no round trip per message.",
+          "items": {
+            "$ref": "#/$defs/Message"
+          },
+          "type": "array"
+        },
+        "posted": {
+          "description": "How many parts landed; 0 for a post that failed before any part could.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "description": "`posted`, `partial` or `failed`.",
+          "type": "string"
+        },
+        "unsent": {
+          "description": "The text that did not land, for a post that landed in part.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "channel_id",
+        "state",
+        "posted"
+      ],
+      "type": "object"
+    },
     "Message": {
       "description": "One chat message as the rest of the server sees it.",
       "properties": {
@@ -5819,6 +5870,9 @@
     },
     {
       "$ref": "#/$defs/ChannelLayoutResponse"
+    },
+    {
+      "$ref": "#/$defs/LiveSendSettledEvent"
     }
   ],
   "description": "Generated from vibe-talk/src/contract.rs by `make -C vibe-talk contract`. Do not edit.",

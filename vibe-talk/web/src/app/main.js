@@ -8398,7 +8398,7 @@ const liveStream = createLiveStream({
   threadOf, loadCanon,
   replayLedger,
   replaysWaiting: () => replayLedger.waiting(), readLedgerEpoch: () => readLedger.epoch(),
-  buildCopyOn, noteRemoved, liveFollow, noteOutgoingEcho: (id) => noteOutgoingEcho(id), settleFromServer: (id) => settleFromServer(id), noteSelfAuthor,
+  buildCopyOn, noteRemoved, liveFollow, noteOutgoingEcho: (id) => noteOutgoingEcho(id), settleFromServer: (id) => settleFromServer(id), noteSendSettled: (event) => outboxDispatch.noteSendSettled(event.key, /** @type {any} */ (event)), noteSelfAuthor,
   loadState, renderChannelFreshness, channelReads, columns, queueDiscordLoad,
   noteStartsRead, hiddenStream: { noteMessage: () => hiddenStream.noteMessage(), noteMutation: () => hiddenStream.noteMutation() },
   followReplyStore, followPlacement, inSideThread, inColumn, el, idsOf, renderOutgoingMessages: () => renderOutgoingMessages(), ownPosts, liveEvents, entryLandingHolds, sideShowing, hiddenEmpty, listStateNewestId: (id) => { listState().newestId = id; }, scrollToNewest, setJumpNewest, renderScrollTools, requestVisibleSummaries, saveChannelScope, mutationRefresh,
@@ -8451,6 +8451,16 @@ const outboxDispatch = createOutboxDispatch({
   cancellation: { create: () => browserPorts().cancellation.create() },
   random: () => Math.random(), api, token, identity: () => tokenFingerprint(token()),
   online: () => connectivity.online(),
+  // `#2644 vibe-talk-send-backlog-server-drain`. The whole backlog in one request; an older
+  // server's unknown route reads as `null`, and dispatch sends one at a time as before.
+  batch: async (posts) => {
+    try {
+      return /** @type {any} */ (await api("/api/v1/reply/batch", { method: "POST", body: { posts } }));
+    } catch (error) {
+      if (error && /** @type {any} */ (error).status === 404) return null;
+      throw error;
+    }
+  },
   visible: () => typeof document === "undefined" || document.visibilityState !== "hidden",
   channelWritable: (channel) => knownChannel(channel)?.writable !== false,
   originView: () => selection().view, persist: () => persistOutgoingMessages(),

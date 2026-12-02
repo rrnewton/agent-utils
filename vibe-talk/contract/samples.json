@@ -1123,6 +1123,21 @@
       "missed": 12
     }
   ],
+  "LiveSendSettledEvent": [
+    {
+      "channel_id": "100",
+      "key": "outgoing-m1-1-a",
+      "posted": 1,
+      "state": "posted"
+    },
+    {
+      "channel_id": "100",
+      "detail": "the provider refused the post",
+      "key": "outgoing-m1-2-b",
+      "posted": 0,
+      "state": "failed"
+    }
+  ],
   "Message": [
     {
       "author": "someone",

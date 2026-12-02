@@ -96,6 +96,26 @@ export interface OutgoingBody {
   idempotency_key?: string;
 }
 
+/** One post of a batch hand-over (`#2644`): the reply's fields and its key. */
+export interface OutgoingBatchPost {
+  channel_id: string;
+  text: string;
+  reply_to?: string;
+  thread_id?: string;
+  post_to_main?: boolean;
+  raw?: boolean;
+  idempotency_key: string;
+}
+
+/** A queued post's settle as the live stream carries it (`#2644`). */
+export interface SendSettled {
+  state: string;
+  posted: number;
+  parts: OutgoingPart[];
+  unsent?: string | null;
+  detail?: string | null;
+}
+
 /** A send failure as dispatch branches on it. */
 export type DispatchFailure = Error & {
   network?: boolean;
@@ -135,6 +155,14 @@ export interface OutboxDispatchDependencies {
   cancellation: CancellationPort;
   random(): number;
   api(path: string, options?: { method?: string; body?: OutgoingBody; signal?: CancelSignal }): Promise<unknown>;
+  /**
+   * Hand the whole backlog over at once (`#2644`): the server files every post durably,
+   * posts per destination in the order written, and settles each on the live stream.
+   * Absent where the page has no batch transport (unit fixtures); a refusal the server
+   * gives as unknown-route is answered as `null` by the page, and dispatch falls back to
+   * one attempt at a time, as before.
+   */
+  batch?(posts: OutgoingBatchPost[]): Promise<{ accepted: string[] } | null>;
   token(): string;
   identity(): unknown;
   online(): boolean;
@@ -187,6 +215,8 @@ export interface OutboxDispatch {
   editable(entry: DispatchEntry): boolean;
   waitingItsTurn(entry: DispatchEntry): boolean;
   attempting(id: string): boolean;
+  /** Settle a handed-over post from its live-stream event (`#2644`). */
+  noteSendSettled(id: string, settled: SendSettled): void;
   cancelRetry(id: string): void;
   hold(entry: DispatchEntry, hold: { at: number; offline: boolean; unsent: boolean }): void;
   drop(id: string): void;
@@ -462,14 +492,174 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     for (const resolve of waiters) resolve();
   }
 
+  // --- the whole backlog at once (`#2644 vibe-talk-send-backlog-server-drain`) -----------------
+  //
+  // The owner pressed retry once on dozens of held messages and watched them drain one at
+  // a time, each waiting on its own confirmation. Now the queued backlog goes to the
+  // server in ONE request: the server files each post durably, posts per destination in
+  // the order written with destinations in parallel, and settles each post on the live
+  // stream. A handed-over entry stays in this page's own store, visibly pending
+  // (`sending`, phase `handed`), until its settle event arrives — not merely the batch's
+  // acceptance — and a settle the page never hears of leaves the row exactly where a lost
+  // answer leaves it today, for `#2614`'s rules on reopen. A server without the batch
+  // route answers as unknown and the pump falls back to one attempt at a time, as before.
+
+  let batchInFlight = false;
+  let batchUnsupported = false;
+  let batchScheduled = false;
+
+  /**
+   * Hand every queued, placed, keyed entry over in one request. Asked on every pump;
+   * the asking is coalesced over one turn, so a backlog written or retried in one turn
+   * goes as one batch, while a lone send goes at once rather than waiting to be joined.
+   */
+  function handOffQueued(): void {
+    if (!deps.batch || batchInFlight || batchUnsupported || batchScheduled) return;
+    batchScheduled = true;
+    void Promise.resolve().then(() => {
+      batchScheduled = false;
+      handOffNow();
+    });
+  }
+
+  /** The hand-over itself: every queued, placed, keyed entry, in the order written. */
+  function handOffNow(): void {
+    if (!deps.batch || batchInFlight || batchUnsupported) return;
+    const queued = [...outbox.values()].filter((entry) =>
+      entry.state === "sending" && entry.phase === "queued" && !needsPlacing(entry) &&
+      IDEMPOTENCY_KEY.test(entry.id) && entry.remaining);
+    if (!queued.length || !deps.online() || !currentCredential()) return;
+    batchInFlight = true;
+    for (const entry of queued) entry.phase = "handing";
+    persistOutgoingMessages();
+    const posts: OutgoingBatchPost[] = queued.map((entry) => {
+      const wire = entry.wire && entry.wire.text === entry.remaining ? entry.wire : null;
+      const post: OutgoingBatchPost = {
+        channel_id: entry.channel,
+        text: entry.remaining,
+        idempotency_key: entry.id,
+      };
+      const replyTo = wire ? wire.replyTo : (entry.replyTo && !entry.continueIn ? entry.replyTo : null);
+      const threadId = wire ? wire.threadId : (entry.continueIn || entry.threadId || null);
+      if (replyTo) post.reply_to = replyTo;
+      if (threadId) post.thread_id = threadId;
+      if ((wire ? wire.postToMain : entry.postToMain === true) && !entry.continueIn) post.post_to_main = true;
+      if ((wire ? wire.raw : entry.raw === true) && !entry.continueIn) post.raw = true;
+      return post;
+    });
+    deps.batch(posts).then((answer) => {
+      batchInFlight = false;
+      if (!answer) {
+        // An older server: never ask it again, and let the pump send as it always has.
+        batchUnsupported = true;
+        for (const entry of queued) {
+          if (outbox.get(entry.id) === entry && entry.phase === "handing") entry.phase = "queued";
+        }
+        persistOutgoingMessages();
+        pumpOutgoing();
+        return;
+      }
+      const accepted = new Set(answer.accepted);
+      for (const entry of queued) {
+        if (outbox.get(entry.id) !== entry || entry.phase !== "handing") continue;
+        if (!accepted.has(entry.id)) {
+          entry.phase = "queued";
+          continue;
+        }
+        entry.phase = "handed";
+        const credential = outgoingQueuedUnder.has(entry.id)
+          ? outgoingQueuedUnder.get(entry.id)! : currentCredential();
+        outgoingJobs.set(entry.id, { credential, stopped: false, cancel: null, attemptOver: false });
+      }
+      persistOutgoingMessages();
+      renderOutgoingEverywhere();
+      pumpOutgoing();
+    }, () => {
+      // The batch route itself failed: send one at a time for this page, as before,
+      // rather than asking a failing route on every pump.
+      batchInFlight = false;
+      batchUnsupported = true;
+      for (const entry of queued) {
+        if (outbox.get(entry.id) === entry && entry.phase === "handing") entry.phase = "queued";
+      }
+      persistOutgoingMessages();
+      pumpOutgoing();
+    });
+  }
+
+  /**
+   * Settle a handed-over entry from its live-stream event: no round trip per message, and
+   * the parts travel with the event. A post that landed in part keeps its unsent remainder
+   * as `unconfirmed`, as a 207 leaves it today; a failed post is the server's permanent
+   * refusal, left to the reader.
+   */
+  function noteSendSettled(id: string, settled: SendSettled): void {
+    const entry = outbox.get(id);
+    if (!entry || (entry.phase !== "handed" && entry.phase !== "handing")) return;
+    const job = outgoingJobs.get(id);
+    if (job) job.attemptOver = true;
+    outgoingJobs.delete(id);
+    entry.phase = "";
+    entry.progress = null;
+    entry.confirming = false;
+    if (settled.state === "posted" && settled.parts.length &&
+        settled.parts.every((part) => part && part.id &&
+          (!part.channel_id || String(part.channel_id) === entry.channel))) {
+      entry.parts = settled.parts.map((part) => ({
+        ...part, id: String(part.id), channel_id: entry.channel, content: String(part.content || ""),
+      }));
+      entry.postedCount += entry.parts.length;
+      deps.noteOwnSent(entry.parts.map((part) => part.id));
+      if (!entry.threadId) {
+        entry.continueIn = entry.parts.slice(1).map((part) => deps.threadOf(part)).find(Boolean) || entry.continueIn;
+      }
+      entry.state = "sent";
+      entry.upstreamTick = true;
+      entry.tickFailed = false;
+      entry.detail = "";
+      entry.sentAt = now();
+      deps.armSentReceipt(entry);
+      deps.noteSelfAuthor(entry.parts[0]!.author_id);
+      deps.noteStartsRead(entry.parts);
+      if (entry.channel === deps.selectedChannel()) {
+        for (const part of entry.parts) deps.appendPart(part);
+      }
+      if (entry.marksRead) deps.markSentRead(entry);
+    } else if (settled.state === "partial") {
+      entry.postedCount += Math.max(0, settled.posted || 0);
+      entry.remaining = typeof settled.unsent === "string" ? settled.unsent : "";
+      entry.state = "unconfirmed";
+      entry.mayHavePosted = true;
+      entry.tickFailed = true;
+      entry.detail = deps.redact(settled.detail
+        ? deps.readableCause(settled.detail, deps.serviceOf(entry.channel))
+        : "The remaining delivery could not be confirmed.");
+    } else {
+      entry.state = "failed";
+      entry.tickFailed = true;
+      entry.detail = deps.redact(settled.detail
+        ? deps.readableCause(settled.detail, deps.serviceOf(entry.channel))
+        : "This message was not sent.");
+    }
+    settleOutgoing(id);
+    persistOutgoingMessages();
+    deps.renderRows();
+    if (columnReplies.has(id)) deps.reportColumnReply(entry);
+    pumpOutgoing();
+  }
+
   /** Start every queued message that has nothing to wait for any more, in the order written. */
   function pumpOutgoing(): void {
+    handOffQueued();
     // Starting one can finish it at once — signed out, offline — and that asks for a pump of its own, which
     // makes this one go round again (`outgoingPump`).
     outgoingPump.pump(() => {
       for (const entry of [...outbox.values()]) {
         if (outbox.get(entry.id) !== entry || entry.state !== "sending" ||
             entry.phase !== "queued" || outgoingJobs.has(entry.id) || outgoingBlocker(entry)) continue;
+        // The server takes the whole backlog at once where it has the batch route
+        // (`#2644`): a placed, keyed entry waits for the hand-over, not for its own POST.
+        if (deps.batch && !batchUnsupported && !needsPlacing(entry) && IDEMPOTENCY_KEY.test(entry.id)) continue;
         startOutgoing(entry);
       }
     });
@@ -1188,6 +1378,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     editable,
     waitingItsTurn,
     attempting,
+    noteSendSettled,
     cancelRetry: cancelOutgoingRetry,
     hold: holdOutgoingMessage,
     drop: dropOutgoing,
