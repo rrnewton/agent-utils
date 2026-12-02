@@ -198,6 +198,7 @@ def test_linked_worktree_layout_refuses_and_leaves_others_untouched(
     (linked / "b.txt").write_text("slot b work\n", encoding="utf-8")
     head_a = _git(repo, "rev-parse", "HEAD")
     head_b = _git(linked, "rev-parse", "HEAD")
+    status_a = _git(repo, "status", "--porcelain")
     status_b = _git(linked, "status", "--porcelain")
 
     with pytest.raises(cli.Refusal, match="shared-worktree layout"):
@@ -207,6 +208,7 @@ def test_linked_worktree_layout_refuses_and_leaves_others_untouched(
         )
 
     assert _git(repo, "rev-parse", "HEAD") == head_a
+    assert _git(repo, "status", "--porcelain") == status_a
     assert _git(linked, "rev-parse", "HEAD") == head_b
     assert _git(linked, "status", "--porcelain") == status_b
     refs = subprocess.run(
@@ -214,3 +216,38 @@ def test_linked_worktree_layout_refuses_and_leaves_others_untouched(
         check=True, capture_output=True, text=True,
     ).stdout
     assert "refs/rescue/" not in refs
+
+
+def test_linked_worktree_side_refuses(tmp_path: Path) -> None:
+    repo, _remote = _repo(tmp_path)
+    linked = tmp_path / "linked-b"
+    _git(repo, "worktree", "add", "-q", "-b", "slot-b", str(linked))
+    (linked / "b.txt").write_text("slot b work\n", encoding="utf-8")
+    head_b = _git(linked, "rev-parse", "HEAD")
+
+    with pytest.raises(cli.Refusal, match="shared-worktree layout"):
+        cli._execute_ttl_rescue(
+            linked, slot="slot-b", date_str="20261114", remote="origin",
+            bundle_path=tmp_path / "bundles" / "slot-b.bundle",
+        )
+
+    assert _git(linked, "rev-parse", "HEAD") == head_b
+    assert "b.txt" in _git(linked, "status", "--porcelain")
+
+
+def test_missing_dotgit_inside_parent_repo_refuses(tmp_path: Path) -> None:
+    repo, _remote = _repo(tmp_path)
+    slotlike = repo / "slotlike"
+    slotlike.mkdir()
+    (slotlike / "loose.txt").write_text("loose\n", encoding="utf-8")
+    head = _git(repo, "rev-parse", "HEAD")
+    status = _git(repo, "status", "--porcelain")
+
+    with pytest.raises(cli.Refusal, match="not the slot's own checkout"):
+        cli._execute_ttl_rescue(
+            slotlike, slot="slot-c", date_str="20261114", remote="origin",
+            bundle_path=tmp_path / "bundles" / "slot-c.bundle",
+        )
+
+    assert _git(repo, "rev-parse", "HEAD") == head
+    assert _git(repo, "status", "--porcelain") == status

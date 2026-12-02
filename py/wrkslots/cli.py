@@ -33767,6 +33767,62 @@ def _ttl_hook_ref_name(
     return _ttl_rescue_ref(slot, date_str, branch, root)
 
 
+def _ttl_rescue_standalone_worktree(checkout_dir: Path, slot: str) -> Path:
+    """The checkout's sole worktree, or a by-name refusal (#2727).
+
+    Read-only layout proof for the interim guard: ``git worktree list``
+    from ``checkout_dir`` must list exactly one worktree, that entry
+    must be ``checkout_dir`` itself, and the repository toplevel must
+    agree. Without its own ``.git``, Git searches upward and would
+    otherwise name (and rescue) an enclosing repository.
+    """
+    listing = _GitVcs._run(
+        checkout_dir, ["worktree", "list", "--porcelain"], check=False
+    )
+    worktrees = [
+        Path(line[len("worktree "):])
+        for line in listing.stdout.splitlines()
+        if line.startswith("worktree ")
+    ]
+    if listing.returncode != 0 or not worktrees:
+        raise Refusal(
+            f"ttl rescue refused for slot {slot}: no Git worktree is "
+            f"listed at {checkout_dir}; the checkout cannot be "
+            "identified as a standalone clone. state: REFUSED -- no "
+            "checkout was rescued or removed. remedy: restore the "
+            "checkout's Git metadata, or wait for the scoped rescue "
+            "(#2727 wrkslots-ttl-rescue-unscoped)"
+        )
+    if len(worktrees) != 1:
+        raise Refusal(
+            f"ttl rescue refused for slot {slot}: shared-worktree layout "
+            f"at {checkout_dir} lists {len(worktrees)} worktrees "
+            f"({', '.join(str(worktree) for worktree in worktrees)}); "
+            "only a standalone clone with exactly one worktree can be "
+            "rescued safely. state: REFUSED -- no checkout was rescued "
+            "or removed. remedy: tear down from a standalone clone, or "
+            "wait for the scoped rescue (#2727 wrkslots-ttl-rescue-unscoped)"
+        )
+    listed = worktrees[0]
+    toplevel = _GitVcs._run(
+        checkout_dir, ["rev-parse", "--show-toplevel"], check=False
+    )
+    if (
+        listed.resolve() != checkout_dir.resolve()
+        or toplevel.returncode != 0
+        or Path(toplevel.stdout.strip()).resolve() != checkout_dir.resolve()
+    ):
+        raise Refusal(
+            f"ttl rescue refused for slot {slot}: the worktree listed "
+            f"at {checkout_dir} is {listed}, not the slot's own "
+            "checkout; the layout cannot be scoped safely. state: "
+            "REFUSED -- no checkout was rescued or removed. remedy: "
+            "restore the checkout's Git metadata, or wait for the "
+            "scoped rescue (#2727 wrkslots-ttl-rescue-unscoped)"
+        )
+    return listed
+
+
 def _execute_ttl_rescue(
     checkout_dir: Path,
     *,
@@ -33790,10 +33846,11 @@ def _execute_ttl_rescue(
 
     Interim safety guard (#2727 wrkslots-ttl-rescue-unscoped): refuse
     unless the checkout is a standalone clone — ``git worktree list``
-    from the checkout must list exactly one worktree. A shared
-    repository with linked worktrees would otherwise rescue (commit
-    and push) every other lane's worktree. The full scoped rescue
-    supersedes this guard.
+    from the checkout must list exactly one worktree, and that entry
+    must be this checkout (see _ttl_rescue_standalone_worktree). A
+    shared repository with linked worktrees would otherwise rescue
+    (commit and push) every other lane's worktree. The full scoped
+    rescue supersedes this guard.
     """
 
     def git(path: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -33819,22 +33876,7 @@ def _execute_ttl_rescue(
             suffix += 1
             candidate = f"{ref}-{suffix}"
 
-    listing = git(checkout_dir, "worktree", "list", "--porcelain").stdout
-    worktrees = [
-        Path(line[len("worktree "):])
-        for line in listing.splitlines()
-        if line.startswith("worktree ")
-    ] or [checkout_dir]
-    if len(worktrees) != 1:
-        raise Refusal(
-            f"ttl rescue refused for slot {slot}: shared-worktree layout "
-            f"at {checkout_dir} lists {len(worktrees)} worktrees "
-            f"({', '.join(str(worktree) for worktree in worktrees)}); "
-            "only a standalone clone with exactly one worktree can be "
-            "rescued safely. state: REFUSED -- no checkout was rescued "
-            "or removed. remedy: tear down from a standalone clone, or "
-            "wait for the scoped rescue (#2727 wrkslots-ttl-rescue-unscoped)"
-        )
+    worktrees = [_ttl_rescue_standalone_worktree(checkout_dir, slot)]
     branches = [
         line
         for line in git(
@@ -33968,11 +34010,11 @@ def _execute_ttl_teardown(
 ) -> _TtlTeardownReceipt:
     """Deterministic teardown for one past-T+3 d checkout (#1293 slice 4).
 
-    Rescue runs first and never vetoes removal: whatever rescue could not
-    push is held by the verified bundle the rescue wrote, the outcome is
-    recorded in the receipt, and the checkout tree is then removed. The
-    only refusal is a caller error (no Git checkout at the path); a slot
-    that reached this rung has no refusal left. Real slot removal wires
+    Rescue runs first: whatever rescue could not push is held by the
+    verified bundle the rescue wrote, the outcome is recorded in the
+    receipt, and the checkout tree is then removed. Refusals: no Git
+    checkout at the path, and — under the #2727 interim guard — any
+    layout that is not a standalone clone. Real slot removal wires
     this through the removal machinery and its lock pattern; this
     executor is the fixture-proven core that wiring calls.
     """
@@ -34036,6 +34078,12 @@ def _execute_ttl_slot_rescue(
             f"slot {record.slot} is not past its TTL; ttl rescue does nothing"
         )
     date_str = now.astimezone(dt.timezone.utc).strftime("%Y%m%d")
+    # Interim guard (#2727): prove every checkout's layout before any
+    # rescue side effect, so a refusal never follows a partial rescue.
+    for checkout in record.checkouts:
+        _ttl_rescue_standalone_worktree(
+            _stored_path(config, checkout.path, "checkout path"), record.slot
+        )
     receipts: list[_TtlRescueReceipt] = []
     for checkout in record.checkouts:
         path = _stored_path(config, checkout.path, "checkout path")
@@ -34097,8 +34145,8 @@ def _execute_ttl_slot_teardown(
 
     Rescue runs first (outside any registry lock, as the lock-narrowing
     pattern requires of slow work), then the slot tree is removed. A
-    failed rescue is held by its verified bundle and reported in the
-    receipt; it never keeps the slot. Since #1491 a live owner or an
+    rescue refusal (including the #2727 interim layout guard) keeps the
+    slot. Since #1491 a live owner or an
     active HOLD refuses before any rescue side effect, exactly as
     ``remove`` refuses. Archiving the registry row stays with the
     removal machinery; this core is proven on fixture projects only.
