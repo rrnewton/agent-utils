@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-30T15:47:00-05:00
-updated_at: 2026-11-30T15:47:00-05:00
+updated_at: 2026-12-02T14:21:54-05:00
 ---
 
 # Description
@@ -34,3 +34,5 @@ Step 0 (in progress on this lane): the archived dress in `05-inbox-view.css` (`-
 # Notes
 
 Filed 2026-11-30 by mu-pinarchive for coordb; the number was pre-assigned. Owner ask 2026-11-30 2:57 PM ET; liaison spec 1344, look approved in liaison 1374. Related: `#206 pin-message`, `#1850 vibe-talk-fold-separator-shows-pinned`, `#1990 vibe-talk-archive-single-row-dress`.
+
+Landed on main 2026-12-02 as `27c84e891a670d91be46f3c491698ba8d21de96c` (gate row `1796235394294555517-899e2ac1` PASS, the pinned-archived walk green inside it). Live after the cert-batch deploy; this issue stays open until then. Follow-up left open by liaison 1446: deepening the light-theme greyed ink if the owner finds the 0.68 tier too faint once live.
