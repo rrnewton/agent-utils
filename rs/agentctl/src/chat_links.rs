@@ -843,19 +843,19 @@ mod tests {
         // Stored qualified and bare shapes name the same row; another
         // conversation's id names none.
         assert_eq!(
-            reply_to_message_id("C0CC755QYSK", "C0CC755QYSK/messages/1794772223.198289").as_deref(),
+            reply_to_message_id("C0TESTCHAN1", "C0TESTCHAN1/messages/1794772223.198289").as_deref(),
             Some("1571613355846664481")
         );
         assert_eq!(
-            reply_to_message_id("C0CC755QYSK", "1794772223.198289").as_deref(),
+            reply_to_message_id("C0TESTCHAN1", "1794772223.198289").as_deref(),
             Some("1571613355846664481")
         );
         assert_eq!(
-            reply_to_message_id("C0CC755QYSK", "C999999999/messages/1794772223.198289"),
+            reply_to_message_id("C0TESTCHAN1", "C999999999/messages/1794772223.198289"),
             None
         );
         assert_eq!(
-            reply_to_message_id("C0CC755QYSK", "spaces/x/messages/y"),
+            reply_to_message_id("C0TESTCHAN1", "spaces/x/messages/y"),
             None
         );
     }
