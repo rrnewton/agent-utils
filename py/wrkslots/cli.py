@@ -1239,6 +1239,20 @@ _AGENT_REMOVE_BATCH_YIELD_SECONDS = 0.25
 # took 6.7 to 10.1 seconds and the lsof +D it replaces took 34 to 53 seconds;
 # deleting that tree with shutil.rmtree took 10.8 seconds.
 _AGENT_REMOVE_BATCH_ITEM_SECONDS = 60.0
+#: #2718: CPU budget for one undeclared-nested-linked-worktree scan on a
+#: remove path that has no agent-batch item deadline (a validate remove,
+#: an ordinary remove, retire-pending). This is a hang backstop, not an
+#: interactive timeout: the default is at least 10x the scan measured on
+#: a large same-filesystem fixture (measurement recorded in the issue
+#: Notes), CPU-seconds so it is load-invariant, and ``--scan-seconds``
+#: may only raise it (see ``_resolve_scan_seconds``). On expiry the scan
+#: refuses fail-closed (``moment``) and nothing is deleted.
+_UNDECLARED_SCAN_DEFAULT_CPU_SECONDS = 600.0
+_UNDECLARED_SCAN_MAX_CPU_SECONDS = 3600.0
+#: The ``--scan-seconds`` choice of the command in flight, if any.
+_UNDECLARED_SCAN_SECONDS: contextvars.ContextVar[float | None] = (
+    contextvars.ContextVar("wrkslots_undeclared_scan_seconds", default=None)
+)
 # Each initialized submodule salvage has to visit adds this much to an
 # item's budget (#954): a slot carrying several nested submodules used
 # up the flat 60 s in salvage Git work before any census ran. The base
@@ -19701,6 +19715,8 @@ def _assert_target_record_storage_consistent(
     tolerate_absent_slot_directory: bool = False,
     tolerate_foreign_registrations: tuple[dict[str, str], ...] = (),
     refuse_undeclared_nested_linked: bool = False,
+    skip_undeclared_walk: bool = False,
+    scan_seconds: float | None = None,
 ) -> bool:
     """Refuse physical or Git drift attributable to one requested record.
 
@@ -19777,6 +19793,8 @@ def _assert_target_record_storage_consistent(
             (config.root / path).absolute() for path in foreign_paths
         },
         refuse_undeclared_nested_linked=refuse_undeclared_nested_linked,
+        skip_undeclared_walk=skip_undeclared_walk,
+        scan_seconds=scan_seconds,
     )
     return absent_tolerated
 
@@ -19786,6 +19804,10 @@ def _undeclared_nested_linked_worktree(
     expected_common_by_path: Mapping[Path, Path],
     tolerated_paths: AbstractSet[Path],
     cache_patterns_by_checkout: Mapping[Path, tuple[str, ...]],
+    *,
+    declared_paths: AbstractSet[Path] = frozenset(),
+    stat_fn: Callable[[Path], os.stat_result] = os.lstat,
+    undeclared_mounts: list[Path] | None = None,
 ) -> tuple[Path, Path, Path] | None:
     """First undeclared linked worktree inside ``target_slot`` (#2309).
 
@@ -19801,32 +19823,39 @@ def _undeclared_nested_linked_worktree(
     path order, or ``None``.  An unreadable gitfile inside the slot
     fails closed by the caller: its repository cannot be proven
     declared.
+
+    The walk never descends across a mount boundary (#2718): a
+    subdirectory on a different filesystem than the slot root (an
+    Eden/FUSE checkout is its own mount) is judged without descending.
+    A declared mount root gets only its own ``.git`` file probed, one
+    lstat, no descent (a tolerated mount root is forgiven outright);
+    any other mount root is
+    appended to ``undeclared_mounts`` so the caller refuses it
+    fail-closed by name.  Accepted residual: a linked worktree of a
+    repository declared by no record, hidden deep inside a *declared*
+    mount, is seen by neither this probe nor the registration loop;
+    descending a declared Eden tree is the defect #2718 fixes.  Every
+    256 directories spends the active CPU budget (#2219 machinery, see
+    ``_item_seconds_left``) and every 4096 reports progress on stderr.
     """
 
     candidates: list[tuple[Path, Path, Path]] = []
     unreadable: list[Path] = []
-    visited = 0
-    for dirpath, dirnames, _filenames in os.walk(target_slot):
-        visited += 1
-        if visited % 256 == 0:
-            # Inside a remove-agent-batch item this spends that item's
-            # #2219 CPU work budget and raises its named ``moment``
-            # refusal when spent (fail closed, nothing deleted); with
-            # no item deadline it returns None and the scan continues.
-            _item_seconds_left(
-                "undeclared nested linked worktree scan in target slot"
-            )
-        dirnames[:] = sorted(name for name in dirnames if name != ".git")
-        marker = Path(dirpath) / ".git"
+    mounts: list[Path] = undeclared_mounts if undeclared_mounts is not None else []
+
+    def classify(directory: Path, *, probe: bool = False) -> None:
+        marker = directory / ".git"
         try:
             mode = os.lstat(marker).st_mode
         except OSError:
-            continue
+            return
         if stat.S_ISDIR(mode):
-            continue
-        candidate = Path(dirpath).absolute()
-        if candidate in expected_common_by_path or candidate in tolerated_paths:
-            continue
+            return
+        candidate = directory.absolute()
+        if not probe and (
+            candidate in expected_common_by_path or candidate in tolerated_paths
+        ):
+            return
         in_cache = any(
             _path_is_within(candidate, checkout_path)
             and any(
@@ -19838,7 +19867,7 @@ def _undeclared_nested_linked_worktree(
             for checkout_path, patterns in cache_patterns_by_checkout.items()
         )
         if in_cache:
-            continue
+            return
         gitdir: Path | None = None
         try:
             for line in marker.read_text(
@@ -19860,9 +19889,9 @@ def _undeclared_nested_linked_worktree(
             gitdir = None
         if gitdir is None:
             unreadable.append(candidate)
-            continue
+            return
         if gitdir.parent.name != "worktrees":
-            continue
+            return
         common = gitdir.parent.parent
         commondir = gitdir / "commondir"
         try:
@@ -19881,13 +19910,69 @@ def _undeclared_nested_linked_worktree(
                 )
             )
         if expected_common_by_path.get(candidate) == common:
-            continue
+            return
         if "modules" in common.parts:
-            continue
+            return
         repository = common.parent if common.name == ".git" else common
         candidates.append((candidate, repository, common))
+
+    _block_for_test("during-undeclared-nested-linked-scan")
+    try:
+        root_device: int | None = stat_fn(target_slot).st_dev
+    except OSError:
+        root_device = None
+    visited = 0
+    for dirpath, dirnames, _filenames in os.walk(target_slot):
+        visited += 1
+        if visited % 256 == 0:
+            _interrupt_for_test("during-undeclared-nested-linked-scan")
+            # Inside a remove-agent-batch item this spends that item's
+            # #2219 CPU work budget and raises its named ``moment``
+            # refusal when spent (fail closed, nothing deleted); a
+            # validate remove installs its own such deadline in
+            # ``_assert_no_cross_repository_target_registrations``
+            # (#2718), so no scan path is unbounded.
+            _item_seconds_left(
+                "undeclared nested linked worktree scan in target slot"
+            )
+            if visited % 4096 == 0:
+                print(
+                    f"wrkslots: scanning {target_slot} for undeclared "
+                    f"nested linked worktrees: {visited} directories checked",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        base = Path(dirpath)
+        kept: list[str] = []
+        for name in sorted(dirnames):
+            if name == ".git":
+                continue
+            child = base / name
+            if root_device is not None:
+                try:
+                    child_device = stat_fn(child).st_dev
+                except OSError:
+                    child_device = root_device
+                if child_device != root_device:
+                    absolute = child.absolute()
+                    if absolute in tolerated_paths:
+                        continue
+                    if (
+                        absolute in declared_paths
+                        or absolute in expected_common_by_path
+                    ):
+                        # Declared mount: probe its root only (#2718).
+                        classify(absolute, probe=True)
+                        continue
+                    mounts.append(absolute)
+                    continue
+            kept.append(name)
+        dirnames[:] = kept
+        classify(base)
     if candidates:
         return sorted(candidates, key=lambda item: str(item[0]))[0]
+    if undeclared_mounts is None:
+        unreadable.extend(mounts)
     if unreadable:
         first = sorted(unreadable, key=str)[0]
         return (first, first, first)
@@ -19902,16 +19987,27 @@ def _assert_no_cross_repository_target_registrations(
     before_any_change: bool = False,
     tolerated_paths: AbstractSet[Path] = frozenset(),
     refuse_undeclared_nested_linked: bool = False,
+    skip_undeclared_walk: bool = False,
+    scan_seconds: float | None = None,
 ) -> None:
-    """Reject any available repository registration entering the target slot."""
+    """Reject any available repository registration entering the target slot.
+
+    ``skip_undeclared_walk`` is set only by a caller that already ran
+    the #2718 lock-free scan for this exact record (the seal boundary
+    recheck, whose record-equality proof precedes it); the registration
+    loop above always runs, so a worktree registered between the scan
+    and the lock is still refused here.
+    """
 
     vcs = _GitVcs()
     target_slot = _slot_directory(config, record.slot, record.slot_type).absolute()
     expected_common_by_path: dict[Path, Path] = {}
+    declared_paths: set[Path] = set()
     for checkout in record.checkouts:
+        path = _stored_path(config, checkout.path, "checkout path").absolute()
+        declared_paths.add(path)
         if checkout.vcs == "eden":
             continue
-        path = _stored_path(config, checkout.path, "checkout path").absolute()
         _relative, repository = _stored_repository_path(config, checkout.repository)
         expected_common_by_path[path] = vcs.common_directory(repository)
 
@@ -19959,7 +20055,7 @@ def _assert_no_cross_repository_target_registrations(
                 record,
                 before_any_change=before_any_change,
             )
-    if refuse_undeclared_nested_linked:
+    if refuse_undeclared_nested_linked and not skip_undeclared_walk:
         # #2309: a linked worktree whose repository no active record
         # declares is invisible to the registration loop above, wherever
         # that repository lives (outside the slot, or created inside it:
@@ -19977,12 +20073,41 @@ def _assert_no_cross_repository_target_registrations(
             cache_patterns_by_checkout[checkout_path] = _cache_globs_for(
                 config, checkout.name
             )
-        undeclared = _undeclared_nested_linked_worktree(
-            target_slot,
-            expected_common_by_path,
-            tolerated_paths,
-            cache_patterns_by_checkout,
-        )
+        mounts: list[Path] = []
+        # #2718: without an agent-batch item deadline the scan installs
+        # its own #2219 budget (a hang backstop, fail-closed), so no
+        # remove path walks unbounded.
+        deadline = _ITEM_DEADLINE.get()
+        scan_token: contextvars.Token[_ItemDeadline | None] | None = None
+        if deadline is None or deadline.state != "active":
+            resolved = _resolve_scan_seconds(
+                scan_seconds
+                if scan_seconds is not None
+                else _UNDECLARED_SCAN_SECONDS.get()
+            )
+            scan_token = _ITEM_DEADLINE.set(
+                _new_item_deadline(
+                    resolved,
+                    label="removal's undeclared nested linked worktree scan",
+                    remedy=(
+                        "nothing in the slot was deleted and the slot was "
+                        "kept; retry the removal, or raise the bound with "
+                        "'--scan-seconds NNN'"
+                    ),
+                )
+            )
+        try:
+            undeclared = _undeclared_nested_linked_worktree(
+                target_slot,
+                expected_common_by_path,
+                tolerated_paths,
+                cache_patterns_by_checkout,
+                declared_paths=declared_paths,
+                undeclared_mounts=mounts,
+            )
+        finally:
+            if scan_token is not None:
+                _ITEM_DEADLINE.reset(scan_token)
         if undeclared is not None:
             nested_path, nested_repository, nested_common = undeclared
             raise _target_storage_refusal(
@@ -19996,6 +20121,49 @@ def _assert_no_cross_repository_target_registrations(
                 record,
                 before_any_change=before_any_change,
             )
+        if mounts:
+            mount = sorted(mounts, key=str)[0]
+            raise _target_storage_refusal(
+                f"mounted tree {mount} inside target slot {record.slot} "
+                "is declared by no record; its contents were not walked "
+                "and cannot be proven disposable",
+                "declare the worktree with 'wrkslots adopt-checkout SLOT "
+                "--repo <name>=<path> --coordinator-pid PID "
+                "--expected-generation N' or move it out of the slot with "
+                "'git worktree move' before retrying removal; if the "
+                "mounted tree is not a worktree, unmount it or move it "
+                "out of the slot before retrying removal",
+                record,
+                before_any_change=before_any_change,
+            )
+
+
+def _assert_undeclared_nested_lockfree(
+    config: Config,
+    record: ActiveRecord,
+    *,
+    scan_seconds: float | None = None,
+) -> None:
+    """The #2718 lock-free pre-scan for one record, before any lock is taken.
+
+    Runs the full cross-registration check (registration loop plus the
+    mount-pruned, budgeted nested-worktree scan) against a lock-free
+    snapshot.  The locked recheck for the same record afterwards only
+    repeats the registration loop (``skip_undeclared_walk``): a
+    worktree created between the scan and the lock is still refused
+    there whenever its repository is registered anywhere, and the
+    caller's record-equality proof binds the scan to the exact record
+    being removed.
+    """
+
+    states, _archives = _validate_global_state(config, require_repository=False)
+    _assert_no_cross_repository_target_registrations(
+        config,
+        states,
+        record,
+        refuse_undeclared_nested_linked=True,
+        scan_seconds=scan_seconds,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -21100,6 +21268,12 @@ class _ItemDeadline:
     state: str = "active"
     seconds_before_deletion: float | None = None
     phase: str = "pre-deletion checks"
+    #: What the budget bounds, for the refusal text (#2718 reuses this
+    #: machinery for the undeclared-nested-worktree scan on every remove
+    #: path, not only for agent-batch items).
+    label: str = "remove-agent-batch item"
+    #: The refusal's remedy when ``label`` is not the agent-batch default.
+    remedy: str | None = None
 
     @property
     def expires_at(self) -> float:
@@ -21527,7 +21701,9 @@ def _set_item_phase(phase: str) -> None:
         deadline.phase = phase
 
 
-def _new_item_deadline(seconds: float) -> _ItemDeadline:
+def _new_item_deadline(
+    seconds: float, *, label: str = "remove-agent-batch item", remedy: str | None = None
+) -> _ItemDeadline:
     wall = _wall_now()
     return _ItemDeadline(
         seconds,
@@ -21535,6 +21711,8 @@ def _new_item_deadline(seconds: float) -> _ItemDeadline:
         cpu_started=_process_cpu_seconds(),
         wall_started=wall,
         wall_seconds=_wall_backstop_seconds(seconds),
+        label=label,
+        remedy=remedy,
     )
 
 
@@ -21548,12 +21726,18 @@ def _item_budget_refusal(what: str) -> Refusal:
             f" (CPU {deadline.cpu_elapsed():.1f} seconds, "
             f"wall {deadline.wall_elapsed():.1f} seconds)"
         )
+    label = "remove-agent-batch item" if deadline is None else deadline.label
+    remedy = None if deadline is None else deadline.remedy
+    if remedy is None:
+        remedy = (
+            "nothing in the slot was deleted and the slot was kept; retry it "
+            "later, or remove it alone with 'wrkslots remove "
+            "--no-lock-budget', which has no such budget"
+        )
     return Refusal(
-        f"this remove-agent-batch item used its {seconds:g}-second CPU work "
-        f"budget for work before deletion at {what}{measured}; nothing in the "
-        "slot was deleted and the slot was kept; retry it later, or remove it "
-        "alone with 'wrkslots remove --no-lock-budget', which has no such "
-        f"budget (budget phase when it ran out: {phase})",
+        f"this {label} used its {seconds:g}-second CPU work "
+        f"budget for work before deletion at {what}{measured}; {remedy} "
+        f"(budget phase when it ran out: {phase})",
         refusal_class="moment",
     )
 
@@ -21569,12 +21753,18 @@ def _item_backstop_refusal(what: str) -> Refusal:
             f" (CPU {deadline.cpu_elapsed():.1f} seconds, "
             f"wall {deadline.wall_elapsed():.1f} seconds)"
         )
+    label = "remove-agent-batch item" if deadline is None else deadline.label
+    remedy = None if deadline is None else deadline.remedy
+    if remedy is None:
+        remedy = (
+            "nothing in the slot was deleted and the slot was kept; retry it "
+            "later, or remove it alone with 'wrkslots remove "
+            "--no-lock-budget', which has no such budget"
+        )
     return Refusal(
-        f"this remove-agent-batch item exceeded its {wall:g}-second "
+        f"this {label} exceeded its {wall:g}-second "
         f"wall-clock hang backstop before deletion at {what}{measured}; "
-        "nothing in the slot was deleted and the slot was kept; retry it "
-        "later, or remove it alone with 'wrkslots remove "
-        "--no-lock-budget', which has no such budget "
+        f"{remedy} "
         f"(budget phase when it ran out: {phase})",
         refusal_class="moment",
     )
@@ -47723,6 +47913,29 @@ def _interrupt_for_test(point: str) -> None:
         os._exit(86)
 
 
+def _block_for_test(point: str) -> None:
+    """Park at ``point`` until the test releases it (test-only, env-gated).
+
+    Touches the ``WRKSLOTS_TEST_BLOCK_READY`` file, then waits for the
+    ``WRKSLOTS_TEST_BLOCK_RELEASE`` file (bounded, so a dead test cannot
+    park a command forever).  Inert unless ``WRKSLOTS_TEST_BLOCK``
+    names this exact point.
+    """
+
+    if os.environ.get("WRKSLOTS_TEST_BLOCK") != point:
+        return
+    ready = os.environ.get("WRKSLOTS_TEST_BLOCK_READY")
+    release = os.environ.get("WRKSLOTS_TEST_BLOCK_RELEASE")
+    if not ready or not release:
+        return
+    Path(ready).touch()
+    deadline = time.monotonic() + 300.0
+    while not Path(release).exists():
+        if time.monotonic() > deadline:
+            return
+        time.sleep(0.05)
+
+
 def _assignments(values: Sequence[str] | None, label: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for raw in values or ():
@@ -57669,6 +57882,7 @@ def _could_not_determine_row(
 
 
 def _cmd_retire_pending(args: argparse.Namespace) -> int:
+    _UNDECLARED_SCAN_SECONDS.set(getattr(args, "scan_seconds", None))
     if args.limit <= 0 or args.limit > RETIRE_PENDING_LIMIT:
         raise Refusal(
             f"--limit must be between 1 and {RETIRE_PENDING_LIMIT}"
@@ -77868,6 +78082,7 @@ def _cmd_remove_in_scope(
     emit: bool,
     agent_batch: _AgentRemoveBatchContext | None,
 ) -> int:
+    _UNDECLARED_SCAN_SECONDS.set(getattr(args, "scan_seconds", None))
     config = _load_config(args.project_root, args.machine)
     _assert_not_retire_frozen(config, "remove")
     _validate_name(args.slot, "slot")
@@ -79139,12 +79354,34 @@ def _seal_validate_batch_targets(
     *,
     single_validate_complete: bool = False,
     unit_proof: bool = False,
+    scan_seconds: float | None = None,
 ) -> None:
     """Preflight and seal each eligible target while the mutation locks are held.
 
     ``owned_seal`` receives the exact seal file this invocation publishes.
+    For a single validate-complete removal the undeclared-nested scan
+    runs lock-free first (#2718); the locked boundary recheck below
+    then only repeats the registration loop for the proven-identical
+    record.
     """
 
+    pre_scanned = False
+    if single_validate_complete and len(requested) == 1:
+        pre_slot, pre_generation = requested[0]
+        pre_states, _pre_archives = _validate_global_state(
+            config, require_repository=False
+        )
+        pre_state = next(
+            state for state in pre_states if state.machine == config.machine
+        )
+        pre_record = next(
+            (item for item in pre_state.slots if item.slot == pre_slot), None
+        )
+        if pre_record is not None and pre_record.generation == pre_generation:
+            _assert_undeclared_nested_lockfree(
+                config, pre_record, scan_seconds=scan_seconds
+            )
+            pre_scanned = True
     # Keeps the configuration locks while queueing (#2000): the batch seal is judged from the
     # configuration's validation layout and exclusion policy.
     with _mutation_locks(config, wait_seconds):
@@ -79367,6 +79604,7 @@ def _seal_validate_batch_targets(
                 boundary_states,
                 boundary_record,
                 refuse_undeclared_nested_linked=True,
+                skip_undeclared_walk=pre_scanned,
             )
             _recheck_disjoint_create_journals_for_record(
                 config,
@@ -79387,6 +79625,35 @@ def _validate_remove_batch_census_seconds(sealed_slots: int) -> float:
     return _VALIDATE_REMOVE_BATCH_CENSUS_SECONDS + (
         _VALIDATE_REMOVE_BATCH_ITEM_CENSUS_SECONDS * max(0, sealed_slots - 1)
     )
+
+
+def _resolve_scan_seconds(requested: float | None) -> float:
+    """Resolve ``--scan-seconds`` against the undeclared-scan default (#2718).
+
+    Like ``--census-seconds`` the flag may only raise the bound: ``None``
+    keeps the default, a value below it refuses, and nothing may exceed
+    the cap. The bound is CPU-seconds (load-invariant), a hang backstop
+    for the nested-linked-worktree scan, never an interactive timeout.
+    """
+
+    if requested is None:
+        return _UNDECLARED_SCAN_DEFAULT_CPU_SECONDS
+    if not math.isfinite(requested):
+        raise Refusal("--scan-seconds must be a finite number of seconds")
+    if requested > _UNDECLARED_SCAN_MAX_CPU_SECONDS:
+        raise Refusal(
+            f"--scan-seconds {requested:g} exceeds the maximum of "
+            f"{_UNDECLARED_SCAN_MAX_CPU_SECONDS:g} seconds; "
+            "rerun with a value at or below that maximum"
+        )
+    if requested < _UNDECLARED_SCAN_DEFAULT_CPU_SECONDS:
+        raise Refusal(
+            f"--scan-seconds {requested:g} is below the default of "
+            f"{_UNDECLARED_SCAN_DEFAULT_CPU_SECONDS:g} seconds for this "
+            "operation; the flag may only raise the scan bound, so rerun "
+            "without it or with a larger value"
+        )
+    return float(requested)
 
 
 def _resolve_census_seconds(requested: float | None, default: float) -> float:
@@ -79760,6 +80027,7 @@ def _remove_validate_batch(
 def _remove_validate_batch_in_scope(
     args: argparse.Namespace, *, single_validate_complete: bool = False
 ) -> dict[str, object]:
+    _UNDECLARED_SCAN_SECONDS.set(getattr(args, "scan_seconds", None))
     requested = tuple(_parse_validate_batch_slot(raw) for raw in args.slots)
     unit_proof = bool(getattr(args, "unit_proof", False))
     unit_proof_reports: dict[str, dict[str, object]] = {}
@@ -79878,6 +80146,7 @@ def _remove_validate_batch_in_scope(
             owned_seal,
             single_validate_complete=single_validate_complete,
             unit_proof=unit_proof,
+            scan_seconds=getattr(args, "scan_seconds", None),
         )
         # Lock acquisition and the exact seal/preflight establish which paths
         # the census must cover, but are not census work.  Starting this budget
@@ -112163,6 +112432,17 @@ usage or audit gate unknown, 3 fail-closed refusal.
         help=f"maximum targets to attempt, from 1 through {RETIRE_PENDING_LIMIT}",
     )
     retire_pending.add_argument(
+        "--scan-seconds",
+        type=float,
+        metavar="SECONDS",
+        help=(
+            "raise the undeclared nested linked worktree scan CPU bound to "
+            "SECONDS (default: 600 CPU-seconds; may only raise that default, "
+            "at most 3600 seconds; the bound is a hang backstop and expiring "
+            "it deletes nothing; default: not given, so the default applies)"
+        ),
+    )
+    retire_pending.add_argument(
         "--coordinator-pid",
         type=int,
         required=True,
@@ -112720,6 +113000,17 @@ usage or audit gate unknown, 3 fail-closed refusal.
         ),
     )
     remove.add_argument(
+        "--scan-seconds",
+        type=float,
+        metavar="SECONDS",
+        help=(
+            "raise the undeclared nested linked worktree scan CPU bound to "
+            "SECONDS (default: 600 CPU-seconds; may only raise that default, "
+            "at most 3600 seconds; the bound is a hang backstop and expiring "
+            "it deletes nothing; default: not given, so the default applies)"
+        ),
+    )
+    remove.add_argument(
         "--attest-agent-stopped",
         metavar="AGENT",
         help=(
@@ -112926,6 +113217,17 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "eight; may only raise that computed default, at most 3600 seconds; "
             "use when a saturated host makes the census legitimately slower; "
             "default: not given, so the computed default applies)"
+        ),
+    )
+    remove_validate_batch.add_argument(
+        "--scan-seconds",
+        type=float,
+        metavar="SECONDS",
+        help=(
+            "raise the undeclared nested linked worktree scan CPU bound to "
+            "SECONDS (default: 600 CPU-seconds; may only raise that default, "
+            "at most 3600 seconds; the bound is a hang backstop and expiring "
+            "it deletes nothing; default: not given, so the default applies)"
         ),
     )
     remove_validate_batch.add_argument(

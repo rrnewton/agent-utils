@@ -42623,6 +42623,209 @@ def test_retire_pending_refuses_undeclared_nested_linked_worktree(
     assert target.is_dir()
 
 
+def _fake_mount_stat(mount: Path) -> Callable[[Path], os.stat_result]:
+    """An lstat that reports ``mount`` (only) on a different filesystem (#2718)."""
+
+    real_lstat = os.lstat
+
+    def stat_fn(path: Path) -> os.stat_result:
+        result = real_lstat(path)
+        if Path(path) == mount:
+            return os.stat_result(
+                (
+                    result.st_mode,
+                    result.st_ino,
+                    result.st_dev + 1_000_003,
+                    result.st_nlink,
+                    result.st_uid,
+                    result.st_gid,
+                    result.st_size,
+                    0,
+                    0,
+                    0,
+                )
+            )
+        return result
+
+    return stat_fn
+
+
+def test_undeclared_scan_prunes_mounts_and_probes_declared_root(
+    tmp_path: Path,
+) -> None:
+    """#2718: the scan never descends across a mount boundary.
+
+    A linked worktree deep inside a crossed mount is judged by the mount,
+    not walked: an undeclared mount is reported for a fail-closed refusal,
+    and a declared mount gets only its root .git probed (one level).
+    """
+
+    slot = tmp_path / "slot"
+    mount = slot / "checkout"
+    inner = mount / "deep" / "linked"
+    inner.mkdir(parents=True)
+    common = tmp_path / "outside" / ".git"
+    admin = common / "worktrees" / "linked"
+    admin.mkdir(parents=True)
+    (inner / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    stat_fn = _fake_mount_stat(mount)
+
+    mounts: list[Path] = []
+    found = wrkslots._undeclared_nested_linked_worktree(
+        slot,
+        {},
+        frozenset(),
+        {},
+        stat_fn=stat_fn,
+        undeclared_mounts=mounts,
+    )
+    assert found is None
+    assert mounts == [mount]
+
+    (mount / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    probed_mounts: list[Path] = []
+    probed = wrkslots._undeclared_nested_linked_worktree(
+        slot,
+        {},
+        frozenset(),
+        {},
+        declared_paths=frozenset({mount}),
+        stat_fn=stat_fn,
+        undeclared_mounts=probed_mounts,
+    )
+    assert probed is not None and probed[0] == mount
+    assert probed_mounts == []
+
+    declared = wrkslots._undeclared_nested_linked_worktree(
+        slot,
+        {mount: common},
+        frozenset(),
+        {},
+        declared_paths=frozenset({mount}),
+        stat_fn=stat_fn,
+        undeclared_mounts=[],
+    )
+    assert declared is None
+
+
+def test_undeclared_scan_budget_refuses_fail_closed(tmp_path: Path) -> None:
+    """#2718: a spent scan budget refuses (moment); nothing is deleted."""
+
+    slot = tmp_path / "slot"
+    for index in range(300):
+        (slot / f"d{index:03d}").mkdir(parents=True)
+    token = wrkslots._ITEM_DEADLINE.set(
+        wrkslots._new_item_deadline(
+            0.0,
+            label="removal's undeclared nested linked worktree scan",
+            remedy="nothing was deleted; retry the removal",
+        )
+    )
+    try:
+        with pytest.raises(wrkslots.Refusal, match="CPU work budget"):
+            wrkslots._undeclared_nested_linked_worktree(
+                slot, {}, frozenset(), {}
+            )
+    finally:
+        wrkslots._ITEM_DEADLINE.reset(token)
+    assert slot.is_dir()
+
+
+def test_validate_complete_kill_mid_scan_recovers_and_retries(
+    tmp_path: Path,
+) -> None:
+    """#2718: a validate remove killed mid-scan recovers; a retry removes."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    slot_path = prepare_dead_validate_slots(project, ("slot01",))["slot01"]
+    for index in range(300):
+        (slot_path / f"scan{index:03d}").mkdir()
+    interrupted = raw_command_with_census_authority_stub(
+        project,
+        "remove",
+        "slot01",
+        "--validate-complete",
+        "--coordinator-authorized",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        env={"WRKSLOTS_TEST_INTERRUPT": "during-undeclared-nested-linked-scan"},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    assert slot_path.is_dir()
+
+    recovered = command(project, "recover", "--coordinator-pid", str(os.getpid()))
+    assert recovered.returncode == 0, recovered.stderr
+    assert slot_path.is_dir()
+
+    removed = raw_command_with_census_authority_stub(
+        project,
+        "remove",
+        "slot01",
+        "--validate-complete",
+        "--coordinator-authorized",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+    )
+    assert removed.returncode == 0, removed.stderr
+    assert not slot_path.exists()
+
+
+def test_status_runs_while_validate_scan_is_lock_free(tmp_path: Path) -> None:
+    """#2718: read-only status is not blocked by a running validate scan."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    slot_path = prepare_dead_validate_slots(project, ("slot01",))["slot01"]
+    ready = tmp_path / "scan-ready"
+    release = tmp_path / "scan-release"
+    environment = source_environment(
+        {
+            "WRKSLOTS_TEST_BLOCK": "during-undeclared-nested-linked-scan",
+            "WRKSLOTS_TEST_BLOCK_READY": str(ready),
+            "WRKSLOTS_TEST_BLOCK_RELEASE": str(release),
+        }
+    )
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "wrkslots.tests.idle_validation_host",
+            "--project-root",
+            str(project),
+            "remove",
+            "slot01",
+            "--validate-complete",
+            "--coordinator-authorized",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--expected-generation",
+            "1",
+        ],
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        for _ in range(600):
+            if ready.exists():
+                break
+            time.sleep(0.1)
+        assert ready.exists(), "the validate scan never reached its block point"
+        status = command(project, "status", timeout=60)
+        assert status.returncode == 0, status.stderr
+    finally:
+        release.touch()
+        process.terminate()
+        process.communicate(timeout=60)
+    recovered = command(project, "recover", "--coordinator-pid", str(os.getpid()))
+    assert recovered.returncode == 0, recovered.stderr
+    assert slot_path.is_dir()
+
+
 def test_remove_declared_nested_worktree_still_removes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
