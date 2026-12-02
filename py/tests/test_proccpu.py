@@ -189,6 +189,27 @@ def test_stat_and_fdinfo_refusals() -> None:
             cpu._stat(raw)
 
 
+# The record the kernel prints for a task reaped while its stat is read (do_task_stat,
+# fs/proc/array.c): get_pid_task still found the task, but lock_task_sighand then failed,
+# __exit_signal (kernel/exit.c) having cleared its signal handlers after unhashing it, so ppid,
+# pgrp and session keep their defaults: 0, -1 and -1. Fifteen fields after the name, then
+# thirty-five more: the Rust edition's `released_stat`, byte for byte.
+RELEASED_STAT = "4242 (sleep) X 0 -1 -1 0 -1 4194560 0 0 0 0 5 3 0 0" + " 0" * 35 + "\n"
+
+
+def test_a_stat_printed_while_its_task_is_reaped_is_released_not_malformed() -> None:
+    """#1595: a task reaped while a scan reads its stat is a task that has gone, not a malformed
+    record that fails the whole snapshot. Only that exact form is: a negative group under a living
+    parent stays malformed (the Rust edition's test of the same name)."""
+    with pytest.raises(cpu.Unavailable, match=r"^task released while its stat was read$"):
+        cpu._stat(RELEASED_STAT)
+    living_parent = RELEASED_STAT.replace(" X 0 -1 -1 ", " S 1 -1 -1 ", 1)
+    with pytest.raises(cpu.Unavailable, match=r"^malformed stat$"):
+        cpu._stat(living_parent)
+    parsed = cpu._stat(RELEASED_STAT.replace(" X 0 -1 -1 ", " S 1 4242 4242 ", 1))
+    assert (parsed.pid, parsed.group, parsed.session, parsed.ticks) == (4242, 4242, 4242, 8)
+
+
 @pytest.fixture
 def native_helper(tmp_path: Path) -> Path:
     source = Path(__file__).parents[2] / "rs/testrun-core/tests/fixtures/proccpu-helper.c"
