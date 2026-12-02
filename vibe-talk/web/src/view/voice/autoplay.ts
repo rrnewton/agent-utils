@@ -26,8 +26,13 @@ export interface AutoplayDependencies<Pane> {
   rowIsRead(row: HTMLElement): boolean;
   /** The row of `pane` for the message or card `id` as the list is now, or null. */
   paneRowFor(pane: Pane, id: string, card: boolean): HTMLElement | null;
-  /** Read `row` aloud: a message row, or a card by its thread's first message. */
-  read(row: HTMLElement): void;
+  /**
+   * Read `row` aloud: a message row, or a card by its thread's first message.
+   * `advance` is true only where autoplay goes on to it (`#2721`): an advance
+   * landing places the message top at the top of the visible area, never
+   * centred; a read the reader starts is no advance and lands as it always has.
+   */
+  read(row: HTMLElement, advance?: boolean): void;
   /** Say `text` on the status line. */
   setStatus(text: string): void;
 }
@@ -108,7 +113,7 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
         // Found again when it is read: marking the last one read may have drawn the list again.
         return () => {
           const row = deps.paneRowFor(pane, id, card) || (next.isConnected ? next : null);
-          if (row) deps.read(row);
+          if (row) deps.read(row, true);
           return row !== null;
         };
       }

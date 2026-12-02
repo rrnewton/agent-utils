@@ -155,6 +155,7 @@ test("`#886 voice-page-autoplay`: off by default and kept; on, a read heard to i
   let stored = false;
   const kept = [];
   const read = [];
+  const advances = [];
   const said = [];
   const archived = Promise.resolve();
   const autoplay = createAutoplay({
@@ -166,7 +167,7 @@ test("`#886 voice-page-autoplay`: off by default and kept; on, a read heard to i
     idsOf: (one) => one.ids,
     rowIsRead: (one) => one.read,
     paneRowFor: (pane, id, card) => panes[pane].find((one) => one.id === id && one.hasAttribute("data-card") === card) || null,
-    read: (one) => read.push(one.redrawn ? `${one.id} redrawn` : one.id),
+    read: (one, advance) => { advances.push(advance === true); read.push(one.redrawn ? `${one.id} redrawn` : one.id); },
     setStatus: (text) => said.push(text),
   });
   autoplay.render();
@@ -216,6 +217,8 @@ test("`#886 voice-page-autoplay`: off by default and kept; on, a read heard to i
   left.isConnected = false;
   assert.equal(gone(archived), false, "a row gone from the page was read, or the caller was told a read started");
   assert.equal(read.length, 7, "a row gone from the page was read");
+  // `#2721`: every read autoplay goes on to is threaded as an advance, so its landing top-aligns.
+  assert.deepStrictEqual(advances, [true, true, true, true, true, true, true], "an autoplay read was not threaded as an advance");
   autoplay.setOn(false);
   assert.deepStrictEqual([kept, toggle.attributes["aria-pressed"], label.textContent], [[true, false], "false", "Autoplay"]);
 });

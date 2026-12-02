@@ -11,12 +11,13 @@ scroll is not fought (`#2589`, guarded by its own walk).
 
 This walk serves the checked-out page with a fake local-voice API (the
 `autoscroll_follow_browser.py` pattern), with the summaries banner shown
-(`summarizer_warning` in client-config, the owner's case). It seeds a
-short first message and a LONG second message (taller than the phone
-viewport), turns Autoplay on, reads the first, and asserts after the
-advance, with condition waits only: the banner is shown, the long row's
-top stands at the head of the visible area, and its first highlighted
-sentence is in view.
+(`summarizer_warning` in client-config, the owner's case). It seeds short
+messages around a LONG one (taller than the phone viewport), turns
+Autoplay on, reads the first, and asserts after each advance, with
+condition waits only: a SHORT advance also lands top-aligned (every
+advance, never centred), the long row's top stands at the head of the
+visible area with its first highlighted sentence in view, and a MANUAL
+start of a short message afterwards is unchanged (not top-aligned).
 
 Negative control: on main the advance centres the tall row, so its first
 sentence stands above the visible area and this walk fails there.
@@ -54,9 +55,11 @@ TOKEN = "write-token-browser-autoplay-topalign-check"
 CHANNEL = {"id": "1110000000000000001", "label": "lead team", "writable": True, "alias": None, "added": False}
 EPOCH = datetime(2026, 1, 5, 9, 0, tzinfo=timezone.utc)
 RATE = 24_000
-IDS = ["600", "601", "602"]
+IDS = ["600", "601", "602", "603"]
 LONG = "Opening sentence of the long message. " + "A further sentence of the long message, long enough to matter. " * 40
-MESSAGES = {IDS[0]: "A short first message.", IDS[1]: LONG, IDS[2]: "A short third message."}
+MESSAGES = {IDS[0]: "A short first message.",
+            IDS[1]: "A short second message. It has a few sentences. None of them is long. Together they still fit the screen. The row stays short. That is the point.",
+            IDS[2]: LONG, IDS[3]: "A short fourth message."}
 WARNING = "thread names delayed: N threads unnamed, naming paused on M channels"
 
 
@@ -112,7 +115,9 @@ def handler_for(api: FakeApi, web_root: Path) -> type[BaseHTTPRequestHandler]:
             if ticket:
                 with api.lock:
                     api.reads.append(ticket.group(1))
-                self.send_bytes(200, "audio/wav", tone_wav())
+                # The short second message sounds longer, so the walk can measure
+                # where its advance came to rest before autoplay moves on again.
+                self.send_bytes(200, "audio/wav", tone_wav(2.5 if ticket.group(1) == IDS[1] else 0.4))
             elif self.headers.get("Authorization") != f"Bearer {TOKEN}":
                 self.json(401, {"error": "unauthorized", "detail": "unknown token"})
             elif path == "/api/v1/client-config":
@@ -262,14 +267,23 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
     page.wait_for_selector('#discord-log > li[data-reading="true"]', timeout=browser_waits.HANG_BACKSTOP_MS)
     page.click("#read-autoplay")
     check(page.get_attribute("#read-autoplay", "aria-pressed") == "true", "autoplay did not turn on")
+    # A SHORT message advanced by autoplay also lands top-aligned, never centred
+    # (the liaison's spec: EVERY advance). Its tone sounds long enough to measure.
     browser_waits.wait_until(
-        page, f"() => {{ const r = document.querySelector('#discord-log > li[data-reading=\"true\"]'); return r && r.getAttribute('data-id') === '{IDS[1]}'; }}",
+        page, f"() => {{ const s = {REST_JS}; return s && s.id === '{IDS[1]}' && Math.abs(s.drawnTop - (s.head + 8)) <= 2; }}",
+        f"{name}: the short advance to come to rest top-aligned")
+    short = page.evaluate(f"() => {REST_JS}")
+    check(short["rowHeight"] <= short["portHeight"],
+          f"{name}: the second message is not short, so the short-advance case proves nothing: {short}")
+    print(f"autoplay top-align ({name}): short row top at {short['drawnTop']:.0f} (head {short['head']:.0f})")
+    browser_waits.wait_until(
+        page, f"() => {{ const r = document.querySelector('#discord-log > li[data-reading=\"true\"]'); return r && r.getAttribute('data-id') === '{IDS[2]}'; }}",
         f"{name}: autoplay to advance to the long message")
     browser_waits.wait_until(
         page, f"() => {{ const s = {REST_JS}; return s && s.sentence && Math.abs(s.drawnTop - s.head) <= 900; }}",
         f"{name}: the advanced row to come to rest")
     rest = page.evaluate(f"() => {REST_JS}")
-    check(rest is not None and rest["id"] == IDS[1], f"{name}: the reading row is not the long message: {rest}")
+    check(rest is not None and rest["id"] == IDS[2], f"{name}: the reading row is not the long message: {rest}")
     check(rest["bannerShown"], f"{name}: the summaries banner left the screen: {rest}")
     check(rest["rowHeight"] > rest["portHeight"],
           f"{name}: the long message is not taller than the viewport, so the walk proves nothing: {rest}")
@@ -282,6 +296,34 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
     check(abs(rest["drawnTop"] - (rest["head"] + 8)) <= 2,
           f"{name}: the advance did not place the message top at the top of the visible area "
           f"(row top {rest['drawnTop']:.0f}, head {rest['head']:.0f}, gap 8)")
+    # A MANUAL start of a short message is unchanged (`#837`/`#1588`): autoplay
+    # off, the read stopped, the last short row tapped from the list's foot —
+    # it must NOT come to rest top-aligned; it stays where the manual follow
+    # leaves it, in view near the foot.
+    page.click("#read-autoplay")
+    check(page.get_attribute("#read-autoplay", "aria-pressed") == "false", "autoplay did not turn off")
+    if viewport is not None and viewport["width"] < 600:
+        page.tap(f'#discord-log > li[data-id="{IDS[2]}"] .body')
+    else:
+        page.click(f'#discord-log > li[data-id="{IDS[2]}"] .body')
+    browser_waits.wait_until(
+        page, "() => !document.querySelector('#discord-log > li[data-reading=\"true\"]')",
+        f"{name}: the long read to stop")
+    page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; }")
+    if viewport is not None and viewport["width"] < 600:
+        page.tap(f'#discord-log > li[data-id="{IDS[3]}"] .body')
+    else:
+        page.click(f'#discord-log > li[data-id="{IDS[3]}"] .body')
+    browser_waits.wait_until(
+        page, f"() => {{ const s = {REST_JS}; return s && s.id === '{IDS[3]}'; }}",
+        f"{name}: the manual read of the short fourth message to start")
+    manual = page.evaluate(f"() => {REST_JS}")
+    check(abs(manual["drawnTop"] - (manual["head"] + 8)) > 40,
+          f"{name}: a manual start of a short message landed top-aligned as an advance would: {manual}")
+    check(manual["sentence"] is not None and manual["sentence"]["top"] >= manual["top"] - 1
+          and manual["sentence"]["bottom"] <= manual["bottom"] + 40,
+          f"{name}: a manual start left its short message out of view: {manual}")
+    print(f"autoplay top-align ({name}): manual short row top at {manual['drawnTop']:.0f} (head {manual['head']:.0f}), not top-aligned")
     if screenshots:
         page.screenshot(path=str(screenshots / f"autoplay-topalign-{name}.png"))
     print(f"autoplay top-align ({name}): long row top at {rest['drawnTop']:.0f} (head {rest['head']:.0f}), "

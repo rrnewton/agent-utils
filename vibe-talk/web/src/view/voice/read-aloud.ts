@@ -725,13 +725,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * copy of the card copies it (`#296 copy-highlighted-message`): the server speaks messages, and a
    * summary is not one. The card is marked as its rows are (`markReadingCard`).
    */
-  function readCardAloud(row: Element) {
+  function readCardAloud(row: Element, advance = false) {
     const root = cardRootOf(row);
     if (!root) {
       deps.setStatus("This thread's first message is not loaded yet; open the thread to read it.");
       return;
     }
-    deps.guardQuietly(() => readAloud([String(root.id)]))();
+    deps.guardQuietly(() => readAloud([String(root.id)], null, advance ? "autoplay" : undefined))();
   }
 
   /** Card `row` says whether its first message is being read, or asked for. Written only where it changes. */
@@ -1324,6 +1324,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * look the same: one of them the reader can still change their mind about.
    */
   let pendingRead: string | null = null;
+  /**
+   * `#2721`: the read being started is an autoplay advance (the `autoplay`
+   * ReadReason autoplay's read dep threads): its fresh start lands
+   * top-aligned, never centred. Set on every `readAloud` entry, consumed at
+   * the cloud start; a reader-started read clears it.
+   */
+  let pendingAdvance = false;
 
   /**
    * What the Read control is doing, for the reader rather than for the code.
@@ -4680,21 +4687,25 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // scroll while playing pauses it (`#1587`), back when the light is in the band again, at the
     // next read, or with the jump-to-reading chip.
     if (freshStart && !readerScrolledAtStart) {
-      const row = readingRowsOf(id)[0];
+      const row = readingRowsOf(id)[0] as HTMLElement | undefined;
       if (row) {
-        // `#2721 vibe-talk-autoplay-advance-top-aligned`: a fresh start on a row
-        // taller than the port (the autoplay advance onto a long message is the
-        // owner's case) lands TOP-ALIGNED through the one shared target landing
-        // (`#2617`): its top at the head of the visible area, below the header
-        // and any banner, never centred — centring it put its first highlighted
-        // sentence above the port. A row that fits keeps the centred start
-        // (`#837`/`#1588`); the sentence follow refines from either landing.
+        // `#2721 vibe-talk-autoplay-advance-top-aligned` (liaison spec, owner thread
+        // 448): EVERY autoplay advance lands TOP-ALIGNED through the one shared
+        // target landing (`#2617`) — message top at the head of the visible area,
+        // below the header and any banner, never centred, short messages included.
+        // A manual fresh start keeps today's behaviour: centred for a row that
+        // fits (`#837`/`#1588`), and the same top-aligned landing for a row taller
+        // than the port, whose centred start put its first sentence off screen.
+        // The sentence follow refines from either landing.
+        const advanceStart = pendingAdvance;
+        pendingAdvance = false;
         let landed = false;
         if (deps.landOnTarget && deps.floatingClearance && deps.drawnTop && deps.nudge) {
           let area: HTMLElement | null = null;
           try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
           const rect = row.getBoundingClientRect();
-          if (area && area.clientHeight > 0 && rect.bottom - rect.top > area.clientHeight) {
+          const tallerThanPort = area !== null && area.clientHeight > 0 && rect.bottom - rect.top > area.clientHeight;
+          if (area && (advanceStart || tallerThanPort)) {
             const place = (placed: HTMLElement): void => {
               const head = deps.floatingClearance!(area!) + REPLY_LANDING_GAP_PX;
               deps.nudge!(area!, topAlignDelta(deps.drawnTop!(placed), head));
@@ -4757,6 +4768,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     }
     // `#2527`: from the press on, a scroll of the reader's own cancels this read's start-follow.
     if (from === null) watchStartScroll(id);
+    // `#2721`: only an autoplay advance (`autoplay` reason, from===null) lands top-aligned.
+    pendingAdvance = askedReason === "autoplay" && from === null;
     const ticket = readingTicket;
     // BEFORE the await, and this is the point: everything below is remote, and the reader is owed an
     // answer now rather than when ElevenLabs is finished.
@@ -4768,6 +4781,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       try {
         if (readAloudPlayback !== "browser") throw new Error("This speech playback method is not supported by this page.");
         readWithBrowserSpeech(parts, id, ticket, null, from);
+        pendingAdvance = false;
       } catch (error) {
         if (ticket === readingTicket) {
           stopReading();
