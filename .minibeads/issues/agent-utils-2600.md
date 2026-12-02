@@ -1,13 +1,14 @@
 ---
 title: 'wrkslots-identity-shared-config: a create with an identity writes extensions.worktreeConfig into a shared repository common config; refuse with a named remedy instead'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: mu-wshooks
 labels:
 - wrkslots
 created_at: 2026-11-30T17:05:00-05:00
-updated_at: 2026-11-30T17:05:00-05:00
+updated_at: 2026-12-01T22:28:31-05:00
+closed_at: 2026-12-01T22:28:31-05:00
 ---
 
 # Description
@@ -40,7 +41,7 @@ No persisted field, file or event kind changes: only whether a write happens or 
 
 - A create with an identity, in a linked worktree whose shared repository has the extension off, refuses and writes nothing to the common config; the refusal names the one-time owner command and the remove-the-identity alternative.
 - The same create succeeds once the extension is on in the common config, and the identity lands per-worktree only.
-- A create with an identity from a checkout that owns its common directory still enables the extension as today.
+- A create with an identity is refused when the extension is off, including at the repository that owns its common directory; only the explicit shared-submodule preparation from the owning source checkout enables it there. (This corrects the criterion as first filed, which had a plain identity create doing that enabling.)
 - The shared-submodule preparation from the owning source checkout still prepares the repository (extension on, `core.worktree` held per-worktree) and logs it.
 - Negative: the common config of the shared repository is byte-identical before and after the refused create.
 - Python and Rust editions refuse and proceed in the same cases, with the same cases covered by tests in both.
@@ -49,3 +50,7 @@ No persisted field, file or event kind changes: only whether a write happens or 
 # Notes
 
 Number allocated by the lead coordinator on 2026-11-30, from a consumer report through its coordinator the same day. The consumer-side hook change is reported back separately and is not part of this issue's fix. Related: the worktree-config safety work that refuses while `core.worktree` sits in the shared config, and the shared-submodule preparation that moves that value per-worktree.
+
+## Resolution
+
+Implemented in cfd38205e, test contracts in 80a7003b1, landed on main in a2de35e6e, gate-ad6732d65 re-gate pass. Python and Rust refuse before create writes when configuration.identity is set and extensions.worktreeConfig is off, naming the repository owner's exact one-time `git config extensions.worktreeConfig true` command in the main checkout or removing identity. _ensure_worktree_config_enabled additionally refuses to write from a linked checkout that does not own common, while the explicit owning-source shared-submodule preparation still enables and logs it. Focused native selections: lifecycle/shared-submodule 116 passed on final SHA under setpriv with exclusion/census/privileged/image/root deselected; Rust identity parity 4 passed; strict mypy, fmt, clippy, issue-parse, client-names, embedded guides and graph contract passed. Final validation gate GREEN: 79 selected steps, nothing failed, incomplete, or known-red. Deployment heads-up deferred: consumers whose new repositories set identity but leave this extension off will now receive the named refusal instead of a silent flip.

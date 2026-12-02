@@ -1,13 +1,14 @@
 ---
 title: 'buck-deps-unpopulated-tree-skip: consumer-side hook change so a slot with no populated primary tree skips the dependency generator instead of failing it'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: mu-wshooks
 labels:
 - wrkslots
 created_at: 2026-11-30T17:05:00-05:00
-updated_at: 2026-11-30T17:05:00-05:00
+updated_at: 2026-12-01T22:28:31-05:00
+closed_at: 2026-12-01T22:28:31-05:00
 ---
 
 # Description
@@ -40,3 +41,7 @@ Deliberately not done in wrkslots: per-checkout-name hook scoping. Hooks already
 # Notes
 
 Number allocated by the lead coordinator on 2026-11-30, from a consumer report through its coordinator the same day. wrkslots runs configured post-provision hooks verbatim in each new checkout and already offers slot-type scoping for them; nothing in that mechanism assumes any particular tree layout. The fix lands in the consumer's configuration and its hook tests, at their next pin bump at the earliest.
+
+## Resolution
+
+Closed as report-back / no agent-utils code change, per STEP 0 ownership finding and coordinator approval. The fourth hook is consumer-owned; the report says hooks are scoped only by slot_type and deliberately does not add per-checkout-name scoping because that would introduce a config field an old pinned reader refuses. The consumer-side fix is to skip when the primary tree is unpopulated rather than relying on absence. The failure mode remains an inference from reading the hook shell and layout, not a reproduction. Coordinator owns the consumer communication and any source change on their side.

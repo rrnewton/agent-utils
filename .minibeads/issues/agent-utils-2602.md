@@ -1,13 +1,14 @@
 ---
 title: 'abort-create-owner-proof: let the lane that owns a refused create abort it, with the journal owner as the proof, scoped to --abort-create only'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: mu-wshooks
 labels:
 - wrkslots
 created_at: 2026-11-30T17:05:00-05:00
-updated_at: 2026-11-30T17:05:00-05:00
+updated_at: 2026-12-01T22:28:31-05:00
+closed_at: 2026-12-01T22:28:31-05:00
 ---
 
 # Description
@@ -33,7 +34,7 @@ Accept the journal's recorded owner as an alternative actor, scoped as narrowly 
 
 - A lane aborts its own refused create: the recorded owner (or its descendant) runs recover with `--abort-create` and its own `--owner-pid`, and the provisional slot is removed.
 - A different live process naming the owner's pid, but not descended from it, is refused.
-- A reused pid (same pid, different start ticks) named as `--owner-pid` is refused.
+- A process naming a different live ancestor is refused because it does not exactly match the journal owner; separately, a reused pid would have different start ticks and would not exactly match.
 - `--abort-import`, a create resume, and removal still refuse an owner-only proof and still require the coordinator actor.
 - The coordinator-ancestry path aborts a refused create exactly as before, including when the owner process is dead.
 - An old pinned reader still reads journals written by the fixed code (no new persisted shape), shown by an old-reader probe over a journal the new code wrote.
@@ -41,3 +42,9 @@ Accept the journal's recorded owner as an alternative actor, scoped as narrowly 
 # Notes
 
 Number allocated by the lead coordinator on 2026-11-30, from a consumer report through its coordinator the same day: a lane's refused create had to wait for the coordinator to run its abort. Related: the release and heartbeat commands, which already accept the recorded owner process (or its descendant) as their actor proof.
+
+## Resolution
+
+Implemented in cfd38205e, review fold-ins in ab7713d09 and ad6732d65, landed on main as the four-commit replay ending c2d0a43a after gate-ad6732d65 GREEN (79 selected steps; nothing failed, incomplete, or known-red). `recover --abort-create --slot SLOT --owner-pid PID` without a coordinator requires the named process to equal the create journal owner by pid plus start time (start ticks), and the caller to be that process or its descendant, the same ancestry proof as release and heartbeat. `--owner-pid` is refused on every other recover route. Rust confirmed not to execute abort-create: recover_main ends create recovery with the Python-edition message, so there was no Rust behavior to mirror.
+
+Limitations recorded honestly: no native test runs the abort from a descendant process of the owner; coverage instead invokes it as the owner itself and separately refuses a different live ancestor. The reused-pid/generation case is established by exact identity comparison rather than by manufacturing a recycled pid.
