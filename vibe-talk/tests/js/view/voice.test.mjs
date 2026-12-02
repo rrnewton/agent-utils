@@ -52,7 +52,7 @@ for (const name of ["createVoiceCall", "createVoiceTranscript", "createReadAloud
 }
 
 test("`#1587 autoplay-follow-scroll`: the band is the middle third; only a highlight outside it scrolls, centred; reduced motion jumps; a reader scroll pauses following until the highlight is back in the band or another read starts", () => {
-  const { followBand, followDelta, followBehavior, inFollowBand, createFollowPause } = VIEW_VOICE;
+  const { followBand, followDelta, followBehavior, inFollowBand, createFollowPause, topAlignDelta } = VIEW_VOICE;
   const band = followBand(0, 900);
   assert.deepEqual(band, { top: 300, bottom: 600 });
   assert.equal(inFollowBand(320, 500, band), true);
@@ -60,6 +60,10 @@ test("`#1587 autoplay-follow-scroll`: the band is the middle third; only a highl
   assert.equal(followDelta(320, 500, band), 0, "a highlight in the band scrolled");
   assert.equal(followDelta(700, 760, band), 280, "a highlight below the band was not centred");
   assert.equal(followDelta(0, 60, band), -420, "a highlight above the band was not centred");
+  // `#2721`: an autoplay advance lands top-aligned at the head, never centred.
+  assert.equal(topAlignDelta(500, 108), 392, "a message below the head was not scrolled up to it");
+  assert.equal(topAlignDelta(20, 108), -88, "a message above the head was not scrolled down to it");
+  assert.equal(topAlignDelta(108, 108), 0, "a message already at the head scrolled");
   assert.equal(followBehavior(false), "smooth");
   assert.equal(followBehavior(true), "auto");
   const pause = createFollowPause();

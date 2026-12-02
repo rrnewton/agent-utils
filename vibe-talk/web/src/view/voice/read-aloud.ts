@@ -2,11 +2,11 @@
 import { browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, sentenceEnds, silenceFrameCount, silentBefore, speechElapsedMs, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
 import { READ_NO_SPEECH_MS, cloudFailureText } from "../../present/call/index.ts";
 import { DEVICE_SETTINGS, DEFAULT_READ_STEER_WIDTH_PX, MAX_READ_SPEED, MIN_READ_SPEED, clampReadSpeed, clampReadSteerWidth } from "../../core/settings/index.ts";
-import { cardRootOf, idsOf, rowMessages, rowSeen } from "../../view/channel/index.ts";
+import { cardRootOf, idsOf, rowMessages, rowSeen, REPLY_LANDING_GAP_PX } from "../../view/channel/index.ts";
 import { browserSpeechFailure } from "../../present/notices/index.ts";
 import { isNoise } from "../../present/rows/index.ts";
 import { childByClass } from "../../view/dom/index.ts";
-import { createFollowPause, createStartScrollWatch, followBand, followBehavior, followDelta, inFollowBand, SCROLL_KEYS } from "./followscroll.ts";
+import { createFollowPause, createStartScrollWatch, followBand, followBehavior, followDelta, inFollowBand, SCROLL_KEYS, topAlignDelta } from "./followscroll.ts";
 import type { Message } from "../../contract/index.ts";
 import type { ApiRequestOptions } from "../../core/api/index.ts";
 import type { DeviceSettings, ReadAudioSource } from "../../core/settings/index.ts";
@@ -199,6 +199,18 @@ export interface ReadAloudDependencies<Column = unknown> {
    * redraw the list without them): what reads next, or null.
    */
   nextAfterRead?(parts: string[]): ((archived: Promise<unknown>) => boolean) | null;
+  /**
+   * `#2721 vibe-talk-autoplay-advance-top-aligned`, through `#2617`'s one target
+   * landing: place `row` (holding message `id`) with `place` and arm its stay-put
+   * hold. Optional where a host does not wire the landing; the follow then stands.
+   */
+  landOnTarget?(row: HTMLElement, id: string, place: (row: HTMLElement) => void): boolean;
+  /** The head of the visible area over the list, banners included (`floatingClearance`). */
+  floatingClearance?(area: HTMLElement): number;
+  /** Where `row` starts on screen, its lines above the tile included (`drawnTop`). */
+  drawnTop?(row: HTMLElement): number;
+  /** Move the list by `delta` through the one scroll owner (`#1251`). */
+  nudge?(area: HTMLElement, delta: number): void;
   readonly currentView: string;
   selectedChannelId(): string;
   shownChannelList(): HTMLOListElement;
@@ -4667,7 +4679,32 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // scrolled (paused above): their act is the latest, so the start-follow stands down, as a
     // scroll while playing pauses it (`#1587`), back when the light is in the band again, at the
     // next read, or with the jump-to-reading chip.
-    if (freshStart && !readerScrolledAtStart) { const row = readingRowsOf(id)[0]; if (row) followReading(row); }
+    if (freshStart && !readerScrolledAtStart) {
+      const row = readingRowsOf(id)[0];
+      if (row) {
+        // `#2721 vibe-talk-autoplay-advance-top-aligned`: a fresh start on a row
+        // taller than the port (the autoplay advance onto a long message is the
+        // owner's case) lands TOP-ALIGNED through the one shared target landing
+        // (`#2617`): its top at the head of the visible area, below the header
+        // and any banner, never centred — centring it put its first highlighted
+        // sentence above the port. A row that fits keeps the centred start
+        // (`#837`/`#1588`); the sentence follow refines from either landing.
+        let landed = false;
+        if (deps.landOnTarget && deps.floatingClearance && deps.drawnTop && deps.nudge) {
+          let area: HTMLElement | null = null;
+          try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
+          const rect = row.getBoundingClientRect();
+          if (area && area.clientHeight > 0 && rect.bottom - rect.top > area.clientHeight) {
+            const place = (placed: HTMLElement): void => {
+              const head = deps.floatingClearance!(area!) + REPLY_LANDING_GAP_PX;
+              deps.nudge!(area!, topAlignDelta(deps.drawnTop!(placed), head));
+            };
+            landed = deps.landOnTarget(row, id, place);
+          }
+        }
+        if (!landed) followReading(row);
+      }
+    }
     const begun = startPlayer(first);
     // A jump made while held cues this block up held (`#434 read-aloud-pause`): the hold lands in
     // the same tick the player starts, before a streamed part's cushion or an element's first

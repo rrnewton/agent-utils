@@ -1060,6 +1060,11 @@ function readAloudOwner() {
     },
     // `#886 voice-page-autoplay`. What reads after a read heard to its end.
     nextAfterRead: (parts) => autoplay.nextAfter(parts),
+    // `#2721`: a tall fresh start lands top-aligned through the one target landing (`#2617`).
+    landOnTarget: (row, id, place) => landOnTarget(row, id, place),
+    floatingClearance: (area) => floatingClearance(area),
+    drawnTop: (row) => drawnTop(row),
+    nudge: (area, delta) => scrollKeeping.nudge(area, delta),
     get currentView() { return screens.view(); },
     get selectedChannelId() { return selectedChannelId; },
     get shownChannelList() { return /** @type {() => HTMLOListElement} */ (shownChannelList); },

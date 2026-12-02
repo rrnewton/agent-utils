@@ -27,6 +27,18 @@ export function followDelta(targetTop: number, targetBottom: number, band: { top
   return (targetTop + targetBottom) / 2 - (band.top + band.bottom) / 2;
 }
 
+/**
+ * `#2721 vibe-talk-autoplay-advance-top-aligned`. The scroll delta that puts
+ * `targetTop` (a message's drawn top, viewport pixels) at `headTop` (the top
+ * of the visible area: below the header and any banner, at the floating
+ * clearance plus the landing gap). An autoplay advance lands by this, never
+ * by centring: centring a message taller than the port puts its top — and
+ * its first highlighted sentence — above the visible area.
+ */
+export function topAlignDelta(targetTop: number, headTop: number): number {
+  return targetTop - headTop;
+}
+
 // The first-visible rule Read starts by (`#2003`) lives with the DOM
 // geometry (view/dom/firstvisible.ts), shared with the Documents reader;
 // re-exported here with the follow's own geometry.

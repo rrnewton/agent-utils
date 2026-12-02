@@ -212,8 +212,13 @@ FOLLOW_CHECKS_JS = """(() => {
     const third = (bottom - top) / 3;
     const box = row.getBoundingClientRect();
     const centre = (box.top + box.bottom) / 2;
+    // `#2721`: an advance onto a row taller than the port lands top-aligned at the
+    // head (its top at the port's head plus the landing gap), never centred; a row
+    // that fits still rests centred. Either rest is a correct follow.
+    const topAligned = box.height > (bottom - top) && Math.abs(box.top - (top + 8)) <= 12;
     window.__followChecks.push({ id: row.getAttribute('data-id'), scrollTop: Math.round(area.scrollTop),
-                                 centred: centre >= top + third && centre <= bottom - third });
+                                 centred: centre >= top + third && centre <= bottom - third,
+                                 topAligned });
   }, true);
 })();"""
 
@@ -251,11 +256,11 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
     except AssertionError as error:
         raise AssertionError(f"{error}; each scroll left: {page.evaluate('() => window.__followChecks')}") from None
     follows = page.evaluate(f"() => {later}")[:FOLLOWS]
-    check(all(c["centred"] for c in follows),
-          f"{name}: a follow left the row it moved to outside the middle third; each follow left: {follows}")
+    check(all(c["centred"] or c["topAligned"] for c in follows),
+          f"{name}: a follow left the row it moved to outside the middle third and not top-aligned either; each follow left: {follows}")
     if screenshots:
         page.screenshot(path=str(screenshots / f"autoscroll-{name}.png"))
-    print(f"autoscroll follow ({name}): rows {', '.join(c['id'] for c in follows)} each centred in the band, "
+    print(f"autoscroll follow ({name}): rows {', '.join(c['id'] for c in follows)} each centred in the band or top-aligned (#2721), "
           f"at scrollTop {', '.join(str(c['scrollTop']) for c in follows)}")
 
 

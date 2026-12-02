@@ -327,7 +327,13 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
     let clear = area.getBoundingClientRect().top;
     // `#229 desktop-two-column`. The pill and the glass float over the left column only.
     if (area !== deps.leftEl("scroll-area")) return clear;
-    for (const id of ["channel-freshness", "search-float"]) {
+    // `#2721`: any notice banner shown at the head of `#screen-main` (the summaries
+    // banner, the connection banner) bounds the visible area too. Both stand in
+    // flow above the scroller today, so the scroller's own top already sits below
+    // them; taking their bottoms keeps the one head clearance true if a banner
+    // ever floats. `#2720`'s dismissed-state marker is likewise in flow in the
+    // banner's slot, so it is covered by the scroller-top term and needs no id here.
+    for (const id of ["channel-freshness", "search-float", "connection-banner", "summarizer-health-banner"]) {
       const node = deps.el(id);
       if (node.hidden) continue;
       const box = node.getBoundingClientRect();

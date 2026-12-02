@@ -1,0 +1,19 @@
+steps:
+  # `#2721 vibe-talk-autoplay-advance-top-aligned` (owner thread 448 via the liaison 1483, ui-rules R12):
+  # an autoplay advance onto a message taller than the phone viewport, with the summaries banner
+  # shown, places the message top at the top of the visible area and leaves its first highlighted
+  # sentence in view; on main the centred advance leaves that sentence above the port.
+  - group: check
+    job: autoplay-topalign-browser
+    desc: an autoplay advance onto a message taller than the viewport, with the summaries banner shown, places its top at the head of the visible area with its first sentence in view, in current Chromium at 390x844 by touch and 1280x800 (#2721)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/autoplay_topalign_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 600
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 40
+      classification: latency-bound
+      preferred_inner_jobs: 4
