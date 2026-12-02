@@ -6327,6 +6327,8 @@ pub struct OpenedBoundThread {
     pub request_key: String,
     /// The binding that routes later thread messages to the agent.
     pub binding: bang::ThreadBinding,
+    /// Threads this open ended as replaced (#2713), oldest first.
+    pub replaced_threads: Vec<String>,
 }
 
 /// One deterministic `!` answer waiting to be posted (#917 chat-bang-commands).
@@ -6340,6 +6342,57 @@ pub struct BangPost {
     pub thread_id: String,
     /// Exact answer text.
     pub body: String,
+    /// Post kind for flush rules (`replaced`, `bound-ack`); absent on
+    /// queue files written before kinds existed, where the body decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+fn post_is_replaced(post: &BangPost) -> bool {
+    post.kind.as_deref() == Some("replaced") || bang::is_replaced_notice(&post.body)
+}
+
+/// The notice posted in a thread whose binding a newer thread replaced
+/// (#2713 agentctl-chat-one-thread-per-agent). The operation ID is
+/// deterministic from the ended binding and the body, so a provider replay
+/// or a restart between ending and posting never posts it twice.
+fn replaced_thread_notice(ended: &bang::ThreadBinding, new_thread_link: &str) -> BangPost {
+    let body = format!(
+        "This direct session with {} ended because a new thread was started: {}",
+        ended.agent_name, new_thread_link
+    );
+    BangPost {
+        operation_id: relay_receipt_operation_id(
+            &ended.channel_id,
+            &ended.thread_id,
+            &ended.root_message_id,
+            &body,
+        ),
+        channel_id: ended.channel_id.clone(),
+        thread_id: ended.thread_id.clone(),
+        body,
+        kind: Some("replaced".to_owned()),
+    }
+}
+
+/// The notice for `binding` from its stored body when it has one, so a
+/// regeneration reproduces the original post byte-for-byte.
+fn stored_replaced_notice(binding: &bang::ThreadBinding, fallback_link: &str) -> BangPost {
+    match &binding.replaced_notice_body {
+        Some(body) => BangPost {
+            operation_id: relay_receipt_operation_id(
+                &binding.channel_id,
+                &binding.thread_id,
+                &binding.root_message_id,
+                body,
+            ),
+            channel_id: binding.channel_id.clone(),
+            thread_id: binding.thread_id.clone(),
+            body: body.clone(),
+            kind: Some("replaced".to_owned()),
+        },
+        None => replaced_thread_notice(binding, fallback_link),
+    }
 }
 
 /// One bounded result of durably admitting an upstream acknowledgement unit.
@@ -9603,6 +9656,7 @@ impl BridgeState {
         let mut bang_candidates: Vec<BangPost> = Vec::new();
         let mut binding_candidates: Vec<bang::ThreadBinding> = Vec::new();
         let mut binding_endings: Vec<String> = Vec::new();
+        let mut replaced_thread_ids: Vec<(String, String, String, String, String)> = Vec::new();
         let existing_bindings = self.thread_bindings()?;
         // Legacy unstripped fingerprints by request key, for messages a
         // pre-#2953 bridge stored before mention stripping: replay
@@ -9845,6 +9899,10 @@ impl BridgeState {
                                 binding.channel_id == source.channel_id
                                     && binding.thread_id == source.thread_id
                                     && binding.is_active()
+                                    && !replaced_thread_ids.iter().any(|(ended, eroot, _, _, _)| {
+                                        ended == &binding.thread_id
+                                            && eroot == &binding.root_message_id
+                                    })
                             })
                         {
                             bound_target =
@@ -9983,6 +10041,7 @@ impl BridgeState {
                                         }
                                         bang::MentionDecision::Collision { reason } => {
                                             bang_candidates.push(BangPost {
+                                                kind: None,
                                                 operation_id: bang::mention_collision_operation_id(
                                                     &source.channel_id,
                                                     &source.message_id,
@@ -10003,6 +10062,7 @@ impl BridgeState {
                             }
                             if !permanent_owner {
                                 bang_candidates.push(BangPost {
+                                    kind: None,
                                     operation_id: bang::bang_operation_id(
                                         &source.channel_id,
                                         &source.message_id,
@@ -10039,6 +10099,7 @@ impl BridgeState {
                                             .to_owned(),
                                     };
                                     bang_candidates.push(BangPost {
+                                        kind: None,
                                         operation_id: bang::bang_operation_id(
                                             &source.channel_id,
                                             &source.message_id,
@@ -10051,6 +10112,7 @@ impl BridgeState {
                                 }
                                 bang::Bang::Help => {
                                     bang_candidates.push(BangPost {
+                                        kind: None,
                                         operation_id: bang::bang_operation_id(
                                             &source.channel_id,
                                             &source.message_id,
@@ -10064,6 +10126,7 @@ impl BridgeState {
                                 bang::Bang::Who(name) => {
                                     let snapshot = snapshot();
                                     bang_candidates.push(BangPost {
+                                        kind: None,
                                         operation_id: bang::bang_operation_id(
                                             &source.channel_id,
                                             &source.message_id,
@@ -10096,6 +10159,7 @@ impl BridgeState {
                                         snapshot.agents.iter().find(|agent| &agent.name == name);
                                     let Some(agent) = agent else {
                                         bang_candidates.push(BangPost {
+                                            kind: None,
                                             operation_id: bang::bang_operation_id(
                                                 &source.channel_id,
                                                 &source.message_id,
@@ -10113,6 +10177,7 @@ impl BridgeState {
                                     };
                                     if !matches!(agent.lifecycle.as_str(), "running" | "starting") {
                                         bang_candidates.push(BangPost {
+                                                                 kind: None,
                                             operation_id: bang::bang_operation_id(
                                                 &source.channel_id,
                                                 &source.message_id,
@@ -10135,7 +10200,11 @@ impl BridgeState {
                                     // applied and its message is not
                                     // delivered; naming the bound agent
                                     // confirms the unchanged binding and
-                                    // delivers as usual below. This
+                                    // delivers as usual below. A thread an
+                                    // earlier opener in this batch replaced
+                                    // (#2713) has no bound target, so a
+                                    // mention bind there opens afresh below
+                                    // instead of meeting this refusal. This
                                     // deliberately diverges from a plain
                                     // `!@other <msg>` in a bound thread,
                                     // which delivers that one message to
@@ -10165,6 +10234,7 @@ impl BridgeState {
                                                 bound_name,
                                             );
                                             bang_candidates.push(BangPost {
+                                                kind: None,
                                                 operation_id: relay_receipt_operation_id(
                                                     &source.channel_id,
                                                     &source.thread_id,
@@ -10180,9 +10250,30 @@ impl BridgeState {
                                             }
                                         }
                                     }
+                                    // `bound_target` already excludes the
+                                    // bindings an earlier opener in this
+                                    // batch replaced (#2713), and covers a
+                                    // binding opened earlier in this batch,
+                                    // so a mention bind in either is judged
+                                    // against the binding that will actually
+                                    // stand. The existing-binding check
+                                    // carries the same replaced exclusion:
+                                    // a thread an earlier opener replaced
+                                    // is unbound again, so an opener in it
+                                    // (mention binds included) opens a
+                                    // fresh binding and replaces in turn,
+                                    // instead of finding its ended binding
+                                    // "already" there.
                                     let already = already_bound_name.is_some()
                                         || existing_bindings.iter().any(|b| {
-                                            b.thread_id == source.thread_id && b.is_active()
+                                            b.thread_id == source.thread_id
+                                                && b.is_active()
+                                                && !replaced_thread_ids.iter().any(
+                                                    |(ended, eroot, _, _, _)| {
+                                                        ended == &b.thread_id
+                                                            && eroot == &b.root_message_id
+                                                    },
+                                                )
                                         });
                                     if !already {
                                         let binding = bang::ThreadBinding {
@@ -10198,8 +10289,60 @@ impl BridgeState {
                                                 &source.thread_id,
                                             ),
                                             parent_notified: false,
+                                            replaced_by: None,
+                                            replaced_notice_body: None,
                                         };
                                         binding_candidates.push(binding);
+                                        // #2713: one active direct thread per
+                                        // agent. This opener ends the agent's
+                                        // other active bindings (including one
+                                        // opened earlier in this batch, so the
+                                        // last opener wins) in the same locked
+                                        // save below, and each ended thread is
+                                        // told where the new thread is. The new
+                                        // binding's own thread is excluded, so
+                                        // it is never in its replaced set.
+                                        let new_link = self
+                                            .closure_thread_link(
+                                                &source.channel_id,
+                                                &source.thread_id,
+                                            )
+                                            .unwrap_or_else(|| source.thread_id.clone());
+                                        for other in existing_bindings
+                                            .iter()
+                                            .chain(binding_candidates.iter())
+                                        {
+                                            if (other.agent_name == agent.name
+                                                || other.agent_token == agent.token
+                                                || agent.former_tokens.contains(&other.agent_token))
+                                                && other.thread_id != source.thread_id
+                                                && other.is_active()
+                                                && !replaced_thread_ids.iter().any(
+                                                    |(ended, eroot, _, _, _)| {
+                                                        ended == &other.thread_id
+                                                            && eroot == &other.root_message_id
+                                                    },
+                                                )
+                                                && !binding_endings.contains(&other.thread_id)
+                                            {
+                                                let notice =
+                                                    replaced_thread_notice(other, &new_link);
+                                                replaced_thread_ids.push((
+                                                    other.thread_id.clone(),
+                                                    other.root_message_id.clone(),
+                                                    source.thread_id.clone(),
+                                                    source.message_id.clone(),
+                                                    notice.body.clone(),
+                                                ));
+                                                bang_candidates.push(notice);
+                                            }
+                                        }
+                                        // A mention bind (#2953) reaches this
+                                        // opener as an ordinary `At`, so it
+                                        // replaces exactly like a plain one;
+                                        // only a fresh open lands here, as a
+                                        // bound-thread mention bind naming a
+                                        // different agent continued above.
                                         let mut ack = format!(
                                             "Bound to {}. Messages in this thread go to it; it replies here. Its parent has been told once.",
                                             agent.name
@@ -10227,6 +10370,7 @@ impl BridgeState {
                                             channel_id: source.channel_id.clone(),
                                             thread_id: source.thread_id.clone(),
                                             body: ack,
+                                            kind: Some("bound-ack".to_owned()),
                                         });
                                     }
                                     bound_target = Some((agent.name.clone(), agent.token.clone()));
@@ -10473,8 +10617,28 @@ impl BridgeState {
         if !bang_posts.is_empty() {
             agent::sync_directory(&self.root.join("bang-posts"))?;
         }
-        if !binding_candidates.is_empty() || !binding_endings.is_empty() {
+        if !binding_candidates.is_empty()
+            || !binding_endings.is_empty()
+            || !replaced_thread_ids.is_empty()
+        {
             let mut merged = existing_bindings.clone();
+            // End replaced bindings before the dedup below, so a thread an
+            // earlier opener in this batch replaced can be rebound by a
+            // later opener in its own thread (S1); the pass after the push
+            // ends same-batch losers (last opener wins).
+            for (thread_id, root_id, new_thread_id, _, notice_body) in &replaced_thread_ids {
+                for binding in &mut merged {
+                    if &binding.thread_id == thread_id
+                        && &binding.root_message_id == root_id
+                        && binding.is_active()
+                    {
+                        binding.state = "ended".to_owned();
+                        binding.ended_reason = Some("replaced".to_owned());
+                        binding.replaced_by = Some(new_thread_id.clone());
+                        binding.replaced_notice_body = Some(notice_body.clone());
+                    }
+                }
+            }
             for binding in &binding_candidates {
                 if !merged
                     .iter()
@@ -10491,7 +10655,38 @@ impl BridgeState {
                     }
                 }
             }
+            for (index, (thread_id, root_id, new_thread_id, _, notice_body)) in
+                replaced_thread_ids.iter().enumerate()
+            {
+                for binding in &mut merged {
+                    // Never end the binding a LATER opener in this batch
+                    // created for this same thread (S1 rebound winner); an
+                    // earlier win does not protect it from a later pair.
+                    let winner =
+                        replaced_thread_ids
+                            .iter()
+                            .enumerate()
+                            .any(|(later, (_, _, nt, nr, _))| {
+                                later > index
+                                    && nt == &binding.thread_id
+                                    && nr == &binding.root_message_id
+                            });
+                    if &binding.thread_id == thread_id
+                        && &binding.root_message_id == root_id
+                        && binding.is_active()
+                        && !winner
+                    {
+                        binding.state = "ended".to_owned();
+                        binding.ended_reason = Some("replaced".to_owned());
+                        binding.replaced_by = Some(new_thread_id.clone());
+                        binding.replaced_notice_body = Some(notice_body.clone());
+                    }
+                }
+            }
             self.save_thread_bindings(&merged)?;
+            // M-d: no pending ack is ever deleted. The flush posts a
+            // thread's replaced notice last, so a stale "Bound to..." ack
+            // ahead of it is true history, never a false last word.
         }
         if !new_records.is_empty() {
             agent::sync_directory(&self.root.join("requests"))?;
@@ -17418,28 +17613,145 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             .join(format!("{operation_id}.json"))
     }
 
-    /// Post every pending deterministic `!` answer (#917), oldest first, deleting each file
-    /// once the provider accepts it. The operation ID is deterministic, so a crash between
+    /// Post every pending deterministic `!` answer (#917), in a
+    /// deterministic order (by thread, a thread's replaced notice last
+    /// in its thread, #2713), deleting each file once the provider
+    /// accepts it. The operation ID is deterministic, so a crash between
     /// the post and the delete replays as the same operation, never a duplicate.
     pub fn send_pending_bang_posts(
         &self,
         transport: &mut dyn ReplyTransport,
     ) -> std::result::Result<usize, String> {
+        // #2713 M1: regenerate any replaced notice lost between the binding
+        // save and its queueing (the durable `replaced_by` plus the stored
+        // body reproduce it byte-for-byte, so this queues it exactly once),
+        // then never deliver a replaced notice into a thread whose binding
+        // is still active (a queue that outran its save). S-h: unreadable
+        // bindings hold only the replaced notices (with a logged warning);
+        // every other post still delivers.
+        let (bindings, bindings_held) = match self.thread_bindings() {
+            Ok(bindings) => (bindings, false),
+            Err(error) => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "agentctl: chat bang: thread bindings unreadable ({error}); replaced notices held, other posts still posting"
+                    );
+                }
+                (Vec::new(), true)
+            }
+        };
+        // S3: when one thread holds several ended bindings, only the
+        // newest one's notice may post (the earlier ones name threads
+        // that have themselves ended); the rest are superseded.
+        let mut superseded: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        {
+            // Newest by position in the append-only bindings file, never
+            // by wall clock: a clock step back must not revive a stale
+            // last word (S2).
+            let mut newest: std::collections::BTreeMap<(String, String), (String, String)> =
+                std::collections::BTreeMap::new();
+            for binding in &bindings {
+                if binding.ended_reason.as_deref() != Some("replaced") {
+                    continue;
+                }
+                let Some(new_thread_id) = &binding.replaced_by else {
+                    continue;
+                };
+                let link = self
+                    .closure_thread_link(&binding.channel_id, new_thread_id)
+                    .unwrap_or_else(|| new_thread_id.clone());
+                let op = stored_replaced_notice(binding, &link).operation_id;
+                let key = (binding.channel_id.clone(), binding.thread_id.clone());
+                if let Some((old_op, old_root)) =
+                    newest.insert(key, (op, binding.root_message_id.clone()))
+                {
+                    superseded.insert(old_op, old_root);
+                }
+            }
+        }
+        for (index, binding) in bindings.iter().enumerate() {
+            let newest_for_thread = !bindings[index + 1..]
+                .iter()
+                .any(|later| later.thread_id == binding.thread_id);
+            if newest_for_thread && binding.ended_reason.as_deref() == Some("replaced") {
+                if let Some(new_thread_id) = &binding.replaced_by {
+                    let link = self
+                        .closure_thread_link(&binding.channel_id, new_thread_id)
+                        .unwrap_or_else(|| new_thread_id.clone());
+                    let _ = self.queue_bang_post(&stored_replaced_notice(binding, &link));
+                }
+            }
+        }
         let directory = self.root.join("bang-posts");
-        let mut paths: Vec<PathBuf> = match fs::read_dir(&directory) {
-            Ok(entries) => entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-                .collect(),
+        let mut posts: Vec<(PathBuf, BangPost)> = Vec::new();
+        match fs::read_dir(&directory) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.extension().is_some_and(|ext| ext == "json") {
+                        continue;
+                    }
+                    // One unreadable queue file must not block the rest;
+                    // it stays in place for inspection.
+                    let Ok(post) = read_document::<BangPost>(&path, 65_536) else {
+                        continue;
+                    };
+                    posts.push((path, post));
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error.to_string()),
-        };
-        paths.sort();
+        }
+        // Deterministic queue order (never filename hash order): by thread,
+        // with a thread's replaced notice always last in that thread (M2);
+        // ties inside a thread break by operation ID, which is stable
+        // across runs even though the ID itself is hash-derived.
+        posts.sort_by(|(_, a), (_, b)| {
+            (
+                &a.channel_id,
+                &a.thread_id,
+                post_is_replaced(a),
+                &a.operation_id,
+            )
+                .cmp(&(
+                    &b.channel_id,
+                    &b.thread_id,
+                    post_is_replaced(b),
+                    &b.operation_id,
+                ))
+        });
+        // Delete superseded notices before any send, so a crash mid-flush
+        // cannot resurrect an older notice after the newer one posted.
+        posts.retain(|(path, post)| {
+            if let Some(root_id) = superseded.get(&post.operation_id) {
+                let _ = fs::remove_file(path);
+                self.clear_replaced_source(&post.channel_id, &post.thread_id, Some(root_id));
+                false
+            } else {
+                true
+            }
+        });
         let mut sent = 0_usize;
-        for path in paths {
-            let post: BangPost = read_document(&path, 65_536)
-                .map_err(|error| format!("pending bang post {}: {error}", path.display()))?;
+        for (path, post) in posts {
+            if post_is_replaced(&post) {
+                // M-c: decide from a locked re-read, never the snapshot
+                // above: admission or another process may have ended the
+                // thread and queued this notice since it was taken. A
+                // failed lock or read holds the notice, never sends it.
+                match self.drop_replaced_if_still_active(&post, &path) {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => continue,
+                }
+                if bindings_held {
+                    // S-h: bindings unreadable: hold replaced notices,
+                    // deliver everything else.
+                    continue;
+                }
+            }
             let submission = ReplySubmission {
                 channel_id: &post.channel_id,
                 thread_id: &post.thread_id,
@@ -17447,16 +17759,90 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 request_id: &post.operation_id,
                 metadata: None,
             };
+            let is_replaced = post_is_replaced(&post);
             transport
                 .send(submission)
                 .map_err(|error| format!("bang post {}: {error}", post.operation_id))?;
             fs::remove_file(&path).map_err(|error| error.to_string())?;
             sent += 1;
+            if is_replaced {
+                // Sent: clear the durable regeneration source so a later
+                // flush never queues this notice again. A crash between
+                // the send and this clear replays the same deterministic
+                // operation ID, which the helper dedupes.
+                self.clear_replaced_source(&post.channel_id, &post.thread_id, None);
+            }
         }
         if sent > 0 {
             let _ = agent::sync_directory(&directory);
         }
         Ok(sent)
+    }
+
+    /// M-c: under the state lock, re-read the bindings; only if the
+    /// thread really is active again, delete the notice file and clear
+    /// its durable source (M-a). Returns whether the post was dropped.
+    fn drop_replaced_if_still_active(&self, post: &BangPost, path: &Path) -> Option<bool> {
+        let state_lock =
+            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock").ok()?;
+        state_lock.lock_exclusive().ok()?;
+        let _held = agent_queue::fsio::HeldLock::new(state_lock);
+        let mut current = self.thread_bindings().ok()?;
+        if !current.iter().any(|binding| {
+            binding.channel_id == post.channel_id
+                && binding.thread_id == post.thread_id
+                && binding.is_active()
+        }) {
+            return Some(false);
+        }
+        let _ = fs::remove_file(path);
+        let mut changed = false;
+        for binding in &mut current {
+            if binding.channel_id == post.channel_id
+                && binding.thread_id == post.thread_id
+                && binding.ended_reason.as_deref() == Some("replaced")
+            {
+                binding.replaced_by = None;
+                binding.replaced_notice_body = None;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.save_thread_bindings(&current);
+        }
+        Some(true)
+    }
+
+    /// Clear one ended binding's durable notice source (#2713 M-a), under
+    /// the state lock; best-effort, as every caller can retry at flush.
+    fn clear_replaced_source(&self, channel_id: &str, thread_id: &str, root_id: Option<&str>) {
+        let Ok(state_lock) =
+            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")
+        else {
+            return;
+        };
+        if state_lock.lock_exclusive().is_err() {
+            return;
+        }
+        let _held = agent_queue::fsio::HeldLock::new(state_lock);
+        if let Ok(mut current) = self.thread_bindings() {
+            let mut changed = false;
+            for binding in &mut current {
+                if binding.channel_id == channel_id
+                    && binding.thread_id == thread_id
+                    && binding.ended_reason.as_deref() == Some("replaced")
+                    && root_id.is_none_or(|root| binding.root_message_id == root)
+                    && (binding.replaced_by.is_some() || binding.replaced_notice_body.is_some())
+                {
+                    binding.replaced_by = None;
+                    binding.replaced_notice_body = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.save_thread_bindings(&current);
+            }
+        }
     }
 
     /// Every thread binding (#917), oldest first; an absent file is no bindings.
@@ -17564,6 +17950,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         sender_id: &str,
         text: &str,
         request_id: &str,
+        former_tokens: &[String],
         transport: &mut dyn RootMessageTransport,
     ) -> Result<OpenedBoundThread> {
         let root_message_id = transport
@@ -17594,8 +17981,36 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             ended_reason: None,
             parent_notice_id: bang::parent_notice_id(&thread_id),
             parent_notified: false,
+            replaced_by: None,
+            replaced_notice_body: None,
         };
         let mut bindings = self.thread_bindings()?;
+        // #2713: one active direct thread per agent, as for `!@NAME`: this
+        // opener ends the agent's other active bindings in the same locked
+        // save that adds the new one, and each ended thread is told where
+        // the new thread is. The new binding's own thread is excluded, so
+        // it is never in its replaced set.
+        let new_link = self
+            .closure_thread_link(channel_id, &thread_id)
+            .unwrap_or_else(|| thread_id.clone());
+        let mut notices = Vec::new();
+        let mut replaced_threads = Vec::new();
+        for other in &mut bindings {
+            if (other.agent_name == agent_name
+                || other.agent_token == agent_token
+                || former_tokens.contains(&other.agent_token))
+                && other.thread_id != thread_id
+                && other.is_active()
+            {
+                let notice = replaced_thread_notice(other, &new_link);
+                other.state = "ended".to_owned();
+                other.ended_reason = Some("replaced".to_owned());
+                other.replaced_by = Some(thread_id.clone());
+                other.replaced_notice_body = Some(notice.body.clone());
+                replaced_threads.push(other.thread_id.clone());
+                notices.push(notice);
+            }
+        }
         bindings.push(binding.clone());
         self.save_thread_bindings(&bindings)?;
         let source = SavedMessage {
@@ -17637,11 +18052,18 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         validate_checkpoint(&checkpoint)?;
         write_document(&self.root.join("checkpoint.json"), &checkpoint)?;
         agent::sync_directory(&self.root)?;
+        // Best-effort, after the opener's own request is durable: a queue
+        // failure here loses nothing, because the flush regenerates each
+        // notice from its binding's stored replaced_by/body (S1).
+        for notice in &notices {
+            let _ = self.queue_bang_post(notice);
+        }
         Ok(OpenedBoundThread {
             thread_id,
             root_message_id,
             request_key: record.key.clone(),
             binding,
+            replaced_threads,
         })
     }
 
@@ -17666,15 +18088,38 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         }
     }
 
+    /// Whether a replaced binding's notice can be regenerated from its
+    /// durable source (#2713): the newest binding of its thread, ended as
+    /// replaced, with `replaced_by` still recorded. This mirrors the
+    /// regeneration condition in [`Self::send_pending_bang_posts`]; a
+    /// notice lost between the binding save and its queueing leaves no
+    /// post file, so the file check alone would strand it.
+    fn has_regenerable_replaced_notice(&self) -> bool {
+        let Ok(bindings) = self.thread_bindings() else {
+            return false;
+        };
+        bindings.iter().enumerate().any(|(index, binding)| {
+            binding.ended_reason.as_deref() == Some("replaced")
+                && binding.replaced_by.is_some()
+                && !bindings[index + 1..]
+                    .iter()
+                    .any(|later| later.thread_id == binding.thread_id)
+        })
+    }
+
     /// [`Self::send_pending_bang_posts`] with this state's configured outbound transport;
-    /// `Ok(0)` when no post is pending or no helper is configured (posts stay pending).
+    /// `Ok(0)` when no post is pending and no replaced notice is
+    /// regenerable, or no helper is configured (posts stay pending).
     /// The pending files, not any admission's return value, drive the flush: a guard-matched
     /// replay admission returns no posts, yet the post files its original admission wrote
     /// before the checkpoint may still be waiting here after a crash before their first
     /// flush, and they send under their original operation IDs exactly as a first flush
-    /// would send them.
+    /// would send them. A regenerable replaced notice (#2713) counts as
+    /// pending work for the same reason: its binding save is durable
+    /// even when its post file never landed, and every flush trigger
+    /// (provider, pane sweep, headless sweep) reaches it through here.
     pub fn flush_bang_posts(&self) -> std::result::Result<usize, String> {
-        if !self.has_pending_bang_posts() {
+        if !self.has_pending_bang_posts() && !self.has_regenerable_replaced_notice() {
             return Ok(0);
         }
         match self.outbound_transport() {
@@ -28765,6 +29210,7 @@ fi"#
         write_document(
             &state.bang_post_path(&help_id),
             &BangPost {
+                kind: None,
                 operation_id: help_id.clone(),
                 channel_id: "spaces/example".to_owned(),
                 thread_id: "spaces/example/threads/bang1".to_owned(),
@@ -28845,6 +29291,7 @@ fi"#
             write_document(
                 &state.bang_post_path(&help_id),
                 &BangPost {
+                    kind: None,
                     operation_id: help_id,
                     channel_id: "spaces/example".to_owned(),
                     thread_id: "spaces/example/threads/bang1".to_owned(),
@@ -28949,6 +29396,7 @@ fi"#
         write_document(
             &state.bang_post_path(&help_id),
             &BangPost {
+                kind: None,
                 operation_id: help_id.clone(),
                 channel_id: "spaces/example".to_owned(),
                 thread_id: "spaces/example/threads/bang1".to_owned(),
@@ -29712,6 +30160,7 @@ fi"#
                 "users/owner",
                 "please check the gate",
                 "00000000-0000-4000-8000-000000000001",
+                &[],
                 &mut transport,
             )
             .unwrap();
@@ -29816,6 +30265,1472 @@ fi"#
     }
 
     #[test]
+    fn bang_at_replaces_the_agents_other_thread_and_reroutes_it() {
+        // #2713: one active direct thread per agent. A second `!@worker`
+        // ends the first thread "replaced", tells it where the new thread
+        // is, and later messages there are ordinary coordinator requests.
+        let registry = bang_registry("bang-replace-registry");
+        let root = temporary("bang-replace");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "m-coord",
+                "coord1",
+                "!@coordb hi",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang1",
+                "bang1",
+                "!@worker hello",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let second = state
+            .admit_batch(&bang_batch_at(
+                3,
+                "bang2",
+                "bang2",
+                "!@worker again",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings.len(), 3);
+        // Another agent's thread is untouched: still active, never noticed.
+        let other = bindings
+            .iter()
+            .find(|b| b.thread_id.ends_with("coord1"))
+            .expect("other agent binding");
+        assert!(other.is_active());
+        assert!(second
+            .bang_posts
+            .iter()
+            .all(|p| !p.thread_id.ends_with("coord1")));
+        let first = bindings
+            .iter()
+            .find(|b| b.thread_id.ends_with("bang1"))
+            .expect("first binding");
+        assert_eq!(first.state, "ended");
+        assert_eq!(first.ended_reason.as_deref(), Some("replaced"));
+        let active: Vec<_> = bindings
+            .iter()
+            .filter(|b| b.is_active() && b.agent_name == "worker")
+            .collect();
+        assert_eq!(active.len(), 1);
+        assert!(active[0].thread_id.ends_with("bang2"));
+        let notices: Vec<_> = second
+            .bang_posts
+            .iter()
+            .filter(|p| p.body.contains("ended because a new thread was started"))
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].thread_id.ends_with("bang1"));
+        assert!(
+            notices[0].body.contains("threads/bang2"),
+            "{}",
+            notices[0].body
+        );
+        let after = state
+            .admit_batch(&bang_batch_at(
+                4,
+                "bang3",
+                "bang1",
+                "hello again",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        assert_eq!(after.new_request_keys.len(), 1);
+        let record = state.read_request(&after.new_request_keys[0]).unwrap();
+        assert_eq!(record.target_agent, None);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn replaced_notice_survives_a_restart_and_posts_exactly_once() {
+        // #2713: the post intent is a durable bang-post file, so a bridge
+        // that restarts between ending and posting still posts it once.
+        let registry = bang_registry("bang-replace-restart-registry");
+        let root = temporary("bang-replace-restart");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch("!@worker hello", "users/owner"))
+            .unwrap();
+        state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang2",
+                "bang2",
+                "!@worker again",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        drop(state);
+        let reopened = BridgeState::open(&root).unwrap();
+        let mut transport = FakeReplyTransport::default();
+        reopened.send_pending_bang_posts(&mut transport).unwrap();
+        let posted: Vec<_> = transport
+            .submissions
+            .iter()
+            .filter(|s| s.2.contains("ended because a new thread was started"))
+            .collect();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].1.ends_with("bang1"));
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(reopened.send_pending_bang_posts(&mut transport).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn two_openers_in_one_batch_last_wins_with_one_note_per_ended_binding() {
+        // #2713: both openers are admitted in one batch; the first binding
+        // is ended by the second, the winner stays active, and no notice
+        // is ever addressed to the winning thread as a replaced one.
+        let registry = bang_registry("bang-two-open-registry");
+        let root = temporary("bang-two-open");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let message = |id: &str, text: &str| {
+            InboundMessage::new(
+                ChannelId::new("spaces/example").expect("channel"),
+                MessageId::new(format!("spaces/example/messages/{id}")).expect("message"),
+                ThreadId::new(format!("spaces/example/threads/{id}")).expect("thread"),
+                SenderId::new("users/owner").expect("sender"),
+                text,
+                "2026-09-21T12:00:00Z",
+                false,
+            )
+            .expect("normalized message")
+        };
+        let batch = DeliveryBatch::new(
+            EventSequence::new(1).expect("sequence"),
+            ProviderCursor::new("cursor-two-open").expect("cursor"),
+            DeliveryId::new("delivery-two-open").expect("delivery"),
+            vec![
+                CommittableEvent::message_created(message("open1", "!@worker one")),
+                CommittableEvent::message_created(message("open2", "!@worker two")),
+            ],
+        )
+        .expect("two-opener delivery");
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.new_request_keys.len(), 2);
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings.len(), 2);
+        let loser = bindings
+            .iter()
+            .find(|b| b.thread_id.ends_with("open1"))
+            .expect("loser binding");
+        assert_eq!(loser.state, "ended");
+        assert_eq!(loser.ended_reason.as_deref(), Some("replaced"));
+        let winner = bindings
+            .iter()
+            .find(|b| b.thread_id.ends_with("open2"))
+            .expect("winner binding");
+        assert!(winner.is_active());
+        let notices: Vec<_> = admission
+            .bang_posts
+            .iter()
+            .filter(|p| p.body.contains("ended because a new thread was started"))
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].thread_id.ends_with("open1"));
+        assert!(
+            notices[0].body.contains("threads/open2"),
+            "{}",
+            notices[0].body
+        );
+        // M-d: the loser's Bound ack is never deleted; it posts ahead of
+        // the replaced notice, which is always last in its thread.
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        let loser: Vec<_> = transport
+            .submissions
+            .iter()
+            .filter(|s| s.1.ends_with("open1"))
+            .collect();
+        assert_eq!(loser.len(), 2, "{loser:?}");
+        assert!(loser[0].2.starts_with("Bound to worker"), "{loser:?}");
+        assert!(
+            loser[1]
+                .2
+                .contains("ended because a new thread was started"),
+            "{loser:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn open_thread_replaces_prior_threads_and_posts_once() {
+        // #2713: `chat open-thread` replaces exactly like `!@NAME`,
+        // across paths and on repeat, with one notice per ended thread.
+        let registry = bang_registry("open-replace-registry");
+        let root = temporary("open-replace");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch("!@worker hello", "users/owner"))
+            .unwrap();
+        let snapshot = bang::snapshot(&registry);
+        let agent = snapshot
+            .agents
+            .iter()
+            .find(|agent| agent.name == "worker")
+            .expect("worker registered");
+        let mut transport = FakeReplyTransport::default();
+        let first = state
+            .open_bound_thread(
+                "spaces/example",
+                &agent.name,
+                &agent.token,
+                "users/owner",
+                "fresh thread",
+                "00000000-0000-4000-8000-000000000021",
+                &[],
+                &mut transport,
+            )
+            .unwrap();
+        let second = state
+            .open_bound_thread(
+                "spaces/example",
+                &agent.name,
+                &agent.token,
+                "users/owner",
+                "fresher thread",
+                "00000000-0000-4000-8000-000000000022",
+                &[],
+                &mut transport,
+            )
+            .unwrap();
+        assert_eq!(first.replaced_threads.len(), 1);
+        assert!(first.replaced_threads[0].ends_with("bang1"));
+        assert_eq!(second.replaced_threads, vec![first.thread_id.clone()]);
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings.len(), 3);
+        for ended in bindings.iter().filter(|b| !b.is_active()) {
+            assert_eq!(ended.ended_reason.as_deref(), Some("replaced"));
+        }
+        let active: Vec<_> = bindings.iter().filter(|b| b.is_active()).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].thread_id, second.thread_id);
+        assert_ne!(first.thread_id, second.thread_id);
+        let mut posts = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut posts).unwrap();
+        let notices: Vec<_> = posts
+            .submissions
+            .iter()
+            .filter(|s| s.2.contains("ended because a new thread was started"))
+            .collect();
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().any(|s| s.1.ends_with("bang1")));
+        assert!(notices.iter().any(|s| s.1 == first.thread_id));
+        assert!(notices.iter().all(|s| s.1 != second.thread_id));
+        let mut posts = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut posts).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn replaced_thread_outbound_log_names_old_and_new_threads() {
+        // #2713 dynamic fake-Slack view: flush every durable post through a
+        // recording transport and read the outbound log by thread id. The
+        // replaced thread gets exactly one notice naming the new thread;
+        // another agent's thread gets none.
+        let registry = bang_registry("bang-replace-log-registry");
+        let root = temporary("bang-replace-log");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "m-coord",
+                "coord1",
+                "!@coordb hi",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang1",
+                "bang1",
+                "!@worker hello",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        state
+            .admit_batch(&bang_batch_at(
+                3,
+                "bang2",
+                "bang2",
+                "!@worker again",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        let replaced: Vec<_> = transport
+            .submissions
+            .iter()
+            .filter(|s| s.2.contains("ended because a new thread was started"))
+            .collect();
+        assert_eq!(replaced.len(), 1);
+        assert!(replaced[0].1.ends_with("bang1"));
+        assert!(replaced[0].2.contains("threads/bang2"));
+        assert!(transport.submissions.iter().all(|s| {
+            !(s.1.ends_with("coord1") && s.2.contains("ended because a new thread was started"))
+        }));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn kill_between_save_and_queue_regenerates_the_notice_once() {
+        // #2713 M1 (liaison 1637): the binding save landed (ended/replaced
+        // with durable replaced_by) but the process died before queueing
+        // the notice. After a restart the flush regenerates it once.
+        let registry = bang_registry("bang-kill-window-registry");
+        let root = temporary("bang-kill-window");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch("!@worker hello", "users/owner"))
+            .unwrap();
+        let mut bindings = state.thread_bindings().unwrap();
+        bindings[0].state = "ended".to_owned();
+        bindings[0].ended_reason = Some("replaced".to_owned());
+        bindings[0].replaced_by = Some("spaces/example/threads/bang2".to_owned());
+        bindings.push(bang::ThreadBinding {
+            channel_id: "spaces/example".to_owned(),
+            thread_id: "spaces/example/threads/bang2".to_owned(),
+            agent_name: "worker".to_owned(),
+            agent_token: "t-w".to_owned(),
+            root_message_id: "spaces/example/messages/bang2".to_owned(),
+            opened_at_millis: 1,
+            state: "active".to_owned(),
+            ended_reason: None,
+            parent_notice_id: bang::parent_notice_id("spaces/example/threads/bang2"),
+            parent_notified: true,
+            replaced_by: None,
+            replaced_notice_body: None,
+        });
+        state.save_thread_bindings(&bindings).unwrap();
+        drop(state);
+        let reopened = BridgeState::open(&root).unwrap();
+        let mut transport = FakeReplyTransport::default();
+        reopened.send_pending_bang_posts(&mut transport).unwrap();
+        let notices: Vec<_> = transport
+            .submissions
+            .iter()
+            .filter(|s| s.2.contains("ended because a new thread was started"))
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].1.ends_with("bang1"));
+        assert!(notices[0].2.contains("threads/bang2"));
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(reopened.send_pending_bang_posts(&mut transport).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn replaced_notice_is_the_last_post_in_its_thread() {
+        // #2713 M2 (liaison 1637): with a stale Bound ack and the replaced
+        // notice both pending for one thread, the flush delivers the ack
+        // first and the notice last, deterministically.
+        let registry = bang_registry("bang-order-registry");
+        let root = temporary("bang-order");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch("!@worker hello", "users/owner"))
+            .unwrap();
+        let mut bindings = state.thread_bindings().unwrap();
+        let ended = bindings[0].clone();
+        bindings[0].state = "ended".to_owned();
+        bindings[0].ended_reason = Some("replaced".to_owned());
+        bindings[0].replaced_by = Some("spaces/example/threads/bang2".to_owned());
+        state.save_thread_bindings(&bindings).unwrap();
+        state
+            .queue_bang_post(&BangPost {
+                                  kind: None,
+                operation_id: "zzzzzzzz-zzzz-4zzz-8zzz-zzzzzzzzzzzz".to_owned(),
+                channel_id: "spaces/example".to_owned(),
+                thread_id: ended.thread_id.clone(),
+                body: "Bound to worker. Messages in this thread go to it; it replies here. Its parent has been told once.".to_owned(),
+            })
+            .unwrap();
+        state
+            .queue_bang_post(&replaced_thread_notice(
+                &ended,
+                "spaces/example/threads/bang2",
+            ))
+            .unwrap();
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        let mine: Vec<_> = transport
+            .submissions
+            .iter()
+            .filter(|s| s.1 == ended.thread_id)
+            .collect();
+        assert!(mine.len() >= 2, "{mine:?}");
+        assert!(
+            mine.last()
+                .expect("posts")
+                .2
+                .contains("ended because a new thread was started"),
+            "{mine:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn dropped_notice_never_regenerates_stale() {
+        // #2713 M-a: a replaced notice dropped because the thread was
+        // rebound clears its durable source; a later !end posts only its
+        // own ending, never a stale "new thread was started" notice.
+        let registry = bang_registry("bang-stale-registry");
+        let root = temporary("bang-stale");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "x1",
+                "x1",
+                "!@worker first",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let message = |id: &str, thread: &str, text: &str| {
+            InboundMessage::new(
+                ChannelId::new("spaces/example").expect("channel"),
+                MessageId::new(format!("spaces/example/messages/{id}")).expect("message"),
+                ThreadId::new(format!("spaces/example/threads/{thread}")).expect("thread"),
+                SenderId::new("users/owner").expect("sender"),
+                text,
+                "2026-09-21T12:00:00Z",
+                false,
+            )
+            .expect("normalized message")
+        };
+        let batch = DeliveryBatch::new(
+            EventSequence::new(2).expect("sequence"),
+            ProviderCursor::new("cursor-stale").expect("cursor"),
+            DeliveryId::new("delivery-stale").expect("delivery"),
+            vec![
+                CommittableEvent::message_created(message("m-y", "y1", "!@worker in y")),
+                CommittableEvent::message_created(message("m-x", "x1", "!@worker back in x")),
+            ],
+        )
+        .expect("stale delivery");
+        state.admit_batch(&batch).unwrap();
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        // M-b: the winner in X kept its own Bound ack through the flush,
+        // pinned by the operation ID derived from its own root (m-x).
+        let winner_ack = relay_receipt_operation_id(
+            "spaces/example",
+            "spaces/example/threads/x1",
+            "spaces/example/messages/m-x",
+            "Bound to worker. Messages in this thread go to it; it replies here. Its parent has been told once.",
+        );
+        assert!(transport.submissions.iter().any(|s| {
+            s.1.ends_with("x1") && s.2.starts_with("Bound to worker") && s.3 == winner_ack
+        }));
+        let stale = state
+            .thread_bindings()
+            .unwrap()
+            .into_iter()
+            .find(|b| b.thread_id.ends_with("x1") && !b.is_active())
+            .expect("ended x binding");
+        assert_eq!(stale.replaced_by, None);
+        state
+            .admit_batch(&bang_batch_at(
+                3,
+                "m-end",
+                "x1",
+                "!end",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        assert!(transport
+            .submissions
+            .iter()
+            .all(|s| !s.2.contains("ended because a new thread was started")));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn regeneration_uses_only_the_newest_binding_per_thread() {
+        // #2713 M-a (B): two ended bindings for one thread (replaced by Y,
+        // then by Z) regenerate only the newest notice, once.
+        let registry = bang_registry("bang-newest-registry");
+        let root = temporary("bang-newest");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let binding = |root_id: &str, replaced_by: &str| bang::ThreadBinding {
+            channel_id: "spaces/example".to_owned(),
+            thread_id: "spaces/example/threads/x1".to_owned(),
+            agent_name: "worker".to_owned(),
+            agent_token: "t-w".to_owned(),
+            root_message_id: format!("spaces/example/messages/{root_id}"),
+            opened_at_millis: 1,
+            state: "ended".to_owned(),
+            ended_reason: Some("replaced".to_owned()),
+            parent_notice_id: bang::parent_notice_id("spaces/example/threads/x1"),
+            parent_notified: true,
+            replaced_by: Some(replaced_by.to_owned()),
+            replaced_notice_body: None,
+        };
+        state
+            .save_thread_bindings(&[
+                binding("r-old", "spaces/example/threads/y1"),
+                binding("r-new", "spaces/example/threads/z1"),
+            ])
+            .unwrap();
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        let notices: Vec<_> = transport
+            .submissions
+            .iter()
+            .filter(|s| s.2.contains("ended because a new thread was started"))
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].2.contains("threads/z1"), "{}", notices[0].2);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn other_agent_rebinding_a_replaced_thread_keeps_its_binding() {
+        // #2713 S-b: Y replaces worker's X binding; !@coordb in X binds X
+        // to coordb. Only the captured worker binding ends; coordb's new
+        // binding in X stays active and X hears no replaced notice.
+        let registry = bang_registry("bang-other-registry");
+        let root = temporary("bang-other");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "x1",
+                "x1",
+                "!@worker first",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let message = |id: &str, thread: &str, text: &str| {
+            InboundMessage::new(
+                ChannelId::new("spaces/example").expect("channel"),
+                MessageId::new(format!("spaces/example/messages/{id}")).expect("message"),
+                ThreadId::new(format!("spaces/example/threads/{thread}")).expect("thread"),
+                SenderId::new("users/owner").expect("sender"),
+                text,
+                "2026-09-21T12:00:00Z",
+                false,
+            )
+            .expect("normalized message")
+        };
+        let batch = DeliveryBatch::new(
+            EventSequence::new(2).expect("sequence"),
+            ProviderCursor::new("cursor-other").expect("cursor"),
+            DeliveryId::new("delivery-other").expect("delivery"),
+            vec![
+                CommittableEvent::message_created(message("m-y", "y1", "!@worker in y")),
+                CommittableEvent::message_created(message("m-x", "x1", "!@coordb in x")),
+            ],
+        )
+        .expect("other delivery");
+        state.admit_batch(&batch).unwrap();
+        let bindings = state.thread_bindings().unwrap();
+        let x = bindings
+            .iter()
+            .filter(|b| b.thread_id.ends_with("x1") && b.is_active())
+            .collect::<Vec<_>>();
+        assert_eq!(x.len(), 1);
+        assert_eq!(x[0].agent_name, "coordb");
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        assert!(transport.submissions.iter().all(|s| {
+            !(s.1.ends_with("x1") && s.2.contains("ended because a new thread was started"))
+        }));
+        // M-d: coordb's fresh Bound ack in X is delivered, never dropped.
+        assert!(transport
+            .submissions
+            .iter()
+            .any(|s| { s.1.ends_with("x1") && s.2.starts_with("Bound to coordb") }));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn open_thread_replaces_by_former_token() {
+        // #2713 S-c: a binding whose token the agent rotated (now a former
+        // token) is still that agent's, so open-thread replaces it.
+        let registry = bang_registry("open-former-registry");
+        let root = temporary("open-former");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let old_binding = bang::ThreadBinding {
+            channel_id: "spaces/example".to_owned(),
+            thread_id: "spaces/example/threads/old1".to_owned(),
+            agent_name: "worker-old".to_owned(),
+            agent_token: "t-former".to_owned(),
+            root_message_id: "spaces/example/messages/old1".to_owned(),
+            opened_at_millis: 1,
+            state: "active".to_owned(),
+            ended_reason: None,
+            parent_notice_id: bang::parent_notice_id("spaces/example/threads/old1"),
+            parent_notified: true,
+            replaced_by: None,
+            replaced_notice_body: None,
+        };
+        state.save_thread_bindings(&[old_binding]).unwrap();
+        let snapshot = bang::snapshot(&registry);
+        let agent = snapshot
+            .agents
+            .iter()
+            .find(|agent| agent.name == "worker")
+            .expect("worker registered");
+        let mut transport = FakeReplyTransport::default();
+        let opened = state
+            .open_bound_thread(
+                "spaces/example",
+                &agent.name,
+                &agent.token,
+                "users/owner",
+                "fresh",
+                "00000000-0000-4000-8000-000000000041",
+                &["t-former".to_owned()],
+                &mut transport,
+            )
+            .unwrap();
+        assert_eq!(opened.replaced_threads.len(), 1);
+        let bindings = state.thread_bindings().unwrap();
+        let old = bindings
+            .iter()
+            .find(|b| b.thread_id.ends_with("old1"))
+            .expect("old binding");
+        assert_eq!(old.ended_reason.as_deref(), Some("replaced"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn rebound_thread_wins_over_an_earlier_opener_in_the_same_batch() {
+        // #2713 S1: X bound; one batch opens Y (replacing X) then reopens
+        // in X itself. The last opener (in X) wins; Y is told it was
+        // replaced by X, and X is never told it was replaced.
+        let registry = bang_registry("bang-rebound-registry");
+        let root = temporary("bang-rebound");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "x1",
+                "x1",
+                "!@worker first",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let message = |id: &str, thread: &str, text: &str| {
+            InboundMessage::new(
+                ChannelId::new("spaces/example").expect("channel"),
+                MessageId::new(format!("spaces/example/messages/{id}")).expect("message"),
+                ThreadId::new(format!("spaces/example/threads/{thread}")).expect("thread"),
+                SenderId::new("users/owner").expect("sender"),
+                text,
+                "2026-09-21T12:00:00Z",
+                false,
+            )
+            .expect("normalized message")
+        };
+        let batch = DeliveryBatch::new(
+            EventSequence::new(2).expect("sequence"),
+            ProviderCursor::new("cursor-rebound").expect("cursor"),
+            DeliveryId::new("delivery-rebound").expect("delivery"),
+            vec![
+                CommittableEvent::message_created(message("m-y", "y1", "!@worker in y")),
+                CommittableEvent::message_created(message("m-x", "x1", "!@worker back in x")),
+            ],
+        )
+        .expect("rebound delivery");
+        let admission = state.admit_batch(&batch).unwrap();
+        let bindings = state.thread_bindings().unwrap();
+        let active: Vec<_> = bindings
+            .iter()
+            .filter(|b| b.is_active() && b.agent_name == "worker")
+            .collect();
+        assert_eq!(active.len(), 1);
+        assert!(active[0].thread_id.ends_with("x1"));
+        let y = bindings
+            .iter()
+            .find(|b| b.thread_id.ends_with("y1"))
+            .expect("y binding");
+        assert_eq!(y.ended_reason.as_deref(), Some("replaced"));
+        // The notice Y's opener queued for X is dropped at flush (X is
+        // active again); Y hears it was replaced by X, X hears nothing.
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        assert!(transport.submissions.iter().all(|s| {
+            !(s.1.ends_with("x1") && s.2.contains("ended because a new thread was started"))
+        }));
+        assert!(transport.submissions.iter().any(|s| {
+            s.1.ends_with("y1")
+                && s.2.contains("ended because a new thread was started")
+                && s.2.contains("threads/x1")
+        }));
+        let _ = admission;
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn mention_bind_replaces_the_agents_other_thread_and_replays_as_noop() {
+        // #2713 x #2953: a reconstructed mention bind is an ordinary
+        // opener, so it ends the agent's other thread as replaced; a
+        // guard-matched replay of the replacing batch re-ends nothing
+        // and recreates no notice.
+        let registry = mention_registry("bang-mention-replace-registry", &["orbit-example-lane"]);
+        let root = temporary("bang-mention-replace");
+        let state = BridgeState::initialize(&root, directory_config(&registry))
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "bang1",
+                "bang1",
+                "!@orbit-example-lane hello",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let replacing = bang_batch_at(
+            2,
+            "bang2",
+            "bang2",
+            "!<@U0ORBIT001>-example-lane again please",
+            "users/owner",
+            false,
+        );
+        let second = state.admit_batch(&replacing).unwrap();
+        assert_eq!(second.new_bindings.len(), 1);
+        assert!(second.new_bindings[0].thread_id.ends_with("bang2"));
+        let ack = second
+            .bang_posts
+            .iter()
+            .find(|post| post.body.contains("Bound to orbit-example-lane"))
+            .expect("mention bind ack");
+        assert!(
+            ack.body.contains("Slack rendered @orbit as a user mention"),
+            "{}",
+            ack.body
+        );
+        assert_eq!(ack.kind.as_deref(), Some("bound-ack"));
+        let notices: Vec<_> = second
+            .bang_posts
+            .iter()
+            .filter(|post| post_is_replaced(post))
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].thread_id.ends_with("bang1"));
+        assert!(
+            notices[0].body.contains("threads/bang2"),
+            "{}",
+            notices[0].body
+        );
+        let bindings = state.thread_bindings().unwrap();
+        let first = bindings
+            .iter()
+            .find(|binding| binding.thread_id.ends_with("bang1"))
+            .expect("first binding");
+        assert_eq!(first.ended_reason.as_deref(), Some("replaced"));
+        assert!(first
+            .replaced_by
+            .as_deref()
+            .is_some_and(|thread| thread.ends_with("bang2")));
+        assert_eq!(
+            first.replaced_notice_body.as_deref(),
+            Some(notices[0].body.as_str())
+        );
+        let active: Vec<_> = bindings
+            .iter()
+            .filter(|binding| binding.is_active())
+            .collect();
+        assert_eq!(active.len(), 1);
+        assert!(active[0].thread_id.ends_with("bang2"));
+        let record = state.read_request(&second.new_request_keys[0]).unwrap();
+        assert_eq!(record.target_agent.as_deref(), Some("orbit-example-lane"));
+        assert_eq!(record.message.text, "again please");
+        // Guard-matched replay: no re-ending, no duplicate notice, the
+        // stored posts and bindings stand byte-for-byte.
+        let posts_before = stored_bang_posts(&root);
+        let bindings_before = fs::read(root.join("thread-bindings.json")).unwrap();
+        let replay = state.admit_batch(&replacing).unwrap();
+        assert!(replay.new_request_keys.is_empty(), "{replay:?}");
+        assert!(replay.new_bindings.is_empty(), "{replay:?}");
+        assert!(replay.bang_posts.is_empty(), "{replay:?}");
+        assert_eq!(stored_bang_posts(&root), posts_before);
+        assert_eq!(
+            fs::read(root.join("thread-bindings.json")).unwrap(),
+            bindings_before
+        );
+        // The flush posts bang1's bound ack before its replaced notice
+        // (the notice is last in its thread), exactly once; a replay
+        // after the flush recreates nothing.
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        let bang1_bodies: Vec<&str> = transport
+            .submissions
+            .iter()
+            .filter(|submission| submission.1.ends_with("bang1"))
+            .map(|submission| submission.2.as_str())
+            .collect();
+        assert_eq!(bang1_bodies.len(), 2, "{bang1_bodies:?}");
+        assert!(bang1_bodies[0].starts_with("Bound to orbit-example-lane"));
+        assert!(bang1_bodies[1].contains("ended because a new thread was started"));
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 0);
+        let bindings = state.thread_bindings().unwrap();
+        let first = bindings
+            .iter()
+            .find(|binding| binding.thread_id.ends_with("bang1"))
+            .expect("first binding");
+        assert_eq!(first.replaced_by, None, "sent notice clears its source");
+        let replay = state.admit_batch(&replacing).unwrap();
+        assert!(replay.bang_posts.is_empty(), "{replay:?}");
+        assert!(stored_bang_posts(&root).is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn mention_bind_in_a_thread_replaced_earlier_in_the_batch_rebinds_it() {
+        // #2713 x #2953 S1: X bound; one batch opens Y (replacing X),
+        // then a mention bind in X itself. X has no bound target at
+        // that point, so the reconstruction opens afresh and replaces
+        // Y in turn instead of meeting the bound-thread refusal.
+        let registry = mention_registry("bang-mention-rebound-registry", &["orbit-example-lane"]);
+        let root = temporary("bang-mention-rebound");
+        let state = BridgeState::initialize(&root, directory_config(&registry))
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "x1",
+                "x1",
+                "!@orbit-example-lane first",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let message = |id: &str, thread: &str, text: &str| {
+            InboundMessage::new(
+                ChannelId::new("spaces/example").expect("channel"),
+                MessageId::new(format!("spaces/example/messages/{id}")).expect("message"),
+                ThreadId::new(format!("spaces/example/threads/{thread}")).expect("thread"),
+                SenderId::new("users/owner").expect("sender"),
+                text,
+                "2026-09-21T12:00:00Z",
+                false,
+            )
+            .expect("normalized message")
+        };
+        let batch = DeliveryBatch::new(
+            EventSequence::new(2).expect("sequence"),
+            ProviderCursor::new("cursor-mention-rebound").expect("cursor"),
+            DeliveryId::new("delivery-mention-rebound").expect("delivery"),
+            vec![
+                CommittableEvent::message_created(message(
+                    "m-y",
+                    "y1",
+                    "!@orbit-example-lane in y",
+                )),
+                CommittableEvent::message_created(message(
+                    "m-x",
+                    "x1",
+                    "!<@U0ORBIT001>-example-lane back in x",
+                )),
+            ],
+        )
+        .expect("mention rebound delivery");
+        let admission = state.admit_batch(&batch).unwrap();
+        assert!(
+            admission
+                .bang_posts
+                .iter()
+                .all(|post| !post.body.contains("already bound")),
+            "no bound-thread refusal for a replaced thread: {:?}",
+            admission.bang_posts
+        );
+        let ack = admission
+            .bang_posts
+            .iter()
+            .find(|post| {
+                post.thread_id.ends_with("x1") && post.body.contains("Bound to orbit-example-lane")
+            })
+            .expect("rebound mention ack");
+        assert!(
+            ack.body.contains("Slack rendered @orbit as a user mention"),
+            "{}",
+            ack.body
+        );
+        let bindings = state.thread_bindings().unwrap();
+        let active: Vec<_> = bindings
+            .iter()
+            .filter(|binding| binding.is_active())
+            .collect();
+        assert_eq!(active.len(), 1);
+        assert!(active[0].thread_id.ends_with("x1"));
+        assert!(active[0].root_message_id.ends_with("m-x"));
+        let y = bindings
+            .iter()
+            .find(|binding| binding.thread_id.ends_with("y1"))
+            .expect("y binding");
+        assert_eq!(y.ended_reason.as_deref(), Some("replaced"));
+        assert!(y
+            .replaced_by
+            .as_deref()
+            .is_some_and(|thread| thread.ends_with("x1")));
+        let record = admission
+            .new_request_keys
+            .iter()
+            .map(|key| state.read_request(key).unwrap())
+            .find(|record| record.message.text == "back in x")
+            .expect("rebound request");
+        assert_eq!(record.target_agent.as_deref(), Some("orbit-example-lane"));
+        // Y hears it was replaced by X; X never hears it was replaced.
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        assert!(transport.submissions.iter().all(|submission| {
+            !(submission.1.ends_with("x1")
+                && submission
+                    .2
+                    .contains("ended because a new thread was started"))
+        }));
+        assert!(transport.submissions.iter().any(|submission| {
+            submission.1.ends_with("y1")
+                && submission
+                    .2
+                    .contains("ended because a new thread was started")
+                && submission.2.contains("threads/x1")
+        }));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn renamed_agents_old_binding_is_replaced_by_token() {
+        // #2713 S2: a binding stored under the agent's old name still
+        // belongs to the agent (same token), so a new thread replaces it.
+        let registry = bang_registry("bang-renamed-registry");
+        let root = temporary("bang-renamed");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let old_binding = bang::ThreadBinding {
+            channel_id: "spaces/example".to_owned(),
+            thread_id: "spaces/example/threads/old1".to_owned(),
+            agent_name: "worker-old".to_owned(),
+            agent_token: "t-w".to_owned(),
+            root_message_id: "spaces/example/messages/old1".to_owned(),
+            opened_at_millis: 1,
+            state: "active".to_owned(),
+            ended_reason: None,
+            parent_notice_id: bang::parent_notice_id("spaces/example/threads/old1"),
+            parent_notified: true,
+            replaced_by: None,
+            replaced_notice_body: None,
+        };
+        state.save_thread_bindings(&[old_binding]).unwrap();
+        let second = state
+            .admit_batch(&bang_batch_at(
+                1,
+                "bang9",
+                "bang9",
+                "!@worker hi",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let bindings = state.thread_bindings().unwrap();
+        let old = bindings
+            .iter()
+            .find(|b| b.thread_id.ends_with("old1"))
+            .expect("old binding");
+        assert_eq!(old.ended_reason.as_deref(), Some("replaced"));
+        assert!(second.bang_posts.iter().any(|p| {
+            p.thread_id.ends_with("old1")
+                && p.body.contains("ended because a new thread was started")
+        }));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_at_replaces_a_thread_opened_by_open_thread() {
+        // #2713 S3: the two open paths replace each other, both ways.
+        let registry = bang_registry("open-then-bang-registry");
+        let root = temporary("open-then-bang");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let snapshot = bang::snapshot(&registry);
+        let agent = snapshot
+            .agents
+            .iter()
+            .find(|agent| agent.name == "worker")
+            .expect("worker registered");
+        let mut transport = FakeReplyTransport::default();
+        let opened = state
+            .open_bound_thread(
+                "spaces/example",
+                &agent.name,
+                &agent.token,
+                "users/owner",
+                "via coordinator",
+                "00000000-0000-4000-8000-000000000031",
+                &[],
+                &mut transport,
+            )
+            .unwrap();
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "bang7",
+                "bang7",
+                "!@worker via bang",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let bindings = state.thread_bindings().unwrap();
+        let old = bindings
+            .iter()
+            .find(|b| b.thread_id == opened.thread_id)
+            .expect("opened binding");
+        assert_eq!(old.ended_reason.as_deref(), Some("replaced"));
+        let active: Vec<_> = bindings
+            .iter()
+            .filter(|b| b.is_active() && b.agent_name == "worker")
+            .collect();
+        assert_eq!(active.len(), 1);
+        assert!(active[0].thread_id.ends_with("bang7"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn admitted_request_still_reaches_the_agent_after_its_thread_is_replaced() {
+        // #2713 S3: replacement never recalls an admitted request; it
+        // still delivers to the agent and its reply posts in the old thread.
+        let registry = bang_registry("bang-admitted-registry");
+        let root = temporary("bang-admitted");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let first = state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let key = first.new_request_keys[0].clone();
+        state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang2",
+                "bang2",
+                "!@worker newer",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let delivery = FakeDelivery::default();
+        assert_eq!(
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap(),
+            CoordinatorDeliveryResult::Delivered
+        );
+        assert_eq!(
+            *delivery.submitted_agents.lock().unwrap(),
+            ["worker".to_owned()]
+        );
+        let route = state.next_reply_route(&key).unwrap().expect("open route");
+        state
+            .submit_reply(&key, &route.identifier, "still yours")
+            .unwrap();
+        let mut transport = FakeReplyTransport::default();
+        state.publish_one(&key, &mut transport).unwrap();
+        assert_eq!(transport.submissions.len(), 1);
+        assert_eq!(transport.submissions[0].1, "spaces/example/threads/bang1");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn replaced_notice_uses_the_workspace_permalink_when_configured() {
+        // #2713 S3: with a Slack workspace configured the notice links the
+        // new thread's permalink, not its raw id.
+        let registry = bang_registry("bang-permalink-registry");
+        let root = temporary("bang-permalink");
+        let mut configuration = config();
+        configuration.slack_workspace_url = Some("https://acme.slack.com".to_owned());
+        configuration.channel_ids = vec!["C0123ABCD".to_owned()];
+        let state = BridgeState::initialize(&root, configuration)
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let message = |ts: &str, text: &str| {
+            InboundMessage::new(
+                ChannelId::new("C0123ABCD").expect("channel"),
+                MessageId::new(format!("C0123ABCD/messages/{ts}")).expect("message"),
+                ThreadId::new(format!("C0123ABCD/threads/{ts}")).expect("thread"),
+                SenderId::new("users/owner").expect("sender"),
+                text,
+                "2026-09-21T12:00:00Z",
+                false,
+            )
+            .expect("normalized message")
+        };
+        let batch = |seq: u64, ts: &str, text: &str| {
+            DeliveryBatch::new(
+                EventSequence::new(seq).expect("sequence"),
+                ProviderCursor::new(format!("cursor-{ts}")).expect("cursor"),
+                DeliveryId::new(format!("delivery-{ts}")).expect("delivery"),
+                vec![CommittableEvent::message_created(message(ts, text))],
+            )
+            .expect("permalink delivery")
+        };
+        state
+            .admit_batch(&batch(1, "1700000000.000100", "!@worker one"))
+            .unwrap();
+        let second = state
+            .admit_batch(&batch(2, "1700000000.000200", "!@worker two"))
+            .unwrap();
+        let notice = second
+            .bang_posts
+            .iter()
+            .find(|p| p.body.contains("ended because a new thread was started"))
+            .expect("replaced notice");
+        assert!(
+            notice
+                .body
+                .contains("https://acme.slack.com/archives/C0123ABCD/p1700000000000200"),
+            "{}",
+            notice.body
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn three_openers_in_one_batch_leave_one_live_thread() {
+        // #2713 S-f: [open Y, back in X, open Z] for one agent in a single
+        // batch ends with exactly one live thread (Z), keyed by root.
+        let registry = bang_registry("bang-three-registry");
+        let root = temporary("bang-three");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "x1",
+                "x1",
+                "!@worker first",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let message = |id: &str, thread: &str, text: &str| {
+            InboundMessage::new(
+                ChannelId::new("spaces/example").expect("channel"),
+                MessageId::new(format!("spaces/example/messages/{id}")).expect("message"),
+                ThreadId::new(format!("spaces/example/threads/{thread}")).expect("thread"),
+                SenderId::new("users/owner").expect("sender"),
+                text,
+                "2026-09-21T12:00:00Z",
+                false,
+            )
+            .expect("normalized message")
+        };
+        let batch = DeliveryBatch::new(
+            EventSequence::new(2).expect("sequence"),
+            ProviderCursor::new("cursor-three").expect("cursor"),
+            DeliveryId::new("delivery-three").expect("delivery"),
+            vec![
+                CommittableEvent::message_created(message("m-y", "y1", "!@worker in y")),
+                CommittableEvent::message_created(message("m-x", "x1", "!@worker back in x")),
+                CommittableEvent::message_created(message("m-z", "z1", "!@worker in z")),
+            ],
+        )
+        .expect("three delivery");
+        state.admit_batch(&batch).unwrap();
+        let bindings = state.thread_bindings().unwrap();
+        let active: Vec<_> = bindings
+            .iter()
+            .filter(|b| b.is_active() && b.agent_name == "worker")
+            .collect();
+        assert_eq!(active.len(), 1, "{bindings:?}");
+        assert!(active[0].thread_id.ends_with("z1"));
+        // S3: thread X holds two ended bindings, but only the newest
+        // replacement's notice posts, and it names the live thread (Z).
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        let x_notices: Vec<_> = transport
+            .submissions
+            .iter()
+            .filter(|s| {
+                s.1.ends_with("x1") && s.2.contains("ended because a new thread was started")
+            })
+            .collect();
+        assert_eq!(x_notices.len(), 1, "{x_notices:?}");
+        assert!(x_notices[0].2.contains("threads/z1"), "{}", x_notices[0].2);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn plain_message_after_rebound_in_the_same_batch_goes_to_the_worker() {
+        // #2713 S2: [open Y, back in X, plain message in X] in one batch:
+        // the plain message routes to the rebound winner, not the
+        // coordinator, because routing is keyed by (thread, root).
+        let registry = bang_registry("bang-rebound-route-registry");
+        let root = temporary("bang-rebound-route");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch_at(
+                1,
+                "x1",
+                "x1",
+                "!@worker first",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        let message = |id: &str, thread: &str, text: &str, reply: bool| {
+            InboundMessage::new(
+                ChannelId::new("spaces/example").expect("channel"),
+                MessageId::new(format!("spaces/example/messages/{id}")).expect("message"),
+                ThreadId::new(format!("spaces/example/threads/{thread}")).expect("thread"),
+                SenderId::new("users/owner").expect("sender"),
+                text,
+                "2026-09-21T12:00:00Z",
+                reply,
+            )
+            .expect("normalized message")
+        };
+        let batch = DeliveryBatch::new(
+            EventSequence::new(2).expect("sequence"),
+            ProviderCursor::new("cursor-rebound-route").expect("cursor"),
+            DeliveryId::new("delivery-rebound-route").expect("delivery"),
+            vec![
+                CommittableEvent::message_created(message("m-y", "y1", "!@worker in y", false)),
+                CommittableEvent::message_created(message(
+                    "m-x",
+                    "x1",
+                    "!@worker back in x",
+                    false,
+                )),
+                CommittableEvent::message_created(message("m-p", "x1", "plain hello", true)),
+            ],
+        )
+        .expect("rebound route delivery");
+        let admission = state.admit_batch(&batch).unwrap();
+        let plain = admission
+            .new_request_keys
+            .iter()
+            .map(|key| state.read_request(key).unwrap())
+            .find(|record| record.message.text == "plain hello")
+            .expect("plain request");
+        assert_eq!(plain.target_agent.as_deref(), Some("worker"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn drop_check_respects_the_current_bindings() {
+        // #2713 M-c: the flush's drop decision reads the bindings under
+        // the lock at decision time: active thread -> dropped, ended
+        // thread -> kept for delivery.
+        let registry = bang_registry("bang-recheck-registry");
+        let root = temporary("bang-recheck");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .admit_batch(&bang_batch("!@worker hello", "users/owner"))
+            .unwrap();
+        let bindings = state.thread_bindings().unwrap();
+        let post = replaced_thread_notice(&bindings[0], "spaces/example/threads/bang2");
+        state.queue_bang_post(&post).unwrap();
+        let path = state.bang_post_path(&post.operation_id);
+        assert_eq!(
+            state.drop_replaced_if_still_active(&post, &path),
+            Some(true),
+            "still-active thread drops its notice"
+        );
+        assert!(!path.exists());
+        let mut bindings = state.thread_bindings().unwrap();
+        bindings[0].state = "ended".to_owned();
+        bindings[0].ended_reason = Some("replaced".to_owned());
+        state.save_thread_bindings(&bindings).unwrap();
+        state.queue_bang_post(&post).unwrap();
+        assert_eq!(
+            state.drop_replaced_if_still_active(&post, &path),
+            Some(false),
+            "ended thread keeps its notice"
+        );
+        assert!(path.exists());
+        // Unreadable bindings: no decision (hold), never a blind drop.
+        fs::write(root.join("thread-bindings.json"), b"not json").unwrap();
+        assert_eq!(state.drop_replaced_if_still_active(&post, &path), None);
+        assert!(path.exists());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn regeneration_reproduces_the_stored_body_after_a_config_change() {
+        // #2713 S-e: the notice body (and with it the operation ID) was
+        // stored at ending time; changing the workspace URL afterwards
+        // must not change what regeneration posts.
+        let registry = bang_registry("bang-stored-body-registry");
+        let root = temporary("bang-stored-body");
+        let mut configuration = config();
+        configuration.channel_ids = vec!["C0123ABCD".to_owned()];
+        let state = BridgeState::initialize(&root, configuration)
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        // Saved when no workspace was configured, so the stored link is
+        // the raw thread id; a recompute after the change below would
+        // build a permalink instead, which is what makes this test fail
+        // when the stored body is ignored.
+        let stored_body = "This direct session with worker ended because a new thread was started: C0123ABCD/threads/1700000000.000200".to_owned();
+        let binding = bang::ThreadBinding {
+            channel_id: "C0123ABCD".to_owned(),
+            thread_id: "C0123ABCD/threads/1700000000.000100".to_owned(),
+            agent_name: "worker".to_owned(),
+            agent_token: "t-w".to_owned(),
+            root_message_id: "C0123ABCD/messages/1700000000.000100".to_owned(),
+            opened_at_millis: 1,
+            state: "ended".to_owned(),
+            ended_reason: Some("replaced".to_owned()),
+            parent_notice_id: bang::parent_notice_id("C0123ABCD/threads/1700000000.000100"),
+            parent_notified: true,
+            replaced_by: Some("C0123ABCD/threads/1700000000.000200".to_owned()),
+            replaced_notice_body: Some(stored_body.clone()),
+        };
+        state.save_thread_bindings(&[binding]).unwrap();
+        drop(state);
+        let bridge_path = root.join("bridge.json");
+        let mut document: Value = serde_json::from_slice(&fs::read(&bridge_path).unwrap()).unwrap();
+        document["config"]["slack_workspace_url"] =
+            Value::String("https://acme.slack.com".to_owned());
+        fs::write(&bridge_path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let reopened = BridgeState::open(&root).unwrap();
+        let mut transport = FakeReplyTransport::default();
+        reopened.send_pending_bang_posts(&mut transport).unwrap();
+        let notices: Vec<_> = transport
+            .submissions
+            .iter()
+            .filter(|s| s.2.contains("ended because a new thread was started"))
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].2, stored_body);
+        assert_eq!(
+            notices[0].3,
+            relay_receipt_operation_id(
+                "C0123ABCD",
+                "C0123ABCD/threads/1700000000.000100",
+                "C0123ABCD/messages/1700000000.000100",
+                &stored_body,
+            )
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn unreadable_bindings_hold_only_replaced_notices() {
+        // #2713 S-h: a corrupt thread-bindings.json must not block other
+        // bridge posts; replaced notices are held, the rest deliver.
+        let registry = bang_registry("bang-held-registry");
+        let root = temporary("bang-held");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .queue_bang_post(&BangPost {
+                kind: None,
+                operation_id: bang::bang_operation_id("spaces/example", "held-notice"),
+                channel_id: "spaces/example".to_owned(),
+                thread_id: "spaces/example/threads/bang1".to_owned(),
+                body: "This direct session with worker ended because a new thread was started: spaces/example/threads/bang2".to_owned(),
+            })
+            .unwrap();
+        state
+            .queue_bang_post(&BangPost {
+                kind: None,
+                operation_id: bang::bang_operation_id("spaces/example", "held-help"),
+                channel_id: "spaces/example".to_owned(),
+                thread_id: "spaces/example/threads/bang1".to_owned(),
+                body: bang::HELP_TEXT.to_owned(),
+            })
+            .unwrap();
+        fs::write(root.join("thread-bindings.json"), b"not json").unwrap();
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        assert_eq!(transport.submissions.len(), 1);
+        assert!(transport.submissions[0].2.contains("Owner commands"));
+        assert_eq!(
+            fs::read_dir(root.join("bang-posts")).unwrap().count(),
+            1,
+            "the replaced notice stays queued"
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
     fn bang_reply_posts_into_the_bound_thread_and_auto_unbind_ends_it() {
         let registry = bang_registry("bang-reply-registry");
         let root = temporary("bang-reply");
@@ -29847,6 +31762,7 @@ fi"#
             .all(|s| s.1 == "spaces/example/threads/bang1"));
         // Auto-unbind ends it once, with one notice in the thread.
         let notice = BangPost {
+            kind: None,
             operation_id: bang::bang_operation_id("spaces/example", "auto-unbind"),
             channel_id: "spaces/example".to_owned(),
             thread_id: "spaces/example/threads/bang1".to_owned(),

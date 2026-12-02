@@ -41,6 +41,7 @@ fn bound_request(state: &BridgeState, agent: &str, token: &str, nth: usize) -> S
             "users/owner",
             "please rerun the shard",
             &format!("00000000-0000-4000-8000-{nth:012}"),
+            &[],
             &mut transport,
         )
         .unwrap();

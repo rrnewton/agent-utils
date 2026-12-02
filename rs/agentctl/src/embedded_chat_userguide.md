@@ -274,7 +274,15 @@ there is no way to answer, so `!` text is admitted normally instead.)
   parent (its manager, else the designated coordinator) exactly once per
   bound thread, with the `agentctl read NAME` and `agentctl chat thread`
   commands for catching up. Bindings live in `thread-bindings.json` in
-  the bridge state directory.
+  the bridge state directory. An agent has at most one live direct
+  thread: opening a new thread for NAME (by `!@NAME` or by
+  `chat open-thread` below) ends NAME's other direct threads. Each
+  ended thread gets one post naming the thread that replaced it (its
+  permalink when a workspace is configured, else its thread id), always
+  last among that thread's pending bridge posts. Later
+  messages in an ended thread are ordinary requests to the bridge's own
+  target again, exactly as after `!end`. Threads opened before this
+  behaviour keep working until the agent's next new thread ends them.
 - `!end`, in a bound thread, ends the binding; later messages there are
   ordinary requests to the bridge's own target again. A binding also ends
   on its own when the agent stops, is replaced, or vanishes.

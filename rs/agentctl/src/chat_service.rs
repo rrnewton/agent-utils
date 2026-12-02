@@ -1097,6 +1097,7 @@ pub fn open_thread(
         &sender_id,
         text,
         &request_id,
+        &agent.former_tokens,
         &mut transport,
     )?;
     let service_woken = wake_service(state_root, &opened.request_key);
@@ -1107,6 +1108,7 @@ pub fn open_thread(
         "thread_id": opened.thread_id,
         "root_message_id": opened.root_message_id,
         "request": opened.request_key,
+        "replaced_threads": opened.replaced_threads,
         "service_woken": service_woken,
     }))
 }
@@ -6912,6 +6914,7 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &Mana
             binding.agent_name
         );
         let notice = chat_runtime::BangPost {
+            kind: None,
             operation_id: chat_runtime::relay_receipt_operation_id(
                 &binding.channel_id,
                 &binding.thread_id,
@@ -15353,6 +15356,76 @@ arrive after it; chat provider worker panicked"
             "the retry sends the stored body once"
         );
         assert!(bang_stored_posts(&fixture.root).is_empty());
+        fs::remove_dir_all(fixture.fixture).expect("cleanup");
+    }
+
+    #[test]
+    fn bang_sweep_flush_regenerates_a_lost_replaced_notice() {
+        // #2713 x #2953: a replaced notice lost between the binding
+        // save and its queueing leaves no post file, so a file-only
+        // flush gate would strand it. The sweep flush (the pane and
+        // headless sweeps both reach `flush_bang_posts` through
+        // `end_dead_bindings`) regenerates it from the binding's
+        // durable source and posts it exactly once.
+        let fixture = bang_flush_fixture("sweep-replaced-regen");
+        let body = "This direct session with worker ended because a new thread was started: \
+                    spaces/example/threads/bang2"
+            .to_owned();
+        let binding = |thread: &str, state_name: &str| chat_runtime::bang::ThreadBinding {
+            channel_id: "spaces/example".to_owned(),
+            thread_id: format!("spaces/example/threads/{thread}"),
+            agent_name: "worker".to_owned(),
+            agent_token: "t-w".to_owned(),
+            root_message_id: format!("spaces/example/messages/{thread}"),
+            opened_at_millis: 1,
+            state: state_name.to_owned(),
+            ended_reason: (state_name == "ended").then(|| "replaced".to_owned()),
+            parent_notice_id: chat_runtime::bang::parent_notice_id(&format!(
+                "spaces/example/threads/{thread}"
+            )),
+            parent_notified: true,
+            replaced_by: (state_name == "ended").then(|| "spaces/example/threads/bang2".to_owned()),
+            replaced_notice_body: (state_name == "ended").then(|| body.clone()),
+        };
+        fixture
+            .state
+            .save_thread_bindings(&[binding("bang1", "ended"), binding("bang2", "active")])
+            .expect("save bindings");
+        assert!(
+            bang_stored_posts(&fixture.root).is_empty(),
+            "the lost notice left no post file"
+        );
+        let sweep = |fixture: &BangFlushFixture| {
+            let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
+                .expect("construct client");
+            let manager = ManagedAgents::new(&client, &fixture.registry).expect("manager");
+            end_dead_bindings(&fixture.state, &manager);
+        };
+        sweep(&fixture);
+        let operation_id = chat_runtime::relay_receipt_operation_id(
+            "spaces/example",
+            "spaces/example/threads/bang1",
+            "spaces/example/messages/bang1",
+            &body,
+        );
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            vec![(operation_id, body.clone())],
+            "the regenerated notice posts once under its deterministic ID"
+        );
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        let bindings = fixture.state.thread_bindings().expect("bindings");
+        assert_eq!(
+            bindings[0].replaced_by, None,
+            "sent notice clears its source"
+        );
+        assert!(bindings[1].is_active(), "the replacing binding stays live");
+        sweep(&fixture);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log).len(),
+            1,
+            "a second sweep sends nothing again"
+        );
         fs::remove_dir_all(fixture.fixture).expect("cleanup");
     }
 

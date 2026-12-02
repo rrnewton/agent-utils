@@ -1339,6 +1339,8 @@ fn list_order_matches_tab_order_under_the_owner_policy() {
             ended_reason: (state_name == "ended").then(|| "agent-stopped".to_owned()),
             parent_notice_id: format!("chat-bind-{thread}"),
             parent_notified: true,
+            replaced_by: None,
+            replaced_notice_body: None,
         }
     };
     state

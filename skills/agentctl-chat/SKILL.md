@@ -195,8 +195,12 @@ binds the new thread to that agent exactly as the owner's
 message in that thread goes to the bound agent only, its replies post
 into the thread, and the bridge tells you — the parent — exactly once,
 with the `agentctl read NAME` and `agentctl chat thread` commands for
-catching up. Confirm to the owner in your reply with the thread the
-command printed. If you cannot open it (no bridge rights, no such agent,
+catching up. An agent has at most one live direct thread: opening this
+thread ends the agent's other direct threads (whoever opened them), and
+the bridge posts a link to this thread in each one it ends. The
+command's JSON lists them as `replaced_threads`; name them to the owner
+so they know which thread moved. Confirm to the owner in your reply
+with the thread the command printed. If you cannot open it (no bridge rights, no such agent,
 a cross-host agent), reply with the exact line for the owner to paste,
 filling in the resolved name and their words: `!@NAME <text>`.
 

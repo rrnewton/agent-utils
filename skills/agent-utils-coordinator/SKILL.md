@@ -121,7 +121,10 @@ never guess, and ask when two agents fit — then open the bound thread
 yourself with `agentctl chat open-thread --agent NAME --text "<the
 owner's own words>"` (see the agentctl-chat skill). The bridge tells you
 once that the owner is talking to that agent directly; catch up any time
-with `agentctl read NAME` or `agentctl chat thread`. If you cannot open
+with `agentctl read NAME` or `agentctl chat thread`. An agent has at
+most one live direct thread: the open ends its other direct threads,
+and the command's JSON names them as `replaced_threads` — tell the
+owner which thread moved. If you cannot open
 the thread, reply with the exact `!@NAME <text>` line for the owner to
 paste.
 

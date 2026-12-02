@@ -18,7 +18,7 @@ pub(crate) const HELP_TEXT: &str = "**Owner commands** (handled by the bridge, n
 - `!help` — this list\n\
 - `!who` — in a bound thread, the ancestor chain and only that agent's roll-up and nested sub-team; in the channel, everyone as one org chart. `· pinned` marks persistent lanes; managers carry report counts; status is running, idle, stalled, failed, stopped, or unverified; large sub-teams collapse per subtree\n\
 - `!who NAME` — one agent in detail with its sub-team (noted when outside this thread's team); use it to expand a collapsed manager\n\
-- `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME (if Slack turns the start of @NAME into a user mention, the bridge reconstructs the name or explains why it cannot)\n\
+- `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME; a new thread for NAME ends its other direct threads, which are told where the new one is (if Slack turns the start of @NAME into a user mention, the bridge reconstructs the name or explains why it cannot)\n\
 - `!end` — in a bound thread, end the binding; later messages there go to the coordinator\n\
 \n\
 Talk to the coordinator by writing normally.\n\
@@ -95,6 +95,25 @@ pub struct ThreadBinding {
     pub parent_notice_id: String,
     /// Whether the parent notice has been queued.
     pub parent_notified: bool,
+    /// The thread that replaced this one, when `ended_reason` is `replaced`
+    /// (#2713). Durable so a notice lost between the binding save and its
+    /// queueing can be regenerated exactly once at flush time. Older
+    /// readers ignore the key; it is absent on bindings they wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+    /// The exact notice body queued for this replacement, stored so
+    /// regeneration after a config change reproduces it byte-for-byte
+    /// (and with it the same deterministic operation ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_notice_body: Option<String>,
+}
+
+/// Whether `body` is a #2713 replaced-thread notice (the one post kind a
+/// flush must never deliver into a thread whose binding is still active,
+/// and must always deliver last in its thread).
+pub(crate) fn is_replaced_notice(body: &str) -> bool {
+    body.starts_with("This direct session with ")
+        && body.contains(" ended because a new thread was started: ")
 }
 
 impl ThreadBinding {
@@ -1730,6 +1749,8 @@ mod tests {
             ended_reason: (state_name == "ended").then(|| "agent-stopped".to_owned()),
             parent_notice_id: format!("chat-bind-{thread}"),
             parent_notified: true,
+            replaced_by: None,
+            replaced_notice_body: None,
         };
         state
             .save_thread_bindings(&[
