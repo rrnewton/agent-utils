@@ -703,7 +703,6 @@ fn note_refused(state: &Path, doc: &Value, id: &str, parts: &[usize]) {
         "reason": "late body parts were refused before typing and are kept for retry with backoff (see agent-teams relay status)",
         "at": format_rfc3339_ms(now_unix_ms()),
     });
-    crate::sender::log_event(state, &notice);
     let safe = crate::envelope::delivered_id(&json!({"id": id, "from": {"team": team}}));
     let set_hash = sha256_hex(
         parts
@@ -721,8 +720,10 @@ fn note_refused(state: &Path, doc: &Value, id: &str, parts: &[usize]) {
     }
     if crate::jsonfile::create_private_dir_all(&dir).is_ok() {
         let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-        if std::fs::write(&tmp, format!("{notice}\n")).is_ok() {
-            let _ = std::fs::rename(&tmp, dir.join(&name));
+        if std::fs::write(&tmp, format!("{notice}\n")).is_ok()
+            && std::fs::rename(&tmp, dir.join(&name)).is_ok()
+        {
+            crate::sender::log_event(state, &notice);
         }
     }
 }
@@ -736,9 +737,8 @@ fn note_possibly(state: &Path, doc: &Value, id: &str, parts: &[usize]) {
         "reason": "late body parts may have been delivered; their text is kept in the assembly for reconciliation (see agent-teams relay status)",
         "at": format_rfc3339_ms(now_unix_ms()),
     });
-    crate::sender::log_event(state, &notice);
-    // Told once per (id, part set) (#2566 review): no second file, and
-    // no write at all when this set was already told or moved aside.
+    // Told once per (id, part set) (#2566 review): no log line and no
+    // write at all when this set was already told or moved aside.
     let safe = crate::envelope::delivered_id(&json!({"id": id, "from": {"team": team}}));
     let set_hash = sha256_hex(
         parts
@@ -757,8 +757,10 @@ fn note_possibly(state: &Path, doc: &Value, id: &str, parts: &[usize]) {
     if crate::jsonfile::create_private_dir_all(&dir).is_ok() {
         // Rename into place, no backup copy (ledger::write_notice style).
         let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-        if std::fs::write(&tmp, format!("{notice}\n")).is_ok() {
-            let _ = std::fs::rename(&tmp, dir.join(&name));
+        if std::fs::write(&tmp, format!("{notice}\n")).is_ok()
+            && std::fs::rename(&tmp, dir.join(&name)).is_ok()
+        {
+            crate::sender::log_event(state, &notice);
         }
     }
 }
@@ -825,9 +827,10 @@ fn reconcile_intent(state: &Path, doc: &Value, id: &str) -> Value {
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|doc| doc.get("posts").and_then(Value::as_array).cloned())
             .is_some_and(|posts| {
-                posts
-                    .iter()
-                    .any(|post| post.get("key").and_then(Value::as_str) == Some(keys[1].as_str()))
+                posts.iter().any(|post| {
+                    post.get("key").and_then(Value::as_str) == Some(keys[1].as_str())
+                        && post.get("possibly_submitted").and_then(Value::as_bool) != Some(true)
+                })
             });
     let mut contains: Option<bool> = if unverified_recorded {
         Some(true)
@@ -846,8 +849,17 @@ fn reconcile_intent(state: &Path, doc: &Value, id: &str) -> Value {
     }
     match contains {
         Some(true) => {
-            let complete =
-                verified_parts(doc).len() == part_count(doc) && ints("possibly_parts").is_empty();
+            let covered: Vec<usize> = {
+                let mut all = ints("delivered_parts");
+                for n in &outstanding {
+                    if !all.contains(n) {
+                        all.push(*n);
+                    }
+                }
+                all
+            };
+            let complete = (1..=part_count(doc)).all(|n| covered.contains(&n))
+                && ints("possibly_parts").is_empty();
             let _ = mark(state, id, |doc| {
                 let mut all = ints("delivered_parts");
                 for n in &outstanding {
@@ -924,6 +936,38 @@ fn progress(
     if doc["envelope"].is_null() {
         return Ok(None);
     }
+    // Expiry decided here, on this freshly loaded doc under the lock
+    // (#2566 review): never on a caller's stale snapshot. Verified
+    // parts not yet delivered (and possibly/unsettled-intent parts)
+    // keep the assembly; everything else 24 h idle is removed.
+    if (doc["state"].as_str() == Some("partial") || doc["state"].as_str() == Some("refused-kept"))
+        && now - doc["last_at"].as_i64().unwrap_or(now) >= ASSEMBLY_KEEP_MS
+    {
+        let settled = settled_parts(&doc);
+        let mut keep: Vec<usize> = verified_parts(&doc)
+            .into_iter()
+            .filter(|n| !settled.contains(n))
+            .collect();
+        for n in settled_parts(&doc) {
+            if doc["possibly_parts"]
+                .as_array()
+                .is_some_and(|l| l.iter().any(|v| v.as_u64() == Some(n as u64)))
+                && !keep.contains(&n)
+            {
+                keep.push(n);
+            }
+        }
+        if keep.is_empty() {
+            crate::sender::log_event(
+                state,
+                &json!({"event": "assembly-expired", "id": id, "state": doc["state"]}),
+            );
+            remove_assembly(state, id);
+            return Ok(None);
+        }
+        note_possibly(state, &doc, id, &keep);
+        return Ok(None);
+    }
     let parts = part_count(&doc);
     let verified = verified_parts(&doc);
     let all = verified.len() == parts;
@@ -941,6 +985,9 @@ fn progress(
             // Outstanding intent with no recorded result (#2566
             // review): ask the deliverer before anything is lost.
             let doc = reconcile_intent(state, &doc, id);
+            if doc["state"].as_str() == Some("complete") {
+                return Ok(None);
+            }
             let delivered = recorded_parts(&doc);
             let late: Vec<usize> = verified
                 .iter()
@@ -1211,13 +1258,29 @@ fn deliver_rest(
             mark(state, &id, |doc| {
                 doc["delivered_parts"] = json!(delivered_mark);
                 doc["intent_parts"] = json!(settled_parts(doc));
+                doc["rest_attempts"] = json!(0);
+                doc["rest_next_at"] = json!(0);
             })?;
         } else if outcome.outcome == "possibly-delivered" {
             mark(state, &id, |doc| {
                 doc["possibly_parts"] = json!(possibly_mark);
                 doc["intent_parts"] = json!(settled_parts(doc));
+                doc["rest_attempts"] = json!(0);
+                doc["rest_next_at"] = json!(0);
             })?;
             note_possibly(state, &doc, &id, late);
+        }
+        if outcome.outcome == "not-recorded" {
+            let attempts = doc["rest_attempts"].as_u64().unwrap_or(0) + 1;
+            if attempts >= 3 {
+                note_refused(state, &doc, &id, late);
+            }
+            let backoff_ms = (60_000i64).saturating_mul(1i64 << attempts.min(5));
+            let _ = mark(state, &id, |doc| {
+                doc["intent_parts"] = json!(settled_parts(doc));
+                doc["rest_attempts"] = json!(attempts);
+                doc["rest_next_at"] = json!(now_unix_ms() + backoff_ms);
+            });
         }
         return Ok(outcome);
     }
@@ -1277,6 +1340,8 @@ fn deliver_rest(
         mark(state, &id, |doc| {
             doc["possibly_parts"] = json!(possibly_mark);
             doc["intent_parts"] = json!(settled_parts(doc));
+            doc["rest_attempts"] = json!(0);
+            doc["rest_next_at"] = json!(0);
         })?;
         note_possibly(state, &doc, &id, late);
         return Ok(result(
@@ -1299,7 +1364,7 @@ fn deliver_rest(
         // a permanent hold. The team is told once per set, truthfully
         // (these parts were refused before typing, not delivered).
         let attempts = doc["rest_attempts"].as_u64().unwrap_or(0) + 1;
-        if attempts == 3 {
+        if attempts >= 3 {
             let mut refused = doc.clone();
             refused["to_team"] = json!(declaration.team);
             let notice_parts = late.to_vec();
@@ -1321,6 +1386,8 @@ fn deliver_rest(
     mark(state, &id, |doc| {
         doc["delivered_parts"] = json!(delivered_mark);
         doc["intent_parts"] = json!(settled_parts(doc));
+        doc["rest_attempts"] = json!(0);
+        doc["rest_next_at"] = json!(0);
         if verified.len() == parts && possibly_before.is_empty() {
             doc["state"] = json!("complete");
             clear_texts(doc);
@@ -1430,51 +1497,15 @@ pub fn deliver_due_assemblies(state: &Path, this_host: &str) -> usize {
             }
             continue;
         }
+        // Progress decides delivery and (for partials) expiry on its
+        // own fresh load under the assembly lock; an error there never
+        // falls through to any expiry here (#2566 review).
         if matches!(progress(state, this_host, &id, now), Ok(Some(_))) {
             delivered += 1;
             continue;
         }
         if doc["state"] == "complete" && idle >= ASSEMBLY_KEEP_MS {
             remove_assembly(state, &id);
-        } else if doc["state"] == "partial" && idle >= ASSEMBLY_KEEP_MS {
-            // Never silently (#2566 review): log, and notify about
-            // any possibly-delivered parts before the texts go.
-            crate::sender::log_event(
-                state,
-                &json!({"event": "assembly-expired", "id": id, "state": "partial"}),
-            );
-            // Possibly/intent outstanding: the assembly is KEPT
-            // (#2566 review) — its texts are the only record — and
-            // the team is told (per part set). Only a partial with
-            // nothing possibly outstanding expires as before.
-            // Only possibly and unsettled intent keep an assembly
-            // (#2566 review): proven delivered parts never do.
-            let possibly_or_intent: Vec<usize> = {
-                let settled = settled_parts(&doc);
-                let mut all: Vec<usize> = doc["possibly_parts"]
-                    .as_array()
-                    .map(|l| {
-                        l.iter()
-                            .filter_map(Value::as_u64)
-                            .map(|n| n as usize)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if let Some(list) = doc["intent_parts"].as_array() {
-                    for v in list.iter().filter_map(Value::as_u64) {
-                        let n = v as usize;
-                        if !settled.contains(&n) && !all.contains(&n) {
-                            all.push(n);
-                        }
-                    }
-                }
-                all
-            };
-            if possibly_or_intent.is_empty() {
-                remove_assembly(state, &id);
-            } else {
-                note_possibly(state, &doc, &id, &possibly_or_intent);
-            }
         }
     }
     delivered
@@ -1487,7 +1518,7 @@ pub fn refused_parts_summary(state: &Path) -> Vec<(String, u64)> {
         .iter()
         .filter_map(|doc| {
             let attempts = doc["rest_attempts"].as_u64().unwrap_or(0);
-            if attempts == 0 {
+            if attempts == 0 || doc["state"].as_str() == Some("complete") {
                 None
             } else {
                 Some((
@@ -1504,6 +1535,47 @@ pub fn assembly_summary(state: &Path) -> (usize, usize) {
     let all = all_assemblies(state);
     let bytes = all.iter().map(held_bytes).sum();
     (all.len(), bytes)
+}
+
+/// Resolve one assembly's possibly-delivered parts (#2566 review):
+/// print their kept texts for the operator, then clear the possibly
+/// record (delivered and intent records are untouched). Returns the
+/// texts, or None when the assembly holds no possibly parts.
+pub fn dismiss_possibly(state: &Path, id: &str) -> Option<Vec<(usize, String)>> {
+    let doc = load_assembly(state, id)?;
+    let possibly = ints_of(&doc, "possibly_parts");
+    if possibly.is_empty() {
+        return None;
+    }
+    let texts: Vec<(usize, String)> = possibly
+        .iter()
+        .map(|index| {
+            (
+                *index,
+                doc["parts"][index.to_string()]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect();
+    let _ = mark(state, id, |doc| {
+        doc["possibly_parts"] = json!([]);
+        doc["intent_parts"] = json!(settled_parts(doc));
+    });
+    Some(texts)
+}
+
+fn ints_of(doc: &Value, field: &str) -> Vec<usize> {
+    doc[field]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n as usize)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Assemblies holding possibly-delivered parts (#2566 review): the
@@ -1775,6 +1847,59 @@ mod intent_tests {
         assert!(
             load_assembly(&state, &id).is_some(),
             "kept for reconciliation"
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn reconcile_never_completes_an_uncovered_assembly() {
+        // MUST1 (round 13): 3 parts; {2} was handed over under intent,
+        // part 3 arrived later. Reconcile marks {2} only; part 3 is
+        // then delivered whole, never an empty completed body.
+        let (state, id, mut doc) = fixture("hook-inbox");
+        doc["envelope"]["body_parts"] = json!(3);
+        doc["envelope"]["part_sha256"] = json!([
+            sha256_hex(b"part-one"),
+            sha256_hex(b"part-two"),
+            sha256_hex(b"part-three")
+        ]);
+        doc["parts"] = json!({"1": "part-one", "2": "part-two", "3": "part-three"});
+        save_assembly(&state, &id, &doc).unwrap();
+        let delivered = crate::envelope::delivered_id(&doc["envelope"]);
+        let set_hash = sha256_hex("2".as_bytes());
+        let key = format!("{delivered}-rest-{}", &set_hash[..12]);
+        let inbox = state.join("teams.d/tools/hook-inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join(format!("{key}.json")), "{\"text\":\"x\"}").unwrap();
+        progress(&state, "host-a", &id, now_unix_ms()).unwrap();
+        let after = load_assembly(&state, &id).unwrap();
+        assert_eq!(after["delivered_parts"], json!([1, 2, 3]), "{after}");
+        let texts: Vec<String> = hook_items(&state)
+            .iter()
+            .map(|name| std::fs::read_to_string(inbox.join(name)).unwrap())
+            .collect();
+        assert!(
+            texts.iter().any(|text| text.contains("part-three")),
+            "part 3 delivered with its text: {texts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn expiry_keeps_an_assembly_with_undelivered_verified_parts() {
+        // MUST2 (round 13): verified but never delivered parts keep
+        // the assembly past 24 h; nothing is deleted in a backoff window.
+        let (state, id, mut doc) = fixture("hook-inbox");
+        doc["delivered_parts"] = json!([1]);
+        doc["intent_parts"] = json!([1]);
+        doc["possibly_parts"] = json!([]);
+        doc["rest_attempts"] = json!(3);
+        doc["last_at"] = json!(0);
+        save_assembly(&state, &id, &doc).unwrap();
+        deliver_due_assemblies(&state, "host-a");
+        assert!(
+            load_assembly(&state, &id).is_some(),
+            "undelivered verified part 2 keeps the assembly"
         );
         let _ = std::fs::remove_dir_all(&state);
     }

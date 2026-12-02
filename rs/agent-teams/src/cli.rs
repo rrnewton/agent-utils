@@ -2933,9 +2933,10 @@ fn cmd_relay(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         Some("alarms") => cmd_relay_alarms(globals, args),
         Some("keygen") => cmd_relay_keygen(globals, args),
         Some("quarantine") => cmd_relay_quarantine(globals, args),
+        Some("possibly") => cmd_relay_possibly(globals, args),
         _ => Err(err(
             "usage",
-            "relay subcommands: setup, status, announce, teams, confirm, trust-key, keys, untrust-key, reset-sig-v2, ban, unban, alarms, keygen, quarantine",
+            "relay subcommands: setup, status, announce, teams, confirm, trust-key, keys, untrust-key, reset-sig-v2, ban, unban, alarms, keygen, quarantine, possibly",
         )),
     }
 }
@@ -3270,6 +3271,48 @@ fn cmd_relay_status(globals: &Globals, args: &[String]) -> Result<i32, DataError
         );
     }
     println!("note: candidates are never admitted until confirmed (relay confirm).");
+    Ok(0)
+}
+
+/// `relay possibly [dismiss ID]`: list possibly-delivered parts, or
+/// resolve one message by printing its kept texts and clearing the
+/// possibly record (#2566 review).
+fn cmd_relay_possibly(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+    let positional = positional(args);
+    if positional.get(1).map(String::as_str) == Some("dismiss") {
+        let id = positional
+            .get(2)
+            .ok_or_else(|| err("usage", "relay possibly dismiss needs an ID"))?;
+        return match crate::relay::dismiss_possibly(&globals.state, id) {
+            Some(texts) => {
+                for (index, text) in &texts {
+                    println!("part {index}: {}", crate::envelope::escape_field(text));
+                }
+                println!(
+                    "resolved {}: {} possibly part(s) cleared; the kept texts are above",
+                    crate::envelope::escape_field(id),
+                    texts.len()
+                );
+                Ok(0)
+            }
+            None => Err(err(
+                "unknown",
+                format!("no possibly-delivered parts held for {id}"),
+            )),
+        };
+    }
+    let rows = crate::relay::possibly_parts_summary(&globals.state);
+    if rows.is_empty() {
+        println!("no possibly-delivered parts held");
+    }
+    for (id, parts) in &rows {
+        println!(
+            "{}: possibly part(s) {:?} (resolve: agent-teams relay possibly dismiss {})",
+            crate::envelope::escape_field(id),
+            parts,
+            crate::envelope::escape_field(id)
+        );
+    }
     Ok(0)
 }
 
