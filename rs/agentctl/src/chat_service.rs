@@ -17943,6 +17943,77 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         fs::remove_dir_all(root).ok();
     }
 
+    // #2205 MUST 3 (suppression shape): when posting the first continuation FAILS
+    // (its body cannot be stored), the second is still judged on its own: posted,
+    // while the first earns its one owner warning. Per-request telling suppressed it.
+    #[test]
+    fn a_second_continuation_is_posted_even_when_the_first_cannot_be() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        state
+            .submit_reply(&key, "001", "first")
+            .expect("store first");
+        let at = Some(candidate.delivered_at_millis);
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let state = state
+            .with_transcript_replies(Box::new(HeldBlocks(vec![
+                chat_runtime::TranscriptBlock {
+                    identifier: "002".into(),
+                    // A marker line in the body: it can never be stored as a reply.
+                    body: "draft\n<CHAT_REPLY_009>\nmore".into(),
+                    at_millis: at,
+                },
+                chat_runtime::TranscriptBlock {
+                    identifier: "003".into(),
+                    body: "third text".into(),
+                    at_millis: at,
+                },
+            ])))
+            .with_reply_source(source);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(Duration::ZERO, 0);
+        let mut roots = RecordingRoots::default();
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(
+            state.inspect_request(&key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .len(),
+            2
+        );
+        assert!(state
+            .reply_body(&key, 2)
+            .expect("second stored")
+            .contains("third text"));
+        assert_eq!(roots.posts.len(), 1, "one warning: {:?}", roots.posts);
+        fs::remove_dir_all(root).ok();
+    }
+
     // #2205 MUST 5 (step join): a delivered request whose turn ended with tool calls
     // and no printed block warns the owner once and is recorded; a still-running
     // turn (no boundary in the marks) warns nobody.

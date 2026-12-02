@@ -960,7 +960,7 @@ delivery and no reply block for it (a reply written only in thinking is never
 printed). A held block is posted from the transcript with a warning line;
 the rest are warned about, never held, dropped or delayed. Each is logged as
 `CAPTURE MISS`, posted to the channel once
-as a `[chat-bridge WARNING]`, and told once to the coordinator, as a reply
+as a `[chat-bridge WARNING]`, and, when a request can be named for it, told once to the coordinator, as a reply
 reminder is typed (only while it is ready, never behind another prompt), with
 the `chat reply` command that sends the reply; a notice it was not given is
 tried again at most every minute while the miss lasts. The bridge records where

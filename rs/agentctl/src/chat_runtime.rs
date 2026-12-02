@@ -6040,6 +6040,9 @@ pub(crate) struct PrintedUnsent {
     /// The ID its marker lines carry, as printed, when attribution named a request
     /// whose assigned ID differs (a continuation number); else its `reply_id`.
     pub(crate) block_id: String,
+    /// Digest of its body under its request's key: two blocks under one ID in one
+    /// message at one time are told apart by it (#2205).
+    pub(crate) body_digest: String,
     /// When the transcript recorded it, in Unix milliseconds.
     pub(crate) block_at_millis: u64,
 }
@@ -7356,22 +7359,20 @@ impl BridgeState {
         marks.tools.iter().copied().collect()
     }
 
-    /// When the followed transcript recorded turn ends and prompts, newest last;
-    /// empty without a transcript, or while none is followed (#2205).
-    pub(crate) fn transcript_boundary_times(&self) -> (Vec<u64>, Vec<u64>) {
+    /// When the followed transcript recorded turn ends, newest last; empty without
+    /// a transcript, or while none is followed (#2205). Prompts are not turn
+    /// boundaries: a queued prompt is typed into a running turn.
+    pub(crate) fn transcript_end_times(&self) -> Vec<u64> {
         let Some(marks) = &self.turn_marks else {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         };
         let marks = marks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !marks.following {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
-        (
-            marks.ends.iter().copied().collect(),
-            marks.prompts.iter().copied().collect(),
-        )
+        marks.ends.iter().copied().collect()
     }
 
     /// The transcript's complete reply blocks read up to now; none without a transcript.
@@ -7508,6 +7509,7 @@ impl BridgeState {
                         key: record.key.clone(),
                         reply_id: assigned.unwrap_or_else(|| block.identifier.clone()),
                         block_id: block.identifier.clone(),
+                        body_digest: transcript_digest_hex(&record.key, &block.body),
                         block_at_millis: at,
                     });
                 }
@@ -7531,6 +7533,7 @@ impl BridgeState {
                             key: String::new(),
                             reply_id: block.identifier.clone(),
                             block_id: block.identifier.clone(),
+                            body_digest: transcript_digest_hex("", &block.body),
                             block_at_millis: at,
                         });
                     }
@@ -7541,7 +7544,9 @@ impl BridgeState {
         // One entry per printed block: same ID at the same time is the same block
         // read twice; a later continuation of the same request is its own entry.
         unsent.dedup_by(|later, earlier| {
-            later.block_id == earlier.block_id && later.block_at_millis == earlier.block_at_millis
+            later.block_id == earlier.block_id
+                && later.block_at_millis == earlier.block_at_millis
+                && later.body_digest == earlier.body_digest
         });
         Ok(unsent)
     }
@@ -20864,26 +20869,15 @@ impl KnownReplies {
     }
 }
 
-/// Weigh the coordinator's transcript against one capture's scan (#710
-/// chat-transcript-extraction), for the requests in `open_since` (open requests' nonces, with
-/// each one's key and `answerable_since`). Only transcript blocks recorded after their request's
-/// prompt reached the coordinator count: the agent cannot have answered an ID it had not seen,
-/// so an earlier block under the same ID answered something else (another request whose retired
-/// alias was reused) or guessed the ID before the prompt arrived.
-///
-/// A block the screen shows is paired with the newest such transcript block under the same ID
-/// that it renders: the same characters once whitespace, box drawing and Markdown markup are set
-/// aside, or the same characters in another order, as when a table's cells wrap. Every other such
-/// transcript block is one only the transcript holds, unless its text is visible somewhere on
-/// the screen in another form (as a screen block the rendering rules did not pair, a quotation,
-/// or one partly drawn), which the screen path handles. The store decides what each pairing
-/// and each such block means: see `capture_scanned_replies_locked`.
-/// The next number of each started run, by request nonce (#2205): a run has started
-/// when a reply is already stored for its request, and its next continuation number
-/// is its assigned number plus the replies stored, so a continuation printed after
-/// the assigned reply was sent by `chat reply` (no block in the transcript) or after
-/// the assigned block was evicted from the reader's window still names its request.
-/// Requests without an assigned short ID have no continuation numbers.
+/// The seed ceiling of each started run, by request nonce (#2205): a run has
+/// started when a reply is already stored for its request, and its ceiling is its
+/// assigned number plus the reply records stored. Records count reply parts as
+/// well as replies (#2439), so the ceiling may overshoot the real next
+/// continuation; [`transcript_block_nonces`] accepts any unowned number from the
+/// walk's next up to it. A continuation printed after the assigned reply was sent
+/// by `chat reply` (no block in the transcript) or after the assigned block was
+/// evicted from the reader's window still names its request. Requests without an
+/// assigned short ID have no continuation numbers.
 fn started_runs(
     records: impl Iterator<Item = (String, u64)>,
     aliases: &BTreeMap<String, String>,
@@ -20932,6 +20926,13 @@ fn transcript_block_nonces<'a>(
         .iter()
         .map(|(nonce, next)| (nonce.as_str(), *next))
         .collect();
+    // The seed ceiling of each started run: stored records count reply PARTS as
+    // well as replies (#2439), so the next real continuation may sit anywhere
+    // from the assigned number up to the seed, not only exactly at it (#2205).
+    let ceiling: BTreeMap<&str, u64> = started
+        .iter()
+        .map(|(nonce, next)| (nonce.as_str(), *next))
+        .collect();
     transcript
         .iter()
         .map(|block| {
@@ -20953,9 +20954,18 @@ fn transcript_block_nonces<'a>(
                     })
                     .filter(|(assigned, _)| *assigned < number)
                     .max_by_key(|(assigned, _)| *assigned);
-                let (_, predecessor) = predecessor?;
+                let (assigned_below, predecessor) = predecessor?;
                 let nonce = expected_nonces.get(predecessor)?.as_str();
-                if running.contains(nonce) && next_number.get(nonce) == Some(&number) {
+                // The walk's next number names it; so does any number up to a
+                // started run's seed ceiling that no request owns (this branch),
+                // because stored parts inflate the seed past the real next
+                // continuation. Text dedupe in the store stops double stores.
+                let next = next_number
+                    .get(nonce)
+                    .copied()
+                    .unwrap_or(assigned_below + 1);
+                let cap = ceiling.get(nonce).copied().unwrap_or(next).max(next);
+                if running.contains(nonce) && number >= next && number <= cap {
                     next_number.insert(nonce, number + 1);
                     return Some(nonce);
                 }
@@ -21003,11 +21013,19 @@ struct TranscriptAttribution<'a> {
 }
 
 /// Weigh the coordinator's transcript against one capture's scan (#710
-/// chat-transcript-extraction): pair screen blocks with the transcript blocks
-/// that render them, and add the blocks only the transcript holds, for the
-/// requests `attribution` names. See [`transcript_block_nonces`] for which
-/// request each block names, and `capture_scanned_replies_locked` for what
-/// the store decides each pairing and block means.
+/// chat-transcript-extraction), for the requests in `open_since` (open requests' nonces, with
+/// each one's key and `answerable_since`). Only transcript blocks recorded after their request's
+/// prompt reached the coordinator count: the agent cannot have answered an ID it had not seen,
+/// so an earlier block under the same ID answered something else (another request whose retired
+/// alias was reused) or guessed the ID before the prompt arrived.
+///
+/// A block the screen shows is paired with the newest such transcript block under the same ID
+/// that it renders: the same characters once whitespace, box drawing and Markdown markup are set
+/// aside, or the same characters in another order, as when a table's cells wrap. Every other such
+/// transcript block is one only the transcript holds, unless its text is visible somewhere on
+/// the screen in another form (as a screen block the rendering rules did not pair, a quotation,
+/// or one partly drawn), which the screen path handles. The store decides what each pairing
+/// and each such block means: see `capture_scanned_replies_locked`.
 fn merge_transcript_blocks(
     by_nonce: &mut BTreeMap<String, NonceScan>,
     rendered: &str,
@@ -21281,7 +21299,16 @@ fn rendered_paragraph_subset(earlier: &str, later: &str) -> bool {
 const MAX_SETTLED_TRANSCRIPT_BLOCKS: usize = 16_384;
 
 /// The digest a settled transcript block is remembered by: its request key and its text.
-fn transcript_digest(key: &str, body: &str) -> [u8; 32] {
+/// [`transcript_digest`] as hex, for naming one printed block among several
+/// under one ID at one time (#2205).
+pub(crate) fn transcript_digest_hex(key: &str, body: &str) -> String {
+    transcript_digest(key, body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub(crate) fn transcript_digest(key: &str, body: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(key.as_bytes());
     hasher.update([0]);
@@ -36564,6 +36591,39 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
             .expect("capture again");
         assert!(again.replies.is_empty(), "{again:?}");
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_continuation_below_a_multipart_seed_ceiling_still_names_its_request() {
+        // #2205: a long first reply stored as several parts inflates the started
+        // seed (001 + 2 records = ceiling 003); the real next continuation, 002,
+        // sits below the ceiling and still names its request.
+        let expected = BTreeSet::from(["nonce-a".to_owned()]);
+        let aliases = BTreeMap::from([("001".to_owned(), "nonce-a".to_owned())]);
+        let started = BTreeMap::from([("nonce-a".to_owned(), 3_u64)]);
+        let blocks = vec![
+            transcript_block("001", "a long first reply", Some(10)),
+            transcript_block("002", "the next reply", Some(20)),
+        ];
+        assert_eq!(
+            transcript_block_nonces(&blocks, &expected, &aliases, &started),
+            [Some("nonce-a"), Some("nonce-a")]
+        );
+        // Past the ceiling names nobody, and an unstarted run names nobody.
+        let blocks = vec![transcript_block("004", "too far", Some(30))];
+        assert_eq!(
+            transcript_block_nonces(&blocks, &expected, &aliases, &started),
+            [None]
+        );
+        assert_eq!(
+            transcript_block_nonces(
+                &[transcript_block("002", "no run", Some(20))],
+                &expected,
+                &aliases,
+                &BTreeMap::new()
+            ),
+            [None]
+        );
     }
 
     #[test]
