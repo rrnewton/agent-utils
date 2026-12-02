@@ -444,15 +444,14 @@ test("`#2614 vibe-talk-send-auto-retry`: a permanent refusal still stops and ask
   assert.equal(outgoingRows(page).length, 0);
 });
 
-test("`#2614 vibe-talk-send-auto-retry`: written offline, it goes on its own when the connection returns", async () => {
+test("`#2614 vibe-talk-send-auto-retry`: written while the browser reports offline, it is attempted and goes", async () => {
+  // `#2730`: the browser's word on the connection can be wrong, so the send is attempted; where
+  // the fetch really fails it is held and retried (sync's offline legs), and where the server
+  // answers it simply goes, with no tap and no waiting for an `online` event that may not come.
   const page = await unkeyedChannel();
   await page.setOnline(false);
   await sendChannel(page, "written offline");
-  assert.match(outgoingRows(page)[0].text(), /Offline\. Will send when online\./);
-  assert.equal(page.repliesPosted.length, 0, "an offline send went out");
-  await page.setOnline(true);
-  await settleSend(page);
-  assert.deepEqual(sentTexts(page), ["written offline"], "the offline send did not drain on its own");
+  assert.deepEqual(sentTexts(page), ["written offline"], "a send the server answered waited for the browser to agree");
   assert.equal(outgoingRows(page).length, 0);
 });
 
