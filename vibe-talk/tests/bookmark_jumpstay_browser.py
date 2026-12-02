@@ -97,6 +97,22 @@ class ShortBookmarkApi(ThreadedIslandApi):
         return answer
 
 
+# Painted tops of the target while the list's height changes: sampled from a
+# ResizeObserver on the list, which is delivered after the page's own size keepers
+# in the same phase, so it reads what a paint would show (never a pre-correction
+# layout a requestAnimationFrame sample can catch).
+GROW_ARM_JS = """(tid) => { window.__growProbe = { tops: [] };
+  const li = () => document.querySelector(`#discord-log > li[data-id="${tid}"]`);
+  window.__growProbe.obs = new ResizeObserver(() => { const r = li(); window.__growProbe.tops.push(r ? r.getBoundingClientRect().top : null); });
+  window.__growProbe.obs.observe(document.getElementById('discord-log')); }"""
+GROW_DISARM_JS = "() => { window.__growProbe.obs.disconnect(); return window.__growProbe.tops; }"
+GROW_JS = """(tid) => { const rows = [...document.querySelectorAll('#discord-log > li[data-id]')];
+  const at = rows.findIndex((r) => r.getAttribute('data-id') === tid);
+  const above = rows[at - 1];
+  const d = document.createElement('div'); d.style.height = '120px'; d.setAttribute('data-grow-probe', '1');
+  above.append(d); }"""
+
+
 def per_frame_worst(tops: list) -> float:
     present = [top for top in tops if top is not None]
     check(len(present) == len(tops), "the bookmark target left the list while loads landed")
@@ -224,6 +240,21 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: i
             check(worst_above <= 0.5, f"{label}: the page above moved the bookmark target {worst_above:.2f} px in a frame (baseline {baseline:.1f})")
             notes.append(f"step back above: target moved at most {worst_above:.2f} px per frame over {len(tops)} frames")
 
+            # A height settling above the target with no page mutation at all (a summary
+            # or an image arriving in a row already drawn): the row above grows 120 px.
+            # Painted tops are sampled from a ResizeObserver, as the keepers are.
+            rows_now = page.evaluate("() => document.querySelectorAll('#discord-log > li[data-id]').length")
+            check(rows_now > 2, f"{label}: not enough rows above the target to grow one")
+            page.evaluate(GROW_ARM_JS, tid)
+            page.evaluate(GROW_JS, tid)
+            frames(page, 10)
+            grown = page.evaluate(GROW_DISARM_JS)
+            present = [top for top in grown if top is not None]
+            check(present, f"{label}: the grow probe sampled nothing")
+            worst_grow = max((abs(top - baseline) for top in present), default=0.0)
+            check(worst_grow <= 0.5, f"{label}: a row settling 120 px taller above the target moved it {worst_grow:.1f} px (baseline {baseline:.1f}, painted {present})")
+            notes.append(f"row settling above: target's painted top moved at most {worst_grow:.2f} px of the 120 px that landed above it")
+
             check(not errors, f"{label}: the page threw: {errors}")
             if args.screenshots:
                 page.screenshot(path=str(args.screenshots / f"{label}-bookmark-jumpstay.png"))
@@ -306,6 +337,24 @@ def clamped_walk(chromium: "BrowserType", args: argparse.Namespace, label: str, 
             check(abs(now_top - baseline) <= 0.5,
                   f"{label}-clamped: the fill above left the bookmark target {now_top - baseline:+.1f} px from where the jump put it (baseline {baseline:.1f}, now {now_top:.1f})")
             notes.append(f"foot-clamped fill above: target moved at most {worst:.2f} px per frame, {now_top - baseline:+.1f} px in all")
+            # A live arrival at the foot, after the clamped landing: on the old page the
+            # reader at the foot is followed to the new foot; the armed target must stay.
+            fresh = fixture.message(1200, "A fresh message, just arrived.")
+            page.evaluate(ARM_JS, tid)
+            with api.lock:
+                api.base.append(fresh)
+                api.messages.append(fresh)
+                api.messages.sort(key=lambda m: (str(m["timestamp"]), int(str(m["id"]))))
+            browser_waits.wait_until(page, f"() => !!document.querySelector('#discord-log > li[data-id=\"{fresh['id']}\"]')",
+                                     f"{label}-clamped: the live arrival never landed", seconds=120)
+            settle(page)
+            tops = page.evaluate(DISARM_JS)
+            worst_live = per_frame_worst(tops)
+            now_top = page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{tid}\"]').getBoundingClientRect().top")
+            check(worst_live <= 0.5, f"{label}-clamped: the live arrival moved the bookmark target {worst_live:.2f} px in a frame")
+            check(abs(now_top - baseline) <= 0.5,
+                  f"{label}-clamped: the live arrival left the bookmark target {now_top - baseline:+.1f} px from where the jump put it (baseline {baseline:.1f}, now {now_top:.1f})")
+            notes.append(f"live arrival at the foot: target moved at most {worst_live:.2f} px per frame, {now_top - baseline:+.1f} px in all")
             check(not errors, f"{label}-clamped: the page threw: {errors}")
             context.close()
     finally:
