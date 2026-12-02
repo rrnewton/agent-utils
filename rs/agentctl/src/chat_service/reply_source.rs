@@ -11,7 +11,9 @@
 //!    process for a record that names none, never waiting for the record's locks (a sender can
 //!    hold them for minutes): a busy record is bound at a later scan;
 //! 2. finds capture misses ([`find_misses`]): requests delivered and not answered whose reply
-//!    block the coordinator's transcript has held for [`CAPTURE_MISS_GRACE`] or longer. Each is
+//!    block the coordinator's transcript has held for [`CAPTURE_MISS_GRACE`] or longer, and
+//!    never-printed misses ([`find_never_printed`]): delivered requests the transcript shows
+//!    tool calls for after delivery, with no reply block ever printed for them (#2205). Each is
 //!    logged and posted to the owner as a `[chat-bridge WARNING]` once, and the coordinator is
 //!    told once, as a reply reminder is typed (only while it is ready, never behind another
 //!    prompt), with the `chat reply` command that sends the reply; a notice it was not given is
@@ -168,6 +170,45 @@ enum Kind {
     /// Its block was read only from the screen, and refused because its table would be sent
     /// mangled (see `chat_runtime::SCREEN_FALLBACK_AFTER`).
     ScreenTable,
+    /// No block was ever printed for it, though the transcript shows the turn moved on
+    /// with tool calls after its delivery (#2205, second cause).
+    NeverPrinted,
+}
+
+/// The never-printed misses among `candidates` at `now_millis` (#2205): delivered and
+/// unanswered requests whose reply ID heads no transcript block recorded since delivery,
+/// while a tool call was recorded at or after delivery (the coordinator worked on, in a
+/// turn that moved past the request) and the delivery is at least `grace` old. A request
+/// with a block is `find_misses`' concern, not this one's; with no tool call recorded the
+/// coordinator may simply not have reached the request, so nothing is inferred.
+pub(crate) fn find_never_printed(
+    candidates: &[ReminderCandidate],
+    blocks: &[TranscriptBlock],
+    tool_times: &[u64],
+    now_millis: u64,
+    grace: Duration,
+) -> Vec<Miss> {
+    let grace = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+    candidates
+        .iter()
+        .filter(|candidate| {
+            now_millis.saturating_sub(candidate.delivered_at_millis) >= grace
+                && tool_times
+                    .iter()
+                    .any(|at| *at >= candidate.delivered_at_millis)
+                && !blocks.iter().any(|block| {
+                    block.identifier == candidate.reply_id
+                        && block
+                            .at_millis
+                            .is_some_and(|at| at >= candidate.delivered_at_millis)
+                })
+        })
+        .map(|candidate| Miss {
+            key: candidate.key.clone(),
+            reply_id: candidate.reply_id.clone(),
+            block_at_millis: candidate.delivered_at_millis,
+        })
+        .collect()
 }
 
 /// What one miss has been told.
@@ -287,10 +328,21 @@ impl ReplySourceWatch {
                 "agentctl: printed-but-unsent check skipped: {error}"
             )),
         }
+        // Asked, worked on, never printed (#2205, second cause): no block exists to post
+        // from the transcript, so the owner and the coordinator are only told, and nothing
+        // is held, dropped or delayed (warn-and-deliver).
+        let never_printed = find_never_printed(
+            &candidates,
+            &state.transcript_blocks(),
+            &state.transcript_tool_times(),
+            now,
+            self.grace,
+        );
         // A miss answered since, by `chat reply` or a later capture, is no longer one; nor is a
         // refused screen table whose request has been answered.
         self.told.retain(|key, told| match told.kind {
             Kind::Uncaptured => misses.iter().any(|miss| told_key(miss) == *key),
+            Kind::NeverPrinted => never_printed.iter().any(|miss| told_key(miss) == *key),
             // Told once; the posted reply answers its request, so the entry is kept, never
             // dropped and told again (#2420 C3).
             Kind::ScreenTable => true,
@@ -390,6 +442,36 @@ impl ReplySourceWatch {
                     // told above, and there is no request to prompt the coordinator
                     // about (#2205).
                     coordinator: miss.key.is_empty(),
+                    tried_at_millis: None,
+                    attempts: 0,
+                },
+            );
+        }
+        for miss in &never_printed {
+            if self.told.contains_key(&told_key(miss)) {
+                continue;
+            }
+            service_log(format_args!(
+                "agentctl: CAPTURE MISS (never printed): the request with reply ID {} (request \
+                 {}) was delivered at {}, the coordinator's transcript shows tool calls after \
+                 that and no reply block for it, and the bridge holds no reply to it",
+                miss.reply_id,
+                miss.key.get(..12).unwrap_or(&miss.key),
+                chat_runtime::utc_timestamp(miss.block_at_millis)
+            ));
+            owner.push(format!(
+                "[chat-bridge WARNING] {agent} was asked a question (reply ID {}) {} min \
+                 ago and its transcript shows it worked on without printing a reply, so \
+                 nothing was posted. {agent} has been asked to send it.",
+                miss.reply_id,
+                now.saturating_sub(miss.block_at_millis) / 60_000
+            ));
+            self.told.insert(
+                told_key(miss),
+                Told {
+                    miss: miss.clone(),
+                    kind: Kind::NeverPrinted,
+                    coordinator: false,
                     tried_at_millis: None,
                     attempts: 0,
                 },
@@ -603,8 +685,10 @@ impl ReplySourceWatch {
             .map(|told| {
                 json!({
                     "key": told.miss.key,
+                    // No new persisted kind (#2205): a never-printed miss is recorded as
+                    // uncaptured, so older readers of this v1 record see no new value.
                     "kind": match told.kind {
-                        Kind::Uncaptured => "uncaptured",
+                        Kind::Uncaptured | Kind::NeverPrinted => "uncaptured",
                         Kind::ScreenTable => "screen-table-posted",
                     },
                     "reply_id": told.miss.reply_id,
@@ -682,6 +766,12 @@ fn coordinator_notice(state: &BridgeState, miss: &Miss, kind: Kind, now: u64) ->
 nothing for it and posted nothing",
             now.saturating_sub(miss.block_at_millis) / 60_000
         ),
+        Kind::NeverPrinted => format!(
+            "your transcript shows tool calls after this request arrived {} min ago, but no \
+reply block printed as ordinary text for it (a reply written only in your thinking is not \
+delivered), and the bridge holds no reply to it",
+            now.saturating_sub(miss.block_at_millis) / 60_000
+        ),
         Kind::ScreenTable => {
             return format!(
                 "[chat-bridge WARNING] The chat bridge could read your reply to the chat request \
@@ -751,5 +841,78 @@ mod tests {
             }]
         );
         assert!(find_misses(&candidates, &[], 15 * minute, CAPTURE_MISS_GRACE).is_empty());
+    }
+
+    #[test]
+    fn a_worked_on_request_with_no_block_printed_is_a_never_printed_miss() {
+        let minute = 60_000;
+        let candidates = [
+            // Worked on (tool after delivery), past grace, no block: a miss.
+            candidate("a", "31", 10 * minute),
+            // No tool call at or after its (later) delivery: never reached, no inference.
+            candidate("b", "32", 12 * minute),
+            // A block exists since delivery: find_misses' concern, not this one's.
+            candidate("c", "33", 10 * minute),
+            // Within the grace: the coordinator may still print it.
+            candidate("d", "34", 14 * minute),
+        ];
+        let blocks = [block("33", Some(12 * minute))];
+        // Tools at 11 (after a/c delivery, before b's) and 5 (before every delivery here).
+        let tools = [5 * minute, 11 * minute];
+        assert_eq!(
+            find_never_printed(
+                &candidates,
+                &blocks,
+                &tools,
+                15 * minute,
+                CAPTURE_MISS_GRACE
+            ),
+            [Miss {
+                key: "a".into(),
+                reply_id: "31".into(),
+                block_at_millis: 10 * minute,
+            }]
+        );
+        // No tool recorded at or after delivery: nothing is inferred.
+        assert!(find_never_printed(
+            &candidates,
+            &blocks,
+            &[5 * minute],
+            15 * minute,
+            CAPTURE_MISS_GRACE
+        )
+        .is_empty());
+        // No tools at all (no transcript followed): nothing is inferred.
+        assert!(
+            find_never_printed(&candidates, &blocks, &[], 15 * minute, CAPTURE_MISS_GRACE)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_block_printed_after_delivery_clears_the_never_printed_miss() {
+        let minute = 60_000;
+        let candidates = [candidate("a", "31", 10 * minute)];
+        let tools = [11 * minute];
+        assert_eq!(
+            find_never_printed(&candidates, &[], &tools, 15 * minute, CAPTURE_MISS_GRACE).len(),
+            1
+        );
+        // The block printed (even uncaptured): find_misses judges it, this watch does not.
+        let blocks = [block("31", Some(12 * minute))];
+        assert!(find_never_printed(
+            &candidates,
+            &blocks,
+            &tools,
+            15 * minute,
+            CAPTURE_MISS_GRACE
+        )
+        .is_empty());
+        // A block from before delivery (an earlier request's reused ID) does not clear it.
+        let stale = [block("31", Some(5 * minute))];
+        assert_eq!(
+            find_never_printed(&candidates, &stale, &tools, 15 * minute, CAPTURE_MISS_GRACE).len(),
+            1
+        );
     }
 }

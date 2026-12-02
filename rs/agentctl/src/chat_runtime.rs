@@ -7336,6 +7336,22 @@ impl BridgeState {
         })
     }
 
+    /// When the followed transcript recorded tool calls, newest last; empty without a
+    /// transcript, or while none is followed. The capture-miss watch reads it to tell a
+    /// request the coordinator worked on from one it never reached (#2205).
+    pub(crate) fn transcript_tool_times(&self) -> Vec<u64> {
+        let Some(marks) = &self.turn_marks else {
+            return Vec::new();
+        };
+        let marks = marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !marks.following {
+            return Vec::new();
+        }
+        marks.tools.iter().copied().collect()
+    }
+
     /// The transcript's complete reply blocks read up to now; none without a transcript.
     pub(crate) fn transcript_blocks(&self) -> Vec<TranscriptBlock> {
         self.transcript_replies
