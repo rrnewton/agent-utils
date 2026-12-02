@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -208,6 +209,47 @@ def test_a_stat_printed_while_its_task_is_reaped_is_released_not_malformed() -> 
         cpu._stat(living_parent)
     parsed = cpu._stat(RELEASED_STAT.replace(" X 0 -1 -1 ", " S 1 4242 4242 ", 1))
     assert (parsed.pid, parsed.group, parsed.session, parsed.ticks) == (4242, 4242, 4242, 8)
+
+
+def test_each_stat_read_treats_a_released_task_as_gone_and_garbage_as_a_failure() -> None:
+    """#1595: every read of a task's stat treats a released task as gone. The scan skips it, a
+    new pair is refused as gone (so the scan skips it too), a held member counts as no longer
+    valid, while garbage still fails each of them (the Rust edition's test of the same name)."""
+
+    def released() -> str:
+        return RELEASED_STAT
+
+    def garbage() -> str:
+        return "4242 (sleep)"
+
+    def raising(code: int) -> Callable[[], str]:
+        def read() -> str:
+            raise OSError(code, os.strerror(code))
+
+        return read
+
+    def normal() -> str:
+        return RELEASED_STAT.replace(" X 0 -1 -1 ", " S 1 4242 4242 ", 1)
+
+    assert cpu._scanned_stat(released) is None
+    assert cpu._scanned_stat(raising(errno.ESRCH)) is None
+    assert cpu._scanned_stat(raising(errno.ENOENT)) is None
+    with pytest.raises(cpu.Unavailable, match=r"^malformed stat$"):
+        cpu._scanned_stat(garbage)
+    scanned = cpu._scanned_stat(normal)
+    assert scanned is not None and scanned.group == 4242
+    with pytest.raises(OSError) as refused:
+        cpu._pair_stat(released)
+    assert cpu._gone(refused.value)
+    with pytest.raises(cpu.Unavailable, match=r"^malformed stat$"):
+        cpu._pair_stat(garbage)
+    assert cpu._pair_stat(normal).pid == 4242
+    assert cpu._held_stat(released) is None
+    assert cpu._held_stat(raising(errno.ESRCH)) is None
+    with pytest.raises(cpu.Unavailable, match=r"^malformed stat$"):
+        cpu._held_stat(garbage)
+    held = cpu._held_stat(normal)
+    assert held is not None and held.pid == 4242
 
 
 @pytest.fixture

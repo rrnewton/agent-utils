@@ -173,6 +173,13 @@ def _stat(text: str) -> _Stat:
         close = text.rindex(")")
         pid = int(text[:opening])
         fields = text[close + 1 :].split()
+        # A task reaped while this record was printed (#1595): do_task_stat (fs/proc/array.c)
+        # still found it, but could not lock its signal handlers, which __exit_signal
+        # (kernel/exit.c) clears after unhashing it, so ppid, pgrp and session kept their
+        # defaults, 0, -1 and -1. No living task has a negative group or session.
+        reaped = fields[1:4] == ["0", "-1", "-1"]
+        if reaped and close > opening and pid > 0 and len(fields) >= 15 and len(fields[0]) == 1:
+            raise Unavailable(_RELEASED)
         group = int(fields[2])
         session = int(fields[3])
         cpu = [int(fields[index]) for index in (11, 12, 13, 14)]
@@ -200,6 +207,57 @@ def _fd_pid(text: str) -> int:
 
 def _gone(exc: OSError) -> bool:
     return exc.errno in (errno.ENOENT, errno.ESRCH)
+
+
+# _stat's reason for the record the kernel prints for a task reaped while its stat is read: the
+# task has gone, as when its stat no longer opens or reads (_gone). The Rust edition's RELEASED.
+_RELEASED = "task released while its stat was read"
+
+
+def _released(exc: Unavailable) -> bool:
+    return str(exc) == _RELEASED
+
+
+def _scanned_stat(read: Callable[[], str]) -> _Stat | None:
+    """A scanned task's stat, or None when the task has gone: its stat no longer reads (ENOENT,
+    ESRCH), or the kernel printed it while the task was being reaped (_RELEASED). Anything else
+    that does not parse stays a failure."""
+    try:
+        return _stat(read())
+    except OSError as exc:
+        if _gone(exc):
+            return None
+        raise
+    except Unavailable as exc:
+        if _released(exc):
+            return None
+        raise
+
+
+def _pair_stat(read: Callable[[], str]) -> _Stat:
+    """The stat a new pair binds, with a task reaped meanwhile (_RELEASED) reported as gone
+    (ESRCH), as a stat that no longer reads is."""
+    try:
+        return _stat(read())
+    except Unavailable as exc:
+        if _released(exc):
+            raise OSError(errno.ESRCH, os.strerror(errno.ESRCH)) from exc
+        raise
+
+
+def _held_stat(read: Callable[[], str]) -> _Stat | None:
+    """A held pair's stat read again, or None when its task has gone: the held descriptor reads
+    ESRCH, or the kernel printed the record while the task was being reaped (_RELEASED)."""
+    try:
+        return _stat(read())
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return None
+        raise
+    except Unavailable as exc:
+        if _released(exc):
+            return None
+        raise
 
 
 def _allow_fds(required: int) -> None:
@@ -400,7 +458,7 @@ class _Proc:
         statfd = -1
         try:
             statfd = self.open(f"{pid}/stat", deadline)
-            original = _stat(_read(statfd, deadline))
+            original = _pair_stat(lambda: _read(statfd, deadline))
             # Read AFTER opening stat. A detached original pidfd must never authenticate
             # the stat of a recycled numeric PID, including a new zombie.
             if self.pid(pidfd, deadline) != pid or original.pid != pid:
@@ -430,12 +488,7 @@ class _Pair:
         bits = _poll(self.pidfd, deadline)
 
         def fresh() -> _Stat | None:
-            try:
-                return _stat(_read(self.statfd, deadline))
-            except OSError as exc:
-                if exc.errno == errno.ESRCH:
-                    return None
-                raise
+            return _held_stat(lambda: _read(self.statfd, deadline))
 
         return _accept(bits, self.original, fresh)
 
@@ -488,9 +541,11 @@ class _KernelSource:
         try:
             fd = self.proc.open(f"{pid}/stat", deadline)
             try:
-                hint = _stat(_read(fd, deadline))
+                hint = _scanned_stat(lambda: _read(fd, deadline))
             finally:
                 os.close(fd)
+            if hint is None:
+                return
             self.cache.record(pid, hint.session)
             if hint.group not in groups:
                 return
@@ -643,7 +698,12 @@ class ProcessGroupCpu:
             raise Unavailable("closed owner")
         if self.proc.pid(self.owner.pidfd, deadline) != self.pgid:
             raise Unavailable("owner generation gone")
-        current = _stat(_read(self.owner.statfd, deadline))
+        try:
+            current = _stat(_read(self.owner.statfd, deadline))
+        except Unavailable as exc:
+            if _released(exc):
+                raise Unavailable("owner dead") from exc
+            raise
         if current.pid != self.pgid or current.group != self.pgid:
             raise Unavailable("owner identity changed")
         if not self.owner.valid(deadline):

@@ -135,6 +135,26 @@ fn clk_tck() -> Result<f64, Unavailable> {
 fn gone(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
 }
+/// `stat`'s reason for the record the kernel prints for a task reaped while its stat is read:
+/// the task has gone, as when its stat no longer opens or reads ([`gone`]).
+const RELEASED: &str = "task released while its stat was read";
+fn released(error: &Unavailable) -> bool {
+    error.0 == RELEASED
+}
+/// A scanned task's stat, or `None` when the task has gone: its stat no longer opens or reads,
+/// or the kernel printed it while the task was being reaped ([`RELEASED`]). Anything else
+/// that does not parse stays a failure.
+fn scanned_stat(read: io::Result<String>) -> Result<Option<Stat>, Unavailable> {
+    match read {
+        Ok(text) => match stat(&text) {
+            Ok(found) => Ok(Some(found)),
+            Err(error) if released(&error) => Ok(None),
+            Err(error) => Err(error),
+        },
+        Err(error) if gone(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
 fn allow_fds(required: u64) -> Result<(), Unavailable> {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: limit is writable storage of the type getrlimit requires.
@@ -209,6 +229,13 @@ fn stat(text: &str) -> Result<Stat, Unavailable> {
     let fields: Vec<_> = text[close + 1..].split_whitespace().collect();
     if pid == 0 || fields.len() < 15 || fields[0].len() != 1 {
         return Err(bad());
+    }
+    // A task reaped while this record was printed (`#1595`): `do_task_stat` (fs/proc/array.c)
+    // still found it, but could not lock its signal handlers, which `__exit_signal`
+    // (kernel/exit.c) clears after unhashing it, so ppid, pgrp and session kept their
+    // defaults, 0, -1 and -1. No living task has a negative group or session.
+    if fields[1] == "0" && fields[2] == "-1" && fields[3] == "-1" {
+        return Err(unavailable(RELEASED));
     }
     let group = fields[2].parse::<u32>().map_err(|_| bad())?;
     let session = fields[3].parse::<u32>().map_err(|_| bad())?;
@@ -452,11 +479,7 @@ impl Proc {
                 self.open(&format!("{pid}/stat"), deadline)
                     .map_err(PairError::Io)
             },
-            |file| {
-                Ok(stat(
-                    &read_record_io(file, deadline).map_err(PairError::Io)?,
-                )?)
-            },
+            |file| pair_stat(read_record_io(file, deadline)),
             |pidfd| self.pid(pidfd, deadline).map_err(PairError::from),
         )?;
         Ok(Pair {
@@ -464,6 +487,17 @@ impl Proc {
             file,
             original,
         })
+    }
+}
+/// The stat a new pair binds, with a task reaped meanwhile ([`RELEASED`]) reported as gone
+/// (ESRCH), as a stat that no longer reads is.
+fn pair_stat(read: io::Result<String>) -> Result<Stat, PairError> {
+    match stat(&read.map_err(PairError::Io)?) {
+        Ok(found) => Ok(found),
+        Err(error) if released(&error) => {
+            Err(PairError::Io(io::Error::from_raw_os_error(libc::ESRCH)))
+        }
+        Err(error) => Err(error.into()),
     }
 }
 fn open_pidfd(pid: u32, deadline: Deadline) -> Result<File, PairError> {
@@ -553,12 +587,21 @@ impl Observation for Pair {
         accept(
             if count == 0 { 0 } else { event.revents },
             &self.original,
-            || match read_record_io(&self.file, deadline) {
-                Ok(text) => Ok(Some(stat(&text)?)),
-                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(None),
-                Err(error) => Err(error.into()),
-            },
+            || held_stat(read_record_io(&self.file, deadline)),
         )
+    }
+}
+/// A held pair's stat read again, or `None` when its task has gone: the held descriptor reads
+/// ESRCH, or the kernel printed the record while the task was being reaped ([`RELEASED`]).
+fn held_stat(read: io::Result<String>) -> Result<Option<Stat>, Unavailable> {
+    match read {
+        Ok(text) => match stat(&text) {
+            Ok(found) => Ok(Some(found)),
+            Err(error) if released(&error) => Ok(None),
+            Err(error) => Err(error),
+        },
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 fn accept(
@@ -620,14 +663,13 @@ impl KernelSource<'_> {
         self.reads.set(self.reads.get() + 1);
         #[cfg(test)]
         self.read_pids.borrow_mut().push(pid);
-        let hint = match self
-            .proc
-            .open(&format!("{pid}/stat"), deadline)
-            .and_then(|file| read_record_io(&file, deadline))
-        {
-            Ok(text) => stat(&text)?,
-            Err(error) if gone(&error) => return Ok(()),
-            Err(error) => return Err(error.into()),
+        let Some(hint) = scanned_stat(
+            self.proc
+                .open(&format!("{pid}/stat"), deadline)
+                .and_then(|file| read_record_io(&file, deadline)),
+        )?
+        else {
+            return Ok(());
         };
         self.cache.borrow_mut().record(pid, hint.session);
         if !groups.contains(&hint.group) {
@@ -738,7 +780,13 @@ impl Owner {
         if self.proc.pid(&self.pair.pidfd, deadline)? != i64::from(self.pgid) {
             return Err(unavailable("owner generation gone"));
         }
-        let current = stat(&read_record(&self.pair.file, deadline)?)?;
+        let current = stat(&read_record(&self.pair.file, deadline)?).map_err(|error| {
+            if released(&error) {
+                unavailable("owner dead")
+            } else {
+                error
+            }
+        })?;
         if current.pid != self.pgid || current.group != self.pgid {
             return Err(unavailable("owner identity changed"));
         }
@@ -1234,31 +1282,66 @@ mod tests {
     /// signal handlers after unhashing it, so ppid, pgrp and session keep their defaults:
     /// 0, -1 and -1. Fifteen fields after the name, then thirty-five more.
     fn released_stat() -> String {
-        format!("4242 (sleep) X 0 -1 -1 0 -1 4194560 0 0 0 0 5 3 0 0{}\n", " 0".repeat(35))
+        format!(
+            "4242 (sleep) X 0 -1 -1 0 -1 4194560 0 0 0 0 5 3 0 0{}\n",
+            " 0".repeat(35)
+        )
     }
 
-    /// `#2737`: a task reaped while a scan reads its stat is a task that has gone, as when
+    /// `#1595`: a task reaped while a scan reads its stat is a task that has gone, as when
     /// the stat no longer opens or reads (ENOENT, ESRCH), not a malformed record. Read as
     /// malformed, one such task anywhere on a busy host failed the whole snapshot
     /// ("malformed stat"). Only that exact form is: a negative group under a living parent
     /// stays malformed.
     #[test]
     fn a_stat_printed_while_its_task_is_reaped_is_released_not_malformed() {
-        assert_eq!(
-            stat(&released_stat()).unwrap_err(),
-            unavailable("task released while its stat was read")
-        );
+        assert_eq!(stat(&released_stat()).unwrap_err(), unavailable(RELEASED));
         let living_parent = released_stat().replacen(" X 0 -1 -1 ", " S 1 -1 -1 ", 1);
-        assert_ne!(
-            stat(&living_parent).unwrap_err(),
-            unavailable("task released while its stat was read")
-        );
+        assert_ne!(stat(&living_parent).unwrap_err(), unavailable(RELEASED));
         let normal = released_stat().replacen(" X 0 -1 -1 ", " S 1 4242 4242 ", 1);
         let parsed = stat(&normal).unwrap();
         assert_eq!(
             (parsed.pid, parsed.group, parsed.session, parsed.ticks),
             (4242, 4242, 4242, 8)
         );
+    }
+
+    /// `#1595`: every read of a task's stat treats a released task as gone. The scan skips
+    /// it, a new pair is refused as gone (so the scan skips it too), a held member counts as
+    /// no longer valid, while garbage still fails each of them.
+    #[test]
+    fn each_stat_read_treats_a_released_task_as_gone_and_garbage_as_a_failure() {
+        let esrch = || io::Error::from_raw_os_error(libc::ESRCH);
+        let garbage = || Ok::<_, io::Error>("4242 (sleep)".to_string());
+        assert!(scanned_stat(Ok(released_stat())).unwrap().is_none());
+        assert!(scanned_stat(Err(esrch())).unwrap().is_none());
+        assert!(
+            scanned_stat(Err(io::Error::from_raw_os_error(libc::ENOENT)))
+                .unwrap()
+                .is_none()
+        );
+        assert!(scanned_stat(garbage()).is_err());
+        let normal = released_stat().replacen(" X 0 -1 -1 ", " S 1 4242 4242 ", 1);
+        assert_eq!(
+            scanned_stat(Ok(normal.clone())).unwrap().unwrap().group,
+            4242
+        );
+        assert!(matches!(
+            pair_stat(Ok(released_stat())),
+            Err(PairError::Io(error)) if gone(&error)
+        ));
+        assert!(matches!(
+            pair_stat(garbage()),
+            Err(PairError::Unavailable(_))
+        ));
+        assert_eq!(
+            pair_stat(Ok(normal.clone())).ok().map(|found| found.pid),
+            Some(4242)
+        );
+        assert!(held_stat(Ok(released_stat())).unwrap().is_none());
+        assert!(held_stat(Err(esrch())).unwrap().is_none());
+        assert!(held_stat(garbage()).is_err());
+        assert_eq!(held_stat(Ok(normal)).unwrap().unwrap().pid, 4242);
     }
 
     #[test]
