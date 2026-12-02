@@ -490,27 +490,40 @@ test("`#624 voice-page-modularity`: client-config puts its facts and settings in
 });
 
 test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises and clears the banner", () => {
-  const { createClientConfig } = VIEW_SETTINGS;
+  const { createClientConfig, createHealthBanner } = VIEW_SETTINGS;
   const els = {};
   // `#2831 vibe-talk-summarizer-health-banner-jump`: each hold records whether
   // the banner stood hidden as the hold began, so a show, a hide, and a
   // render that holds nothing are told apart.
   const holds = [];
-  const clientConfig = createClientConfig({
-    el: (id) => (els[id] ||= {
-      textContent: "", hidden: true, children: [],
-      ownerDocument: {
-        createElement: () => ({ className: "", textContent: "", title: "" }),
-      },
-      replaceChildren(...nodes) {
-        this.children = nodes;
-        this.textContent = nodes.map((n) => n.textContent).join("");
-      },
-    }),
-    holdingReader: (mutate) => {
-      holds.push(els["summarizer-health-banner"].hidden);
-      mutate();
+  const el = (id) => (els[id] ||= {
+    textContent: "", hidden: true, children: [], listeners: {},
+    addEventListener(kind, fn) { this.listeners[kind] = fn; },
+    ownerDocument: {
+      createElement: () => ({ className: "", textContent: "", title: "" }),
     },
+    replaceChildren(...nodes) {
+      this.children = nodes;
+      this.textContent = nodes.map((n) => n.textContent).join("");
+    },
+  });
+  const holdingReader = (mutate) => {
+    holds.push(els["summarizer-health-banner"].hidden);
+    mutate();
+  };
+  // `#2720`: the banner's owner, with its dismissal kept in a local cell.
+  let dismissed = null;
+  const healthBanner = createHealthBanner({
+    el,
+    holdingReader,
+    dismissed: () => dismissed,
+    storeDismissal: (identity) => { dismissed = identity; },
+    clearDismissal: () => { dismissed = null; },
+  });
+  const clientConfig = createClientConfig({
+    el,
+    holdingReader,
+    healthBanner,
   });
   clientConfig.applySummarizerWarning("summaries degraded for message: primary failed: boom");
   assert.deepEqual(holds, [true], "showing the banner took no reader hold");
@@ -572,6 +585,40 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
   // `#2831`: every show, hide, and visible-to-visible resize above ran inside
   // the hold (hidden at entry only for the two shows); nothing else held.
   assert.deepEqual(holds, [true, false, true, false, false, false, false]);
+  // `#2720`: the × dismisses the standing summaries failure (its class and kind
+  // kept, not its words); the marker stands in its place and brings it back.
+  // The posting line is not dismissible: with both standings up, dismissing
+  // the summaries failure leaves the posting line standing and no marker.
+  clientConfig.applySummarizerWarning("summaries degraded for message: primary failed: boom");
+  clientConfig.applyPostingIdentity({ username: "fixture-bot", standing: "other" });
+  assert.equal(els["summarizer-health-dismiss"].hidden, false, "no × on a standing summaries failure");
+  els["summarizer-health-dismiss"].listeners.click();
+  assert.notEqual(dismissed, null, "the × kept no dismissal");
+  assert.equal(els["summarizer-health-banner"].hidden, false, "dismissing summaries hid the posting line too");
+  assert.deepEqual(
+    els["summarizer-health-detail"].children.map((c) => c.textContent),
+    ["Posting as fixture-bot, not you"],
+    "the dismissed summaries line still stands",
+  );
+  assert.equal(els["summarizer-health-marker"].hidden, true, "the marker stood beside a standing banner");
+  assert.equal(els["summarizer-health-dismiss"].hidden, true, "the × stood with no summaries line to dismiss");
+  // The same failure again does not re-open it; a healthy refresh clears the
+  // dismissal, so the failure recurring after recovery shows once more.
+  clientConfig.applySummarizerWarning("summaries degraded for message: primary failed: boom");
+  assert.equal(els["summarizer-health-detail"].children.length, 1, "the same failure re-opened the banner");
+  clientConfig.applySummarizerWarning("");
+  assert.equal(dismissed, null, "a healthy refresh kept the dismissal");
+  clientConfig.applySummarizerWarning("summaries degraded for message: primary failed: boom");
+  assert.equal(els["summarizer-health-detail"].children.length, 2, "a recovered-then-recurred failure stayed down");
+  // With no posting line, the marker stands in the banner's slot and re-opens it.
+  clientConfig.applyPostingIdentity({ username: "fixture-owner", standing: "owner" });
+  els["summarizer-health-dismiss"].listeners.click();
+  assert.equal(els["summarizer-health-banner"].hidden, true, "the banner stood after its ×");
+  assert.equal(els["summarizer-health-marker"].hidden, false, "no marker stood for the dismissed failure");
+  els["summarizer-health-marker"].listeners.click();
+  assert.equal(dismissed, null, "the marker kept the dismissal it re-opened");
+  assert.equal(els["summarizer-health-banner"].hidden, false, "the marker did not bring the banner back");
+  assert.equal(els["summarizer-health-marker"].hidden, true, "the marker stood beside its banner");
 });
 
 test("`#2856 visible-vibe-talk-versions`: the Server line names the version client-config said, and nothing when it said none", () => {

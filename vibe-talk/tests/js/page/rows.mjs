@@ -6032,12 +6032,90 @@ test("`#2831 vibe-talk-summarizer-health-banner-jump`: THE SUMMARIZER HEALTH BAN
     `at the top the first row should move with the window (${held.topRowShift}px against ${held.topFrameShift}px)`);
 
   const unheld = await run(await brokenModule([{
-    file: "src/view/settings/clientconfig.ts",
-    find: "deps.holdingReader(render);",
-    replace: "render();",
+    file: "src/view/settings/healthbanner.ts",
+    find: "else deps.holdingReader(draw);",
+    replace: "else draw();",
   }]));
   assert.ok(unheld.midShow > 10, `the negative control did not move the reader (${unheld.midShow}px), so the checks above prove nothing`);
   assert.ok(unheld.midHide > 10, `the negative control did not move the reader as the banner hid (${unheld.midHide}px)`);
   assert.ok(unheld.midGrow > 10, `the negative control did not move the reader as the banner grew (${unheld.midGrow}px)`);
   assert.ok(unheld.footShow > 10, `the negative control did not move the newest row (${unheld.footShow}px)`);
+});
+
+test("#2720: dismissing the summaries banner holds for the same failure and yields to a new one", async () => {
+  // `#2720 vibe-talk-summaries-banner-dismiss`: the x dismisses one failure (its class and kind);
+  // the same failure — counts moved or not — stays dismissed behind the marker, a new failure
+  // shows, and one full healthy refresh clears the dismissal so a recurrence shows again.
+  const KEY = "vibe-talk.voice.summarizer-banner-dismissed";
+  const degraded = "summaries degraded for message: small-elk-internal failed: gateway refused";
+  const page = newPage();
+  page.summarizerWarning = degraded;
+  await signIn(page);
+  await showDiscord(page, [message({ id: "7000000000000000002", content: longMessage("deploy") })]);
+  const banner = page.el("summarizer-health-banner");
+  const marker = page.el("summarizer-health-marker");
+  assert.equal(banner.hidden, false, "the banner did not show for a degraded summariser");
+  assert.equal(marker.hidden, true, "the marker showed beside an un-dismissed banner");
+  await page.el("summarizer-health-dismiss").click();
+  await page.settle();
+  assert.equal(banner.hidden, true, "the x did not hide the banner");
+  assert.equal(marker.hidden, false, "dismissing left no marker to bring the warning back");
+  assert.equal(page.storage.get(KEY), "degraded:message", "the dismissal was not kept under its key");
+  // The same failure at the next refresh: a flap inside one outage never shows again.
+  await signIn(page);
+  await page.settle();
+  assert.equal(banner.hidden, true, "the same failure re-opened the banner");
+  assert.equal(marker.hidden, false, "the marker went away while its failure stood");
+  // The marker is the one tap back to the warning; it clears the dismissal as it re-opens.
+  await marker.click();
+  await page.settle();
+  assert.equal(banner.hidden, false, "the marker did not re-open the banner");
+  assert.equal(page.storage.has(KEY), false, "re-opening from the marker kept the dismissal");
+  await page.el("summarizer-health-dismiss").click();
+  await page.settle();
+  // degraded -> fallback for the same kind is a NEW failure: it shows.
+  page.summarizerWarning =
+    "using muse-spark-1.4-internal for message: small-elk-internal failed: gateway refused";
+  await signIn(page);
+  await page.settle();
+  assert.equal(banner.hidden, false, "a fallback after degraded stayed dismissed");
+  await page.el("summarizer-health-dismiss").click();
+  await page.settle();
+  assert.equal(page.storage.get(KEY), "fallback:message");
+  // A different class shows too; dismissed, its volatile counts moving keep it dismissed.
+  page.summarizerWarning = "thread names delayed: 3 threads unnamed, naming paused on 1 channels";
+  await signIn(page);
+  await page.settle();
+  assert.equal(banner.hidden, false, "a starved thread-naming failure stayed dismissed");
+  await page.el("summarizer-health-dismiss").click();
+  await page.settle();
+  assert.equal(page.storage.get(KEY), "thread-names-starved");
+  page.summarizerWarning = "thread names delayed: 9 threads unnamed, naming paused on 5 channels";
+  await signIn(page);
+  await page.settle();
+  assert.equal(banner.hidden, true, "the same failure with new counts re-opened the banner");
+  // One full healthy refresh clears the dismissal; the same class recurring shows again.
+  page.summarizerWarning = undefined;
+  await signIn(page);
+  await page.settle();
+  assert.equal(banner.hidden, true, "a healthy server showed the banner");
+  assert.equal(marker.hidden, true, "a healthy server left the marker up");
+  assert.equal(page.storage.has(KEY), false, "a full healthy refresh did not clear the dismissal");
+  page.summarizerWarning = "thread names delayed: 3 threads unnamed, naming paused on 1 channels";
+  await signIn(page);
+  await page.settle();
+  assert.equal(banner.hidden, false, "the same class after a recovery stayed dismissed");
+});
+
+test("#2720: a dismissed summaries banner stays dismissed over a reload", async () => {
+  const first = newPage();
+  first.summarizerWarning = "summaries degraded for message: small-elk-internal failed: gateway refused";
+  await signIn(first);
+  await first.el("summarizer-health-dismiss").click();
+  await first.settle();
+  const page = newPage(first.storage);
+  page.summarizerWarning = first.summarizerWarning;
+  await signIn(page);
+  assert.equal(page.el("summarizer-health-banner").hidden, true, "a reload re-opened a dismissed banner");
+  assert.equal(page.el("summarizer-health-marker").hidden, false, "a reload lost the marker");
 });

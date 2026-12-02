@@ -4,6 +4,8 @@
 export { createCredentials } from "./credentials.ts";
 export type { Credentials } from "./credentials.ts";
 export { IDENTITY_KEY, SYNCED_SETTING_KEYS } from "./keys.ts";
+export { SUMMARIZER_BANNER_DISMISSED_KEY, healthBannerDecision, summarizerWarningIdentity } from "./healthbanner.ts";
+export type { HealthBannerDecision } from "./healthbanner.ts";
 export { SETTINGS_RECORD_KEY, captureSettingsAtLoad, createSettingsSync, mergedIdentities } from "./sync.ts";
 export type { AgreedSetting, SettingsAtLoad, SettingsSync, SettingsSyncDependencies } from "./sync.ts";
 export { DEVICE_SETTINGS, createDeviceSettings } from "./device.ts";

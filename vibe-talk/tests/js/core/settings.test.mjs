@@ -1035,3 +1035,61 @@ test("`#2577 settings-reload-loses-change`: the record is written with the archi
   assert.equal(recordWrites(), before + 1, "a frame did not write the record exactly once");
   assert.deepStrictEqual(page.timers, [], "the record set a timer");
 });
+
+test("`#2720 vibe-talk-summaries-banner-dismiss`: a summariser warning's identity is its class and kind, not its volatile words", () => {
+  const identity = SETTINGS.summarizerWarningIdentity;
+  assert.equal(identity("thread names delayed: Slack rate limit"), "rate-limit");
+  assert.equal(
+    identity("thread names delayed: 3 threads unnamed, naming paused on 1 channels"),
+    "thread-names-starved",
+  );
+  assert.equal(
+    identity("thread names delayed: 9 threads unnamed, naming paused on 5 channels"),
+    "thread-names-starved",
+    "changed counts changed the identity, so the same failure would re-open a dismissed banner",
+  );
+  assert.equal(
+    identity("using muse-spark-1.4-internal for message: small-elk-internal failed: gateway refused"),
+    "fallback:message",
+  );
+  assert.equal(
+    identity("summaries degraded for message: small-elk-internal failed: gateway refused"),
+    "degraded:message",
+  );
+  assert.equal(identity("summaries degraded for thread_name: a failed: b"), "degraded:thread_name");
+  assert.notEqual(
+    identity("summaries degraded for message: x failed: y"),
+    identity("using z for message: x failed: y"),
+    "degraded and fallback for one kind share an identity, so a new failure would stay dismissed",
+  );
+  assert.equal(identity("some new words entirely"), "other:some new words entirely");
+});
+
+test("`#2720 vibe-talk-summaries-banner-dismiss`: the banner decision shows, holds, re-shows and clears", () => {
+  const decide = SETTINGS.healthBannerDecision;
+  const degraded = "summaries degraded for message: small-elk-internal failed: gateway refused";
+  const dismissed = SETTINGS.summarizerWarningIdentity(degraded);
+  // Nothing dismissed: the banner shows, no marker, nothing to clear.
+  assert.deepStrictEqual(decide(degraded, null), { showBanner: true, showMarker: false, clearDismissal: false });
+  // The same failure: hidden, marker stands in, dismissal kept.
+  assert.deepStrictEqual(decide(degraded, dismissed), { showBanner: false, showMarker: true, clearDismissal: false });
+  // The same class with volatile words moved: still the same failure.
+  assert.deepStrictEqual(
+    decide("thread names delayed: 9 threads unnamed, naming paused on 5 channels", "thread-names-starved"),
+    { showBanner: false, showMarker: true, clearDismissal: false },
+  );
+  // A new failure: shows, and the stale dismissal is cleared.
+  assert.deepStrictEqual(
+    decide("using muse-spark-1.4-internal for message: small-elk-internal failed: gateway refused", dismissed),
+    { showBanner: true, showMarker: false, clearDismissal: true },
+  );
+  // One full healthy refresh: everything hides and the dismissal clears, so a recurrence shows.
+  assert.deepStrictEqual(decide("", dismissed), { showBanner: false, showMarker: false, clearDismissal: true });
+  assert.deepStrictEqual(decide("", null), { showBanner: false, showMarker: false, clearDismissal: false });
+  // The dismissal is one of the synced owner settings, so phone and desktop agree.
+  assert.equal(SETTINGS.SUMMARIZER_BANNER_DISMISSED_KEY, "vibe-talk.voice.summarizer-banner-dismissed");
+  assert.ok(
+    SETTINGS.SYNCED_SETTING_KEYS.includes(SETTINGS.SUMMARIZER_BANNER_DISMISSED_KEY),
+    "the dismissal key is not among the synced settings",
+  );
+});

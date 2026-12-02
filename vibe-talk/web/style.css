@@ -134,6 +134,28 @@ button.secondary {
   gap: 0.65rem;
 }
 
+/* `#1564` + `#2720 vibe-talk-summaries-banner-dismiss`: the x a full 48px target
+   (R9) at the banner's reading edge, over the slot `#2723` reserves below — the
+   banner is a column (chips, then Details pinned to its foot), so the x stands
+   clear of the chips rather than on their line. */
+#summarizer-health-dismiss {
+  position: absolute;
+  top: 0.5rem;
+  inset-inline-end: 0.5rem;
+  min-width: 3rem;
+  min-height: 3rem;
+}
+
+#summarizer-health-detail {
+  padding-inline-end: 3.5rem;
+}
+
+/* The dismissed marker: the banner's own slot, in flow, one full-height tap (R9). */
+#summarizer-health-marker {
+  min-height: 3rem;
+  margin: 0.5rem 0;
+}
+
 #error-wrap[hidden] {
   display: none;
 }

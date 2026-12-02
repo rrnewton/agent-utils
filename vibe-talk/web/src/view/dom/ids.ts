@@ -807,6 +807,8 @@ export interface ElementById {
   "summarizer-health-detail": HTMLSpanElement;
   "summarizer-health-full": HTMLDetailsElement;
   "summarizer-health-full-text": HTMLSpanElement;
+  "summarizer-health-dismiss": HTMLButtonElement;
+  "summarizer-health-marker": HTMLButtonElement;
   "summary-note": HTMLParagraphElement;
   "talk": HTMLButtonElement;
   "talk-label": HTMLSpanElement;

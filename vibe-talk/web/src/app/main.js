@@ -66,7 +66,7 @@ import {DISMISSED_SENDS_DAYS,
   sentReceiptRetires as receiptRetires,
   underDraft,
   unsentText,} from "../core/outbox/index.ts";
-import {DEFAULT_COLLAPSED_LINES, DEFAULT_DISCUSS_WIDTH, DEFAULT_TWO_COLUMN_SPLIT, DEVICE_SETTINGS, IDENTITY_KEY, MAX_COLLAPSED_LINES, MIN_COLLAPSED_LINES, captureSettingsAtLoad, clampDiscussWidth, clampTwoColumnSplit, createCardMaxLines, createCollapsedLines, createEnterSends, createInAppLinks, createKeptSwitch, createMarkReadFirstPercent, createMarkReadLongWords, createQuoteReadPercent, createSettingsSync, loadingProfile, residencyBudget} from "../core/settings/index.ts";
+import {DEFAULT_COLLAPSED_LINES, DEFAULT_DISCUSS_WIDTH, DEFAULT_TWO_COLUMN_SPLIT, DEVICE_SETTINGS, IDENTITY_KEY, MAX_COLLAPSED_LINES, MIN_COLLAPSED_LINES, SUMMARIZER_BANNER_DISMISSED_KEY, captureSettingsAtLoad, clampDiscussWidth, clampTwoColumnSplit, createCardMaxLines, createCollapsedLines, createEnterSends, createInAppLinks, createKeptSwitch, createMarkReadFirstPercent, createMarkReadLongWords, createQuoteReadPercent, createSettingsSync, loadingProfile, residencyBudget} from "../core/settings/index.ts";
 import {childByClass,
   createGeometry,
   createOncePerFrame,
@@ -119,6 +119,7 @@ import {CANNED_PROMPTS,
   mountCannedPrompts,
   mountChannelBoxListeners,
   createClientConfig,
+  createHealthBanner,
   createSettingsSyncGlue,
   createStoredScreen,
   createSignIn,
@@ -9207,6 +9208,37 @@ const voiceProvider = createVoiceProvider();
  * web/src/view/settings/clientconfig.ts (`createClientConfig`, `#624 voice-page-modularity`).
  * The page destructures its act under its old name.
  */
+/**
+ * The summaries health banner (`#1564`; dismissal `#2720 vibe-talk-summaries-banner-dismiss`):
+ * one owner in web/src/view/settings/healthbanner.ts. Its dismissal is the replica's value
+ * under the one synced key, read and written as every synced setting is.
+ */
+const healthBanner = createHealthBanner({
+  el: (id) => el(id),
+  holdingReader: (mutate) => holdingReader(mutate),
+  dismissed: () => {
+    try {
+      return deviceStorage().getItem(SUMMARIZER_BANNER_DISMISSED_KEY);
+    } catch (_error) {
+      return null;
+    }
+  },
+  storeDismissal: (identity) => {
+    try {
+      deviceStorage().setItem(SUMMARIZER_BANNER_DISMISSED_KEY, identity);
+    } catch (_error) {
+      // Storage refused: the banner simply comes back at the next refresh.
+    }
+  },
+  clearDismissal: () => {
+    try {
+      deviceStorage().removeItem(SUMMARIZER_BANNER_DISMISSED_KEY);
+    } catch (_error) {
+      // Storage refused: nothing was kept that could be forgotten.
+    }
+  },
+});
+
 const { apply: applyClientConfig, applySummarizerWarning } = createClientConfig({
   el: (id) => el(id),
   holdingReader: (mutate) => holdingReader(mutate),
@@ -9222,6 +9254,7 @@ const { apply: applyClientConfig, applySummarizerWarning } = createClientConfig(
   fillChannelSelect: (id) => fillChannelSelect(id),
   restoreChannelComposer: () => restoreChannelComposer(),
   summaryRows,
+  healthBanner,
   setSummaryMode: (on) => setSummaryMode(on),
   storedSummarizeCollapsed: () => storedSummarizeCollapsed(),
   renderScrollTools: () => renderScrollTools(),
@@ -9448,6 +9481,7 @@ const settingsSyncGlue = createSettingsSyncGlue({
       get THREADS_UNPACK_LAST_K_KEY() { return THREADS_UNPACK_LAST_K_KEY; },
       get THREAD_CARD_STATES_KEY() { return THREAD_CARD_STATES_KEY; },
       get DOC_STATES_KEY() { return DOC_STATES_KEY; },
+      get SUMMARIZER_BANNER_DISMISSED_KEY() { return SUMMARIZER_BANNER_DISMISSED_KEY; },
       get THREADS_MAIN_KEY() { return THREADS_MAIN_KEY; },
       get THREAD_ORDER_KEY() { return THREAD_ORDER_KEY; },
       get THREAD_CARD_FOLD_KEY() { return THREAD_CARD_FOLD_KEY; },
@@ -9545,6 +9579,9 @@ const settingsSyncGlue = createSettingsSyncGlue({
     },
     docStates: () => {
       documentsView.reloadDocStates();
+    },
+    healthBanner: () => {
+      healthBanner.refresh();
     },
     threadsMain: () => {
       setMainRowsShown(mainRowsChoice.stored());

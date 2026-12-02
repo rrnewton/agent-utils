@@ -64,6 +64,8 @@ export type { ChannelBoxListeners, ChannelBoxListenersDependencies } from "./cha
 export { mountSaveTokenButton } from "./savetoken.ts";
 export type { SaveTokenButton, SaveTokenButtonDependencies } from "./savetoken.ts";
 export { createClientConfig } from "./clientconfig.ts";
+export { createHealthBanner } from "./healthbanner.ts";
+export type { HealthBanner, HealthBannerDependencies, HealthBannerPosting } from "./healthbanner.ts";
 export type { ClientConfig, ClientConfigDependencies, ClientConfigLike, ReadAloudConfigTarget } from "./clientconfig.ts";
 export { SAVE_LABEL, createSignIn } from "./signin.ts";
 export type { SignIn, SignInDependencies } from "./signin.ts";

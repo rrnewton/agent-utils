@@ -110,6 +110,8 @@ export interface ClientConfigDependencies {
   summaryRows: {
     setDisabledByServer(text: string): void; disabledByServer(): string; mode(): boolean;
   };
+  /** `#1564` + `#2720 vibe-talk-summaries-banner-dismiss`: the summaries health banner. */
+  healthBanner: { render(warning: string, posting?: { short: string; detail: string } | null): void };
   setSummaryMode(on: boolean): void;
   storedSummarizeCollapsed(): boolean;
   renderScrollTools(): void;
@@ -152,64 +154,13 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
   let summariesWarning = "";
   let postingShort = "";
   let postingDetail = "";
-  // `#2831 vibe-talk-summarizer-health-banner-jump`: what the banner last
-  // rendered, so a standing re-applied unchanged writes nothing and takes no
-  // hold. The banner stands in flow above the list, so every render that
-  // shows, hides, or resizes it runs with the reader held (`holdingReader`),
-  // as the error panel's does; a render that leaves a hidden banner hidden
-  // moves nothing on screen and holds nothing, since holding would snap a
-  // reader inside the bottom slack onto the newest line. A visible-to-visible
-  // render that changes no height (the banner's fixed slot absorbs a second
-  // chip) can then only re-pin such a reader to the foot, which is harmless
-  // at rest-slack size and keeps any real resize held.
-  let renderedSignature = "";
+  // The banner's owner composes and draws (`#2720` dismissal, `#2723` posting
+  // line, `#2831` held renders): this applier only keeps the two standings.
   function renderHealthBanner(): void {
-    const shortLines: string[] = [];
-    const fullLines: string[] = [];
-    if (summariesWarning) {
-      // A decided block is named as one; a degraded-but-serving standing
-      // keeps the incomplete wording.
-      shortLines.push(
-        summariesWarning.startsWith("summaries blocked:")
-          ? "Summaries blocked"
-          : "Summaries may be incomplete",
-      );
-      fullLines.push(summariesWarning);
-    }
-    if (postingShort) {
-      shortLines.push(postingShort);
-      fullLines.push(postingDetail);
-    }
-    const signature = `${shortLines.join("\n")}\n\0\n${fullLines.join("\n")}`;
-    if (signature === renderedSignature) return;
-    renderedSignature = signature;
-    const banner = deps.el("summarizer-health-banner");
-    const render = (): void => {
-      const showing = shortLines.length > 0;
-      // Hide before clearing: the banner leaves at the height it stands at,
-      // rather than shrinking in place first and leaving second.
-      if (!showing) banner.hidden = true;
-      const detail = deps.el("summarizer-health-detail");
-      const doc = detail.ownerDocument;
-      if (doc && typeof detail.replaceChildren === "function") {
-        detail.replaceChildren(
-          ...shortLines.map((line) => {
-            const chip = doc.createElement("span");
-            chip.className = "health-line";
-            chip.textContent = line;
-            chip.title = line;
-            return chip;
-          }),
-        );
-      } else {
-        detail.textContent = shortLines.join("\n");
-      }
-      deps.el("summarizer-health-full-text").textContent = fullLines.join("\n");
-      deps.el("summarizer-health-full").hidden = fullLines.length === 0;
-      if (showing) banner.hidden = false;
-    };
-    if (banner.hidden && shortLines.length === 0) render();
-    else deps.holdingReader(render);
+    deps.healthBanner.render(
+      summariesWarning,
+      postingShort ? { short: postingShort, detail: postingDetail } : null,
+    );
   }
 
   function applySummarizerWarning(warning: string): void {
@@ -358,7 +309,9 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     deps.channelDirectory.setCapability("repliesInThread", config.replies_in_thread === true);
     deps.summaryRows.setDisabledByServer(
       typeof config.summaries_unavailable === "string" ? config.summaries_unavailable.trim() : "");
-    // `#1564`: one persistent health banner naming the model in use; only the server clears it.
+    // `#1564` + `#2720 vibe-talk-summaries-banner-dismiss`: one health banner naming the
+    // model in use. Only the server clears the failure; the owner may dismiss the one
+    // standing failure (its class and kind) until a new one arrives or it recovers.
     applySummarizerWarning(
       typeof config.summarizer_warning === "string" ? config.summarizer_warning : "");
     applyPostingIdentity(config.posting_identity ?? null);
