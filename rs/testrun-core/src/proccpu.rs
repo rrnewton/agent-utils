@@ -1228,6 +1228,39 @@ mod tests {
         );
     }
 
+    /// The record the kernel prints for a task reaped while its stat is read
+    /// (`do_task_stat`, fs/proc/array.c): `get_pid_task` still found the task, but
+    /// `lock_task_sighand` then failed, `__exit_signal` (kernel/exit.c) having cleared its
+    /// signal handlers after unhashing it, so ppid, pgrp and session keep their defaults:
+    /// 0, -1 and -1. Fifteen fields after the name, then thirty-five more.
+    fn released_stat() -> String {
+        format!("4242 (sleep) X 0 -1 -1 0 -1 4194560 0 0 0 0 5 3 0 0{}\n", " 0".repeat(35))
+    }
+
+    /// `#2737`: a task reaped while a scan reads its stat is a task that has gone, as when
+    /// the stat no longer opens or reads (ENOENT, ESRCH), not a malformed record. Read as
+    /// malformed, one such task anywhere on a busy host failed the whole snapshot
+    /// ("malformed stat"). Only that exact form is: a negative group under a living parent
+    /// stays malformed.
+    #[test]
+    fn a_stat_printed_while_its_task_is_reaped_is_released_not_malformed() {
+        assert_eq!(
+            stat(&released_stat()).unwrap_err(),
+            unavailable("task released while its stat was read")
+        );
+        let living_parent = released_stat().replacen(" X 0 -1 -1 ", " S 1 -1 -1 ", 1);
+        assert_ne!(
+            stat(&living_parent).unwrap_err(),
+            unavailable("task released while its stat was read")
+        );
+        let normal = released_stat().replacen(" X 0 -1 -1 ", " S 1 4242 4242 ", 1);
+        let parsed = stat(&normal).unwrap();
+        assert_eq!(
+            (parsed.pid, parsed.group, parsed.session, parsed.ticks),
+            (4242, 4242, 4242, 8)
+        );
+    }
+
     #[test]
     fn stat_fdinfo_and_synthetic_root_refusals() {
         for text in ["Pid: -1\nPid: 100\n", "Pid: 0", "Pid: nope", ""] {
