@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-census-test-live-cpu-seam: the census binding-deadline tests freeze the census clocks but not the live child CPU read, so a 0.3 s CPU limit applies for real'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -9,7 +9,8 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-03T13:27:00-05:00
-updated_at: 2026-12-03T16:42:00-05:00
+updated_at: 2026-12-03T17:44:00-05:00
+closed_at: 2026-12-03T17:44:00-05:00
 ---
 
 # Description
@@ -45,3 +46,7 @@ Filed 2026-12-03 by cl-flaketriage for coordb; the number is from coordb. Found 
 Evidence before the gate, 2026-12-03 (a scratch runner and plugin, never committed; every run in a no-new-privileges wrapper). Forced reading: a pytest plugin made `cli._live_pid_cpu_seconds` return 0.31 s while the second turn's finalize worker ran, in `test_costly_binding_peer_does_not_prevent_cheap_subject_next_turn` alone. The current file failed line 327 with `assert 'partial' == 'complete'`, and the 0.31 s reading was consulted once. The fixed file passed: the second turn's finalize worker polled the gated seam twice, and both polls were held at 0.0 because the clock still stood still, so the 0.31 s reading was never consulted. Same result on two runs of each.
 
 CPU quota: each round of the whole file ran in its own user scope with a CPU quota. The current file passed 5 of 5 rounds at 20% and 3 of 3 at 5%, so a quota does not reproduce this failure: it throttles wall time but adds no CPU time, and the census budget here is CPU time. The fixed file passed 10 of 10 rounds at 20% and 3 of 3 at 5%. Each round ran the file's 12 default tests; `test_persisted_root_validation_does_not_start_after_deadline` stays load-quarantined by default (#2065) and was deselected, as in gates. load1 per round, start/end: fixed at 20%: 149/148, 148/147, 147/150, 150/148, 148/145, 145/142, 142/141, 141/149, 149/147, 147/153; fixed at 5%: 153/167, 167/157, 157/150; current at 20%: 168/163, 163/176, 176/170, 170/166, 166/162; current at 5%: 150/158, 158/154, 154/149. The host stayed between 141 and 176 on 316 hardware threads, so these rounds were busy but not hot (load1 237 or more); the forced reading is the deterministic evidence. The code commit changes `py/wrkslots/tests/test_census_binding_deadline.py` only (+17 -3). mypy with the repository's strict flags: no issues in the file.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] 2026-12-03: landed on main as ced1bf3e6 (the test change) and 2435af30e (these Notes). They replay the gated tree of 41a42682d, and the change's files are identical to it. That tree passed its gate: 75 steps, none failed, incomplete or known-red; `python.wrkslots.shard-15` passed in it (158 passed, 10 skipped). `_StartGatedClock` and the twelve-roots test's fake clock now cover `cli._live_pid_cpu_seconds`, so no live child CPU spends a census allowance before the clock runs. Every assertion is unchanged. The product's live child CPU check (#2219) is untouched; a test that it IS counted is a follow-up.
