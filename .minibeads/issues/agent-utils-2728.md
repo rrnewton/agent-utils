@@ -34,4 +34,6 @@ Resolution plan, in landing order:
 
 # Notes
 
+Test-claim record for the first rebased tip (277cd0be2, kept under a local ref): the reported "refusal+ttl 49 passed" ran exactly `python3 -m pytest py/wrkslots/tests/test_public_remote_refusal.py py/wrkslots/tests/test_ttl_rescue.py -q` on that tree and passed for that selection, but the selection never included test_ttl_teardown.py or test_privexec.py, whose areas that tree's conflict resolution had rolled back. The passes were real for what they selected and proved nothing about the rolled-back areas; the redo runs all three suites in full.
+
 Number pre-assigned by the coordinator. The scan and mirror evidence lives outside this tree because it necessarily names what this change keeps private; the coordinator holds the paths. Related: the salvage allowlist behaviour (`salvage_push_remotes`) and the TTL rescue executor, both covered above.
