@@ -5590,3 +5590,76 @@ fn watch_answers_a_lane_at_the_hooks_dialog_and_never_reads_a_hooks_directory_as
         assert_eq!(fixture.client.hooks_answers.lock().unwrap().len(), 1);
     }
 }
+
+#[test]
+fn restore_revives_with_arguments_set_after_launch() {
+    // #2558: arguments changed with `agentctl set` after launch are what
+    // restore's revive runs after a reboot.
+    let fixture = Fixture::new();
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .arg(&fixture.root)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(fixture.root.join(".gitignore"), ".agentctl/\n").unwrap();
+    let directory = fixture.root.join(".agentctl");
+    agent::create_private_directory(&directory, "test launch profiles", false, false).unwrap();
+    agent::atomic_json(
+        &directory.join("profiles.json"),
+        &json!({
+            "schema": "agentctl-profiles/v1",
+            "profiles": {"p": {
+                "harness": "claude",
+                "mode": "interactive",
+                "argv": ["--dangerously-skip-permissions"],
+            }},
+        }),
+    )
+    .unwrap();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "lane",
+            &fixture.root,
+            StartOptions {
+                harness: "claude".to_owned(),
+                profile: Some("p".to_owned()),
+                harness_args: vec!["--dangerously-skip-permissions".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let record = fixture.manager().load("lane").unwrap();
+    fixture
+        .manager()
+        .set_launch_args(
+            "lane",
+            &crate::subagents::LaunchArgsChange::Add("--strict-mcp-config".to_owned()),
+        )
+        .unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(record.pane_id.clone().unwrap());
+    fixture.client.started.store(false, Ordering::Relaxed);
+    let host = ScriptedHost::new();
+    let config = config(&fixture, None);
+    let registry = fixture.root.join("registry");
+    let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    assert_eq!(report["agents"][0]["action"], "revived", "{report}");
+    let revived = fixture.manager().load("lane").unwrap();
+    assert!(
+        revived
+            .arguments
+            .contains(&"--strict-mcp-config".to_owned()),
+        "{:?}",
+        revived.arguments
+    );
+}

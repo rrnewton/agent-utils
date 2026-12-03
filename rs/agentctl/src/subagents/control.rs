@@ -2680,6 +2680,466 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }))
     }
 
+    /// Pull the harness's effort form out of a set vector (#2558 policy):
+    /// effort is structured, so an allowed effort change updates the
+    /// record's reasoning_effort and leaves the base clean. Returns the
+    /// level found, if any.
+    fn extract_effort(harness: &str, next: &mut Vec<String>) -> Result<Option<String>> {
+        let mut level = None;
+        let mut out = Vec::with_capacity(next.len());
+        let mut items = next.iter().peekable();
+        while let Some(item) = items.next() {
+            let found = match harness {
+                "claude" => item
+                    .strip_prefix("--effort=")
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        (item == "--effort")
+                            .then(|| items.next().cloned())
+                            .flatten()
+                    }),
+                "muse" => item
+                    .strip_prefix("--reasoning-effort=")
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        (item == "--reasoning-effort")
+                            .then(|| items.next().cloned())
+                            .flatten()
+                    }),
+                "codex" => item
+                    .strip_prefix("--config=")
+                    .and_then(|value| value.strip_prefix("model_reasoning_effort="))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        ((item == "-c" || item == "--config")
+                            && items
+                                .peek()
+                                .is_some_and(|value| value.starts_with("model_reasoning_effort=")))
+                        .then(|| {
+                            items.next().and_then(|value| {
+                                value
+                                    .strip_prefix("model_reasoning_effort=")
+                                    .map(str::to_owned)
+                            })
+                        })
+                        .flatten()
+                    }),
+                _ => None,
+            };
+            // A codex -c with another key is not effort: keep both tokens.
+            if found.is_none() && harness == "codex" && (item == "-c" || item == "--config") {
+                out.push(item.clone());
+                if let Some(value) = items.next() {
+                    out.push(value.clone());
+                }
+                continue;
+            }
+            match found {
+                Some(value) => level = Some(value),
+                None => out.push(item.clone()),
+            }
+        }
+        if let Some(value) = &level {
+            crate::profiles::validate_effort(harness, value)?;
+        }
+        *next = out;
+        Ok(level)
+    }
+
+    /// Compose a launch vector the way start does (#2558 round 4):
+    /// structured effort, then the base, then harness_arguments with the
+    /// harness's own prefixes (Codex --no-alt-screen, -c
+    /// allow_login_shell=false under a non-login launch environment).
+    fn composed_launch(&self, record: &AgentRecord, base: &[String]) -> Result<Vec<String>> {
+        let effort = record.reasoning_effort.clone().or_else(|| {
+            self.profile_for_record(record)
+                .and_then(|profile| profile.reasoning_effort.clone())
+        });
+        let mut extra = crate::profiles::reasoning_arguments(&record.harness, effort.as_deref())?;
+        extra.extend(base.iter().cloned());
+        if record.harness == "codex"
+            && self
+                .project_launch_env()?
+                .as_ref()
+                .is_some_and(crate::profiles::LaunchEnv::codex_needs_non_login_shell)
+            && !extra.iter().any(|item| item.contains("allow_login_shell"))
+        {
+            extra.extend(["-c".to_owned(), "allow_login_shell=false".to_owned()]);
+        }
+        super::harness_arguments(
+            &record.harness,
+            record.declared_model().as_deref(),
+            None,
+            &extra,
+        )
+    }
+
+    /// Change a registered agent's launch arguments (#2558): see
+    /// [`LaunchArgsChange`]. Takes effect at the next launch or restart.
+    pub fn set_launch_args(&self, agent_name: &str, change: &LaunchArgsChange) -> Result<Value> {
+        let _lock = self.lock(agent_name)?;
+        // An interrupted revive finishes from its journal, which would
+        // overwrite this change: refuse by name, as refresh-profile does.
+        if super::revive::journals(&self.registry)?
+            .iter()
+            .any(|journal| journal.name == agent_name)
+        {
+            return Err(fail(format!(
+                "agent '{agent_name}' has an interrupted revive; run `agentctl revive {agent_name}` to finish it before changing its launch arguments"
+            )));
+        }
+        let mut record = self.load(agent_name)?;
+        if record.lifecycle == "starting" {
+            return Err(fail(format!(
+                "agent {agent_name:?} is starting (lifecycle 'starting'); wait for its launch to finish, or stop it if the launch is wedged, before changing its launch arguments"
+            )));
+        }
+        // Narrowed scope (#2558 round 4): only profiled interactive
+        // records with a launch spec, and headless records, can prove
+        // their next launch end to end. Everything else refuses by name.
+        if record.nested.is_some() {
+            return Err(fail(format!(
+                "agent {agent_name:?} is stored in the nested record form; migrate or recreate the lane with a profile to change its launch arguments"
+            )));
+        }
+        if !record.is_headless() && record.profile.is_none() {
+            return Err(fail(format!(
+                "agent {agent_name:?} was not started from a launch profile; recreate the lane with a profile (agentctl start {agent_name} --profile <name>) to change its launch arguments"
+            )));
+        }
+        if !record.is_headless() && record.profile.is_some() && record.launch_spec.is_none() {
+            return Err(fail(format!(
+                "agent {agent_name:?} was started from a launch profile but has no launch spec; stop it and start it again so a spec is recorded, then change its launch arguments"
+            )));
+        }
+        if let LaunchArgsChange::Clear = change {
+            // Back to the base: drop the override and rebuild the record
+            // vector and the spec tail from the profile's current argv
+            // (or the recorded user arguments), composed as a launch does.
+            let had_override = record.args_override.is_some();
+            let previous = record.args_override.clone().unwrap_or_default();
+            record.args_override = None;
+            let base = match record.profile.clone() {
+                Some(profile_name) => {
+                    let root = crate::profiles::configuration_root(
+                        Path::new(&record.cwd),
+                        &self.registry,
+                        false,
+                    )?;
+                    let (_, profiles) = crate::profiles::load_profiles(&root, true)?;
+                    profiles
+                        .get(&profile_name)
+                        .map(|profile| profile.argv.clone())
+                        .or_else(|| record.user_args.clone())
+                }
+                None => record.user_args.clone(),
+            };
+            if base.is_none() && had_override {
+                return Err(fail(format!(
+                    "agent {agent_name:?} has no recorded user arguments or launch profile to clear back to; restart the lane so they are recorded"
+                )));
+            }
+            // Effort reverts only to what the cleared change itself
+            // recorded (MUST round 10): a level set by set-effort is
+            // not the profile's business, and effort is never cleared
+            // to nothing by a profile that lost its level.
+            let effort_before_clear = record.reasoning_effort.clone();
+            let last_change = record.args_change.clone();
+            let from_set = last_change
+                .as_ref()
+                .is_some_and(|change| change.get("cleared") != Some(&json!(true)));
+            let recorded_new = last_change
+                .as_ref()
+                .and_then(|change| change.get("reasoning_effort"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if had_override && from_set && recorded_new == record.reasoning_effort {
+                if let Some(value) = last_change
+                    .as_ref()
+                    .and_then(|change| change.get("previous_reasoning_effort"))
+                {
+                    record.reasoning_effort = value.as_str().map(str::to_owned);
+                }
+            }
+            record.args_change = Some(json!({
+                "by": std::env::var("AGENTCTL_AGENT").unwrap_or_else(|_| "cli".to_owned()),
+                "at": SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
+                "previous": previous.clone(),
+                "arguments": record.arguments.clone(),
+                "cleared": had_override,
+                "previous_reasoning_effort": effort_before_clear,
+                "reasoning_effort": record.reasoning_effort,
+            }));
+            if let Some(base) = base {
+                if let Some(change) = record.args_change.as_mut().and_then(|v| v.as_object_mut()) {
+                    change.insert("arguments".to_owned(), json!(base));
+                }
+                let composed = self.composed_launch(&record, &base)?;
+                let composed =
+                    self.render_relaunch_arguments(&record, composed, !record.is_headless())?;
+                record.arguments = composed.clone();
+                rewrite_spec_tail(&mut record, &composed);
+                // (The spec stamp below protects interactive records; headless
+                // records have no spec, so an older reader can drop this
+                // override on save. The CLI help names the rollout rule.)
+                if let Some(spec) = record
+                    .launch_spec
+                    .as_mut()
+                    .and_then(|spec| spec.as_object_mut())
+                {
+                    spec.insert(
+                        "schema".to_owned(),
+                        Value::String(super::launch_spec::SCHEMA.to_owned()),
+                    );
+                }
+            }
+            self.save(&record)?;
+            return Ok(super::launch_spec::redact_document(&json!({
+                "name": record.name,
+                "arguments": record.arguments,
+                "previous": previous,
+                "cleared": had_override,
+            })));
+        }
+        // The base the change edits (#2558 redesign): the existing
+        // override, else the profile's argv, else the arguments the
+        // caller originally passed to start. Never the rendered launch
+        // vector (selector, structured model/effort and rendered MCP
+        // arguments are re-derived at every relaunch).
+        let profile_argv: Option<Vec<String>> = match record.profile.as_deref() {
+            Some(profile_name) => {
+                let root = crate::profiles::configuration_root(
+                    Path::new(&record.cwd),
+                    &self.registry,
+                    false,
+                )?;
+                let (_, profiles) = crate::profiles::load_profiles(&root, true)?;
+                Some(
+                    profiles
+                        .get(profile_name)
+                        .ok_or_else(|| {
+                            fail(format!(
+                                "launch profile {profile_name:?} is no longer defined; restore it or use --args after clearing the profile"
+                            ))
+                        })?
+                        .argv
+                        .clone(),
+                )
+            }
+            None => None,
+        };
+        let base: Vec<String> = if record.is_headless() {
+            match (&record.args_override, &record.user_args) {
+                (Some(existing), _) => existing.clone(),
+                (None, Some(user)) => user.clone(),
+                (None, None) => match change {
+                    LaunchArgsChange::Replace(argv) => argv.clone(),
+                    _ => {
+                        return Err(fail(format!(
+                            "agent {agent_name:?} has no recorded user arguments; use --args to set them whole, or restart the lane so they are recorded"
+                        )))
+                    }
+                },
+            }
+        } else {
+            match (&record.args_override, &profile_argv, &record.user_args) {
+            (Some(existing), _, _) => existing.clone(),
+            (None, Some(argv), _) => argv.clone(),
+            (None, None, Some(user)) => user.clone(),
+            (None, None, None) => match change {
+                LaunchArgsChange::Replace(argv) => argv.clone(),
+                _ => {
+                    return Err(fail(format!(
+                        "agent {agent_name:?} has no recorded user arguments (it predates them); use --args to set its launch arguments whole"
+                    )))
+                }
+            },
+            }
+        };
+        // The allow-list comparison base: what the agent launches with
+        // today, never the requested vector (MUST1). A record with no
+        // override, profile argv or user arguments compares against its
+        // recorded launch vector with structured pieces removed.
+        let previous = match (&record.args_override, &profile_argv, &record.user_args) {
+            (Some(existing), _, _) => existing.clone(),
+            (None, Some(argv), _) => argv.clone(),
+            (None, None, Some(user)) => user.clone(),
+            (None, None, None) => {
+                let mut stripped = record.arguments.clone();
+                let _ = Self::extract_effort(&record.harness, &mut stripped);
+                stripped = remove_launch_arg(&stripped, "--model").unwrap_or(stripped);
+                stripped
+            }
+        };
+        let next = match change {
+            LaunchArgsChange::Replace(argv) => argv.clone(),
+            LaunchArgsChange::Add(arg) => {
+                if arg.is_empty() {
+                    return Err(fail(
+                        "an added launch argument must not be empty".to_owned(),
+                    ));
+                }
+                let mut next = base.clone();
+                next.push(arg.clone());
+                next
+            }
+            LaunchArgsChange::Remove(flag) => remove_launch_arg(&base, flag)?,
+            LaunchArgsChange::Clear => unreachable!("clear returns above"),
+        };
+        if next.iter().any(|arg| arg.is_empty()) {
+            return Err(fail(
+                "launch arguments must not contain an empty argument".to_owned(),
+            ));
+        }
+        // No value-less value-taking flag may survive a removal.
+        for (index, item) in next.iter().enumerate() {
+            if VALUE_TAKING_FLAGS.contains(&item.as_str())
+                && !MULTI_VALUE_FLAGS.contains(&item.as_str())
+                && next
+                    .get(index + 1)
+                    .is_none_or(|value| value.starts_with('-'))
+            {
+                return Err(fail(format!(
+                    "launch argument {item:?} would be left without its value; rewrite the launch arguments with --args instead"
+                )));
+            }
+        }
+        // A no-MCP or lean profile must not gain an MCP config here
+        // (MUST3): Claude merges repeated --mcp-config at launch.
+        if let Some(profile) = self.profile_for_record(&record) {
+            let touches_mcp = |argv: &[String]| {
+                argv.iter().any(|item| {
+                    item == "--mcp-config"
+                        || item == "--strict-mcp-config"
+                        || item.starts_with("--mcp-config=")
+                })
+            };
+            if (profile.no_mcp_servers || profile.coordinator_lean.is_some())
+                && touches_mcp(&next)
+                && !touches_mcp(&previous)
+            {
+                return Err(fail(format!(
+                    "profile {profile_name:?} declares no_mcp_servers or coordinator_lean; its MCP configuration cannot be changed with set",
+                    profile_name = record.profile.as_deref().unwrap_or_default()
+                )));
+            }
+        }
+        // Allow-list (#2558 policy): only the strict-MCP pin and the
+        // harness's effort form may change here; everything else is the
+        // launch profile's business.
+        crate::profiles::check_set_allow_list(&record.harness, &previous, &next)?;
+        let mut next = next;
+        let previous_reasoning_effort = record.reasoning_effort.clone();
+        // An allowed effort change is structured: it moves into the
+        // record's reasoning_effort, never the base vector.
+        if let Some(level) = Self::extract_effort(&record.harness, &mut next)? {
+            record.reasoning_effort = Some(level);
+        }
+        // Refuse a vector the next relaunch would refuse (#1822 checks),
+        // with the effective effort (the record's, else the profile's).
+        let effective_effort = record.reasoning_effort.is_some()
+            || profile_argv.is_some() && record.profile.is_some() && {
+                let root = crate::profiles::configuration_root(
+                    Path::new(&record.cwd),
+                    &self.registry,
+                    false,
+                )?;
+                let (_, profiles) = crate::profiles::load_profiles(&root, true)?;
+                record
+                    .profile
+                    .as_deref()
+                    .and_then(|name| profiles.get(name))
+                    .is_some_and(|profile| profile.reasoning_effort.is_some())
+            };
+        crate::profiles::validate_structured_harness_argument_conflicts(
+            "set launch arguments",
+            &record.harness,
+            &next,
+            record.model.is_some(),
+            effective_effort,
+            true,
+        )?;
+        // Exactly start's validation (MUST1): the bypass rule for every
+        // record, and the headless adapter's argument check for headless.
+        crate::profiles::require_permission_bypass(
+            &format!("agent {agent_name:?} launch"),
+            &record.harness,
+            &next,
+        )?;
+        // The record vector and the spec tail are the composed next
+        // launch (structured effort/model applied), so spec/policy
+        // replays launch exactly this; the override keeps only the base.
+        let composed = self.composed_launch(&record, &next)?;
+        if record.is_headless() {
+            let adapter =
+                crate::headless::adapter::adapter_for(&record.harness).ok_or_else(|| {
+                    fail(format!(
+                        "no headless adapter for harness {:?}",
+                        record.harness
+                    ))
+                })?;
+            adapter.validate_arguments(&composed).map_err(fail)?;
+            if record.harness == "claude" {
+                crate::profiles::require_permission_bypass(
+                    &format!("agent {agent_name:?} launch"),
+                    &record.harness,
+                    &composed,
+                )?;
+            }
+        }
+        // Store the fully rendered vector, exactly as start stores it
+        // (MUST2): relaunch paths that replay record.arguments must
+        // not lose the MCP/lean/safety rendering.
+        let composed = self.render_relaunch_arguments(&record, composed, !record.is_headless())?;
+        record.arguments = composed.clone();
+        record.args_override = Some(next.clone());
+        // Who changed what (#2558 policy): caller, UTC time, old -> new.
+        // While an override exists, the change log keeps the effort
+        // from before the override's first change, so a later clear
+        // reverts the whole chain, not the last step.
+        let chain_previous_effort = if record.args_override.is_some() {
+            record
+                .args_change
+                .as_ref()
+                .and_then(|change| change.get("previous_reasoning_effort"))
+                .cloned()
+                .unwrap_or(previous_reasoning_effort.clone().into())
+        } else {
+            previous_reasoning_effort.clone().into()
+        };
+        record.args_change = Some(json!({
+            "by": std::env::var("AGENTCTL_AGENT").unwrap_or_else(|_| "cli".to_owned()),
+            "at": SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
+            "previous": previous,
+            "arguments": next,
+            "previous_reasoning_effort": chain_previous_effort,
+            "reasoning_effort": record.reasoning_effort,
+        }));
+        rewrite_spec_tail(&mut record, &composed);
+        // An override present: stamp the spec so older binaries refuse
+        // the record instead of silently launching the profile's args.
+        if let Some(spec) = record
+            .launch_spec
+            .as_mut()
+            .and_then(|spec| spec.as_object_mut())
+        {
+            spec.insert(
+                "schema".to_owned(),
+                Value::String(super::launch_spec::SCHEMA_SET.to_owned()),
+            );
+        }
+        self.save(&record)?;
+        Ok(super::launch_spec::redact_document(&json!({
+            "name": record.name,
+            "arguments": next,
+            "previous": previous,
+        })))
+    }
+
     /// The control tree: the designated coordinator at the root, every agent under its nearest
     /// `managed_by` that is registered here, and the rest under the root.
     pub fn tree(&self) -> Result<Value> {
@@ -3001,4 +3461,122 @@ mod tests {
             ["coord", "b-unmanaged", "lieutenant", "a-worker", "z-deep"]
         );
     }
+}
+
+/// The conversation selector (`--session-id`/`--resume` plus its value)
+/// a launch-spec tail carries, so a rewritten tail keeps the recorded
+/// conversation (#2558).
+fn spec_selector(spec: &Value) -> Vec<String> {
+    let Some(items) = spec["argv"].as_array() else {
+        return Vec::new();
+    };
+    let tail: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect();
+    for pair in tail.windows(2) {
+        if pair[0] == "--session-id" || pair[0] == "--resume" {
+            return pair.to_vec();
+        }
+    }
+    Vec::new()
+}
+
+/// Rewrite a launch spec's tail to `program + selector + composed`,
+/// keeping what ran launchable by the spec replay (#2558).
+fn rewrite_spec_tail(record: &mut AgentRecord, composed: &[String]) {
+    let Some(spec) = record
+        .launch_spec
+        .as_mut()
+        .and_then(|spec| spec.as_object_mut())
+    else {
+        return;
+    };
+    let current = spec.get("argv").cloned().unwrap_or(Value::Null);
+    let selector = spec_selector(&current);
+    let mut argv = Vec::with_capacity(composed.len() + 3);
+    // A program element only when the first element is not a flag: some
+    // specs hold just the argument tail (selector first).
+    if let Some(program) = current
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(|item| item.as_str())
+        .filter(|first| !first.starts_with('-'))
+    {
+        argv.push(Value::String(program.to_owned()));
+    }
+    argv.extend(selector.iter().cloned().map(Value::String));
+    argv.extend(
+        composed
+            .iter()
+            .filter(|item| !selector.contains(item))
+            .cloned()
+            .map(Value::String),
+    );
+    spec.insert("argv".to_owned(), Value::Array(argv));
+}
+
+/// One launch-argument change requested by `agentctl set` (#2558).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LaunchArgsChange {
+    /// Replace the whole argument vector.
+    Replace(Vec<String>),
+    /// Append one argument.
+    Add(String),
+    /// Remove one flag (and its value, for a value-taking flag).
+    Remove(String),
+    /// Clear the override, back to the launch profile's arguments.
+    Clear,
+}
+
+/// Flags that take the following token as their value; removing one
+/// removes the value with it so no orphan is left (#2558).
+const VALUE_TAKING_FLAGS: [&str; 8] = [
+    "--mcp-config",
+    "--model",
+    "--settings",
+    "--resume",
+    "--session-id",
+    "--add-dir",
+    "--permission-mode",
+    "--effort",
+];
+
+/// Flags whose value is every following non-flag token (`--mcp-config`
+/// and `--add-dir` accept several files): removing one removes them all.
+const MULTI_VALUE_FLAGS: [&str; 2] = ["--mcp-config", "--add-dir"];
+
+pub(crate) fn remove_launch_arg(argv: &[String], flag: &str) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut items = argv.iter().peekable();
+    let mut removed = false;
+    while let Some(item) = items.next() {
+        if item == flag {
+            removed = true;
+            if MULTI_VALUE_FLAGS.contains(&flag) {
+                // Every following non-flag token is a value of this flag.
+                while items.peek().is_some_and(|next| !next.starts_with('-')) {
+                    items.next();
+                }
+            } else if VALUE_TAKING_FLAGS.contains(&flag) {
+                if items.peek().is_some_and(|next| !next.starts_with('-')) {
+                    items.next();
+                }
+            } else if items.peek().is_some_and(|next| !next.starts_with('-')) {
+                return Err(fail(format!(
+                    "removing {flag:?} would orphan the value after it; rewrite the launch arguments with --args instead"
+                )));
+            }
+            continue;
+        }
+        if item.starts_with(&format!("{flag}=")) {
+            removed = true;
+            continue;
+        }
+        out.push(item.clone());
+    }
+    if !removed {
+        return Err(fail(format!("launch arguments do not contain {flag:?}")));
+    }
+    Ok(out)
 }

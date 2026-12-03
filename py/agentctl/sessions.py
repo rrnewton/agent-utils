@@ -159,7 +159,7 @@ class Sessions(ManagedAgents):
                     raise AgentDeliveryError(f"agent {name!r} already registered; stop it before reusing the name")
                 self._create_agent_directory(directory)
                 record = AgentRecord(name, uuid.uuid4().hex, harness, root, time.time(), model=model,
-                    profile=profile, reasoning_effort=reasoning_effort,
+                    profile=profile, reasoning_effort=reasoning_effort, user_args=list(harness_args),
                     adapter="turn-runner", mode=mode, backend=backend, runtime_home=str(directory / "runtime"))
                 if purpose is not None:
                     purpose = validated_purpose(purpose)

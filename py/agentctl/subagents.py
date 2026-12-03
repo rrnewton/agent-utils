@@ -277,7 +277,7 @@ def _capture_resolved_model(record: AgentRecord) -> None:
 _NESTED_COMMON_FIELDS = frozenset({
     "schema", "name", "token", "created_at", "lifecycle", "launch",
     "workspace_id", "tab_id", "pane_id", "startup_warning",
-    "effective_reasoning_effort", "resolved_model", "model_override",
+    "effective_reasoning_effort", "resolved_model", "model_override", "args_override", "user_args",
     "masked_paths", "masked_paths_override", "error", "paused",
     "pane_reported_by_agentctl", "foreign_shell_identity",
     "runner_identity", "extensions",
@@ -637,6 +637,8 @@ class AgentRecord:
     session_value: str | None = None
     model: str | None = None
     model_override: str | None = None
+    args_override: list[str] | None = None
+    user_args: list[str] | None = None
     resolved_model: str | None = None
     resume: str | None = None
     arguments: list[str] = field(default_factory=list)
@@ -747,6 +749,12 @@ class AgentRecord:
         document.pop("_storage")
         if self._unknown.keys() & document.keys():
             raise AgentDeliveryError("unknown agent metadata conflicts with a known schema field")
+        # Rust skips the key when unset (#2558); a null here would change
+        # every stored row's shape for older readers.
+        if document.get("args_override") is None:
+            document.pop("args_override", None)
+        if document.get("user_args") is None:
+            document.pop("user_args", None)
         document.update(self._unknown)
         return document
 
@@ -799,6 +807,14 @@ class AgentRecord:
             document["resolved_model"] = self.resolved_model
         if self.model_override is not None:
             document["model_override"] = self.model_override
+        if self.args_override is not None:
+            document["args_override"] = list(self.args_override)
+        else:
+            document.pop("args_override", None)
+        if self.user_args is not None:
+            document["user_args"] = list(self.user_args)
+        else:
+            document.pop("user_args", None)
         if self.masked_paths:
             document["masked_paths"] = list(self.masked_paths)
         if self.masked_paths_override is not None:
@@ -919,6 +935,19 @@ class AgentRecord:
             not resolved_model or len(resolved_model) > 256 or "\0" in resolved_model
         ):
             raise AgentDeliveryError(f"invalid resolved model in agent record: {path}")
+        for key in ("args_override", "user_args"):
+            value = document.get(key)
+            if value is not None and (
+                not isinstance(value, list)
+                or any(not isinstance(item, str) for item in value)
+            ):
+                raise AgentDeliveryError(f"invalid {key} in agent record: {path}")
+        override = document.get("args_override")
+        if override is not None and (
+            not isinstance(override, list)
+            or any(not isinstance(item, str) for item in override)
+        ):
+            raise AgentDeliveryError(f"invalid args override in agent record: {path}")
         known = {key for key, field_info in cls.__dataclass_fields__.items() if field_info.init}
         fields = {key: document[key] for key in known if key in document}
         if document.get("adapter", "herdr") not in ("herdr", "herdr-pane", "herdr-foreign", "herdr-relay", "turn-runner"):
@@ -1072,7 +1101,7 @@ class AgentRecord:
         }
         # `resolved_model` (#1340) is the one common key a row written before
         # it may lack; every other common key is required as before.
-        if not (expected - {"resolved_model", "model_override", "masked_paths", "masked_paths_override"}) <= set(document) or second_authority:
+        if not (expected - {"resolved_model", "model_override", "args_override", "user_args", "masked_paths", "masked_paths_override"}) <= set(document) or second_authority:
             raise AgentDeliveryError(f"invalid agent record {schema} fields: {path}")
         launch_value = document.get("launch")
         if not isinstance(launch_value, dict):
@@ -3567,15 +3596,35 @@ class ManagedAgents:
 
     def _save(self, record: AgentRecord) -> None:
         if record._storage is None:
-            agent._atomic_json(str(self._directory(record.name) / "agent.json"), record.to_document())
+            document = record.to_document()
+            # The v2-set stamp follows the override on every write
+            # (#2558), as the Rust edition's save does.
+            spec = document.get(launch_spec.FIELD)
+            if isinstance(spec, dict):
+                copied = dict(spec)
+                copied["schema"] = (
+                    launch_spec.SCHEMA_SET if record.args_override is not None
+                    else launch_spec.SCHEMA
+                )
+                document[launch_spec.FIELD] = copied
+            agent._atomic_json(str(self._directory(record.name) / "agent.json"), document)
             return
         path, device, inode = record._storage
         with self._pinned_parent_directory(path, label="revive candidate") as parent:
             if (parent.device, parent.inode) != (device, inode):
                 raise AgentDeliveryError("revive candidate directory changed")
             pinned = _PinnedAgentDirectory(record.name, path, parent.descriptor, device, inode)
+            document = record.to_document()
+            spec = document.get(launch_spec.FIELD)
+            if isinstance(spec, dict):
+                copied = dict(spec)
+                copied["schema"] = (
+                    launch_spec.SCHEMA_SET if record.args_override is not None
+                    else launch_spec.SCHEMA
+                )
+                document[launch_spec.FIELD] = copied
             self._atomic_snapshot_bytes(
-                pinned, agent._json_text(record.to_document()).encode("utf-8"), name="agent.json",
+                pinned, agent._json_text(document).encode("utf-8"), name="agent.json",
             )
             self._verify_pinned_parent_directory(parent, label="revive candidate")
 
@@ -4185,6 +4234,7 @@ class ManagedAgents:
                 self._create_agent_directory(directory)
                 record = AgentRecord(name, uuid.uuid4().hex, harness, root, time.time(),
                                      model=model, resume=resume, arguments=list(arguments),
+                                     user_args=list(harness_args),
                                      native_session=None if conversation is None else _native_session(harness, conversation, "asserted"),
                                      profile=profile, reasoning_effort=reasoning_effort,
                                      slot=slot, slot_project=launch_project,
@@ -5297,6 +5347,68 @@ class ManagedAgents:
             else "profile" if record.model is not None else "none"
         )
         result["model_override"] = record.model_override
+        # Inserted after the row's redaction above, so redact here too:
+        # human-facing rows never carry launch values (#1937). Composed
+        # as the relaunch paths compose it (#2558): base (override, else
+        # profile argv, else recorded user arguments) with structured
+        # effort/model and the profile's strict pin.
+        _profile = None
+        if record.profile is not None:
+            try:
+                _root = configuration_root(record.cwd, self.registry)
+                _path, _available = load_profiles(_root)
+                _profile = _available.get(record.profile)
+            except Exception:
+                _profile = None
+        _base = (
+            list(record.args_override) if record.args_override is not None
+            else list(_profile.argv) if _profile is not None
+            else list(record.user_args) if record.user_args is not None
+            else list(record.arguments)
+        )
+        _effort = record.reasoning_effort or (
+            _profile.reasoning_effort if _profile is not None else None)
+        if record.mode == "headless":
+            effective = list(record.arguments)
+        elif record.args_override is not None:
+            _model = record.model_override or record.model or (
+                _profile.model if _profile is not None else None)
+            effective = list(harness_arguments(
+                record.harness, model=_model, resume=None,
+                extra=(*reasoning_arguments(record.harness, _effort), *_base),
+            ))
+        else:
+            effective = list(record.arguments)
+        if _profile is not None and (_profile.no_mcp_servers or _profile.coordinator_lean):
+            from agentctl.profiles import strip_mcp_config as _strip_mcp
+            effective = _strip_mcp(effective)
+            if _profile.no_mcp_servers and record.harness == "claude":
+                from agentctl.profiles import strict_mcp_arguments as _strict_args
+                effective = [*effective, *_strict_args(str(self.registry / "mcp-empty.json"))]
+            elif _profile.no_mcp_servers and record.harness == "codex":
+                from agentctl.profiles import codex_mcp_server_names as _codex_names
+                for _server in _codex_names():
+                    effective = [*effective, "-c", f"mcp_servers.{_server}.enabled=false"]
+        if _profile is not None and _profile.strict_mcp_config is not None:
+            from agentctl.profiles import with_strict_mcp as _with_strict
+            effective = _with_strict(effective, _profile.strict_mcp_config)
+        try:
+            _launch_env = self._project_launch_env()
+        except Exception:
+            _launch_env = None
+        from agentctl.profiles import enforce_safety_arguments as _enforce_safety
+        effective = _enforce_safety(
+            record.harness,
+            effective,
+            codex_non_login_shell=bool(
+                _launch_env is not None and _launch_env.codex_needs_non_login_shell()
+            ),
+        )
+        result["effective_args"] = effective if show_argv else launch_spec.redacted_argv(effective)
+        result["args_override"] = (
+            list(record.args_override) if record.args_override is None or show_argv
+            else launch_spec.redacted_argv(list(record.args_override))
+        ) if record.args_override is not None else None
         # Declared vs effective masks (#2163), as the Rust edition reports.
         declared_masks = list(record.masked_paths)
         if record.profile is not None:

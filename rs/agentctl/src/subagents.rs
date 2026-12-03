@@ -62,7 +62,7 @@ pub(crate) use control::{
     designated_coordinator_name, restore_agent_names, team_declaration_flags,
     team_undeliverable_notices, tree_order,
 };
-pub use control::{render_tree, ManageAction};
+pub use control::{render_tree, LaunchArgsChange, ManageAction};
 pub use headless::{
     headless_refusal, HeadlessApprovals, HeadlessStart, TakeoverOptions, TurnoverOptions,
 };
@@ -2356,6 +2356,20 @@ struct AgentRecord {
     /// profile. Additive and absent in older records.
     #[serde(default)]
     model_override: Option<String>,
+    /// Per-agent launch-argument override (#2558 agentctl-set-launch-args):
+    /// set by `agentctl set --args/--add-arg/--remove-arg`, wins over the
+    /// launch profile's argv on every relaunch. Additive and absent in
+    /// older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    args_override: Option<Vec<String>>,
+    /// The arguments the caller passed to `start`, before any agentctl
+    /// rendering (#2558): the base `agentctl set` edits for an unprofiled
+    /// record. Absent in records written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_args: Option<Vec<String>>,
+    /// The last `agentctl set` change (#2558 policy): who, when, old -> new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    args_change: Option<Value>,
     /// The model the harness itself recorded once its session was captured
     /// (#1340 agent-model-unknown); shown as `default (<resolved>)` when no
     /// model was declared.
@@ -8914,6 +8928,31 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     }
 
     fn save(&self, record: &AgentRecord) -> Result<()> {
+        // The v2-set stamp follows the override on every spec build
+        // (#2558): one place, so revive, refresh, anchor and restart
+        // cannot lose it.
+        let stamped;
+        let record = if record.launch_spec.is_some() {
+            let mut clone = record.clone();
+            if let Some(spec) = clone
+                .launch_spec
+                .as_mut()
+                .and_then(|spec| spec.as_object_mut())
+            {
+                spec.insert(
+                    "schema".to_owned(),
+                    Value::String(if clone.args_override.is_some() {
+                        launch_spec::SCHEMA_SET.to_owned()
+                    } else {
+                        launch_spec::SCHEMA.to_owned()
+                    }),
+                );
+            }
+            stamped = clone;
+            &stamped
+        } else {
+            record
+        };
         if let Some(storage) = record.storage_directory.as_ref() {
             let pinned = revive::pin_directory(&storage.path, &record.name)?;
             if (pinned.device, pinned.inode) != (storage.device, storage.inode) {
@@ -11595,10 +11634,29 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // after profile validation so a rendered Codex `-c` never trips
         // the raw-config refusal beside structured model/effort.
         if options.no_mcp_servers {
+            structured_arguments = crate::profiles::strip_mcp_config(&structured_arguments);
             structured_arguments.extend(crate::profiles::no_mcp_arguments(
                 &options.harness,
                 &self.registry,
             )?);
+        }
+        // Strict-MCP rendering (#2558): the named profile's config path,
+        // appended once; a record already carrying the flag keeps its own.
+        // A profile that cannot be loaded refuses the launch rather than
+        // silently dropping the pin.
+        if let Some(name) = options.profile.as_deref() {
+            let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+            // An absent profiles file means no profiles; a present but
+            // unreadable or invalid one refuses the launch.
+            let (_, profiles) = crate::profiles::load_profiles(&root, true)?;
+            if let Some(path) = profiles
+                .get(name)
+                .and_then(|profile| profile.strict_mcp_config.clone())
+            {
+                crate::profiles::check_strict_mcp_file(name, &path)?;
+                structured_arguments =
+                    crate::profiles::with_strict_mcp(&structured_arguments, &path);
+            }
         }
         // Coordinator-lean rendering (#2322), from the named profile's setting.
         if let Some(policy) = self.lean_policy(options.profile.as_deref(), &cwd) {
@@ -11894,6 +11952,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             session_value: None,
             model: options.model.clone(),
             model_override: None,
+            args_override: None,
+            // What the caller passed, before rendering (#2558).
+            user_args: Some(options.harness_args.clone()),
+            args_change: None,
             resolved_model: None,
             resume: options.resume.clone(),
             arguments,
@@ -12548,6 +12610,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             session_value: info.session_value,
             model: None,
             model_override: None,
+            args_override: None,
+            user_args: None,
+            args_change: None,
             resolved_model: None,
             resume: None,
             arguments: Vec::new(),
@@ -13318,6 +13383,129 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     }
 
     /// The launch profile a record names, when it still loads (#2163).
+    /// The vector the next launch of `record` runs, composed as the
+    /// relaunch paths compose it (#2558): the base (the record's override,
+    /// else its profile's argv, else its recorded user arguments) with
+    /// structured effort/model and the profile's strict-MCP pin.
+    fn next_launch_args(&self, record: &AgentRecord) -> Vec<String> {
+        // Status names the same rendered vector a relaunch would use.
+        // Lean settings are launch-time files, so status renders the
+        // MCP, strict and safety parts and names the lean policy apart.
+        let arguments = if record.is_headless() {
+            record.arguments.clone()
+        } else if let Some(base) = &record.args_override {
+            let profile = self.profile_for_record(record);
+            let effort = record
+                .reasoning_effort
+                .clone()
+                .or_else(|| profile.as_ref().and_then(|p| p.reasoning_effort.clone()));
+            let mut composed =
+                crate::profiles::reasoning_arguments(&record.harness, effort.as_deref())
+                    .unwrap_or_default();
+            composed.extend(base.iter().cloned());
+            let declared_model = record
+                .declared_model()
+                .or_else(|| profile.as_ref().and_then(|p| p.model.clone()));
+            harness_arguments(&record.harness, declared_model.as_deref(), None, &composed)
+                .unwrap_or(composed)
+        } else {
+            record.arguments.clone()
+        };
+        self.render_relaunch_arguments(record, arguments, false)
+            .unwrap_or_else(|_| record.arguments.clone())
+    }
+
+    /// The one relaunch renderer (#2558): in start's order it
+    /// re-validates a stored override against the allow-list, strips
+    /// recorded MCP config under a no-MCP or lean profile, renders
+    /// no-MCP, strict MCP, coordinator-lean (when `include_lean`), and
+    /// safety arguments last. Codex's non-login-shell safety applies
+    /// only when the project launch environment needs it, as at start.
+    fn render_relaunch_arguments(
+        &self,
+        record: &AgentRecord,
+        arguments: Vec<String>,
+        include_lean: bool,
+    ) -> Result<Vec<String>> {
+        let profile = self.profile_for_record(record);
+        if let Some(overridden) = &record.args_override {
+            let base = profile
+                .as_ref()
+                .map(|profile| profile.argv.clone())
+                .or_else(|| record.user_args.clone())
+                .unwrap_or_else(|| record.arguments.clone());
+            crate::profiles::check_set_allow_list(&record.harness, &base, overridden)
+                .map_err(|error| {
+                    fail(format!(
+                        "{error}; clear the override with `agentctl set {} --clear-args` or restore the launch profile",
+                        record.name
+                    ))
+                })?;
+        }
+        let mut arguments = arguments;
+        let no_mcp = profile
+            .as_ref()
+            .is_some_and(|profile| profile.no_mcp_servers);
+        let lean_policy = if include_lean {
+            profile
+                .as_ref()
+                .and_then(|profile| profile.coordinator_lean.clone())
+        } else {
+            None
+        };
+        let lean = profile
+            .as_ref()
+            .is_some_and(|profile| profile.coordinator_lean.is_some());
+        if no_mcp || lean {
+            arguments = crate::profiles::strip_mcp_config(&arguments);
+        }
+        if no_mcp && record.harness == "codex" {
+            let mut kept = Vec::with_capacity(arguments.len());
+            let mut items = arguments.iter().peekable();
+            while let Some(item) = items.next() {
+                if (item == "-c" || item == "--config")
+                    && items.peek().is_some_and(|value| {
+                        value.starts_with("mcp_servers.") && value.ends_with(".enabled=false")
+                    })
+                {
+                    let _ = items.next();
+                    continue;
+                }
+                kept.push(item.clone());
+            }
+            arguments = kept;
+        }
+        if no_mcp {
+            arguments.extend(crate::profiles::no_mcp_arguments(
+                &record.harness,
+                &self.registry,
+            )?);
+        }
+        if let Some(path) = profile
+            .as_ref()
+            .and_then(|profile| profile.strict_mcp_config.clone())
+        {
+            if let Some(profile) = &profile {
+                crate::profiles::check_strict_mcp_file(&profile.name, &path)?;
+            }
+            arguments = crate::profiles::with_strict_mcp(&arguments, &path);
+        }
+        if let Some(policy) = &lean_policy {
+            arguments = self.lean_arguments(&arguments, policy, &record.name)?;
+        }
+        let codex_non_login_shell = record.harness == "codex"
+            && self
+                .project_launch_env()?
+                .as_ref()
+                .is_some_and(crate::profiles::LaunchEnv::codex_needs_non_login_shell);
+        arguments = crate::profiles::enforce_safety_arguments(
+            &record.harness,
+            &arguments,
+            codex_non_login_shell,
+        );
+        Ok(arguments)
+    }
+
     fn profile_for_record(&self, record: &AgentRecord) -> Option<crate::profiles::LaunchProfile> {
         let profile_name = record.profile.as_deref()?;
         let root =
@@ -13940,6 +14128,24 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             .or_else(|| record.declared_model()));
         result["model_source"] = json!(record.model_source());
         result["model_override"] = json!(record.model_override);
+        // #2558: the composed next-launch vector (base + structured
+        // model/effort + strict pin), as the relaunch paths build it.
+        // Inserted after the row's redaction above, so redact here too:
+        // human-facing rows never carry launch values (#1937).
+        let effective_args = self.next_launch_args(record);
+        result["effective_args"] = json!(if show_argv {
+            effective_args.clone()
+        } else {
+            launch_spec::redacted_argv(&effective_args, false)
+        });
+        result["args_override"] = json!(if show_argv {
+            record.args_override.clone()
+        } else {
+            record
+                .args_override
+                .as_ref()
+                .map(|args| launch_spec::redacted_argv(args, false))
+        });
         // Declared vs effective masks (#2163): the profile declares, the
         // per-agent record override wins, the record keeps what ran.
         result["declared_masked_paths"] = json!(self.declared_masked_paths(record));
@@ -15136,6 +15342,23 @@ its drain would also type, so it was not queued",
                 record.environment_names.join(", ")
             )));
         }
+        // A same-pane relaunch cannot add the ultra gate environment
+        // (#2558 round 9): refuse, naming the fresh-tab relaunch.
+        let effective_effort = record.reasoning_effort.clone().or_else(|| {
+            self.profile_for_record(&record)
+                .and_then(|profile| profile.reasoning_effort.clone())
+        });
+        if record.harness == "muse"
+            && effective_effort.as_deref() == Some("ultra")
+            && !record
+                .environment_names
+                .iter()
+                .any(|name| name == "MUSE_EXPERIMENTAL_ULTRA_REASONING_EFFORT")
+        {
+            return Err(fail(format!(
+                "agent {agent_name} runs Muse at ultra effort, which a same-pane restart cannot supply with its gate environment; use `agentctl restart {agent_name}` so it relaunches in a fresh tab with that environment"
+            )));
+        }
         let launch_env = self.project_launch_env()?;
         let pane_id = record
             .pane_id
@@ -15154,6 +15377,19 @@ its drain would also type, so it was not queued",
             // A session anchor recorded only in the launch spec (or the
             // top-level field bind-session wrote) still resumes (#948).
             .or_else(|| record.effective_native_session().map(|native| native.value));
+        let adapter = crate::harness::adapter(&record.harness).ok_or_else(|| {
+            fail(format!(
+                "agent {agent_name}: no launch adapter for harness {:?}",
+                record.harness
+            ))
+        })?;
+        let (before, after) = adapter.launch_arguments(record.model.as_deref(), session.as_deref());
+        let mut arguments = before;
+        arguments.extend(record.arguments.iter().cloned());
+        arguments.extend(after);
+        // Render and validate before ending anything: a refusal here
+        // leaves the running lane untouched.
+        let arguments = self.render_relaunch_arguments(&record, arguments, true)?;
         // #1822: refuse before ending anything when the recorded launch
         // carries no bypass flag, as a start would.
         if !record.is_headless() {
@@ -15161,7 +15397,7 @@ its drain would also type, so it was not queued",
                 Some(profile) => format!("profile {profile:?}"),
                 _ => format!("agent {agent_name:?} launch"),
             };
-            crate::profiles::require_permission_bypass(&label, &record.harness, &record.arguments)?;
+            crate::profiles::require_permission_bypass(&label, &record.harness, &arguments)?;
         }
         // Masked paths (#2163): a same-pane relaunch inherits the pane
         // shell's namespace, which is the mask only when this session was
@@ -15185,16 +15421,6 @@ its drain would also type, so it was not queued",
                 identity.pid
             )));
         }
-        let adapter = crate::harness::adapter(&record.harness).ok_or_else(|| {
-            fail(format!(
-                "agent {agent_name}: no launch adapter for harness {:?}",
-                record.harness
-            ))
-        })?;
-        let (before, after) = adapter.launch_arguments(record.model.as_deref(), session.as_deref());
-        let mut arguments = before;
-        arguments.extend(record.arguments.iter().cloned());
-        arguments.extend(after);
         // The registry launch environment goes into the pane shell before the harness
         // line, as at start (#1412); a no-environment record in a no-launch-env
         // registry types nothing.
@@ -27128,6 +27354,8 @@ fi
     mod hooks_trust;
     /// Recipient checks around input, anchors, rename transactions and doctor.
     mod identity;
+    /// Supported launch-argument changes on a registered agent (#2558).
+    mod launch_args;
     /// Launch specs written at start, read at adopt and anchor, and replayed by revive.
     mod launch_spec;
     /// Coordinator-lean launches render their settings and status names them (#2322).

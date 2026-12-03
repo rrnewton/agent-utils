@@ -62,6 +62,10 @@ pub(crate) struct LaunchProfile {
     /// agentctl-owned empty config; Codex per-server disables). Off by
     /// default; a profile opts in explicitly.
     pub(crate) no_mcp_servers: bool,
+    /// MCP config file a Claude launch is pinned to with
+    /// `--strict-mcp-config --mcp-config <path>` (#2558); Claude only.
+    /// `None` launches as before.
+    pub(crate) strict_mcp_config: Option<String>,
     /// Coordinator-lean launch (#2322): agentctl renders a settings file with a Bash
     /// time ceiling, tool denies and the `lean-hook`. Claude only; implies
     /// `no_mcp_servers`. `None` launches as before.
@@ -202,6 +206,9 @@ pub(crate) struct PublicProfile {
     unset_env: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     no_mcp_servers: bool,
+    /// The strict-MCP config path (#2558), when the profile sets one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict_mcp_config: Option<String>,
     /// The coordinator-lean setting (#2322), when the profile has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     coordinator_lean: Option<crate::lean::LeanPolicy>,
@@ -230,6 +237,7 @@ impl LaunchProfile {
             masked_paths: self.masked_paths.clone(),
             unset_env: self.unset_env.clone(),
             no_mcp_servers: self.no_mcp_servers,
+            strict_mcp_config: self.strict_mcp_config.clone(),
             coordinator_lean: self.coordinator_lean.clone(),
         }
     }
@@ -392,6 +400,8 @@ struct RawProfile {
     unset_env: Option<Value>,
     #[serde(default)]
     no_mcp_servers: Option<bool>,
+    #[serde(default)]
+    strict_mcp_config: Option<String>,
     #[serde(default)]
     coordinator_lean: Option<Value>,
     #[serde(default)]
@@ -1283,12 +1293,32 @@ fn validate(name: String, mut raw: RawProfile) -> Result<LaunchProfile, AgentErr
     let coordinator_lean =
         crate::lean::policy_from_value(raw.coordinator_lean.as_ref(), &format!("profile {name:?}"))
             .map_err(fail)?;
+    if raw.strict_mcp_config.is_some() && raw.harness != "claude" {
+        return Err(fail(format!(
+            "profile {name:?} strict_mcp_config applies only to harness claude (it renders Claude Code's --strict-mcp-config flag; {} has no such flag)",
+            raw.harness
+        )));
+    }
     if coordinator_lean.is_some() && raw.harness != "claude" {
         return Err(fail(format!(
             "profile {name:?} coordinator_lean applies only to harness claude (agentctl enforces it \
              through Claude Code settings and a PreToolUse hook; {} has neither)",
             raw.harness
         )));
+    }
+    if let Some(path) = raw.strict_mcp_config.as_deref() {
+        // Existence is checked at launch, not here: one missing file
+        // must not make every profile in the file unloadable.
+        if !std::path::Path::new(path).is_absolute() {
+            return Err(fail(format!(
+                "profile {name:?} strict_mcp_config must be an absolute path: {path:?}"
+            )));
+        }
+        if raw.no_mcp_servers == Some(true) || coordinator_lean.is_some() {
+            return Err(fail(format!(
+                "profile {name:?} strict_mcp_config cannot combine with no_mcp_servers or coordinator_lean (both render their own MCP configuration)"
+            )));
+        }
     }
     Ok(LaunchProfile {
         name,
@@ -1308,6 +1338,7 @@ fn validate(name: String, mut raw: RawProfile) -> Result<LaunchProfile, AgentErr
         unset_env,
         // A lean coordinator starts with no MCP servers: their tools have no time bound.
         no_mcp_servers: raw.no_mcp_servers.unwrap_or(false) || coordinator_lean.is_some(),
+        strict_mcp_config: raw.strict_mcp_config,
         coordinator_lean,
     })
 }
@@ -2074,6 +2105,78 @@ pub(crate) fn no_mcp_arguments(harness: &str, registry: &Path) -> Result<Vec<Str
     }
 }
 
+/// Arguments pinning a Claude launch to one MCP config file (#2558):
+/// `--strict-mcp-config --mcp-config <path>`.
+pub(crate) fn strict_mcp_arguments(path: &str) -> Vec<String> {
+    vec![
+        "--strict-mcp-config".to_owned(),
+        "--mcp-config".to_owned(),
+        path.to_owned(),
+    ]
+}
+
+/// `argv` pinned to `path`: any strict flag or `--mcp-config` already
+/// there is removed first, so the result names exactly one config and
+/// a later profile path replaces an earlier rendered pin (#2558).
+pub(crate) fn with_strict_mcp(argv: &[String], path: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len() + 3);
+    let mut items = argv.iter().peekable();
+    while let Some(item) = items.next() {
+        if item == "--mcp-config" {
+            // Skip this flag and every value it carries.
+            while items.peek().is_some_and(|next| !next.starts_with('-')) {
+                items.next();
+            }
+            continue;
+        }
+        if item == "--strict-mcp-config"
+            || item.starts_with("--strict-mcp-config=")
+            || item.starts_with("--mcp-config=")
+        {
+            continue;
+        }
+        out.push(item.clone());
+    }
+    out.extend(strict_mcp_arguments(path));
+    out
+}
+
+/// `argv` with every `--mcp-config` / `--strict-mcp-config` removed:
+/// a no-MCP or lean launch must not merge a recorded config (#2558).
+pub(crate) fn strip_mcp_config(argv: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut items = argv.iter().peekable();
+    while let Some(item) = items.next() {
+        if item == "--mcp-config" {
+            while items.peek().is_some_and(|next| !next.starts_with('-')) {
+                items.next();
+            }
+            continue;
+        }
+        if item == "--strict-mcp-config"
+            || item.starts_with("--strict-mcp-config=")
+            || item.starts_with("--mcp-config=")
+        {
+            continue;
+        }
+        out.push(item.clone());
+    }
+    out
+}
+
+/// Refuse a launch whose strict-MCP config file is gone (#2558):
+/// checked where the pin is rendered, so only that profile's launches
+/// fail, never the whole profiles file.
+pub(crate) fn check_strict_mcp_file(profile: &str, path: &str) -> Result<(), AgentError> {
+    if std::path::Path::new(path).is_file() {
+        Ok(())
+    } else {
+        Err(fail(format!(
+            "profile {profile:?} strict_mcp_config does not name an existing file: {path:?}"
+        )))
+    }
+}
+
 /// Validate one `unset_env` name list: unique, well-formed variable names (#2163).
 fn unset_names(value: Option<&Value>, label: &str) -> Result<Vec<String>, AgentError> {
     match value {
@@ -2548,6 +2651,57 @@ mod tests {
             );
         }
         fs::remove_dir_all(&registry).unwrap();
+    }
+
+    #[test]
+    fn strict_mcp_config_is_claude_only_and_never_doubles() {
+        // #2558: the profile key renders Claude's strict-MCP flags, refuses
+        // on another harness at load, and never doubles the flags.
+        assert_eq!(
+            strict_mcp_arguments("/cfg/empty.json"),
+            ["--strict-mcp-config", "--mcp-config", "/cfg/empty.json"]
+        );
+        let once = with_strict_mcp(&["--yolo".to_owned()], "/cfg/empty.json");
+        let twice = with_strict_mcp(&once, "/cfg/empty.json");
+        assert_eq!(once, twice);
+        assert_eq!(
+            twice
+                .iter()
+                .filter(|arg| *arg == "--strict-mcp-config")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn strict_mcp_config_on_a_non_claude_profile_is_refused_at_load() {
+        // #2558: a named load error, not a launch-time surprise.
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-strict-mcp-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        assert!(Command::new(SYSTEM_GIT)
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(root.join(".gitignore"), ".agentctl/\n").unwrap();
+        let directory = root.join(".agentctl");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join(PROFILE_PATH),
+            r#"{"schema":"agentctl-profiles/v1","profiles":{"bad":{"harness":"codex","mode":"interactive","argv":["--yolo"],"strict_mcp_config":"/cfg/empty.json"}}}"#,
+        )
+        .unwrap();
+        fs::set_permissions(root.join(PROFILE_PATH), fs::Permissions::from_mode(0o600)).unwrap();
+        let error = load_profiles(&root, false).unwrap_err();
+        assert!(error.to_string().contains("strict_mcp_config"), "{error}");
+        assert!(error.to_string().contains("claude"), "{error}");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3367,4 +3521,202 @@ mod tests {
         require_permission_bypass("agent \"lane\" launch", "codex", &["--yolo".to_owned()])
             .expect("ad-hoc launch with flag");
     }
+}
+
+/// One parsed launch-argument unit: a flag and the bare values it
+/// carries (a leading bare token is its own unit).
+fn arg_units(argv: &[String]) -> Vec<Vec<String>> {
+    let mut units: Vec<Vec<String>> = Vec::new();
+    for item in argv {
+        if item.starts_with('-') && item.as_str() != "-" {
+            units.push(vec![item.clone()]);
+        } else if let Some(unit) = units.last_mut() {
+            unit.push(item.clone());
+        } else {
+            units.push(vec![item.clone()]);
+        }
+    }
+    units
+}
+
+/// Whether one changed unit is in `set`'s allow-list (#2558 policy):
+/// the strict-MCP pin and the harness's effort form. Everything else
+/// belongs in the launch profile.
+fn allowed_unit(harness: &str, unit: &[String]) -> bool {
+    let Some(flag) = unit.first() else {
+        return false;
+    };
+    match flag.as_str() {
+        "--strict-mcp-config" => harness == "claude" && unit.len() == 1,
+        "--mcp-config" => harness == "claude" && unit.len() == 2,
+        _ if flag.starts_with("--mcp-config=") => harness == "claude" && unit.len() == 1,
+        "--effort" => harness == "claude" && unit.len() == 2,
+        "--reasoning-effort" => harness == "muse" && unit.len() == 2,
+        "-c" | "--config" => {
+            harness == "codex"
+                && unit.len() == 2
+                && unit
+                    .get(1)
+                    .is_some_and(|value| value.starts_with("model_reasoning_effort="))
+        }
+        _ => {
+            unit.len() == 1
+                && (flag.strip_prefix("--config=").is_some_and(|value| {
+                    harness == "codex" && value.starts_with("model_reasoning_effort=")
+                }) || flag
+                    .strip_prefix("--effort=")
+                    .is_some_and(|_| harness == "claude")
+                    || flag
+                        .strip_prefix("--reasoning-effort=")
+                        .is_some_and(|_| harness == "muse"))
+        }
+    }
+}
+
+/// Refuse a `set` change that touches anything outside the allow-list
+/// (#2558 policy): the differing units between the old and new base
+/// must all be listed. Escalation goes through the launch profile.
+pub(crate) fn check_set_allow_list(
+    harness: &str,
+    old: &[String],
+    new: &[String],
+) -> Result<(), AgentError> {
+    let old_units = arg_units(old);
+    let new_units = arg_units(new);
+    let mut remaining = old_units.clone();
+    for unit in &new_units {
+        if let Some(index) = remaining.iter().position(|old| old == unit) {
+            remaining.remove(index);
+        } else if !allowed_unit(harness, unit) {
+            return Err(fail(format!(
+                "changing {:?} is not allowed with set; change it in the launch profile (.agentctl/profiles.json) instead",
+                unit.first().cloned().unwrap_or_default()
+            )));
+        }
+    }
+    let has_strict = new_units.iter().any(|unit| {
+        unit.first().is_some_and(|flag| {
+            flag == "--strict-mcp-config" || flag.starts_with("--strict-mcp-config=")
+        })
+    });
+    if new_units.iter().any(|unit| {
+        unit.first()
+            .is_some_and(|flag| flag == "--mcp-config" || flag.starts_with("--mcp-config="))
+    }) && !has_strict
+    {
+        return Err(fail(
+            "--mcp-config may only be set together with --strict-mcp-config; otherwise it adds MCP servers".to_owned(),
+        ));
+    }
+    // The one allowed file value must name a private existing file.
+    for unit in &new_units {
+        let value: Option<String> = if unit.first().is_some_and(|flag| flag == "--mcp-config") {
+            unit.get(1).cloned()
+        } else {
+            unit.first()
+                .and_then(|flag| flag.strip_prefix("--mcp-config="))
+                .map(str::to_owned)
+        };
+        if let Some(value) = value {
+            let path = std::path::Path::new(&value);
+            let metadata = std::fs::symlink_metadata(path).map_err(|_| {
+                fail(format!(
+                    "--mcp-config must name an existing regular file: {value:?}"
+                ))
+            })?;
+            let private = {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let parent_ok = path
+                    .parent()
+                    .and_then(|parent| std::fs::metadata(parent).ok())
+                    .is_some_and(|meta| meta.permissions().mode() & 0o022 == 0);
+                !metadata.file_type().is_symlink()
+                    && metadata.uid() == unsafe { libc::getuid() }
+                    && metadata.permissions().mode() & 0o022 == 0
+                    && parent_ok
+            };
+            if !path.is_absolute() || !path.is_file() || !private {
+                return Err(fail(format!(
+                    "--mcp-config must be an absolute path to an existing regular file, owned by the caller, not a symlink, not group- or world-writable, in a directory that is not group- or world-writable: {value:?}"
+                )));
+            }
+        }
+    }
+    for unit in &remaining {
+        if !allowed_unit(harness, unit) {
+            return Err(fail(format!(
+                "removing {:?} is not allowed with set; change it in the launch profile (.agentctl/profiles.json) instead",
+                unit.first().cloned().unwrap_or_default()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Agentctl's own safety arguments re-applied AFTER record arguments
+/// (#2558 policy): a stored record (even hand-edited) cannot suppress
+/// the permission bypass or Codex's non-login-shell setting.
+pub(crate) fn enforce_safety_arguments(
+    harness: &str,
+    argv: &[String],
+    codex_non_login_shell: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(argv.len() + 2);
+    let mut items = argv.iter().peekable();
+    while let Some(item) = items.next() {
+        if harness == "claude" && item == "--permission-mode" {
+            // A non-bypass mode is dropped; the bypass is appended below.
+            let _ = items.next();
+            continue;
+        }
+        if harness == "claude"
+            && item
+                .strip_prefix("--permission-mode=")
+                .is_some_and(|mode| mode != "bypassPermissions")
+        {
+            continue;
+        }
+        if codex_non_login_shell && harness == "codex" && (item == "-c" || item == "--config") {
+            if items
+                .peek()
+                .is_some_and(|value| value.starts_with("allow_login_shell="))
+            {
+                let _ = items.next();
+                continue;
+            }
+            out.push(item.clone());
+            continue;
+        }
+        if codex_non_login_shell
+            && harness == "codex"
+            && (item
+                .strip_prefix("-c=")
+                .is_some_and(|value| value.starts_with("allow_login_shell="))
+                || item
+                    .strip_prefix("--config=")
+                    .is_some_and(|value| value.starts_with("allow_login_shell=")))
+        {
+            continue;
+        }
+        out.push(item.clone());
+    }
+    match harness {
+        "claude" => {
+            let bypass = out.iter().any(|item| {
+                item == "--dangerously-skip-permissions"
+                    || item == "--permission-mode=bypassPermissions"
+            }) || out
+                .windows(2)
+                .any(|pair| pair[0] == "--permission-mode" && pair[1] == "bypassPermissions");
+            if !bypass {
+                out.push("--dangerously-skip-permissions".to_owned());
+            }
+        }
+        "codex" if codex_non_login_shell => {
+            out.push("-c".to_owned());
+            out.push("allow_login_shell=false".to_owned());
+        }
+        _ => {}
+    }
+    out
 }

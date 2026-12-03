@@ -750,6 +750,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             session_value: None,
             model: options.model.clone(),
             model_override: None,
+            args_override: None,
+            user_args: Some(options.arguments.clone()),
+            args_change: None,
             resolved_model: None,
             resume: None,
             arguments,
@@ -1134,27 +1137,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let launcher = claude::canonical_launcher_path(bin).map_err(fail)?;
             config.command = vec![launcher.display().to_string()];
         }
-        config.arguments = declared_arguments(&record);
-        // No-MCP rendering (#2163): from the current profile's opt-in,
-        // re-derived at every wrapper launch like the masks above.
-        let no_mcp = self
-            .profile_for_record(&record)
-            .is_some_and(|profile| profile.no_mcp_servers);
-        if no_mcp {
-            config.arguments.extend(crate::profiles::no_mcp_arguments(
-                &record.harness,
-                &self.registry,
-            )?);
-        }
-        // Coordinator-lean rendering (#2322): from the current profile, re-derived at
-        // every wrapper launch like the no-MCP arguments, so restart, revive, restore and
-        // turnover all start the harness with the Bash ceiling, the denies and the hook.
-        if let Some(policy) = self
-            .profile_for_record(&record)
-            .and_then(|profile| profile.coordinator_lean)
-        {
-            config.arguments = self.lean_arguments(&config.arguments, &policy, agent_name)?;
-        }
+        config.arguments =
+            self.rendered_launch_arguments(&record, declared_arguments(&record), agent_name)?;
         // Masked paths (#2163): wrap the harness command so the wrapper's
         // harness, its MCP children and every restart spawn inside the
         // mask namespace with the real uid/gid. An empty list leaves the
@@ -1513,6 +1497,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// Ask the running wrapper to relaunch its harness at the next turn
     /// boundary with the record's declared arguments (#1396): same session,
     /// token, queue and slot; a running turn is never cut.
+    /// The wrapper-launch rendering (#2163/#2322/#2558): no-MCP,
+    /// strict-MCP and coordinator-lean arguments re-derived from the
+    /// current profile. Shared by the wrapper launch and the console
+    /// relaunch so both run the same vector.
+    fn rendered_launch_arguments(
+        &self,
+        record: &AgentRecord,
+        arguments: Vec<String>,
+        _agent_name: &str,
+    ) -> Result<Vec<String>> {
+        self.render_relaunch_arguments(record, arguments, true)
+    }
+
+    /// Relaunch a headless agent's wrapper with its rendered arguments.
     pub fn relaunch_headless(&self, agent_name: &str) -> Result<Value> {
         let record = self.load(agent_name)?;
         if !record.is_headless() {
@@ -1522,7 +1520,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )));
         }
         let socket = hcontrol::socket_path(&self.directory(agent_name)?);
-        let body = json!({"op": "relaunch", "arguments": declared_arguments(&record)});
+        let arguments =
+            self.rendered_launch_arguments(&record, declared_arguments(&record), agent_name)?;
+        let body = json!({"op": "relaunch", "arguments": arguments});
         let answer = hcontrol::request(&socket, &body, CONTROL_TIMEOUT)
             .map_err(|error| fail(format!("{agent_name}: {error}")))?;
         if answer["ok"] != true {

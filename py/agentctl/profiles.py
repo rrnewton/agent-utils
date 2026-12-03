@@ -167,6 +167,9 @@ class LaunchProfile:
     #: Coordinator-lean launch (#2322): the Rust edition renders its settings and
     #: hook; this edition refuses at launch rather than launching unconfined.
     coordinator_lean: bool = False
+    #: MCP config a Claude launch is pinned to (#2558); parsed here so a
+    #: shared profiles file loads in both editions.
+    strict_mcp_config: str | None = None
 
     def public(self) -> dict[str, object]:
         """Return discovery metadata without argument or environment values."""
@@ -186,6 +189,8 @@ class LaunchProfile:
             result["unset_env"] = list(self.unset_env)
         if self.no_mcp_servers:
             result["no_mcp_servers"] = True
+        if self.strict_mcp_config is not None:
+            result["strict_mcp_config"] = self.strict_mcp_config
         if self.coordinator_lean:
             result["coordinator_lean"] = True
             result["requires_edition"] = "rust"
@@ -719,10 +724,19 @@ def _profile(name: str, raw: object) -> LaunchProfile:
         raise AgentDeliveryError(f"profile {name!r} coordinator_lean must be true, false, or an object")
     if lean and harness != "claude":
         raise AgentDeliveryError(f"profile {name!r} coordinator_lean applies only to harness claude")
+    strict_mcp = raw.get("strict_mcp_config")
+    if strict_mcp is not None and not isinstance(strict_mcp, str):
+        raise AgentDeliveryError(f"profile {name!r} strict_mcp_config must be a string")
+    if strict_mcp is not None and harness != "claude":
+        raise AgentDeliveryError(f"profile {name!r} strict_mcp_config applies only to harness claude")
+    if strict_mcp is not None and not os.path.isabs(strict_mcp):
+        raise AgentDeliveryError(f"profile {name!r} strict_mcp_config must be an absolute path")
+    if strict_mcp is not None and (bool(no_mcp) or bool(lean)):
+        raise AgentDeliveryError(f"profile {name!r} strict_mcp_config cannot combine with no_mcp_servers or coordinator_lean")
     return LaunchProfile(
         name, harness, mode, model, effort, argv, tuple(environment), agentcloud,
         required, hooks_trust, tuple(masked or ()), tuple(unset or ()), bool(no_mcp) or bool(lean),
-        bool(lean),
+        bool(lean), strict_mcp,
     )
 
 
@@ -948,7 +962,7 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
 _PROFILE_FIELDS = frozenset({
     "harness", "mode", "model", "reasoning_effort", "argv", "env", "agentcloud", "record_edges",
     "role", "protocol", "required_env", "muse_hooks_trust", "masked_paths", "unset_env",
-    "no_mcp_servers", "coordinator_lean",
+    "no_mcp_servers", "coordinator_lean", "strict_mcp_config",
     "permission_prompts", "permission_deny_after_s", "approval_timeout_s",
 })
 _ROLES = ("coordinator", "liaison", "coordinator-hands", "worker")
@@ -1177,6 +1191,208 @@ def validate_muse_headless_arguments(
 def effort_levels(harness: str) -> tuple[str, ...] | None:
     """Accepted reasoning-effort levels for one harness, or None if unlisted."""
     return _EFFORT_LEVELS.get(harness)
+
+
+def strict_mcp_arguments(path: str) -> tuple[str, ...]:
+    """Arguments pinning a Claude launch to one MCP config file (#2558)."""
+    return ("--strict-mcp-config", "--mcp-config", path)
+
+
+def with_strict_mcp(argv: Sequence[str], path: str) -> list[str]:
+    """`argv` pinned to `path`, replacing any earlier MCP pin (#2558)."""
+    out: list[str] = []
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item == "--mcp-config":
+            index += 1
+            while index < len(argv) and not argv[index].startswith("-"):
+                index += 1
+            continue
+        if item == "--strict-mcp-config" or item.startswith(
+            ("--strict-mcp-config=", "--mcp-config=")
+        ):
+            index += 1
+            continue
+        out.append(item)
+        index += 1
+    out.extend(strict_mcp_arguments(path))
+    return out
+
+
+def strip_mcp_config(argv: Sequence[str]) -> list[str]:
+    """`argv` with every `--mcp-config` / `--strict-mcp-config` removed (#2558)."""
+    out: list[str] = []
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item == "--mcp-config":
+            index += 1
+            while index < len(argv) and not argv[index].startswith("-"):
+                index += 1
+            continue
+        if item == "--strict-mcp-config" or item.startswith(
+            ("--strict-mcp-config=", "--mcp-config=")
+        ):
+            index += 1
+            continue
+        out.append(item)
+        index += 1
+    return out
+
+
+def _arg_units(argv: Sequence[str]) -> list[list[str]]:
+    """Flag units with bare values grouped after their flag (#2558)."""
+    units: list[list[str]] = []
+    for item in argv:
+        if item.startswith("-") and item != "-":
+            units.append([item])
+        elif units:
+            units[-1].append(item)
+        else:
+            units.append([item])
+    return units
+
+
+def _allowed_unit(harness: str, unit: list[str]) -> bool:
+    if not unit:
+        return False
+    flag = unit[0]
+    if flag == "--strict-mcp-config":
+        return harness == "claude" and len(unit) == 1
+    if flag == "--mcp-config":
+        return harness == "claude" and len(unit) == 2
+    if flag.startswith("--mcp-config="):
+        return harness == "claude" and len(unit) == 1
+    if flag == "--effort":
+        return harness == "claude" and len(unit) == 2
+    if flag == "--reasoning-effort":
+        return harness == "muse" and len(unit) == 2
+    if flag in ("-c", "--config"):
+        return (
+            harness == "codex"
+            and len(unit) == 2
+            and unit[1].startswith("model_reasoning_effort=")
+        )
+    return len(unit) == 1 and (
+        (flag.startswith("--config=") and harness == "codex" and flag[len("--config="):].startswith("model_reasoning_effort="))
+        or (flag.startswith("--effort=") and harness == "claude")
+        or (flag.startswith("--reasoning-effort=") and harness == "muse")
+    )
+
+
+def check_set_allow_list(harness: str, old: Sequence[str], new: Sequence[str]) -> None:
+    """Refuse a launch-argument change outside `set`'s allow-list (#2558)."""
+    remaining = _arg_units(old)
+    for unit in _arg_units(new):
+        if unit in remaining:
+            remaining.remove(unit)
+        elif not _allowed_unit(harness, unit):
+            raise AgentDeliveryError(
+                f"changing {unit[0]!r} is not allowed with set; change it in the launch profile (.agentctl/profiles.json) instead"
+            )
+    for unit in _arg_units(new):
+        value: str | None = None
+        if unit[0] == "--mcp-config" and len(unit) > 1:
+            value = unit[1]
+        elif unit[0].startswith("--mcp-config="):
+            value = unit[0][len("--mcp-config="):]
+        if value is not None:
+            path = Path(value)
+            try:
+                info = path.lstat()
+                parent = path.parent.stat()
+            except OSError:
+                info = None
+                parent = None
+            private = bool(
+                info is not None
+                and parent is not None
+                and not stat.S_ISLNK(info.st_mode)
+                and stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.geteuid()
+                and info.st_mode & 0o022 == 0
+                and parent.st_mode & 0o022 == 0
+            )
+            if not path.is_absolute() or not private:
+                raise AgentDeliveryError(
+                    "--mcp-config must be an absolute path to an existing regular file, owned by the caller, not a symlink, not group- or world-writable, in a directory that is not group- or world-writable: "
+                    f"{value!r}"
+                )
+    if any(
+        unit[0] == "--mcp-config" or unit[0].startswith("--mcp-config=")
+        for unit in _arg_units(new)
+    ) and not any(
+        unit[0] == "--strict-mcp-config" or unit[0].startswith("--strict-mcp-config=")
+        for unit in _arg_units(new)
+    ):
+        raise AgentDeliveryError(
+            "--mcp-config may only be set together with --strict-mcp-config; otherwise it adds MCP servers"
+        )
+    for unit in remaining:
+        if not _allowed_unit(harness, unit):
+            raise AgentDeliveryError(
+                f"removing {unit[0]!r} is not allowed with set; change it in the launch profile (.agentctl/profiles.json) instead"
+            )
+
+
+def enforce_safety_arguments(
+    harness: str, argv: Sequence[str], *, codex_non_login_shell: bool = False
+) -> list[str]:
+    """Safety arguments re-applied after record arguments (#2558)."""
+    out: list[str] = []
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if harness == "claude" and item == "--permission-mode":
+            index += 2
+            continue
+        if harness == "claude" and item.startswith("--permission-mode=") and item != "--permission-mode=bypassPermissions":
+            index += 1
+            continue
+        if codex_non_login_shell and harness == "codex" and item in ("-c", "--config"):
+            if index + 1 < len(argv) and argv[index + 1].startswith("allow_login_shell="):
+                index += 2
+                continue
+            out.append(item)
+            index += 1
+            continue
+        if codex_non_login_shell and harness == "codex" and (
+            item.startswith("-c=allow_login_shell=") or item.startswith("--config=allow_login_shell=")
+        ):
+            index += 1
+            continue
+        out.append(item)
+        index += 1
+    if harness == "claude":
+        bypass = "--dangerously-skip-permissions" in out or "--permission-mode=bypassPermissions" in out or any(
+            pair == ("--permission-mode", "bypassPermissions")
+            for pair in zip(out, out[1:], strict=False)
+        )
+        if not bypass:
+            out.append("--dangerously-skip-permissions")
+    elif harness == "codex" and codex_non_login_shell:
+        out.extend(["-c", "allow_login_shell=false"])
+    return out
+
+
+def codex_mcp_server_names() -> list[str]:
+    """MCP server names a Codex user config declares (#2558 status)."""
+    home = os.environ.get("HOME")
+    if not home:
+        return []
+    try:
+        text = (Path(home) / ".codex" / "config.toml").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    names: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[mcp_servers.") and stripped.endswith("]"):
+            name = stripped[len("[mcp_servers."):-1].strip().strip('"').strip("'")
+            if name and name not in names:
+                names.append(name)
+    return names
 
 
 def reasoning_arguments(harness: str, effort: str | None) -> tuple[str, ...]:

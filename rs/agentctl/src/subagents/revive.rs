@@ -1360,11 +1360,11 @@ impl Proof {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Journal {
+pub(super) struct Journal {
     #[serde(skip)]
     expected_bytes: Vec<u8>,
     schema: String,
-    name: String,
+    pub(super) name: String,
     old_token: String,
     new_token: String,
     phase: String,
@@ -1641,7 +1641,7 @@ fn parse_journal(path: &Path) -> Result<Journal> {
     Ok(journal)
 }
 
-fn journals(registry: &Path) -> Result<Vec<Journal>> {
+pub(super) fn journals(registry: &Path) -> Result<Vec<Journal>> {
     let directory = registry.join(".revives");
     match fs::symlink_metadata(&directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2443,14 +2443,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 || profile.mode != record.mode
                 || profile.model != record.model
                 || profile.reasoning_effort != record.reasoning_effort
-                || profile.argv != extras
+                || (record.args_override.is_none() && profile.argv != extras)
                 || !Self::environment_reconstructs(record, &entries, &record.environment_names)
                 || profile.cloud.is_some()
             {
                 return Err(fail("recorded launch profile changed (harness, mode, model, effort, argv, or environment names)"));
             }
             options.environment = entries;
-            options.harness_args = profile.argv.clone();
+            // #2558: arguments changed with `agentctl set` win over the
+            // profile's argv on this relaunch, as on every other.
+            options.harness_args = record
+                .args_override
+                .clone()
+                .unwrap_or_else(|| profile.argv.clone());
         } else {
             if !record.environment_names.is_empty() {
                 return Err(fail(
@@ -2479,10 +2484,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .get(profile_name)
                 .is_some_and(|profile| profile.no_mcp_servers)
             {
+                structured = crate::profiles::strip_mcp_config(&structured);
                 structured.extend(crate::profiles::no_mcp_arguments(
                     &record.harness,
                     &self.registry,
                 )?);
+            }
+        }
+        // Strict-MCP rendering (#2558): from the current profile, never doubled.
+        if let Some(profile_name) = record.profile.as_deref() {
+            let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+            let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
+            if let Some(path) = profiles
+                .get(profile_name)
+                .and_then(|profile| profile.strict_mcp_config.clone())
+            {
+                crate::profiles::check_strict_mcp_file(profile_name, &path)?;
+                structured = crate::profiles::with_strict_mcp(&structured, &path);
             }
         }
         let declared_model = record.declared_model();
@@ -2598,31 +2616,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         native: NativeSession,
         cwd: PathBuf,
     ) -> Result<LaunchPlan> {
-        // Coordinator-lean rendering (#2322): every interactive relaunch (revive, restore,
-        // restart in a fresh tab, turnover) renders the settings again from the current
-        // profile, so the hook names a live agentctl. Headless records render at the
-        // wrapper launch instead.
-        let arguments = match self
-            .profile_for_record(record)
-            .and_then(|profile| profile.coordinator_lean)
-        {
-            Some(policy) if !record.is_headless() => {
-                let mut arguments = self.lean_arguments(&arguments, &policy, &record.name)?;
-                // A lean profile implies no MCP servers; a relaunch that replays arguments
-                // recorded before the profile gained the key has no strict-MCP flags yet.
-                if !arguments
-                    .iter()
-                    .any(|argument| argument == "--strict-mcp-config")
-                {
-                    arguments.extend(crate::profiles::no_mcp_arguments(
-                        &record.harness,
-                        &self.registry,
-                    )?);
-                }
-                arguments
-            }
-            _ => arguments,
-        };
+        // #2558: re-validate a stored override and re-render MCP/strict
+        // on every relaunch; safety arguments end the vector.
+        let arguments = self.render_relaunch_arguments(record, arguments, true)?;
         // #1822: a relaunch (revive, restore, restart in a fresh tab,
         // turnover) from arguments with no bypass flag refuses, as a start
         // would; headless records are exempt (wrapper-mediated approvals).
@@ -5240,6 +5236,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             workspace_label: previous_label.as_deref(),
             native_session: Some((&plan.native.value, "asserted")),
         })?);
+        if candidate.args_override.is_some() {
+            if let Some(spec) = candidate
+                .launch_spec
+                .as_mut()
+                .and_then(|spec| spec.as_object_mut())
+            {
+                spec.insert(
+                    "schema".to_owned(),
+                    Value::String(launch_spec::SCHEMA_SET.to_owned()),
+                );
+            }
+        }
         self.save(&candidate)?;
         checkpoint("candidate-prepared")?;
         let mut journal = Journal {
@@ -6296,15 +6304,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let declared_model = record.declared_model().or_else(|| profile.model.clone());
         let mut structured =
             crate::profiles::reasoning_arguments(&record.harness, declared_effort.as_deref())?;
-        structured.extend(profile.argv.iter().cloned());
+        // #2558: arguments set with `agentctl set` replace the profile's
+        // argv here, as on every other relaunch path; the profile's
+        // strict-MCP pin then applies (never doubled).
+        if let Some(overridden) = &record.args_override {
+            structured.extend(overridden.iter().cloned());
+        } else {
+            structured.extend(profile.argv.iter().cloned());
+        }
+        structured = self.render_relaunch_arguments(record, structured, false)?;
         // As `start` does: a Codex under a launch environment that needs it runs no login shell.
         if record.harness == "codex"
             && self
                 .project_launch_env()?
                 .as_ref()
                 .is_some_and(crate::profiles::LaunchEnv::codex_needs_non_login_shell)
-            && !profile
-                .argv
+            && !structured
                 .iter()
                 .any(|argument| argument.contains("allow_login_shell"))
         {
@@ -6372,6 +6387,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             workspace_label: label,
             native_session: session.as_deref().map(|value| (value, "asserted")),
         })?);
+        if refreshed.args_override.is_some() {
+            if let Some(spec) = refreshed
+                .launch_spec
+                .as_mut()
+                .and_then(|spec| spec.as_object_mut())
+            {
+                spec.insert(
+                    "schema".to_owned(),
+                    Value::String(launch_spec::SCHEMA_SET.to_owned()),
+                );
+            }
+        }
         Ok((refreshed, changed))
     }
 
@@ -6960,6 +6987,9 @@ mod discovery_tests {
             session_value: None,
             model: None,
             model_override: None,
+            args_override: None,
+            user_args: None,
+            args_change: None,
             resolved_model: None,
             resume: None,
             arguments: vec![],

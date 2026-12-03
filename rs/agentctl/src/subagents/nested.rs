@@ -27,7 +27,7 @@ const SESSION_V2: &str = "agentctl-session/v2";
 const SESSION_V3: &str = "agentctl-session/v3";
 const LAUNCH_SCHEMAS: [&str; 2] = ["agentctl-launch/v1", "agentctl-launch/v2"];
 /// Keys every nested row carries.
-const COMMON_FIELDS: [&str; 21] = [
+const COMMON_FIELDS: [&str; 23] = [
     "schema",
     "name",
     "token",
@@ -41,6 +41,8 @@ const COMMON_FIELDS: [&str; 21] = [
     "effective_reasoning_effort",
     "resolved_model",
     "model_override",
+    "args_override",
+    "user_args",
     "masked_paths",
     "masked_paths_override",
     "error",
@@ -267,7 +269,12 @@ fn normalize(
         .filter(|key| {
             !matches!(
                 **key,
-                "resolved_model" | "model_override" | "masked_paths" | "masked_paths_override"
+                "resolved_model"
+                    | "model_override"
+                    | "args_override"
+                    | "user_args"
+                    | "masked_paths"
+                    | "masked_paths_override"
             )
         })
         .all(|key| document.contains_key(*key))
@@ -590,6 +597,12 @@ impl NestedRecord {
         }
         if let Some(overridden) = &record.model_override {
             fields.insert("model_override".to_owned(), json!(overridden));
+        }
+        if let Some(overridden) = &record.args_override {
+            fields.insert("args_override".to_owned(), json!(overridden));
+        }
+        if let Some(user_args) = &record.user_args {
+            fields.insert("user_args".to_owned(), json!(user_args));
         }
         if !record.masked_paths.is_empty() {
             fields.insert("masked_paths".to_owned(), json!(record.masked_paths));

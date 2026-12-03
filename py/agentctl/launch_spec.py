@@ -26,6 +26,10 @@ from typing import cast
 from agentctl.errors import AgentDeliveryError
 
 SCHEMA = "agentctl-launch-spec/v1"
+#: Written only on a record whose launch arguments were changed with
+#: `agentctl set` (#2558): older binaries reject this schema name
+#: outright instead of silently launching the profile's arguments.
+SCHEMA_SET = "agentctl-launch-spec/v2-set"
 FIELD = "launch_spec"
 SOURCES = ("start", "adopt", "anchor", "revive")
 #: Where the recorded conversation came from: chosen by agentctl, reported by Herdr,
@@ -82,7 +86,7 @@ def validate(value: object, *, harness: str, label: str) -> dict[str, object]:
         raise refuse("fields")
     spec = cast(dict[str, object], value)
     captured = spec["captured_at"]
-    if spec["schema"] != SCHEMA or spec["source"] not in SOURCES:
+    if spec["schema"] not in (SCHEMA, SCHEMA_SET) or spec["source"] not in SOURCES:
         raise refuse("schema or source")
     if (isinstance(captured, bool) or not isinstance(captured, (int, float))
             or not math.isfinite(captured) or captured < 0):
@@ -339,6 +343,11 @@ def redact_document(document: dict[str, object]) -> dict[str, object]:
     arguments = result.get("arguments")
     if isinstance(arguments, list):
         result["arguments"] = redacted_argv(cast(list[str], arguments))
+    # #2558: the effective/override views of the same vector redact too.
+    for key in ("effective_args", "args_override", "previous", "user_args"):
+        value = result.get(key)
+        if isinstance(value, list):
+            result[key] = redacted_argv(cast(list[str], value))
     return result
 
 

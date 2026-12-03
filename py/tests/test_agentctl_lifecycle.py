@@ -3657,3 +3657,74 @@ def test_layout_migration_refuses_agents_subdirectory_of_layout2_registry(tmp_pa
     assert not (agents / "agents").exists()
     assert registry_layout.auto_migrate(agents) is None or "could not move" in (registry_layout.auto_migrate(agents) or "")
     assert (agents / "lane-a").is_dir()
+
+
+def test_revive_refuses_a_hand_edited_non_listed_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2558 MUST5 (Python): an override outside the allow-list refuses
+    # the relaunch instead of launching as written.
+    path = _settings_profile(tmp_path)
+    manager, _fake, old = prepare_revive(
+        tmp_path, monkeypatch, harness="claude", profile="claude-recovery",
+        model="opus", harness_args=("--dangerously-skip-permissions",))
+    old.args_override = ["--settings", "/evil.json"]
+    manager._save(old)
+    with pytest.raises(AgentDeliveryError, match="not allowed with set"):
+        manager.revive("worker")
+
+
+def test_revive_uses_record_effort_over_profile_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2558 MUST6 (Python): one effort, the record's, in the launched
+    # vector and the candidate record.
+    path = _settings_profile(tmp_path)
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["profiles"]["claude-recovery"]["reasoning_effort"] = "high"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    path.chmod(0o600)
+    manager, _fake, old = prepare_revive(
+        tmp_path, monkeypatch, harness="claude", profile="claude-recovery",
+        model="opus", harness_args=("--dangerously-skip-permissions",))
+    old.reasoning_effort = "low"
+    manager._save(old)
+    result = manager.revive("worker")
+    assert result["revived"] is True, result
+    new = manager.get("worker")
+    assert new.reasoning_effort == "low"
+    efforts = [pair for pair in zip(new.arguments, new.arguments[1:], strict=False)
+               if pair[0] == "--effort"]
+    assert efforts == [("--effort", "low")], new.arguments
+
+
+def test_python_allow_list_matches_rust_rules() -> None:
+    # #2558 round 10: the same refused vectors in both editions.
+    from agentctl.profiles import check_set_allow_list
+
+    with pytest.raises(AgentDeliveryError, match="--strict-mcp-config|absolute path"):
+        check_set_allow_list(
+            "claude",
+            ["--dangerously-skip-permissions", "--mcp-config", "/tmp/x.json"],
+            ["--dangerously-skip-permissions", "--mcp-config", "/tmp/x.json"],
+        )
+    with pytest.raises(AgentDeliveryError, match="not allowed with set"):
+        check_set_allow_list(
+            "codex",
+            ["--yolo"],
+            ["--yolo", "--strict-mcp-config"],
+        )
+
+
+def test_python_save_stamps_a_set_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2558 round 10: Python writes keep the v2-set stamp.
+    manager, _fake, old = prepare_revive(
+        tmp_path, monkeypatch, harness="claude", profile=None,
+        harness_args=("--dangerously-skip-permissions",))
+    old.args_override = ["--dangerously-skip-permissions"]
+    manager._save(old)
+    document = json.loads(
+        (tmp_path / "registry/agents/worker/agent.json").read_text(encoding="utf-8"))
+    assert document["launch_spec"]["schema"] == "agentctl-launch-spec/v2-set"

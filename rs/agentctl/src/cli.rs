@@ -520,7 +520,7 @@ struct Manage {
 }
 
 #[derive(Args)]
-#[command(group(clap::ArgGroup::new("setting").required(true).args(["standing", "no_standing", "viewer_tab", "no_viewer_tab"])))]
+#[command(group(clap::ArgGroup::new("setting").required(true).args(["standing", "no_standing", "viewer_tab", "no_viewer_tab", "args", "add_arg", "remove_arg", "clear_args"])))]
 struct SetArgs {
     #[command(flatten)]
     agent: Named,
@@ -536,6 +536,18 @@ struct SetArgs {
     /// Clear the agent's named viewer tab, restoring the default unmanaged ranking for it
     #[arg(long)]
     no_viewer_tab: bool,
+    /// Replace the agent's launch arguments (everything after the program), given after a `--` separator, e.g. set NAME --args -- --strict-mcp-config --mcp-config /path/empty.json; takes effect at the next launch or restart, never forces one (#2558)
+    #[arg(long, value_name = "ARG", num_args = 1.., allow_hyphen_values = true)]
+    args: Option<Vec<String>>,
+    /// Append one argument to the agent's launch arguments, or one flag with its value as --flag=value (#2558). Only the strict-MCP pin and the harness effort form may change; the record is stamped so older agentctl builds refuse that agent (not the registry) — do not run set until every agentctl reading this registry runs a build with #2558
+    #[arg(long, value_name = "ARG", allow_hyphen_values = true)]
+    add_arg: Option<String>,
+    /// Remove one flag from the agent's launch arguments, with its value when the flag takes one (#2558)
+    #[arg(long, value_name = "FLAG", allow_hyphen_values = true)]
+    remove_arg: Option<String>,
+    /// Clear the recorded launch-argument override, back to the launch profile's arguments (#2558)
+    #[arg(long)]
+    clear_args: bool,
 }
 
 #[derive(Args)]
@@ -6468,7 +6480,52 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             CoordinatorCommand::Clear => manager.coordinator_clear()?,
         },
         Commands::Set(value) => {
-            if value.viewer_tab.is_some() || value.no_viewer_tab {
+            if let Some(mut args) = value.args {
+                // A leading separator the caller typed is not an argument.
+                if args.first().is_some_and(|first| first == "--") {
+                    args.remove(0);
+                }
+                // A value equal to one of set's own flags was almost
+                // certainly a later option swallowed by --args: refuse
+                // and point at the `--` separator form.
+                if args.iter().any(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "--args"
+                            | "--add-arg"
+                            | "--remove-arg"
+                            | "--clear-args"
+                            | "--standing"
+                            | "--no-standing"
+                            | "--viewer-tab"
+                            | "--no-viewer-tab"
+                            | "--registry"
+                    )
+                }) {
+                    return Err(Failure::Usage(
+                        "--args swallowed one of set's own flags; put the arguments after a `--` separator".to_owned(),
+                    ));
+                }
+                manager.set_launch_args(
+                    &value.agent.name,
+                    &crate::subagents::LaunchArgsChange::Replace(args),
+                )?
+            } else if let Some(arg) = value.add_arg {
+                manager.set_launch_args(
+                    &value.agent.name,
+                    &crate::subagents::LaunchArgsChange::Add(arg),
+                )?
+            } else if value.clear_args {
+                manager.set_launch_args(
+                    &value.agent.name,
+                    &crate::subagents::LaunchArgsChange::Clear,
+                )?
+            } else if let Some(flag) = value.remove_arg {
+                manager.set_launch_args(
+                    &value.agent.name,
+                    &crate::subagents::LaunchArgsChange::Remove(flag),
+                )?
+            } else if value.viewer_tab.is_some() || value.no_viewer_tab {
                 manager.set_viewer_tab(&value.agent.name, value.viewer_tab)?
             } else {
                 manager.set_standing(&value.agent.name, value.standing && !value.no_standing)?
@@ -8764,6 +8821,49 @@ mod tests {
             headless_send_wait(false, Duration::from_secs(900)),
             Duration::from_secs(900)
         );
+    }
+
+    #[test]
+    fn set_launch_arguments_parse_values_that_start_with_a_hyphen() {
+        // #2558 review: the documented forms must parse: --args takes the
+        // harness's own flags, --add-arg/--remove-arg take one flag each.
+        let cli = Cli::try_parse_from([
+            "agentctl",
+            "set",
+            "zz",
+            "--args",
+            "--",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "/p",
+        ])
+        .unwrap();
+        let Some(Commands::Set(value)) = cli.command else {
+            panic!("not set")
+        };
+        // The separator is kept by the parser and stripped at dispatch.
+        assert_eq!(
+            value.args.as_deref(),
+            Some(
+                [
+                    "--".to_owned(),
+                    "--strict-mcp-config".to_owned(),
+                    "--mcp-config".to_owned(),
+                    "/p".to_owned()
+                ]
+                .as_slice()
+            )
+        );
+        let cli = Cli::try_parse_from(["agentctl", "set", "x", "--add-arg", "--verbose"]).unwrap();
+        let Some(Commands::Set(value)) = cli.command else {
+            panic!("not set")
+        };
+        assert_eq!(value.add_arg.as_deref(), Some("--verbose"));
+        let cli = Cli::try_parse_from(["agentctl", "set", "x", "--remove-arg", "--model"]).unwrap();
+        let Some(Commands::Set(value)) = cli.command else {
+            panic!("not set")
+        };
+        assert_eq!(value.remove_arg.as_deref(), Some("--model"));
     }
 
     #[test]

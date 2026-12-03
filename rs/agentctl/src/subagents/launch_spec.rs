@@ -18,6 +18,11 @@
 use super::*;
 
 pub(super) const SCHEMA: &str = "agentctl-launch-spec/v1";
+/// Written only on a record whose launch arguments were changed with
+/// `agentctl set` (#2558): a reader that does not know the override
+/// rejects this schema name outright instead of silently launching
+/// the profile's arguments.
+pub(super) const SCHEMA_SET: &str = "agentctl-launch-spec/v2-set";
 const SOURCES: [&str; 4] = ["start", "adopt", "anchor", "revive"];
 /// Where the conversation came from: chosen by agentctl, reported by Herdr, read from the
 /// harness's own argument vector, or supplied by the caller.
@@ -94,7 +99,7 @@ pub(super) fn validate(value: &Value, harness: &str, label: &str) -> Result<()> 
     if KEYS.iter().any(|key| !spec.contains_key(*key)) {
         return Err(refuse("fields"));
     }
-    if spec["schema"] != SCHEMA
+    if spec["schema"] != SCHEMA && spec["schema"] != SCHEMA_SET
         || !spec["source"]
             .as_str()
             .is_some_and(|source| SOURCES.contains(&source))
@@ -412,6 +417,17 @@ pub(super) fn redact_document(document: &Value) -> Value {
             .filter_map(|item| item.as_str().map(str::to_owned))
             .collect();
         result["arguments"] = json!(redacted_argv(&arguments, false));
+    }
+    // #2558: the effective/override views of the same vector redact too,
+    // and so does a set report's "previous" vector.
+    for key in ["effective_args", "args_override", "previous", "user_args"] {
+        if let Some(arguments) = result.get(key).and_then(Value::as_array) {
+            let arguments: Vec<String> = arguments
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect();
+            result[key] = json!(redacted_argv(&arguments, false));
+        }
     }
     result
 }

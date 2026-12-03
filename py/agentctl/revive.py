@@ -20,7 +20,7 @@ from typing import cast
 from agentctl import agent, launch_spec, registry_layout, sender_header
 from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane, herdr_error_code, muse_hooks_trust_dialog
 from agentctl.errors import AgentDeliveryError, HerdrRunError, HerdrUnavailable, RecoveryAction, _with_recovery
-from agentctl.profiles import LaunchProfile, check_required_env, configuration_root, effective_environment, hooks_trust_policy, load_profiles, reasoning_arguments, require_permission_bypass, required_env_for_launch, validate_structured_harness_argument_conflicts
+from agentctl.profiles import LaunchProfile, check_required_env, check_set_allow_list, configuration_root, effective_environment, enforce_safety_arguments, hooks_trust_policy, load_profiles, reasoning_arguments, require_permission_bypass, required_env_for_launch, validate_structured_harness_argument_conflicts
 from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256,
     _PinnedAgentDirectory, _missing_target, _name, _native_session,
@@ -373,18 +373,41 @@ def _profile_refresh(manager: ManagedAgents, record: AgentRecord) -> _ProfileRef
         structured_resume=True,
     )
     declared_model = record.model_override or selected.model
-    structured = (*reasoning_arguments(record.harness, selected.reasoning_effort),
-                  *selected.argv)
+    declared_effort = record.reasoning_effort or selected.reasoning_effort
+    # #2558: arguments set with `agentctl set` replace the profile's argv
+    # on this relaunch, as in the Rust edition; the strict pin is refused
+    # by name here (only the Rust edition renders it).
+    if selected.strict_mcp_config is not None:
+        raise AgentDeliveryError(
+            f"recorded launch profile {record.profile!r} declares strict_mcp_config, "
+            "which only the Rust edition of agentctl renders; relaunch it with the Rust agentctl"
+        )
+    if selected.no_mcp_servers or selected.coordinator_lean:
+        raise AgentDeliveryError(
+            f"recorded launch profile {record.profile!r} declares no-MCP or coordinator-lean rendering, "
+            "which only the Rust edition of agentctl renders; relaunch it with the Rust agentctl"
+        )
+    if record.args_override is not None:
+        try:
+            check_set_allow_list(record.harness, list(selected.argv), list(record.args_override))
+        except AgentDeliveryError as error:
+            raise AgentDeliveryError(
+                f"{error}; clear the override with `agentctl set {record.name} --clear-args` or restore the launch profile"
+            ) from error
+    base_argv = list(record.args_override) if record.args_override is not None else list(selected.argv)
+    structured = (*reasoning_arguments(record.harness, declared_effort), *base_argv)
     launch_env = manager._project_launch_env()
-    if (record.harness == "codex" and launch_env is not None
-            and launch_env.codex_needs_non_login_shell()
-            and not any("allow_login_shell" in item for item in selected.argv)):
-        structured = (*structured, "-c", "allow_login_shell=false")
+    codex_non_login_shell = bool(
+        record.harness == "codex" and launch_env is not None
+        and launch_env.codex_needs_non_login_shell()
+    )
     base = harness_arguments(record.harness, model=declared_model, extra=structured)
     arguments = launch_spec.replay_arguments(
         record.harness, base, _revive_conversation(record))
+    arguments = tuple(enforce_safety_arguments(
+        record.harness, arguments, codex_non_login_shell=codex_non_login_shell))
     effective = copy.copy(record)
-    effective.reasoning_effort = selected.reasoning_effort
+    effective.reasoning_effort = declared_effort
     entries = _relaunch_environment(effective, selected)
     names = tuple(sorted({entry.partition("=")[0] for entry in entries if "=" in entry}))
     recorded = spec.get("argv")
@@ -393,7 +416,7 @@ def _profile_refresh(manager: ManagedAgents, record: AgentRecord) -> _ProfileRef
     fields: list[str] = []
     if record.model_override is None and record.model != selected.model:
         fields.append("model")
-    if record.reasoning_effort != selected.reasoning_effort:
+    if declared_effort != record.reasoning_effort:
         fields.append("reasoning_effort")
     if tuple(sorted(record.environment_names)) != names:
         fields.append("environment_names")
@@ -402,7 +425,7 @@ def _profile_refresh(manager: ManagedAgents, record: AgentRecord) -> _ProfileRef
     return _ProfileRefresh(
         arguments=tuple(arguments), environment=tuple(entries),
         environment_names=names, model=selected.model,
-        reasoning_effort=selected.reasoning_effort, fields=fields,
+        reasoning_effort=declared_effort, fields=fields,
         flags=launch_spec.changed_flag_names(record.harness, old_argv, list(base)),
     )
 
@@ -948,14 +971,17 @@ def _new_candidate(old: AgentRecord, token: str, policy: _LaunchPolicy) -> Agent
     candidate._unknown = copy.deepcopy(old._unknown)
     candidate._unknown["revived_from"] = old.token
     previous = old.launch_spec
-    candidate.set_launch_spec(launch_spec.build(
+    _spec = launch_spec.build(
         source="revive", captured_at=candidate.created_at, harness=old.harness,
         executable=policy.relay_executable, argv=policy.arguments, cwd=old.cwd, profile=old.profile,
         environment_names=candidate.environment_names, slot=old.slot, slot_project=slot_project,
         slot_isolation=old.slot_isolation,
         workspace_label=None if previous is None else cast("str | None", previous["workspace_label"]),
         native_session=(conversation, "asserted"),
-    ))
+    )
+    if old.args_override is not None:
+        _spec["schema"] = launch_spec.SCHEMA_SET
+    candidate.set_launch_spec(_spec)
     candidate._nested_storage = None
     candidate._session_source = None
     return candidate
