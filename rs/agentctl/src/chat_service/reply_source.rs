@@ -311,9 +311,15 @@ pub(crate) struct ReplySourceWatch {
     /// history), so a skewed transcript only shifts these warnings; capture
     /// itself never consults `began`.
     began_at_millis: Option<u64>,
-    /// Told was seeded from the previous process's reply-source record, so a
-    /// restart never re-warns a warn-only block (#2205).
-    seeded: bool,
+    /// The previous process's late-continuation entries, read when this watch
+    /// was CREATED (before any `record` call of its own could overwrite them):
+    /// a warn-only block matching one was already warned about, so a restart
+    /// never warns again (#2205). The seed comes from the record, not from a
+    /// delivered warning: posting that warning is best effort, so a block the
+    /// owner never actually saw may stay unwarned - acceptable, since the
+    /// alternative is warning on every restart. Unmatched entries stay in the
+    /// record (see `record`) until their block leaves the transcript window.
+    pending_seed: Vec<(String, String, u64)>,
 }
 
 impl Default for ReplySourceWatch {
@@ -327,12 +333,43 @@ impl Default for ReplySourceWatch {
             held_notice: None,
             runaways_told: BTreeSet::new(),
             began_at_millis: None,
-            seeded: false,
+            pending_seed: Vec::new(),
         }
     }
 }
 
 impl ReplySourceWatch {
+    /// A watch that first reads the previous process's reply-source record, so
+    /// its warn-once set survives the restart (#2205): creation is the only
+    /// moment that record is guaranteed unread-overwritten.
+    pub(super) fn new(state: &BridgeState) -> Self {
+        let pending_seed = state
+            .reply_source_record()
+            .map(|previous| {
+                previous["capture_misses"]
+                    .as_array()
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|entry| entry["kind"] == "late-continuation")
+                            .filter_map(|entry| {
+                                Some((
+                                    entry["key"].as_str()?.to_owned(),
+                                    entry["reply_id"].as_str()?.to_owned(),
+                                    entry["block_at_millis"].as_u64()?,
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        Self {
+            pending_seed,
+            ..Self::default()
+        }
+    }
+
     /// This watch, judging a block a miss once it is `grace` old.
     #[cfg(test)]
     pub(super) fn with_grace(grace: Duration) -> Self {
@@ -350,6 +387,15 @@ impl ReplySourceWatch {
             began_at_millis: Some(began_at_millis),
             ..Self::default()
         }
+    }
+
+    /// This watch with `grace` and `began`, seeded from `state`'s record (tests).
+    #[cfg(test)]
+    pub(super) fn seeded_with(grace: Duration, began_at_millis: u64, state: &BridgeState) -> Self {
+        let mut watch = Self::new(state);
+        watch.grace = grace;
+        watch.began_at_millis = Some(began_at_millis);
+        watch
     }
 
     /// One step, as the module documentation describes. Every problem is logged and the next
@@ -445,45 +491,23 @@ impl ReplySourceWatch {
             self.grace,
             began,
         );
-        // Seed told from the previous process's record (reply-source.json holds
-        // key, reply ID and block time): a restart never re-warns a warn-only
-        // block it already warned about (#2205). Only warn-only entries seed.
-        if !self.seeded {
-            self.seeded = true;
-            if let Some(previous) = state.reply_source_record() {
-                let recorded: Vec<(String, String, u64)> = previous["capture_misses"]
-                    .as_array()
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .filter(|entry| entry["kind"] == "late-continuation")
-                            .filter_map(|entry| {
-                                Some((
-                                    entry["key"].as_str()?.to_owned(),
-                                    entry["reply_id"].as_str()?.to_owned(),
-                                    entry["block_at_millis"].as_u64()?,
-                                ))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for miss in misses.iter().filter(|miss| miss.warn_only) {
-                    if recorded.iter().any(|(key, reply_id, at)| {
-                        key == &miss.key
-                            && reply_id == &miss.reply_id
-                            && at == &miss.block_at_millis
-                    }) {
-                        self.told.insert(
-                            told_key(miss),
-                            Told {
-                                miss: miss.clone(),
-                                kind: Kind::Uncaptured,
-                                coordinator: true,
-                                tried_at_millis: None,
-                                attempts: 0,
-                            },
-                        );
-                    }
+        // Apply the creation-time seed: a warn-only block the previous process
+        // already warned about is told here, so it is never warned again.
+        if !self.pending_seed.is_empty() {
+            for miss in misses.iter().filter(|miss| miss.warn_only) {
+                if self.pending_seed.iter().any(|(key, reply_id, at)| {
+                    key == &miss.key && reply_id == &miss.reply_id && at == &miss.block_at_millis
+                }) {
+                    self.told.insert(
+                        told_key(miss),
+                        Told {
+                            miss: miss.clone(),
+                            kind: Kind::Uncaptured,
+                            coordinator: true,
+                            tried_at_millis: None,
+                            attempts: 0,
+                        },
+                    );
                 }
             }
         }
@@ -902,11 +926,32 @@ impl ReplySourceWatch {
                 })
             })
             .collect();
+        // Unmatched seed entries stay recorded until their block leaves the
+        // transcript window, so an early return or an empty first step never
+        // erases the previous process's warnings (#2205).
+        let mut misses = misses;
+        for (key, reply_id, at) in &self.pending_seed {
+            let matched = self.told.values().any(|told| {
+                &told.miss.key == key
+                    && &told.miss.reply_id == reply_id
+                    && &told.miss.block_at_millis == at
+            });
+            if !matched {
+                misses.push(json!({
+                    "key": key,
+                    "kind": "late-continuation",
+                    "reply_id": reply_id,
+                    "block_at_millis": at,
+                    "coordinator_told": false,
+                }));
+            }
+        }
         let document = json!({
             "schema": "agentctl-chat-reply-source/v1",
             "agent": state.config().agent_name,
             "source": source,
             "capture_misses": misses,
+            "began_at_millis": self.began_at_millis.unwrap_or(now),
         });
         if self.written.as_ref() == Some(&document) {
             return;

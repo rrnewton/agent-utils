@@ -742,7 +742,8 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
         .partition(|miss| miss["kind"] == "late-continuation");
     let late_line = (running && !late_misses.is_empty()).then(|| {
         format!(
-            "late continuations: {} late continuation block(s) of {} were not posted;              `agentctl chat late-blocks` lists them",
+            "late continuations: {} late continuation block(s) of {} were not posted; \
+             `agentctl chat late-blocks` lists them",
             late_misses.len(),
             configuration.agent_name
         )

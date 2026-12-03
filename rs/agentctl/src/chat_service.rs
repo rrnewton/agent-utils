@@ -562,8 +562,11 @@ pub fn late_blocks(
     // Judge lateness by the bridge's clock, not this command's start: the last
     // reply-source record the service wrote stands for when it last scanned.
     let state = match state.reply_source_record() {
-        Some(record) => match record["written_at_millis"].as_u64() {
-            Some(written) => state.with_began_at_millis(written),
+        Some(record) => match record["began_at_millis"]
+            .as_u64()
+            .or_else(|| record["written_at_millis"].as_u64())
+        {
+            Some(began) => state.with_began_at_millis(began),
             None => state,
         },
         None => state,
@@ -6157,8 +6160,6 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
     let mut owner_alarm = options
         .owner_alarm_after
         .map(|after| owner_alarm::OwnerAlarm::with_stale(after, options.stale_prompt_cap));
-    // Kept across passes too, so a capture miss is told once (#783 chat-reply-capture-miss).
-    let mut reply_watch = reply_source::ReplySourceWatch::default();
     let mut reminders = reminders;
     let mut health = health;
     // Kept across passes, so a restarted pass does not sweep again at once (#2338).
@@ -6166,6 +6167,9 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
     let mut backoff = ProviderBackoff::new();
     // The state of the agent the bridge serves now: a repoint replaces it between passes.
     let mut state = state.clone();
+    // Kept across passes too, so a capture miss is told once (#783); created
+    // from the state, so its warn-once seed reads the previous record first.
+    let mut reply_watch = reply_source::ReplySourceWatch::new(&state);
     let result = loop {
         // A repoint request applies before the next pass starts, whatever ended the last one: a
         // pass on an agent whose pane is gone fails at its start, before it can look (#677
@@ -6700,7 +6704,7 @@ fn owner_loop<A: ManagedApi + ?Sized>(
     let mut owner_alarm = options
         .owner_alarm_after
         .map(|after| owner_alarm::OwnerAlarm::with_stale(after, options.stale_prompt_cap));
-    let mut reply_watch = reply_source::ReplySourceWatch::default();
+    let mut reply_watch = reply_source::ReplySourceWatch::new(state);
     let mut reminders = reminders;
     let mut health = ServiceHealth::new(manager.registry());
     let mut windows = reply_windows::ReplyWindowWatch::default();
@@ -8076,7 +8080,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
     let mut starts = StartWatch::default();
     let receipts = stop.ack_queue.as_ref();
     let mut approvals = ApprovalRelay::new(state, manager, outbound(control.transport));
-    let mut reply_watch = reply_source::ReplySourceWatch::default();
+    let mut reply_watch = reply_source::ReplySourceWatch::new(state);
     // Poll the event log before any prompt of this pass is composed, so its reply mode
     // reflects whether the log is followed now (#1974, per-prompt with no restart).
     let _ = state.transcript_blocks();
@@ -18354,11 +18358,172 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         );
         // A restart (a fresh watch on the same state) warns nobody again: told
         // is seeded from the record the first watch wrote (#2205 round 6).
-        let mut restarted = reply_source::ReplySourceWatch::with_grace_and_began(
+        let mut restarted = reply_source::ReplySourceWatch::seeded_with(
             Duration::ZERO,
             candidate.delivered_at_millis + 10_800_000,
+            &state,
         );
         restarted.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "no re-warning: {:?}", roots.posts);
+        fs::remove_dir_all(root).ok();
+    }
+
+    // #2205 round 7 (seed timing a): an early-return first step (no transcript
+    // followed yet) must not erase the previous process's warn record, and the
+    // later real step warns nobody again.
+    #[test]
+    fn a_seed_survives_an_early_return_first_step() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        state
+            .submit_reply(&key, "001", "first")
+            .expect("store first");
+        let at = Some(candidate.delivered_at_millis);
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let blocks = vec![chat_runtime::TranscriptBlock {
+            identifier: "002".into(),
+            body: "old two".into(),
+            at_millis: at,
+        }];
+        let state = state
+            .with_transcript_replies(Box::new(HeldBlocks(blocks.clone())))
+            .with_reply_source(source.clone());
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        // First process: warns once and records it.
+        let mut first = reply_source::ReplySourceWatch::with_grace_and_began(
+            Duration::ZERO,
+            candidate.delivered_at_millis + 7_200_000,
+        );
+        let mut roots = RecordingRoots::default();
+        first.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
+        // Restarted watch, seeded at creation; its first step early-returns
+        // (headless log not appeared yet) and must keep the record.
+        let mut restarted = reply_source::ReplySourceWatch::seeded_with(
+            Duration::ZERO,
+            candidate.delivered_at_millis + 10_800_000,
+            &state,
+        );
+        let no_log = crate::chat_transcript::SharedReplySource::default();
+        *no_log.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: None,
+            evidence: crate::chat_transcript::HEADLESS_NO_LOG_EVIDENCE.into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: true,
+        });
+        let resting = state
+            .clone()
+            .with_transcript_replies(Box::new(FollowedEmpty))
+            .with_reply_source(no_log);
+        restarted.step(&resting, &manager, &stop, delivery, Some(&mut roots));
+        let record = state.reply_source_record().expect("record kept");
+        assert!(
+            record["capture_misses"]
+                .as_array()
+                .expect("misses")
+                .iter()
+                .any(|miss| miss["kind"] == "late-continuation"),
+            "{record}"
+        );
+        // The real step afterwards warns nobody again.
+        restarted.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "no re-warning: {:?}", roots.posts);
+        fs::remove_dir_all(root).ok();
+    }
+
+    // #2205 round 7 (seed timing b): a first step with the reader not yet
+    // loaded (no warn-only entries yet) does not lose the seed; when the
+    // blocks appear, the pending seed still suppresses the warning.
+    #[test]
+    fn a_seed_survives_a_first_step_before_the_reader_loads() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        state
+            .submit_reply(&key, "001", "first")
+            .expect("store first");
+        let at = Some(candidate.delivered_at_millis);
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let blocks = vec![chat_runtime::TranscriptBlock {
+            identifier: "002".into(),
+            body: "old two".into(),
+            at_millis: at,
+        }];
+        let loaded = state
+            .clone()
+            .with_transcript_replies(Box::new(HeldBlocks(blocks)))
+            .with_reply_source(source.clone());
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut first = reply_source::ReplySourceWatch::with_grace_and_began(
+            Duration::ZERO,
+            candidate.delivered_at_millis + 7_200_000,
+        );
+        let mut roots = RecordingRoots::default();
+        first.step(&loaded, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
+        // Restarted, seeded at creation; first step sees no blocks at all.
+        let mut restarted = reply_source::ReplySourceWatch::seeded_with(
+            Duration::ZERO,
+            candidate.delivered_at_millis + 10_800_000,
+            &state,
+        );
+        let empty = state
+            .clone()
+            .with_transcript_replies(Box::new(FollowedEmpty))
+            .with_reply_source(source.clone());
+        restarted.step(&empty, &manager, &stop, delivery, Some(&mut roots));
+        restarted.step(&loaded, &manager, &stop, delivery, Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "no re-warning: {:?}", roots.posts);
         fs::remove_dir_all(root).ok();
     }
