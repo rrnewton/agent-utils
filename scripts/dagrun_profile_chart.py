@@ -790,13 +790,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=PROG, description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    speedup = subparsers.add_parser("speedup", help="chart one step from a scaling model")
+    speedup = subparsers.add_parser("speedup", help="chart one step from a scaling model", description="Load the one --step speedup curve from the dagrun scaling-model document --model and render it as a plain static SVG to --output (exact points to --csv-out when given), with the clipped ideal line and resource context.")
     speedup.add_argument("--model", type=Path, required=True)
     speedup.add_argument("--step", required=True)
     speedup.add_argument("--output", type=Path, required=True, metavar="FILE.svg")
     speedup.add_argument("--csv-out", type=Path, metavar="FILE.csv")
 
-    timeline = subparsers.add_parser("timeline", help="chart one step from a sampled CSV trace")
+    timeline = subparsers.add_parser("timeline", help="chart one step from a sampled CSV trace", description="Load the one --step interval rows from the sampled dagrun profile CSV --trace (fixed columns validated first) and render achieved cores and requested jobs as a plain static SVG to --output (exact points to --csv-out when given).")
     timeline.add_argument("--trace", type=Path, required=True)
     timeline.add_argument("--step", required=True)
     timeline.add_argument("--output", type=Path, required=True, metavar="FILE.svg")

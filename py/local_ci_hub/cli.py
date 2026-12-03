@@ -72,21 +72,61 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true")
     p.add_argument("--version", action="version", version="local-ci-hub 0.1.0")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("quickstart")
-    sub.add_parser("userguide")
-    sub.add_parser("doctor")
-    r = sub.add_parser("run"); rs = r.add_subparsers(dest="op", required=True)
-    for op in ("start", "list", "stop", "status", "sweep"):
-        q = rs.add_parser(op)
+    sub.add_parser("quickstart", help="print the five-minute local-only quickstart", description="Print the toy local-only quickstart (config, doctor, run start --wait, receipt show, ledger query) and exit 0 without reading config or running anything.")
+    sub.add_parser("userguide", help="print the local-ci-hub user guide", description="Print the full user guide (objects, config file, host limits, exit codes) and exit 0 without reading config or running anything.")
+    sub.add_parser("doctor", help="check this host and configuration", description="Report whether git, the config, the validate command, provider tooling, and the host-limits file are usable on this host, with measured headroom, live run counts, and every effective host limit; exit 0 only when every check passes.")
+    r = sub.add_parser("run", help="start, list, stop, and sweep validation runs", description="Manage validation executions on this machine (start, list, status, stop, sweep) under the configured validate command and host admission limits; choose the operation as the next argument."); rs = r.add_subparsers(dest="op", required=True)
+    for op, help_text, description_text in (
+        ("start", "start one validation run and wait for it",
+         "Start the configured validate command for --commit/--cell under host admission "
+         "(waiting up to --admission-wait-secs), wait for it to finish, record its "
+         "evidence in the ledger, and exit with its verdict (75 when refused with no result)."),
+        ("list", "list validation runs on this machine",
+         "List the validation run handles recorded on this machine with their states; "
+         "starts and stops nothing."),
+        ("stop", "stop one validation run",
+         "Stop the one running validation named by RUN_ID on this machine and report "
+         "its final state."),
+        ("status", "show validation run states",
+         "Show the validation run handles recorded on this machine with their states "
+         "(the same read as list); starts and stops nothing."),
+        ("sweep", "sweep finished run state and cleanup debt",
+         "Sweep finished run handles and cleanup debt on this machine under the host "
+         "limits, deferring deletions while a measurement hold or host-quiet period is active."),
+    ):
+        q = rs.add_parser(op, help=help_text, description=description_text)
         q.add_argument("--wait", action="store_true"); q.add_argument("--commit", default=""); q.add_argument("--cell", default=""); q.add_argument("--admission-wait-secs", type=float, default=0.0); q.add_argument("run_id", nargs="?")
-    led = sub.add_parser("ledger"); ls = led.add_subparsers(dest="op", required=True)
-    for op in ("append", "publish", "query", "newest-green", "first-bad", "ingest", "digest"):
-        q = ls.add_parser(op)
+    led = sub.add_parser("ledger", help="append, publish, and query ledger evidence", description="Work with the append-only evidence ledger (append, publish, ingest, query, newest-green, first-bad, digest) that receipts are judged from; choose the operation as the next argument."); ls = led.add_subparsers(dest="op", required=True)
+    for op, help_text, description_text in (
+        ("append", "append one result row to the ledger",
+         "Append one evidence row for --commit with --result (default PASS) and "
+         "--cell to the local ledger."),
+        ("publish", "publish local ledger rows",
+         "Publish the local ledger rows through the configured ledger publish channel "
+         "(none or git) and report how many rows the ledger then holds."),
+        ("query", "query ledger rows",
+         "Print ledger evidence rows, or only the rows for --commit when given, "
+         "as text or JSON with --json."),
+        ("newest-green", "newest passing commit for a cell",
+         "Print the newest green (passing) ledger row for --cell, or result none "
+         "when the ledger holds no passing row for it."),
+        ("first-bad", "first failing commit for a cell",
+         "Print the first bad (failing) ledger row for --cell, or result none when "
+         "the ledger holds no failing row for it."),
+        ("ingest", "ingest rows by publishing the ledger",
+         "Ingest pending evidence by publishing the local ledger through its "
+         "configured channel and report how many rows it then holds (the same "
+         "publish path as ledger publish)."),
+        ("digest", "print one row's evidence digest",
+         "Print the evidence digest of the first ledger row for --commit, naming "
+         "whether the digest is the row's external digest or the built-in canonical digest."),
+    ):
+        q = ls.add_parser(op, help=help_text, description=description_text)
         q.add_argument("--commit", default=""); q.add_argument("--result", default="PASS"); q.add_argument("--cell", default="")
-    rec = sub.add_parser("receipt"); rec.add_argument("op", choices=["show", "verify", "era-list"]); rec.add_argument("commit", nargs="?", default="")
-    rem = sub.add_parser("remote"); rem.add_argument("op", choices=["status", "dispatch"]); rem.add_argument("--workflow", default=""); rem.add_argument("--ref", default="")
-    hea = sub.add_parser("health"); hea.add_argument("--probe", default="")
-    lan = sub.add_parser("land"); lan.add_argument("op", choices=["acquire", "release", "run", "verify"]); lan.add_argument("--holder", default="agent"); lan.add_argument("--commit", default=""); lan.add_argument("--target", default="HEAD"); lan.add_argument("command", nargs="*")
+    rec = sub.add_parser("receipt", help="show or verify the verdict for one commit", description="Show the receipt verdict for one exact commit (show/verify), or generate the frozen below-schema-6 era list bounded by a cutoff record id (era-list); exit 0 only when the commit qualifies."); rec.add_argument("op", choices=["show", "verify", "era-list"]); rec.add_argument("commit", nargs="?", default="")
+    rem = sub.add_parser("remote", help="read or dispatch remote GitHub validation", description="Report remote provider status (status) or dispatch the configured GitHub workflow --workflow at --ref (dispatch); with provider none this stays local and reports disabled."); rem.add_argument("op", choices=["status", "dispatch"]); rem.add_argument("--workflow", default=""); rem.add_argument("--ref", default="")
+    hea = sub.add_parser("health", help="run the configured health probes", description="Run the configured health probes (only --probe when named) and report pass or fail; scheduling of probes is external to this tool."); hea.add_argument("--probe", default="")
+    lan = sub.add_parser("land", help="acquire, release, run under, and verify the landing lock", description="Landing primitives over the single-holder lock: acquire or release it as --holder, run one command while holding it (run), or verify --commit is an ancestor of --target (verify)."); lan.add_argument("op", choices=["acquire", "release", "run", "verify"]); lan.add_argument("--holder", default="agent"); lan.add_argument("--commit", default=""); lan.add_argument("--target", default="HEAD"); lan.add_argument("command", nargs="*")
     args = p.parse_args(argv)
     if args.cmd == "quickstart":
         print(QUICKSTART); return 0

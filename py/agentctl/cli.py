@@ -257,11 +257,11 @@ def parser() -> argparse.ArgumentParser:
         "agentctl alias list")
     alias_commands = alias.add_subparsers(dest="alias_command", required=True, metavar="COMMAND")
     alias_list = alias_commands.add_parser("list", help="list the live rename aliases as JSON (expired ones are removed)",
-        allow_abbrev=False)
+        allow_abbrev=False, description="List the live rename aliases kept by rename --keep-alias as JSON, removing expired aliases as they are encountered; takes no name.")
     root.share_stop_context(alias_list)
     _common(alias_list, inherited=True)
     alias_rm = alias_commands.add_parser("rm", help="remove one alias now; the old name is unknown afterwards",
-        allow_abbrev=False)
+        allow_abbrev=False, description="Remove the one rename alias NAME immediately so the old name stops resolving and is unknown afterwards; the renamed session itself is unchanged.")
     root.share_stop_context(alias_rm)
     _common(alias_rm, inherited=True)
     alias_rm.add_argument("name", metavar="NAME", help="registered session name (lowercase letters, digits, hyphens)")
@@ -542,7 +542,7 @@ def parser() -> argparse.ArgumentParser:
     root.share_stop_context(skill)
     _common(skill, inherited=True)
     skill_commands = skill.add_subparsers(dest="skill_command", required=True, metavar="COMMAND")
-    install = skill_commands.add_parser("install", help="Install for Codex, Claude, and Muse.", allow_abbrev=False)
+    install = skill_commands.add_parser("install", help="Install for Codex, Claude, and Muse.", allow_abbrev=False, description="Install the bundled agentctl harness skill for Codex, Claude, and Muse (or only the --harness targets named, repeatable); --force replaces divergent regular SKILL.md content and symlinks are always refused.")
     root.share_stop_context(install)
     _common(install, inherited=True)
     install.add_argument("--harness", action="append", choices=("codex", "claude", "muse"), default=[],

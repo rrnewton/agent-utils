@@ -197,9 +197,18 @@ def main(argv: list[str] | None = None) -> int:
         description="Shared host memory-floor admission (#2062); see the file header "
                     "for the file contract both teams read.")
     sub = parser.add_subparsers(dest="action", required=True)
-    for name, help_text in (("check", "print one JSON verdict (exit 0 admit, 78 not yet)"),
-                            ("wait", "poll until admitted, printing changed verdicts")):
-        cmd = sub.add_parser(name, help=help_text)
+    for name, help_text, description_text in (
+        ("check", "print one JSON verdict (exit 0 admit, 78 not yet)",
+         "Print one JSON admission verdict for a --class job needing --need-gib "
+         "against the shared host memory floor (MemAvailable - need >= floor, from "
+         "--config/--meminfo or their defaults); exit 0 admit, 78 not yet, "
+         "2 malformed config or meminfo."),
+        ("wait", "poll until admitted, printing changed verdicts",
+         "Poll the shared host memory-floor admission for a --class job needing "
+         "--need-gib every poll_s, printing each changed JSON verdict, and exit 0 "
+         "once admitted; malformed config or meminfo exits 2."),
+    ):
+        cmd = sub.add_parser(name, help=help_text, description=description_text)
         cmd.add_argument("--class", dest="cls", choices=_CLASSES, required=True,
                          help="heavy: a validation, full build or test run; "
                               "light: a single check or rerun step")

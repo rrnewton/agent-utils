@@ -194,9 +194,9 @@ def _launcher(args: argparse.Namespace) -> int:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="mode", required=True)
-    launcher = subparsers.add_parser("launcher")
-    engine = subparsers.add_parser("engine")
-    command = subparsers.add_parser("command")
+    launcher = subparsers.add_parser("launcher", help="launch the mock engine tree (test only)", description="Test only: start the mock engine in its own session under --cwd with control directory --control-dir, stay alive as its launcher parent (even across an engine crash), and forward termination to the whole tree.")
+    engine = subparsers.add_parser("engine", help="run the mock request engine (test only)", description="Test only: start the holding command child, write launcher/engine/command PIDs to --ready-file, then serve write/exec/stop request files from --control-dir until stopped.")
+    command = subparsers.add_parser("command", help="hold one file open (test only)", description="Test only: change to --cwd, open --hold-file, and hold it open while sleeping, so process-use scans observe a real descendant holding a slot file.")
     for child in (launcher, engine):
         child.add_argument("--cwd", required=True)
         child.add_argument("--control-dir", required=True)

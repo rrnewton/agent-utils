@@ -112644,7 +112644,7 @@ def _argparse_needs_regrouping() -> bool:
 
     root = _Probe(add_help=False)
     commands = root.add_subparsers(dest="command")
-    child = commands.add_parser("send", add_help=False)
+    child = commands.add_parser("send", add_help=False, help="probe send parser (internal)", description="Internal probe subparser used only to detect whether this argparse build regroups an optional positional after options; it parses a fixed sample argv and is not a user-facing send command.")
     child.add_argument("name")
     child.add_argument("text", nargs="?")
     child.add_argument("--flag", action="store_true")

@@ -251,11 +251,11 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         help="apparent size in bytes for --path (default: the configured size_bytes)",
     )
     wt_create.set_defaults(handler=_cmd_wt_image_create)
-    wt_mount = wt_actions.add_parser("mount", help="mount the worktrees image at its configured mount point")
+    wt_mount = wt_actions.add_parser("mount", help="mount the worktrees image at its configured mount point", description="Mount the configured worktrees image file at its configured mount point so slot worktrees inside it become available; the image must already have been created.")
     wt_mount.set_defaults(handler=_cmd_wt_image_mount)
-    wt_unmount = wt_actions.add_parser("unmount", help="unmount the worktrees image")
+    wt_unmount = wt_actions.add_parser("unmount", help="unmount the worktrees image", description="Unmount the worktrees image from its configured mount point; slot worktrees inside it become unavailable until it is mounted again.")
     wt_unmount.set_defaults(handler=_cmd_wt_image_unmount)
-    wt_status = wt_actions.add_parser("status", help="show image file, mount state, and allocated bytes")
+    wt_status = wt_actions.add_parser("status", help="show image file, mount state, and allocated bytes", description="Show the worktrees image file, whether it is mounted and where, and its allocated bytes, as human text or JSON (--format); read-only.")
     wt_status.add_argument("--format", choices=("human", "json"), default="human")
     wt_status.set_defaults(handler=_cmd_wt_image_status)
     wt_collapse = wt_actions.add_parser(
@@ -281,10 +281,10 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         help="perform the collapse (default: dry run - report only)",
     )
     wt_collapse.set_defaults(handler=_cmd_wt_image_collapse_binds)
-    wt_grow = wt_actions.add_parser("grow", help="grow the image online (truncate, loop refresh, resize)")
+    wt_grow = wt_actions.add_parser("grow", help="grow the image online (truncate, loop refresh, resize)", description="Grow the mounted worktrees image online to --to-size-bytes: truncate the image file larger, refresh its loop device, and resize the filesystem in place without unmounting slots.")
     wt_grow.add_argument("--to-size-bytes", type=int, required=True, help="new apparent size in bytes")
     wt_grow.set_defaults(handler=_cmd_wt_image_grow)
-    wt_trim = wt_actions.add_parser("trim", help="return freed guest blocks to the host (fstrim)")
+    wt_trim = wt_actions.add_parser("trim", help="return freed guest blocks to the host (fstrim)", description="Return blocks freed inside the mounted worktrees image to the host with fstrim, so the sparse image file can shrink its host allocation.")
     wt_trim.set_defaults(handler=_cmd_wt_image_trim)
     wt_seed = wt_actions.add_parser(
         "seed-eden-backing",

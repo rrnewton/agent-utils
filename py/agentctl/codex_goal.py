@@ -297,13 +297,13 @@ def _main(argv: Sequence[str] | None = None) -> int:
     transport.add_argument("--command-json", help="explicit transport argv as a JSON string array")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("get").add_argument("session_id")
-    setter = commands.add_parser("set")
+    commands.add_parser("get", help="print one session's native Codex goal", description="Return the native Codex goal saved for SESSION_ID as JSON (null when absent) through the app-server, without starting, resuming, or submitting input to the thread.").add_argument("session_id")
+    setter = commands.add_parser("set", help="update one session's native Codex goal", description="Update the native Codex goal for SESSION_ID, sending only the fields given (--objective, --status, --token-budget); a separate stdio server updates saved state without guaranteeing a wakeup of the owning process.")
     setter.add_argument("session_id")
     setter.add_argument("--objective")
     setter.add_argument("--status", choices=_STATUSES)
     setter.add_argument("--token-budget", type=int)
-    commands.add_parser("clear").add_argument("session_id")
+    commands.add_parser("clear", help="clear one session's native Codex goal", description="Clear the saved native Codex goal for SESSION_ID and print null, without submitting a prompt or resuming the thread.").add_argument("session_id")
     args = parser.parse_args(argv)
     command: Sequence[str] | None = ("codex", "app-server", "--stdio") if args.stdio else None
     try:

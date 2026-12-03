@@ -1237,7 +1237,7 @@ def _root_terminator_ends_options(parser_name: str) -> bool:
 
     probe = argparse.ArgumentParser(prog="probe")
     if parser_name == "agentctl":
-        probe.add_subparsers(dest="command").add_parser("start")
+        probe.add_subparsers(dest="command").add_parser("start", help="probe start subcommand (test only)", description="Test-only probe subparser: a single start subcommand used to check how this Python's argparse treats a leading -- before a subcommand name; not a user command.")
         parse, arguments = probe.parse_args, ["--", "start"]
     else:
         probe.add_argument("command", nargs="?", choices=("start",))

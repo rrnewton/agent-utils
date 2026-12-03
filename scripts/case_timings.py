@@ -1053,7 +1053,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="run the offline controls")
     sub = parser.add_subparsers(dest="command")
-    report = sub.add_parser("report", help="verify a timing directory and print the bounded report")
+    report = sub.add_parser("report", help="verify a timing directory and print the bounded report", description="Verify every timing record in --dir against its collected inventory exactly (each --expected-gate must have left a primary record), then print the bounded report: per-runner totals and the --slowest slowest cases.")
     report.add_argument("--dir", type=Path, required=True)
     report.add_argument("--slowest", type=int, default=20)
     report.add_argument(
@@ -1063,20 +1063,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="gate that must have left a primary record (repeatable)",
     )
     weights = sub.add_parser(
-        "weights", help="write pytest family shard weights from a timing directory"
+        "weights", help="write pytest family shard weights from a timing directory",
+        description="Total recorded seconds per pytest family from the timing records in --dir and write the shard weights run_pytest_shard.py balances by to --out.",
     )
     weights.add_argument("--dir", type=Path, required=True)
     weights.add_argument("--out", type=Path, required=True)
-    cargo = sub.add_parser("run-cargo", help="run cargo test with per-case timings")
+    cargo = sub.add_parser("run-cargo", help="run cargo test with per-case timings", description="Run the cargo test command after -- with per-case timings for gate --gate: build with cargo test --no-run, execute each test binary's JSON event stream timed on arrival, inventory with --list, and run doctests as their own cases.")
     cargo.add_argument("--gate", default=None, help="owning validation gate")
     cargo.add_argument("cargo_argv", nargs=argparse.REMAINDER, help="cargo test ... after --")
-    for name, help_text in (
-        ("ingest-junit", "normalize a JUnit XML file"),
-        ("ingest-playwright", "normalize a Playwright JSON report file"),
-        ("ingest-node-tap", "normalize node:test TAP output from a file"),
-        ("ingest-libtest-json", "normalize libtest JSON events from stdin, timed on arrival"),
+    for name, help_text, description_text in (
+        ("ingest-junit", "normalize a JUnit XML file",
+         "Normalize the JUnit XML FILE into one case-timing record for --gate "
+         "(runner --runner) written to --out, in the shared agent-utils-case-timing/v1 schema."),
+        ("ingest-playwright", "normalize a Playwright JSON report file",
+         "Normalize the Playwright JSON report FILE into one case-timing record "
+         "for --gate written to --out, in the shared agent-utils-case-timing/v1 schema."),
+        ("ingest-node-tap", "normalize node:test TAP output from a file",
+         "Normalize node:test TAP output read from FILE into one case-timing "
+         "record for --gate written to --out, in the shared agent-utils-case-timing/v1 schema."),
+        ("ingest-libtest-json", "normalize libtest JSON events from stdin, timed on arrival",
+         "Normalize libtest JSON events read from stdin, timed on arrival, into "
+         "one case-timing record for --gate written to --out, in the shared "
+         "agent-utils-case-timing/v1 schema."),
     ):
-        ingest = sub.add_parser(name, help=help_text)
+        ingest = sub.add_parser(name, help=help_text, description=description_text)
         if name != "ingest-libtest-json":
             ingest.add_argument("file", type=Path)
         ingest.add_argument("--runner", default=None, help="runner name (ingest-junit only)")
