@@ -2046,7 +2046,7 @@ pub fn tick<A: ManagedApi + ?Sized>(
         },
         &mut control,
     )?;
-    end_dead_bindings(&state, manager);
+    end_dead_bindings(&state, manager, manager, true);
     report.merge(recover_pass(
         &state,
         manager,
@@ -6833,9 +6833,33 @@ fn send_parent_notices<A: ManagedApi + ?Sized>(
 /// former token) or vanished, and move waiting requests off a gone agent
 /// so none sits un-typed without the thread's notice. See
 /// `BridgeState::reconcile_thread_bindings` for the token rules.
-fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &ManagedAgents<'_, A>) {
-    let snapshot = chat_runtime::bang::snapshot(manager.registry());
-    match state.reconcile_thread_bindings(&snapshot, manager) {
+fn end_dead_bindings<A: ManagedApi + ?Sized>(
+    state: &BridgeState,
+    manager: &ManagedAgents<'_, A>,
+    delivery: &dyn chat_runtime::CoordinatorDelivery,
+    scan_orphans: bool,
+) {
+    // A pass with no active binding and no orphan scan has nothing to
+    // reconcile: skip the registry read and the request scan entirely.
+    if !scan_orphans
+        && state
+            .thread_bindings()
+            .is_ok_and(|bindings| bindings.iter().all(|binding| !binding.is_active()))
+    {
+        return;
+    }
+    // A registry that could not be read completely proves nothing about
+    // any agent: skip this pass rather than end every binding (#2744).
+    let snapshot = match chat_runtime::bang::snapshot_checked(manager.registry()) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            service_log(format_args!(
+                "agentctl: chat bang: binding reconcile skipped, registry unreadable: {error}"
+            ));
+            return;
+        }
+    };
+    match state.reconcile_thread_bindings(&snapshot, delivery, scan_orphans) {
         Ok(outcome) => {
             for (thread, old, new) in &outcome.followed {
                 service_log(format_args!(
@@ -6947,7 +6971,15 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             reminder_waiting = reminders.settle(state, manager, stop);
         }
     }
-    end_dead_bindings(state, manager);
+    end_dead_bindings(
+        state,
+        manager,
+        &CancellableDelivery {
+            manager,
+            runtime: StopRuntime::new(stop),
+        },
+        true,
+    );
     let recovery = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
     enqueue_report_backlog(&mut direct_keys, &recovery, overflowed);
     notes.log(&recovery);
@@ -7034,7 +7066,15 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             take_reply_wakes(state, reply_wakes, &mut direct_keys, overflowed);
         }
         send_parent_notices(state, manager);
-        end_dead_bindings(state, manager);
+        end_dead_bindings(
+            state,
+            manager,
+            &CancellableDelivery {
+                manager,
+                runtime: StopRuntime::new(stop),
+            },
+            false,
+        );
         let recover = direct_keys.is_empty() && overflowed.swap(false, Ordering::SeqCst);
         // A rescan tries every prompt waiting to be typed, so a due scan retries none of its own
         // when one runs. Nor does it while the status the loop last learned from Herdr is other
@@ -8115,7 +8155,15 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
     // Poll the event log before any prompt of this pass is composed, so its reply mode
     // reflects whether the log is followed now (#1974, per-prompt with no restart).
     let _ = state.transcript_blocks();
-    end_dead_bindings(state, manager);
+    end_dead_bindings(
+        state,
+        manager,
+        &CancellableDelivery {
+            manager,
+            runtime: StopRuntime::new(stop),
+        },
+        true,
+    );
     let recovery = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
     enqueue_report_backlog(&mut direct_keys, &recovery, overflowed);
     starts.note(&recovery);

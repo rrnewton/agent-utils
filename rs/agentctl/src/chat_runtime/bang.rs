@@ -115,40 +115,102 @@ pub(crate) enum BindingResolution {
 }
 
 /// Resolve `binding` against registry `agents` (see [`BindingResolution`]).
+///
+/// The four lineage cases, and why each resolves as it does:
+///
+/// - a plain rename keeps the generation's current token, so the record
+///   whose *current* token matches follows under its new name (`Follow`);
+/// - a plain same-name revive rotates the token but lists the bound token
+///   among its former tokens when that token is referenced by an edge or
+///   the coordinator designation, so the same name stays `Alive` and the
+///   stored token is refreshed;
+/// - a revive under a new name (revive plus rename) is `Dead`: the revived
+///   record's current token is new and the bound token is at most a former
+///   token, which is exactly the successor shape, so the binding ends and
+///   the owner can bind the new agent deliberately;
+/// - a same-name revive whose token is referenced by no edge or
+///   designation carries no former-token lineage at all, so it too is
+///   `Dead`. Ending is the safe side in every ambiguous case: the thread
+///   gets a notice and later messages go to the coordinator, never to an
+///   agent whose identity was not proved.
+///
+/// A binding with an empty stored token proves nothing about any record,
+/// so it is `Dead` rather than alive for whichever same-name agent runs.
 pub(crate) fn resolve_binding(binding: &ThreadBinding, agents: &[BangAgent]) -> BindingResolution {
+    if binding.agent_token.is_empty() {
+        return BindingResolution::Dead;
+    }
     let running = |agent: &BangAgent| matches!(agent.lifecycle.as_str(), "running" | "starting");
-    if !binding.agent_token.is_empty() {
-        if let Some(agent) = agents
-            .iter()
-            .find(|agent| !agent.token.is_empty() && agent.token == binding.agent_token)
-        {
-            if !running(agent) {
-                return BindingResolution::Dead;
-            }
-            return if agent.name == binding.agent_name {
-                BindingResolution::Alive {
-                    agent_token: agent.token.clone(),
-                }
-            } else {
-                BindingResolution::Follow {
-                    agent_name: agent.name.clone(),
-                    agent_token: agent.token.clone(),
-                }
-            };
+    if let Some(agent) = agents
+        .iter()
+        .find(|agent| !agent.token.is_empty() && agent.token == binding.agent_token)
+    {
+        if !running(agent) {
+            return BindingResolution::Dead;
         }
+        return if agent.name == binding.agent_name {
+            BindingResolution::Alive {
+                agent_token: agent.token.clone(),
+            }
+        } else {
+            BindingResolution::Follow {
+                agent_name: agent.name.clone(),
+                agent_token: agent.token.clone(),
+            }
+        };
     }
     let Some(agent) = agents.iter().find(|agent| agent.name == binding.agent_name) else {
         return BindingResolution::Dead;
     };
-    let same_lineage = binding.agent_token.is_empty()
-        || agent.token == binding.agent_token
-        || agent.former_tokens.contains(&binding.agent_token);
+    let same_lineage =
+        agent.token == binding.agent_token || agent.former_tokens.contains(&binding.agent_token);
     if running(agent) && same_lineage {
         BindingResolution::Alive {
             agent_token: agent.token.clone(),
         }
     } else {
         BindingResolution::Dead
+    }
+}
+
+/// Why a binding is ending, for its thread notice (#2744).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeadReason {
+    /// A record with the bound name exists and is not running.
+    Stopped,
+    /// A successor or an unrelated record holds the name or the lineage.
+    Replaced,
+    /// No record carries the bound name or token.
+    Vanished,
+}
+
+impl DeadReason {
+    /// The notice's middle sentence for this reason.
+    pub(crate) fn sentence(self) -> &'static str {
+        match self {
+            DeadReason::Stopped => "the agent stopped",
+            DeadReason::Replaced => "the agent was replaced",
+            DeadReason::Vanished => "the agent is gone",
+        }
+    }
+}
+
+/// Classify why `binding` is dead against `agents`, for its notice.
+pub(crate) fn dead_reason(binding: &ThreadBinding, agents: &[BangAgent]) -> DeadReason {
+    let by_name = agents.iter().find(|agent| agent.name == binding.agent_name);
+    if let Some(agent) = by_name {
+        if matches!(agent.lifecycle.as_str(), "running" | "starting") {
+            return DeadReason::Replaced;
+        }
+        return DeadReason::Stopped;
+    }
+    let lineage = agents.iter().any(|agent| {
+        agent.token == binding.agent_token || agent.former_tokens.contains(&binding.agent_token)
+    });
+    if lineage {
+        DeadReason::Replaced
+    } else {
+        DeadReason::Vanished
     }
 }
 
@@ -264,6 +326,23 @@ fn edge_agent_token(value: &Value, key: &str) -> Option<(String, String)> {
 /// Read the registry at `registry` for a `!who` answer. Unreadable records are skipped,
 /// as `agentctl tree` skips them.
 pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
+    snapshot_strict(registry, false).unwrap_or_else(|_| BangSnapshot {
+        coordinator: None,
+        host: "this host".to_owned(),
+        agents: Vec::new(),
+    })
+}
+
+/// [`snapshot`], but refusing a partial read (#2744): an error names the
+/// listing or record that could not be read, so a caller deciding whether
+/// a bound agent is *gone* never acts on a registry it only half read. A
+/// name absent from a complete listing is confirmed absent: its registry
+/// directory is not there.
+pub(crate) fn snapshot_checked(registry: &Path) -> Result<BangSnapshot, String> {
+    snapshot_strict(registry, true)
+}
+
+fn snapshot_strict(registry: &Path, strict: bool) -> Result<BangSnapshot, String> {
     let host = crate::subagents::local_hostname()
         .map(|name| name.split('.').next().unwrap_or(&name).to_owned())
         .unwrap_or_else(|| "this host".to_owned());
@@ -285,17 +364,40 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
             })
             .unwrap_or_default();
     let restore_agents = crate::subagents::restore_agent_names(registry);
-    let names = agent_queue::registry::names(registry).unwrap_or_default();
+    let names = match agent_queue::registry::names(registry) {
+        Ok(names) => names,
+        Err(error) if strict => {
+            return Err(format!(
+                "the registry at {} could not be listed: {error}",
+                registry.display()
+            ));
+        }
+        Err(_) => Vec::new(),
+    };
     let mut agents: Vec<BangAgent> = Vec::new();
     for name in &names {
-        let Ok(directory) = agent_queue::registry::directory(registry, name) else {
-            continue;
+        let directory = match agent_queue::registry::directory(registry, name) {
+            Ok(directory) => directory,
+            Err(error) if strict => {
+                return Err(format!("agent {name}'s registry directory: {error}"));
+            }
+            Err(_) => continue,
         };
-        let Ok(bytes) = std::fs::read(directory.join("agent.json")) else {
-            continue;
+        let bytes = match std::fs::read(directory.join("agent.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if strict => {
+                return Err(format!("agent {name}'s record could not be read: {error}"));
+            }
+            Err(_) => continue,
         };
-        let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
+        let record = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(record) => record,
+            Err(error) if strict => {
+                return Err(format!(
+                    "agent {name}'s record could not be parsed: {error}"
+                ));
+            }
+            Err(_) => continue,
         };
         let profile = text(&record, "profile");
         let resolved_model = text(&record, "resolved_model");
@@ -394,11 +496,11 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
         agent.pinned = pinned;
         agent.pinned_source = source.to_owned();
     }
-    BangSnapshot {
+    Ok(BangSnapshot {
         coordinator,
         host,
         agents,
-    }
+    })
 }
 
 const MAX_WHO_AGENTS: usize = 50;
@@ -868,6 +970,32 @@ mod tests {
             ),
             BindingResolution::Dead
         );
+    }
+
+    #[test]
+    fn checked_snapshot_refuses_a_partial_registry_read() {
+        // #2744: a caller deciding an agent is gone must never act on a
+        // registry it only half read.
+        let registry =
+            std::env::temp_dir().join(format!("bang-checked-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&registry);
+        let directory = registry.join("agents").join("worker");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("agent.json"),
+            r#"{"token":"t-w","lifecycle":"running","harness":"claude"}"#,
+        )
+        .unwrap();
+        let checked = snapshot_checked(&registry).unwrap();
+        assert_eq!(checked.agents.len(), 1);
+        assert_eq!(checked.agents[0].name, "worker");
+        // One unreadable record refuses the whole checked read, while
+        // the tolerant snapshot still answers for display.
+        std::fs::write(directory.join("agent.json"), "not json").unwrap();
+        let error = snapshot_checked(&registry).unwrap_err();
+        assert!(error.contains("worker"), "{error}");
+        assert_eq!(snapshot(&registry).agents.len(), 0);
+        std::fs::remove_dir_all(&registry).unwrap();
     }
 
     #[test]

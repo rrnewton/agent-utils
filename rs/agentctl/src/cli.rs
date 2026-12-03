@@ -2555,7 +2555,7 @@ enum ChatCommand {
     /// End one thread's binding durably, with the thread notice, so nobody
     /// hand-edits thread-bindings.json (#2744)
     #[command(
-        after_help = "Examples:\n  agentctl chat unbind --bridge-state ~/.local/state/agentctl/chat spaces/example/threads/one\n  agentctl --registry ~/project/.agentctl chat unbind --bridge NAME spaces/example/threads/one\n\nEnds the active binding for THREAD_ID (the provider thread name, as `chat thread` prints it): the binding is marked ended (reason coordinator-unbind) in thread-bindings.json under the state lock, and the notice `Binding to NAME ended. Messages in this thread now go to the coordinator.` is queued for the thread and posted at once when the bridge can post, else by the running service. Later messages in the thread are ordinary coordinator requests, and waiting requests the binding left are moved to the coordinator by the service's next pass. Prints one JSON object (schema agentctl-chat-unbind/v1): thread_id, channel_id, agent, ended_reason, notice, notice_posted. Exit status: 0 once ended; 1 when the thread has no active binding or the state cannot be read or written; 2 for a usage error."
+        after_help = "Examples:\n  agentctl chat unbind --bridge-state ~/.local/state/agentctl/chat spaces/example/threads/one\n  agentctl --registry ~/project/.agentctl chat unbind --bridge NAME spaces/example/threads/one\n\nEnds the active binding for THREAD_ID (the provider thread name, as `chat thread` prints it): the binding is marked ended (reason coordinator-unbind) in thread-bindings.json under the state lock, and the notice `Binding to NAME ended. Messages in this thread now go to the coordinator.` is queued for the thread and posted at once when the bridge can post, else by the running service. Later messages in the thread are ordinary coordinator requests; a request already admitted for the bound agent keeps that target, as with the owner's `!end`. Prints one JSON object (schema agentctl-chat-unbind/v1): thread_id, channel_id, agent, ended_reason, notice, notice_posted. Exit status: 0 once ended; 1 when the thread has no active binding or the state cannot be read or written; 2 for a usage error."
     )]
     Unbind(ChatUnbind),
     /// Run one bounded delivery, terminal-capture, and outbound recovery pass; its sends wait for
@@ -9942,7 +9942,7 @@ mod tests {
             "chat",
             "unbind",
             "--bridge-state",
-            "/tmp/chat-state",
+            "chat-state",
             "spaces/example/threads/one",
         ])
         .expect("parse chat unbind");

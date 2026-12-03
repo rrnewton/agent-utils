@@ -16786,8 +16786,10 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             }
         }
         if ended {
-            self.save_thread_bindings(&bindings)?;
+            // Queue first: a crash between the two writes must not lose
+            // the notice, and queueing it is idempotent (#2744).
             self.queue_bang_post(&notice)?;
+            self.save_thread_bindings(&bindings)?;
         }
         Ok(ended)
     }
@@ -16817,8 +16819,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             }
         }
         if followed {
-            self.save_thread_bindings(&bindings)?;
             self.queue_bang_post(&notice)?;
+            self.save_thread_bindings(&bindings)?;
         }
         Ok(followed)
     }
@@ -16861,17 +16863,21 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// ended thread's notice already says its messages now go there. A
     /// request its old agent's queue may already have typed is never typed
     /// again: typed ones are recorded delivered, unsure ones uncertain.
-    pub fn reconcile_thread_bindings(
+    pub(crate) fn reconcile_thread_bindings(
         &self,
         snapshot: &bang::BangSnapshot,
         delivery: &dyn CoordinatorDelivery,
+        scan_orphans: bool,
     ) -> Result<BindingReconcile> {
         let mut outcome = BindingReconcile::default();
         let bindings = self.thread_bindings()?;
         for binding in bindings.iter().filter(|binding| binding.is_active()) {
             match bang::resolve_binding(binding, &snapshot.agents) {
                 bang::BindingResolution::Alive { agent_token } => {
-                    self.refresh_binding_token(&binding.thread_id, &agent_token)?;
+                    // Compare before locking: a healthy pass takes no lock.
+                    if agent_token != binding.agent_token {
+                        self.refresh_binding_token(&binding.thread_id, &agent_token)?;
+                    }
                 }
                 bang::BindingResolution::Follow {
                     agent_name,
@@ -16912,8 +16918,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 }
                 bang::BindingResolution::Dead => {
                     let body = format!(
-                        "Binding to {} ended: the agent stopped. Messages in this thread now go to the coordinator.",
-                        binding.agent_name
+                        "Binding to {} ended: {}. Messages in this thread now go to the coordinator.",
+                        binding.agent_name,
+                        bang::dead_reason(binding, &snapshot.agents).sentence()
                     );
                     let notice = BangPost {
                         operation_id: relay_receipt_operation_id(
@@ -16945,21 +16952,21 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         }
         // Waiting requests bound to an agent whose binding already ended
         // (for example requests left by a build with the fault): recover
-        // them the same way, with a notice in their own thread.
+        // them the same way, with a notice in their own thread. Reading
+        // every request record costs a scan, so it runs only when the
+        // caller asks (startup, a bounded tick) or this pass already
+        // transitioned a binding.
+        if !scan_orphans && outcome.followed.is_empty() && outcome.ended.is_empty() {
+            return Ok(outcome);
+        }
         let active = self.thread_bindings()?;
-        let records = self.request_records()?;
+        let records: Vec<RequestRecord> = self.bound_waiting_records()?.into_iter().collect();
         let mut noticed_threads: std::collections::BTreeSet<String> = outcome
             .ended
             .iter()
             .map(|(thread, _)| thread.clone())
             .collect();
-        for (record, _) in records {
-            if !matches!(
-                record.phase,
-                RequestPhase::Pending | RequestPhase::Submitting
-            ) {
-                continue;
-            }
+        for record in records {
             let Some(old) = record.target_agent.clone() else {
                 continue;
             };
@@ -17002,7 +17009,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 bang::BindingResolution::Dead => {
                     if noticed_threads.insert(record.message.thread_id.clone()) {
                         let body = format!(
-                            "Binding to {old} ended: the agent stopped. This message now goes to the coordinator."
+                            "Binding to {old} ended: {}. This message now goes to the coordinator.",
+                            bang::dead_reason(&probe, &snapshot.agents).sentence()
                         );
                         self.queue_bang_post(&BangPost {
                             operation_id: relay_receipt_operation_id(
@@ -17031,9 +17039,42 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         Ok(outcome)
     }
 
+    /// Every waiting request record, skipping one retired between the
+    /// listing and its read instead of aborting the pass (#2744).
+    fn bound_waiting_records(&self) -> Result<Vec<RequestRecord>> {
+        let mut records = Vec::new();
+        for (path, key) in self.request_paths()? {
+            match self.load_request_record(&path, &key) {
+                Ok((record, _)) => {
+                    if matches!(
+                        record.phase,
+                        RequestPhase::Pending | RequestPhase::Submitting
+                    ) {
+                        records.push(record);
+                    }
+                }
+                Err(ChatRuntimeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(records)
+    }
+
     /// Move each waiting request bound to `old_name`/`old_token` to
     /// `new_target` (a followed agent) or to the bridge target (`None`), as
     /// [`Self::reconcile_thread_bindings`] describes. Records in `outcome`.
+    ///
+    /// A request is moved only when no queue that could type it still can:
+    /// every queue of the bound agent's lineage (its own name, and every
+    /// record whose current or former token is the bound token — a revived
+    /// generation carries pending queue items into its new queue) is asked,
+    /// and a pending item is withdrawn there first. A queue already
+    /// processed is typed; in flight, failed, or unreadable (for a record
+    /// that exists) is uncertain and never retyped. With no lineage record
+    /// to ask, a started request is uncertain too: its old queue may sit
+    /// archived where a later revive would carry it. Only a request whose
+    /// delivery never started, or whose lineage queues all answer absent,
+    /// cancelled or withdrawn, is proved safe to move.
     #[allow(clippy::too_many_arguments)]
     fn retarget_bound_requests(
         &self,
@@ -17045,16 +17086,24 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         snapshot: &bang::BangSnapshot,
         outcome: &mut BindingReconcile,
     ) -> Result<()> {
-        let old_present = snapshot.agents.iter().any(|agent| agent.name == old_name);
+        let lineage: Vec<String> = {
+            let mut names: Vec<String> = vec![old_name.to_owned()];
+            for agent in &snapshot.agents {
+                if (agent.token == old_token
+                    || agent.former_tokens.iter().any(|token| token == old_token))
+                    && !names.contains(&agent.name)
+                {
+                    names.push(agent.name.clone());
+                }
+            }
+            names
+        };
+        let present = |name: &str| snapshot.agents.iter().any(|agent| agent.name == name);
         let waiting: Vec<RequestRecord> = self
-            .request_records()?
+            .bound_waiting_records()?
             .into_iter()
-            .map(|(record, _)| record)
             .filter(|record| {
-                matches!(
-                    record.phase,
-                    RequestPhase::Pending | RequestPhase::Submitting
-                ) && record.target_agent.as_deref() == Some(old_name)
+                record.target_agent.as_deref() == Some(old_name)
                     && (old_token.is_empty()
                         || record.target_token.as_deref() == Some(old_token)
                         || record.target_token.is_none())
@@ -17068,46 +17117,96 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 Typed,
                 Uncertain(String),
             }
-            let observed = if record.delivery_started_at_millis.is_none() {
-                Ok(None)
+            let settled = if record.delivery_started_at_millis.is_none() {
+                // Never submitted anywhere: the prompt exists only as this
+                // bridge record, so no queue can type it elsewhere.
+                Settled::Moved
             } else {
-                delivery.message_state(old_name, &message_id)
-            };
-            let settled = match observed {
-                Ok(None | Some(QueueMessageState::Cancelled)) => Settled::Moved,
-                Ok(Some(QueueMessageState::Processed)) => Settled::Typed,
-                Ok(Some(QueueMessageState::Pending)) => {
-                    match delivery.withdraw(old_name, &message_id) {
-                        Ok(true) => Settled::Moved,
-                        withdrawn => match delivery.message_state(old_name, &message_id) {
-                            Ok(Some(QueueMessageState::Processed)) => Settled::Typed,
-                            Ok(None | Some(QueueMessageState::Cancelled)) => Settled::Moved,
-                            state => Settled::Uncertain(format!(
-                                "its prompt was queued for {old_name} and could not be taken back ({}; queue now {}), so it is not typed again",
-                                match withdrawn {
-                                    Ok(_) => "the queue had begun to type it".to_owned(),
-                                    Err(error) => error,
-                                },
-                                match state {
-                                    Ok(Some(other)) => format!("{other:?}"),
-                                    Ok(None) => "absent".to_owned(),
-                                    Err(error) => format!("unreadable: {error}"),
+                let mut settled: Option<Settled> = None;
+                let mut checked_a_queue = false;
+                for queue_name in &lineage {
+                    let observed = delivery.message_state(queue_name, &message_id);
+                    match observed {
+                        Ok(Some(QueueMessageState::Processed)) => {
+                            settled = Some(Settled::Typed);
+                            break;
+                        }
+                        Ok(Some(QueueMessageState::Inflight | QueueMessageState::Failed)) => {
+                            settled = Some(Settled::Uncertain(format!(
+                                "{queue_name}'s queue may already have typed its prompt, so it is not typed again"
+                            )));
+                            break;
+                        }
+                        Ok(Some(QueueMessageState::Pending)) => {
+                            checked_a_queue = true;
+                            match delivery.withdraw(queue_name, &message_id) {
+                                Ok(true) => {}
+                                withdrawn => {
+                                    match delivery.message_state(queue_name, &message_id) {
+                                        Ok(Some(QueueMessageState::Processed)) => {
+                                            settled = Some(Settled::Typed);
+                                        }
+                                        Ok(None | Some(QueueMessageState::Cancelled)) => {}
+                                        state => {
+                                            settled = Some(Settled::Uncertain(format!(
+                                                "its prompt was queued for {queue_name} and could not be taken back ({}; queue now {}), so it is not typed again",
+                                                match withdrawn {
+                                                    Ok(_) => {
+                                                        "the queue had begun to type it".to_owned()
+                                                    }
+                                                    Err(error) => error,
+                                                },
+                                                match state {
+                                                    Ok(Some(other)) => format!("{other:?}"),
+                                                    Ok(None) => "absent".to_owned(),
+                                                    Err(error) => {
+                                                        format!("unreadable: {error}")
+                                                    }
+                                                }
+                                            )));
+                                        }
+                                    }
+                                    if settled.is_some() {
+                                        break;
+                                    }
                                 }
-                            )),
-                        },
+                            }
+                        }
+                        Ok(None | Some(QueueMessageState::Cancelled)) => {
+                            checked_a_queue = true;
+                        }
+                        Err(error) if !present(queue_name) => {
+                            // No record by that name: its queue cannot be
+                            // addressed by it. The lineage queues below are
+                            // the ones that could hold the prompt.
+                        }
+                        Err(error) => {
+                            settled = Some(Settled::Uncertain(format!(
+                                "{queue_name}'s queue could not be read ({error}), so its prompt is not typed again"
+                            )));
+                            break;
+                        }
                     }
                 }
-                Ok(Some(QueueMessageState::Inflight | QueueMessageState::Failed)) => {
-                    Settled::Uncertain(format!(
-                        "{old_name}'s queue may already have typed its prompt, so it is not typed again"
-                    ))
-                }
-                // A gone agent has no queue that could have typed the prompt:
-                // an unreadable lookup for it proves nothing was typed there.
-                Err(_) if !old_present => Settled::Moved,
-                Err(error) => Settled::Uncertain(format!(
-                    "{old_name}'s queue could not be read ({error}), so its prompt is not typed again"
-                )),
+                settled.unwrap_or_else(|| {
+                    if checked_a_queue {
+                        Settled::Moved
+                    } else {
+                        Settled::Uncertain(format!(
+                            "no queue of {old_name} or its lineage could be checked, so its prompt is not typed again"
+                        ))
+                    }
+                })
+            };
+            // On a follow, typed and uncertain requests point at the new
+            // name too, so later settlement and receipts read its queue.
+            let keep_target: Option<&str> = match new_target {
+                Some(next) => Some(next),
+                None => record.target_agent.as_deref(),
+            };
+            let keep_token: Option<&str> = match new_target {
+                Some(_) => new_token,
+                None => record.target_token.as_deref(),
             };
             let changed = match &settled {
                 Settled::Moved => {
@@ -17120,7 +17219,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                         }
                     };
                     self.retarget_waiting_request(
-                        &key,
+                        &record,
                         new_target,
                         new_token,
                         RequestPhase::Pending,
@@ -17130,17 +17229,17 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 Settled::Typed => {
                     self.note_started(delivery, &message_id);
                     self.retarget_waiting_request(
-                        &key,
-                        record.target_agent.as_deref(),
-                        record.target_token.as_deref(),
+                        &record,
+                        keep_target,
+                        keep_token,
                         RequestPhase::Delivered,
                         None,
                     )?
                 }
                 Settled::Uncertain(detail) => self.retarget_waiting_request(
-                    &key,
-                    record.target_agent.as_deref(),
-                    record.target_token.as_deref(),
+                    &record,
+                    keep_target,
+                    keep_token,
                     RequestPhase::DeliveryUncertain,
                     Some(detail),
                 )?,
@@ -17157,10 +17256,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     }
 
     /// Rewrite one waiting request's bound target and phase under the state
-    /// lock; `false` when it no longer waits or was retired meanwhile.
+    /// lock; `false` when it no longer waits, its bound target, token or
+    /// delivery start changed since `expected` was read, or it retired.
     fn retarget_waiting_request(
         &self,
-        key: &str,
+        expected: &RequestRecord,
         target_agent: Option<&str>,
         target_token: Option<&str>,
         phase: RequestPhase,
@@ -17170,7 +17270,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
-        let mut record = match self.read_request(key) {
+        let mut record = match self.read_request(&expected.key) {
             Ok(record) => record,
             Err(ChatRuntimeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(false);
@@ -17180,7 +17280,10 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         if !matches!(
             record.phase,
             RequestPhase::Pending | RequestPhase::Submitting
-        ) {
+        ) || record.target_agent != expected.target_agent
+            || record.target_token != expected.target_token
+            || record.delivery_started_at_millis != expected.delivery_started_at_millis
+        {
             return Ok(false);
         }
         record.target_agent = target_agent.map(str::to_owned);
@@ -18889,6 +18992,48 @@ const REQUEST_STAGES: [&str; 6] = [
     "uncertain",
 ];
 
+/// Why a bound request must not be typed yet, or `None` when its bound
+/// agent is verified as the agent it was bound to (#2744). Delivery goes
+/// by name, so between a binding reconcile and this delivery an unrelated
+/// agent could have taken the name: verify the bound (name, token) against
+/// a complete registry read, and leave any mismatch for the reconcile
+/// pass instead of typing into the wrong agent. Without a registry to
+/// read (a state opened without one) nothing can be verified here and
+/// delivery proceeds as it did, guarded by the reconcile passes.
+fn bound_delivery_hold(state: &BridgeState, record: &RequestRecord) -> Option<String> {
+    let target = record.target_agent.as_ref()?;
+    let registry = state.latency_registry.as_deref()?;
+    let snapshot = match bang::snapshot_checked(registry) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return Some(format!(
+                "bound agent {target} could not be verified ({error}); waiting for its binding to be reconciled"
+            ));
+        }
+    };
+    let probe = bang::ThreadBinding {
+        channel_id: record.message.channel_id.clone(),
+        thread_id: record.message.thread_id.clone(),
+        agent_name: target.clone(),
+        agent_token: record.target_token.clone().unwrap_or_default(),
+        root_message_id: record.message.message_id.clone(),
+        opened_at_millis: 0,
+        state: "active".to_owned(),
+        ended_reason: None,
+        parent_notice_id: String::new(),
+        parent_notified: true,
+    };
+    match bang::resolve_binding(&probe, &snapshot.agents) {
+        bang::BindingResolution::Alive { .. } => None,
+        bang::BindingResolution::Follow { agent_name, .. } => Some(format!(
+            "bound agent {target} continues as {agent_name}; waiting for its binding to follow it"
+        )),
+        bang::BindingResolution::Dead => Some(format!(
+            "bound agent {target} is not the agent this request was bound to; waiting for its binding to be reconciled"
+        )),
+    }
+}
+
 pub(crate) fn deliver_request_with(
     state: &BridgeState,
     delivery: &dyn CoordinatorDelivery,
@@ -18908,6 +19053,17 @@ pub(crate) fn deliver_request_with(
         }
         Err(error) => return Err(error),
     };
+    if !matches!(
+        record.phase,
+        RequestPhase::Delivered | RequestPhase::DeliveryUncertain
+    ) {
+        if let Some(detail) = bound_delivery_hold(state, &record) {
+            if record.phase == RequestPhase::Submitting {
+                state.set_delivery_phase(key, RequestPhase::Pending, Some(&detail))?;
+            }
+            return Ok(CoordinatorDeliveryResult::Pending(detail));
+        }
+    }
     match record.phase {
         RequestPhase::Delivered => return Ok(CoordinatorDeliveryResult::AlreadyDelivered),
         RequestPhase::DeliveryUncertain => {
@@ -23554,6 +23710,105 @@ pub(crate) mod tests {
         }
     }
 
+    /// Delivery keyed by agent name, as the real managed delivery is
+    /// (#2744): a name with no queue entry answers absent, a name outside
+    /// `known` answers with the unknown-agent error the real queue gives
+    /// for a gone agent, and each agent's queue state is its own.
+    #[derive(Default)]
+    struct LineageDelivery {
+        known: std::collections::BTreeSet<String>,
+        queues: Mutex<BTreeMap<String, QueueMessageState>>,
+        submitted_agents: Mutex<Vec<String>>,
+        withdrawn_agents: Mutex<Vec<String>>,
+        withdraw_works: bool,
+        after_withdraw: Mutex<BTreeMap<String, QueueMessageState>>,
+    }
+
+    impl LineageDelivery {
+        fn with_queue(agent: &str, state: QueueMessageState) -> Self {
+            let mut delivery = Self {
+                withdraw_works: true,
+                ..Self::default()
+            };
+            delivery.known.insert("coordinator".to_owned());
+            delivery.known.insert(agent.to_owned());
+            delivery
+                .queues
+                .lock()
+                .unwrap()
+                .insert(agent.to_owned(), state);
+            delivery
+        }
+    }
+
+    impl CoordinatorDelivery for LineageDelivery {
+        fn message_state(
+            &self,
+            agent_name: &str,
+            _message_id: &str,
+        ) -> std::result::Result<Option<QueueMessageState>, String> {
+            if !self.known.contains(agent_name) {
+                return Err(format!("unknown agent {agent_name:?}"));
+            }
+            Ok(self.queues.lock().unwrap().get(agent_name).copied())
+        }
+
+        fn submit(
+            &self,
+            agent_name: &str,
+            _prompt: &str,
+            _message_id: &str,
+            _options: DrainOptions,
+        ) -> std::result::Result<(), String> {
+            self.submitted_agents
+                .lock()
+                .unwrap()
+                .push(agent_name.to_owned());
+            self.queues
+                .lock()
+                .unwrap()
+                .insert(agent_name.to_owned(), QueueMessageState::Processed);
+            Ok(())
+        }
+
+        fn drain(
+            &self,
+            _agent_name: &str,
+            _options: DrainOptions,
+        ) -> std::result::Result<(), String> {
+            Ok(())
+        }
+
+        fn withdraw(
+            &self,
+            agent_name: &str,
+            _message_id: &str,
+        ) -> std::result::Result<bool, String> {
+            self.withdrawn_agents
+                .lock()
+                .unwrap()
+                .push(agent_name.to_owned());
+            if !self.known.contains(agent_name) {
+                return Err(format!("unknown agent {agent_name:?}"));
+            }
+            if self.withdraw_works {
+                self.queues.lock().unwrap().remove(agent_name);
+                return Ok(true);
+            }
+            if let Some(state) = self.after_withdraw.lock().unwrap().get(agent_name) {
+                self.queues
+                    .lock()
+                    .unwrap()
+                    .insert(agent_name.to_owned(), *state);
+            }
+            Ok(false)
+        }
+
+        fn screen(&self, _agent_name: &str) -> std::result::Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
     /// Coordinator queue that, like the durable agent queue, tracks each message ID separately
     /// and delivers every queued message whenever a drain finds the coordinator free.
     #[derive(Default)]
@@ -26967,9 +27222,19 @@ pub(crate) mod tests {
             reconcile_agent("coordinator", "t-c", "running", &[]),
             reconcile_agent("successor", "t-new", "running", &["t-w"]),
         ]);
-        let delivery = FakeDelivery::default();
+        // The real path: the gone name's queue lookup errors as an
+        // unknown agent, and the successor's own queue holds nothing.
+        let delivery = {
+            let mut delivery = LineageDelivery {
+                withdraw_works: true,
+                ..LineageDelivery::default()
+            };
+            delivery.known.insert("coordinator".to_owned());
+            delivery.known.insert("successor".to_owned());
+            delivery
+        };
         let outcome = state
-            .reconcile_thread_bindings(&snapshot, &delivery)
+            .reconcile_thread_bindings(&snapshot, &delivery, true)
             .unwrap();
         assert_eq!(
             outcome.ended,
@@ -26991,7 +27256,7 @@ pub(crate) mod tests {
         assert!(transport.submissions.iter().any(|post| {
             post.1 == "spaces/example/threads/bang1"
                 && post.2
-                    == "Binding to worker ended: the agent stopped. Messages in this thread now go to the coordinator."
+                    == "Binding to worker ended: the agent was replaced. Messages in this thread now go to the coordinator."
         }), "{:?}", transport.submissions);
         // The moved request now types into the bridge target.
         let delivery = FakeDelivery::default();
@@ -27005,11 +27270,185 @@ pub(crate) mod tests {
         );
         // A second pass changes nothing and queues no second notice.
         let outcome = state
-            .reconcile_thread_bindings(&snapshot, &delivery)
+            .reconcile_thread_bindings(&snapshot, &delivery, true)
             .unwrap();
         assert_eq!(outcome, BindingReconcile::default());
         let mut transport = FakeReplyTransport::default();
         assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    fn bound_started_fixture(name: &str) -> (BridgeState, String, PathBuf, PathBuf) {
+        let registry = bang_registry(&format!("{name}-registry"));
+        let root = temporary(name);
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let key = admission.new_request_keys[0].clone();
+        state
+            .put_delivery_phase(
+                &key,
+                RequestPhase::Submitting,
+                Some("unknown agent \"worker\""),
+            )
+            .unwrap();
+        (state, key, root, registry)
+    }
+
+    fn successor_snapshot() -> bang::BangSnapshot {
+        reconcile_snapshot(vec![
+            reconcile_agent("coordinator", "t-c", "running", &[]),
+            reconcile_agent("successor", "t-new", "running", &["t-w"]),
+        ])
+    }
+
+    #[test]
+    fn pending_in_the_lineage_queue_is_withdrawn_then_moved_and_typed_once() {
+        // The revive-carry case: the successor is the revived generation
+        // and its queue still holds the bound prompt as pending. The pass
+        // must withdraw it there before moving the request, or the
+        // successor would type it as well as the coordinator.
+        let (state, key, root, registry) = bound_started_fixture("bindfollow-branch-pending");
+        let delivery = LineageDelivery::with_queue("successor", QueueMessageState::Pending);
+        let outcome = state
+            .reconcile_thread_bindings(&successor_snapshot(), &delivery, true)
+            .unwrap();
+        assert_eq!(outcome.moved, vec![key.clone()]);
+        assert_eq!(
+            *delivery.withdrawn_agents.lock().unwrap(),
+            ["successor".to_owned()]
+        );
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.target_agent, None);
+        assert_eq!(record.phase, RequestPhase::Pending);
+        assert_eq!(
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap(),
+            CoordinatorDeliveryResult::Delivered
+        );
+        assert_eq!(
+            *delivery.submitted_agents.lock().unwrap(),
+            ["coordinator".to_owned()]
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn processed_in_the_lineage_queue_is_delivered_and_never_moved() {
+        let (state, key, root, registry) = bound_started_fixture("bindfollow-branch-processed");
+        let delivery = LineageDelivery::with_queue("successor", QueueMessageState::Processed);
+        let outcome = state
+            .reconcile_thread_bindings(&successor_snapshot(), &delivery, true)
+            .unwrap();
+        assert_eq!(outcome.delivered_to_previous, vec![key.clone()]);
+        assert!(outcome.moved.is_empty());
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.phase, RequestPhase::Delivered);
+        assert_eq!(
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap(),
+            CoordinatorDeliveryResult::AlreadyDelivered
+        );
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn inflight_failed_and_unwithdrawable_lineage_prompts_are_uncertain_and_never_moved() {
+        for (label, queue_state, withdraw_works) in [
+            ("inflight", QueueMessageState::Inflight, true),
+            ("failed", QueueMessageState::Failed, true),
+            ("stuck", QueueMessageState::Pending, false),
+        ] {
+            let (state, key, root, registry) =
+                bound_started_fixture(&format!("bindfollow-branch-{label}"));
+            let mut delivery = LineageDelivery::with_queue("successor", queue_state);
+            delivery.withdraw_works = withdraw_works;
+            if !withdraw_works {
+                delivery
+                    .after_withdraw
+                    .lock()
+                    .unwrap()
+                    .insert("successor".to_owned(), QueueMessageState::Inflight);
+            }
+            let outcome = state
+                .reconcile_thread_bindings(&successor_snapshot(), &delivery, true)
+                .unwrap();
+            assert_eq!(outcome.uncertain, vec![key.clone()], "{label}");
+            assert!(outcome.moved.is_empty(), "{label}");
+            let record = state.read_request(&key).unwrap();
+            assert_eq!(record.phase, RequestPhase::DeliveryUncertain, "{label}");
+            // No target ever submits it: neither the coordinator nor the
+            // successor may type a prompt that may already have been typed.
+            let result =
+                deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+            assert!(
+                matches!(result, CoordinatorDeliveryResult::Uncertain(_)),
+                "{label}: {result:?}"
+            );
+            assert!(
+                delivery.submitted_agents.lock().unwrap().is_empty(),
+                "{label}"
+            );
+            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(registry).unwrap();
+        }
+    }
+
+    #[test]
+    fn unreadable_queue_with_no_lineage_record_is_uncertain_and_never_moved() {
+        let (state, key, root, registry) = bound_started_fixture("bindfollow-branch-gone");
+        // No lineage record survives: every queue lookup for the bound
+        // name errors as an unknown agent, and nothing can prove the
+        // prompt is not sitting in an archived queue a revive would carry.
+        let delivery = {
+            let mut delivery = LineageDelivery {
+                withdraw_works: true,
+                ..LineageDelivery::default()
+            };
+            delivery.known.insert("coordinator".to_owned());
+            delivery
+        };
+        let snapshot =
+            reconcile_snapshot(vec![reconcile_agent("coordinator", "t-c", "running", &[])]);
+        let outcome = state
+            .reconcile_thread_bindings(&snapshot, &delivery, true)
+            .unwrap();
+        assert_eq!(outcome.uncertain, vec![key.clone()]);
+        assert!(outcome.moved.is_empty());
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.phase, RequestPhase::DeliveryUncertain);
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(matches!(result, CoordinatorDeliveryResult::Uncertain(_)));
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn followed_typed_and_uncertain_requests_point_at_the_new_name() {
+        // On a follow, a request its queue already typed keeps no stale
+        // target: settlement and receipts must read the new name's queue.
+        let (state, key, root, registry) = bound_started_fixture("bindfollow-branch-followed");
+        let delivery = LineageDelivery::with_queue("renamed", QueueMessageState::Processed);
+        let snapshot = reconcile_snapshot(vec![
+            reconcile_agent("coordinator", "t-c", "running", &[]),
+            reconcile_agent("renamed", "t-w", "running", &[]),
+        ]);
+        let outcome = state
+            .reconcile_thread_bindings(&snapshot, &delivery, true)
+            .unwrap();
+        assert_eq!(outcome.delivered_to_previous, vec![key.clone()]);
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.target_agent.as_deref(), Some("renamed"));
+        assert_eq!(record.phase, RequestPhase::Delivered);
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
@@ -27032,7 +27471,7 @@ pub(crate) mod tests {
         ]);
         let delivery = FakeDelivery::default();
         let outcome = state
-            .reconcile_thread_bindings(&snapshot, &delivery)
+            .reconcile_thread_bindings(&snapshot, &delivery, true)
             .unwrap();
         assert_eq!(
             outcome.followed,
@@ -27059,6 +27498,13 @@ pub(crate) mod tests {
             follows[0].2,
             "Binding now follows renamed: the agent bound as worker continues under its new name. Messages in this thread go to renamed."
         );
+        // The registry on disk now carries the renamed record, as a real
+        // rename leaves it, so delivery verifies against it.
+        fs::rename(
+            registry.join("agents").join("worker"),
+            registry.join("agents").join("renamed"),
+        )
+        .unwrap();
         assert_eq!(
             deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap(),
             CoordinatorDeliveryResult::Delivered
@@ -27069,11 +27515,44 @@ pub(crate) mod tests {
         );
         // Following happens once: a second pass follows nothing, posts nothing.
         let outcome = state
-            .reconcile_thread_bindings(&snapshot, &delivery)
+            .reconcile_thread_bindings(&snapshot, &delivery, true)
             .unwrap();
         assert!(outcome.followed.is_empty());
         let mut transport = FakeReplyTransport::default();
         assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn delivery_refuses_a_bound_name_reused_by_an_unrelated_agent() {
+        // Between a reconcile and a delivery the bound name can be taken
+        // by an unrelated generation: delivery must not type into it.
+        let registry = bang_registry("bindfollow-reused-registry");
+        let root = temporary("bindfollow-reused");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let key = admission.new_request_keys[0].clone();
+        // The registry now holds an unrelated "worker" with a new token.
+        fs::write(
+            registry.join("agents").join("worker").join("agent.json"),
+            json!({"name":"worker","token":"t-other","lifecycle":"running","harness":"muse","model":"watermelon"}).to_string(),
+        )
+        .unwrap();
+        let delivery = FakeDelivery::default();
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(
+            matches!(result, CoordinatorDeliveryResult::Pending(_)),
+            "{result:?}"
+        );
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.phase, RequestPhase::Pending);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
@@ -27095,7 +27574,7 @@ pub(crate) mod tests {
         ]);
         let delivery = FakeDelivery::default();
         let outcome = state
-            .reconcile_thread_bindings(&snapshot, &delivery)
+            .reconcile_thread_bindings(&snapshot, &delivery, true)
             .unwrap();
         assert_eq!(outcome.ended.len(), 1);
         assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
@@ -27140,7 +27619,7 @@ pub(crate) mod tests {
             reconcile_snapshot(vec![reconcile_agent("coordinator", "t-c", "running", &[])]);
         let delivery = FakeDelivery::default();
         let outcome = state
-            .reconcile_thread_bindings(&snapshot, &delivery)
+            .reconcile_thread_bindings(&snapshot, &delivery, true)
             .unwrap();
         assert_eq!(outcome.moved, vec![key.clone()]);
         let record = state.read_request(&key).unwrap();
@@ -27150,7 +27629,7 @@ pub(crate) mod tests {
         state.send_pending_bang_posts(&mut transport).unwrap();
         assert!(transport.submissions.iter().any(|post| {
             post.2
-                == "Binding to worker ended: the agent stopped. This message now goes to the coordinator."
+                == "Binding to worker ended: the agent is gone. This message now goes to the coordinator."
         }), "{:?}", transport.submissions);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
