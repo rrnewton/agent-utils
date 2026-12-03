@@ -315,8 +315,8 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
     else:
         page.click(f'#discord-log > li[data-id="{IDS[3]}"] .body')
     browser_waits.wait_until(
-        page, f"() => {{ const s = {REST_JS}; return s && s.id === '{IDS[3]}'; }}",
-        f"{name}: the manual read of the short fourth message to start")
+        page, f"() => {{ const s = {REST_JS}; return s && s.id === '{IDS[3]}' && s.sentence && s.sentence.top >= s.top - 1 && s.sentence.bottom <= s.bottom + 40; }}",
+        f"{name}: the manual read of the short fourth message to come to rest in view")
     manual = page.evaluate(f"() => {REST_JS}")
     check(abs(manual["drawnTop"] - (manual["head"] + 8)) > 40,
           f"{name}: a manual start of a short message landed top-aligned as an advance would: {manual}")
