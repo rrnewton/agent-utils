@@ -24,6 +24,9 @@ from agentctl.chat_output import PaneAgentStatus, PaneOutputSnapshot, PaneOutput
 from agentctl.chat_runtime import _Notice, _OutputPump
 from tests.test_herdr_chat import setup
 
+# Only ends a test that would otherwise hang; never a speed budget (owner rule 346, #2746).
+HANG_BACKSTOP_S = 120.0
+
 
 class _Stream(PaneOutputStream):
     def __init__(self) -> None:
@@ -207,7 +210,10 @@ def test_sigterm_stops_real_event_adapter_and_descendant_and_releases_owner(tmp_
                                stderr=subprocess.PIPE, cwd=Path(__file__).resolve().parents[1])
     pids: list[int] = []
     try:
-        deadline = time.monotonic() + 5
+        # Until the adapter has published both pids, or the bridge process has ended: starting a
+        # python that imports agentctl.chat, then the adapter's own python, took longer than a
+        # fixed 5 s on a loaded gate host (#2746). The backstop only ends a hang.
+        deadline = time.monotonic() + HANG_BACKSTOP_S
         while not pidfile.exists() and time.monotonic() < deadline:
             if process.poll() is not None:
                 break
@@ -218,9 +224,9 @@ def test_sigterm_stops_real_event_adapter_and_descendant_and_releases_owner(tmp_
         pids = [int(pid) for pid in decoded]
         assert all(not _gone(pid) for pid in pids)
         process.terminate()
-        stdout, stderr = process.communicate(timeout=5)
+        stdout, stderr = process.communicate(timeout=HANG_BACKSTOP_S)
         assert process.returncode == 0, (stdout, stderr)
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + HANG_BACKSTOP_S
         while not all(_gone(pid) for pid in pids) and time.monotonic() < deadline:
             time.sleep(0.01)
         assert all(_gone(pid) for pid in pids)
@@ -230,10 +236,10 @@ def test_sigterm_stops_real_event_adapter_and_descendant_and_releases_owner(tmp_
         if process.poll() is None:
             process.terminate()
             try:
-                process.wait(timeout=2)
+                process.wait(timeout=HANG_BACKSTOP_S)
             except subprocess.TimeoutExpired:
                 process.kill()
-        process.communicate(timeout=3)
+        process.communicate(timeout=HANG_BACKSTOP_S)
         for pid in pids:
             if not _gone(pid):
                 try:
