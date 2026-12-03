@@ -658,7 +658,12 @@ fn check_part(doc: &Value, index: usize, of: usize, text: &str) -> PartCheck {
 /// (#2566 review round 8).
 fn recorded_parts(doc: &Value) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
-    for field in ["delivered_parts", "possibly_parts", "intent_parts", "dismissed_parts"] {
+    for field in [
+        "delivered_parts",
+        "possibly_parts",
+        "intent_parts",
+        "dismissed_parts",
+    ] {
         if let Some(list) = doc[field].as_array() {
             for n in list.iter().filter_map(Value::as_u64) {
                 let n = n as usize;
@@ -916,7 +921,12 @@ fn expire_if_due(state: &Path, id: &str, now: i64) -> bool {
     let settled = settled_parts(&doc);
     let possibly: Vec<usize> = doc["possibly_parts"]
         .as_array()
-        .map(|l| l.iter().filter_map(Value::as_u64).map(|n| n as usize).collect())
+        .map(|l| {
+            l.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n as usize)
+                .collect()
+        })
         .unwrap_or_default();
     let undelivered: Vec<usize> = verified_parts(&doc)
         .into_iter()
@@ -938,7 +948,6 @@ fn expire_if_due(state: &Path, id: &str, now: i64) -> bool {
     }
     true
 }
-
 
 /// The per-assembly sweep lock (#2566 review), shared by progress
 /// and the possibly-dismiss command so they can never interleave.
@@ -1910,7 +1919,11 @@ mod intent_tests {
         save_assembly(&state, &id, &doc).unwrap();
         deliver_due_assemblies(&state, "host-a");
         let after = load_assembly(&state, &id).expect("kept inside backoff");
-        assert_eq!(after["rest_attempts"], json!(3), "no attempt inside the window: {after}");
+        assert_eq!(
+            after["rest_attempts"],
+            json!(3),
+            "no attempt inside the window: {after}"
+        );
         let _ = std::fs::remove_dir_all(&state);
     }
 
@@ -1930,7 +1943,11 @@ mod intent_tests {
         assert_eq!(after["state"], json!("complete"), "{after}");
         progress(&state, "host-a", &id, now_unix_ms()).unwrap();
         let after = load_assembly(&state, &id).unwrap();
-        assert_eq!(after["state"], json!("complete"), "never re-handed: {after}");
+        assert_eq!(
+            after["state"],
+            json!("complete"),
+            "never re-handed: {after}"
+        );
         let _ = std::fs::remove_dir_all(&state);
     }
 
