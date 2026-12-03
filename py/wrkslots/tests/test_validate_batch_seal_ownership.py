@@ -951,11 +951,15 @@ def test_namespace_local_operator_pid_is_not_proven_dead_from_the_host(
         "from wrkslots import cli\n"
         "child = subprocess.Popen(['sleep', '3600'])\n"
         "identity = cli._read_process_identity(child.pid)\n"
-        "pathlib.Path(sys.argv[1]).write_text(json.dumps({\n"
+        # Staged beside the target and renamed into place (#2680): the poll below leaves
+        # as soon as the file exists, so it must never be seen created but not yet written.
+        "staged = pathlib.Path(sys.argv[1] + '.part')\n"
+        "staged.write_text(json.dumps({\n"
         "    'start_ticks': identity.start_ticks,\n"
         "    'boot_id': identity.boot_id, 'host_id': identity.host_id,\n"
         "    'cgroup_path': identity.cgroup_path,\n"
         "    'pidns_inode': 'pid:[%d]' % os.stat('/proc/self/ns/pid').st_ino}))\n"
+        "os.replace(staged, sys.argv[1])\n"
         "time.sleep(3600)\n"
     )
     namespace = subprocess.Popen(
@@ -1086,11 +1090,15 @@ def test_host_recover_never_retires_a_live_namespace_batchs_seal(
         "from wrkslots import cli\n"
         "child = subprocess.Popen(['sleep', '3600'])\n"
         "identity = cli._read_process_identity(child.pid)\n"
-        "pathlib.Path(sys.argv[1]).write_text(json.dumps({\n"
+        # Staged beside the target and renamed into place (#2680): the poll below leaves
+        # as soon as the file exists, so it must never be seen created but not yet written.
+        "staged = pathlib.Path(sys.argv[1] + '.part')\n"
+        "staged.write_text(json.dumps({\n"
         "    'pid': identity.pid, 'start_ticks': identity.start_ticks,\n"
         "    'boot_id': identity.boot_id, 'host_id': identity.host_id,\n"
         "    'cgroup_path': identity.cgroup_path,\n"
         "    'pidns_inode': 'pid:[%d]' % os.stat('/proc/self/ns/pid').st_ino}))\n"
+        "os.replace(staged, sys.argv[1])\n"
         "time.sleep(3600)\n"
     )
     namespace = subprocess.Popen(
@@ -1235,11 +1243,15 @@ def test_a_killed_namespace_batch_is_recoverable_with_the_override(
         "from wrkslots import cli\n"
         "child = subprocess.Popen(['sleep', '3600'])\n"
         "identity = cli._read_process_identity(child.pid)\n"
-        "pathlib.Path(sys.argv[1]).write_text(json.dumps({\n"
+        # Staged beside the target and renamed into place (#2680): the poll below leaves
+        # as soon as the file exists, so it must never be seen created but not yet written.
+        "staged = pathlib.Path(sys.argv[1] + '.part')\n"
+        "staged.write_text(json.dumps({\n"
         "    'pid': identity.pid, 'start_ticks': identity.start_ticks,\n"
         "    'boot_id': identity.boot_id, 'host_id': identity.host_id,\n"
         "    'cgroup_path': identity.cgroup_path,\n"
         "    'pidns_inode': 'pid:[%d]' % os.stat('/proc/self/ns/pid').st_ino}))\n"
+        "os.replace(staged, sys.argv[1])\n"
         "time.sleep(3600)\n"
     )
     namespace = subprocess.Popen(
