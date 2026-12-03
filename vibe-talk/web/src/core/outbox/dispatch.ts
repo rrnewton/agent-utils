@@ -507,6 +507,8 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   let batchInFlight = false;
   let batchUnsupported = false;
   let batchScheduled = false;
+  /** Entries marked for the hand-over now gathering, by id (`#2644`). */
+  const handingTurn = new Set<string>();
 
   /**
    * Hand every queued, placed, keyed entry over in one request. Asked on every pump;
@@ -519,16 +521,16 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     // coalesced request a turn later. An entry waiting behind another (`#277`) is not
     // marked: its row still says what it waits for, and the server could not order it
     // against a reply whose destination is not yet known. One whose blocker is itself
-    // marked in this same pass goes with it, in the order written.
+    // marked for this same hand-over goes with it, in the order written: the marks of
+    // one coalesced turn accumulate in `handingTurn` until the request goes.
     let marked = false;
-    const handing = new Set<string>();
     for (const entry of outbox.values()) {
       if (entry.state !== "sending" || entry.phase !== "queued" || needsPlacing(entry) ||
           !IDEMPOTENCY_KEY.test(entry.id) || !entry.remaining) continue;
       const blocker = outgoingBlocker(entry);
-      if (blocker && !handing.has(blocker.id)) continue;
+      if (blocker && !handingTurn.has(blocker.id) && blocker.phase !== "handing") continue;
       entry.phase = "handing";
-      handing.add(entry.id);
+      handingTurn.add(entry.id);
       marked = true;
     }
     if (!marked) return;
@@ -545,6 +547,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   /** The hand-over itself: every entry marked for it, in the order written. */
   function handOffNow(): void {
     if (!deps.batch || batchInFlight || batchUnsupported) return;
+    handingTurn.clear();
     const queued = [...outbox.values()].filter((entry) =>
       entry.state === "sending" && entry.phase === "handing" && entry.remaining);
     if (!queued.length || !deps.online() || !currentCredential()) {
