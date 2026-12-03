@@ -638,7 +638,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .args(["--user", "start", unit])
                 .output()
             {
-                Ok(output) if output.status.success() => return Ok(json!({"systemd_unit": unit})),
+                Ok(output) if output.status.success() => {
+                    self.wait_for_unit_wrapper(agent_name, unit)?;
+                    return Ok(json!({"systemd_unit": unit}));
+                }
                 Ok(output) => {
                     unit_error = Some(String::from_utf8_lossy(&output.stderr).trim().to_owned());
                 }

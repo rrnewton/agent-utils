@@ -765,6 +765,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .output()
             {
                 Ok(output) if output.status.success() => {
+                    self.wait_for_unit_wrapper(agent_name, unit)?;
                     return Ok(json!({
                         "name": agent_name,
                         "handed_back": true,
