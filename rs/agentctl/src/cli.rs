@@ -9106,6 +9106,55 @@ mod tests {
     }
 
     #[test]
+    fn token_markers_match_only_their_generation() {
+        // #2743: the printed marker is a CAS input for its own generation only.
+        let token = "1700000000000000000-4242";
+        let marker = crate::subagents::token_marker(token);
+        assert!(marker.starts_with("sha256:"));
+        assert_eq!(marker.len(), "sha256:".len() + 12);
+        assert!(crate::subagents::token_matches(&marker, token));
+        assert!(crate::subagents::token_matches(token, token));
+        assert!(!crate::subagents::token_matches(
+            &marker,
+            "1700000000000000001-4242"
+        ));
+        assert!(crate::subagents::expected_token_valid(&marker));
+        assert!(crate::subagents::expected_token_valid(token));
+        assert!(!crate::subagents::expected_token_valid("sha256:xyz"));
+    }
+
+    #[test]
+    fn printed_json_scrubs_token_values_but_not_message_ids() {
+        // #2743: default output carries markers; lookalike IDs stay exact.
+        let text = serde_json::to_string_pretty(&json!({
+            "name": "worker",
+            "token": "1700000000000000000-4242",
+            "previous_token": "1700000000000000001-4242",
+            "created_by": {"agent": "boss", "token": "1700000000000000000-4242"},
+            "former_tokens": ["1700000000000000001-4242"],
+            "archive": "/registry/archive/worker-1700000000000000000-4242",
+            "message_id": "1700000000000000000-4242",
+        }))
+        .unwrap();
+        let shown = scrub_printed_tokens(&text);
+        assert!(!shown.contains("1700000000000000001-4242"));
+        let parsed: Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(
+            parsed["token"],
+            json!(crate::subagents::token_marker("1700000000000000000-4242"))
+        );
+        assert_eq!(
+            parsed["created_by"]["token"],
+            json!(crate::subagents::token_marker("1700000000000000000-4242"))
+        );
+        assert!(parsed["archive"]
+            .as_str()
+            .unwrap()
+            .contains(&crate::subagents::token_marker("1700000000000000000-4242")));
+        assert_eq!(parsed["message_id"], json!("1700000000000000000-4242"));
+    }
+
+    #[test]
     fn a_queue_only_send_to_a_headless_agent_returns_once_journaled() {
         // #2330: --queue-only never waits for the model to start the input.
         assert_eq!(

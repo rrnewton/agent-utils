@@ -29,6 +29,12 @@ missing; Codex: `[tools.experimental_request_user_input] enabled = false`
 in `~/.codex/config.toml`); `agentctl userguide` has the table. If you find
 yourself facing such a prompt anyway, decline it and ask over chat.
 
+Record tokens print as `sha256:<12 hex>` markers by default, never as
+values: do not copy a token out of `status`/`list` output (there is none),
+and pass the marker itself to `--expected-token` where a generation must
+be pinned — it refuses after the record is replaced. `--show-tokens`
+prints exact values for debugging only; never save or share that output.
+
 Use the installed command as the authority:
 
 - `agentctl quickstart`

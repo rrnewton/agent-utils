@@ -2716,7 +2716,7 @@ agentctl stop reviewer --retire-dead-adoption --expected-token TOKEN \
   --expected-record-sha256 SHA256
 ```
 
-Use the exact token, raw record digest and registry from the printed command.
+Use the token marker, raw record digest and registry from the printed command.
 The selector requires a running adopted Herdr record with a stored harness
 process identity, and both assertions are mandatory. A live or unverified
 generation, a changed record, or an incomplete identity transaction blocks
@@ -3525,6 +3525,18 @@ whether the native state is available; unverified intent is not reported as a
 completed native goal.
 
 ## Stop and recover
+
+Record tokens are compare-and-swap guards, not credentials, and printed
+output redacts them by default: every `token`, `previous_token` and edge
+token prints as `sha256:<12 hex>`, the first 12 hex digits of the value's
+SHA-256. Field names do not change, so JSON consumers parse the same
+shape, and two records still show different markers. Copy the marker
+straight into `--expected-token`: it is accepted wherever a raw token is,
+and it refuses after the record is replaced, exactly as a mismatched raw
+token refuses. `--show-tokens` prints the exact values instead, for
+debugging only; whole replies are often saved or shared, so do not share
+`--show-tokens` output. Printed recovery commands and revive hints carry
+the marker, never the value.
 
 ```sh
 agentctl stop reviewer

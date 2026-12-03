@@ -169,10 +169,13 @@ while keeping their terminals available for direct inspection.
    it archives control state without touching the foreign runtime. An owned
    managed agent that has returned to its shell likewise requires
    `--expected-token TOKEN` before `stop` can close its exact pane.
+   Printed output redacts record tokens to `sha256:<12 hex>` markers by
+   default; a marker works as `--expected-token` wherever a raw token does,
+   and `--show-tokens` prints the exact values for debugging.
    After a Herdr restart, a running adopted record with a saved harness identity
    can be archived once that exact harness generation is proved dead. Its
-   printed recovery command uses `--retire-dead-adoption` with the exact token
-   and raw record SHA-256. That recovery preserves all original record, output
+   printed recovery command uses `--retire-dead-adoption` with the token
+   marker and raw record SHA-256. That recovery preserves all original record, output
    and queue files, including quarantine, and works without contacting Herdr.
    Exiting the CLI or closing its caller does not stop the worker.
 
