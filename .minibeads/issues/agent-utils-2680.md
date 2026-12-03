@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-ns-operator-identity-torn-read: three seal-ownership tests read their namespace helper''s JSON file before it is written'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -9,7 +9,8 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T09:57:00-05:00
-updated_at: 2026-12-03T07:12:00-05:00
+updated_at: 2026-12-03T08:09:00-05:00
+closed_at: 2026-12-03T08:09:00-05:00
 ---
 
 # Description
@@ -51,7 +52,7 @@ Focused runs on 88178bfe4: 10 rounds of the three tests, all passed, 30 of 30. T
 | 9 | 160.7 | 155.1 |
 | 10 | 155.1 | 159.4 |
 
-Those runs show only that the change breaks nothing. They are not the fix's proof under load. The fix is structural: the identity file now appears only whole, by rename, so no reader can see it created but not yet written, at any load. So no run on a hot host is needed (coordb's review of 88178bfe4, 2026-12-03).
+Those runs show only that the change breaks nothing. They are not the fix's proof under load. The fix is structural: the identity file now appears only whole, by rename, so no reader can see it created but not yet written, at any load. The quota rounds below are the load proof the Acceptance Criteria ask for.
 
 Hot-line evidence, 2026-12-03, asked for in review. The host was under the load1 237 line, so each round ran starved in its own transient CPU-quota scope (CPUQuota=25%, a quarter of one CPU), with no-new-privs set and the sudo guard on. That made each round take 81-109 s instead of about 21 s.
 
@@ -71,3 +72,9 @@ The fix (88178bfe4), 10 rounds of the three tests: all passed, 30 of 30, and non
 | 10 | 192.9 | 189.7 | 3 passed |
 
 The old file (88178bfe4~1, main before the fix), the same way: it tore once in 10 rounds. Round 3 failed `test_namespace_local_operator_pid_is_not_proven_dead_from_the_host` at its read (line 975) with `json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)`. That is the gate's signature, which proves the cause. Rounds 1-2 and 4-10 passed. load1 ran 157-195 across those rounds.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] 2026-12-03: landed on main as 2e6648282 (the fix) through 218b935cf, three commits. They replay the gated tree 56af114d4, and the change's files are identical to it. That tree passed a path-selected gate: 75 steps, none failed or incomplete. The selection covered py/wrkslots (component wrkslots, all 16 shards and the 3 host shards), with no unclassified-path fallback. Each of the three helpers now writes `<file>.part` and renames it into place with `os.replace`, so a reader never sees the identity file created but not yet written. Every assertion is unchanged.
+
+Load proof, run in CPUQuota=25% scopes: the fix passed 10 of 10 rounds of the three tests (30 of 30) with no tear. The old file tore once in 10 rounds, with the gate's exact signature (`JSONDecodeError: Expecting value: line 1 column 1 (char 0)` at its read), which proves the cause. Ten rounds at the host's load (load1 155-172) also passed, 30 of 30.
