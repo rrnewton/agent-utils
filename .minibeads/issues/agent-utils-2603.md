@@ -7,7 +7,7 @@ assignee: cl-loading
 labels:
 - vibe-talk
 created_at: 2026-11-30T12:43:00-05:00
-updated_at: 2026-11-30T15:21:00-05:00
+updated_at: 2026-12-03T10:19:00-05:00
 closed_at: 2026-11-30T15:21:00-05:00
 ---
 
@@ -53,6 +53,8 @@ Test-only:
 Classified by cl-loading at coordb's request on 2026-11-30 (read-only: git show and the gate log copy). Number allocated by coordb. Issue file only, landed directly on main after `#2426` R5a's gate. The fix comes as a separate small commit after R5a lands. A red of this step on any vibe-talk gate gets a solo rerun asked of the liaison; there is no exemption by label.
 
 Related: `#2426` (R4), `#2507`, `#2551` (island seams standing in a search), `#2599` (another hot-host test fix).
+
+2026-12-03 (cl-flaketriage), on watch: one recurrence after the fix. `vibe-talk.check.search-hits-islands-browser` failed on a gate of 245c1f780a, a head that contains b624d4596, on 2026-12-01 at about 8:00 PM ET, with this issue's form: "desk-1280: Theirs: 23 far cards stand, not 25 (extra [], missing ['740', '780']; of the missing, held as rows now ['740', '780'])". It came in a high-load hour: that same head's `rust.agentctl.test` ran out of its CPU budget then. It is the only recurrence among the retained reds (frequent-red-steps triage, 2026-12-03). The issue stays closed. If it fails this way again on a head with b624d4596, reopen it or file a follow-up. No known-red entry.
 
 ## Resolution
 
