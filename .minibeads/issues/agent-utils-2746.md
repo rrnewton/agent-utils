@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-03T08:43:00-05:00
-updated_at: 2026-12-03T08:43:00-05:00
+updated_at: 2026-12-03T18:00:00-05:00
 ---
 
 # Description
@@ -36,3 +36,7 @@ The same test has three more wall-clock verdicts: `process.communicate(timeout=5
 # Notes
 
 Filed 2026-12-03 by cl-flaketriage for coordb; the number is from coordb. Found in the frequent-red-steps triage of 2026-12-03. Related: #2680 (the same family of fixed test deadlines), owner rule 346.
+
+Evidence before the gate, 2026-12-03, the test alone in a no-new-privileges wrapper, each round in its own user scope with a CPU quota. The current file (main) failed `assert pidfile.exists()` at its 5 s deadline in 1 of 3 rounds at 10% and 3 of 3 at 5%. The fixed file passed 10 of 10 at 10% and 3 of 3 at 5%; its rounds at 5% took 15-18 s, well past the old deadline. The whole file passed with the fix (5 tests). load1 per round, start/end: current at 10%: 166/173 passed, 173/170 passed, 170/166 failed; current at 5%: 166/162, 162/161, 161/170, all failed; fixed at 10%: 170/168, 168/164, 164/164, 164/160, 160/159, 159/159, 159/156, 156/158, 158/162, 162/166; fixed at 5%: 166/158, 158/168, 168/168. mypy with the repository's strict flags: no issues in the file.
+
+A first set of local rounds was void and is not counted above. The bridge binds its wake socket at `state/.wake.sock` under the test's `tmp_path`, and a long local `--basetemp` pushed that path past the 108-byte Unix socket limit. The bridge then exited at once with `OSError: AF_UNIX path too long`, before the adapter wrote its pid file, so the current and fixed files both failed at the same assert, with or without a quota. Gate shards use short basetemps for exactly this reason (#2383), so gates never hit it. Run this test locally under a short `--basetemp`.
