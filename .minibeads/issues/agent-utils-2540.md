@@ -1,6 +1,6 @@
 ---
 title: 'screenshots-label-longpress-detached: the phone screenshot walk sometimes fails walking into state 153-label-longpress-sheet with "Element is not attached to the DOM"'
-status: open
+status: closed
 priority: 2
 assignee: cl-flaketriage
 issue_type: bug
@@ -10,7 +10,8 @@ labels:
 - flake-triage
 - hot-host
 created_at: 2026-11-28T21:47:00-05:00
-updated_at: 2026-12-01T12:03:00-05:00
+updated_at: 2026-12-03T08:29:00-05:00
+closed_at: 2026-12-03T08:29:00-05:00
 ---
 
 # Description
@@ -51,3 +52,34 @@ Filed by `cl-rule346` at the lead coordinator's request (2026-11-28; number pre-
 2026-12-01 (cl-flaketriage): taken under #2655. Kept reds fail about 2 s after the previous capture with "Element is not attached to the DOM" (a race, not a timeout). One was on a main-tip gate (0dbaf8220, state 153). From reading the code (inference): the scene calls scroll_into_view_if_needed once on the last row, with no retry, and a re-render right after load detaches it. Next: the instrumented focused walks, then a locator that re-resolves and retries.
 
 2026-12-01 (cl-flaketriage): cause found and fixed. A fresh page draws the row 152 labelled twice: from the first timeline read, then again when the labels list that read's moved `labels_revision` asks for (`GET .../message-labels`, `app/postfactolabels.ts` noteRead and applyList) lands. The scenes settled on "rows and no loading line", which holds while that read is out, so the scroll and press could hold a node the page then replaced. Evidence: with a Playwright route holding the labels read (no timer), the old settle passed with it out and releasing it replaced the row, in 3 of 3 runs; with the fix the settle did not resolve while the read was held and resolved only after the row was replaced, then 153 and 154 were captured, 3 of 3. The fix: a shared settle in `vibe-talk/tests/browser_waits.py` (channel reads counted until their body arrives, settled at two task boundaries, the hang backstop the only clock), and a press that finds, scrolls and presses the row in one evaluation and presses again only when the pressed row left the page. Focused walks with the fix: three walks at once 30 of 30 (load1 136 to 150), the phone walk alone 10 of 10 (load1 126 to 138); none of these runs reached the load1 >= 237 bar of the acceptance criteria.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] 2026-12-03: fixed by e58c62f85 (2026-12-01), "the label long-press scenes wait for the channel's reads, then press the row in one evaluation".
+
+The cause: a fresh page draws row 152 twice, the second time when the labels read lands, so the scene's scroll and press could hold a replaced node. The old settle was reproduced passing deterministically with the labels read held by a route, and releasing the read replaced the row (Notes, 2026-12-01).
+
+Every red of states 153 and 154 was on a head without e58c62f85: the 11-28 main control 0dbaf8220, and 3c75921df, f29144f13, 311a1f050 and 5bb486b8a (twice).
+
+Confirmation, in place of the Acceptance Criteria's hot run (the review accepted this on 2026-12-03): all 16 retained `vibe-talk.shots.screenshots-phones` runs on heads that contain e58c62f85, taken from the gates' kept step logs. load1 was not recorded for any of them: the gate journals carry no load1, and the host's load1 log stops at 11-28.
+
+| step finished (ET) | head | phones step | 153 and 154 | load1 |
+|---|---|---|---|---|
+| 12-01 9:54 PM | b46ff6d06 | red | not reached (the run stopped at state 30) | not recorded |
+| 12-02 12:23 AM | 391ea6f35 | pass | ok, ok | not recorded |
+| 12-02 7:17 AM | 74a9b95c2 | pass | ok, ok | not recorded |
+| 12-02 8:20 AM | 9cd5cf62f | pass | ok, ok | not recorded |
+| 12-02 1:31 PM | 1a5a9788a | pass | ok, ok | not recorded |
+| 12-02 4:34 PM | 279689fd0 | pass | ok, ok | not recorded |
+| 12-02 4:45 PM | 8ba444ffd | pass | ok, ok | not recorded |
+| 12-02 6:15 PM | 8ba444ffd | pass | ok, ok | not recorded |
+| 12-02 10:38 PM | a521ee229 | pass | ok, ok | not recorded |
+| 12-03 12:17 AM | d8566b8a8 | pass | ok, ok | not recorded |
+| 12-03 2:28 AM | 88c1df035 | pass | ok, ok | not recorded |
+| 12-03 3:50 AM | e8ca72e8e | pass | ok, ok | not recorded |
+| 12-03 4:54 AM | 4ae4b66c6 | pass | ok, ok | not recorded |
+| 12-03 5:03 AM | ad355c867 | pass | ok, ok | not recorded |
+| 12-03 5:43 AM | ab31375c8 | pass | ok, ok | not recorded |
+| 12-03 6:58 AM | 4cb42529f | pass | ok, ok | not recorded |
+
+So 15 runs reached both states and passed, with no recurrence. The one red is a different form, on watch in the #2655 class (screenshot walk timeouts under concurrent gates): `state '30-channel-picker-in-bar' was NOT reached ... (TimeoutError)`, after `Page.wait_for_function: Timeout 30000ms exceeded`. No known-red entry was made for this issue.
