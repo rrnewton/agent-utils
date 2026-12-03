@@ -42,6 +42,9 @@ copying its manual.
 - `vibe-talk-recap` — write a catch-up recap of vibe-talk chat from `vibe-talk recap`,
   reporting what changed unread, what is in flight, and what awaits the owner's decision,
   without repeating what the owner already marked Done.
+- `vibe-talk-history` — read past messages from the owner in the local vibe-talk cache
+  with the cache-only `prompts`, `search`, `threads`, and `thread` reads; no server,
+  no posting, and no copy of the cache.
 - `tick-hub` — evaluate recurring reminders and health checks from one scheduled tick.
 - `local-ci-hub` — run validation under host-wide admission and read its ledger and receipt.
 - `dagrun` — schedule a dependency graph under CPU, memory, and named-resource limits.
