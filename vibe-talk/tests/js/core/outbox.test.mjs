@@ -1027,3 +1027,45 @@ test("`#2644 vibe-talk-send-backlog-server-drain`: the whole backlog goes in one
   await flush();
   assert.deepStrictEqual(fallbackCalls, ["A"], "an older server did not get the one-at-a-time send");
 });
+
+test("`#2644`: a handed-over row the server forgets stays the page's own, as may-have-posted, and is never re-posted on its own", async () => {
+  const { createOutboxDispatch, createOutboxStore, outgoingFromSaved } = OUTBOX;
+  const flush = async () => { for (let i = 0; i < 30; i += 1) await Promise.resolve(); };
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const calls = [];
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (_path, options) => { calls.push(options.body.text); return { parts: [] }; },
+    batch: async (posts) => ({ accepted: posts.map((post) => post.idempotency_key) }),
+    token: () => "tok", identity: () => "me", online: () => true,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "held", marksRead: null });
+  await flush();
+  const [entry] = [...store.values()];
+  assert.equal(entry.phase, "handed", "the row was not handed over");
+  // The page closes mid-drain and the server forgets the post (a restart, a rollback):
+  // what the device saved reads back as a send that may have posted, never as sent, and
+  // nothing re-posts it without the reader (#2614's unknown-outcome rule).
+  const held = store.saved();
+  const restored = outgoingFromSaved(held[0], 100000);
+  assert.equal(restored.state, "unconfirmed", "a forgotten hand-over did not stay may-have-posted");
+  assert.deepStrictEqual(calls, [], "the forgotten send was re-posted on its own");
+});
