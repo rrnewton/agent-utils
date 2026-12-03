@@ -1252,6 +1252,12 @@ _AGENT_REMOVE_BATCH_ITEM_SECONDS = 60.0
 #: (``moment``) and nothing is deleted.
 _UNDECLARED_SCAN_DEFAULT_CPU_SECONDS = 600.0
 _UNDECLARED_SCAN_MAX_CPU_SECONDS = 3600.0
+_SCAN_SECONDS_HELP = (
+    "raise the undeclared nested linked worktree scan CPU bound to "
+    "SECONDS (default: 600 CPU-seconds; may only raise that default, "
+    "at most 3600 seconds; the bound is a hang backstop and expiring "
+    "it deletes nothing)"
+)
 #: The ``--scan-seconds`` choice of the command in flight, if any.
 _UNDECLARED_SCAN_SECONDS: contextvars.ContextVar[float | None] = (
     contextvars.ContextVar("wrkslots_undeclared_scan_seconds", default=None)
@@ -19809,6 +19815,7 @@ def _undeclared_nested_linked_worktree(
     eden_paths: AbstractSet[Path] = frozenset(),
     stat_fn: Callable[[Path], os.stat_result] | None = None,
     undeclared_mounts: list[Path] | None = None,
+    dead_mounts: list[Path] | None = None,
 ) -> tuple[Path, Path, Path] | None:
     """First undeclared linked worktree inside ``target_slot`` (#2309).
 
@@ -19851,6 +19858,17 @@ def _undeclared_nested_linked_worktree(
     candidates: list[tuple[Path, Path, Path]] = []
     unreadable: list[Path] = []
     mounts: list[Path] = undeclared_mounts if undeclared_mounts is not None else []
+    dead: list[Path] = dead_mounts if dead_mounts is not None else mounts
+
+    def note_unstatable(path: Path, exc: OSError) -> None:
+        # A failure the dead-mount classifier recognises (ENOTCONN,
+        # EIO) is a dead FUSE entry wherever it sits; anything else is
+        # an uninspectable tree the caller refuses by name.
+        point = _is_dead_mount_failure(path, exc)
+        if point is not None:
+            dead.append(point)
+        else:
+            mounts.append(path.absolute())
 
     def classify(directory: Path, *, probe: bool = False) -> None:
         marker = directory / ".git"
@@ -19931,9 +19949,9 @@ def _undeclared_nested_linked_worktree(
         device_stat(target_slot)
     except OSError as exc:
         if exc.errno != errno.ENOENT:
-            # The slot root itself cannot be stated (a dead FUSE
-            # mount, say): fail closed by name, as the Rust scan does.
-            mounts.append(target_slot.absolute())
+            # The slot root itself cannot be stated: fail closed by
+            # name, as the Rust scan does.
+            note_unstatable(target_slot, exc)
             root_unstatable = True
     visited = 0
     for dirpath, dirnames, _filenames in os.walk(target_slot):
@@ -19978,9 +19996,9 @@ def _undeclared_nested_linked_worktree(
                     if exc.errno == errno.ENOENT:
                         kept.append(name)
                         continue
-                    # An unstatable directory (a dead FUSE mount,
-                    # say) cannot be proven disposable: fail closed.
-                    mounts.append(child.absolute())
+                    # An unstatable directory cannot be proven
+                    # disposable: fail closed, classified by errno.
+                    note_unstatable(child, exc)
                     continue
                 if child_device != parent_device:
                     absolute = child.absolute()
@@ -20097,6 +20115,7 @@ def _assert_no_cross_repository_target_registrations(
                 config, checkout.name
             )
         mounts: list[Path] = []
+        dead: list[Path] = []
         # #2718: without an agent-batch item deadline the scan installs
         # its own #2219 budget (a hang backstop, fail-closed), so no
         # remove path walks unbounded.
@@ -20127,6 +20146,7 @@ def _assert_no_cross_repository_target_registrations(
                 cache_patterns_by_checkout,
                 eden_paths=eden_paths,
                 undeclared_mounts=mounts,
+                dead_mounts=dead,
             )
         finally:
             if scan_token is not None:
@@ -20144,15 +20164,27 @@ def _assert_no_cross_repository_target_registrations(
                 record,
                 before_any_change=before_any_change,
             )
+        if dead:
+            point = sorted(dead, key=str)[0]
+            raise _target_storage_refusal(
+                _dead_mount_detail(point, record.slot),
+                _dead_mount_remedy(point),
+                record,
+                before_any_change=before_any_change,
+            )
         if mounts:
             mount = sorted(mounts, key=str)[0]
             if mount in declared_paths or mount in expected_common_by_path:
-                # A declared checkout that cannot even be stated (a
-                # dead Eden daemon, say) is a dead mount, not an
-                # undeclared tree (#2718 SHOULD 1).
+                # A declared checkout that could not be inspected
+                # (access refused, say) is neither a dead FUSE entry
+                # nor an undeclared tree (#2718 round 2).
                 raise _target_storage_refusal(
-                    _dead_mount_detail(mount, record.slot),
-                    _dead_mount_remedy(mount),
+                    f"declared checkout {mount} inside target slot "
+                    f"{record.slot} could not be inspected; its "
+                    "contents cannot be proven disposable and nothing "
+                    "was deleted",
+                    "restore access to the named checkout, then rerun "
+                    "the removal",
                     record,
                     before_any_change=before_any_change,
                 )
@@ -112402,12 +112434,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "--scan-seconds",
         type=float,
         metavar="SECONDS",
-        help=(
-            "raise the undeclared nested linked worktree scan CPU bound to "
-            "SECONDS (default: 600 CPU-seconds; may only raise that default, "
-            "at most 3600 seconds; the bound is a hang backstop and expiring "
-            "it deletes nothing)"
-        ),
+        help=_SCAN_SECONDS_HELP,
     )
     retire_pending.add_argument(
         "--coordinator-pid",
@@ -112970,12 +112997,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "--scan-seconds",
         type=float,
         metavar="SECONDS",
-        help=(
-            "raise the undeclared nested linked worktree scan CPU bound to "
-            "SECONDS (default: 600 CPU-seconds; may only raise that default, "
-            "at most 3600 seconds; the bound is a hang backstop and expiring "
-            "it deletes nothing)"
-        ),
+        help=_SCAN_SECONDS_HELP,
     )
     remove.add_argument(
         "--attest-agent-stopped",
@@ -113190,12 +113212,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "--scan-seconds",
         type=float,
         metavar="SECONDS",
-        help=(
-            "raise the undeclared nested linked worktree scan CPU bound to "
-            "SECONDS (default: 600 CPU-seconds; may only raise that default, "
-            "at most 3600 seconds; the bound is a hang backstop and expiring "
-            "it deletes nothing)"
-        ),
+        help=_SCAN_SECONDS_HELP,
     )
     remove_validate_batch.add_argument(
         "--format", choices=("human", "json"), default="human"

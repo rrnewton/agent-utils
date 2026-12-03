@@ -42877,6 +42877,7 @@ def test_validate_remove_refuses_an_unstatable_declared_checkout(
     )
 
     assert refused == 3, capsys.readouterr().err
+    assert f"dead FUSE entry at {tree}" in capsys.readouterr().err
     assert slot_path.is_dir()
 
 

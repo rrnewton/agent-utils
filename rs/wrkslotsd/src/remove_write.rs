@@ -4856,8 +4856,9 @@ const UNDECLARED_SCAN_CPU_SECONDS: f64 = 600.0;
 /// across a mount boundary (#2718, mirroring the Python scan).
 ///
 /// Returns the first candidate `(path, repository, common)`, every
-/// undeclared mount root crossed, and a budget refusal when the CPU
-/// backstop (or its wall hang backstop) is spent. Only the slot's own
+/// undeclared mount root crossed, every dead-mount point found, and
+/// a budget refusal when the CPU backstop (or its wall hang
+/// backstop) is spent. Only the slot's own
 /// *Eden* checkouts may be pruned at a mount boundary (their root
 /// `.git` file is still probed, no descent): a declared *Git*
 /// checkout on its own mount is walked exactly as before, because
@@ -4878,6 +4879,7 @@ fn scan_undeclared_nested_linked(
 ) -> (
     Option<(PathBuf, PathBuf, PathBuf)>,
     Vec<PathBuf>,
+    Vec<PathBuf>,
     Option<String>,
 ) {
     let cpu_started = crate::audit_state::process_cpu_seconds();
@@ -4885,15 +4887,19 @@ fn scan_undeclared_nested_linked(
     let mut candidates: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     let mut unreadable: Vec<PathBuf> = Vec::new();
     let mut mounts: Vec<PathBuf> = Vec::new();
+    let mut dead: Vec<PathBuf> = Vec::new();
     // (directory, its device, its parent's device)
     let mut pending: Vec<(PathBuf, Option<u64>, Option<u64>)> =
         vec![(slot_dir.to_path_buf(), device_of(slot_dir), None)];
     if device_of(slot_dir).is_none() {
         match std::fs::symlink_metadata(slot_dir) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return (None, mounts, None);
+                return (None, mounts, dead, None);
             }
-            _ => return (None, vec![slot_dir.to_path_buf()], None),
+            Err(error) if matches!(error.raw_os_error(), Some(107) | Some(5)) => {
+                return (None, mounts, vec![slot_dir.to_path_buf()], None);
+            }
+            _ => return (None, vec![slot_dir.to_path_buf()], dead, None),
         }
     }
     let mut visited: usize = 0;
@@ -4906,8 +4912,9 @@ fn scan_undeclared_nested_linked(
                 return (
                     None,
                     mounts,
+                    dead,
                     Some(format!(
-                        "this removal's undeclared nested linked worktree scan used its {cpu_budget}-second CPU work budget for work before deletion at the undeclared nested linked worktree scan in target slot (CPU {cpu:.1} seconds, wall {wall:.1} seconds); nothing in the slot was deleted and the slot was kept; retry the removal"
+                        "this removal's undeclared nested linked worktree scan used its {cpu_budget}-second CPU work budget for work before deletion at the undeclared nested linked worktree scan in target slot (CPU {cpu:.1} seconds, wall {wall:.1} seconds); nothing in the slot was deleted and the slot was kept; retry the removal, or remove it with the Python edition, whose '--scan-seconds' raises this bound"
                     )),
                 );
             }
@@ -4916,11 +4923,18 @@ fn scan_undeclared_nested_linked(
                 return (
                     None,
                     mounts,
+                    dead,
                     Some(format!(
-                        "this removal's undeclared nested linked worktree scan exceeded its {wall_budget}-second wall-clock hang backstop before deletion at the undeclared nested linked worktree scan in target slot (CPU {cpu:.1} seconds, wall {wall:.1} seconds); nothing in the slot was deleted and the slot was kept; retry the removal"
+                        "this removal's undeclared nested linked worktree scan exceeded its {wall_budget}-second wall-clock hang backstop before deletion at the undeclared nested linked worktree scan in target slot (CPU {cpu:.1} seconds, wall {wall:.1} seconds); nothing in the slot was deleted and the slot was kept; retry the removal, or remove it with the Python edition, whose '--scan-seconds' raises this bound"
                     )),
                 );
             }
+        }
+        if visited % 4096 == 0 {
+            eprintln!(
+                "wrkslots: scanning {} for undeclared nested linked worktrees: {visited} directories checked",
+                slot_dir.display()
+            );
         }
         let crossed = matches!(
             (parent_device, dir_device),
@@ -4953,6 +4967,9 @@ fn scan_undeclared_nested_linked(
                         Some(device) => pending.push((path, Some(device), dir_device)),
                         None => match std::fs::symlink_metadata(&path) {
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) if matches!(error.raw_os_error(), Some(107) | Some(5)) => {
+                                dead.push(path)
+                            }
                             _ => mounts.push(path),
                         },
                     }
@@ -5024,7 +5041,7 @@ fn scan_undeclared_nested_linked(
             .min()
             .map(|path| (path.clone(), path.clone(), path))
     });
-    (found, mounts, None)
+    (found, mounts, dead, None)
 }
 
 /// Refuse an undeclared nested linked worktree inside the slot (#2309).
@@ -5055,7 +5072,7 @@ fn refuse_undeclared_nested_linked_worktree(
             }
         }
     }
-    let (found, mounts, budget_refusal) = scan_undeclared_nested_linked(
+    let (found, mounts, dead, budget_refusal) = scan_undeclared_nested_linked(
         &slot_dir,
         &declared,
         &eden,
@@ -5073,13 +5090,19 @@ fn refuse_undeclared_nested_linked_worktree(
             path.display()
         ));
     }
+    if let Some(point) = dead.iter().min() {
+        return Err(format!(
+            "dead FUSE entry at {}, owning slot {slot}; unmount the dead FUSE entry at {} from this mount namespace (or restart the sandbox that holds the slave copy), then rerun; the entry belongs to its owning slot's lifecycle, so no other slot's command repairs or removes it",
+            point.display(),
+            point.display()
+        ));
+    }
     if let Some(mount) = mounts.iter().min() {
         if declared.contains(mount) || eden.contains(mount) {
-            // A declared checkout that cannot even be stated is a
-            // dead mount, not an undeclared tree (#2718 SHOULD 1).
+            // A declared checkout that could not be inspected is
+            // neither a dead FUSE entry nor an undeclared tree.
             return Err(format!(
-                "dead FUSE entry at {}, owning slot {slot}; unmount the dead FUSE entry at {} from this mount namespace (or restart the sandbox that holds the slave copy), then rerun; the entry belongs to its owning slot's lifecycle, so no other slot's command repairs or removes it",
-                mount.display(),
+                "declared checkout {} inside target slot {slot} could not be inspected; its contents cannot be proven disposable and nothing was deleted; restore access to the named checkout, then rerun the removal",
                 mount.display()
             ));
         }
@@ -6957,7 +6980,7 @@ mod nested_scan_tests {
             }
         };
         // Undeclared mount: reported, never descended into.
-        let (found, mounts, refusal) = scan_undeclared_nested_linked(
+        let (found, mounts, _dead, refusal) = scan_undeclared_nested_linked(
             &slot,
             &BTreeSet::new(),
             &BTreeSet::new(),
@@ -6970,7 +6993,7 @@ mod nested_scan_tests {
         // Declared Git mount: walked as before, so the nested
         // worktree inside it still refuses (#2718 MUST 2).
         let declared: BTreeSet<PathBuf> = [mount.clone()].into_iter().collect();
-        let (found, mounts, refusal) =
+        let (found, mounts, _dead, refusal) =
             scan_undeclared_nested_linked(&slot, &declared, &BTreeSet::new(), &fake_device, 600.0);
         assert_eq!(found.map(|item| item.0), Some(inner));
         assert!(mounts.is_empty());
@@ -6979,7 +7002,7 @@ mod nested_scan_tests {
         // undeclared linked worktree there refuses (Python parity).
         std::fs::write(mount.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
         let eden: BTreeSet<PathBuf> = [mount.clone()].into_iter().collect();
-        let (found, mounts, refusal) =
+        let (found, mounts, _dead, refusal) =
             scan_undeclared_nested_linked(&slot, &declared, &eden, &fake_device, 600.0);
         assert_eq!(found.map(|item| item.0), Some(mount.clone()));
         assert!(mounts.is_empty());
@@ -6994,7 +7017,7 @@ mod nested_scan_tests {
             std::fs::create_dir_all(slot.join(format!("d{index:03}"))).unwrap();
         }
         let one_device = |_path: &Path| -> Option<u64> { Some(1) };
-        let (_found, _mounts, refusal) = scan_undeclared_nested_linked(
+        let (_found, _mounts, _dead, refusal) = scan_undeclared_nested_linked(
             &slot,
             &BTreeSet::new(),
             &BTreeSet::new(),
@@ -7014,7 +7037,7 @@ mod nested_scan_tests {
                 Some(1)
             }
         };
-        let (_found, mounts, _refusal) =
+        let (_found, mounts, _dead, _refusal) =
             scan_undeclared_nested_linked(&slot, &BTreeSet::new(), &BTreeSet::new(), &flaky, 600.0);
         assert_eq!(mounts, vec![slot.join("d000")]);
         std::fs::remove_dir_all(&base).unwrap();
