@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-shots-server-port-claim-race: the screenshot run''s throwaway server binds a claimed port late, so another process can take it first'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -9,7 +9,8 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T09:57:00-05:00
-updated_at: 2026-12-01T09:57:00-05:00
+updated_at: 2026-12-03T17:22:00-05:00
+closed_at: 2026-12-03T17:22:00-05:00
 ---
 
 # Description
@@ -33,3 +34,11 @@ The first removes the race; the second only narrows it, so prefer the first if t
 # Notes
 
 Filed 2026-12-01 by cl-flaketriage for coordb; the number is from coordb. Related: #887, #1037, #1855, #1863, #2655, owner rule 346.
+
+The fix took the Design's second way, the bounded retry, not port 0. Port 0 would change the documented 18091 default that `test-run-sh.sh` checks, and the server's config needs the mock's ports, so the mock must start before the server. A run whose port the caller chose (`--port` or `VIBE_TALK_SHOTS_PORT`) is never moved and fails as before. The retry's claims stay safe. Since #1863 the mock and the stub bind port 0, so the other three ports of a 4-port claim are claimed only because a claim covers four consecutive ports, and nothing of ours listens there. The old claim is not given up early either: the mock and the stub were started after the claim and inherited its descriptors, and a flock stays held while any process holds that open file, so the old ports stay claimed until they exit. `shots_release` closes only `run.sh`'s own copies, which lets `run.sh` claim the fresh run on the same descriptors.
+
+Focused proof on f84c968e9, 2026-12-03, one screenshot state with a watcher that squats the claimed port after the claim and before the server binds. Main's `run.sh` failed in the gate's form (`Address already in use (os error 98)`, then "the throwaway server never answered"). The fix passed 3 of 3 with a bind-only squatter and 1 of 1 with a squatter that listens and never answers; each run said the port was taken, started the server again on a fresh port (try 2 of 3) and finished its state. The listening squatter showed the second bug: the `/healthz` probe had no time limit, so a port that accepts and never answers held it forever. Each probe now has `--max-time 10` and is retried; the loop's existing bound (60 tries of 0.5 s, ending early if the server exits) is unchanged, so this is a hang guard, not a verdict. load1 190-193.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] 2026-12-03: landed on main as b1dac0eb4 (the retry) and 1f29433ba (the probe's hang guard). They replay the gated tree of f84c968e9, and the change's file, `vibe-talk/scripts/run.sh`, is identical to it. That tree passed its gate: 254 steps, none failed, incomplete or known-red. Both Acceptance Criteria hold: with a squatter on the claimed port the run starts its server and completes, and no wall-clock verdict was added.
