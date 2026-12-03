@@ -80,7 +80,7 @@ pub(crate) struct Miss {
     /// is no block, as for a never-printed or screen-table miss): two blocks
     /// under one ID at one time are told apart by it (#2205).
     pub(crate) body_digest: String,
-    /// Warn only, never post: a historical continuation of an answered thread
+    /// Warn only, never post: a late continuation of an answered thread
     /// (#2205, liaison 1539).
     pub(crate) warn_only: bool,
     /// When the transcript recorded the block, in Unix milliseconds.

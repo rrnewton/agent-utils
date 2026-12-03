@@ -6052,7 +6052,7 @@ pub(crate) struct PrintedUnsent {
     /// Digest of its body under its request's key: two blocks under one ID in one
     /// message at one time are told apart by it (#2205).
     pub(crate) body_digest: String,
-    /// Its request already holds a stored reply (historical continuations of an
+    /// Its request already holds a stored reply (late continuations of an
     /// answered thread are warned about, never posted, #2205 liaison 1539).
     pub(crate) answered: bool,
     /// When the transcript recorded it, in Unix milliseconds.
@@ -21364,7 +21364,7 @@ struct TranscriptText {
     only: BTreeSet<String>,
     /// Every transcript text this capture weighed for the request, settled once it is stored.
     consumed: BTreeSet<String>,
-    /// When each only-transcript text was written, when it predates this process
+    /// When each only-transcript text was written, when it is older than this process
     /// (a late block at first deploy, #2205): body to its transcript time.
     late: BTreeMap<String, u64>,
     /// The blocks are a screen's and a transcript is followed, so a screen block the transcript
@@ -22719,7 +22719,7 @@ fn format_age(now: u64, then: u64) -> String {
 
 /// The late line a LATE reply carries at send (#2205, liaison 1531): a relative
 /// age by the shared [`format_age`], never a clock time. Only a reply marked
-/// late at capture (its block predates the capturing process) is labelled; a
+/// late at capture (its block is older than the capturing process) is labelled; a
 /// normal reply captured by an earlier process, or sent by a fresh `chat tick`
 /// state, never is. Pure, so a test injects its clock.
 fn late_reply_prefix(late_block: bool, captured_at_millis: u64, now: u64) -> Option<String> {
