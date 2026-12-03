@@ -8,7 +8,7 @@ labels:
 - wrkslots
 - tests
 created_at: 2026-12-03T17:48:00-05:00
-updated_at: 2026-12-03T17:48:00-05:00
+updated_at: 2026-12-03T18:18:00-05:00
 ---
 
 # Description
@@ -39,3 +39,13 @@ The live reading is used at these sites:
 # Notes
 
 Filed 2026-12-03 by cl-flaketriage for coordb; the number is from coordb. A follow-up to #2752, asked for in its review: #2752 holds the live reading still in the start-gated test clock, so no test was left proving it counts. The Rust mirror is in scope here for parity. Related: #2219 (CPU-time work budgets), #2752, #2065, owner rule 346.
+
+Evidence before the gate, 2026-12-03, every run in a no-new-privileges wrapper with a short basetemp. `py/wrkslots/tests/test_cpu_time_budgets.py` (the 7 existing tests and 12 new cases) passed once and then 10 of 10 rounds, 19 passed each time; load1 per round, start/end: 161/161, 161/161, 161/165, 165/165, 165/166, 166/166, 166/169, 169/169, 167/167, 167/165. `cargo test -p wrkslotsd --lib nested_git` (the 4 existing tests and 2 new ones) passed once and then 10 of 10 rounds, 6 passed each time, load1 165-166. Clippy with the gate's flags (release, all targets, warnings denied) is clean for wrkslotsd, and mypy with the repository's strict flags is clean for the test file.
+
+The removed-live-term check, each edit made alone in a scratch copy and restored after its run (the restored blobs matched the commit):
+- census worker (`deadline.cpu_elapsed() + live`): exactly the three at-limit census cases failed, binding, walk and finalize;
+- `_communicate_within` item total: exactly the `item` at-allowance case failed;
+- `_communicate_within` own allowance: exactly the `own` at-allowance case failed;
+- `_communicate_within` item command's allowance: exactly the `item-command` at-allowance case failed;
+- Rust `nested_git_run`: exactly `a_live_git_reading_at_the_allowance_refuses_the_command` failed.
+Every just-under case passed under every edit.
