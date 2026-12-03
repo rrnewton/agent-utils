@@ -80,6 +80,9 @@ pub(crate) struct Miss {
     /// is no block, as for a never-printed or screen-table miss): two blocks
     /// under one ID at one time are told apart by it (#2205).
     pub(crate) body_digest: String,
+    /// Warn only, never post: a historical continuation of an answered thread
+    /// (#2205, liaison 1539).
+    pub(crate) warn_only: bool,
     /// When the transcript recorded the block, in Unix milliseconds.
     pub(crate) block_at_millis: u64,
 }
@@ -112,6 +115,7 @@ pub(crate) fn find_misses(
                 reply_id: candidate.reply_id.clone(),
                 block_id: candidate.reply_id.clone(),
                 body_digest: chat_runtime::transcript_digest_hex(&candidate.key, &first.body),
+                warn_only: false,
                 block_at_millis,
             })
         })
@@ -206,6 +210,7 @@ enum Kind {
 /// request still being investigated in a running turn, however long, is never
 /// one. A request with a block is `find_misses`' concern; with no turn end
 /// recorded the coordinator may simply not have reached the request.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn find_never_printed(
     candidates: &[ReminderCandidate],
     blocks: &[TranscriptBlock],
@@ -261,6 +266,7 @@ pub(crate) fn find_never_printed(
                 reply_id: candidate.reply_id.clone(),
                 block_id: candidate.reply_id.clone(),
                 body_digest: String::new(),
+                warn_only: false,
                 block_at_millis: delivered,
             })
         })
@@ -398,7 +404,13 @@ impl ReplySourceWatch {
                     if !continuation && entry.block_at_millis.saturating_add(grace_millis) < began {
                         continue;
                     }
+                    // Warn-only is only for HISTORICAL continuations (printed
+                    // before this watch began) of answered threads; a recent one
+                    // is posted as any other miss (#2205, liaison 1539).
                     let miss = Miss {
+                        warn_only: entry.answered
+                            && entry.block_id != entry.reply_id
+                            && entry.block_at_millis < began,
                         key: entry.key,
                         reply_id: entry.reply_id,
                         block_id: entry.block_id,
@@ -448,6 +460,7 @@ impl ReplySourceWatch {
                 reply_id: refusal.identifier.clone(),
                 block_id: refusal.identifier.clone(),
                 body_digest: String::new(),
+                warn_only: false,
                 block_at_millis: refusal.first_seen_millis,
             };
             if self.told.contains_key(&told_key(&refusal_miss)) {
@@ -480,9 +493,52 @@ impl ReplySourceWatch {
                 },
             );
         }
+        // Historical continuations of answered threads (#2205, liaison 1539):
+        // never posted, and told once per THREAD with their count, not per block.
+        {
+            let mut per_thread: BTreeMap<&str, (usize, &Miss)> = BTreeMap::new();
+            for miss in misses.iter().filter(|miss| miss.warn_only) {
+                if self.told.contains_key(&told_key(miss)) {
+                    continue;
+                }
+                let entry = per_thread.entry(miss.key.as_str()).or_insert((0, miss));
+                entry.0 += 1;
+            }
+            for (key, (count, miss)) in per_thread {
+                service_log(format_args!(
+                    "agentctl: LATE CONTINUATIONS NOT POSTED: {count} late continuation block(s) \
+                     for request {} (reply ID {}) were not posted, because its thread already \
+                     holds a reply; `agentctl chat late-blocks` lists them (#2205)",
+                    key.get(..12).unwrap_or(key),
+                    miss.reply_id
+                ));
+                owner.push(format!(
+                    "[chat-bridge WARNING] {agent} wrote {count} late continuation(s) to your \
+                     message (reply ID {}) before the bridge restarted; they were not posted, \
+                     because that thread already holds a reply. They are listed by \
+                     `agentctl chat late-blocks`.",
+                    miss.reply_id
+                ));
+            }
+        }
         let blocks = state.transcript_blocks();
         for miss in &misses {
             if self.told.contains_key(&told_key(miss)) {
+                continue;
+            }
+            if miss.warn_only {
+                // Counted and warned once per thread above; recorded per block
+                // (health counts them) and never prompted to the coordinator.
+                self.told.insert(
+                    told_key(miss),
+                    Told {
+                        miss: miss.clone(),
+                        kind: Kind::Uncaptured,
+                        coordinator: true,
+                        tried_at_millis: None,
+                        attempts: 0,
+                    },
+                );
                 continue;
             }
             // The block is the coordinator's own reply: it is posted from the transcript with a
@@ -936,6 +992,7 @@ mod tests {
                 reply_id: "31".into(),
                 block_id: "31".into(),
                 body_digest: chat_runtime::transcript_digest_hex("a", "text"),
+                warn_only: false,
                 block_at_millis: 12 * minute,
             }]
         );
@@ -964,6 +1021,7 @@ mod tests {
                 reply_id: "31".into(),
                 block_id: "31".into(),
                 body_digest: String::new(),
+                warn_only: false,
                 block_at_millis: 10 * minute,
             }]
         );
@@ -1022,6 +1080,21 @@ mod tests {
             &[70 * minute],
             &[],
             71 * minute,
+            CAPTURE_MISS_GRACE,
+            0
+        )
+        .is_empty());
+        // The only end follows the first tool but precedes the request's own
+        // prompt (typed while the previous turn ended, model starts it after):
+        // judged by its own turn, so no miss. Without the prompt rule the end
+        // at 11 would qualify.
+        assert!(find_never_printed(
+            &candidates,
+            &[],
+            &[10 * minute + 30_000],
+            &[11 * minute],
+            &[11 * minute + 30_000],
+            15 * minute,
             CAPTURE_MISS_GRACE,
             0
         )

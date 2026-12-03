@@ -2522,6 +2522,13 @@ enum ChatCommand {
         after_help = "Examples:\n  agentctl chat sent 007\n  agentctl chat sent\n  agentctl chat sent --bridge-state ~/.local/state/agentctl/chat --request <KEY> --json\n\nWith a reply ID it lists that request's replies. Without --bridge-state or --bridge it finds the\nbridge as `chat reply` does.\n\nEach reply shows when it was sent (or captured, while unsent, or for a record kept before send\ntimes were recorded, which it says) in UTC and how long ago, its\nnumber within its request, the request key, the chat message and thread it answers, and its\noutcome: `sent as <provider message ID>` once the chat provider accepted it, `captured, not yet\nsent`, or `send in progress or outcome unknown`, which the service retries with the same\noperation ID so it is never posted twice. The first 300 characters of each reply follow, every\nline prefixed with `> `. --json prints one document (schema agentctl-chat-sent/v1) with the\nsame fields, times as Unix milliseconds, and each reply's whole text.\n\nThe bridge holds only the replies of requests that are not retired, so the chat thread itself\nis the complete record. For a request that was retired it prints that the request was retired\nand when, and exits 69. It reads under the shared state lock and never writes state or\ncontacts Herdr, a helper, or a provider."
     )]
     Sent(ChatSent),
+    /// List late continuation blocks of answered threads, which are warned about
+    /// and never posted (#2205), oldest first, without writes
+    #[command(
+        name = "late-blocks",
+        after_help = "Examples:\n  agentctl chat late-blocks\n  agentctl chat late-blocks 007\n\nRead-only: lists each late continuation block (written before the bridge last started, under a continuation number, for a thread that already holds a reply) with its request, assigned and printed reply IDs, written time, and text. Nothing is posted or changed."
+    )]
+    LateBlocks(ChatSent),
     /// List the replies a restarted bridge holds back as stale, or send or drop one
     #[command(
         after_help = "Examples:\n  agentctl chat held\n  agentctl chat held --bridge-state ~/.local/state/agentctl/chat --send <KEY>/2\n  agentctl chat held --drop <KEY>/2\n\n`chat run` no longer holds a reply back for its age: a late one goes out with a late tag (#2420), and\nreplies an older build held (#781) are released when it starts. Without --send or --drop this\nlists them, oldest first: each as KEY/ORDINAL, when it was captured, why it is held, and its first 300\ncharacters; --json prints one document (schema agentctl-chat-held/v1) with each reply's whole text.\n--send KEY/ORDINAL takes the hold off, so the service sends the reply as it is; --drop KEY/ORDINAL\nmarks it never to be sent, so the request's later replies go out. To change a held reply, drop it and\nsend the new text with `chat reply`. Either prints one JSON object (reply, outcome released or\ndropped, service_woken) and wakes a service running on the state, as `chat reply` does. Without\n--bridge-state or --bridge it finds the bridge as `chat reply` does. Exit status: 0 on success; 1\nwhen the state cannot be read or written or KEY/ORDINAL names no held reply; 2 for a usage error."
@@ -8234,6 +8241,22 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 }
                 Err(error) => return Err(Failure::Chat(error)),
             };
+            write_text(&listing).map_err(Failure::Output)?;
+            Ok(0)
+        }
+        ChatCommand::LateBlocks(value) => {
+            let resolved = chat_target(
+                &registry,
+                &herdr_bin,
+                &value.target,
+                value.reply_id.as_deref(),
+            )?;
+            let listing = crate::chat_service::late_blocks(
+                &registry,
+                &resolved.state,
+                value.request.as_deref().or(resolved.request.as_deref()),
+            )
+            .map_err(Failure::Chat)?;
             write_text(&listing).map_err(Failure::Output)?;
             Ok(0)
         }

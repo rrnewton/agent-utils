@@ -4026,6 +4026,11 @@ struct ReplyRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_message_id: Option<String>,
     captured_at_millis: u64,
+    /// This reply's block was written before the process that captured it began
+    /// (a late block, #2205): it alone carries the late line at send. Old records
+    /// have no such reply, so the flag defaults off and is not written then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    late_block: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent_at_millis: Option<u64>,
     /// Helper send attempts made for this reply, threaded and top-level fallback alike.
@@ -4078,6 +4083,7 @@ impl ReplyRecord {
             phase: ReplyPhase::Pending,
             provider_message_id: None,
             captured_at_millis: unix_millis(),
+            late_block: false,
             sent_at_millis: None,
             send_attempts: 0,
             last_send_failure_code: None,
@@ -6046,6 +6052,9 @@ pub(crate) struct PrintedUnsent {
     /// Digest of its body under its request's key: two blocks under one ID in one
     /// message at one time are told apart by it (#2205).
     pub(crate) body_digest: String,
+    /// Its request already holds a stored reply (historical continuations of an
+    /// answered thread are warned about, never posted, #2205 liaison 1539).
+    pub(crate) answered: bool,
     /// When the transcript recorded it, in Unix milliseconds.
     pub(crate) block_at_millis: u64,
 }
@@ -6780,6 +6789,21 @@ pub fn select_plugin(
                 refusal.code, refusal.detail
             ))
         })
+}
+
+/// One late continuation block of an answered request (#2205, liaison 1539).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LateContinuation {
+    /// Its request's key (its thread).
+    pub key: String,
+    /// Its request's assigned reply ID.
+    pub assigned: String,
+    /// The ID its marker lines carry, as printed.
+    pub printed: String,
+    /// Its text.
+    pub body: String,
+    /// When the transcript recorded it, in Unix milliseconds.
+    pub at_millis: u64,
 }
 
 impl BridgeState {
@@ -7547,6 +7571,7 @@ impl BridgeState {
                         reply_id: assigned.unwrap_or_else(|| block.identifier.clone()),
                         block_id: block.identifier.clone(),
                         body_digest: transcript_digest_hex(&record.key, &block.body),
+                        answered: record.next_reply_ordinal > 1,
                         block_at_millis: at,
                     });
                 }
@@ -7571,6 +7596,7 @@ impl BridgeState {
                             reply_id: block.identifier.clone(),
                             block_id: block.identifier.clone(),
                             body_digest: transcript_digest_hex("", &block.body),
+                            answered: false,
                             block_at_millis: at,
                         });
                     }
@@ -7586,6 +7612,71 @@ impl BridgeState {
                 && later.body_digest == earlier.body_digest
         });
         Ok(unsent)
+    }
+
+    /// The late continuation blocks of answered requests (#2205, liaison 1539):
+    /// printed before this process began, under a number no request owns, for a
+    /// request that already holds a reply, and not themselves stored. Each is
+    /// (request key, its assigned reply ID, the printed ID, its text, when it
+    /// was written). They are warned about, never posted; `chat late-blocks`
+    /// lists them so nothing is unreachable.
+    pub fn late_continuation_blocks(&self) -> Result<Vec<LateContinuation>> {
+        let records = self.request_records()?;
+        let aliases = self.alias_routes_all();
+        let known_nonces: BTreeSet<String> = records
+            .iter()
+            .map(|(record, _)| record.reply_nonce.clone())
+            .collect();
+        let by_nonce: BTreeMap<&str, &RequestRecord> = records
+            .iter()
+            .map(|(record, _)| (record.reply_nonce.as_str(), record))
+            .collect();
+        let started = started_runs(
+            records
+                .iter()
+                .filter(|(record, _)| !record.reply_closed)
+                .map(|(record, _)| (record.reply_nonce.clone(), record.next_reply_ordinal)),
+            &aliases,
+        );
+        let transcript = self.transcript_blocks();
+        let block_nonces = transcript_block_nonces(&transcript, &known_nonces, &aliases, &started);
+        let mut found = Vec::new();
+        for (block, named) in transcript.iter().zip(&block_nonces) {
+            let (Some(nonce), Some(at)) = (named, block.at_millis) else {
+                continue;
+            };
+            if at >= self.began_at_millis
+                || aliases.contains_key(&block.identifier)
+                || parse_reply_alias(&block.identifier).is_none()
+            {
+                continue;
+            }
+            let Some(record) = by_nonce.get(nonce) else {
+                continue;
+            };
+            if record.reply_closed || record.next_reply_ordinal <= 1 {
+                continue;
+            }
+            let stored = (1..record.next_reply_ordinal)
+                .filter_map(|ordinal| self.read_reply(&record.key, ordinal).ok())
+                .any(|reply| reply.body == block.body);
+            if stored {
+                continue;
+            }
+            let assigned = aliases
+                .iter()
+                .find(|(_, owner)| *owner == &record.reply_nonce)
+                .map(|(identifier, _)| identifier.clone())
+                .unwrap_or_else(|| block.identifier.clone());
+            found.push(LateContinuation {
+                key: record.key.clone(),
+                assigned,
+                printed: block.identifier.clone(),
+                body: block.body.clone(),
+                at_millis: at,
+            });
+        }
+        Ok(found)
     }
 
     /// Whether the transcript reader follows a transcript file now; see
@@ -15494,6 +15585,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 if from_transcript {
                     if let Some(written) = transcript.late.get(body) {
                         reply.captured_at_millis = *written;
+                        reply.late_block = true;
                     }
                 }
                 let path = self.reply_path(key, expected);
@@ -15861,7 +15953,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         // is delivered plain in every other respect, never held.
         let now = unix_millis();
         let linked_body = if let Some(prefix) =
-            late_reply_prefix(reply.captured_at_millis, self.began_at_millis, now)
+            late_reply_prefix(reply.late_block, reply.captured_at_millis, now)
         {
             format!("{prefix}\n\n{linked_body}")
         } else {
@@ -22623,12 +22715,13 @@ fn format_age(now: u64, then: u64) -> String {
     }
 }
 
-/// The late line a reply written before this process began carries at send
-/// (#2205, liaison 1531): a relative age by the shared [`format_age`], never a
-/// clock time. `None` for a reply written by this process. Pure, so a test
-/// injects its clock.
-fn late_reply_prefix(captured_at_millis: u64, began_at_millis: u64, now: u64) -> Option<String> {
-    (captured_at_millis < began_at_millis).then(|| {
+/// The late line a LATE reply carries at send (#2205, liaison 1531): a relative
+/// age by the shared [`format_age`], never a clock time. Only a reply marked
+/// late at capture (its block predates the capturing process) is labelled; a
+/// normal reply captured by an earlier process, or sent by a fresh `chat tick`
+/// state, never is. Pure, so a test injects its clock.
+fn late_reply_prefix(late_block: bool, captured_at_millis: u64, now: u64) -> Option<String> {
+    late_block.then(|| {
         format!(
             "(late reply, written {})",
             format_age(now, captured_at_millis)
@@ -36807,21 +36900,38 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
     }
 
     #[test]
+    fn a_normal_reply_carries_no_late_line_across_a_restart_or_in_tick_mode() {
+        // #2205 round 5: only a reply marked late at capture is labelled. A
+        // normal reply sent by a later process (a restart, or a fresh `chat
+        // tick` state) goes out unlabelled, as on main.
+        let (state, key, root) = state_with_reply("late-label-normal", "a normal answer");
+        let state = state.with_began_at_millis(unix_millis() + 3_600_000);
+        let mut transport = FakeReplyTransport::default();
+        assert!(state
+            .publish_one(&key, &mut transport)
+            .expect("sent")
+            .is_some());
+        let posted = &transport.submissions[0].2;
+        assert!(!posted.contains("(late reply,"), "{posted}");
+        assert!(posted.contains("a normal answer"), "{posted}");
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn a_late_reply_prefix_ages_from_the_blocks_own_time_with_an_injected_clock() {
         // #2205 liaison 1531: relative age only, by the shared formatter.
         let now = 1_000_000_000_000_u64;
-        let began = now;
         assert_eq!(
-            late_reply_prefix(now - 5 * 60_000, began, now).as_deref(),
+            late_reply_prefix(true, now - 5 * 60_000, now).as_deref(),
             Some("(late reply, written 5m ago)")
         );
         assert_eq!(
-            late_reply_prefix(now - 75 * 60_000, began, now).as_deref(),
+            late_reply_prefix(true, now - 75 * 60_000, now).as_deref(),
             Some("(late reply, written 1h ago)")
         );
-        // Written by this process: no line.
-        assert_eq!(late_reply_prefix(now, began, now), None);
-        assert_eq!(late_reply_prefix(now + 60_000, began, now), None);
+        // A normal reply, however old its capture: no line.
+        assert_eq!(late_reply_prefix(false, now - 75 * 60_000, now), None);
+        assert_eq!(late_reply_prefix(false, now, now), None);
     }
 
     #[test]

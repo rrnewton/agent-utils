@@ -540,6 +540,49 @@ pub fn sent_replies(
     Ok(BridgeState::inspect(state_root)?.sent_replies(request, last, json)?)
 }
 
+/// What `chat late-blocks` prints (#2205, liaison 1539): the late continuation
+/// blocks of answered threads, read-only, following the target's transcript as
+/// the service does. Each entry names its thread (request key), assigned and
+/// printed reply IDs, written time, and text; nothing is posted or changed.
+pub fn late_blocks(
+    registry: &Path,
+    state_root: &Path,
+    request: Option<&str>,
+) -> Result<String, ChatServiceError> {
+    let state = BridgeState::open(state_root)?;
+    let name = state.config().agent_name.clone();
+    let source = crate::chat_transcript::SharedReplySource::default();
+    let transcript = crate::chat_transcript::CoordinatorTranscript::for_agent(
+        registry.to_path_buf(),
+        Some(name),
+        Box::new(|_| {}),
+        Box::new(Vec::new),
+        source,
+    );
+    let state = state.with_transcript_replies(Box::new(transcript));
+    let entries = state.late_continuation_blocks()?;
+    let mut lines = Vec::new();
+    for entry in entries {
+        if request.is_some_and(|wanted| wanted != entry.key) {
+            continue;
+        }
+        lines.push(format!(
+            "request {} reply ID {} printed as {} written {}:",
+            entry.key,
+            entry.assigned,
+            entry.printed,
+            chat_runtime::utc_timestamp(entry.at_millis)
+        ));
+        for line in entry.body.lines() {
+            lines.push(format!("> {line}"));
+        }
+    }
+    if lines.is_empty() {
+        lines.push("no late continuation blocks".to_owned());
+    }
+    Ok(lines.join("\n"))
+}
+
 /// What `chat alarm` does (#830 chat-bridge-warning-backoff).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AlarmAction {
@@ -18113,7 +18156,6 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
     // capture after the restart, as on main - never skipped as late.
     #[test]
     fn an_assigned_block_printed_while_the_bridge_was_down_is_posted_after_restart() {
-        let fixture = crate::subagents::tests::Fixture::new();
         let (state, key, root) = state_with_request();
         state
             .put_delivery_phase(&key, RequestPhase::Delivered, None)
@@ -18148,10 +18190,10 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         fs::remove_dir_all(root).ok();
     }
 
-    // #2205 round 4: a late CONTINUATION capture skips is never silent - the watch
-    // posts it from the transcript (its began guard exempts continuations).
+    // #2205 round 4/1539: a late CONTINUATION capture skips is never silent -
+    // the watch warns once per thread (its began guard exempts continuations).
     #[test]
-    fn a_late_continuation_skipped_by_capture_is_posted_by_the_watch() {
+    fn a_late_continuation_skipped_by_capture_is_warned_and_never_posted() {
         let fixture = crate::subagents::tests::Fixture::new();
         let (state, key, root) = state_with_request();
         state
@@ -18197,17 +18239,106 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         );
         let mut roots = RecordingRoots::default();
         watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        // Warn-only (liaison 1539): not posted, one owner warning for the thread.
         assert_eq!(
             state.inspect_request(&key).expect("inspect")["replies"]
                 .as_array()
                 .expect("replies")
                 .len(),
+            1
+        );
+        assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
+        fs::remove_dir_all(root).ok();
+    }
+
+    // #2205 liaison 1539: historical continuations of an ANSWERED thread are
+    // never posted; the owner is warned once per thread, health records each
+    // block, and `late_continuation_blocks` lists them on demand.
+    #[test]
+    fn late_continuations_of_an_answered_thread_warn_once_per_thread_and_are_listed() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        state
+            .submit_reply(&key, "001", "first")
+            .expect("store first");
+        let at = Some(candidate.delivered_at_millis);
+        let blocks = vec![
+            chat_runtime::TranscriptBlock {
+                identifier: "002".into(),
+                body: "old two".into(),
+                at_millis: at,
+            },
+            chat_runtime::TranscriptBlock {
+                identifier: "003".into(),
+                body: "old three".into(),
+                at_millis: at,
+            },
+        ];
+        // The listing command's core: both blocks, under the assigned ID.
+        let listed_state = state
+            .clone()
+            .with_transcript_replies(Box::new(HeldBlocks(blocks.clone())))
+            .with_began_at_millis(candidate.delivered_at_millis + 3_600_000);
+        let listed = listed_state.late_continuation_blocks().expect("listed");
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert_eq!(listed[0].assigned, "001");
+        assert_eq!(listed[0].printed, "002");
+        assert_eq!(listed[1].printed, "003");
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let state = state
+            .with_transcript_replies(Box::new(HeldBlocks(blocks)))
+            .with_reply_source(source);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(
+            Duration::ZERO,
+            candidate.delivered_at_millis + 7_200_000,
+        );
+        let mut roots = RecordingRoots::default();
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        // Nothing posted as a reply; one owner warning for the thread.
+        assert_eq!(
+            state.inspect_request(&key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .len(),
+            1
+        );
+        assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
+        assert!(
+            roots.posts[0].1.contains("2 late continuation(s)"),
+            "{}",
+            roots.posts[0].1
+        );
+        let record = state.reply_source_record().expect("recorded");
+        assert_eq!(
+            record["capture_misses"].as_array().expect("misses").len(),
             2
         );
-        assert!(state
-            .reply_body(&key, 2)
-            .expect("continuation stored")
-            .contains("late continuation"));
         fs::remove_dir_all(root).ok();
     }
 
