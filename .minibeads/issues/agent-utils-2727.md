@@ -1,10 +1,11 @@
 ---
 title: 'wrkslots-ttl-rescue-unscoped: ttl rescue must touch only the slot being torn down'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 created_at: 2026-12-02T20:30:00.000000000+00:00
-updated_at: 2026-12-02T20:30:00.000000000+00:00
+updated_at: 2026-12-03T10:29:57.000000000+00:00
+closed_at: 2026-12-03T10:29:57.000000000+00:00
 ---
 
 # Description
@@ -26,3 +27,7 @@ Tests use fixture and temporary repositories only, with no network. A shared rep
 # Notes
 
 Interim guard and scoped rescue are separate commits so the guard can land first under its own gate. The Rust edition has no ttl rescue executor (only configuration documentation and validation for the rescue ref root), so the fix is Python-only.
+
+## Resolution
+
+[watermelon-full-preview] Closed by the interim guard d982864ef and the full scoped rescue 90b458917. The interim guard made `_execute_ttl_rescue` refuse by name unless `git worktree list` from the slot checkout listed exactly that checkout, so no shared layout could be rescued at all. The full rescue replaces that blanket refusal with the scoped behaviour: exactly the slot's own worktree is WIP-committed and pushed (a shared repository's main worktree, an unlisted checkout, and a branch also checked out elsewhere refuse by name before any write, and every checkout of a slot is proven before any is rescued); standalone clones keep rescuing every local branch and the stash, while a shared layout pushes only the branch checked out in the slot's own worktree and never the shared stash. Pushes are fail-closed through the existing `_salvage_push_allowed` gate (`salvage_push_remotes`), with the work held by a verified local bundle instead; bundles are named with slot, checkout, generation and date, written no-clobber (an identical earlier bundle is reused after re-verification, a different one is suffixed), and verified against surviving stores before linking or reuse. Every rescue Git call sets `GIT_NO_LAZY_FETCH=1`. The audit of the removal, absent-agent and ownerless-clone salvage paths found them already per-checkout scoped, so no other path changed. Fixture-only tests cover the three-worktree shared case with the other worktree, the main worktree and the stash untouched, the refusal layouts, the gated and allowed push paths, and the bundle rules; the full gate passed on the landed tree.
