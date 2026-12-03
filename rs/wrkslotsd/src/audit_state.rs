@@ -3108,7 +3108,7 @@ fn stat_cpu_ticks(text: &str, include_children: bool) -> Option<i64> {
 }
 
 /// Own CPU plus reaped children (user + system) in seconds (#2219).
-fn process_cpu_seconds() -> f64 {
+pub(crate) fn process_cpu_seconds() -> f64 {
     // Process CPU at nanosecond resolution; children from /proc ticks.
     let process = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
     let own = process.tv_sec as f64 + process.tv_nsec as f64 / 1e9;

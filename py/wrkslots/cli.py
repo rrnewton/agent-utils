@@ -1239,6 +1239,29 @@ _AGENT_REMOVE_BATCH_YIELD_SECONDS = 0.25
 # took 6.7 to 10.1 seconds and the lsof +D it replaces took 34 to 53 seconds;
 # deleting that tree with shutil.rmtree took 10.8 seconds.
 _AGENT_REMOVE_BATCH_ITEM_SECONDS = 60.0
+#: #2718: CPU budget for one undeclared-nested-linked-worktree scan on a
+#: remove path that has no agent-batch item deadline (a validate remove,
+#: an ordinary remove, retire-pending). This is a hang backstop, not an
+#: interactive timeout. Measured 2026-12-03 (both editions' comment):
+#: 12.118 CPU-seconds worst of two runs over a 255,100-directory
+#: same-filesystem fixture at load1 ~167-177 (process CPU, so
+#: load-invariant); 10x that is 121 seconds, and the 600 default is
+#: ~49x the measured worst case (about 12.7M directories at the
+#: measured rate). ``--scan-seconds`` may only raise it (see
+#: ``_resolve_scan_seconds``). On expiry the scan refuses fail-closed
+#: (``moment``) and nothing is deleted.
+_UNDECLARED_SCAN_DEFAULT_CPU_SECONDS = 600.0
+_UNDECLARED_SCAN_MAX_CPU_SECONDS = 3600.0
+_SCAN_SECONDS_HELP = (
+    "raise the undeclared nested linked worktree scan CPU bound to "
+    "SECONDS (default: 600 CPU-seconds; may only raise that default, "
+    "at most 3600 seconds; the bound is a hang backstop and expiring "
+    "it deletes nothing)"
+)
+#: The ``--scan-seconds`` choice of the command in flight, if any.
+_UNDECLARED_SCAN_SECONDS: contextvars.ContextVar[float | None] = (
+    contextvars.ContextVar("wrkslots_undeclared_scan_seconds", default=None)
+)
 # Each initialized submodule salvage has to visit adds this much to an
 # item's budget (#954): a slot carrying several nested submodules used
 # up the flat 60 s in salvage Git work before any census ran. The base
@@ -19701,6 +19724,7 @@ def _assert_target_record_storage_consistent(
     tolerate_absent_slot_directory: bool = False,
     tolerate_foreign_registrations: tuple[dict[str, str], ...] = (),
     refuse_undeclared_nested_linked: bool = False,
+    scan_seconds: float | None = None,
 ) -> bool:
     """Refuse physical or Git drift attributable to one requested record.
 
@@ -19777,6 +19801,7 @@ def _assert_target_record_storage_consistent(
             (config.root / path).absolute() for path in foreign_paths
         },
         refuse_undeclared_nested_linked=refuse_undeclared_nested_linked,
+        scan_seconds=scan_seconds,
     )
     return absent_tolerated
 
@@ -19786,6 +19811,11 @@ def _undeclared_nested_linked_worktree(
     expected_common_by_path: Mapping[Path, Path],
     tolerated_paths: AbstractSet[Path],
     cache_patterns_by_checkout: Mapping[Path, tuple[str, ...]],
+    *,
+    eden_paths: AbstractSet[Path] = frozenset(),
+    stat_fn: Callable[[Path], os.stat_result] | None = None,
+    undeclared_mounts: list[Path] | None = None,
+    dead_mounts: list[Path] | None = None,
 ) -> tuple[Path, Path, Path] | None:
     """First undeclared linked worktree inside ``target_slot`` (#2309).
 
@@ -19801,32 +19831,60 @@ def _undeclared_nested_linked_worktree(
     path order, or ``None``.  An unreadable gitfile inside the slot
     fails closed by the caller: its repository cannot be proven
     declared.
+
+    The walk never descends across a mount boundary (#2718): a
+    subdirectory on a different filesystem than the slot root (an
+    Eden/FUSE checkout is its own mount) is judged without descending.
+    Only the slot's own *Eden* checkouts (``eden_paths``) may be
+    pruned that way (their root ``.git`` file is still probed, one
+    lstat, no descent): a declared *Git* checkout on its own mount is
+    walked exactly as on main, because agent teardown deletes through
+    it and an undeclared linked worktree inside it must still refuse.
+    Every other mount root — and any directory whose lstat fails with
+    anything but ENOENT — is appended to ``undeclared_mounts`` so the
+    caller refuses it fail-closed by name.  Accepted residual: a
+    linked worktree of a repository declared by no record, hidden deep
+    inside a *declared Eden* mount, is seen by neither this probe nor
+    the registration loop; descending a declared Eden tree is the
+    defect #2718 fixes.  Every 256 directories spends the active CPU
+    budget (#2219 machinery, see ``_item_seconds_left``) and every
+    4096 reports progress on stderr; neither backstop can interrupt
+    one blocked syscall (an lstat into a hung FUSE daemon), which is
+    no worse than main, where the walk had no bound at all.
+    ``stat_fn`` is the device seam (``os.lstat`` when not given),
+    resolved at call time.
     """
 
     candidates: list[tuple[Path, Path, Path]] = []
     unreadable: list[Path] = []
-    visited = 0
-    for dirpath, dirnames, _filenames in os.walk(target_slot):
-        visited += 1
-        if visited % 256 == 0:
-            # Inside a remove-agent-batch item this spends that item's
-            # #2219 CPU work budget and raises its named ``moment``
-            # refusal when spent (fail closed, nothing deleted); with
-            # no item deadline it returns None and the scan continues.
-            _item_seconds_left(
-                "undeclared nested linked worktree scan in target slot"
-            )
-        dirnames[:] = sorted(name for name in dirnames if name != ".git")
-        marker = Path(dirpath) / ".git"
+    mounts: list[Path] = undeclared_mounts if undeclared_mounts is not None else []
+    dead: list[Path] = dead_mounts if dead_mounts is not None else mounts
+
+    def note_unstatable(path: Path, exc: OSError) -> None:
+        # An errno the dead-mount class owns (ENOTCONN, EIO) is a dead
+        # FUSE entry wherever it sits; anything else (EACCES, say) is
+        # an uninspectable tree the caller refuses by name. (Classified
+        # by errno alone here: _is_dead_mount_failure additionally
+        # requires a mountinfo entry, which a just-died daemon may no
+        # longer have.)
+        if exc.errno in _DEAD_MOUNT_ERRNOS:
+            dead.append(path.absolute())
+        else:
+            mounts.append(path.absolute())
+
+    def classify(directory: Path, *, probe: bool = False) -> None:
+        marker = directory / ".git"
         try:
             mode = os.lstat(marker).st_mode
         except OSError:
-            continue
+            return
         if stat.S_ISDIR(mode):
-            continue
-        candidate = Path(dirpath).absolute()
-        if candidate in expected_common_by_path or candidate in tolerated_paths:
-            continue
+            return
+        candidate = directory.absolute()
+        if not probe and (
+            candidate in expected_common_by_path or candidate in tolerated_paths
+        ):
+            return
         in_cache = any(
             _path_is_within(candidate, checkout_path)
             and any(
@@ -19838,7 +19896,7 @@ def _undeclared_nested_linked_worktree(
             for checkout_path, patterns in cache_patterns_by_checkout.items()
         )
         if in_cache:
-            continue
+            return
         gitdir: Path | None = None
         try:
             for line in marker.read_text(
@@ -19860,9 +19918,9 @@ def _undeclared_nested_linked_worktree(
             gitdir = None
         if gitdir is None:
             unreadable.append(candidate)
-            continue
+            return
         if gitdir.parent.name != "worktrees":
-            continue
+            return
         common = gitdir.parent.parent
         commondir = gitdir / "commondir"
         try:
@@ -19881,13 +19939,89 @@ def _undeclared_nested_linked_worktree(
                 )
             )
         if expected_common_by_path.get(candidate) == common:
-            continue
+            return
         if "modules" in common.parts:
-            continue
+            return
         repository = common.parent if common.name == ".git" else common
         candidates.append((candidate, repository, common))
+
+    device_stat = os.lstat if stat_fn is None else stat_fn
+    root_unstatable = False
+    try:
+        device_stat(target_slot)
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
+            # The slot root itself cannot be stated: fail closed by
+            # name, as the Rust scan does.
+            note_unstatable(target_slot, exc)
+            root_unstatable = True
+    visited = 0
+    for dirpath, dirnames, _filenames in os.walk(target_slot):
+        visited += 1
+        if visited % 256 == 0:
+            _interrupt_for_test("during-undeclared-nested-linked-scan")
+            # Inside a remove-agent-batch item this spends that item's
+            # #2219 CPU work budget and raises its named ``moment``
+            # refusal when spent (fail closed, nothing deleted); a
+            # validate remove installs its own such deadline in
+            # ``_assert_no_cross_repository_target_registrations``
+            # (#2718), so no scan path is unbounded.
+            _item_seconds_left(
+                "undeclared nested linked worktree scan in target slot"
+            )
+            if visited % 4096 == 0:
+                print(
+                    f"wrkslots: scanning {target_slot} for undeclared "
+                    f"nested linked worktrees: {visited} directories checked",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        base = Path(dirpath)
+        # Crossing is judged against the parent directory's device,
+        # so descending a declared Git mount does not make every
+        # directory inside it look like a mount of its own.
+        parent_device: int | None = None
+        if not root_unstatable:
+            try:
+                parent_device = device_stat(base).st_dev
+            except OSError:
+                parent_device = None
+        kept: list[str] = []
+        for name in sorted(dirnames):
+            if name == ".git":
+                continue
+            child = base / name
+            if parent_device is not None:
+                try:
+                    child_device = device_stat(child).st_dev
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT:
+                        kept.append(name)
+                        continue
+                    # An unstatable directory cannot be proven
+                    # disposable: fail closed, classified by errno.
+                    note_unstatable(child, exc)
+                    continue
+                if child_device != parent_device:
+                    absolute = child.absolute()
+                    if absolute in eden_paths:
+                        # Own Eden checkout: probe its root only.
+                        classify(absolute, probe=True)
+                        continue
+                    if absolute in expected_common_by_path:
+                        # Own Git checkout on its own mount: walked
+                        # exactly as on main (#2718 MUST 2).
+                        kept.append(name)
+                        continue
+                    mounts.append(absolute)
+                    continue
+            kept.append(name)
+        dirnames[:] = kept
+        classify(base)
     if candidates:
         return sorted(candidates, key=lambda item: str(item[0]))[0]
+    if undeclared_mounts is None:
+        unreadable.extend(mounts)
     if unreadable:
         first = sorted(unreadable, key=str)[0]
         return (first, first, first)
@@ -19902,16 +20036,21 @@ def _assert_no_cross_repository_target_registrations(
     before_any_change: bool = False,
     tolerated_paths: AbstractSet[Path] = frozenset(),
     refuse_undeclared_nested_linked: bool = False,
+    scan_seconds: float | None = None,
 ) -> None:
     """Reject any available repository registration entering the target slot."""
 
     vcs = _GitVcs()
     target_slot = _slot_directory(config, record.slot, record.slot_type).absolute()
     expected_common_by_path: dict[Path, Path] = {}
+    declared_paths: set[Path] = set()
+    eden_paths: set[Path] = set()
     for checkout in record.checkouts:
-        if checkout.vcs == "eden":
-            continue
         path = _stored_path(config, checkout.path, "checkout path").absolute()
+        declared_paths.add(path)
+        if checkout.vcs == "eden":
+            eden_paths.add(path)
+            continue
         _relative, repository = _stored_repository_path(config, checkout.repository)
         expected_common_by_path[path] = vcs.common_directory(repository)
 
@@ -19977,12 +20116,43 @@ def _assert_no_cross_repository_target_registrations(
             cache_patterns_by_checkout[checkout_path] = _cache_globs_for(
                 config, checkout.name
             )
-        undeclared = _undeclared_nested_linked_worktree(
-            target_slot,
-            expected_common_by_path,
-            tolerated_paths,
-            cache_patterns_by_checkout,
-        )
+        mounts: list[Path] = []
+        dead: list[Path] = []
+        # #2718: without an agent-batch item deadline the scan installs
+        # its own #2219 budget (a hang backstop, fail-closed), so no
+        # remove path walks unbounded.
+        deadline = _ITEM_DEADLINE.get()
+        scan_token: contextvars.Token[_ItemDeadline | None] | None = None
+        if deadline is None or deadline.state != "active":
+            resolved = _resolve_scan_seconds(
+                scan_seconds
+                if scan_seconds is not None
+                else _UNDECLARED_SCAN_SECONDS.get()
+            )
+            scan_token = _ITEM_DEADLINE.set(
+                _new_item_deadline(
+                    resolved,
+                    label="removal's undeclared nested linked worktree scan",
+                    remedy=(
+                        "nothing in the slot was deleted and the slot was "
+                        "kept; retry the removal, or raise the bound with "
+                        "'--scan-seconds NNN'"
+                    ),
+                )
+            )
+        try:
+            undeclared = _undeclared_nested_linked_worktree(
+                target_slot,
+                expected_common_by_path,
+                tolerated_paths,
+                cache_patterns_by_checkout,
+                eden_paths=eden_paths,
+                undeclared_mounts=mounts,
+                dead_mounts=dead,
+            )
+        finally:
+            if scan_token is not None:
+                _ITEM_DEADLINE.reset(scan_token)
         if undeclared is not None:
             nested_path, nested_repository, nested_common = undeclared
             raise _target_storage_refusal(
@@ -19996,6 +20166,44 @@ def _assert_no_cross_repository_target_registrations(
                 record,
                 before_any_change=before_any_change,
             )
+        if dead:
+            point = sorted(dead, key=str)[0]
+            raise _target_storage_refusal(
+                _dead_mount_detail(point, record.slot),
+                _dead_mount_remedy(point),
+                record,
+                before_any_change=before_any_change,
+            )
+        if mounts:
+            mount = sorted(mounts, key=str)[0]
+            if mount in declared_paths or mount in expected_common_by_path:
+                # A declared checkout that could not be inspected
+                # (access refused, say) is neither a dead FUSE entry
+                # nor an undeclared tree (#2718 round 2).
+                raise _target_storage_refusal(
+                    f"declared checkout {mount} inside target slot "
+                    f"{record.slot} could not be inspected; its "
+                    "contents cannot be proven disposable and nothing "
+                    "was deleted",
+                    "restore access to the named checkout, then rerun "
+                    "the removal",
+                    record,
+                    before_any_change=before_any_change,
+                )
+            raise _target_storage_refusal(
+                f"mounted tree {mount} inside target slot {record.slot} "
+                "is declared by no record; its contents were not walked "
+                "and cannot be proven disposable",
+                "declare the worktree with 'wrkslots adopt-checkout SLOT "
+                "--repo <name>=<path> --coordinator-pid PID "
+                "--expected-generation N' or move it out of the slot with "
+                "'git worktree move' before retrying removal; if the "
+                "mounted tree is not a worktree, delete the mounted tree "
+                "or move it out of the slot before retrying removal",
+                record,
+                before_any_change=before_any_change,
+            )
+
 
 
 @dataclasses.dataclass(frozen=True)
@@ -21100,6 +21308,12 @@ class _ItemDeadline:
     state: str = "active"
     seconds_before_deletion: float | None = None
     phase: str = "pre-deletion checks"
+    #: What the budget bounds, for the refusal text (#2718 reuses this
+    #: machinery for the undeclared-nested-worktree scan on every remove
+    #: path, not only for agent-batch items).
+    label: str = "remove-agent-batch item"
+    #: The refusal's remedy when ``label`` is not the agent-batch default.
+    remedy: str | None = None
 
     @property
     def expires_at(self) -> float:
@@ -21527,7 +21741,9 @@ def _set_item_phase(phase: str) -> None:
         deadline.phase = phase
 
 
-def _new_item_deadline(seconds: float) -> _ItemDeadline:
+def _new_item_deadline(
+    seconds: float, *, label: str = "remove-agent-batch item", remedy: str | None = None
+) -> _ItemDeadline:
     wall = _wall_now()
     return _ItemDeadline(
         seconds,
@@ -21535,6 +21751,8 @@ def _new_item_deadline(seconds: float) -> _ItemDeadline:
         cpu_started=_process_cpu_seconds(),
         wall_started=wall,
         wall_seconds=_wall_backstop_seconds(seconds),
+        label=label,
+        remedy=remedy,
     )
 
 
@@ -21548,12 +21766,18 @@ def _item_budget_refusal(what: str) -> Refusal:
             f" (CPU {deadline.cpu_elapsed():.1f} seconds, "
             f"wall {deadline.wall_elapsed():.1f} seconds)"
         )
+    label = "remove-agent-batch item" if deadline is None else deadline.label
+    remedy = None if deadline is None else deadline.remedy
+    if remedy is None:
+        remedy = (
+            "nothing in the slot was deleted and the slot was kept; retry it "
+            "later, or remove it alone with 'wrkslots remove "
+            "--no-lock-budget' (the undeclared-scan backstop still applies)"
+        )
     return Refusal(
-        f"this remove-agent-batch item used its {seconds:g}-second CPU work "
-        f"budget for work before deletion at {what}{measured}; nothing in the "
-        "slot was deleted and the slot was kept; retry it later, or remove it "
-        "alone with 'wrkslots remove --no-lock-budget', which has no such "
-        f"budget (budget phase when it ran out: {phase})",
+        f"this {label} used its {seconds:g}-second CPU work "
+        f"budget for work before deletion at {what}{measured}; {remedy} "
+        f"(budget phase when it ran out: {phase})",
         refusal_class="moment",
     )
 
@@ -21569,12 +21793,18 @@ def _item_backstop_refusal(what: str) -> Refusal:
             f" (CPU {deadline.cpu_elapsed():.1f} seconds, "
             f"wall {deadline.wall_elapsed():.1f} seconds)"
         )
+    label = "remove-agent-batch item" if deadline is None else deadline.label
+    remedy = None if deadline is None else deadline.remedy
+    if remedy is None:
+        remedy = (
+            "nothing in the slot was deleted and the slot was kept; retry it "
+            "later, or remove it alone with 'wrkslots remove "
+            "--no-lock-budget' (the undeclared-scan backstop still applies)"
+        )
     return Refusal(
-        f"this remove-agent-batch item exceeded its {wall:g}-second "
+        f"this {label} exceeded its {wall:g}-second "
         f"wall-clock hang backstop before deletion at {what}{measured}; "
-        "nothing in the slot was deleted and the slot was kept; retry it "
-        "later, or remove it alone with 'wrkslots remove "
-        "--no-lock-budget', which has no such budget "
+        f"{remedy} "
         f"(budget phase when it ran out: {phase})",
         refusal_class="moment",
     )
@@ -47928,8 +48158,19 @@ def _load_journal(
     return path, raw
 
 
+_INTERRUPT_HITS: dict[str, int] = {}
+
+
 def _interrupt_for_test(point: str) -> None:
-    if os.environ.get("WRKSLOTS_TEST_INTERRUPT") == point:
+    if os.environ.get("WRKSLOTS_TEST_INTERRUPT") != point:
+        return
+    hit = _INTERRUPT_HITS.get(point, 0) + 1
+    _INTERRUPT_HITS[point] = hit
+    try:
+        wanted = int(os.environ.get("WRKSLOTS_TEST_INTERRUPT_HIT", "1"))
+    except ValueError:
+        wanted = 1
+    if hit >= max(1, wanted):
         os._exit(86)
 
 
@@ -79597,6 +79838,35 @@ def _validate_remove_batch_census_seconds(sealed_slots: int) -> float:
     return _VALIDATE_REMOVE_BATCH_CENSUS_SECONDS + (
         _VALIDATE_REMOVE_BATCH_ITEM_CENSUS_SECONDS * max(0, sealed_slots - 1)
     )
+
+
+def _resolve_scan_seconds(requested: float | None) -> float:
+    """Resolve ``--scan-seconds`` against the undeclared-scan default (#2718).
+
+    Like ``--census-seconds`` the flag may only raise the bound: ``None``
+    keeps the default, a value below it refuses, and nothing may exceed
+    the cap. The bound is CPU-seconds (load-invariant), a hang backstop
+    for the nested-linked-worktree scan, never an interactive timeout.
+    """
+
+    if requested is None:
+        return _UNDECLARED_SCAN_DEFAULT_CPU_SECONDS
+    if not math.isfinite(requested):
+        raise Refusal("--scan-seconds must be a finite number of seconds")
+    if requested > _UNDECLARED_SCAN_MAX_CPU_SECONDS:
+        raise Refusal(
+            f"--scan-seconds {requested:g} exceeds the maximum of "
+            f"{_UNDECLARED_SCAN_MAX_CPU_SECONDS:g} seconds; "
+            "rerun with a value at or below that maximum"
+        )
+    if requested < _UNDECLARED_SCAN_DEFAULT_CPU_SECONDS:
+        raise Refusal(
+            f"--scan-seconds {requested:g} is below the default of "
+            f"{_UNDECLARED_SCAN_DEFAULT_CPU_SECONDS:g} seconds for this "
+            "operation; the flag may only raise the scan bound, so rerun "
+            "without it or with a larger value"
+        )
+    return float(requested)
 
 
 def _resolve_census_seconds(requested: float | None, default: float) -> float:
@@ -112380,6 +112650,12 @@ usage or audit gate unknown, 3 fail-closed refusal.
         help=f"maximum targets to attempt, from 1 through {RETIRE_PENDING_LIMIT}",
     )
     retire_pending.add_argument(
+        "--scan-seconds",
+        type=float,
+        metavar="SECONDS",
+        help=_SCAN_SECONDS_HELP,
+    )
+    retire_pending.add_argument(
         "--coordinator-pid",
         type=int,
         required=True,
@@ -112937,6 +113213,12 @@ usage or audit gate unknown, 3 fail-closed refusal.
         ),
     )
     remove.add_argument(
+        "--scan-seconds",
+        type=float,
+        metavar="SECONDS",
+        help=_SCAN_SECONDS_HELP,
+    )
+    remove.add_argument(
         "--attest-agent-stopped",
         metavar="AGENT",
         help=(
@@ -113144,6 +113426,12 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "use when a saturated host makes the census legitimately slower; "
             "default: not given, so the computed default applies)"
         ),
+    )
+    remove_validate_batch.add_argument(
+        "--scan-seconds",
+        type=float,
+        metavar="SECONDS",
+        help=_SCAN_SECONDS_HELP,
     )
     remove_validate_batch.add_argument(
         "--format", choices=("human", "json"), default="human"
@@ -114257,8 +114545,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     try:
-        with _event_memo_scope():
-            result = handler(args)
+        if getattr(args, "scan_seconds", None) is not None:
+            _resolve_scan_seconds(args.scan_seconds)
+        _scan_token = _UNDECLARED_SCAN_SECONDS.set(
+            getattr(args, "scan_seconds", None)
+        )
+        try:
+            with _event_memo_scope():
+                result = handler(args)
+        finally:
+            _UNDECLARED_SCAN_SECONDS.reset(_scan_token)
     except Refusal as exc:
         remedy = _refusal_remedy(args, exc)
         if isinstance(exc, _JournalBusy):

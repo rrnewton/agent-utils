@@ -1183,6 +1183,25 @@ a value below the computed default refuses, and no value above 3600 seconds is a
 Without the flag nothing changes. A census that still exceeds the raised bound refuses with a
 message naming the rerun, such as "rerun with --census-seconds 240 to allow a slower census".
 
+### Raising the nested-worktree scan bound: `--scan-seconds`
+
+Before deleting anything, a removal scans the slot for an undeclared nested linked worktree
+(a `.git` file whose gitdir lives under a `worktrees` directory). The scan never descends
+across a mount boundary: the slot's own Eden checkouts are pruned (only their root `.git`
+file is probed), a declared Git checkout on its own mount is walked as usual, and any other
+mount point inside the slot — or a directory that cannot be inspected at all — refuses the
+removal by name with the declare-or-move remedy, deleting nothing. A directory whose stat
+fails as a dead FUSE entry (ENOTCONN, EIO) refuses with the dead-mount remedy instead. The
+scan is bounded by a CPU hang backstop of 600 CPU-seconds (about 49x the scan measured over
+a 255,100-directory tree); raise it for one invocation with `--scan-seconds SECONDS` on
+`remove`, `remove-validate-batch` or `retire-pending`, for example
+`wrkslots remove SLOT --validate-complete --scan-seconds 1200 ...`. The flag may only raise
+the default: a value below 600 refuses, and no value above 3600 seconds is accepted. An
+expired backstop refuses (nothing is deleted) and names the retry; it cannot interrupt one
+blocked syscall (an lstat into a hung FUSE daemon). Progress is reported on stderr every
+4096 directories. The other edition applies the same bound and mount rule; its refusal text
+points at this flag in this edition.
+
 A validate slot backed by the worktrees image is deleted subvolume-first: after the census and
 fence, the bind is unmounted, anything sitting underneath it refuses (the bind is restored and
 nothing is deleted), the slot's whole subvolume is deleted with `btrfs subvolume delete` — which
@@ -2011,7 +2030,7 @@ as the exact step. Each Git command, the registered liveness command, each neste
 limit is reached receives SIGTERM, then SIGKILL 5 seconds later if it has not exited, and is then
 waited for up to 5 more seconds. The slot is refused and left in place, with its path fence rolled
 back if it had been made; retry it later, or remove it alone with `remove --no-lock-budget`, which
-has no such limit. A slot whose nested repositories take long to check can therefore be
+lifts the item budget (the undeclared nested-worktree scan above keeps its own backstop). A slot whose nested repositories take long to check can therefore be
 refused by the batch and removed by `remove --no-lock-budget`. Three stretches are not limited, because stopping them
 partway would leave a removal that only `wrkslots recover` can finish: the local Git registration
 repair that follows the path-fence rename, a rollback of the path fence, and the deletion of the
