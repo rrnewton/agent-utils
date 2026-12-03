@@ -34049,8 +34049,14 @@ def _execute_ttl_rescue(
     }
 
 
+class _TtlGitCall(Protocol):
+    def __call__(
+        self, path: Path, *args: str, check: bool = ...
+    ) -> "subprocess.CompletedProcess[str]": ...
+
+
 def _write_ttl_rescue_bundle(
-    git: Callable[..., "subprocess.CompletedProcess[str]"],
+    git: _TtlGitCall,
     checkout_dir: Path,
     bundle_path: Path,
     *,
