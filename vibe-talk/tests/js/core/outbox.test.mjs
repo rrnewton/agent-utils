@@ -1017,6 +1017,7 @@ test("`#2644 vibe-talk-send-backlog-server-drain`: the whole backlog goes in one
       parts: [{ id: `${entry.text}-1`, content: entry.text, channel_id: "c", author_id: "me" }],
     });
   }
+  await flush();
   assert.ok(entries.every((entry) => entry.state === "sent"), "a settle event did not settle its row");
 
   // An older server (no batch route): the pump sends one at a time, as before.

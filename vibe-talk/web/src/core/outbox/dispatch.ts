@@ -514,7 +514,21 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    * goes as one batch, while a lone send goes at once rather than waiting to be joined.
    */
   function handOffQueued(): void {
-    if (!deps.batch || batchInFlight || batchUnsupported || batchScheduled) return;
+    if (!deps.batch || batchInFlight || batchUnsupported) return;
+    // Marked at once, in this turn: the row is sending from the tap, not from the
+    // coalesced request a turn later.
+    let marked = false;
+    for (const entry of outbox.values()) {
+      if (entry.state === "sending" && entry.phase === "queued" && !needsPlacing(entry) &&
+          IDEMPOTENCY_KEY.test(entry.id) && entry.remaining) {
+        entry.phase = "handing";
+        marked = true;
+      }
+    }
+    if (!marked) return;
+    persistOutgoingMessages();
+    renderOutgoingEverywhere();
+    if (batchScheduled) return;
     batchScheduled = true;
     void Promise.resolve().then(() => {
       batchScheduled = false;
@@ -522,15 +536,16 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     });
   }
 
-  /** The hand-over itself: every queued, placed, keyed entry, in the order written. */
+  /** The hand-over itself: every entry marked for it, in the order written. */
   function handOffNow(): void {
     if (!deps.batch || batchInFlight || batchUnsupported) return;
     const queued = [...outbox.values()].filter((entry) =>
-      entry.state === "sending" && entry.phase === "queued" && !needsPlacing(entry) &&
-      IDEMPOTENCY_KEY.test(entry.id) && entry.remaining);
-    if (!queued.length || !deps.online() || !currentCredential()) return;
+      entry.state === "sending" && entry.phase === "handing" && entry.remaining);
+    if (!queued.length || !deps.online() || !currentCredential()) {
+      for (const entry of queued) entry.phase = "queued";
+      return;
+    }
     batchInFlight = true;
-    for (const entry of queued) entry.phase = "handing";
     persistOutgoingMessages();
     const posts: OutgoingBatchPost[] = queued.map((entry) => {
       const wire = entry.wire && entry.wire.text === entry.remaining ? entry.wire : null;
@@ -596,36 +611,29 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   function noteSendSettled(id: string, settled: SendSettled): void {
     const entry = outbox.get(id);
     if (!entry || (entry.phase !== "handed" && entry.phase !== "handing")) return;
+    if (settled.state === "posted") {
+      // The post's own answer settles the row through the one success path every send
+      // takes (`dispatchOutgoingMessage`, asked without posting): the event says it
+      // landed, and the parts, the receipt and the read it marks all follow from that
+      // answer, exactly as a send this page posted itself. The ask runs beside the
+      // drain, never in its way: the server already holds the outcome.
+      const job = outgoingJobs.get(id);
+      if (job) job.attemptOver = true;
+      outgoingJobs.delete(id);
+      entry.resolveOnly = { detail: entry.detail };
+      entry.phase = "queued";
+      entry.progress = null;
+      entry.confirming = false;
+      startOutgoing(entry);
+      return;
+    }
     const job = outgoingJobs.get(id);
     if (job) job.attemptOver = true;
     outgoingJobs.delete(id);
     entry.phase = "";
     entry.progress = null;
     entry.confirming = false;
-    if (settled.state === "posted" && settled.parts.length &&
-        settled.parts.every((part) => part && part.id &&
-          (!part.channel_id || String(part.channel_id) === entry.channel))) {
-      entry.parts = settled.parts.map((part) => ({
-        ...part, id: String(part.id), channel_id: entry.channel, content: String(part.content || ""),
-      }));
-      entry.postedCount += entry.parts.length;
-      deps.noteOwnSent(entry.parts.map((part) => part.id));
-      if (!entry.threadId) {
-        entry.continueIn = entry.parts.slice(1).map((part) => deps.threadOf(part)).find(Boolean) || entry.continueIn;
-      }
-      entry.state = "sent";
-      entry.upstreamTick = true;
-      entry.tickFailed = false;
-      entry.detail = "";
-      entry.sentAt = now();
-      deps.armSentReceipt(entry);
-      deps.noteSelfAuthor(entry.parts[0]!.author_id);
-      deps.noteStartsRead(entry.parts);
-      if (entry.channel === deps.selectedChannel()) {
-        for (const part of entry.parts) deps.appendPart(part);
-      }
-      if (entry.marksRead) deps.markSentRead(entry);
-    } else if (settled.state === "partial") {
+    if (settled.state === "partial") {
       entry.postedCount += Math.max(0, settled.posted || 0);
       entry.remaining = typeof settled.unsent === "string" ? settled.unsent : "";
       entry.state = "unconfirmed";
