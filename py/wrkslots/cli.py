@@ -34328,10 +34328,9 @@ def _execute_ttl_rescue(
     (_salvage_push_allowed); otherwise the work is held by the
     verified local bundle instead; bundles are written no-clobber
     (an identical earlier bundle is reused, a different one keeps
-    its name and the new bundle takes a numeric suffix). Once
-    #2728's public-remote
-    classifier lands it composes with this gate; no second
-    classifier is added here.
+    its name and the new bundle takes a numeric suffix). The
+    gate is #2728's private-destination allowlist: _salvage_push_allowed
+    on the destination the push will use.
     ``hook`` may rename refs and word the WIP commit (slice 5); it
     cannot widen the scope or veto anything.
     """

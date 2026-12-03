@@ -203,67 +203,89 @@ def _write_global(text: str) -> None:
     (home / ".gitconfig").write_text(text, encoding="utf-8")
 
 
-def test_ttl_refuses_an_insteadof_rewrite_to_an_unlisted_public_remote(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _bare(tmp_path: Path, name: str) -> Path:
+    bare = tmp_path / name
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    return bare
+
+
+def _rescue_refs(bare: Path) -> str:
+    return subprocess.run(
+        ["git", f"--git-dir={bare}", "for-each-ref", "--format=%(refname)", "refs/rescue"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def test_insteadof_destination_is_judged_by_authority_and_listing(
+    tmp_path: Path,
 ) -> None:
-    repo, _remote = _repo(tmp_path)
-    _git(repo, "remote", "set-url", "origin", "mirror:repo")
-    _git(repo, "config", "url.https://github.com/owner/repo.insteadOf", "mirror:")
+    repo, listed = _repo(tmp_path)
+    unlisted = _bare(tmp_path, "unlisted.git")
+    _git(repo, "config", f"url.{unlisted}.insteadOf", str(listed))
     vcs = cli._GitVcs()
-    assert not cli._ttl_push_allowed(vcs, repo, "origin", ())
-    assert cli._ttl_push_allowed(
-        vcs, repo, "origin", ("https://github.com/owner/reporepo",)
+    authority = vcs.remote_authority(repo, "origin")
+    # The push's own environment expands the repo-local rewrite.
+    assert authority.url == str(unlisted)
+    assert not cli._salvage_push_allowed(
+        _config(tmp_path, (str(listed),)), authority
     )
-    # A rewrite only the global configuration knows is never the push's
-    # destination: the alias itself is judged, and it is not listed.
-    _git(repo, "config", "--unset", "url.https://github.com/owner/repo.insteadOf")
-    _write_global(
-        '[url "https://example.invalid/owner/repo"]\n\tinsteadOf = mirror:\n',
+    # Positive control: listing the rewritten destination allows it.
+    assert cli._salvage_push_allowed(
+        _config(tmp_path, (str(unlisted),)), authority
     )
-    assert not cli._ttl_push_allowed(vcs, repo, "origin", ())
 
 
-def test_ttl_bundles_instead_of_pushing_to_a_rewritten_public_remote(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_global_only_rewrite_is_judged_as_the_alias(tmp_path: Path) -> None:
+    repo, listed = _repo(tmp_path)
+    _git(repo, "remote", "set-url", "origin", "mirror:repo")
+    _write_global(f'[url "{listed}"]\n\tinsteadOf = mirror:\n')
+    vcs = cli._GitVcs()
+    authority = vcs.remote_authority(repo, "origin")
+    # The push runs scrubbed of the global config, so it would use the
+    # alias itself; only a literal listing allows that destination.
+    assert authority.url == "mirror:repo"
+    assert not cli._salvage_push_allowed(
+        _config(tmp_path, (str(listed),)), authority
+    )
+    assert cli._salvage_push_allowed(
+        _config(tmp_path, ("mirror:repo",)), authority
+    )
+
+
+def test_ttl_bundles_when_insteadof_sends_the_push_to_an_unlisted_remote(
+    tmp_path: Path,
 ) -> None:
-    repo, remote = _repo(tmp_path)
-    _git(repo, "config", "url.https://github.com/owner/repo.insteadOf", str(remote))
+    repo, listed = _repo(tmp_path)
+    unlisted = _bare(tmp_path, "unlisted.git")
+    _git(repo, "config", f"url.{unlisted}.insteadOf", str(listed))
     (repo / "work.txt").write_text("stranded\n", encoding="utf-8")
 
     receipt = cli._execute_ttl_rescue(
         repo, slot="slot-a", date_str="20261114", remote="origin",
         bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+        config=_config(tmp_path, (str(listed),)),
     )
 
     assert receipt["rescued"]
     assert all(entry["pushed"] is False for entry in receipt["rescued"])
     assert receipt["bundle"] is not None
-    listed = subprocess.run(
-        ["git", f"--git-dir={remote}", "for-each-ref", "--format=%(refname)", "refs/rescue"],
-        check=True, capture_output=True, text=True,
-    ).stdout.strip()
-    assert listed == ""
+    assert _rescue_refs(listed) == ""
+    assert _rescue_refs(unlisted) == ""
 
 
-def test_ttl_checks_each_worktree_before_its_push(tmp_path: Path) -> None:
-    repo, remote = _repo(tmp_path)
+def test_ttl_judges_a_linked_worktrees_own_push_url(tmp_path: Path) -> None:
+    repo, listed = _repo(tmp_path)
+    unlisted = _bare(tmp_path, "unlisted.git")
     _git(repo, "config", "extensions.worktreeConfig", "true")
     linked = tmp_path / "linked"
     _git(repo, "worktree", "add", "-q", "-b", "feat/linked", str(linked))
-    _git(linked, "config", "--worktree", "remote.origin.pushurl",
-         "https://github.com/owner/repo")
-    (repo / "work.txt").write_text("main work\n", encoding="utf-8")
+    _git(linked, "config", "--worktree", "remote.origin.pushurl", str(unlisted))
 
-    receipt = cli._execute_ttl_rescue(
-        repo, slot="slot-a", date_str="20261114", remote="origin",
-        bundle_path=tmp_path / "bundles" / "slot-a.bundle",
-    )
-
-    by_branch = {entry["branch"]: entry for entry in receipt["rescued"]}
-    assert by_branch["feat/linked"]["pushed"] is False
-    refs = subprocess.run(
-        ["git", f"--git-dir={remote}", "for-each-ref", "--format=%(refname)", "refs/rescue"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    assert "feat/linked" not in refs
-    assert receipt["bundle"] is not None
+    with pytest.raises(cli.Refusal, match="push URL"):
+        cli._execute_ttl_rescue(
+            linked, slot="slot-a", date_str="20261114", remote="origin",
+            bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+            config=_config(tmp_path, (str(listed),)),
+        )
+    assert _rescue_refs(listed) == ""
+    assert _rescue_refs(unlisted) == ""

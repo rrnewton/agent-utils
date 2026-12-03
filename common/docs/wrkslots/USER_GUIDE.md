@@ -2163,7 +2163,10 @@ URL is listed in the `salvage_push_remotes` configuration key, reclaim pushes th
 `salvage_push_remotes` (#2728, fail closed): a remote that resolves elsewhere — through its
 push URL or an insteadOf rewrite — or that cannot be resolved at all is not pushed to. The
 work is kept in the verified local bundle instead, and where no bundle can be written and
-verified, removal refuses and preserves the checkout. Absent or
+verified, removal refuses and preserves the checkout. Per path: removal salvage and
+ownerless-clone rescue treat a local path or file URL as private by construction and
+require a listing for any network destination; TTL rescue requires an explicit listing
+for every destination, local ones included (no config, no push). Absent or
 empty, that key allows no remote: the work is kept in a verified local bundle as described below,
 beneath the explicit `--salvage-archive-root` or, by default, beneath the control directory's
 `wrkslots-salvage/`. If the bundle cannot be written and verified, removal refuses. Wrkslots never

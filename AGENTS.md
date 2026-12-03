@@ -141,8 +141,9 @@ preserved only in a verified local bundle or on a private remote, never on a
 public one (#2728 no-rescue-refs-to-public-remote). This repository's GitHub
 remote is public: do not push rescue, salvage, or archived-rescue refs to it
 by hand, and let tools push salvage only to a destination listed by exact
-normalized URL in `salvage_push_remotes` (resolved URL included in the
-check). Archive a landed branch under `archived/` on the private mirror,
+normalized URL in `salvage_push_remotes` (judged on the URL the push will
+use, resolved under wrkslots' own environment). Archive a landed branch
+under `archived/` on the private mirror,
 not on the public remote.
 
 ## Repository Boundary
