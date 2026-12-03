@@ -2552,6 +2552,12 @@ enum ChatCommand {
         after_help = "Examples:\n  agentctl chat open-thread --bridge-state ~/.local/state/agentctl/chat --agent museli-lt --text \"please check the gate\"\n  agentctl chat open-thread --bridge-state DIR --agent NAME --file ask.md\n\nPosts the text as a root message in the bridge's first configured channel (or --channel-id), binds the thread it opens to the agent exactly as the owner's !@NAME does, and admits the text as that agent's first request, in the owner's own words. Later owner messages in the thread go to the agent only, its replies post into the thread, and the bridge tells the agent's parent exactly once, as for a !@ thread. Prints one JSON object (schema agentctl-chat-open-thread/v1): agent, channel_id, thread_id, root_message_id, request and service_woken. Exit status: 0 on success; 1 when the agent is unknown or not running (the error prints the exact !@NAME line the owner can paste), the channel is outside the bridge's authority, or the state cannot be read or written; 2 for a usage error."
     )]
     OpenThread(ChatOpenThread),
+    /// End one thread's binding durably, with the thread notice, so nobody
+    /// hand-edits thread-bindings.json (#2744)
+    #[command(
+        after_help = "Examples:\n  agentctl chat unbind --bridge-state ~/.local/state/agentctl/chat spaces/example/threads/one\n  agentctl --registry ~/project/.agentctl chat unbind --bridge NAME spaces/example/threads/one\n\nEnds the active binding for THREAD_ID (the provider thread name, as `chat thread` prints it): the binding is marked ended (reason coordinator-unbind) in thread-bindings.json under the state lock, and the notice `Binding to NAME ended. Messages in this thread now go to the coordinator.` is queued for the thread and posted at once when the bridge can post, else by the running service. Later messages in the thread are ordinary coordinator requests, and waiting requests the binding left are moved to the coordinator by the service's next pass. Prints one JSON object (schema agentctl-chat-unbind/v1): thread_id, channel_id, agent, ended_reason, notice, notice_posted. Exit status: 0 once ended; 1 when the thread has no active binding or the state cannot be read or written; 2 for a usage error."
+    )]
+    Unbind(ChatUnbind),
     /// Run one bounded delivery, terminal-capture, and outbound recovery pass; its sends wait for
     /// the agent's lifecycle lock as priority senders, ahead of ordinary agentctl sends
     Tick(ChatOperate),
@@ -3018,6 +3024,15 @@ struct ChatOpenThread {
     /// UTF-8 file containing the owner's message, read with a 30,000-byte bound
     #[arg(long, value_name = "PATH", required_unless_present = "text")]
     file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct ChatUnbind {
+    #[command(flatten)]
+    state: ChatState,
+    /// Provider thread whose active binding ends, as <channel>/threads/<id>
+    #[arg(value_name = "THREAD_ID", allow_hyphen_values = true)]
+    thread_id: String,
 }
 
 impl ChatOpenThread {
@@ -8347,6 +8362,13 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
             write_json(&result).map_err(Failure::Output)?;
             Ok(0)
         }
+        ChatCommand::Unbind(value) => {
+            let result =
+                crate::chat_service::unbind_thread(&value.state.dir(&registry), &value.thread_id)
+                    .map_err(Failure::Chat)?;
+            write_json(&result).map_err(Failure::Output)?;
+            Ok(0)
+        }
         ChatCommand::Reply(value) => {
             let removal = removable_chat_file(&value.file, value.keep_file)?;
             let body = value.read_reply()?;
@@ -9911,6 +9933,34 @@ mod tests {
             "[default: 10]",
             "Examples:",
             "REPLY_ID",
+        ] {
+            assert!(help.contains(required), "{required} missing from:\n{help}");
+        }
+        // #2744: `chat unbind --bridge-state DIR THREAD_ID` parses, with help.
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "chat",
+            "unbind",
+            "--bridge-state",
+            "/tmp/chat-state",
+            "spaces/example/threads/one",
+        ])
+        .expect("parse chat unbind");
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Chat(Chat {
+                command: ChatCommand::Unbind(ChatUnbind { ref thread_id, .. })
+            })) if thread_id == "spaces/example/threads/one"
+        ));
+        let error = Cli::try_parse_from(["agentctl", "chat", "unbind", "--help"])
+            .err()
+            .expect("chat unbind help");
+        let help = error.to_string();
+        for required in [
+            "--bridge-state",
+            "THREAD_ID",
+            "Examples:",
+            "coordinator-unbind",
         ] {
             assert!(help.contains(required), "{required} missing from:\n{help}");
         }

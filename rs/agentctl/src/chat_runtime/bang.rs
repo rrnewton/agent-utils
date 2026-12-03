@@ -91,6 +91,67 @@ impl ThreadBinding {
     }
 }
 
+/// How one active binding resolves against the registry (#2744).
+///
+/// The bound generation token decides, not the name alone: a record whose
+/// *current* token is the bound token is the same generation under a new
+/// name (a rename), while a record that only lists the bound token among
+/// its *former* tokens is a successor generation that replaced the bound
+/// agent. Only a same-generation record can be followed; a successor ends
+/// the binding, as the userguide promises for a replaced agent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BindingResolution {
+    /// Same name, running: deliver as bound. Carries the record's current
+    /// token, which replaces the stored one after a revive rotates it.
+    Alive { agent_token: String },
+    /// Same generation under a different name, running: follow it.
+    Follow {
+        agent_name: String,
+        agent_token: String,
+    },
+    /// Stopped, replaced, vanished, or taken over by an unrelated record
+    /// reusing the name: the binding ends.
+    Dead,
+}
+
+/// Resolve `binding` against registry `agents` (see [`BindingResolution`]).
+pub(crate) fn resolve_binding(binding: &ThreadBinding, agents: &[BangAgent]) -> BindingResolution {
+    let running = |agent: &BangAgent| matches!(agent.lifecycle.as_str(), "running" | "starting");
+    if !binding.agent_token.is_empty() {
+        if let Some(agent) = agents
+            .iter()
+            .find(|agent| !agent.token.is_empty() && agent.token == binding.agent_token)
+        {
+            if !running(agent) {
+                return BindingResolution::Dead;
+            }
+            return if agent.name == binding.agent_name {
+                BindingResolution::Alive {
+                    agent_token: agent.token.clone(),
+                }
+            } else {
+                BindingResolution::Follow {
+                    agent_name: agent.name.clone(),
+                    agent_token: agent.token.clone(),
+                }
+            };
+        }
+    }
+    let Some(agent) = agents.iter().find(|agent| agent.name == binding.agent_name) else {
+        return BindingResolution::Dead;
+    };
+    let same_lineage = binding.agent_token.is_empty()
+        || agent.token == binding.agent_token
+        || agent.former_tokens.contains(&binding.agent_token);
+    if running(agent) && same_lineage {
+        BindingResolution::Alive {
+            agent_token: agent.token.clone(),
+        }
+    } else {
+        BindingResolution::Dead
+    }
+}
+
 /// The parent notice for one new bound thread (#917): sent once, by queue ID.
 pub(crate) fn parent_notice_body(binding: &ThreadBinding, bridge_state_dir: &Path) -> String {
     format!(
@@ -726,6 +787,87 @@ mod tests {
         assert_eq!(model("w-bare"), "unknown");
         assert!(render_who(&snapshot).contains("claude/default (resolved-1)"));
         std::fs::remove_dir_all(&registry).unwrap();
+    }
+
+    #[test]
+    fn binding_resolution_follows_only_a_same_generation_rename() {
+        // #2744: the bound token, not the name, decides what a binding may
+        // follow. Fakes only; no registry or chat service is touched.
+        let agent = |name: &str, token: &str, lifecycle: &str, former: &[&str]| BangAgent {
+            name: name.to_owned(),
+            token: token.to_owned(),
+            lifecycle: lifecycle.to_owned(),
+            harness: "claude".to_owned(),
+            model: "opus".to_owned(),
+            profile: None,
+            cwd: None,
+            pane_id: None,
+            created_at: None,
+            managed_by: None,
+            created_by: None,
+            former_tokens: former.iter().map(|token| (*token).to_owned()).collect(),
+            pinned: false,
+            pinned_source: "test".to_owned(),
+            pinned_explicit: None,
+            parent: None,
+            purpose: None,
+        };
+        let binding = ThreadBinding {
+            channel_id: "spaces/example".to_owned(),
+            thread_id: "spaces/example/threads/one".to_owned(),
+            agent_name: "bound-agent".to_owned(),
+            agent_token: "tok-old".to_owned(),
+            root_message_id: "spaces/example/messages/one".to_owned(),
+            opened_at_millis: 0,
+            state: "active".to_owned(),
+            ended_reason: None,
+            parent_notice_id: "chat-bind-test".to_owned(),
+            parent_notified: true,
+        };
+        // Same generation under a new name, current token matches: follow.
+        assert_eq!(
+            resolve_binding(
+                &binding,
+                &[agent("renamed-agent", "tok-old", "running", &[])]
+            ),
+            BindingResolution::Follow {
+                agent_name: "renamed-agent".to_owned(),
+                agent_token: "tok-old".to_owned(),
+            }
+        );
+        // The incident: a successor running with a new token that only
+        // lists the bound token as former is a replacement, not a rename.
+        assert_eq!(
+            resolve_binding(
+                &binding,
+                &[agent("successor-agent", "tok-new", "running", &["tok-old"])]
+            ),
+            BindingResolution::Dead
+        );
+        // Same name revived with a rotated token (bound token former): alive.
+        assert_eq!(
+            resolve_binding(
+                &binding,
+                &[agent("bound-agent", "tok-new", "running", &["tok-old"])]
+            ),
+            BindingResolution::Alive {
+                agent_token: "tok-new".to_owned(),
+            }
+        );
+        // Stopped with no successor, vanished, and an unrelated record
+        // reusing the name all end the binding.
+        assert_eq!(
+            resolve_binding(&binding, &[agent("bound-agent", "tok-old", "stopped", &[])]),
+            BindingResolution::Dead
+        );
+        assert_eq!(resolve_binding(&binding, &[]), BindingResolution::Dead);
+        assert_eq!(
+            resolve_binding(
+                &binding,
+                &[agent("bound-agent", "tok-other", "running", &[])]
+            ),
+            BindingResolution::Dead
+        );
     }
 
     #[test]

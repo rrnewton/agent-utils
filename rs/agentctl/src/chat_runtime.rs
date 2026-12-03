@@ -6214,6 +6214,21 @@ pub struct OpenedBoundThread {
     pub binding: bang::ThreadBinding,
 }
 
+/// What one [`BridgeState::reconcile_thread_bindings`] pass did (#2744).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BindingReconcile {
+    /// `(thread, old name, new name)` per binding that followed a rename.
+    pub followed: Vec<(String, String, String)>,
+    /// `(thread, bound name)` per binding that ended.
+    pub ended: Vec<(String, String)>,
+    /// Waiting requests moved to a live target, safe to type there.
+    pub moved: Vec<String>,
+    /// Waiting requests their old agent had already typed.
+    pub delivered_to_previous: Vec<String>,
+    /// Waiting requests that may have reached their old agent: never retyped.
+    pub uncertain: Vec<String>,
+}
+
 /// One deterministic `!` answer waiting to be posted (#917 chat-bang-commands).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BangPost {
@@ -16505,8 +16520,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         {
             return Ok(false);
         }
+        // A bound request's prompt lives in its bound agent's queue, not
+        // the bridge target's (#2744): ask that agent, as delivery does.
+        let agent_name = record.agent_for(&self.config.agent_name);
         match delivery
-            .message_state(&self.config.agent_name, &record.delivery_message_id)
+            .message_state(&agent_name, &record.delivery_message_id)
             .map_err(|error| format!("its queue entry could not be read: {error}"))?
         {
             Some(QueueMessageState::Processed) => match self
@@ -16772,6 +16790,403 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             self.queue_bang_post(&notice)?;
         }
         Ok(ended)
+    }
+
+    /// Point one active binding at `agent_name` (a same-generation rename
+    /// followed by token, #2744) and queue its one thread notice. Gives
+    /// whether the stored name changed.
+    pub fn follow_binding(
+        &self,
+        thread_id: &str,
+        agent_name: &str,
+        notice: BangPost,
+    ) -> Result<bool> {
+        let state_lock =
+            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
+        let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+        let mut bindings = self.thread_bindings()?;
+        let mut followed = false;
+        for binding in &mut bindings {
+            if binding.thread_id == thread_id
+                && binding.is_active()
+                && binding.agent_name != agent_name
+            {
+                binding.agent_name = agent_name.to_owned();
+                followed = true;
+            }
+        }
+        if followed {
+            self.save_thread_bindings(&bindings)?;
+            self.queue_bang_post(&notice)?;
+        }
+        Ok(followed)
+    }
+
+    /// Refresh one active binding's stored token after a revive rotated it
+    /// under the same name (#2744). No notice: nothing owner-visible changed.
+    pub fn refresh_binding_token(&self, thread_id: &str, agent_token: &str) -> Result<bool> {
+        if agent_token.is_empty() {
+            return Ok(false);
+        }
+        let state_lock =
+            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
+        let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+        let mut bindings = self.thread_bindings()?;
+        let mut refreshed = false;
+        for binding in &mut bindings {
+            if binding.thread_id == thread_id
+                && binding.is_active()
+                && binding.agent_token != agent_token
+            {
+                binding.agent_token = agent_token.to_owned();
+                refreshed = true;
+            }
+        }
+        if refreshed {
+            self.save_thread_bindings(&bindings)?;
+        }
+        Ok(refreshed)
+    }
+
+    /// Reconcile every active binding with the registry, and every waiting
+    /// bound request with its binding, in one pass (#2744): follow a
+    /// same-generation rename (updating the stored name, with one notice in
+    /// the thread), end a binding whose agent stopped, was replaced or
+    /// vanished (with its notice), and move each waiting request of an
+    /// ended or followed binding so none sits un-typed for a gone agent.
+    /// A moved request goes to the followed agent, or, for an ended
+    /// binding, to the bridge's own target (`target_agent` cleared); the
+    /// ended thread's notice already says its messages now go there. A
+    /// request its old agent's queue may already have typed is never typed
+    /// again: typed ones are recorded delivered, unsure ones uncertain.
+    pub fn reconcile_thread_bindings(
+        &self,
+        snapshot: &bang::BangSnapshot,
+        delivery: &dyn CoordinatorDelivery,
+    ) -> Result<BindingReconcile> {
+        let mut outcome = BindingReconcile::default();
+        let bindings = self.thread_bindings()?;
+        for binding in bindings.iter().filter(|binding| binding.is_active()) {
+            match bang::resolve_binding(binding, &snapshot.agents) {
+                bang::BindingResolution::Alive { agent_token } => {
+                    self.refresh_binding_token(&binding.thread_id, &agent_token)?;
+                }
+                bang::BindingResolution::Follow {
+                    agent_name,
+                    agent_token,
+                } => {
+                    let body = format!(
+                        "Binding now follows {agent_name}: the agent bound as {} continues \
+                         under its new name. Messages in this thread go to {agent_name}.",
+                        binding.agent_name
+                    );
+                    let notice = BangPost {
+                        operation_id: relay_receipt_operation_id(
+                            &binding.channel_id,
+                            &binding.thread_id,
+                            &binding.root_message_id,
+                            &body,
+                        ),
+                        channel_id: binding.channel_id.clone(),
+                        thread_id: binding.thread_id.clone(),
+                        body,
+                    };
+                    if self.follow_binding(&binding.thread_id, &agent_name, notice)? {
+                        outcome.followed.push((
+                            binding.thread_id.clone(),
+                            binding.agent_name.clone(),
+                            agent_name.clone(),
+                        ));
+                        self.retarget_bound_requests(
+                            &binding.agent_name,
+                            &binding.agent_token,
+                            Some(&agent_name),
+                            Some(&agent_token),
+                            delivery,
+                            snapshot,
+                            &mut outcome,
+                        )?;
+                    }
+                }
+                bang::BindingResolution::Dead => {
+                    let body = format!(
+                        "Binding to {} ended: the agent stopped. Messages in this thread now go to the coordinator.",
+                        binding.agent_name
+                    );
+                    let notice = BangPost {
+                        operation_id: relay_receipt_operation_id(
+                            &binding.channel_id,
+                            &binding.thread_id,
+                            &binding.root_message_id,
+                            &body,
+                        ),
+                        channel_id: binding.channel_id.clone(),
+                        thread_id: binding.thread_id.clone(),
+                        body,
+                    };
+                    if self.end_binding(&binding.thread_id, "agent-stopped", notice)? {
+                        outcome
+                            .ended
+                            .push((binding.thread_id.clone(), binding.agent_name.clone()));
+                        self.retarget_bound_requests(
+                            &binding.agent_name,
+                            &binding.agent_token,
+                            None,
+                            None,
+                            delivery,
+                            snapshot,
+                            &mut outcome,
+                        )?;
+                    }
+                }
+            }
+        }
+        // Waiting requests bound to an agent whose binding already ended
+        // (for example requests left by a build with the fault): recover
+        // them the same way, with a notice in their own thread.
+        let active = self.thread_bindings()?;
+        let records = self.request_records()?;
+        let mut noticed_threads: std::collections::BTreeSet<String> = outcome
+            .ended
+            .iter()
+            .map(|(thread, _)| thread.clone())
+            .collect();
+        for (record, _) in records {
+            if !matches!(
+                record.phase,
+                RequestPhase::Pending | RequestPhase::Submitting
+            ) {
+                continue;
+            }
+            let Some(old) = record.target_agent.clone() else {
+                continue;
+            };
+            if active.iter().any(|binding| {
+                binding.is_active()
+                    && binding.channel_id == record.message.channel_id
+                    && binding.thread_id == record.message.thread_id
+                    && binding.agent_name == old
+            }) {
+                continue;
+            }
+            let probe = bang::ThreadBinding {
+                channel_id: record.message.channel_id.clone(),
+                thread_id: record.message.thread_id.clone(),
+                agent_name: old.clone(),
+                agent_token: record.target_token.clone().unwrap_or_default(),
+                root_message_id: record.message.message_id.clone(),
+                opened_at_millis: 0,
+                state: "active".to_owned(),
+                ended_reason: None,
+                parent_notice_id: String::new(),
+                parent_notified: true,
+            };
+            match bang::resolve_binding(&probe, &snapshot.agents) {
+                bang::BindingResolution::Alive { .. } => {}
+                bang::BindingResolution::Follow {
+                    agent_name,
+                    agent_token,
+                } => {
+                    self.retarget_bound_requests(
+                        &old,
+                        &probe.agent_token,
+                        Some(&agent_name),
+                        Some(&agent_token),
+                        delivery,
+                        snapshot,
+                        &mut outcome,
+                    )?;
+                }
+                bang::BindingResolution::Dead => {
+                    if noticed_threads.insert(record.message.thread_id.clone()) {
+                        let body = format!(
+                            "Binding to {old} ended: the agent stopped. This message now goes to the coordinator."
+                        );
+                        self.queue_bang_post(&BangPost {
+                            operation_id: relay_receipt_operation_id(
+                                &record.message.channel_id,
+                                &record.message.thread_id,
+                                &record.message.message_id,
+                                &body,
+                            ),
+                            channel_id: record.message.channel_id.clone(),
+                            thread_id: record.message.thread_id.clone(),
+                            body,
+                        })?;
+                    }
+                    self.retarget_bound_requests(
+                        &old,
+                        &probe.agent_token,
+                        None,
+                        None,
+                        delivery,
+                        snapshot,
+                        &mut outcome,
+                    )?;
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Move each waiting request bound to `old_name`/`old_token` to
+    /// `new_target` (a followed agent) or to the bridge target (`None`), as
+    /// [`Self::reconcile_thread_bindings`] describes. Records in `outcome`.
+    #[allow(clippy::too_many_arguments)]
+    fn retarget_bound_requests(
+        &self,
+        old_name: &str,
+        old_token: &str,
+        new_target: Option<&str>,
+        new_token: Option<&str>,
+        delivery: &dyn CoordinatorDelivery,
+        snapshot: &bang::BangSnapshot,
+        outcome: &mut BindingReconcile,
+    ) -> Result<()> {
+        let old_present = snapshot.agents.iter().any(|agent| agent.name == old_name);
+        let waiting: Vec<RequestRecord> = self
+            .request_records()?
+            .into_iter()
+            .map(|(record, _)| record)
+            .filter(|record| {
+                matches!(
+                    record.phase,
+                    RequestPhase::Pending | RequestPhase::Submitting
+                ) && record.target_agent.as_deref() == Some(old_name)
+                    && (old_token.is_empty()
+                        || record.target_token.as_deref() == Some(old_token)
+                        || record.target_token.is_none())
+            })
+            .collect();
+        for record in waiting {
+            let key = record.key.clone();
+            let message_id = record.delivery_message_id.clone();
+            enum Settled {
+                Moved,
+                Typed,
+                Uncertain(String),
+            }
+            let observed = if record.delivery_started_at_millis.is_none() {
+                Ok(None)
+            } else {
+                delivery.message_state(old_name, &message_id)
+            };
+            let settled = match observed {
+                Ok(None | Some(QueueMessageState::Cancelled)) => Settled::Moved,
+                Ok(Some(QueueMessageState::Processed)) => Settled::Typed,
+                Ok(Some(QueueMessageState::Pending)) => {
+                    match delivery.withdraw(old_name, &message_id) {
+                        Ok(true) => Settled::Moved,
+                        withdrawn => match delivery.message_state(old_name, &message_id) {
+                            Ok(Some(QueueMessageState::Processed)) => Settled::Typed,
+                            Ok(None | Some(QueueMessageState::Cancelled)) => Settled::Moved,
+                            state => Settled::Uncertain(format!(
+                                "its prompt was queued for {old_name} and could not be taken back ({}; queue now {}), so it is not typed again",
+                                match withdrawn {
+                                    Ok(_) => "the queue had begun to type it".to_owned(),
+                                    Err(error) => error,
+                                },
+                                match state {
+                                    Ok(Some(other)) => format!("{other:?}"),
+                                    Ok(None) => "absent".to_owned(),
+                                    Err(error) => format!("unreadable: {error}"),
+                                }
+                            )),
+                        },
+                    }
+                }
+                Ok(Some(QueueMessageState::Inflight | QueueMessageState::Failed)) => {
+                    Settled::Uncertain(format!(
+                        "{old_name}'s queue may already have typed its prompt, so it is not typed again"
+                    ))
+                }
+                // A gone agent has no queue that could have typed the prompt:
+                // an unreadable lookup for it proves nothing was typed there.
+                Err(_) if !old_present => Settled::Moved,
+                Err(error) => Settled::Uncertain(format!(
+                    "{old_name}'s queue could not be read ({error}), so its prompt is not typed again"
+                )),
+            };
+            let changed = match &settled {
+                Settled::Moved => {
+                    let detail = match new_target {
+                        Some(next) => format!(
+                            "moved from {old_name} to {next}: the binding followed its agent"
+                        ),
+                        None => {
+                            format!("moved from {old_name} to the coordinator: its binding ended")
+                        }
+                    };
+                    self.retarget_waiting_request(
+                        &key,
+                        new_target,
+                        new_token,
+                        RequestPhase::Pending,
+                        Some(&detail),
+                    )?
+                }
+                Settled::Typed => {
+                    self.note_started(delivery, &message_id);
+                    self.retarget_waiting_request(
+                        &key,
+                        record.target_agent.as_deref(),
+                        record.target_token.as_deref(),
+                        RequestPhase::Delivered,
+                        None,
+                    )?
+                }
+                Settled::Uncertain(detail) => self.retarget_waiting_request(
+                    &key,
+                    record.target_agent.as_deref(),
+                    record.target_token.as_deref(),
+                    RequestPhase::DeliveryUncertain,
+                    Some(detail),
+                )?,
+            };
+            if changed {
+                match settled {
+                    Settled::Moved => outcome.moved.push(key),
+                    Settled::Typed => outcome.delivered_to_previous.push(key),
+                    Settled::Uncertain(_) => outcome.uncertain.push(key),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rewrite one waiting request's bound target and phase under the state
+    /// lock; `false` when it no longer waits or was retired meanwhile.
+    fn retarget_waiting_request(
+        &self,
+        key: &str,
+        target_agent: Option<&str>,
+        target_token: Option<&str>,
+        phase: RequestPhase,
+        detail: Option<&str>,
+    ) -> Result<bool> {
+        let state_lock =
+            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
+        let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+        let mut record = match self.read_request(key) {
+            Ok(record) => record,
+            Err(ChatRuntimeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if !matches!(
+            record.phase,
+            RequestPhase::Pending | RequestPhase::Submitting
+        ) {
+            return Ok(false);
+        }
+        record.target_agent = target_agent.map(str::to_owned);
+        record.target_token = target_token.map(str::to_owned);
+        self.set_delivery_phase_locked(record, phase, detail)?;
+        Ok(true)
     }
 
     /// Open a fresh thread bound to `agent_name` (#1334 chat-thread-bind), the
@@ -26486,6 +26901,257 @@ pub(crate) mod tests {
             .submissions
             .iter()
             .any(|s| s.2.contains("agent stopped")));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    fn reconcile_agent(
+        name: &str,
+        token: &str,
+        lifecycle: &str,
+        former: &[&str],
+    ) -> bang::BangAgent {
+        bang::BangAgent {
+            name: name.to_owned(),
+            token: token.to_owned(),
+            lifecycle: lifecycle.to_owned(),
+            harness: "claude".to_owned(),
+            model: "opus".to_owned(),
+            profile: None,
+            cwd: None,
+            pane_id: None,
+            created_at: None,
+            managed_by: None,
+            created_by: None,
+            former_tokens: former.iter().map(|token| (*token).to_owned()).collect(),
+            pinned: false,
+            pinned_source: "test".to_owned(),
+            pinned_explicit: None,
+            parent: None,
+            purpose: None,
+        }
+    }
+
+    fn reconcile_snapshot(agents: Vec<bang::BangAgent>) -> bang::BangSnapshot {
+        bang::BangSnapshot {
+            coordinator: Some("coordinator".to_owned()),
+            host: "fixture".to_owned(),
+            agents,
+        }
+    }
+
+    #[test]
+    fn successor_holding_only_the_former_token_ends_the_binding_and_moves_its_waiting_request() {
+        // #2744, the incident: the bound agent stopped, its successor runs
+        // with a new token and the bound token only as a former token, and
+        // an owner request sits submitting for the gone name. One pass must
+        // end the binding with its notice and move the request to the
+        // bridge target; nothing may stay submitting for the gone agent.
+        let registry = bang_registry("bindfollow-successor-registry");
+        let root = temporary("bindfollow-successor");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let key = admission.new_request_keys[0].clone();
+        state
+            .put_delivery_phase(
+                &key,
+                RequestPhase::Submitting,
+                Some("unknown agent \"worker\""),
+            )
+            .unwrap();
+        let snapshot = reconcile_snapshot(vec![
+            reconcile_agent("coordinator", "t-c", "running", &[]),
+            reconcile_agent("successor", "t-new", "running", &["t-w"]),
+        ]);
+        let delivery = FakeDelivery::default();
+        let outcome = state
+            .reconcile_thread_bindings(&snapshot, &delivery)
+            .unwrap();
+        assert_eq!(
+            outcome.ended,
+            vec![(
+                "spaces/example/threads/bang1".to_owned(),
+                "worker".to_owned()
+            )]
+        );
+        assert_eq!(outcome.moved, vec![key.clone()]);
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings[0].state, "ended");
+        assert_eq!(bindings[0].ended_reason.as_deref(), Some("agent-stopped"));
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.target_agent, None);
+        assert_eq!(record.phase, RequestPhase::Pending, "{record:?}");
+        // The thread notice is the visible failure notice, exactly worded.
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        assert!(transport.submissions.iter().any(|post| {
+            post.1 == "spaces/example/threads/bang1"
+                && post.2
+                    == "Binding to worker ended: the agent stopped. Messages in this thread now go to the coordinator."
+        }), "{:?}", transport.submissions);
+        // The moved request now types into the bridge target.
+        let delivery = FakeDelivery::default();
+        assert_eq!(
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap(),
+            CoordinatorDeliveryResult::Delivered
+        );
+        assert_eq!(
+            *delivery.submitted_agents.lock().unwrap(),
+            ["coordinator".to_owned()]
+        );
+        // A second pass changes nothing and queues no second notice.
+        let outcome = state
+            .reconcile_thread_bindings(&snapshot, &delivery)
+            .unwrap();
+        assert_eq!(outcome, BindingReconcile::default());
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn rename_by_current_token_is_followed_with_one_notice() {
+        // #2744: rename-follow, the reason for the token lookup, still works.
+        let registry = bang_registry("bindfollow-rename-registry");
+        let root = temporary("bindfollow-rename");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let key = admission.new_request_keys[0].clone();
+        let snapshot = reconcile_snapshot(vec![
+            reconcile_agent("coordinator", "t-c", "running", &[]),
+            reconcile_agent("renamed", "t-w", "running", &[]),
+        ]);
+        let delivery = FakeDelivery::default();
+        let outcome = state
+            .reconcile_thread_bindings(&snapshot, &delivery)
+            .unwrap();
+        assert_eq!(
+            outcome.followed,
+            vec![(
+                "spaces/example/threads/bang1".to_owned(),
+                "worker".to_owned(),
+                "renamed".to_owned()
+            )]
+        );
+        let bindings = state.thread_bindings().unwrap();
+        assert!(bindings[0].is_active());
+        assert_eq!(bindings[0].agent_name, "renamed");
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.target_agent.as_deref(), Some("renamed"));
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        let follows: Vec<_> = transport
+            .submissions
+            .iter()
+            .filter(|post| post.2.contains("Binding now follows renamed"))
+            .collect();
+        assert_eq!(follows.len(), 1, "{:?}", transport.submissions);
+        assert_eq!(
+            follows[0].2,
+            "Binding now follows renamed: the agent bound as worker continues under its new name. Messages in this thread go to renamed."
+        );
+        assert_eq!(
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap(),
+            CoordinatorDeliveryResult::Delivered
+        );
+        assert_eq!(
+            *delivery.submitted_agents.lock().unwrap(),
+            ["renamed".to_owned()]
+        );
+        // Following happens once: a second pass follows nothing, posts nothing.
+        let outcome = state
+            .reconcile_thread_bindings(&snapshot, &delivery)
+            .unwrap();
+        assert!(outcome.followed.is_empty());
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn stopped_agent_with_no_successor_ends_the_binding() {
+        let registry = bang_registry("bindfollow-stopped-registry");
+        let root = temporary("bindfollow-stopped");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let key = admission.new_request_keys[0].clone();
+        let snapshot = reconcile_snapshot(vec![
+            reconcile_agent("coordinator", "t-c", "running", &[]),
+            reconcile_agent("worker", "t-w", "stopped", &[]),
+        ]);
+        let delivery = FakeDelivery::default();
+        let outcome = state
+            .reconcile_thread_bindings(&snapshot, &delivery)
+            .unwrap();
+        assert_eq!(outcome.ended.len(), 1);
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.target_agent, None);
+        assert_eq!(record.phase, RequestPhase::Pending);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn waiting_request_left_by_an_ended_binding_is_recovered_to_the_coordinator() {
+        // A request a faulty build left targeted at a gone agent, its
+        // binding already ended: one pass moves it with a thread notice.
+        let registry = bang_registry("bindfollow-orphan-registry");
+        let root = temporary("bindfollow-orphan");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let key = admission.new_request_keys[0].clone();
+        state
+            .put_delivery_phase(
+                &key,
+                RequestPhase::Submitting,
+                Some("unknown agent \"worker\""),
+            )
+            .unwrap();
+        let binding = state.thread_bindings().unwrap()[0].clone();
+        let notice = BangPost {
+            operation_id: bang::bang_operation_id("spaces/example", "orphan-end"),
+            channel_id: binding.channel_id.clone(),
+            thread_id: binding.thread_id.clone(),
+            body: "Binding to worker ended.".to_owned(),
+        };
+        state
+            .end_binding(&binding.thread_id, "agent-stopped", notice)
+            .unwrap();
+        let snapshot =
+            reconcile_snapshot(vec![reconcile_agent("coordinator", "t-c", "running", &[])]);
+        let delivery = FakeDelivery::default();
+        let outcome = state
+            .reconcile_thread_bindings(&snapshot, &delivery)
+            .unwrap();
+        assert_eq!(outcome.moved, vec![key.clone()]);
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.target_agent, None);
+        assert_eq!(record.phase, RequestPhase::Pending, "{record:?}");
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        assert!(transport.submissions.iter().any(|post| {
+            post.2
+                == "Binding to worker ended: the agent stopped. This message now goes to the coordinator."
+        }), "{:?}", transport.submissions);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }

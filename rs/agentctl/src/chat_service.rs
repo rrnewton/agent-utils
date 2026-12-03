@@ -1078,6 +1078,55 @@ pub fn open_thread(
     }))
 }
 
+/// End one thread's binding from the coordinator side (#2744): the durable
+/// equivalent of the owner's `!end`, with the same thread notice, so nobody
+/// hand-edits `thread-bindings.json`. The notice is queued as a bang post;
+/// a running service posts it, and this command tries the post itself too.
+pub fn unbind_thread(state_root: &Path, thread_id: &str) -> Result<Value, ChatServiceError> {
+    let state = BridgeState::inspect(state_root)?;
+    let binding = state
+        .thread_bindings()?
+        .into_iter()
+        .find(|binding| binding.thread_id == thread_id && binding.is_active())
+        .ok_or_else(|| {
+            ChatServiceError::Generation(format!(
+                "no active binding for thread {thread_id:?}; bindings are listed by `agentctl chat thread --bridge-state <DIR> --thread <THREAD>` when the thread holds requests"
+            ))
+        })?;
+    let body = format!(
+        "Binding to {} ended. Messages in this thread now go to the coordinator.",
+        binding.agent_name
+    );
+    let notice = chat_runtime::BangPost {
+        operation_id: chat_runtime::relay_receipt_operation_id(
+            &binding.channel_id,
+            &binding.thread_id,
+            &binding.root_message_id,
+            &body,
+        ),
+        channel_id: binding.channel_id.clone(),
+        thread_id: binding.thread_id.clone(),
+        body: body.clone(),
+    };
+    if !state.end_binding(thread_id, "coordinator-unbind", notice)? {
+        return Err(ChatServiceError::Generation(format!(
+            "the binding for thread {thread_id:?} ended before this command could end it"
+        )));
+    }
+    // Best effort: post the notice now; a running service also flushes
+    // queued bang posts on its own passes, so it goes out either way.
+    let notice_posted = state.flush_bang_posts().unwrap_or(0) > 0;
+    Ok(json!({
+        "schema": "agentctl-chat-unbind/v1",
+        "thread_id": binding.thread_id,
+        "channel_id": binding.channel_id,
+        "agent": binding.agent_name,
+        "ended_reason": "coordinator-unbind",
+        "notice": body,
+        "notice_posted": notice_posted,
+    }))
+}
+
 /// The trace driver (#714 chat-transcript-primary): read the agent's
 /// transcript, and post its non-reply text to one trace thread per ET day.
 /// The root's thread id lives in `<state>/trace/trace-thread.json`, and
@@ -1997,6 +2046,7 @@ pub fn tick<A: ManagedApi + ?Sized>(
         },
         &mut control,
     )?;
+    end_dead_bindings(&state, manager);
     report.merge(recover_pass(
         &state,
         manager,
@@ -6777,61 +6827,41 @@ fn send_parent_notices<A: ManagedApi + ?Sized>(
     }
 }
 
-/// End bindings whose agent has stopped, been replaced, or vanished (#917 auto-unbind),
-/// following a rename by token. One notice is queued into each ended thread.
+/// Reconcile bindings with the registry in one pass (#917 auto-unbind,
+/// #2744): follow a same-generation rename by its current token, end a
+/// binding whose agent stopped, was replaced (a successor holding only a
+/// former token) or vanished, and move waiting requests off a gone agent
+/// so none sits un-typed without the thread's notice. See
+/// `BridgeState::reconcile_thread_bindings` for the token rules.
 fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &ManagedAgents<'_, A>) {
-    let Ok(bindings) = state.thread_bindings() else {
-        return;
-    };
-    if bindings.iter().all(|binding| !binding.is_active()) {
-        return;
-    }
     let snapshot = chat_runtime::bang::snapshot(manager.registry());
-    for binding in bindings.iter().filter(|binding| binding.is_active()) {
-        let agent = snapshot
-            .agents
-            .iter()
-            .find(|agent| agent.name == binding.agent_name)
-            .or_else(|| {
-                snapshot.agents.iter().find(|agent| {
-                    agent.token == binding.agent_token
-                        || agent.former_tokens.contains(&binding.agent_token)
-                })
-            });
-        let alive = agent.is_some_and(|agent| {
-            (agent.token == binding.agent_token
-                || agent.former_tokens.contains(&binding.agent_token))
-                && matches!(agent.lifecycle.as_str(), "running" | "starting")
-        });
-        if alive {
-            continue;
+    match state.reconcile_thread_bindings(&snapshot, manager) {
+        Ok(outcome) => {
+            for (thread, old, new) in &outcome.followed {
+                service_log(format_args!(
+                    "agentctl: chat bang: thread {thread} binding followed {old} -> {new}"
+                ));
+            }
+            for (thread, agent) in &outcome.ended {
+                service_log(format_args!(
+                    "agentctl: chat bang: unbound thread {thread} ({agent} stopped)"
+                ));
+            }
+            if !outcome.moved.is_empty()
+                || !outcome.delivered_to_previous.is_empty()
+                || !outcome.uncertain.is_empty()
+            {
+                service_log(format_args!(
+                    "agentctl: chat bang: binding reconcile moved {}, already typed {}, uncertain {}",
+                    outcome.moved.len(),
+                    outcome.delivered_to_previous.len(),
+                    outcome.uncertain.len()
+                ));
+            }
         }
-        let body = format!(
-            "Binding to {} ended: the agent stopped. Messages in this thread now go to the coordinator.",
-            binding.agent_name
-        );
-        let notice = chat_runtime::BangPost {
-            operation_id: chat_runtime::relay_receipt_operation_id(
-                &binding.channel_id,
-                &binding.thread_id,
-                &binding.root_message_id,
-                &body,
-            ),
-            channel_id: binding.channel_id.clone(),
-            thread_id: binding.thread_id.clone(),
-            body,
-        };
-        match state.end_binding(&binding.thread_id, "agent-stopped", notice) {
-            Ok(true) => service_log(format_args!(
-                "agentctl: chat bang: unbound thread {} ({} stopped)",
-                binding.thread_id, binding.agent_name
-            )),
-            Ok(false) => {}
-            Err(error) => service_log(format_args!(
-                "agentctl: chat bang: auto-unbind of {} failed: {error}",
-                binding.thread_id
-            )),
-        }
+        Err(error) => service_log(format_args!(
+            "agentctl: chat bang: binding reconcile failed, will retry: {error}"
+        )),
     }
     if let Err(error) = state.flush_bang_posts() {
         service_log(format_args!(
@@ -6917,6 +6947,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
             reminder_waiting = reminders.settle(state, manager, stop);
         }
     }
+    end_dead_bindings(state, manager);
     let recovery = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
     enqueue_report_backlog(&mut direct_keys, &recovery, overflowed);
     notes.log(&recovery);
@@ -8084,6 +8115,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
     // Poll the event log before any prompt of this pass is composed, so its reply mode
     // reflects whether the log is followed now (#1974, per-prompt with no restart).
     let _ = state.transcript_blocks();
+    end_dead_bindings(state, manager);
     let recovery = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
     enqueue_report_backlog(&mut direct_keys, &recovery, overflowed);
     starts.note(&recovery);
@@ -23031,6 +23063,49 @@ printf '%s\n' "$request" >> "$1" || exit 4
                 retryable: true,
             })
         }
+    }
+
+    #[test]
+    fn chat_unbind_ends_a_binding_durably_with_its_notice() {
+        // #2744: the coordinator-side `chat unbind` command, so nobody
+        // hand-edits thread-bindings.json. Fixture state only.
+        use crate::chat_runtime::tests as runtime;
+        let root = runtime::temporary("chat-unbind");
+        let state = BridgeState::initialize(&root, runtime::config()).expect("initialize state");
+        state
+            .save_thread_bindings(&[chat_runtime::bang::ThreadBinding {
+                channel_id: "spaces/example".to_owned(),
+                thread_id: "spaces/example/threads/one".to_owned(),
+                agent_name: "worker".to_owned(),
+                agent_token: "tok-fake".to_owned(),
+                root_message_id: "spaces/example/messages/one".to_owned(),
+                opened_at_millis: 0,
+                state: "active".to_owned(),
+                ended_reason: None,
+                parent_notice_id: "chat-bind-fake".to_owned(),
+                parent_notified: true,
+            }])
+            .expect("save binding");
+        let result = unbind_thread(&root, "spaces/example/threads/one").expect("unbind");
+        assert_eq!(result["schema"], "agentctl-chat-unbind/v1");
+        assert_eq!(result["agent"], "worker");
+        assert_eq!(result["ended_reason"], "coordinator-unbind");
+        assert_eq!(
+            result["notice"],
+            "Binding to worker ended. Messages in this thread now go to the coordinator."
+        );
+        let bindings = state.thread_bindings().expect("bindings");
+        assert_eq!(bindings[0].state, "ended");
+        assert_eq!(
+            bindings[0].ended_reason.as_deref(),
+            Some("coordinator-unbind")
+        );
+        // The notice is queued for the thread, durably, exactly once.
+        assert!(root.join("bang-posts").is_dir());
+        // Ending again, or an unbound thread, is a visible error.
+        assert!(unbind_thread(&root, "spaces/example/threads/one").is_err());
+        assert!(unbind_thread(&root, "spaces/example/threads/none").is_err());
+        fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]

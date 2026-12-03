@@ -268,7 +268,17 @@ there is no way to answer, so `!` text is admitted normally instead.)
   the bridge state directory.
 - `!end`, in a bound thread, ends the binding; later messages there are
   ordinary requests to the bridge's own target again. A binding also ends
-  on its own when the agent stops, is replaced, or vanishes.
+  on its own when the agent stops, is replaced, or vanishes. When the
+  agent continues under a new name with the same generation token, the
+  binding follows the rename instead: its stored name is updated and one
+  notice in the thread says so. A successor generation that merely
+  carries the old token among its former tokens does not keep the
+  binding alive: the binding ends, its notice posts in the thread, and
+  any message still waiting for the old agent is delivered to the
+  bridge's own target instead of sitting un-typed. The coordinator can
+  end a binding at any time with `agentctl chat unbind --bridge-state
+  DIR THREAD_ID`, which marks it ended durably and posts the same
+  notice, so nobody edits `thread-bindings.json` by hand.
 
 The owner need not remember the command: asked in plain words ("open a
 thread with liteinst", "let me talk to museli-lt"), the coordinator runs
