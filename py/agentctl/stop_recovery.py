@@ -28,7 +28,10 @@ def stop_refusal_message(
     action = error.recovery_action if isinstance(error, AgentCtlError) else None
     if action is None:
         action = RecoveryAction("doctor")
-    if ((expected_token is not None and expected_token != action.token)
+    from agentctl.subagents import token_marker, token_matches
+
+    if ((expected_token is not None and action.token is not None
+            and not token_matches(expected_token, action.token))
             or (expected_record_sha256 is not None
                 and expected_record_sha256 != action.record_sha256)):
         action = RecoveryAction("doctor")
@@ -39,12 +42,12 @@ def stop_refusal_message(
             and re.fullmatch(r"[0-9a-f]{64}", action.record_sha256) is not None):
         argv.extend([
             "stop", action.name, "--retire-dead-adoption",
-            "--expected-token=" + action.token,
+            "--expected-token=" + token_marker(action.token),
             "--expected-record-sha256=" + action.record_sha256,
         ])
     elif (action.command in ("stop", "revive") and action.name and action.token
             and "\0" not in action.name and "\0" not in action.token):
-        argv.extend([action.command, action.name, "--expected-token=" + action.token])
+        argv.extend([action.command, action.name, "--expected-token=" + token_marker(action.token)])
         if action.command == "stop" and action.record_sha256 is not None:
             argv.extend([
                 "--recover-legacy-adoption",

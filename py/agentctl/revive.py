@@ -25,7 +25,8 @@ from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256,
     _PinnedAgentDirectory, _missing_target, _name, _native_session,
     _rename_directory_noreplace_at, _slot_shell_command, discovered_slot_project,
-    harness_arguments, wrkslots_executable,
+    expected_token_shape, harness_arguments, token_marker, token_matches,
+    wrkslots_executable,
 )
 
 _TOKEN = re.compile(r"[a-z0-9-]{1,80}\Z")
@@ -731,7 +732,7 @@ def _proof(manager: ManagedAgents, record: AgentRecord) -> dict[str, object]:
             "shell": None, "shell_executable": None, "gone_entry": gone_entry,
         }
     if manager.client.process_liveness(_old_process(record)) != "dead":
-        raise AgentDeliveryError(f"recorded harness is still alive or its process death cannot be proved; a missing pane in the current boot is not proof of death — remedy: retire this generation with `agentctl stop {record.name} --retire-dead-native --expected-token {record.token} --expected-record-sha256 <sha256-of-agent.json>` once its harness process is gone, then start a fresh agent")
+        raise AgentDeliveryError(f"recorded harness is still alive or its process death cannot be proved; a missing pane in the current boot is not proof of death — remedy: retire this generation with `agentctl stop {record.name} --retire-dead-native --expected-token {token_marker(record.token)} --expected-record-sha256 <sha256-of-agent.json>` once its harness process is gone, then start a fresh agent")
     if not record.pane_id or not record.tab_id or not record.workspace_id:
         raise AgentDeliveryError("record lacks its owned pane, tab, or workspace")
     panes = _census(manager)
@@ -876,7 +877,7 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
         record, old_content, _held = _read_record(manager, path, name, identity=_identity(journal, "old"))
         if record.token != journal["old_token"]:
             raise AgentDeliveryError("old revive generation changed")
-        if expected_token not in (None, journal["old_token"]):
+        if expected_token is not None and not token_matches(expected_token, str(journal["old_token"])):
             raise AgentDeliveryError("revive token changed before this operation")
         try:
             if _digest(old_content) not in (journal["old_record_sha256"], journal["stopped_record_sha256"]):
@@ -917,7 +918,7 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
         result["transaction_phase"] = journal["phase"]
         return result
     record, content, identity = _read_record(manager, manager._directory(name), name)
-    if expected_token is not None and record.token != expected_token:
+    if expected_token is not None and not token_matches(expected_token, record.token):
         raise AgentDeliveryError("agent was replaced before revive")
     try:
         if record.lifecycle != "running":
@@ -1569,19 +1570,19 @@ def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected
     _name(name)
     if not math.isfinite(startup_timeout) or not 0 < startup_timeout <= 300:
         raise AgentDeliveryError("startup timeout must be between 0 and 300 seconds")
-    if expected_token is not None and not _TOKEN.fullmatch(expected_token):
+    if expected_token is not None and not expected_token_shape(expected_token):
         raise AgentDeliveryError("invalid expected revive token")
     if dry_run:
         return plan(manager, name, expected_token=expected_token)
     with manager._lock(name), manager._identity_transaction():
         pending = [journal for journal in journals(manager) if journal["name"] == name]
         if pending:
-            if expected_token not in (None, pending[0]["old_token"]):
+            if expected_token is not None and not token_matches(expected_token, str(pending[0]["old_token"])):
                 raise AgentDeliveryError("revive token changed before this operation")
             return _complete(manager, pending[0])
         manager._refuse_pending_rename(name)
         old, content, identity = _read_record(manager, manager._directory(name), name)
-        if expected_token is not None and old.token != expected_token:
+        if expected_token is not None and not token_matches(expected_token, old.token):
             raise AgentDeliveryError("agent was replaced before revive")
         policy = _policy(manager, old)
         _name_available(manager, old)

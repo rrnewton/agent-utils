@@ -85,6 +85,9 @@ struct Cli {
     /// Agentcloud session this caller runs in; input to another agentcloud agent is then an attributed `agentcloudctl send-message` from it. An empty value selects human attribution (`agentcloudctl send`), which is refused when this process runs inside a different agentcloud session than the recipient's. Default: $AGENTCLOUD_SESSION_ID when set and nonempty
     #[arg(long, global = true, value_name = "ID")]
     from_session: Option<String>,
+    /// Print exact record token values instead of their `sha256:<12 hex>` markers (debugging only; tokens are compare-and-swap guards, and whole replies are often saved or shared)
+    #[arg(long, global = true)]
+    show_tokens: bool,
     /// Print the installed operator reference and exit
     #[arg(long)]
     userguide: bool,
@@ -134,7 +137,7 @@ enum Commands {
     Purpose(PurposeArgs),
     /// Print the control tree: the designated coordinator at the root and every agent under the agent that manages it, at any depth
     #[command(
-        after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nAn agent hangs under the registered agent its managed_by names; one with no manager, a stopped\nmanager, or a manager in another registry hangs under the designated coordinator. created_by is shown\nwhere it differs from managed_by. --json adds tokens, edges and each agent's pinned harness process."
+        after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nAn agent hangs under the registered agent its managed_by names; one with no manager, a stopped\nmanager, or a manager in another registry hangs under the designated coordinator. created_by is shown\nwhere it differs from managed_by. --json adds token markers (exact values with --show-tokens), edges and each agent's pinned harness process."
     )]
     Tree(Tree),
     /// Move a running owned native Herdr agent into an existing configured workspace; adopted, custom-pane, and multi-pane tabs are refused
@@ -1724,7 +1727,7 @@ struct Progress {
 struct Promote {
     /// Registered agent name (1-32 lowercase letters, digits, and hyphens)
     name: String,
-    /// Require this exact record generation token
+    /// Require this exact record generation: raw token or its sha256:<12 hex> marker as printed by default
     #[arg(long, value_name = "TOKEN")]
     expected_token: Option<String>,
 }
@@ -1744,7 +1747,7 @@ struct Revive {
     /// Print safe recovery plans without changing records, tabs, queues, or lock files
     #[arg(long)]
     dry_run: bool,
-    /// Require this exact old generation token; applies only to a named revive
+    /// Require this exact old generation: raw token or its sha256:<12 hex> marker as printed by default; applies only to a named revive
     #[arg(long, requires = "name", value_name = "TOKEN")]
     expected_token: Option<String>,
     /// Start a fresh conversation instead of resuming the recorded one (Claude Code only: agentctl chooses the new session ID); for an agent whose conversation is lost or no longer wanted. Applies only to a named revive
@@ -1898,7 +1901,7 @@ struct MigrateLayout {
 struct RetireStaleRegistration {
     #[command(flatten)]
     agent: Named,
-    /// Exact current registration generation token
+    /// Exact current registration generation: raw token or its sha256:<12 hex> marker as printed by default
     #[arg(long)]
     expected_token: String,
     /// SHA-256 of the raw agent.json bytes
@@ -1922,7 +1925,7 @@ struct RetireStaleRegistration {
 struct Stop {
     #[command(flatten)]
     agent: Named,
-    /// Require this exact current registry generation; mandatory for dead managed, adopted, or headless turn-runner recovery
+    /// Require this exact current registry generation (raw token or its sha256:<12 hex> marker as printed by default); mandatory for dead managed, adopted, or headless turn-runner recovery
     #[arg(long, value_name = "TOKEN")]
     expected_token: Option<String>,
     /// Recover an identity-less dead adopted row without changing its pane; requires --expected-token and --expected-record-sha256
@@ -2431,7 +2434,7 @@ struct BindProfile {
     /// Launch profile name to attach: the profile must exist and name this agent's harness kind
     #[arg(long, value_name = "NAME")]
     profile: String,
-    /// The record's exact current token; binding refuses unless it still matches
+    /// The record's exact current generation (raw token or its sha256:<12 hex> marker as printed by default); binding refuses unless it still matches
     #[arg(long, value_name = "TOKEN")]
     expected_token: String,
 }
@@ -3642,6 +3645,7 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
             return code;
         }
     };
+    set_tokens_shown(args.show_tokens);
     // One registry resolution for every command (#1169 slot-registry-discovery): explicit
     // --registry, then AGENTCTL_REGISTRY, then the nearest ancestor .agentctl. Three commands
     // keep the raw value: skill install and codex-goal refuse --registry outright (their guard
@@ -3916,9 +3920,91 @@ fn resolve_herdr_bin(registry: &Path, given: &Path) -> PathBuf {
     given.to_path_buf()
 }
 
+static SHOW_TOKENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn tokens_shown() -> bool {
+    SHOW_TOKENS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_tokens_shown(shown: bool) {
+    SHOW_TOKENS.store(shown, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Replace every record-token value in pretty-printed JSON with its marker,
+/// without disturbing any other byte: values under a token key, and any
+/// `<nanos>-<pid>` token embedded in a string such as an archive path.
+pub(crate) fn scrub_printed_tokens(text: &str) -> String {
+    // A token embedded in an archive path: `<nanos>-<pid>` at the path's end
+    // segment. Only archive values are scanned this way, so lookalike
+    // identifiers elsewhere (message IDs share the shape) stay untouched.
+    let mut result = text.to_owned();
+    if let Some(at) = result.find("\"archive\": \"") {
+        let start = at + "\"archive\": \"".len();
+        if let Some(end) = result[start..].find('"').map(|e| start + e) {
+            let value = result[start..end].to_owned();
+            if let Some(dash) = value.rfind('-') {
+                if let Some(prev) = value[..dash].rfind('-') {
+                    let candidate = &value[prev + 1..];
+                    let mut parts = candidate.splitn(2, '-');
+                    let numeric = matches!(parts.next(), Some(p) if p.len() >= 10 && p.bytes().all(|b| b.is_ascii_digit()))
+                        && matches!(parts.next(), Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+                    if numeric {
+                        let marker = crate::subagents::token_marker(candidate);
+                        result.replace_range(start + prev + 1..end, &marker);
+                    }
+                }
+            }
+        }
+    }
+    // Former generation tokens, printed as a string array.
+    if let Some(at) = result.find("\"former_tokens\": [") {
+        let start = at + "\"former_tokens\": [".len();
+        if let Some(end) = result[start..].find(']').map(|e| start + e) {
+            let inner = result[start..end].to_owned();
+            let scrubbed = inner
+                .split('"')
+                .enumerate()
+                .map(|(i, piece)| {
+                    if i % 2 == 1 && !piece.is_empty() {
+                        crate::subagents::token_marker(piece)
+                    } else {
+                        piece.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\"");
+            result.replace_range(start..end, &scrubbed);
+        }
+    }
+    for key in ["\"token\"", "\"previous_token\"", "\"designated_token\""] {
+        let needle = format!("{key}: \"");
+        let mut rebuilt = String::with_capacity(result.len());
+        let mut rest = result.as_str();
+        while let Some(at) = rest.find(&needle) {
+            let value_start = at + needle.len();
+            let Some(value_end) = rest[value_start..].find('"') else {
+                break;
+            };
+            rebuilt.push_str(&rest[..value_start]);
+            rebuilt.push_str(&crate::subagents::token_marker(
+                &rest[value_start..value_start + value_end],
+            ));
+            rest = &rest[value_start + value_end..];
+        }
+        rebuilt.push_str(rest);
+        result = rebuilt;
+    }
+    result
+}
+
 fn write_json(value: &impl Serialize) -> io::Result<()> {
     let mut output = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut output, value)?;
+    if tokens_shown() {
+        serde_json::to_writer_pretty(&mut output, value)?;
+    } else {
+        let text = serde_json::to_string_pretty(value)?;
+        output.write_all(scrub_printed_tokens(&text).as_bytes())?;
+    }
     output.write_all(b"\n")
 }
 
@@ -4074,7 +4160,11 @@ fn run_history(registry: &Path, value: &History) -> Result<i32, Failure> {
                 println!(
                     "{}  token {}  ({})",
                     owner["name"].as_str().unwrap_or("?"),
-                    owner["token"].as_str().unwrap_or("?"),
+                    if tokens_shown() {
+                        owner["token"].as_str().unwrap_or("?").to_owned()
+                    } else {
+                        crate::subagents::token_marker(owner["token"].as_str().unwrap_or("?"))
+                    },
                     owner["source"].as_str().unwrap_or("?")
                 );
             }
@@ -4097,7 +4187,7 @@ fn run_history(registry: &Path, value: &History) -> Result<i32, Failure> {
     if value.json {
         write_json(&history).map_err(Failure::Output)?;
     } else {
-        print!("{}", crate::lineage::render(&history));
+        print!("{}", crate::lineage::render_showing(&history, tokens_shown()));
     }
     Ok(i32::from(!found))
 }

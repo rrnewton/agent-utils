@@ -63,6 +63,7 @@ struct Args {
     startup_timeout: f64,
     goal_command_json: Option<String>,
     expected_token: Option<String>,
+    show_tokens: bool,
     recover_legacy_adoption: bool,
     retire_dead_adoption: bool,
     retire_dead_native: bool,
@@ -101,6 +102,7 @@ impl Default for Args {
             startup_timeout: 30.0,
             goal_command_json: None,
             expected_token: None,
+            show_tokens: false,
             recover_legacy_adoption: false,
             retire_dead_adoption: false,
             retire_dead_native: false,
@@ -139,6 +141,7 @@ where
         ParseResult::Args(args) => *args,
         ParseResult::Exit(code) => return code,
     };
+    crate::cli::set_tokens_shown(args.show_tokens);
     let stop_context = parsed_stop_context(&args);
     if let Err(message) = validate_positionals(&args) {
         eprintln!("usage: {}", usage_line());
@@ -654,8 +657,14 @@ fn write_json(value: &impl Serialize) -> Result<(), CliError> {
     let mut output = stdout.lock();
     let canonical =
         serde_json::to_value(value).map_err(|error| CliError::Output(io::Error::other(error)))?;
-    serde_json::to_writer_pretty(&mut output, &canonical)
+    let text = serde_json::to_string_pretty(&canonical)
         .map_err(|error| CliError::Output(io::Error::other(error)))?;
+    let text = if crate::cli::tokens_shown() {
+        text
+    } else {
+        crate::cli::scrub_printed_tokens(&text)
+    };
+    output.write_all(text.as_bytes()).map_err(CliError::Output)?;
     output.write_all(b"\n").map_err(CliError::Output)
 }
 
@@ -774,6 +783,7 @@ where
                     return Ok(Some(0));
                 }
                 "--userguide" => args.userguide = true,
+                "--show-tokens" => args.show_tokens = true,
                 "--recover-legacy-adoption" => args.recover_legacy_adoption = true,
                 "--retire-dead-adoption" => args.retire_dead_adoption = true,
                 "--retire-dead-native" => args.retire_dead_native = true,

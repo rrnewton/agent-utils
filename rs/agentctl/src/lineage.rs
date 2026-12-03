@@ -913,14 +913,24 @@ fn local_time(seconds: f64) -> String {
     )
 }
 
-fn short(token: &str) -> &str {
-    token.get(..12).unwrap_or(token)
+fn short(token: &str) -> String {
+    if token == "-" || token.is_empty() {
+        token.to_owned()
+    } else {
+        crate::subagents::token_marker(token)
+    }
 }
 
 /// `history` as text: one line per entry, oldest first, with each generation's transcript under
 /// it.
 #[must_use]
 pub fn render(history: &Value) -> String {
+    render_showing(history, false)
+}
+
+/// [`render`], optionally showing exact token values (`--show-tokens`).
+#[must_use]
+pub fn render_showing(history: &Value, show_tokens: bool) -> String {
     let mut out = String::new();
     let name = history["name"].as_str().unwrap_or_default();
     let entries = history["entries"].as_array().cloned().unwrap_or_default();
@@ -948,7 +958,11 @@ pub fn render(history: &Value) -> String {
             .as_f64()
             .map_or_else(|| "?".to_owned(), local_time);
         let kind = entry["kind"].as_str().unwrap_or("?");
-        let token = short(entry["token"].as_str().unwrap_or("-"));
+        let token = if show_tokens {
+            entry["token"].as_str().unwrap_or("-").to_owned()
+        } else {
+            short(entry["token"].as_str().unwrap_or("-"))
+        };
         let session = entry["session"].as_str().unwrap_or("-");
         let detail = match kind {
             "generation" => format!(

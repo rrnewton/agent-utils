@@ -95,7 +95,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             agent_name,
         )?;
         if !revive::token(&record.token)
-            || record.token != options.expected_token
+            || !super::token_matches(&options.expected_token, &record.token)
             || format!("{:x}", Sha256::digest(&bytes)) != options.expected_record_sha256
         {
             return Err(fail(
@@ -104,7 +104,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         if already_archived && source.try_exists().map_err(|e| fail(e.to_string()))? {
             let (_, current, _) = revive::read_record_at(&source, agent_name)?;
-            if current.token == options.expected_token {
+            if super::token_matches(&options.expected_token, &current.token) {
                 return Err(fail("both current and archived old registration exist; refusing ambiguous retirement"));
             }
         }

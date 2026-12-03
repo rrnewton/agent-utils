@@ -117,7 +117,7 @@ impl RecoveryAction {
                 let mut arguments = vec![
                     "stop".to_owned(),
                     name.clone(),
-                    format!("--expected-token={token}"),
+                    format!("--expected-token={}", super::token_marker(token)),
                 ];
                 if let Some(digest) = record_sha256 {
                     arguments.push("--recover-legacy-adoption".to_owned());
@@ -136,7 +136,7 @@ impl RecoveryAction {
                 "stop".to_owned(),
                 name.clone(),
                 "--retire-dead-adoption".to_owned(),
-                format!("--expected-token={token}"),
+                format!("--expected-token={}", super::token_marker(token)),
                 format!("--expected-record-sha256={record_sha256}"),
             ],
             Self::RetireDeadNative {
@@ -147,14 +147,14 @@ impl RecoveryAction {
                 "stop".to_owned(),
                 name.clone(),
                 "--retire-dead-native".to_owned(),
-                format!("--expected-token={token}"),
+                format!("--expected-token={}", super::token_marker(token)),
                 format!("--expected-record-sha256={record_sha256}"),
             ],
             Self::Rename { .. } | Self::Move { .. } => vec!["doctor".to_owned()],
             Self::Revive { name, token } => vec![
                 "revive".to_owned(),
                 name.clone(),
-                format!("--expected-token={token}"),
+                format!("--expected-token={}", super::token_marker(token)),
             ],
         }
     }

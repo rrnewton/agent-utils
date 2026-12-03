@@ -77,7 +77,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--brief", help="initial task after successful launch")
     parser.add_argument("--startup-timeout", type=_ascii_float, default=30.0)
     parser.add_argument("--goal-command-json", help="native Codex goal RPC argv as a JSON string array")
-    parser.add_argument("--expected-token", help="exact current registry generation for stop; mandatory for adoption recovery")
+    parser.add_argument("--expected-token", help="exact current registry generation for stop (raw token or its sha256:<12 hex> marker); mandatory for adoption recovery")
+    parser.add_argument("--show-tokens", action="store_true", help="print exact record token values instead of their sha256:<12 hex> markers")
     adoption_recovery = parser.add_mutually_exclusive_group()
     adoption_recovery.add_argument("--recover-legacy-adoption", action="store_true",
         help="stop only: recover an identity-less dead adopted row without changing its pane; requires token and raw digest")
@@ -191,7 +192,10 @@ def _managed(args: argparse.Namespace, client: HerdrClient) -> int:
         result = manager.bind_session(name, args.text, goal_command=goal_command)
     else:
         raise ValueError(f"unsupported managed command: {command}")
-    json.dump(result, sys.stdout, indent=2, sort_keys=True)
+    from agentctl.subagents import redact_token_values
+
+    json.dump(result if getattr(args, "show_tokens", False) else redact_token_values(result),
+              sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
     if command == "drain":
         return 75 if drained.blocked else (76 if drained.quarantined else 0)

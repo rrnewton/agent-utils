@@ -7395,6 +7395,48 @@ pub struct StopOptions {
     pub discard_queued_input: bool,
 }
 
+/// Non-reversible marker for a record token in printed output (#2743): the
+/// first 12 lowercase hex digits of the token's SHA-256, prefixed so a reader
+/// knows it is a marker and not a value. 48 bits distinguish generations of
+/// one record; the comparison is per-record, never a global lookup.
+pub(crate) fn token_marker(token: &str) -> String {
+    format!("sha256:{:.12}", format!("{:x}", Sha256::digest(token.as_bytes())))
+}
+
+/// Whether an `expected_token` argument names `actual`: either the raw token,
+/// or its marker form `sha256:<12 lowercase hex>` as printed by default output.
+pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
+    if let Some(marker) = expected.strip_prefix("sha256:") {
+        marker.len() == 12
+            && marker.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && token_marker(actual) == expected
+    } else {
+        expected == actual
+    }
+}
+
+/// How a token value may be shown: its marker, or itself when already a marker.
+pub(crate) fn token_display(value: &str) -> String {
+    if value.starts_with("sha256:") {
+        value.to_owned()
+    } else {
+        token_marker(value)
+    }
+}
+
+/// Whether an `expected_token` argument has an acceptable shape: a raw token
+/// or the marker form.
+pub(crate) fn expected_token_valid(value: &str) -> bool {
+    if let Some(marker) = value.strip_prefix("sha256:") {
+        marker.len() == 12
+            && marker.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    } else {
+        !value.is_empty()
+            && value.len() <= 80
+            && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+}
+
 /// Registry-backed coordinator interface to visible foreign-harness workers.
 pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     client: &'a A,
@@ -8848,7 +8890,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             .map_err(|error| fail(format!("invalid agent record {}: {error}", path.display())))?;
         record.validate_loaded(&path, &pinned.name)?;
         let digest = format!("{:x}", Sha256::digest(&content));
-        if record.token != expected_token || digest != expected_digest {
+        if !token_matches(expected_token, &record.token) || digest != expected_digest {
             return Err(fail(format!(
                 "agent {:?} record changed before adoption recovery",
                 pinned.name
@@ -8877,7 +8919,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             })?,
         };
         record.validate_loaded(&path, &pinned.name)?;
-        if record.token != expected_token {
+        if !token_matches(expected_token, &record.token) {
             return Err(fail(format!(
                 "agent {:?} was replaced before this operation",
                 pinned.name
@@ -8905,7 +8947,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             })?,
         };
         record.validate_loaded(&path, &pinned.name)?;
-        if record.token != expected_token {
+        if !token_matches(expected_token, &record.token) {
             return Err(fail(format!(
                 "agent {:?} was replaced before adoption retirement",
                 pinned.name
@@ -10221,7 +10263,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         self.refuse_pending_revive(&[agent_name])?;
         self.refuse_pending_rename(&[agent_name])?;
         let record = self.load(agent_name)?;
-        if expected_token.is_some_and(|token| token != record.token) {
+        if expected_token.is_some_and(|token| !token_matches(token, &record.token)) {
             return Err(fail(format!(
                 "agent {agent_name:?} was replaced before this operation"
             )));
@@ -16938,10 +16980,11 @@ its drain would also type, so it was not queued",
         let _lock = self.lock(agent_name)?;
         let _identity_lock = self.identity_lock()?;
         let mut record = self.load(agent_name)?;
-        if record.token != expected_token {
+        if !token_matches(expected_token, &record.token) {
             return Err(fail(format!(
-                "agent {agent_name:?} was replaced since it was read (expected token {expected_token:?}, found {:?}); nothing changed",
-                record.token
+                "agent {agent_name:?} was replaced since it was read (expected token {:?}, found {:?}); nothing changed",
+                token_display(expected_token),
+                token_marker(&record.token)
             )));
         }
         let cwd = fs::canonicalize(&record.cwd)
@@ -18490,7 +18533,9 @@ its drain would also type, so it was not queued",
             {
                 Err(fail(format!(
                     "the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then retry `agentctl stop {} --retire-dead-native --expected-token {} --expected-record-sha256 <sha256-of-agent.json>`, or revive it with `agentctl revive {}` once its process is gone",
-                    record.name, record.token, record.name
+                    record.name,
+                    token_marker(&record.token),
+                    record.name
                 )))
             }
             Ok(_) => Err(fail("the recorded Herdr agent still exists")),

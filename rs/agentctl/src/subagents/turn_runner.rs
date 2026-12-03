@@ -80,7 +80,7 @@ pub(super) fn unsupported_message(record: &AgentRecord) -> String {
     if record.adapter == ADAPTER {
         format!(
             "agent {:?} is a headless turn-runner worker (mode {:?}, backend {:?}); this agentctl does not drive turn runners. Once its runner has exited, retire it with: agentctl stop {} --expected-token={}",
-            record.name, record.mode, record.backend, record.name, record.token
+            record.name, record.mode, record.backend, record.name, super::token_marker(&record.token)
         )
     } else if record.is_headless() {
         format!(

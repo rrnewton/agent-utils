@@ -2257,7 +2257,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             } else {
                 format!(
                     "revive of '{}' is incomplete; rerun `agentctl revive {} --expected-token {}`",
-                    journal.name, journal.name, journal.old_token
+                    journal.name, journal.name, token_marker(&journal.old_token)
                 )
             }));
         }
@@ -2986,7 +2986,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if self.revive_liveness(record) != ProcessLiveness::Dead {
             return Err(fail(format!(
                 "recorded harness process death is unverifiable during recovery proof; a missing pane in the current boot is not proof of death — remedy: retire this generation with `agentctl stop {} --retire-dead-native --expected-token {} --expected-record-sha256 <sha256-of-agent.json>` once its harness process is gone, then start a fresh agent",
-                record.name, record.token
+                record.name, token_marker(&record.token)
             )));
         }
         let pane = record
@@ -3890,13 +3890,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ProcessLiveness::Alive => {
                 return Err(fail(format!(
                     "recorded harness process is alive — remedy: stop it first with `agentctl stop {}`, or retire a proven-dead generation with `agentctl stop {} --retire-dead-native --expected-token {} --expected-record-sha256 <sha256-of-agent.json>`",
-                    record.name, record.name, record.token
+                    record.name, record.name, token_marker(&record.token)
                 )))
             }
             ProcessLiveness::Unknown => {
                 return Err(fail(format!(
                     "recorded harness process death is unverifiable; a missing pane in the current boot is not proof of death — remedy: retire this generation with `agentctl stop {} --retire-dead-native --expected-token {} --expected-record-sha256 <sha256-of-agent.json>` once its harness process is gone, then start a fresh agent",
-                    record.name, record.token
+                    record.name, token_marker(&record.token)
                 )))
             }
         }
@@ -4882,7 +4882,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if startup_timeout.is_zero() || startup_timeout > Duration::from_secs(300) {
             return Err(fail("startup timeout must be between 0 and 300 seconds"));
         }
-        if expected_token.is_some_and(|value| !token(value)) {
+        if expected_token.is_some_and(|value| !expected_token_valid(value)) {
             return Err(fail("expected-token is invalid"));
         }
         agent::validate_private_directory(&self.registry, "agent registry", false)?;
@@ -4905,7 +4905,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         if dry_run {
             if let Some(journal) = pending {
-                if expected_token.is_some_and(|value| value != journal.old_token) {
+                if expected_token.is_some_and(|value| !token_matches(value, &journal.old_token)) {
                     return Err(fail("agent was replaced before revive"));
                 }
                 let (mut old, stopped) = stopped_artifact(&self.registry, &journal)?;
@@ -4964,7 +4964,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
             let record = self.read_record(agent_name)?;
-            if expected_token.is_some_and(|value| value != record.token) {
+            if expected_token.is_some_and(|value| !token_matches(value, &record.token)) {
                 return Err(fail("agent was replaced before revive"));
             }
             if record.lifecycle != "running" {
@@ -5003,7 +5003,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .into_iter()
             .find(|journal| journal.name == agent_name);
         if let Some(mut journal) = pending {
-            if expected_token.is_some_and(|value| value != journal.old_token) {
+            if expected_token.is_some_and(|value| !token_matches(value, &journal.old_token)) {
                 return Err(fail("agent was replaced before revive"));
             }
             let (old, _) = stopped_artifact(&self.registry, &journal)?;
@@ -5094,7 +5094,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )));
         }
         let record = self.read_record(agent_name)?;
-        if expected_token.is_some_and(|value| value != record.token) {
+        if expected_token.is_some_and(|value| !token_matches(value, &record.token)) {
             return Err(fail("agent was replaced before revive"));
         }
         if recorded_only && record.effective_native_session().is_none() {
@@ -5956,7 +5956,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "stale pane shell generation changed; revive cleanup journal retained",
                 ));
             }
-            self.client.close_pane(&journal.proof.pane_id).map_err(|_| fail(format!("revive published but stale pane close is uncertain; rerun `agentctl revive {} --expected-token {}`", journal.name, journal.old_token)))?;
+            self.client.close_pane(&journal.proof.pane_id).map_err(|_| fail(format!("revive published but stale pane close is uncertain; rerun `agentctl revive {} --expected-token {}`", journal.name, token_marker(&journal.old_token))))?;
             checkpoint("closed")?;
             if self.revive_proof(old)?.kind != "missing" {
                 return Err(fail(

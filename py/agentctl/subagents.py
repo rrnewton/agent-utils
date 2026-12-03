@@ -95,6 +95,64 @@ LIST_PROBE_TIMEOUT = 15.0
 
 probe_timeout_message = agent.probe_timeout_message
 
+_MARKER = re.compile(r"sha256:[0-9a-f]{12}\Z")
+_TOKEN_SHAPE = re.compile(r"[a-z0-9-]{1,80}\Z")
+
+
+def token_marker(token: str) -> str:
+    """Non-reversible marker for a record token in printed output (#2743)."""
+    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+
+
+def token_matches(expected: str, actual: str) -> bool:
+    """Whether an expected-token argument names ``actual``: raw, or marker form."""
+    if _MARKER.fullmatch(expected):
+        return token_marker(actual) == expected
+    return expected == actual
+
+
+def token_display(value: str) -> str:
+    """How a token value may be shown: its marker, or itself when already one."""
+    return value if _MARKER.fullmatch(value) else token_marker(value)
+
+
+def expected_token_shape(value: str) -> bool:
+    """Whether an expected-token argument is a raw token or the marker form."""
+    return bool(_MARKER.fullmatch(value) or _TOKEN_SHAPE.fullmatch(value))
+
+
+def redact_token_values(value: object) -> object:
+    """Copy a printed result with every record-token value replaced by its marker."""
+    if isinstance(value, dict):
+        out: dict[str, object] = {}
+        for key, item in value.items():
+            if key in ("token", "previous_token", "designated_token") and isinstance(item, str):
+                out[key] = token_marker(item)
+            elif key == "former_tokens" and isinstance(item, list):
+                out[key] = [token_marker(str(v)) for v in item]
+            elif key == "archive" and isinstance(item, str):
+                out[key] = _redact_archive(item)
+            else:
+                out[key] = redact_token_values(item)
+        return out
+    if isinstance(value, list):
+        return [redact_token_values(item) for item in value]
+    return value
+
+
+def _redact_archive(path: str) -> str:
+    head, sep, tail = path.rpartition("-")
+    if not sep:
+        return path
+    before, sep2, _pid = head.rpartition("-")
+    if not sep2:
+        return path
+    candidate = head[len(before) + 1:] + "-" + tail
+    parts = candidate.split("-")
+    if len(parts) == 2 and len(parts[0]) >= 10 and parts[0].isdigit() and parts[1].isdigit():
+        return before + "-" + token_marker(candidate)
+    return path
+
 
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
 _JOURNAL_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -2884,7 +2942,7 @@ class ManagedAgents:
 
     def _load_expected(self, name: str, expected_token: str | None = None) -> AgentRecord:
         record = self._load(name)
-        if expected_token is not None and record.token != expected_token:
+        if expected_token is not None and not token_matches(expected_token, record.token):
             raise AgentDeliveryError(f"agent {name!r} was replaced before this operation")
         return record
 
@@ -3104,7 +3162,7 @@ class ManagedAgents:
                 "not null or populated"
             )
         record = AgentRecord._from_value(document, path, name)
-        if record.token != expected_token or digest != expected_digest:
+        if not token_matches(expected_token, record.token) or digest != expected_digest:
             raise AgentDeliveryError(
                 f"agent {name!r} record changed before adoption recovery"
             )
@@ -3127,7 +3185,7 @@ class ManagedAgents:
         except (UnicodeError, json.JSONDecodeError) as exc:
             raise AgentDeliveryError(f"cannot inspect agent record {path}: {exc}") from exc
         record = AgentRecord._from_value(document, path, pinned.name)
-        if record.token != expected_token:
+        if not token_matches(expected_token, record.token):
             raise AgentDeliveryError(
                 f"agent {pinned.name!r} was replaced before this operation"
             )
@@ -3340,7 +3398,7 @@ class ManagedAgents:
             raise AgentDeliveryError(f"cannot prove the recorded Herdr agent is gone: {exc}") from exc
         if self._recorded_pane_missing(record) or self._recorded_pane_gone_entry(record):
             raise AgentDeliveryError(
-                f"the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then retry `agentctl stop {record.name} --retire-dead-native --expected-token {record.token} --expected-record-sha256 <sha256-of-agent.json>`, or revive it with `agentctl revive {record.name}` once its process is gone"
+                f"the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then retry `agentctl stop {record.name} --retire-dead-native --expected-token {token_marker(record.token)} --expected-record-sha256 <sha256-of-agent.json>`, or revive it with `agentctl revive {record.name}` once its process is gone"
             )
         raise AgentDeliveryError("the recorded Herdr agent still exists")
 
@@ -5861,9 +5919,9 @@ class ManagedAgents:
         with self._lock(name):
             with self._identity_transaction():
                 record = self._load(name)
-                if record.token != expected_token:
+                if not token_matches(expected_token, record.token):
                     raise AgentDeliveryError(
-                        f"agent {name!r} was replaced since it was read (expected token {expected_token!r}, found {record.token!r}); nothing changed"
+                        f"agent {name!r} was replaced since it was read (expected token {token_display(expected_token)!r}, found {token_marker(record.token)!r}); nothing changed"
                     )
                 root = str(Path(record.cwd).resolve())
                 self._validate_attach_profile(root, profile_name, record.harness, record.mode)
@@ -7128,7 +7186,7 @@ class ManagedAgents:
                 raise AgentDeliveryError(
                     "dead-native retirement requires --expected-token and --expected-record-sha256"
                 )
-            if re.fullmatch(r"[a-z0-9-]{1,80}", expected_token) is None:
+            if not expected_token_shape(expected_token):
                 raise AgentDeliveryError("expected-token must be a valid recorded generation token")
             if _SHA256.fullmatch(expected_record_sha256) is None:
                 raise AgentDeliveryError(
@@ -7140,7 +7198,7 @@ class ManagedAgents:
                 raise AgentDeliveryError(
                     "dead-adoption retirement requires --expected-token and --expected-record-sha256"
                 )
-            if re.fullmatch(r"[a-z0-9-]{1,80}", expected_token) is None:
+            if not expected_token_shape(expected_token):
                 raise AgentDeliveryError("expected-token must be a valid recorded generation token")
             if _SHA256.fullmatch(expected_record_sha256) is None:
                 raise AgentDeliveryError(

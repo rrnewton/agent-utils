@@ -28,7 +28,7 @@ from agentctl.killpid import SIGNALS as _KILL_SIGNALS
 from agentctl.sessions import Sessions
 from agentctl.skill_install import install_skill
 from agentctl.stop_recovery import StopRecoveryParser, stop_refusal_message
-from agentctl.subagents import environment_entries
+from agentctl.subagents import environment_entries, redact_token_values
 
 
 def guide(document: str) -> int:
@@ -92,6 +92,14 @@ def _common(parser: argparse.ArgumentParser, *, inherited: bool = False) -> None
              "wrkslots slot finds the harness registry above it)")
     parser.add_argument("--herdr-bin", default=argparse.SUPPRESS if inherited else "herdr", metavar="PATH",
         help="Herdr executable for interactive control (default: installed herdr)")
+    parser.add_argument("--show-tokens", action="store_true",
+        default=argparse.SUPPRESS if inherited else False,
+        help="print exact record token values instead of their sha256:<12 hex> markers (debugging only)")
+
+
+def _shown(result: object, args: argparse.Namespace) -> object:
+    """A result as printed: token markers by default, exact with --show-tokens."""
+    return result if getattr(args, "show_tokens", False) else redact_token_values(result)
 
 
 def _message(parser: argparse.ArgumentParser) -> None:
@@ -403,7 +411,7 @@ def parser() -> argparse.ArgumentParser:
     stop = command("stop", "Stop an owned runtime, or unregister an adopted runtime without closing it, and archive state.",
         "agentctl stop reviewer\nagentctl stop reviewer --retire-dead-adoption --expected-token TOKEN --expected-record-sha256 SHA256", named=True)
     stop.add_argument("--expected-token", metavar="TOKEN",
-        help="require this exact current registry generation; mandatory for dead managed or adopted recovery")
+        help="require this exact current registry generation (raw token or its sha256:<12 hex> marker); mandatory for dead managed or adopted recovery")
     adoption_recovery = stop.add_mutually_exclusive_group()
     adoption_recovery.add_argument("--recover-legacy-adoption", action="store_true",
         help="recover an identity-less dead adopted row without changing its pane; requires --expected-token and --expected-record-sha256")
@@ -803,7 +811,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             # Flush at once: the listing is complete (every probe was
             # joined inside list()), and a reader of a pipe should see
             # it without waiting for interpreter shutdown.
-            print(json.dumps(result, indent=2, sort_keys=True), flush=True)
+            print(json.dumps(_shown(result, args), indent=2, sort_keys=True), flush=True)
             return 1 if any(row.get("record_error") is True for row in result) else 0
         elif args.command == "status":
             result = sessions.status(name, show_argv=args.show_argv)
@@ -852,7 +860,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("--expected-token requires NAME, not --all")
             if args.all:
                 result = sessions.revive_all(dry_run=args.dry_run, startup_timeout=args.startup_timeout)
-                print(json.dumps(result, indent=2, sort_keys=True))
+                print(json.dumps(_shown(result, args), indent=2, sort_keys=True))
                 return 75 if result["blocked"] and not args.dry_run else 0
             result = sessions.revive(name, dry_run=args.dry_run, expected_token=args.expected_token,
                                      startup_timeout=args.startup_timeout)
@@ -943,7 +951,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if result.get("name") == sessions.alias_used["old"]:
                 result["name"] = sessions.alias_used["new"]
             result["alias"] = sessions.alias_used
-        print(json.dumps(result, indent=2, sort_keys=True))
+        print(json.dumps(_shown(result, args), indent=2, sort_keys=True))
         return 0
     except (AgentPending, AgentPossiblySubmitted) as exc:
         print(json.dumps({"outcome": exc.outcome, "message_id": exc.message_id,
