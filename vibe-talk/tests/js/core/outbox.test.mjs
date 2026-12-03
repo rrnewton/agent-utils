@@ -1051,7 +1051,9 @@ test("`#2644`: a lane-blocked entry stays waiting behind an unplaced reply; it i
     token: () => "tok", identity: () => "me", online: () => true,
     channelWritable: () => true, originView: () => "main", persist: () => store.save(),
     renderOutgoing: () => {}, renderRows: () => {},
-    placeReplyTarget: async () => null,
+    // The placing read never answers: the reply stays unplaced, as it does while the
+    // channel cannot be read, and everything written after it in the channel waits.
+    placeReplyTarget: () => new Promise(() => {}),
     postsOnce: () => true, serviceOf: () => "upstream",
     readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
     refusalWords: () => "", redact: (text) => text, threadOf: () => null,
