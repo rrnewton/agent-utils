@@ -224,6 +224,13 @@ export interface ReadAloudDependencies<Column = unknown> {
    * stays this owner's; the page only places the row.
    */
   landOnPreviousRead?(parts: readonly string[]): boolean;
+  /**
+   * `#2623` (liaison 1497). An advance has just started: hold the message `parts` stands for in place
+   * and visible (archived, not folded away) until the reader moves on, through the one target
+   * landing with a stay-where-it-is placement. The page arms and releases the hold; this owner
+   * only says the advance happened.
+   */
+  holdFinishedRead?(parts: readonly string[]): void;
   readonly currentView: string;
   selectedChannelId(): string;
   shownChannelList(): HTMLOListElement;
@@ -944,7 +951,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
           const next = deps.nextAfterRead ? deps.nextAfterRead(parts) : null;
           endReadGoingOn(next !== null);
           setReadState("ready");
-          goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: parts }))());
+          goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: parts }))(), parts);
         }
       };
       nowPlaying!.utterance = utterance;
@@ -3728,14 +3735,18 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * `#886 voice-page-autoplay`. After a read heard to its end and its archive (`archived`): autoplay's next read,
    * or, where none started, the media keys and the audio output given back as an ordinary stop gives them.
    */
-  function goOnAfterRead(next: ((archived: Promise<unknown>) => boolean) | null, archived: Promise<unknown>) {
+  function goOnAfterRead(next: ((archived: Promise<unknown>) => boolean) | null, archived: Promise<unknown>, finishedParts?: readonly string[]) {
     if (next === null) return;
     readJumping = true;
+    let started = false;
     try {
-      next(archived);
+      started = next(archived);
     } finally {
       readJumping = false;
     }
+    // `#2623` (liaison 1497): the message just finished stays in place and visible under the
+    // shared hold until the reader moves on; only an advance that started earns it.
+    if (started && finishedParts && deps.holdFinishedRead) deps.holdFinishedRead(finishedParts);
     // Nothing started (none left below, or the row gone): a read starts by marking itself pending, at once.
     if (nowPlaying === null && pendingRead === null) {
       releaseMediaSession();
@@ -3798,7 +3809,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       rememberFinished(playing.parts, playing.segments, playing.chunk);
       const next = deps.nextAfterRead ? deps.nextAfterRead(playing.parts) : null;
       endReadGoingOn(next !== null);
-      goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: playing.parts }))());
+      goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: playing.parts }))(), playing.parts);
       return true;
     }
     // `#2623 vibe-talk-autoplay-back-to-previous-message`. Previous on the first chunk goes back to
@@ -4951,7 +4962,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         endReadGoingOn(next !== null);
         // EVERY constituent. A row read to the end is a row the reader has heard all of, and
         // archiving only the first would leave its own tail in the queue.
-        goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: parts }))());
+        goOnAfterRead(next, deps.guardQuietly(() => deps.dismissMessages({ messages: parts }))(), parts);
       },
     });
   }

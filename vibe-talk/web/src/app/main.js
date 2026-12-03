@@ -1069,6 +1069,7 @@ function readAloudOwner() {
     rememberFinishedRead: (parts, at) => autoplay.rememberFinished(parts, at),
     takePreviousRead: () => autoplay.takePrevious(),
     landOnPreviousRead: (parts) => landOnPreviousRead(parts),
+    holdFinishedRead: (parts) => holdFinishedRead(parts),
     get currentView() { return screens.view(); },
     get selectedChannelId() { return selectedChannelId; },
     get shownChannelList() { return /** @type {() => HTMLOListElement} */ (shownChannelList); },
@@ -4428,19 +4429,43 @@ const BACK_UNARCHIVES = false;
  *
  * @param {readonly string[]} parts
  */
-function landOnPreviousRead(parts) {
+/** The row standing for the message `parts` reads, in the panes a read can be in (a folded run's hidden member included), or null. */
+function previousRow(parts) {
   const id = String(parts[0] || "");
-  if (!id) return false;
+  if (!id) return null;
   for (const pane of [...new Set([activePane(), ...KEY_PANES].filter(Boolean))]) {
     const row = paneRows(pane).find((/** @type {HTMLElement} */ one) => idsOf(one).includes(id)) ||
       paneRowFor(pane, id, false) || paneRowFor(pane, id, true);
-    if (!row) continue;
-    if (row.hasAttribute("data-read-run")) openReadRun(row);
-    if (!landOnTarget(row, id, (/** @type {HTMLElement} */ landed) => revealRow(landed))) return false;
-    if (BACK_UNARCHIVES) void restoreMessages(parts.map(String));
-    return true;
+    if (row) return row;
   }
-  return false;
+  return null;
+}
+
+function landOnPreviousRead(parts) {
+  const id = String(parts[0] || "");
+  const row = previousRow(parts);
+  if (!row) return false;
+  if (row.hasAttribute("data-read-run")) openReadRun(row);
+  if (!landOnTarget(row, id, (/** @type {HTMLElement} */ landed) => revealRow(landed))) return false;
+  if (BACK_UNARCHIVES) void restoreMessages(parts.map(String));
+  return true;
+}
+
+/**
+ * `#2623` (liaison 1497). An advance just started: hold the message just finished in place and
+ * visible — archived and dim, not folded away — until the reader moves on, through the one
+ * target landing with a stay-where-it-is placement (no scroll, no move). The hold releases by
+ * the jump anchor's own rules (the reader scrolls, the context changes, the next landing,
+ * Back and the next finish included). No row (Hide read draws none) arms no hold.
+ *
+ * @param {readonly string[]} parts
+ */
+function holdFinishedRead(parts) {
+  const id = String(parts[0] || "");
+  const row = previousRow(parts);
+  if (!row) return;
+  if (row.hasAttribute("data-read-run")) openReadRun(row);
+  landOnTarget(row, id, () => {});
 }
 
 // --- the server ------------------------------------------------------------------------------

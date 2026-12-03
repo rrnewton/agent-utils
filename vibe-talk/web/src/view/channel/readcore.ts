@@ -3016,6 +3016,9 @@ function applyReadRuns(): void {
   // does, by the attribute the pass has just set from the same rule.
   const placed = collapsing ? readRunPlan(rows, key, (row: Element) => !isOpenThreadRoot(row, rootId) &&
     !row.hasAttribute("data-coalesce") && !row.hasAttribute("data-unread-replies") &&
+    // `#2623` (liaison 1497): nor the row the shared hold keeps in place — the message just
+    // finished, staying visible under the jump anchor until the reader moves on.
+    row !== (jumpAnchorRow ? jumpAnchorRow() : null) &&
     ((readModes.mode() === "fold" && rowIsRead(row)) || idsOf(row).some((id) => forced.has(id))),
     idsOf, forced) : new Map();
   listState().runRows = placed.size;

@@ -1566,7 +1566,7 @@ test("`#2623 vibe-talk-autoplay-back-to-previous-message`: the trail walks back 
   assert.deepEqual(page.dismissCalls.map((call) => call.messages[0]), [ids[0], ids[1]], "the walk back archived something");
 });
 
-test("`#2623 vibe-talk-autoplay-back-to-previous-message`: under Fold read, Back unfolds the archived message in place and lands on its last chunk", async () => {
+test("`#2623 vibe-talk-autoplay-back-to-previous-message`: under Fold read the just-finished message stays visible under the hold, and Back lands on its last chunk", async () => {
   const { page, rows, ids } = await trailRead();
   await chooseReadMode(page, "Fold read");
   await rows[0].dispatch("click", {});
@@ -1574,13 +1574,19 @@ test("`#2623 vibe-talk-autoplay-back-to-previous-message`: under Fold read, Back
   await finishFromStrip(page);
   await finishFromStrip(page);
   assert.deepEqual(streamedMessages(page), [ids[0], ids[1], ids[2]]);
-  const folded = [...page.el("discord-log").children];
-  assert.equal(folded[1].getAttribute("data-read-run"), "member", "the second message was not folded away");
-  assert.equal(folded[1].hidden, true, "the folded message still stands open");
+  // Liaison 1497 (the flipped assertion is intended): the just-finished message
+  // is NOT folded away — it stays drawn and archived under the shared hold,
+  // while the earlier finish, its hold released by the newer one, has folded.
+  const rowsNow = [...page.el("discord-log").children];
+  assert.equal(rowsNow[1].hidden, false, "the just-finished message was folded away after the advance");
+  assert.notEqual(rowsNow[1].getAttribute("data-read-run"), "member", "the just-finished message was folded into its run");
+  assert.equal(rowState(page, 1).archived, "true", "the held message is not standing archived");
+  // Only one row is held: the newest finish holding is the earlier one's release,
+  // and a lone released read row folds or stands by the run planner's own rule.
   await page.el("read-prev").click();
   await page.settle();
   const landed = page.el("discord-log").children[1];
-  assert.equal(landed.hidden, false, "Back left the folded message hidden");
+  assert.equal(landed.hidden, false, "Back left the message hidden");
   assert.notEqual(landed.getAttribute("data-read-run"), "member", "Back left the message in its folded run");
   assert.equal(page.el("read-steer-count").text(), "3 of 3", "Back did not land on its last chunk");
   assert.equal(litBlock(landed), "li:the rewrite is a draft");
