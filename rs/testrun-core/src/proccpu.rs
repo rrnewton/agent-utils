@@ -1280,10 +1280,21 @@ mod tests {
     /// (`do_task_stat`, fs/proc/array.c): `get_pid_task` still found the task, but
     /// `lock_task_sighand` then failed, `__exit_signal` (kernel/exit.c) having cleared its
     /// signal handlers after unhashing it, so ppid, pgrp and session keep their defaults:
-    /// 0, -1 and -1. Fifteen fields after the name, then thirty-five more.
+    /// 0, -1 and -1, as do utime and stime (0, 0), which a whole-process record computes only
+    /// under that lock. Its flags carry `PF_EXITING` (0x4). Fifteen fields after the name,
+    /// then thirty-five more.
     fn released_stat() -> String {
         format!(
-            "4242 (sleep) X 0 -1 -1 0 -1 4194560 0 0 0 0 5 3 0 0{}\n",
+            "4242 (sleep) X 0 -1 -1 0 -1 4194564 0 0 0 0 0 0 0 0{}\n",
+            " 0".repeat(35)
+        )
+    }
+
+    /// The same task's record while it lives, leading its own group and session, with 5 + 3
+    /// ticks.
+    fn whole_stat() -> String {
+        format!(
+            "4242 (sleep) S 1 4242 4242 0 -1 4194560 0 0 0 0 5 3 0 0{}\n",
             " 0".repeat(35)
         )
     }
@@ -1297,9 +1308,11 @@ mod tests {
     fn a_stat_printed_while_its_task_is_reaped_is_released_not_malformed() {
         assert_eq!(stat(&released_stat()).unwrap_err(), unavailable(RELEASED));
         let living_parent = released_stat().replacen(" X 0 -1 -1 ", " S 1 -1 -1 ", 1);
-        assert_ne!(stat(&living_parent).unwrap_err(), unavailable(RELEASED));
-        let normal = released_stat().replacen(" X 0 -1 -1 ", " S 1 4242 4242 ", 1);
-        let parsed = stat(&normal).unwrap();
+        assert_eq!(
+            stat(&living_parent).unwrap_err(),
+            unavailable("malformed stat")
+        );
+        let parsed = stat(&whole_stat()).unwrap();
         assert_eq!(
             (parsed.pid, parsed.group, parsed.session, parsed.ticks),
             (4242, 4242, 4242, 8)
@@ -1321,7 +1334,7 @@ mod tests {
                 .is_none()
         );
         assert!(scanned_stat(garbage()).is_err());
-        let normal = released_stat().replacen(" X 0 -1 -1 ", " S 1 4242 4242 ", 1);
+        let normal = whole_stat();
         assert_eq!(
             scanned_stat(Ok(normal.clone())).unwrap().unwrap().group,
             4242

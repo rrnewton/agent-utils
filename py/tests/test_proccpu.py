@@ -193,9 +193,13 @@ def test_stat_and_fdinfo_refusals() -> None:
 # The record the kernel prints for a task reaped while its stat is read (do_task_stat,
 # fs/proc/array.c): get_pid_task still found the task, but lock_task_sighand then failed,
 # __exit_signal (kernel/exit.c) having cleared its signal handlers after unhashing it, so ppid,
-# pgrp and session keep their defaults: 0, -1 and -1. Fifteen fields after the name, then
-# thirty-five more: the Rust edition's `released_stat`, byte for byte.
-RELEASED_STAT = "4242 (sleep) X 0 -1 -1 0 -1 4194560 0 0 0 0 5 3 0 0" + " 0" * 35 + "\n"
+# pgrp and session keep their defaults: 0, -1 and -1, as do utime and stime (0, 0), which a
+# whole-process record computes only under that lock. Its flags carry PF_EXITING (0x4). Fifteen
+# fields after the name, then thirty-five more: the Rust edition's `released_stat`, byte for byte.
+RELEASED_STAT = "4242 (sleep) X 0 -1 -1 0 -1 4194564 0 0 0 0 0 0 0 0" + " 0" * 35 + "\n"
+# The same task's record while it lives, leading its own group and session, with 5 + 3 ticks: the
+# Rust edition's `whole_stat`.
+WHOLE_STAT = "4242 (sleep) S 1 4242 4242 0 -1 4194560 0 0 0 0 5 3 0 0" + " 0" * 35 + "\n"
 
 
 def test_a_stat_printed_while_its_task_is_reaped_is_released_not_malformed() -> None:
@@ -207,7 +211,7 @@ def test_a_stat_printed_while_its_task_is_reaped_is_released_not_malformed() -> 
     living_parent = RELEASED_STAT.replace(" X 0 -1 -1 ", " S 1 -1 -1 ", 1)
     with pytest.raises(cpu.Unavailable, match=r"^malformed stat$"):
         cpu._stat(living_parent)
-    parsed = cpu._stat(RELEASED_STAT.replace(" X 0 -1 -1 ", " S 1 4242 4242 ", 1))
+    parsed = cpu._stat(WHOLE_STAT)
     assert (parsed.pid, parsed.group, parsed.session, parsed.ticks) == (4242, 4242, 4242, 8)
 
 
@@ -229,7 +233,7 @@ def test_each_stat_read_treats_a_released_task_as_gone_and_garbage_as_a_failure(
         return read
 
     def normal() -> str:
-        return RELEASED_STAT.replace(" X 0 -1 -1 ", " S 1 4242 4242 ", 1)
+        return WHOLE_STAT
 
     assert cpu._scanned_stat(released) is None
     assert cpu._scanned_stat(raising(errno.ESRCH)) is None
