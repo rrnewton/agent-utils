@@ -476,3 +476,58 @@ def test_different_bundle_takes_a_suffix(tmp_path: Path) -> None:
         check=True, capture_output=True, text=True,
     ).stdout
     assert _git(repo, "rev-parse", "HEAD") in listed
+
+
+def test_unverifiable_bundle_is_never_left_at_the_final_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _remote = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "feat/x")
+    (repo / "work.txt").write_text("stranded\n", encoding="utf-8")
+    bundle_path = tmp_path / "bundles" / "slot-a.bundle"
+
+    def refuse(_vcs: cli._GitVcs, _path: Path, _bundle: Path) -> None:
+        raise cli.Refusal("surviving-stores proof failed (fixture)")
+
+    monkeypatch.setattr(cli, "_assert_bundle_verifies_against_surviving_stores", refuse)
+    with pytest.raises(cli.Refusal, match="surviving-stores proof failed"):
+        cli._execute_ttl_rescue(
+            repo, slot="slot-a", date_str="20261114", remote="missing-remote",
+            bundle_path=bundle_path,
+        )
+
+    assert not bundle_path.exists()
+
+
+def test_preexisting_unverifiable_bundle_is_never_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _remote = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "feat/x")
+    (repo / "work.txt").write_text("stranded\n", encoding="utf-8")
+    bundle_path = tmp_path / "bundles" / "slot-a.bundle"
+    first = cli._execute_ttl_rescue(
+        repo, slot="slot-a", date_str="20261114", remote="missing-remote",
+        bundle_path=bundle_path,
+    )
+    assert first["bundle"] == str(bundle_path)
+    before = bundle_path.read_bytes()
+    original = cli._assert_bundle_verifies_against_surviving_stores
+
+    def refuse_existing(vcs: cli._GitVcs, path: Path, bundle: Path) -> None:
+        if bundle == bundle_path:
+            raise cli.Refusal("existing bundle unverifiable (fixture)")
+        return original(vcs, path, bundle)
+
+    monkeypatch.setattr(
+        cli, "_assert_bundle_verifies_against_surviving_stores", refuse_existing
+    )
+    second = cli._execute_ttl_rescue(
+        repo, slot="slot-a", date_str="20261114", remote="missing-remote",
+        bundle_path=bundle_path,
+    )
+
+    suffixed = tmp_path / "bundles" / "slot-a-2.bundle"
+    assert second["bundle"] == str(suffixed)
+    assert suffixed.is_file()
+    assert bundle_path.read_bytes() == before

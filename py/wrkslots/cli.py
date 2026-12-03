@@ -34081,6 +34081,12 @@ def _write_ttl_rescue_bundle(
             own_ref = f"refs/heads/{own_checked}" if own_checked else "HEAD"
             git(checkout_dir, "bundle", "create", str(temp), own_ref)
         git(checkout_dir, "bundle", "verify", str(temp))
+        # Both proofs run on the temporary file, before anything is
+        # linked to the final name: a bundle that fails either is
+        # never left where a later rescue could pick it up.
+        _assert_bundle_verifies_against_surviving_stores(
+            _GitVcs(), checkout_dir, temp
+        )
         new_heads = git(checkout_dir, "bundle", "list-heads", str(temp)).stdout
         target, suffix = bundle_path, 1
         while True:
@@ -34091,15 +34097,22 @@ def _write_ttl_rescue_bundle(
                     checkout_dir, "bundle", "list-heads", str(target), check=False
                 )
                 if existing.returncode == 0 and existing.stdout == new_heads:
-                    return str(target)
+                    # Reuse only a bundle that still passes both
+                    # proofs; an unverifiable one is never reused.
+                    try:
+                        git(checkout_dir, "bundle", "verify", str(target))
+                        _assert_bundle_verifies_against_surviving_stores(
+                            _GitVcs(), checkout_dir, target
+                        )
+                    except Refusal:
+                        pass
+                    else:
+                        return str(target)
                 suffix += 1
                 target = bundle_path.with_name(
                     f"{bundle_path.stem}-{suffix}{bundle_path.suffix}"
                 )
                 continue
-            _assert_bundle_verifies_against_surviving_stores(
-                _GitVcs(), checkout_dir, target
-            )
             return str(target)
     finally:
         temp.unlink(missing_ok=True)
