@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-send-auto-retry: transient send failures retry on their own and never hold other threads'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -52,3 +52,7 @@ No new page constants: the existing retry waits are reused. Tests drive time wit
 Number allocated before filing. Step 0 read the local message cache and the local server log only; no live page and no live-server request was used, and the fixture evidence uses local fixtures only.
 
 Related: send-resilience (automatic retry only where a repeat cannot post twice, resume on online and visible, never for a 4xx refusal), send-order (one destination in the order written, through retries), the delivered-reply-shown-unconfirmed fix (a post answer must not be validated as a timeline read), and the operation-key marker work (each post carries its key invisibly where the provider can hold one).
+
+## Resolution
+
+Landed 438f13a99; live since 12:43:59 AM ET 12-03 in release 438f13a9 (vibe-talk 438f13a9, watch clean). Transient failures now retry on their own with proof-gated re-posts and per-thread order; an unknown outcome stops only its own thread with "May have posted. Check the thread, then Retry or Dismiss."; the 12 keyboard-open stills for the long, unknown and Discuss states were waived (liaison 1543).
