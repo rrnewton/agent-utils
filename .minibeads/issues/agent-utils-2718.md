@@ -7,7 +7,7 @@ assignee: mu-edenwalk
 labels:
 - wrkslots
 created_at: 2026-12-02T10:43:05-05:00
-updated_at: 2026-12-03T08:30:00-05:00
+updated_at: 2026-12-03T19:00:00-05:00
 ---
 
 # Description
@@ -22,7 +22,7 @@ Direction (full option analysis in the lane design note to the coordinator): kee
 
 # Acceptance Criteria
 
-- Removing a validate slot whose checkout is an Eden/FUSE mount (or any crossed mount) does not walk the mounted tree; the same refusal behaviour for an undeclared nested linked worktree (issue #2309 cases A-D) is preserved, with any residual shape named explicitly in the change.
+- Removing a validate slot whose checkout is an Eden/FUSE mount does not walk the mounted tree (only the mount root's own `.git` file is probed); any other crossed mount refuses fail-closed by name, and a declared Git mount is walked exactly as before, by design, so the same refusal behaviour for an undeclared nested linked worktree (issue #2309 cases A-D) is preserved, with any residual shape named explicitly in the change.
 - The scan is bounded by a named fail-closed refusal on validate removes as well as agent-batch removes; on budget refusal nothing is deleted and the refusal names its remedy.
 - No long scan phase holds the state lock against read-only `wrkslots status`; long phases print progress lines.
 - A test kills a validate remove mid-scan and `wrkslots recover` retires the leftover seal (including the no-targets seal) with the slot intact, after which a fresh remove succeeds.
