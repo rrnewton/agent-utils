@@ -297,3 +297,34 @@ def test_slot_teardown_default_config_bundles_locally(tmp_path: Path) -> None:
         check=True, capture_output=True, text=True,
     ).stdout
     assert "refs/rescue/" not in refs
+
+
+def test_slot_rescue_refuses_colliding_bundle_stems(tmp_path: Path) -> None:
+    import datetime as dt
+
+    config = _config(tmp_path)
+    remote = tmp_path / "remote.git"
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    repo = config.worktrees / "slot-f" / "repo"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-q")
+    _git(repo, "-c", "user.name=fixture", "-c", "user.email=f@x.invalid",
+         "commit", "-q", "--allow-empty", "-m", "base")
+    record = _slot_record(config, repo, remote)
+    first, second = record.checkouts[0], record.checkouts[0]
+    record = dataclasses.replace(
+        record,
+        checkouts=(
+            dataclasses.replace(first, name="a/b"),
+            dataclasses.replace(second, name="a-b"),
+        ),
+    )
+    now = dt.datetime(2026, 11, 14, 12, 0, tzinfo=dt.timezone.utc)
+
+    with pytest.raises(cli.Refusal, match="share the bundle name stem"):
+        cli._execute_ttl_slot_rescue(
+            config, record, now=now,
+            thresholds=cli._ttl_thresholds(0, 86_400, 172_800, 259_200),
+        )

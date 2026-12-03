@@ -430,7 +430,7 @@ def test_branch_checked_out_elsewhere_refuses(tmp_path: Path) -> None:
     assert _git(slot_wt, "rev-parse", "HEAD") == head
 
 
-def test_existing_bundle_is_never_overwritten(tmp_path: Path) -> None:
+def test_existing_identical_bundle_is_reused_never_overwritten(tmp_path: Path) -> None:
     repo, _remote = _repo(tmp_path)
     _git(repo, "checkout", "-q", "-b", "feat/x")
     (repo / "work.txt").write_text("stranded\n", encoding="utf-8")
@@ -442,10 +442,37 @@ def test_existing_bundle_is_never_overwritten(tmp_path: Path) -> None:
     assert first["bundle"] == str(bundle_path)
     before = bundle_path.read_bytes()
 
-    with pytest.raises(cli.Refusal, match="already exists"):
-        cli._execute_ttl_rescue(
-            repo, slot="slot-a", date_str="20261114", remote="missing-remote",
-            bundle_path=bundle_path,
-        )
+    second = cli._execute_ttl_rescue(
+        repo, slot="slot-a", date_str="20261114", remote="missing-remote",
+        bundle_path=bundle_path,
+    )
 
+    assert second["bundle"] == str(bundle_path)
     assert bundle_path.read_bytes() == before
+
+
+def test_different_bundle_takes_a_suffix(tmp_path: Path) -> None:
+    repo, _remote = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "feat/x")
+    (repo / "work.txt").write_text("stranded\n", encoding="utf-8")
+    bundle_path = tmp_path / "bundles" / "slot-a.bundle"
+    cli._execute_ttl_rescue(
+        repo, slot="slot-a", date_str="20261114", remote="missing-remote",
+        bundle_path=bundle_path,
+    )
+    before = bundle_path.read_bytes()
+    (repo / "more.txt").write_text("more stranded\n", encoding="utf-8")
+
+    second = cli._execute_ttl_rescue(
+        repo, slot="slot-a", date_str="20261114", remote="missing-remote",
+        bundle_path=bundle_path,
+    )
+
+    suffixed = tmp_path / "bundles" / "slot-a-2.bundle"
+    assert second["bundle"] == str(suffixed)
+    assert bundle_path.read_bytes() == before
+    listed = subprocess.run(
+        ["git", "-C", str(repo), "bundle", "list-heads", str(suffixed)],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert _git(repo, "rev-parse", "HEAD") in listed

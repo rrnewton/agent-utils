@@ -33866,7 +33866,10 @@ def _execute_ttl_rescue(
     nothing is pushed unless a ``config`` is given whose
     ``salvage_push_remotes`` lists the remote
     (_salvage_push_allowed); otherwise the work is held by the
-    verified local bundle instead. Once #2728's public-remote
+    verified local bundle instead; bundles are written no-clobber
+    (an identical earlier bundle is reused, a different one keeps
+    its name and the new bundle takes a numeric suffix). Once
+    #2728's public-remote
     classifier lands it composes with this gate; no second
     classifier is added here.
     ``hook`` may rename refs and word the WIP commit (slice 5); it
@@ -34032,26 +34035,11 @@ def _execute_ttl_rescue(
             )
     bundle: str | None = None
     if any(not entry["pushed"] for entry in rescued):
-        bundle_path.parent.mkdir(parents=True, exist_ok=True)
-        if bundle_path.exists():
-            raise Refusal(
-                f"ttl rescue refused for slot {slot}: rescue bundle "
-                f"{bundle_path} already exists; an earlier rescue is "
-                "never overwritten. state: REFUSED -- the existing "
-                "bundle is preserved. remedy: move it aside under a "
-                "new name, then retry"
-            )
-        if standalone:
-            git(checkout_dir, "bundle", "create", str(bundle_path), "--all")
-        else:
-            own_ref = f"refs/heads/{own_checked}" if own_checked else "HEAD"
-            git(checkout_dir, "bundle", "create", str(bundle_path), own_ref)
-        git(checkout_dir, "bundle", "verify", str(bundle_path))
-        _assert_bundle_verifies_against_surviving_stores(
-            _GitVcs(), checkout_dir, bundle_path
+        bundle = _write_ttl_rescue_bundle(
+            git, checkout_dir, bundle_path, slot=slot,
+            standalone=standalone, own_checked=own_checked,
         )
         operations += 2
-        bundle = str(bundle_path)
     return {
         "slot": slot,
         "date": date_str,
@@ -34059,6 +34047,62 @@ def _execute_ttl_rescue(
         "bundle": bundle,
         "operations": operations,
     }
+
+
+def _write_ttl_rescue_bundle(
+    git: Callable[..., "subprocess.CompletedProcess[str]"],
+    checkout_dir: Path,
+    bundle_path: Path,
+    *,
+    slot: str,
+    standalone: bool,
+    own_checked: str | None,
+) -> str:
+    """Write the rescue bundle without ever clobbering an earlier one.
+
+    The bundle is created at a temporary name and ``os.link``-ed into
+    place, which fails rather than overwriting. An existing bundle
+    naming the same heads is reused (a teardown retry after the WIP
+    commit finds its own bundle again); one naming different heads
+    keeps its name and the new bundle takes ``-2``, ``-3``, ... like
+    rescue refs do (#1368).
+    """
+    bundle_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp_name = tempfile.mkstemp(
+        prefix=bundle_path.name + ".", suffix=".tmp", dir=str(bundle_path.parent)
+    )
+    os.close(descriptor)
+    temp = Path(temp_name)
+    temp.unlink()
+    try:
+        if standalone:
+            git(checkout_dir, "bundle", "create", str(temp), "--all")
+        else:
+            own_ref = f"refs/heads/{own_checked}" if own_checked else "HEAD"
+            git(checkout_dir, "bundle", "create", str(temp), own_ref)
+        git(checkout_dir, "bundle", "verify", str(temp))
+        new_heads = git(checkout_dir, "bundle", "list-heads", str(temp)).stdout
+        target, suffix = bundle_path, 1
+        while True:
+            try:
+                os.link(temp, target)
+            except FileExistsError:
+                existing = git(
+                    checkout_dir, "bundle", "list-heads", str(target), check=False
+                )
+                if existing.returncode == 0 and existing.stdout == new_heads:
+                    return str(target)
+                suffix += 1
+                target = bundle_path.with_name(
+                    f"{bundle_path.stem}-{suffix}{bundle_path.suffix}"
+                )
+                continue
+            _assert_bundle_verifies_against_surviving_stores(
+                _GitVcs(), checkout_dir, target
+            )
+            return str(target)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _execute_ttl_teardown(
@@ -34142,6 +34186,18 @@ def _execute_ttl_slot_rescue(
     date_str = now.astimezone(dt.timezone.utc).strftime("%Y%m%d")
     # Scoped rescue (#2727): prove every checkout's layout before any
     # rescue side effect, so a refusal never follows a partial rescue.
+    # Two checkout names that sanitise to the same bundle stem would
+    # share one bundle name; refuse that collision here too.
+    safe_names: dict[str, str] = {}
+    for checkout in record.checkouts:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", checkout.name).strip("-.") or "checkout"
+        other = safe_names.setdefault(safe, checkout.name)
+        if other != checkout.name:
+            raise Refusal(
+                f"ttl rescue refused for slot {record.slot}: checkouts "
+                f"{other} and {checkout.name} share the bundle name "
+                f"stem {safe}; rename one checkout, then retry"
+            )
     for checkout in record.checkouts:
         _ttl_rescue_layout(
             _stored_path(config, checkout.path, "checkout path"), record.slot
