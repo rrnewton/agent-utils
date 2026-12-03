@@ -215,6 +215,52 @@ def test_a_stat_printed_while_its_task_is_reaped_is_released_not_malformed() -> 
     assert (parsed.pid, parsed.group, parsed.session, parsed.ticks) == (4242, 4242, 4242, 8)
 
 
+def _owner_verdict(reads: list[str], polls: list[bool]) -> tuple[tuple[int, int] | str, int, int]:
+    """_owner_stat over scripted reads and pidfd polls: the pid and ticks it found, or its reason,
+    then how many reads and polls it made. An unscripted read or poll fails the test (IndexError)."""
+    reads_left, polls_left = list(reads), list(polls)
+    counts = [0, 0]
+
+    def read() -> str:
+        counts[0] += 1
+        return reads_left.pop(0)
+
+    def exited() -> bool:
+        counts[1] += 1
+        return polls_left.pop(0)
+
+    verdict: tuple[int, int] | str
+    try:
+        found = cpu._owner_stat(read, exited)
+        verdict = (found.pid, found.ticks)
+    except cpu.Unavailable as exc:
+        verdict = str(exc)
+    return verdict, counts[0], counts[1]
+
+
+def test_a_released_owner_stat_is_a_dead_owner_only_once_its_pidfd_has_exited() -> None:
+    """#1595, cold review: a released owner stat means "owner dead" only once the owner's pidfd says
+    it has exited. A living owner prints that form in one race, a non-leader thread's exec, so its
+    stat is read once more; a second released form from an owner that still lives is a transient
+    failure, never "owner dead". A whole record, or garbage, needs no poll (the Rust edition's test
+    of the same name)."""
+    lived = "owner stat released while the owner lived"
+    assert _owner_verdict([WHOLE_STAT], []) == ((4242, 8), 1, 0)
+    assert _owner_verdict(["4242 (sleep)"], []) == ("malformed stat", 1, 0)
+    assert _owner_verdict([RELEASED_STAT], [True]) == ("owner dead", 1, 1)
+    assert _owner_verdict([RELEASED_STAT, WHOLE_STAT], [False]) == ((4242, 8), 2, 1)
+    assert _owner_verdict([RELEASED_STAT, RELEASED_STAT], [False, True]) == ("owner dead", 2, 2)
+    assert _owner_verdict([RELEASED_STAT, RELEASED_STAT], [False, False]) == (lived, 2, 2)
+    assert cpu._exited(0) is False
+    assert cpu._exited(select.POLLIN) is True
+    assert cpu._exited(select.POLLIN | select.POLLRDNORM) is True
+    assert cpu._exited(select.POLLHUP) is True
+    with pytest.raises(cpu.Unavailable, match=r"^unexpected pidfd poll result$"):
+        cpu._exited(select.POLLERR)
+    with pytest.raises(cpu.Unavailable, match=r"^ambiguous pidfd poll result$"):
+        cpu._exited(select.POLLRDNORM)
+
+
 def test_each_stat_read_treats_a_released_task_as_gone_and_garbage_as_a_failure() -> None:
     """#1595: every read of a task's stat treats a released task as gone. The scan skips it, a
     new pair is refused as gone (so the scan skips it too), a held member counts as no longer

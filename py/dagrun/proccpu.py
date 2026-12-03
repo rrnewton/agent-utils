@@ -260,6 +260,18 @@ def _held_stat(read: Callable[[], str]) -> _Stat | None:
         raise
 
 
+def _owner_stat(read: Callable[[], str], exited: Callable[[], bool]) -> _Stat:
+    """The owner's stat for ProcessGroupCpu._authenticate, read with `read`, its pidfd polled with
+    `exited`. A record in the released form (_RELEASED) means the owner is dead. The Rust
+    edition's `owner_stat`."""
+    try:
+        return _stat(read())
+    except Unavailable as exc:
+        if _released(exc):
+            raise Unavailable("owner dead") from exc
+        raise
+
+
 def _allow_fds(required: int) -> None:
     soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft == resource.RLIM_INFINITY:
@@ -493,13 +505,21 @@ class _Pair:
         return _accept(bits, self.original, fresh)
 
 
-def _accept(bits: int, original: _Stat, fresh: Callable[[], _Stat | None]) -> bool:
+def _exited(bits: int) -> bool:
+    """Whether a pidfd's poll bits say its process has exited: none while it runs, readable once
+    it has. The Rust edition's `exited`."""
     if bits == 0:
-        return True  # flags=0 pidfd includes a live worker after leader exit.
+        return False  # flags=0 pidfd includes a live worker after leader exit.
     if bits & ~(select.POLLIN | select.POLLHUP | select.POLLRDNORM):
         raise Unavailable("unexpected pidfd poll result")
     if not bits & (select.POLLIN | select.POLLHUP):
         raise Unavailable("ambiguous pidfd poll result")
+    return True
+
+
+def _accept(bits: int, original: _Stat, fresh: Callable[[], _Stat | None]) -> bool:
+    if not _exited(bits):
+        return True
     current = fresh()
     if current is None:
         return False
@@ -694,19 +714,18 @@ class ProcessGroupCpu:
         self.close()
 
     def _authenticate(self, deadline: _Deadline) -> None:
-        if self.owner is None or self.proc is None:
+        owner, proc = self.owner, self.proc
+        if owner is None or proc is None:
             raise Unavailable("closed owner")
-        if self.proc.pid(self.owner.pidfd, deadline) != self.pgid:
+        if proc.pid(owner.pidfd, deadline) != self.pgid:
             raise Unavailable("owner generation gone")
-        try:
-            current = _stat(_read(self.owner.statfd, deadline))
-        except Unavailable as exc:
-            if _released(exc):
-                raise Unavailable("owner dead") from exc
-            raise
+        current = _owner_stat(
+            lambda: _read(owner.statfd, deadline),
+            lambda: _exited(_poll(owner.pidfd, deadline)),
+        )
         if current.pid != self.pgid or current.group != self.pgid:
             raise Unavailable("owner identity changed")
-        if not self.owner.valid(deadline):
+        if not owner.valid(deadline):
             raise Unavailable("owner dead")
 
     def seconds(self) -> float:

@@ -564,32 +564,47 @@ impl Observation for Pair {
         &self.original
     }
     fn valid(&self, deadline: Deadline) -> Result<bool, Unavailable> {
-        let mut event = libc::pollfd {
-            fd: self.pidfd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let mut result = None;
-        for _ in 0..=MAX_INTERRUPTS {
-            check(deadline)?;
-            // SAFETY: event is one initialized, writable pollfd and timeout is zero.
-            let count = unsafe { libc::poll(&mut event, 1, 0) };
-            if count >= 0 {
-                result = Some(count);
-                break;
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error.into());
-            }
-        }
-        let count = result.ok_or_else(|| unavailable("poll interrupted repeatedly"))?;
-        accept(
-            if count == 0 { 0 } else { event.revents },
-            &self.original,
-            || held_stat(read_record_io(&self.file, deadline)),
-        )
+        accept(poll_pidfd(&self.pidfd, deadline)?, &self.original, || {
+            held_stat(read_record_io(&self.file, deadline))
+        })
     }
+}
+/// A pidfd's poll bits now, without waiting: 0 while its process runs.
+fn poll_pidfd(pidfd: &File, deadline: Deadline) -> Result<i16, Unavailable> {
+    let mut event = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut result = None;
+    for _ in 0..=MAX_INTERRUPTS {
+        check(deadline)?;
+        // SAFETY: event is one initialized, writable pollfd and timeout is zero.
+        let count = unsafe { libc::poll(&mut event, 1, 0) };
+        if count >= 0 {
+            result = Some(count);
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
+    let count = result.ok_or_else(|| unavailable("poll interrupted repeatedly"))?;
+    Ok(if count == 0 { 0 } else { event.revents })
+}
+/// Whether a pidfd's poll bits say its process has exited: none while it runs (a flags=0
+/// pidfd counts a live worker after its leader has exited), readable once it has.
+fn exited(bits: i16) -> Result<bool, Unavailable> {
+    if bits == 0 {
+        return Ok(false);
+    }
+    if bits & !(libc::POLLIN | libc::POLLHUP | libc::POLLRDNORM) != 0
+        || bits & (libc::POLLIN | libc::POLLHUP) == 0
+    {
+        return Err(unavailable("unexpected pidfd poll result"));
+    }
+    Ok(true)
 }
 /// A held pair's stat read again, or `None` when its task has gone: the held descriptor reads
 /// ESRCH, or the kernel printed the record while the task was being reaped ([`RELEASED`]).
@@ -609,13 +624,8 @@ fn accept(
     original: &Stat,
     fresh: impl FnOnce() -> Result<Option<Stat>, Unavailable>,
 ) -> Result<bool, Unavailable> {
-    if bits == 0 {
+    if !exited(bits)? {
         return Ok(true);
-    }
-    if bits & !(libc::POLLIN | libc::POLLHUP | libc::POLLRDNORM) != 0
-        || bits & (libc::POLLIN | libc::POLLHUP) == 0
-    {
-        return Err(unavailable("unexpected pidfd poll result"));
     }
     let Some(current) = fresh()? else {
         return Ok(false);
@@ -780,13 +790,10 @@ impl Owner {
         if self.proc.pid(&self.pair.pidfd, deadline)? != i64::from(self.pgid) {
             return Err(unavailable("owner generation gone"));
         }
-        let current = stat(&read_record(&self.pair.file, deadline)?).map_err(|error| {
-            if released(&error) {
-                unavailable("owner dead")
-            } else {
-                error
-            }
-        })?;
+        let current = owner_stat(
+            || read_record(&self.pair.file, deadline),
+            || exited(poll_pidfd(&self.pair.pidfd, deadline)?),
+        )?;
         if current.pid != self.pgid || current.group != self.pgid {
             return Err(unavailable("owner identity changed"));
         }
@@ -795,6 +802,20 @@ impl Owner {
         }
         Ok(())
     }
+}
+/// The owner's stat for [`Owner::authenticate`], read with `read`, its pidfd polled with
+/// `exited`. A record in the released form ([`RELEASED`]) means the owner is dead.
+fn owner_stat(
+    mut read: impl FnMut() -> Result<String, Unavailable>,
+    _exited: impl FnMut() -> Result<bool, Unavailable>,
+) -> Result<Stat, Unavailable> {
+    stat(&read()?).map_err(|error| {
+        if released(&error) {
+            unavailable("owner dead")
+        } else {
+            error
+        }
+    })
 }
 struct Snapshot {
     /// The scanning thread's CPU time for the whole snapshot.
@@ -1317,6 +1338,69 @@ mod tests {
             (parsed.pid, parsed.group, parsed.session, parsed.ticks),
             (4242, 4242, 4242, 8)
         );
+    }
+
+    /// [`owner_stat`] over scripted reads and pidfd polls: the pid and ticks it found, or its
+    /// reason, then how many reads and polls it made. An unscripted read or poll fails the test.
+    fn owner_verdict(reads: &[&str], polls: &[bool]) -> (Result<(u32, u64), String>, usize, usize) {
+        let (mut reads_left, mut polls_left) = (reads.iter(), polls.iter());
+        let (mut read_count, mut poll_count) = (0, 0);
+        let verdict = owner_stat(
+            || {
+                read_count += 1;
+                Ok(reads_left.next().expect("an unscripted read").to_string())
+            },
+            || {
+                poll_count += 1;
+                Ok(*polls_left.next().expect("an unscripted poll"))
+            },
+        );
+        (
+            verdict
+                .map(|found| (found.pid, found.ticks))
+                .map_err(|error| error.0),
+            read_count,
+            poll_count,
+        )
+    }
+
+    /// `#1595`, cold review: a released owner stat means "owner dead" only once the owner's
+    /// pidfd says it has exited. A living owner prints that form in one race, a non-leader
+    /// thread's exec, so its stat is read once more; a second released form from an owner
+    /// that still lives is a transient failure, never "owner dead". A whole record, or
+    /// garbage, needs no poll.
+    #[test]
+    fn a_released_owner_stat_is_a_dead_owner_only_once_its_pidfd_has_exited() {
+        let (whole, released) = (whole_stat(), released_stat());
+        let lived = "owner stat released while the owner lived".to_string();
+        let dead = "owner dead".to_string();
+        assert_eq!(owner_verdict(&[&whole], &[]), (Ok((4242, 8)), 1, 0));
+        assert_eq!(
+            owner_verdict(&["4242 (sleep)"], &[]),
+            (Err("malformed stat".to_string()), 1, 0)
+        );
+        assert_eq!(
+            owner_verdict(&[&released], &[true]),
+            (Err(dead.clone()), 1, 1)
+        );
+        assert_eq!(
+            owner_verdict(&[&released, &whole], &[false]),
+            (Ok((4242, 8)), 2, 1)
+        );
+        assert_eq!(
+            owner_verdict(&[&released, &released], &[false, true]),
+            (Err(dead), 2, 2)
+        );
+        assert_eq!(
+            owner_verdict(&[&released, &released], &[false, false]),
+            (Err(lived), 2, 2)
+        );
+        assert_eq!(exited(0), Ok(false));
+        assert_eq!(exited(libc::POLLIN), Ok(true));
+        assert_eq!(exited(libc::POLLIN | libc::POLLRDNORM), Ok(true));
+        assert_eq!(exited(libc::POLLHUP), Ok(true));
+        assert!(exited(libc::POLLERR).is_err());
+        assert!(exited(libc::POLLRDNORM).is_err());
     }
 
     /// `#1595`: every read of a task's stat treats a released task as gone. The scan skips
