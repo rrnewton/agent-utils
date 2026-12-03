@@ -2012,7 +2012,8 @@ test("`#2730 offline-send`: a retry that comes due while the browser says offlin
   const page = await keyedChannel();
   page.replyResponse = async () => { throw new TypeError("Failed to fetch"); };
   await sendChannel(page, "sent as the signal dropped");
-  assert.match(outgoingRows(page)[0].text(), retryingFirst());
+  // `#2730` full fix: a real network failure is held as offline from the first attempt.
+  assert.match(outgoingRows(page)[0].text(), /Sending… Will retry when online\./);
   await page.setOnline(false);
   page.expireTimers(RETRY_FIRST_MS);
   await settleSend(page);
@@ -2040,6 +2041,46 @@ test("a retry whose wait ran out while the page was hidden goes as soon as the p
   page.expireTimers(RETRY_FIRST_MS);
   await settleSend(page);
   assert.equal(page.repliesPosted.length, 2, "the held timer sent it a second time");
+});
+
+test("`#2730 vibe-talk-navigator-online-not-trusted`: the browser saying offline holds nothing the server answers, and shows no Offline notice", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, []);
+  await page.setOnline(false);
+  await sendChannel(page, "sent while the browser sulks");
+  assert.deepEqual(posted(page).map(sentWithoutKey), [{ text: "sent while the browser sulks" }],
+    "the browser's offline word held a send the server answers");
+  assert.equal(outgoingRows(page).length, 0, "a send the server answered was shown as held offline");
+});
+
+test("`#2730 vibe-talk-navigator-online-not-trusted`: a real failure shows Offline and holds; the backoff resends once with no online event", async () => {
+  const page = await keyedChannel();
+  await page.setOnline(false);
+  page.replyResponse = async () => { throw new TypeError("Failed to fetch"); };
+  await sendChannel(page, "into a real tunnel");
+  assert.equal(page.repliesPosted.length, 1, "the send was not attempted before it was held");
+  assert.match(outgoingRows(page)[0].text(), /Will retry when online\./,
+    "a real network failure did not show the offline hold");
+  page.replyResponse = sentOk;
+  page.expireTimers(RETRY_FIRST_MS);
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 2, "the held send did not go on its backoff tick");
+  assert.deepEqual(posted(page).map((body) => body.idempotency_key), [posted(page)[0].idempotency_key, posted(page)[0].idempotency_key],
+    "the resend carried a new key");
+  assert.equal(outgoingRows(page).length, 0, "the resent send was posted twice or left held");
+});
+
+test("`#2730 vibe-talk-navigator-online-not-trusted`: a successful read marks the page online and releases a held send at once", async () => {
+  const page = await keyedChannel();
+  page.replyResponse = async () => { throw new TypeError("Failed to fetch"); };
+  await sendChannel(page, "held by a real failure");
+  assert.match(outgoingRows(page)[0].text(), /Will retry when online\./);
+  page.replyResponse = sentOk;
+  await reReadChannel(page);
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 2, "a successful read did not release the held send");
+  assert.equal(outgoingRows(page).length, 0);
 });
 
 test("a reload never resumes an automatic retry, and a tapped Retry still goes under the same key", async () => {

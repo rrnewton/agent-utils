@@ -214,15 +214,23 @@ test("`#2279`: the phone's long-press sheet offers Label…, which opens the sam
 test("`#2279`: offline, the picker writes nothing and says so, as Pin does", async () => {
   const { page, messages } = await labelledPage();
   const id = String(messages[0].id);
+  // `#2730`: the browser's offline word alone says nothing — the picker opens as usual.
   await page.setOnline(false);
   await openPicker(page, channelRow(page, id));
-  assert.match(page.el("label-picker-note").textContent, /^Offline — labels can be added or removed once the connection is back\./);
-  assert.equal(page.el("label-picker-input").getAttribute("aria-disabled"), "true", "offline, the field still invited typing");
+  assert.equal(page.el("label-picker-note").textContent, "",
+    "the browser's offline word alone showed the picker as offline");
+  await page.setOnline(true);
+  // A real failure is what makes the page offline: a write that never arrives.
+  page.networkDown = true;
   await typeAndEnter(page, "#perf");
+  await page.settle();
+  assert.match(page.el("label-picker-note").textContent, /^Could not reach vibe-talk/,
+    "a real failure was not shown as one");
+  await typeAndEnter(page, "#perf");
+  assert.equal(page.el("label-picker-note").textContent, "Offline — nothing was added. Try again once the connection is back.");
   assert.equal(page.labelCalls.filter((call) => call.method !== "GET").length, 0, "a label was sent while offline");
   assert.deepStrictEqual(chipTexts(channelRow(page, id)), [], "an offline label was shown as made");
-  assert.equal(page.el("label-picker-note").textContent, "Offline — nothing was added. Try again once the connection is back.");
-  await page.setOnline(true);
+  page.networkDown = false;
   await page.settle();
   assert.equal(page.labelCalls.filter((call) => call.method !== "GET").length, 0, "the offline label was queued and sent later");
 });

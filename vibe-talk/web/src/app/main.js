@@ -18,7 +18,7 @@ import {createGathering,
   searchQueryTree,
   searchSubject,} from "../core/search/index.ts";
 import {speechHoldFrom} from "../core/speech/index.ts";
-import {createServerFacts, isSlowFailure, readableFailure} from "../core/api/index.ts";
+import {createConnectivity, createServerFacts, isSlowFailure, readableFailure} from "../core/api/index.ts";
 import {channelPostsOnce, allReachesThread, createChannelDirectory, createChannelStore, createCopyOrder, createIdentities, createProviderFacts, createThreadPresence, createUnpackReads, exactReplyCount, heldNow, newerPage, refreshFailed, threadOf, timeOf, upsertThreadSummary} from "../core/channels/index.ts";
 import {createReadLedger} from "../core/annotations/index.ts";
 import {REOPENED_VIEWS, UI_STATE_CHARS, UI_STATE_KEY, UI_STATE_VERSION, createBackStack, createDeepLinks, createLayoutChoice, createLinkJumps, createNavigation, createUiState, createViewPlaces, createVisits, deepLinkQuery, visitKey} from "../core/navigation/index.ts";
@@ -376,11 +376,19 @@ const geometry = createGeometry({
  * The page's way to the browser and the server: web/src/app's now (`createServerAccess`, `#624`),
  * made here, before its first use; everything it holds is still made on first use, as the `var`s were.
  */
+/**
+ * `#2730 vibe-talk-navigator-online-not-trusted`. Whether the server has actually answered
+ * lately — the one `online()` every wiring below reads. The browser's own word
+ * (`navigator.onLine`) is never read for this: it can say offline while the server answers.
+ */
+const connectivity = createConnectivity();
 const serverAccess = createServerAccess({
   readRefused: () => messageCache.dropMessageCache(),
   noteAsked: () => readOrder.noteAsked(),
   chatServiceOf: (channel) => chatServiceOf(channel),
   selectedChannelId: () => selectedChannelId(),
+  noteReachable: () => connectivity.noteOnline(),
+  noteUnreachable: () => connectivity.noteOffline(),
 });
 const { browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage, deviceSettings, credentialStore, token, signedOutByRename, theServer, api, apiDecoded, within } = serverAccess;
 
@@ -460,7 +468,7 @@ const clientDebug = createClientDebug({
   },
   send: (text) => postFreezeReport(text),
   canPost: () => serverFacts.configApplied() && serverFacts.tokenScope() === "write"
-    && !document.hidden && navigator.onLine !== false,
+    && !document.hidden && connectivity.online(),
 });
 
 /**
@@ -3066,7 +3074,7 @@ const anchorDebug = createAnchorDebug({
   canPost: () => {
     try {
       return serverFacts.configApplied() && serverFacts.tokenScope() === "write"
-        && !document.hidden && navigator.onLine !== false;
+        && !document.hidden && connectivity.online();
     } catch (_error) {
       return false;
     }
@@ -6795,7 +6803,7 @@ const pinnedMessagesOwner = createPinnedMessages({
   renderOlderControl: () => renderOlderControl(),
   requestVisibleSummaries,
   setStatus,
-  online: () => navigator.onLine !== false,
+  online: () => connectivity.online(),
   settlePendingFilterPlace,
   currentStoreChannel: () => channelStore.current().channel,
   reactionsDrawn,
@@ -8442,7 +8450,7 @@ const outboxDispatch = createOutboxDispatch({
   store: outbox, observations: outgoingObservations, now: () => Date.now(), clock: clockOnUse(),
   cancellation: { create: () => browserPorts().cancellation.create() },
   random: () => Math.random(), api, token, identity: () => tokenFingerprint(token()),
-  online: () => navigator.onLine !== false,
+  online: () => connectivity.online(),
   visible: () => typeof document === "undefined" || document.visibilityState !== "hidden",
   channelWritable: (channel) => knownChannel(channel)?.writable !== false,
   originView: () => selection().view, persist: () => persistOutgoingMessages(),
@@ -8481,6 +8489,14 @@ if (typeof window.addEventListener === "function") {
     if (document.visibilityState === "visible") resumeOutgoingRetries();
   });
 }
+// `#2730`: a real answer from the server is the connection coming back — held sends go again
+// and kept writes flush, with no `online` event needed.
+connectivity.subscribe((online) => {
+  if (!online) return;
+  outboxComposition.resumeOnOnline();
+  void draftSync.flushPending();
+  sendLeftOverInboxWrites();
+});
 /**
  * Taking a send back (web/src/view/channel `createSendTakeBack`, `#624 voice-page-modularity`):
  * Edit, Dismiss and its Undo, putting a dismissed send back, and the dismissed pop-out's listeners.
@@ -8492,7 +8508,7 @@ const sendTakeBack = createSendTakeBack({
   editable: (entry) => outboxDispatch.editable(/** @type {any} */ (entry)), waitingItsTurn: (entry) => outboxDispatch.waitingItsTurn(/** @type {any} */ (entry)),
   retryOf: (id) => outboxDispatch.retryOf(id),
   restoreHold: (entry, hold) => outboxDispatch.hold(/** @type {any} */ (entry), hold),
-  identity: () => tokenFingerprint(token()), online: () => navigator.onLine !== false,
+  identity: () => tokenFingerprint(token()), online: () => connectivity.online(),
   fromSaved: (saved) => outgoingFromSaved(saved), unsentText, underDraft, snippet: (text) => sendSnippet(text),
   selectedChannelId, composerKey: () => composerState().key,
   activeColumn: () => columnWork.active(), mainColumn: columns.main, sideColumn: columns.side,
@@ -10248,7 +10264,7 @@ const freezeWatch = createFreezeWatch({
   // WRITE scope, as the draft sync's gate reads the same facts (`#2066`; the offline
   // walks count a refused request against the page).
   canPost: () => serverFacts.configApplied() && serverFacts.tokenScope() === "write"
-    && !document.hidden && navigator.onLine !== false,
+    && !document.hidden && connectivity.online(),
 });
 freezeWatch.start();
 // The client debug mode's switch, read now that the watch it feeds runs (`#2276`).
@@ -10495,7 +10511,7 @@ const postFactoLabels = mountPostFactoLabels({
     preservingCollapse(el("scroll-area"), /** @type {any} */ (row), channelPane.head(), channelPane.foot(), redraw);
   },
   saveChannelScope: () => saveChannelScope(),
-  online: () => navigator.onLine !== false,
+  online: () => connectivity.online(),
   narrow: () => document.documentElement.clientWidth < 700,
   visibleViewport: () => {
     const view = window.visualViewport;

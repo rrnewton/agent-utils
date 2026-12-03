@@ -48,3 +48,38 @@ test("`#2007 vibe-talk-speech-short-links`: the internal link hosts client-confi
   facts.setInternalLinkHosts(undefined);
   assert.deepStrictEqual(facts.internalLinkHosts(), [], "an older server's silence is no hosts");
 });
+
+test("`#2730 vibe-talk-navigator-online-not-trusted`: observed connectivity starts online, follows only real outcomes, and clears at once", async () => {
+  const { createApi, createConnectivity } = SERVER_API;
+  const conn = createConnectivity();
+  assert.equal(conn.online(), true, "a fresh page distrusted the server before any outcome");
+  const seen = [];
+  conn.subscribe((online) => seen.push(online));
+  conn.noteOffline();
+  assert.equal(conn.online(), false);
+  conn.noteOnline();
+  assert.equal(conn.online(), true, "one success did not clear a real failure at once");
+  assert.deepEqual(seen, [false, true]);
+
+  // Through the real api: a network failure marks offline; any HTTP answer (even 500) is reachable.
+  const events = [];
+  let mode = "down";
+  const api = createApi({
+    http: { fetch: async () => {
+      if (mode === "down") throw new TypeError("Failed to fetch");
+      return { ok: mode === "ok", status: mode === "ok" ? 200 : 500, text: async () => JSON.stringify({ pong: true }) };
+    } },
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null },
+  }, {
+    token: () => "tok", readRefused: () => {}, asking: () => {}, answerer: () => "vibe-talk",
+    noteReachable: () => events.push("reachable"), noteUnreachable: () => events.push("unreachable"),
+  });
+  await assert.rejects(api.request("/api/v1/ping"), /Could not reach/);
+  mode = "http500";
+  await assert.rejects(api.request("/api/v1/ping"), /HTTP 500/);
+  mode = "ok";
+  assert.deepEqual(await api.request("/api/v1/ping"), { pong: true });
+  assert.deepEqual(events, ["unreachable", "reachable", "reachable"],
+    "an HTTP error marked the page offline, or a success did not mark it online");
+});

@@ -281,9 +281,9 @@ export function createSendTakeBack<Column = unknown>(deps: SendTakeBackDependenc
       const hold = (offer && offer.id === id ? offer.hold : null) as DismissalHold | null;
       if (hold && hold.identity === deps.identity()) {
         entry.retriesUsed = hold.retriesUsed;
-        // Waiting for the connection by what the browser says now: one that came back while the send
-        // was dismissed fired its `online` with nothing waiting, and will not fire it again.
-        deps.restoreHold(entry, { at: hold.at, offline: !deps.online(), unsent: hold.unsent });
+        // The hold keeps the nature it was armed with (`#2730`): its own timer fires it whatever
+        // the connection is then observed to be, so no `online` event is waited for.
+        deps.restoreHold(entry, { at: hold.at, offline: hold.offline, unsent: hold.unsent });
       }
     }
     // The outbox holds it again before the copy goes.

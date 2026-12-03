@@ -664,6 +664,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     let proof: RetryProof = "unknown";
     let fromPartial = false;
     let retryAfterMs = 0;
+    // Whether this attempt itself never reached the server (`#2730`): the hold's offline word
+    // follows the attempt, not whatever a later outcome ask observed.
+    let networkFailure = false;
     // When this attempt started: the next one's wait counts from here (`planOutgoingRetry`).
     const startedAt = now();
     // The post's answer when it was found without posting (`settleFromServer`), and whether such an
@@ -878,6 +881,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         failure.status === 408 || failure.status === 429 ||
         (failure.gatewayStatus || 0) >= 500 || failure.gatewayStatus === 408);
       retryAfterMs = failure.retryAfterMs || 0;
+      networkFailure = Boolean(failure.network);
       if (transient) {
         // `#2614 vibe-talk-send-auto-retry`. Why a repeat cannot post twice: the provider
         // honours the key; the device was offline, so the request never reached the server;
@@ -900,7 +904,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       entry.confirming = false;
       entry.resolveOnly = null;
       if (transient && !job.stopped) {
-        const armed = planOutgoingRetry(entry, startedAt, proof, retryAfterMs);
+        const armed = planOutgoingRetry(entry, startedAt, proof, retryAfterMs, networkFailure);
         if (armed) {
           entry.retryingSince = entry.retryingSince || startedAt;
           entry.outcomeUnknown = false;
@@ -1068,10 +1072,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     }
   }
 
-  function planOutgoingRetry(entry: DispatchEntry, startedAt: number, proof: RetryProof | boolean = "keyed", retryAfterMs = 0): boolean {
+  function planOutgoingRetry(entry: DispatchEntry, startedAt: number, proof: RetryProof | boolean = "keyed", retryAfterMs = 0, offline = !deps.online()): boolean {
     const at = nextRetryAt(entry, startedAt, now(), channelPostsOnce, proof, retryAfterMs);
     if (at === null) return false;
-    holdOutgoingMessage(entry, { at, offline: !deps.online(), unsent: false });
+    holdOutgoingMessage(entry, { at, offline, unsent: false });
     return true;
   }
 

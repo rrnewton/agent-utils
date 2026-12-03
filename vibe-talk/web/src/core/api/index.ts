@@ -7,3 +7,5 @@ export { SLOW_WORDS, isSlowFailure, providerWords, readableFailure } from "./fai
 export type { FailureFacts } from "./failures.ts";
 export { createServerFacts } from "./serverfacts.ts";
 export type { ServerFacts } from "./serverfacts.ts";
+export { createConnectivity } from "./connectivity.ts";
+export type { Connectivity } from "./connectivity.ts";

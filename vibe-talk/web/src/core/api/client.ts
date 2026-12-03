@@ -61,6 +61,10 @@ export interface ApiDependencies {
   asking(type: keyof Contract): void;
   /** Who did not answer, at the start of a sentence: the chat service the reader is looking at. */
   answerer(): string;
+  /** A request reached the server and got an answer of any kind (`#2730`). */
+  noteReachable?(): void;
+  /** A request never reached the server (`#2730`). */
+  noteUnreachable?(): void;
 }
 
 /** The server, as the page asks it. */
@@ -98,6 +102,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     try {
       response = await ports.http.fetch(path, init);
     } catch (cause) {
+      deps.noteUnreachable?.();
       const action = init.method === "GET" ? "loading data" : "saving your change";
       const error: ApiRequestError = new Error(
         `Could not reach vibe-talk while ${action}. Your current screen is still available; retry when the connection recovers.`
@@ -106,6 +111,8 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       error.network = true;
       throw error;
     }
+    // Any answer at all — even an HTTP error — is the server reachable (`#2730`).
+    deps.noteReachable?.();
     // `#2614 vibe-talk-send-auto-retry`. A Retry-After answer (seconds, or an HTTP date) rides
     // on the failure, so a rate-limited send waits as long as it was told to.
     let retryAfterMs = 0;

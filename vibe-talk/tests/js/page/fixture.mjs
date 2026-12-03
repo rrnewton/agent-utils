@@ -2754,6 +2754,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     pendingPinWrites: [],
     /** Make every pin request fail as a dropped connection does: the fetch itself rejects. */
     pinNetworkDown: false,
+    /** Drop every request, as a lost connection does (`#2730`). */
+    networkDown: false,
     /**
      * `#240 reading-bookmark`: the channel's bookmark as this fake server keeps it — a real little
      * store with the server's rule (a stale `if_revision` refused 409 with where it is, a repeat
@@ -3583,6 +3585,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     WebSocket: FakeWebSocket,
     fetch: async (path, options) => {
       page.requests.push(`${(options && options.method) || "GET"} ${path}`);
+      // `#2730`: the whole connection dropped — every request fails as a fetch does.
+      if (page.networkDown) throw new TypeError("Failed to fetch");
       if (/^\/api\/v1\/channels\/[^/]+\/(timeline|page|todo)(\?|$)/.test(String(path)) &&
           !((options && options.method) || "GET").match(/^(POST|PUT|DELETE)$/) &&
           !PAGE_READ_REASONS.includes(new URL(String(path), "http://fixture.test").searchParams.get("reason"))) {

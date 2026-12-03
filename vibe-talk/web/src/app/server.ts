@@ -20,6 +20,10 @@ export interface ServerAccessDependencies {
   noteAsked(): void;
   chatServiceOf(channel: unknown): string;
   selectedChannelId(): unknown;
+  /** A request reached the server (`#2730` observed connectivity). */
+  noteReachable?(): void;
+  /** A request never reached the server (`#2730` observed connectivity). */
+  noteUnreachable?(): void;
 }
 
 /** The browser's ports, the page's storages and settings, and its requests. */
@@ -148,6 +152,8 @@ export function createServerAccess(deps: ServerAccessDependencies): ServerAccess
           if (type === "TimelineResponse") deps.noteAsked();
         },
         answerer: () => sentenceStart(deps.chatServiceOf(deps.selectedChannelId())),
+        noteReachable: () => deps.noteReachable?.(),
+        noteUnreachable: () => deps.noteUnreachable?.(),
       });
     }
     return serverApi;

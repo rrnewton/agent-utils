@@ -183,14 +183,22 @@ test("a pin the server refuses is taken back and says why; offline, nothing is s
   assert.equal(page.el("status").textContent, "Offline — that message was not pinned. Try again once the connection is back.");
   page.pinNetworkDown = false;
 
-  // Known to be offline: nothing is sent, nothing is queued, and the reader is told.
-  const calls = page.pinCalls.length;
+  // `#2730`: the browser's offline word alone pins as usual — the server decides.
   await page.setOnline(false);
+  await tapPin(page, rows[1]);
+  assert.equal(pinChip(rows[1]).hidden, false, "the browser's offline word alone stopped a pin");
+  await tapPin(page, rows[1]);
+  assert.equal(pinChip(rows[1]).hidden, true);
+  await page.setOnline(true);
+  // Known to be offline by a real failure: the attempt never lands, nothing is queued, and the
+  // reader is told.
+  page.networkDown = true;
+  const calls = page.pinCalls.length;
   await tapPin(page, rows[1]);
   assert.equal(page.pinCalls.length, calls, "a pin was sent while offline");
   assert.equal(pinChip(rows[1]).hidden, true, "an offline pin was shown as made");
-  assert.equal(page.el("status").textContent, "Offline — nothing was pinned. Try again once the connection is back.");
-  await page.setOnline(true);
+  assert.equal(page.el("status").textContent, "Offline — that message was not pinned. Try again once the connection is back.");
+  page.networkDown = false;
   await page.settle();
   assert.equal(page.pinCalls.length, calls, "the offline pin was queued and sent later");
 });

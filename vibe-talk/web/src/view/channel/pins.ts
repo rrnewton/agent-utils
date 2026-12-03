@@ -195,10 +195,8 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
       if (deps.pins.channel() !== channel) deps.forget(channel);
       const pinning = !messages.some((message) => isPinnedId(message.id));
       const act = pinning ? "pinned" : "unpinned";
-      if (!deps.online()) {
-        deps.status(`Offline — nothing was ${act}. Try again once the connection is back.`);
-        return;
-      }
+      // `#2730`: no offline pre-gate — the write is attempted and its own failure (caught below)
+      // is what says Offline, so a stale observed-offline never stalls a pin the server would take.
       const before = new Map(messages.map((message) => [String(message.id), deps.pins.held(String(message.id))]));
       for (const message of messages) {
         const id = String(message.id);
