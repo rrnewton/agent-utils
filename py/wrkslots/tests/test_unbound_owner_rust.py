@@ -54,6 +54,23 @@ def _unbound_fixture(root: Path) -> None:
     path.write_text(json.dumps(document))
 
 
+def _audit_fixture(root: Path) -> None:
+    """The unbound fixture with every heartbeat inside a ten-day TTL.
+
+    An expired heartbeat on a dead owner makes the audit run its all-process census,
+    which reads every process through sudo (#2685: a test never reaches a wrkslots sudo
+    site). The owner-binding marks under test never depend on that census. A long TTL,
+    not a fresh heartbeat, so the run's length on a hot host never matters.
+    """
+
+    _unbound_fixture(root)
+    path = root / "worktrees" / "ACTIVE.node-a.json"
+    document = json.loads(path.read_text())
+    for row in document["slots"]:
+        row["heartbeat_ttl_seconds"] = 10 * 24 * 3600
+    path.write_text(json.dumps(document))
+
+
 def _python(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(AU_ROOT / "py")
@@ -161,7 +178,7 @@ def test_doctor_reports_the_same_unbound_owner_finding_in_both_editions(tmp_path
 
 def test_audit_rows_mark_the_unbound_agent_row_in_both_editions(tmp_path: Path) -> None:
     root = _root(tmp_path)
-    _unbound_fixture(root)
+    _audit_fixture(root)
     # The records name ../upstream-repo as their source repository; give the audit one.
     upstream = tmp_path / "upstream-repo"
     upstream.mkdir()
