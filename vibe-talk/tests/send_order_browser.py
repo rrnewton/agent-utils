@@ -78,7 +78,7 @@ COUNTDOWN_RECORDER_JS = """() => {
   window.__retryCountdowns = [];
   setInterval(() => {
     const row = document.querySelector('#outgoing-log li.outgoing-message');
-    const drawn = row ? /Retrying in (\\d+) s\\./.exec(row.innerText || '') : null;
+    const drawn = row ? /Retrying in (\\d+) s\\b/.exec(row.innerText || '') : null;
     const seconds = drawn ? Number(drawn[1]) : null;
     const seen = window.__retryCountdowns;
     if (seconds !== null && seen[seen.length - 1] !== seconds) seen.push(seconds);
@@ -97,6 +97,11 @@ class Bridge:
     arrivals: list[tuple[str, str, int]] = field(default_factory=list)
     fail_once: set[str] = field(default_factory=set)
     failing: set[str] = field(default_factory=set)
+    # Words whose retry (a nonce already seen) waits for `release` before it is answered, so a
+    # walk can read the waiting row while the retry is held (`#2614`).
+    gated: set[str] = field(default_factory=set)
+    seen_nonces: set[str] = field(default_factory=set)
+    release: threading.Event = field(default_factory=threading.Event)
     # Seconds the bridge works on a post, by first word, before it answers: a slow bridge.
     hold: dict[str, float] = field(default_factory=dict)
     # When each post reached the bridge, and when each one landed, by first word.
@@ -113,17 +118,26 @@ class Bridge:
             self.in_flight += 1
             self.most_in_flight = max(self.most_in_flight, self.in_flight)
             delay = self.hold.get(word, 0.0)
+        nonce = str(body.get("nonce") or "")
+        with self.lock:
+            held = bool(nonce) and nonce in self.seen_nonces and word in self.gated
+        if held:
+            # A gated retry: answered only when the walk releases it (a generous bound, so a
+            # broken walk fails on its own condition wait rather than hanging here).
+            self.release.wait(180)
         try:
             # Working on it, whether or not whoever asked is still waiting for the answer.
             if delay:
                 time.sleep(delay)
-            return self.commit(word, str(body.get("nonce") or ""), content)
+            return self.commit(word, nonce, content)
         finally:
             with self.lock:
                 self.in_flight -= 1
 
     def commit(self, word: str, nonce: str, content: str) -> tuple[int, Json]:
         with self.lock:
+            if nonce:
+                self.seen_nonces.add(nonce)
             if nonce and nonce in self.by_nonce:
                 # The same request again: the post it already made, never a second one.
                 self.arrivals.append((word, nonce, 200))
@@ -408,10 +422,16 @@ def main() -> int:
                 send(page, "A is the first thing I wrote")
                 until(page, "A did not fail and wait to go again",
                       lambda: [state for state, _ in rows(page)] == ["retrying"])
+                # Hold A's retry at the bridge, so the waiting row can be read while it waits
+                # (`#2614 vibe-talk-send-auto-retry`): the row leads with how long, then who
+                # did not answer. Released below, once B is queued behind it.
+                bridge.gated.add("A")
                 until(page, "A's row never said why it waits, or how long",
                       lambda: bool(drawn := rows(page))
-                      and "Google Chat could not answer: Google Chat message send failed." in drawn[0][1]
-                      and re.search(r"Retrying in \d+ s\.", drawn[0][1]) is not None)
+                      and re.search(r"Retrying in \d+ s · Google Chat didn't answer\.", drawn[0][1]) is not None,
+                      seconds=120)
+                check([word for word, _, _ in bridge.tried()] == ["A"],
+                      f"A's held retry reached the chat service early: {bridge.tried()}")
                 countdowns: object = page.evaluate("() => window.__retryCountdowns")
                 if args.benchmark:
                     check(isinstance(countdowns, list) and countdowns[:1] == [3],
@@ -431,7 +451,8 @@ def main() -> int:
                 check(controls == ["Edit", "Dismiss"],
                       f"B, waiting its turn, should be able to be taken back but not sent out of turn: {controls!r}")
                 shoot(page, "b-behind-a")
-                until(page, "A and B did not both land", lambda: bridge.landed() == ["A", "B"])
+                bridge.release.set()
+                until(page, "A and B did not both land", lambda: bridge.landed() == ["A", "B"], seconds=120)
                 tried = bridge.tried()
                 check([(word, status) for word, _, status in tried] == [("A", 502), ("A", 200), ("B", 200)],
                       f"the bridge was not asked for A, A again, then B: {tried}")
