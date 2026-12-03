@@ -432,6 +432,8 @@ if [ "$SCREENSHOTS" = 1 ]; then
     [ -x "$SHOTS_SCRIPT" ] || die "the screenshot harness is missing or not executable: $SHOTS_SCRIPT"
 
     SHOTS_PORT="${PORT_OVERRIDE:-${VIBE_TALK_SHOTS_PORT:-}}"
+    # Non-empty when the caller chose the port: such a port is never swapped for another (#2681).
+    SHOTS_PORT_ASKED="$SHOTS_PORT"
     # A run CLAIMS its four ports (P for the server, P+1 and P+2 for the mock, P+3 for the model stub) before it binds
     # them, and holds the claims until it ends (#1037 shots-port-collision). Proving a port free
     # and then releasing it until the server binds let two runs that start together -- two
@@ -463,15 +465,10 @@ if [ "$SCREENSHOTS" = 1 ]; then
 ports, so that runs starting together never pick the same ones, and it is not on PATH."
     mkdir -p "$SHOTS_LOCK_DIR" || die "--screenshots cannot create $SHOTS_LOCK_DIR, where runs
 claim their ports."
-    if [ -n "$SHOTS_PORT" ]; then
-        case "$SHOTS_PORT" in
-            ''|*[!0-9]*) die "--port must be a number, got: $SHOTS_PORT" ;;
-        esac
-        if ! shots_claim "$SHOTS_PORT"; then
-            die "another screenshot run holds port $SHOTS_PORT or one of the two above it (its claims
-are under $SHOTS_LOCK_DIR). Choose another port with --port, or leave it off to use free ones."
-        fi
-    else
+    # The default path's search for a free, unclaimed run of four ports. A function since #2681:
+    # run.sh runs it again when another process takes the server's port after the claim.
+    shots_pick_port() {
+        SHOTS_PORT=""
         shots_candidates="$(python3 - <<'PY'
 import socket
 
@@ -510,7 +507,18 @@ PY
             fi
             shots_release
         done
-        [ -n "$SHOTS_PORT" ] || die "--screenshots found no four consecutive free, unclaimed ports
+        [ -n "$SHOTS_PORT" ]
+    }
+    if [ -n "$SHOTS_PORT" ]; then
+        case "$SHOTS_PORT" in
+            ''|*[!0-9]*) die "--port must be a number, got: $SHOTS_PORT" ;;
+        esac
+        if ! shots_claim "$SHOTS_PORT"; then
+            die "another screenshot run holds port $SHOTS_PORT or one of the two above it (its claims
+are under $SHOTS_LOCK_DIR). Choose another port with --port, or leave it off to use free ones."
+        fi
+    else
+        shots_pick_port || die "--screenshots found no four consecutive free, unclaimed ports
 on 127.0.0.1 in 64 tries. Pass one with --port or VIBE_TALK_SHOTS_PORT."
     fi
     # Named, not merely "in use". 8080 serves the owner's live agent and 18081 is the unrelated
@@ -904,34 +912,68 @@ EOF
     fi
 
     step "Starting the throwaway server"
-    (
-        cd "$SHOTS_TMP" || exit 1
-        # One clock for every scene, the server's half (`#2283`): the store's stamps
-        # anchor to the same fixed instant the page's Date is anchored to in
-        # screenshots.py (2026-11-18T12:00:00Z) and advance in real time from there,
-        # so a summary or turn the walk saves is stamped in the seeded era and a
-        # before/after pair differs only where the page does.
-        VIBE_TALK_FAKE_NOW_MS=1795003200000 \
-        exec "$SHOTS_BIN" --config "$SHOTS_TMP/vibe-talk.toml" --fake-discord \
-            > "$SHOTS_TMP/server.log" 2>&1
-    ) &
-    SHOTS_PID=$!
+    # `#2681 vibe-talk-shots-server-port-claim-race`. A claim only keeps other screenshot runs off
+    # the server's port. Any other process may bind it between the claim (and its probe) and the
+    # server's own bind, and the server then exits with "Address already in use". When run.sh
+    # chose the port, it takes a fresh one the same way, points the config's bind line at it and
+    # starts the server again, at most SHOTS_BIND_TRIES times in all, and says so each time. A
+    # port the caller asked for is never swapped: that run fails as before, naming the port.
+    #
+    # The mock keeps the --bridge-base it was started with, which names the first port. Nothing
+    # dials it: the walk only ever puts the mock into no_tool_call and no_reply (_tell_the_mock in
+    # screenshots.py), and neither calls the bridge.
+    SHOTS_BIND_TRIES=3
+    shots_try=1
+    while :; do
+        (
+            cd "$SHOTS_TMP" || exit 1
+            # One clock for every scene, the server's half (`#2283`): the store's stamps
+            # anchor to the same fixed instant the page's Date is anchored to in
+            # screenshots.py (2026-11-18T12:00:00Z) and advance in real time from there,
+            # so a summary or turn the walk saves is stamped in the seeded era and a
+            # before/after pair differs only where the page does.
+            VIBE_TALK_FAKE_NOW_MS=1795003200000 \
+            exec "$SHOTS_BIN" --config "$SHOTS_TMP/vibe-talk.toml" --fake-discord \
+                > "$SHOTS_TMP/server.log" 2>&1
+        ) &
+        SHOTS_PID=$!
 
-    SHOTS_UP=0
-    for _ in $(seq 1 60); do
-        if ! kill -0 "$SHOTS_PID" 2>/dev/null; then break; fi
-        if curl -fsS -o /dev/null "http://127.0.0.1:$SHOTS_PORT/healthz" 2>/dev/null; then
-            SHOTS_UP=1
-            break
+        SHOTS_UP=0
+        for _ in $(seq 1 60); do
+            if ! kill -0 "$SHOTS_PID" 2>/dev/null; then break; fi
+            if curl -fsS -o /dev/null "http://127.0.0.1:$SHOTS_PORT/healthz" 2>/dev/null; then
+                SHOTS_UP=1
+                break
+            fi
+            sleep 0.5
+        done
+        [ "$SHOTS_UP" != 1 ] || break
+        if [ -z "$SHOTS_PORT_ASKED" ] && [ "$shots_try" -lt "$SHOTS_BIND_TRIES" ] && \
+            ! kill -0 "$SHOTS_PID" 2>/dev/null && \
+            grep -qF "binding 127.0.0.1:$SHOTS_PORT" "$SHOTS_TMP/server.log" && \
+            grep -q 'Address already in use' "$SHOTS_TMP/server.log"; then
+            wait "$SHOTS_PID" 2>/dev/null || true
+            shots_taken="$SHOTS_PORT"
+            mv "$SHOTS_TMP/server.log" "$SHOTS_TMP/server-try-$shots_try.log"
+            shots_release
+            shots_pick_port || die "the throwaway server's port $shots_taken was taken by another
+process after this run claimed it, and no four consecutive free, unclaimed ports were found
+to start it again on (#2681)."
+            sed -i "s/^bind = \"127\.0\.0\.1:$shots_taken\"\$/bind = \"127.0.0.1:$SHOTS_PORT\"/" \
+                "$SHOTS_TMP/vibe-talk.toml"
+            grep -qx "bind = \"127.0.0.1:$SHOTS_PORT\"" "$SHOTS_TMP/vibe-talk.toml" || \
+                die "could not point the throwaway config's bind line at port $SHOTS_PORT (#2681)."
+            shots_try=$((shots_try + 1))
+            note "port $shots_taken was taken by another process after this run claimed it, before"
+            note "the server bound it (#2681); starting the server again on 127.0.0.1:$SHOTS_PORT"
+            note "(try $shots_try of $SHOTS_BIND_TRIES)."
+            continue
         fi
-        sleep 0.5
-    done
-    if [ "$SHOTS_UP" != 1 ]; then
         echo "" >&2
         echo "--- throwaway server output ---" >&2
         cat "$SHOTS_TMP/server.log" >&2 || true
         die "the throwaway server never answered on 127.0.0.1:$SHOTS_PORT. Its output is above."
-    fi
+    done
     note "up on 127.0.0.1:$SHOTS_PORT (pid $SHOTS_PID)"
 
     # Through the environment, never the command line, for the same reason as the smoke test: a
