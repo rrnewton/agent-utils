@@ -3063,6 +3063,12 @@ struct RequestRecord {
     /// prompt (#1136 raw-message-bridge).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     raw_ignored: Option<String>,
+    /// Why this request is delivered as an ordinary prompt instead of typed verbatim after
+    /// its bound agent's binding ended (#2744): a moved raw or `/goal` request is never a
+    /// verbatim command to the coordinator. Printed as a note line in its prompt; its
+    /// presence suppresses both verbatim paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved_note: Option<String>,
     /// The short message number assigned at admission, cited as `:email:NNNN`
     /// (#658). Absent in records written before numbers were assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3192,6 +3198,7 @@ impl RequestRecord {
             target_token: None,
             raw_text: None,
             raw_ignored: None,
+            moved_note: None,
             message_number: None,
             key,
             message: source,
@@ -3247,6 +3254,13 @@ impl RequestRecord {
             if note.is_empty() || note.len() > 512 {
                 return Err(ChatRuntimeError::invalid(
                     "saved raw-ignored note is empty or oversized",
+                ));
+            }
+        }
+        if let Some(note) = &self.moved_note {
+            if note.is_empty() || note.len() > 512 {
+                return Err(ChatRuntimeError::invalid(
+                    "saved moved note is empty or oversized",
                 ));
             }
         }
@@ -11601,6 +11615,9 @@ impl BridgeState {
     /// for any other message, and for a headless coordinator, which has no composer to take a
     /// harness command. The sender was authorized at admission like any other.
     fn goal_command(&self, record: &RequestRecord) -> Option<String> {
+        if record.moved_note.is_some() {
+            return None;
+        }
         (!(self.command_only_replies || self.headless_target))
             .then(|| crate::goal_command::argument(&record.message.text))
             .flatten()
@@ -11729,6 +11746,9 @@ adding one to the last number in both lines for each later reply.",
         }
         if let Some(note) = &record.raw_ignored {
             footer.push(note.clone());
+        }
+        if let Some(note) = &record.moved_note {
+            footer.push(format!("Note: {note}"));
         }
         if command_only {
             let Some(command) = command else {
@@ -17218,12 +17238,24 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                             format!("moved from {old_name} to the coordinator: its binding ended")
                         }
                     };
+                    // A raw or `/goal` request moved to the coordinator is
+                    // wrapped as an ordinary request, never typed verbatim
+                    // as a command in the coordinator's composer (#2744).
+                    let wrap_note = if new_target.is_none()
+                        && (record.raw_text.is_some()
+                            || crate::goal_command::argument(&record.message.text).is_some())
+                    {
+                        Some(format!("was for {old_name}; binding ended/replaced"))
+                    } else {
+                        None
+                    };
                     self.retarget_waiting_request(
                         &record,
                         new_target,
                         new_token,
                         RequestPhase::Pending,
                         Some(&detail),
+                        wrap_note.as_deref(),
                     )?
                 }
                 Settled::Typed => {
@@ -17234,6 +17266,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                         keep_token,
                         RequestPhase::Delivered,
                         None,
+                        None,
                     )?
                 }
                 Settled::Uncertain(detail) => self.retarget_waiting_request(
@@ -17242,6 +17275,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     keep_token,
                     RequestPhase::DeliveryUncertain,
                     Some(detail),
+                    None,
                 )?,
             };
             if changed {
@@ -17265,6 +17299,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         target_token: Option<&str>,
         phase: RequestPhase,
         detail: Option<&str>,
+        wrap_note: Option<&str>,
     ) -> Result<bool> {
         let state_lock =
             agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
@@ -17288,6 +17323,10 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         }
         record.target_agent = target_agent.map(str::to_owned);
         record.target_token = target_token.map(str::to_owned);
+        if let Some(note) = wrap_note {
+            record.raw_text = None;
+            record.moved_note = Some(note.to_owned());
+        }
         self.set_delivery_phase_locked(record, phase, detail)?;
         Ok(true)
     }
@@ -23719,6 +23758,7 @@ pub(crate) mod tests {
         known: std::collections::BTreeSet<String>,
         queues: Mutex<BTreeMap<String, QueueMessageState>>,
         submitted_agents: Mutex<Vec<String>>,
+        submitted_prompts: Mutex<Vec<String>>,
         withdrawn_agents: Mutex<Vec<String>>,
         withdraw_works: bool,
         after_withdraw: Mutex<BTreeMap<String, QueueMessageState>>,
@@ -23764,6 +23804,10 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap()
                 .push(agent_name.to_owned());
+            self.submitted_prompts
+                .lock()
+                .unwrap()
+                .push(_prompt.to_owned());
             self.queues
                 .lock()
                 .unwrap()
@@ -27449,6 +27493,114 @@ pub(crate) mod tests {
         assert_eq!(record.target_agent.as_deref(), Some("renamed"));
         assert_eq!(record.phase, RequestPhase::Delivered);
         assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn moved_goal_request_is_wrapped_for_the_coordinator_never_typed_verbatim() {
+        // #2744 SHOULD 6: a `/goal` request bound for a dead agent must
+        // reach the coordinator as an ordinary wrapped request with the
+        // moved note, not as a verbatim `/goal` command in its composer.
+        let registry = bang_registry("bindfollow-wrap-goal-registry");
+        let root = temporary("bindfollow-wrap-goal");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!@worker /goal ship the fix", "users/owner"))
+            .unwrap();
+        let key = admission.new_request_keys[0].clone();
+        // The successor's lineage queue holds nothing for this request.
+        let delivery = {
+            let mut delivery = LineageDelivery {
+                withdraw_works: true,
+                ..LineageDelivery::default()
+            };
+            delivery.known.insert("coordinator".to_owned());
+            delivery.known.insert("successor".to_owned());
+            delivery
+        };
+        let outcome = state
+            .reconcile_thread_bindings(&successor_snapshot(), &delivery, true)
+            .unwrap();
+        assert_eq!(outcome.moved, vec![key.clone()]);
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(
+            record.moved_note.as_deref(),
+            Some("was for worker; binding ended/replaced")
+        );
+        assert_eq!(record.target_agent, None);
+        assert_eq!(
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap(),
+            CoordinatorDeliveryResult::Delivered
+        );
+        assert_eq!(
+            *delivery.submitted_agents.lock().unwrap(),
+            ["coordinator".to_owned()]
+        );
+        let prompts = delivery.submitted_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_ne!(prompts[0].trim(), "/goal ship the fix");
+        assert!(
+            prompts[0].contains("was for worker; binding ended/replaced"),
+            "{prompts:?}"
+        );
+        assert!(prompts[0].contains("/goal ship the fix"), "{prompts:?}");
+        drop(prompts);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn moved_raw_request_is_wrapped_for_the_coordinator_never_typed_verbatim() {
+        // Same wrapping for a raw request: its bare text must not be
+        // typed verbatim into the coordinator after its binding ends.
+        let registry = bang_registry("bindfollow-wrap-raw-registry");
+        let root = temporary("bindfollow-wrap-raw");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .unwrap();
+        let key = admission.new_request_keys[0].clone();
+        // Mark the admitted request raw, as an owner's raw mark leaves it.
+        let path = root.join("requests").join(format!("{key}.json"));
+        let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        document["raw_text"] = json!("verbatim words");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let delivery = {
+            let mut delivery = LineageDelivery {
+                withdraw_works: true,
+                ..LineageDelivery::default()
+            };
+            delivery.known.insert("coordinator".to_owned());
+            delivery.known.insert("successor".to_owned());
+            delivery
+        };
+        let outcome = state
+            .reconcile_thread_bindings(&successor_snapshot(), &delivery, true)
+            .unwrap();
+        assert_eq!(outcome.moved, vec![key.clone()]);
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.raw_text, None);
+        assert_eq!(
+            record.moved_note.as_deref(),
+            Some("was for worker; binding ended/replaced")
+        );
+        assert_eq!(
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap(),
+            CoordinatorDeliveryResult::Delivered
+        );
+        let prompts = delivery.submitted_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_ne!(prompts[0].trim(), "verbatim words");
+        assert!(
+            prompts[0].contains("was for worker; binding ended/replaced"),
+            "{prompts:?}"
+        );
+        drop(prompts);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
