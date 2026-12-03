@@ -19861,12 +19861,14 @@ def _undeclared_nested_linked_worktree(
     dead: list[Path] = dead_mounts if dead_mounts is not None else mounts
 
     def note_unstatable(path: Path, exc: OSError) -> None:
-        # A failure the dead-mount classifier recognises (ENOTCONN,
-        # EIO) is a dead FUSE entry wherever it sits; anything else is
-        # an uninspectable tree the caller refuses by name.
-        point = _is_dead_mount_failure(path, exc)
-        if point is not None:
-            dead.append(point)
+        # An errno the dead-mount class owns (ENOTCONN, EIO) is a dead
+        # FUSE entry wherever it sits; anything else (EACCES, say) is
+        # an uninspectable tree the caller refuses by name. (Classified
+        # by errno alone here: _is_dead_mount_failure additionally
+        # requires a mountinfo entry, which a just-died daemon may no
+        # longer have.)
+        if exc.errno in _DEAD_MOUNT_ERRNOS:
+            dead.append(path.absolute())
         else:
             mounts.append(path.absolute())
 
