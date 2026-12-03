@@ -260,16 +260,30 @@ def _held_stat(read: Callable[[], str]) -> _Stat | None:
         raise
 
 
+# _owner_stat's reason when the owner's stat came back released twice while its pidfd said it
+# lived: a transient failure of this measurement, not a dead owner. The Rust edition's
+# OWNER_RELEASED_ALIVE.
+_OWNER_RELEASED_ALIVE = "owner stat released while the owner lived"
+
+
 def _owner_stat(read: Callable[[], str], exited: Callable[[], bool]) -> _Stat:
     """The owner's stat for ProcessGroupCpu._authenticate, read with `read`, its pidfd polled with
-    `exited`. A record in the released form (_RELEASED) means the owner is dead. The Rust
-    edition's `owner_stat`."""
-    try:
-        return _stat(read())
-    except Unavailable as exc:
-        if _released(exc):
-            raise Unavailable("owner dead") from exc
-        raise
+    `exited`. A record in the released form (_RELEASED) means a dead owner only once its pidfd
+    says it has exited. A living owner prints that form in one race (#1595): when a thread other
+    than the leader execs, de_thread (fs/exec.c) gives it the leader's pid (exchange_tids) and
+    then releases the old leader, so a read that found the old leader just before cannot lock its
+    signal handlers. The pid names the new leader before the old one is released, so reading
+    again gets a whole record; a second released form from an owner that still lives is
+    _OWNER_RELEASED_ALIVE. The Rust edition's `owner_stat`."""
+    for _ in range(2):
+        try:
+            return _stat(read())
+        except Unavailable as exc:
+            if not _released(exc):
+                raise
+            if exited():
+                raise Unavailable("owner dead") from exc
+    raise Unavailable(_OWNER_RELEASED_ALIVE)
 
 
 def _allow_fds(required: int) -> None:

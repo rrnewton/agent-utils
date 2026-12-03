@@ -803,19 +803,32 @@ impl Owner {
         Ok(())
     }
 }
+/// [`owner_stat`]'s reason when the owner's stat came back released twice while its pidfd
+/// said it lived: a transient failure of this measurement, not a dead owner.
+const OWNER_RELEASED_ALIVE: &str = "owner stat released while the owner lived";
 /// The owner's stat for [`Owner::authenticate`], read with `read`, its pidfd polled with
-/// `exited`. A record in the released form ([`RELEASED`]) means the owner is dead.
+/// `exited`. A record in the released form ([`RELEASED`]) means a dead owner only once its
+/// pidfd says it has exited. A living owner prints that form in one race (`#1595`): when a
+/// thread other than the leader execs, `de_thread` (fs/exec.c) gives it the leader's pid
+/// (`exchange_tids`) and then releases the old leader, so a read that found the old leader
+/// just before cannot lock its signal handlers. The pid names the new leader before the old
+/// one is released, so reading again gets a whole record; a second released form from an
+/// owner that still lives is [`OWNER_RELEASED_ALIVE`].
 fn owner_stat(
     mut read: impl FnMut() -> Result<String, Unavailable>,
-    _exited: impl FnMut() -> Result<bool, Unavailable>,
+    mut exited: impl FnMut() -> Result<bool, Unavailable>,
 ) -> Result<Stat, Unavailable> {
-    stat(&read()?).map_err(|error| {
-        if released(&error) {
-            unavailable("owner dead")
-        } else {
-            error
+    for _ in 0..2 {
+        match stat(&read()?) {
+            Err(error) if released(&error) => {
+                if exited()? {
+                    return Err(unavailable("owner dead"));
+                }
+            }
+            whole_or_failure => return whole_or_failure,
         }
-    })
+    }
+    Err(unavailable(OWNER_RELEASED_ALIVE))
 }
 struct Snapshot {
     /// The scanning thread's CPU time for the whole snapshot.
