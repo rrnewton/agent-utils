@@ -50408,10 +50408,12 @@ def test_recover_absent_agent_row_rechecks_branch_before_archive(
         commit: str,
         rescue_ref: str,
         authority: wrkslots._RemoteAuthority,
+        salvage_push_remotes: tuple[str, ...] = (),
     ) -> None:
         nonlocal advanced
         original_push(
-            self, checkout_path, remote_name, commit, rescue_ref, authority
+            self, checkout_path, remote_name, commit, rescue_ref, authority,
+            salvage_push_remotes=salvage_push_remotes,
         )
         if not advanced:
             git(repository, "update-ref", branch_ref, ahead, checkout_record.head)
@@ -50826,8 +50828,12 @@ def test_recover_absent_agent_row_refuses_reappeared_storage_before_git_remove(
         commit: str,
         rescue_ref: str,
         authority: wrkslots._RemoteAuthority,
+        salvage_push_remotes: tuple[str, ...] = (),
     ) -> None:
-        original_push(self, source, remote_name, commit, rescue_ref, authority)
+        original_push(
+            self, source, remote_name, commit, rescue_ref, authority,
+            salvage_push_remotes=salvage_push_remotes,
+        )
         checkout_path.mkdir(parents=True)
         sentinel.write_text("must survive\n", encoding="utf-8")
 
@@ -51362,7 +51368,15 @@ def test_recover_absent_agent_row_remote_failure_changes_no_registry_state(
     config = wrkslots._load_config(str(project), "testhost")
     before = wrkslots._record_to_obj(wrkslots._load_active(config).slots[0])
 
-    def refuse_push(*_args: object, **_kwargs: object) -> None:
+    def refuse_push(
+        _self: wrkslots._GitVcs,
+        _checkout: Path,
+        _remote_name: str,
+        _commit: str,
+        _rescue_ref: str,
+        _authority: wrkslots._RemoteAuthority,
+        salvage_push_remotes: tuple[str, ...] = (),
+    ) -> None:
         raise wrkslots.Refusal("remote unavailable")
 
     monkeypatch.setattr(wrkslots._GitVcs, "push_salvage", refuse_push)
