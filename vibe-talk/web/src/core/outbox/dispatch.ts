@@ -516,14 +516,20 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   function handOffQueued(): void {
     if (!deps.batch || batchInFlight || batchUnsupported) return;
     // Marked at once, in this turn: the row is sending from the tap, not from the
-    // coalesced request a turn later.
+    // coalesced request a turn later. An entry waiting behind another (`#277`) is not
+    // marked: its row still says what it waits for, and the server could not order it
+    // against a reply whose destination is not yet known. One whose blocker is itself
+    // marked in this same pass goes with it, in the order written.
     let marked = false;
+    const handing = new Set<string>();
     for (const entry of outbox.values()) {
-      if (entry.state === "sending" && entry.phase === "queued" && !needsPlacing(entry) &&
-          IDEMPOTENCY_KEY.test(entry.id) && entry.remaining) {
-        entry.phase = "handing";
-        marked = true;
-      }
+      if (entry.state !== "sending" || entry.phase !== "queued" || needsPlacing(entry) ||
+          !IDEMPOTENCY_KEY.test(entry.id) || !entry.remaining) continue;
+      const blocker = outgoingBlocker(entry);
+      if (blocker && !handing.has(blocker.id)) continue;
+      entry.phase = "handing";
+      handing.add(entry.id);
+      marked = true;
     }
     if (!marked) return;
     persistOutgoingMessages();

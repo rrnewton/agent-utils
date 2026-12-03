@@ -1028,6 +1028,47 @@ test("`#2644 vibe-talk-send-backlog-server-drain`: the whole backlog goes in one
   assert.deepStrictEqual(fallbackCalls, ["A"], "an older server did not get the one-at-a-time send");
 });
 
+test("`#2644`: a lane-blocked entry stays waiting behind an unplaced reply; it is never marked Sending", async () => {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const flush = async () => { for (let i = 0; i < 30; i += 1) await Promise.resolve(); };
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const batches = [];
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (_path, options) => ({ parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] }),
+    batch: async (posts) => {
+      batches.push(posts.map((post) => post.text));
+      return { accepted: posts.map((post) => post.idempotency_key) };
+    },
+    token: () => "tok", identity: () => "me", online: () => true,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => null,
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  // A reply whose thread is still to be found out, then a note written after it.
+  void dispatch.queue({ channel: "c", threadId: null, replyTo: "m1", text: "an answer", marksRead: null, placement: "unknown" });
+  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "a note after it", marksRead: null });
+  await flush();
+  const behind = [...store.values()].find((entry) => entry.text === "a note after it");
+  assert.equal(behind.phase, "queued", "a lane-blocked entry was marked Sending (handing) behind an unplaced reply");
+  assert.deepStrictEqual(batches, [], "a lane-blocked entry was handed over behind an unplaced reply");
+});
+
 test("`#2644`: a handed-over row the server forgets stays the page's own, as may-have-posted, and is never re-posted on its own", async () => {
   const { createOutboxDispatch, createOutboxStore, outgoingFromSaved } = OUTBOX;
   const flush = async () => { for (let i = 0; i < 30; i += 1) await Promise.resolve(); };
