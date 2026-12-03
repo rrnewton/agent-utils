@@ -941,7 +941,10 @@ EOF
         SHOTS_UP=0
         for _ in $(seq 1 60); do
             if ! kill -0 "$SHOTS_PID" 2>/dev/null; then break; fi
-            if curl -fsS -o /dev/null "http://127.0.0.1:$SHOTS_PORT/healthz" 2>/dev/null; then
+            # --max-time: a process that took the port and accepts but never answers would
+            # otherwise hold this probe for good (#2681). Each probe is retried; the loop's own
+            # bound is unchanged.
+            if curl -fsS --max-time 10 -o /dev/null "http://127.0.0.1:$SHOTS_PORT/healthz" 2>/dev/null; then
                 SHOTS_UP=1
                 break
             fi
