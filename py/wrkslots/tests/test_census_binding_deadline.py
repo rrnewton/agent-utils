@@ -88,10 +88,15 @@ class _StartGatedClock:
     sub-second wall deadline alone expired before the child started (2026-11-09, load
     90-170). After ``cap`` real seconds it runs regardless, so a binding that never starts
     fails the test instead of hanging it. A forked child inherits the clock with the patch.
+
+    The census worker also adds a live child's own CPU to the budget (#2219). While the
+    clock stands still that reading is 0.0 as well, so no real CPU, however a hot host
+    inflates it, spends an allowance before the delayed open has started (#2752).
     """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, log: Path, *, cap: float = 60) -> None:
         self._real = time.monotonic
+        self._real_live_cpu = cli._live_pid_cpu_seconds
         self._log = log
         self._cap = cap
         self._armed = self._real()
@@ -100,6 +105,7 @@ class _StartGatedClock:
         # The census budget reads CPU/wall through these seams (#2219).
         monkeypatch.setattr(cli, "_process_cpu_seconds", self.monotonic)
         monkeypatch.setattr(cli, "_wall_now", self.monotonic)
+        monkeypatch.setattr(cli, "_live_pid_cpu_seconds", self.live_cpu)
 
     def arm(self, lines: int) -> None:
         """Stand still again until the log holds ``lines`` entries."""
@@ -112,11 +118,15 @@ class _StartGatedClock:
         except FileNotFoundError:
             return False
 
+    def _running_at(self, now: float) -> bool:
+        return now - self._armed >= self._cap or self.started()
+
     def monotonic(self) -> float:
         now = self._real()
-        if now - self._armed >= self._cap or self.started():
-            return now
-        return self._armed
+        return now if self._running_at(now) else self._armed
+
+    def live_cpu(self, pid: int) -> float | None:
+        return self._real_live_cpu(pid) if self._running_at(self._real()) else 0.0
 
 
 def _seconds_since_open_started(log: Path, index: int = 0) -> float:
@@ -227,6 +237,10 @@ def test_twelve_real_roots_stop_binding_at_the_default_five_second_deadline(
     monkeypatch.setattr(cli, "_audit_cache_root_identity", observed_identity)
     monkeypatch.setattr(cli, "_process_cpu_seconds", lambda: now)
     monkeypatch.setattr(cli, "_wall_now", lambda: 0.0)
+    # No CPU elapses in this fake time either: a binding child's real CPU,
+    # however a hot host inflates it, must not trip the allowance before that
+    # child has logged its open (#2752).
+    monkeypatch.setattr(cli, "_live_pid_cpu_seconds", lambda _pid: 0.0)
 
     # The default is asserted above; a short explicit allowance proves the
     # same shared-deadline and no-late-start behavior without waiting five
