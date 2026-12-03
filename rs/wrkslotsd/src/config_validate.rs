@@ -669,13 +669,85 @@ pub(crate) fn is_public_remote_url(url: &str) -> bool {
     host.is_some_and(|h| h.trim_end_matches('.') == "github.com")
 }
 
+/// One canonical spelling of a repository destination (#2728), mirroring
+/// `_normalize_repository_url` in the Python edition: transport spellings
+/// of one repository normalize together, ssh.github.com is github.com,
+/// and a single-label (SSH-config alias) host keeps its literal text.
+pub(crate) fn normalize_repository_url(url: &str) -> String {
+    let text = url.trim();
+    if text
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        return format!("file:{}", &text[7..]);
+    }
+    if let Some(pos) = text.find("://") {
+        let rest = &text[pos + 3..];
+        let (authority, path) = match rest.split_once('/') {
+            Some((a, p)) => (a, p),
+            None => (rest, ""),
+        };
+        let hostport = authority.rsplit('@').next().unwrap_or_default();
+        let (host_raw, port) = match hostport.split_once(':') {
+            Some((h, p)) => (h, p),
+            None => (hostport, ""),
+        };
+        let mut host = host_raw.to_ascii_lowercase();
+        if !host.contains('.') && host != "localhost" {
+            return format!("alias:{text}");
+        }
+        let mut port = port;
+        if host == "ssh.github.com" {
+            host = "github.com".to_owned();
+            port = "";
+        }
+        if port == "22" || port == "443" {
+            port = "";
+        }
+        let mut path = path.trim_end_matches('/');
+        if let Some(stripped) = path.strip_suffix(".git") {
+            path = stripped;
+        }
+        if port.is_empty() {
+            format!("repo://{host}/{path}")
+        } else {
+            format!("repo://{host}:{port}/{path}")
+        }
+    } else if let Some((before, path)) = text.split_once(':') {
+        if before.contains('/') && !before.contains('@') {
+            return format!("local:{text}");
+        }
+        let host_raw = before.rsplit('@').next().unwrap_or_default();
+        if !host_raw.contains('.') && !host_raw.eq_ignore_ascii_case("localhost") {
+            return format!("alias:{text}");
+        }
+        let mut host = host_raw.to_ascii_lowercase();
+        if host == "ssh.github.com" {
+            host = "github.com".to_owned();
+        }
+        let mut path = path.trim_end_matches('/');
+        if let Some(stripped) = path.strip_suffix(".git") {
+            path = stripped;
+        }
+        format!("repo://{host}/{path}")
+    } else {
+        format!("local:{text}")
+    }
+}
+
 fn validate_salvage_remote(value: &str) -> Result<String> {
     if value.is_empty() || value.trim() != value || value.contains('\0') {
         return Err("salvage push remotes must be non-empty remote URLs".to_owned());
     }
-    // A public listing stays loadable (the Python edition decides pushes,
-    // and this edition never pushes salvage); `is_public_remote_url` is
-    // the shared classifier every publish path refuses on (#2728).
+    // A listing stays loadable; the publish paths decide (#2728). Warn on
+    // the shapes an operator most often misreads: a public host, which may
+    // be pushed to only as this exact listed destination, and an alias,
+    // whose real target only their SSH configuration knows.
+    if is_public_remote_url(value) || normalize_repository_url(value).starts_with("alias:") {
+        eprintln!(
+            "WARNING: salvage push remote {value:?} is not a local path or file URL; salvage may push to it only as the exact listed destination (#2728)"
+        );
+    }
     Ok(value.to_owned())
 }
 
@@ -2063,7 +2135,7 @@ mod tests {
     }
 
     #[test]
-    fn public_remote_urls_are_refused_for_salvage() {
+    fn public_remote_urls_are_classified_for_salvage() {
         for url in [
             "https://github.com/owner/repo",
             "https://github.com/owner/repo.git/",
@@ -2072,12 +2144,18 @@ mod tests {
             "ssh://git@github.com/owner/repo",
             "ssh://git@github.com:22/owner/repo.git",
             "HTTPS://GitHub.COM/owner/repo",
+            "git+ssh://git@github.com/owner/repo",
+            "ssh+git://git@github.com/owner/repo",
+            "ssh://git@ssh.github.com:443/owner/repo",
+            "https://www.github.com/owner/repo",
+            "https://a@b@github.com/owner/repo",
         ] {
             assert!(is_public_remote_url(url), "{url}");
             assert!(validate_salvage_remote(url).is_ok(), "{url}");
         }
         for url in [
             "https://example.invalid/owner/repo",
+            "https://github.com.example.invalid/owner/repo",
             "/private/mirror/repo.git",
             "file:///private/mirror/repo.git",
             "git@example.invalid:owner/repo",
@@ -2085,6 +2163,29 @@ mod tests {
             assert!(!is_public_remote_url(url), "{url}");
             assert!(validate_salvage_remote(url).is_ok(), "{url}");
         }
+        // One repository, every transport spelling, one normalized form.
+        for url in [
+            "https://github.com/Owner/Repo",
+            "https://github.com/Owner/Repo.git/",
+            "git@github.com:Owner/Repo.git",
+            "ssh://git@ssh.github.com:443/Owner/Repo",
+            "git+ssh://git@github.com/Owner/Repo",
+            "https://a@b@github.com/Owner/Repo",
+        ] {
+            assert_eq!(
+                normalize_repository_url(url),
+                "repo://github.com/Owner/Repo",
+                "{url}"
+            );
+        }
+        assert_eq!(
+            normalize_repository_url("gh:owner/repo"),
+            "alias:gh:owner/repo"
+        );
+        assert_eq!(
+            normalize_repository_url("/private/mirror/repo.git"),
+            "local:/private/mirror/repo.git"
+        );
     }
 
     #[test]

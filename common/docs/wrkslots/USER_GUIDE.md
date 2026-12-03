@@ -2159,10 +2159,11 @@ ordinary index or branch. It includes tracked and ordinary untracked files excep
 paths and handoff files (any basename starting `HANDOFF`, which removal preserves separately). The
 commit message names the slot, checkout, and source head, not the registry task. When the remote's
 URL is listed in the `salvage_push_remotes` configuration key, reclaim pushes the commit to
-`refs/salvage/<machine>/<slot>/...`, reads that exact ref back, and records the result. A public
-remote (github.com) is never a salvage destination (#2728), even when listed, and a remote
-that resolves to one — through its push URL or an insteadOf rewrite, or that cannot be resolved
-at all — is not pushed to; the work is kept in the verified local bundle instead. Absent or
+`refs/salvage/<machine>/<slot>/...`, reads that exact ref back, and records the result. Salvage may push only to a destination listed by exact normalized repository URL in
+`salvage_push_remotes` (#2728, fail closed): a remote that resolves elsewhere — through its
+push URL or an insteadOf rewrite — or that cannot be resolved at all is not pushed to. The
+work is kept in the verified local bundle instead, and where no bundle can be written and
+verified, removal refuses and preserves the checkout. Absent or
 empty, that key allows no remote: the work is kept in a verified local bundle as described below,
 beneath the explicit `--salvage-archive-root` or, by default, beneath the control directory's
 `wrkslots-salvage/`. If the bundle cannot be written and verified, removal refuses. Wrkslots never

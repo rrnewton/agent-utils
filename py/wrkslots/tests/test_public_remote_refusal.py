@@ -1,20 +1,35 @@
-"""Public remotes are never salvage destinations (#2728).
+"""Salvage publishes only to listed, exactly normalized destinations (#2728).
 
 Fixtures only: local repositories and a fake HOME holding the operator
 Git configuration, so insteadOf and push URL resolution are exercised
-without any network and without touching the real home.
+without any network and without touching the real home. Every test in
+this file runs with HOME and GIT_CONFIG_GLOBAL pinned to that fake
+home: the real global configuration rewrites GitHub URLs and must
+never leak into a resolution here.
 """
 
 from __future__ import annotations
 
-import hashlib
 import argparse
+import hashlib
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from wrkslots import cli
+
+
+@pytest.fixture(autouse=True)
+def _fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    (home / ".gitconfig").write_text("", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+    return home
 
 
 def _git(path: Path, *args: str) -> str:
@@ -42,6 +57,21 @@ def _authority(url: str) -> cli._RemoteAuthority:
     )
 
 
+def _config(tmp_path: Path, salvage_push_remotes: tuple[str, ...]) -> cli.Config:
+    return cli.Config(
+        root=tmp_path,
+        config_path=tmp_path / ".wrkslots.yml",
+        worktrees=tmp_path / "worktrees",
+        control=tmp_path / "control",
+        machine="testhost",
+        default_remote="origin",
+        default_landed_ref="refs/heads/main",
+        heartbeat_ttl_seconds=3600,
+        liveness_command=tmp_path / "liveness",
+        salvage_push_remotes=salvage_push_remotes,
+    )
+
+
 @pytest.mark.parametrize("url", [
     "https://github.com/owner/repo",
     "https://github.com/owner/repo.git",
@@ -52,20 +82,17 @@ def _authority(url: str) -> cli._RemoteAuthority:
     "ssh://git@github.com/owner/repo",
     "ssh://git@github.com:22/owner/repo.git",
     "git://github.com/owner/repo",
+    "git+ssh://git@github.com/owner/repo",
+    "ssh+git://git@github.com/owner/repo",
+    "ssh://git@ssh.github.com:443/owner/repo",
+    "https://www.github.com/owner/repo",
+    "https://a@b@github.com/owner/repo",
     "HTTPS://GitHub.COM/Owner/Repo",
 ])
 def test_public_remote_url_spellings(url: str) -> None:
     assert cli._is_public_remote_url(url)
-    # A listing stays loadable; every publish path refuses it instead.
+    # A listing stays loadable; the publish paths decide instead.
     assert cli._validate_salvage_push_remote(url) == url
-
-
-def test_init_refuses_a_new_public_listing(tmp_path: Path) -> None:
-    args = argparse.Namespace(
-        salvage_push_remote=["https://github.com/owner/repo"]
-    )
-    with pytest.raises(cli.Refusal, match="public remote"):
-        cli._init_salvage_push_remotes(args, tmp_path / "missing.yml")
 
 
 @pytest.mark.parametrize("url", [
@@ -81,48 +108,39 @@ def test_private_remote_urls_are_not_public(url: str) -> None:
     assert cli._validate_salvage_push_remote(url) == url
 
 
-def test_salvage_push_refuses_a_public_authority(tmp_path: Path) -> None:
-    repo, _remote = _repo(tmp_path)
-    head = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "remote", "set-url", "origin", "https://github.com/owner/repo")
-    with pytest.raises(cli.Refusal, match="public remote"):
-        cli._GitVcs().push_salvage(
-            repo, "origin", head, "refs/salvage/testhost/slot-a/work",
-            _authority("https://github.com/owner/repo"),
-        )
+def test_destination_allowed_only_by_exact_normalized_listing() -> None:
+    listed = ["https://github.com/Owner/Repo"]
+    # Every transport spelling of the one listed repository is allowed.
+    for url in [
+        "https://github.com/Owner/Repo.git/",
+        "git@github.com:Owner/Repo.git",
+        "ssh://git@ssh.github.com:443/Owner/Repo",
+        "git+ssh://git@github.com/Owner/Repo",
+        "https://a@b@github.com/Owner/Repo",
+    ]:
+        assert cli._salvage_destination_allowed(url, listed), url
+    # A host-wide entry allows nothing else on that host.
+    for url in [
+        "https://github.com/Owner/Other",
+        "https://github.com/Other/Repo",
+        "https://example.invalid/Owner/Repo",
+    ]:
+        assert not cli._salvage_destination_allowed(url, listed), url
+    # An SSH-config alias is allowed only when listed literally.
+    assert cli._salvage_destination_allowed("gh:owner/repo", ["gh:owner/repo"])
+    assert not cli._salvage_destination_allowed("gh:owner/repo", listed)
+    assert not cli._salvage_destination_allowed("gh:owner/repo", [])
 
 
-def test_salvage_push_refuses_a_public_push_url(tmp_path: Path) -> None:
-    repo, remote = _repo(tmp_path)
-    head = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "config", "remote.origin.pushurl", "https://github.com/owner/repo")
-    with pytest.raises(cli.Refusal, match="public remote"):
-        cli._GitVcs().push_salvage(
-            repo, "origin", head, "refs/salvage/testhost/slot-a/work",
-            _authority(str(remote)),
-        )
-
-
-def test_salvage_push_refuses_an_insteadof_rewrite_to_public(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo, _remote = _repo(tmp_path)
-    head = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "remote", "set-url", "origin", "mirror:repo")
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
-    (fake_home / ".gitconfig").write_text(
-        '[url "https://github.com/owner/repo"]\n\tinsteadOf = mirror:\n',
-        encoding="utf-8",
+def test_salvage_push_allowed_uses_the_listing(tmp_path: Path) -> None:
+    authority = _authority("git@github.com:Owner/Repo.git")
+    assert cli._salvage_push_allowed(
+        _config(tmp_path, ("https://github.com/Owner/Repo",)), authority
     )
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(fake_home / ".gitconfig"))
-    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
-    with pytest.raises(cli.Refusal, match="public remote"):
-        cli._GitVcs().push_salvage(
-            repo, "origin", head, "refs/salvage/testhost/slot-a/work",
-            _authority("mirror:repo"),
-        )
+    assert not cli._salvage_push_allowed(
+        _config(tmp_path, ("https://github.com/Owner/Other",)), authority
+    )
+    assert not cli._salvage_push_allowed(_config(tmp_path, ()), authority)
 
 
 def test_salvage_push_refuses_an_unresolvable_remote(tmp_path: Path) -> None:
@@ -135,40 +153,54 @@ def test_salvage_push_refuses_an_unresolvable_remote(tmp_path: Path) -> None:
         )
 
 
-def test_push_salvage_ref_refuses_a_public_url(tmp_path: Path) -> None:
+def test_push_salvage_ref_refuses_an_alias_url(tmp_path: Path) -> None:
     repo, _remote = _repo(tmp_path)
     head = _git(repo, "rev-parse", "HEAD")
-    with pytest.raises(cli.Refusal, match="public remote"):
+    with pytest.raises(cli.Refusal, match="alias"):
         cli._GitVcs()._push_salvage_ref(
-            repo, {}, "git@github.com:owner/repo", head,
+            repo, {}, "gh:owner/repo", head,
             "refs/salvage/testhost/slot-a/work",
         )
 
 
-def test_ownerless_clone_push_refuses_a_public_url(tmp_path: Path) -> None:
+def test_ownerless_clone_push_refuses_an_alias_url(tmp_path: Path) -> None:
     stub = cli._CloneRepository(
         key="repo", git_dir=tmp_path, checkouts=(), configured_remotes=(), tips=()
     )
-    with pytest.raises(cli.Refusal, match="public remote"):
+    with pytest.raises(cli.Refusal, match="alias"):
         cli._ownerless_clone_push(
-            cli._GitVcs(), stub, "https://github.com/owner/repo",
+            cli._GitVcs(), stub, "gh:owner/repo",
             [("a" * 40, "refs/rescue/slot-a-20261114")],
         )
 
 
-def test_ttl_rescue_bundles_instead_of_pushing_to_a_rewritten_public_remote(
+def _write_global(text: str) -> None:
+    home = Path(os.environ["HOME"])
+    (home / ".gitconfig").write_text(text, encoding="utf-8")
+
+
+def test_ttl_refuses_an_insteadof_rewrite_to_an_unlisted_public_remote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _remote = _repo(tmp_path)
+    _git(repo, "remote", "set-url", "origin", "mirror:repo")
+    _write_global(
+        '[url "https://github.com/owner/repo"]\n\tinsteadOf = mirror:\n',
+    )
+    vcs = cli._GitVcs()
+    assert not cli._ttl_push_allowed(vcs, repo, "origin", ())
+    assert cli._ttl_push_allowed(
+        vcs, repo, "origin", ("https://github.com/owner/reporepo",)
+    )
+
+
+def test_ttl_bundles_instead_of_pushing_to_a_rewritten_public_remote(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, remote = _repo(tmp_path)
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
-    (fake_home / ".gitconfig").write_text(
+    _write_global(
         f'[url "https://github.com/owner/repo"]\n\tinsteadOf = {remote}\n',
-        encoding="utf-8",
     )
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(fake_home / ".gitconfig"))
-    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
     (repo / "work.txt").write_text("stranded\n", encoding="utf-8")
 
     receipt = cli._execute_ttl_rescue(
@@ -184,3 +216,27 @@ def test_ttl_rescue_bundles_instead_of_pushing_to_a_rewritten_public_remote(
         check=True, capture_output=True, text=True,
     ).stdout.strip()
     assert listed == ""
+
+
+def test_ttl_checks_each_worktree_before_its_push(tmp_path: Path) -> None:
+    repo, remote = _repo(tmp_path)
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "-q", "-b", "feat/linked", str(linked))
+    _git(linked, "config", "--worktree", "remote.origin.pushurl",
+         "https://github.com/owner/repo")
+    (repo / "work.txt").write_text("main work\n", encoding="utf-8")
+
+    receipt = cli._execute_ttl_rescue(
+        repo, slot="slot-a", date_str="20261114", remote="origin",
+        bundle_path=tmp_path / "bundles" / "slot-a.bundle",
+    )
+
+    by_branch = {entry["branch"]: entry for entry in receipt["rescued"]}
+    assert by_branch["feat/linked"]["pushed"] is False
+    refs = subprocess.run(
+        ["git", f"--git-dir={remote}", "for-each-ref", "--format=%(refname)", "refs/rescue"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert "feat/linked" not in refs
+    assert receipt["bundle"] is not None

@@ -812,8 +812,8 @@ CONFIG_KEY_DOCS: dict[str, str] = {
     "salvage_push_remotes": (
         "Remote URLs that removal may push salvage commits to. Absent or empty allows none: "
         "uncommitted work on any other remote is kept in a verified local bundle instead. "
-        "A public remote (github.com) is refused even when listed (#2728): unlanded work "
-        "is kept locally or pushed only to a private remote."
+        "Only a destination listed by exact normalized repository URL may be pushed to "
+        "(#2728); anything else keeps its work in a verified local bundle."
     ),
     "remote_ssh_commands": (
         "Per-remote SSH settings (#1940): a map from remote name to structured fields "
@@ -2958,37 +2958,103 @@ def _slot_identity(value: object, label: str) -> SlotIdentity:
 def _is_public_remote_url(url: str) -> bool:
     """Whether ``url`` names a public hosting remote (#2728).
 
-    Public means the host is github.com, in any transport spelling
-    (https, http, ssh, git, or scp-like). A URL alone cannot prove a
-    repository there is private, so every github.com destination is
-    treated as public and salvage never publishes to it. Local paths
-    and file URLs are not public; other checks govern them.
+    Public means the host is github.com or any subdomain of it
+    (www.github.com, ssh.github.com), in any transport spelling
+    (https, http, ssh, git, git+ssh, ssh+git, or scp-like; userinfo is
+    read after the last @). Kept for warnings and tests: the publish
+    policy itself is the allowlist in _salvage_destination_allowed.
+    """
+
+    host = _remote_url_host(url)
+    return host is not None and (
+        host == "github.com" or host.endswith(".github.com")
+    )
+
+
+def _remote_url_host(url: str) -> str | None:
+    """The lowercased host of a network URL, or None for a local path."""
+
+    text = url.strip()
+    scheme = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://(.*)$", text)
+    if scheme is not None:
+        authority = scheme.group(1).split("/", 1)[0]
+        host = authority.rsplit("@", 1)[-1].split(":", 1)[0]
+        return host.lower().rstrip(".") or None
+    scp = re.match(r"^(?:[^@/]+@)?([^/:]+):", text)
+    if scp is not None and "/" not in text.split(":", 1)[0]:
+        return scp.group(1).lower().rstrip(".") or None
+    return None
+
+
+def _normalize_repository_url(url: str) -> str:
+    """One canonical spelling of a repository destination (#2728).
+
+    Transport spellings of one repository normalize together: scheme
+    family and userinfo are dropped, ssh.github.com is github.com,
+    default ports are dropped, the host is lowercased (after the last
+    @), and a trailing .git or / is dropped. Local paths and file URLs
+    keep their path. An SSH-config alias (a single-label host) cannot
+    be resolved here, so it normalizes to its literal text and only a
+    literal listing can allow it.
     """
 
     text = url.strip()
-    host: str | None = None
-    scheme = re.match(
-        r"^(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::[0-9]+)?(?:/|$)",
-        text,
-        re.IGNORECASE,
-    )
-    if scheme is not None:
-        host = scheme.group(1)
-    else:
-        scp = re.match(r"^(?:[^@/:]+@)?([^/:]+):", text)
-        if scp is not None and "/" not in text.split(":", 1)[0]:
-            host = scp.group(1)
-    return host is not None and host.lower().rstrip(".") == "github.com"
+    if text.lower().startswith("file://"):
+        return "file:" + text[len("file://"):]
+    scheme = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://(.*)$", text)
+    if scheme is None:
+        scp = re.match(r"^([^/]+):(.*)$", text)
+        if scp is None or "/" in scp.group(1) and "@" not in scp.group(1):
+            return "local:" + text
+        host = scp.group(1).rsplit("@", 1)[-1]
+        path = scp.group(2)
+        if "." not in host and host.lower() != "localhost":
+            return "alias:" + text
+        host = host.lower().rstrip(".")
+        if host == "ssh.github.com":
+            host = "github.com"
+        path = path.rstrip("/")
+        if path.endswith(".git"):
+            path = path[: -len(".git")]
+        return f"repo://{host}/{path}"
+    rest = scheme.group(1)
+    authority, _, path = rest.partition("/")
+    hostport = authority.rsplit("@", 1)[-1]
+    host, _, port = hostport.partition(":")
+    host = host.lower().rstrip(".")
+    if "." not in host and host != "localhost":
+        return "alias:" + text
+    if host == "ssh.github.com":
+        host = "github.com"
+        port = ""
+    if port in ("22", "443"):
+        port = ""
+    path = path.rstrip("/")
+    if path.endswith(".git"):
+        path = path[: -len(".git")]
+    return f"repo://{host}{':' + port if port else ''}/{path}"
 
 
-def _assert_not_public_remote_url(url: str, what: str) -> None:
-    if _is_public_remote_url(url):
-        raise Refusal(
-            f"{what} is a public remote (github.com); unlanded work is "
-            "never published there (#2728). remedy: keep the work in a "
-            "verified local bundle, or list only a private remote in "
-            "salvage_push_remotes"
-        )
+def _is_local_or_file_destination(url: str) -> bool:
+    return _normalize_repository_url(url).startswith(("local:", "file:"))
+
+
+def _salvage_destination_allowed(url: str, allowed: Sequence[str]) -> bool:
+    """Whether salvage may publish to ``url`` (#2728, fail closed).
+
+    Allowed means the destination is listed by exact normalized
+    repository URL in ``allowed`` (a literal listing also allows an
+    SSH-config alias, whose real target only the operator's SSH
+    configuration knows). Anything else keeps its work in a verified
+    local bundle instead. This is the one place the policy lives.
+    """
+
+    if url in allowed:
+        return True
+    normalized = _normalize_repository_url(url)
+    if normalized.startswith("alias:"):
+        return False
+    return any(_normalize_repository_url(entry) == normalized for entry in allowed)
 
 
 def _validate_salvage_push_remote(value: str) -> str:
@@ -6983,8 +7049,6 @@ def _init_salvage_push_remotes(
         remotes = tuple(
             _validate_salvage_push_remote(value) for value in args.salvage_push_remote
         )
-        for remote in remotes:
-            _assert_not_public_remote_url(remote, f"salvage push remote {remote!r}")
         if len(remotes) != len(set(remotes)):
             raise Refusal("salvage push remotes must not contain duplicates")
         return remotes
@@ -26684,35 +26748,45 @@ class _GitVcs:
             return ()
         return tuple(line for line in effective.stdout.splitlines() if line)
 
-    def assert_salvage_destination_private(
+    def resolved_salvage_urls(
         self, checkout: Path, remote: str, authority: _RemoteAuthority
-    ) -> None:
-        """Refuse a salvage push whose resolved destination is public (#2728).
+    ) -> tuple[str, ...]:
+        """Every destination a salvage push to ``remote`` could reach (#2728).
 
-        Classifies the recorded URL and every URL Git resolves the remote
-        to under the operator's own configuration (insteadOf, pushurl and
+        The recorded URL plus every URL Git resolves the remote to under
+        the operator's own configuration (insteadOf, pushurl and
         pushInsteadOf rewrites included). An unresolvable remote refuses:
-        a destination that cannot be proven private is not published to.
+        a destination that cannot be proven is not published to.
         """
 
-        _assert_not_public_remote_url(authority.url, "salvage push destination")
-        for label, urls in (
+        urls: list[str] = [authority.url]
+        for label, resolved in (
             ("fetch", self.remote_effective_urls(checkout, remote)),
             ("push", self.remote_effective_push_urls(checkout, remote)),
         ):
-            if not urls:
+            if not resolved:
                 raise Refusal(
                     f"cannot resolve remote {remote!r} {label} URL under the "
                     "operator configuration; refusing the salvage push "
                     "instead of publishing to an unproven destination "
                     "(#2728). remedy: keep the work in a verified local "
-                    "bundle, or fix the remote so it resolves to a private "
-                    "destination"
+                    "bundle, or fix the remote so it resolves"
                 )
-            for url in urls:
-                _assert_not_public_remote_url(
-                    url, f"resolved {label} URL of remote {remote!r}"
-                )
+            urls.extend(resolved)
+        return tuple(dict.fromkeys(urls))
+
+    def assert_salvage_destination_resolved(
+        self, checkout: Path, remote: str, authority: _RemoteAuthority
+    ) -> None:
+        """Refuse a salvage push that cannot resolve its destination (#2728).
+
+        The allowlist decision itself lives in
+        _salvage_destination_allowed, applied by the salvage flows
+        before they call push_salvage; this guard only proves the
+        destination resolves at all, under the operator's rewrites.
+        """
+
+        self.resolved_salvage_urls(checkout, remote, authority)
 
     def assert_remote_authority(
         self, checkout: Path, remote: str, authority: _RemoteAuthority
@@ -28681,7 +28755,7 @@ class _GitVcs:
     ) -> None:
         _validate_remote(remote)
         _validate_full_ref(ref, "remote salvage ref")
-        self.assert_salvage_destination_private(checkout, remote, authority)
+        self.assert_salvage_destination_resolved(checkout, remote, authority)
         if _REMOTE_PROOF_SCOPE.get() is not None:
             raise Refusal(
                 "a salvage push needs the network a remote proof cannot "
@@ -28709,7 +28783,13 @@ class _GitVcs:
         """
 
         _validate_full_ref(ref, "remote salvage ref")
-        _assert_not_public_remote_url(url, "salvage push destination")
+        if _normalize_repository_url(url).startswith("alias:"):
+            raise Refusal(
+                f"salvage push destination {url!r} is an SSH-config alias "
+                "whose real target cannot be proven here (#2728); "
+                "remedy: keep the work in a verified local bundle, or "
+                "name the full destination URL"
+            )
         existing = self._remote_ref_sha_at_url(
             isolated, url, ref, env_overrides=object_env
         )
@@ -36255,16 +36335,14 @@ def _default_salvage_archive_root(config: Config) -> Path:
 
 
 def _salvage_push_allowed(config: Config, authority: _RemoteAuthority) -> bool:
-    """Whether salvage may push to this remote (configuration.salvage_push_remotes).
+    """Whether salvage may push to this remote (#2728).
 
-    A public destination is never allowed (#2728), even when listed:
-    salvage then keeps the work in a verified local bundle instead.
+    Only a destination listed by exact normalized repository URL in
+    configuration.salvage_push_remotes may be pushed to; anything else
+    keeps the work in a verified local bundle instead.
     """
-    if _is_public_remote_url(authority.url):
-        return False
-    return any(
-        _same_repository_remote(allowed, authority.url)
-        for allowed in config.salvage_push_remotes
+    return _salvage_destination_allowed(
+        authority.url, config.salvage_push_remotes
     )
 
 
@@ -94554,7 +94632,12 @@ def _ownerless_clone_push(
 
     if not assignments:
         return
-    _assert_not_public_remote_url(url, "ownerless clone rescue destination")
+    if _normalize_repository_url(url).startswith("alias:"):
+        raise Refusal(
+            f"ownerless clone rescue destination {url!r} is an SSH-config "
+            "alias whose real target cannot be proven here (#2728); "
+            "remedy: name the full destination URL"
+        )
     with vcs._isolated_repository(repository.git_dir / "objects") as (isolated, env):
         arguments = ["push", "--porcelain", "--atomic"]
         arguments.extend(f"--force-with-lease={ref}:" for _value, ref in assignments)
@@ -94596,6 +94679,16 @@ def _ownerless_clone_rescue(
 
     date = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
     plan, _listings = _ownerless_clone_plan(vcs, slot, date, inventory, remote_urls)
+    for repository, url, _entries in plan:
+        authorized = remote_urls[repository.key]
+        if not _is_local_or_file_destination(url) and not _salvage_destination_allowed(
+            url, (authorized,)
+        ):
+            raise Refusal(
+                f"ownerless clone rescue destination {url!r} for repository "
+                f"{repository.key} is not its authorized remote URL "
+                "(#2728); nothing was journaled or pushed"
+            )
     receipts: list[dict[str, object]] = [
         {
             "repository": repository.key,
