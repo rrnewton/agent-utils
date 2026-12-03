@@ -8491,9 +8491,12 @@ if (typeof window.addEventListener === "function") {
 }
 // `#2730`: a real answer from the server is the connection coming back — held sends go again
 // and kept writes flush, with no `online` event needed.
-connectivity.subscribe((online) => {
+connectivity.subscribe((online, changed) => {
   if (!online) return;
+  // Held sends go again on any real answer; the heavier flushes only on the change itself,
+  // so a busy page's polls do not churn drafts and kept writes mid-typing.
   outboxComposition.resumeOnOnline();
+  if (!changed) return;
   void draftSync.flushPending();
   sendLeftOverInboxWrites();
 });

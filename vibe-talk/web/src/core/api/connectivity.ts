@@ -11,20 +11,21 @@ export interface Connectivity {
   noteOnline(): void;
   /** A request never reached the server. */
   noteOffline(): void;
-  /** Hear each change of the observed state, and each success while already online. */
-  subscribe(listener: (online: boolean) => void): void;
+  /** Hear each observed answer, with whether it changed the state. */
+  subscribe(listener: (online: boolean, changed: boolean) => void): void;
 }
 
 /** Observed connectivity, online until a real failure says otherwise. */
 export function createConnectivity(): Connectivity {
   let observed = true;
-  const listeners = new Set<(online: boolean) => void>();
-  const hear = () => { for (const listener of [...listeners]) listener(observed); };
+  const listeners = new Set<(online: boolean, changed: boolean) => void>();
+  const hear = () => { for (const listener of [...listeners]) listener(observed, true); };
   return {
     online: () => observed,
     noteOnline() {
+      const changed = !observed;
       observed = true;
-      hear();
+      for (const listener of [...listeners]) listener(observed, changed);
     },
     noteOffline() {
       if (!observed) return;
