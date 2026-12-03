@@ -62,6 +62,52 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_ASK_ATTEMPT: Duration = Duration::from_secs(5);
 /// How long asking a wrapper to stop keeps retrying an unanswered request (#2695).
 const STOP_ASK_WAIT: Duration = Duration::from_secs(60);
+/// Hang backstop for a wrapper that neither opens its control socket nor exits
+/// (#2742): minutes, not a startup deadline. [`wait_for_control_socket`] returns
+/// on the socket answering or on the wrapper exiting; this only bounds a hang.
+const CONTROL_SOCKET_BACKSTOP: Duration = Duration::from_secs(300);
+
+/// The last `lines` lines of the log at `path`, for naming a dead wrapper.
+fn log_tail(path: &Path, lines: usize) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return format!("(no log at {})", path.display());
+    };
+    let mut tail: Vec<&str> = text.lines().rev().take(lines).collect();
+    tail.reverse();
+    if tail.is_empty() {
+        "(the log is empty)".to_owned()
+    } else {
+        tail.join("\n")
+    }
+}
+
+/// Wait until the wrapper at `socket` answers a status request, `exited`
+/// reports it gone, or `backstop` passes (#2742). Returns at once on the
+/// first of those events; probes back off so a loaded host is not spun on.
+fn wait_for_control_socket(
+    socket: &Path,
+    backstop: Duration,
+    mut exited: impl FnMut() -> Option<String>,
+) -> Result<()> {
+    let deadline = Instant::now() + backstop;
+    let mut probe = Duration::from_millis(25);
+    loop {
+        if hcontrol::request(socket, &json!({"op": "status"}), Duration::from_secs(2)).is_ok() {
+            return Ok(());
+        }
+        if let Some(failure) = exited() {
+            return Err(fail(failure));
+        }
+        if Instant::now() >= deadline {
+            return Err(fail(format!(
+                "the headless wrapper did not open its control socket within the {} s hang backstop (it has not exited; see its log)",
+                backstop.as_secs()
+            )));
+        }
+        std::thread::sleep(probe);
+        probe = (probe * 2).min(Duration::from_millis(500));
+    }
+}
 
 /// The outcome of asking a wrapper to stop, retrying while it does not answer (#2695).
 enum StopAsk {
@@ -652,24 +698,43 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         run_systemctl(&["daemon-reload"])?;
         run_systemctl(&["enable", "--now", &unit])?;
         let socket = hcontrol::socket_path(&self.directory(agent_name)?);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            if hcontrol::request(&socket, &json!({"op": "status"}), Duration::from_secs(2)).is_ok()
-            {
-                let pid = std::process::Command::new(crate::restore::systemctl_program())
-                    .args(["--user", "show", "-p", "MainPID", "--value", &unit])
-                    .output()
-                    .ok()
-                    .and_then(|out| String::from_utf8(out.stdout).ok())
-                    .and_then(|text| text.trim().parse::<u32>().ok())
-                    .unwrap_or(0);
-                return Ok(pid);
+        let unit_name = unit.clone();
+        wait_for_control_socket(&socket, CONTROL_SOCKET_BACKSTOP, || {
+            let state = std::process::Command::new(crate::restore::systemctl_program())
+                .args(["--user", "show", "-p", "ActiveState", "--value", &unit_name])
+                .output()
+                .ok()
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .unwrap_or_default();
+            if state.trim() != "failed" {
+                return None;
             }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Err(fail(format!(
-            "the headless wrapper unit {unit} did not open its control socket within 15 s"
-        )))
+            let journal = std::process::Command::new("journalctl")
+                .args([
+                    "--user",
+                    "-u",
+                    &unit_name,
+                    "--no-pager",
+                    "-n",
+                    "20",
+                    "-o",
+                    "cat",
+                ])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .unwrap_or_default();
+            Some(format!(
+                "the headless wrapper unit {unit_name} failed before opening its control socket; journal tail:\n{journal}"
+            ))
+        })?;
+        let pid = std::process::Command::new(crate::restore::systemctl_program())
+            .args(["--user", "show", "-p", "MainPID", "--value", &unit])
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        Ok(pid)
     }
 
     /// Relaunch the wrapper the way it was launched (turnover/takeover): under
@@ -720,28 +785,26 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Ok(())
             });
         }
-        let child = command
+        let mut child = command
             .spawn()
             .map_err(|error| fail(format!("start the headless wrapper: {error}")))?;
         let pid = child.id();
+        let socket = hcontrol::socket_path(&self.directory(agent_name)?);
+        let waited = wait_for_control_socket(&socket, CONTROL_SOCKET_BACKSTOP, || {
+            match child.try_wait() {
+                Ok(Some(status)) => Some(format!(
+                    "the headless wrapper (pid {pid}) exited ({status}) before opening its control socket; log tail:\n{}",
+                    log_tail(&log_path, 20)
+                )),
+                _ => None,
+            }
+        });
         // The wrapper runs on its own; reap it in the background if it exits while we live.
         std::thread::spawn(move || {
-            let mut child = child;
             let _ = child.wait();
         });
-        let socket = hcontrol::socket_path(&self.directory(agent_name)?);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if hcontrol::request(&socket, &json!({"op": "status"}), Duration::from_secs(2)).is_ok()
-            {
-                return Ok(pid);
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Err(fail(format!(
-            "the headless wrapper (pid {pid}) did not open its control socket within 10 s; see {}",
-            log_path.display()
-        )))
+        waited?;
+        Ok(pid)
     }
 
     /// Run the wrapper for a headless agent in the foreground until it stops.
@@ -1985,4 +2048,79 @@ pub(super) fn stop_would_end_caller(
                 "the running wrapper (pid {wrapper}) is an older build that, when it stops, ends every process on this host that runs session {session}, and process {pid}, which runs this command, runs it. End that process first, or end the wrapper without its cleanup (kill -KILL {wrapper}; its harness exits when its input closes) and run stop again"
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_socket_wait_returns_when_a_late_socket_opens() {
+        // #2742: the fake wrapper opens its socket only when this test
+        // releases it, so the wait is driven by that event, never by a
+        // sleep budget; a short wall-clock deadline would fail it first.
+        let dir =
+            std::env::temp_dir().join(format!("agentctl-ctlsocket-late-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let socket = hcontrol::socket_path(&dir);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server_dir = dir.clone();
+        let server = std::thread::spawn(move || {
+            released.recv().unwrap();
+            let (sender, receiver) = hcontrol::channel();
+            hcontrol::serve(&hcontrol::socket_path(&server_dir), sender, |request| {
+                request
+            })
+            .unwrap();
+            let request = receiver.recv().unwrap();
+            request.reply.send(json!({"ok": true})).unwrap();
+        });
+        let wait_socket = socket.clone();
+        let waiter = std::thread::spawn(move || {
+            wait_for_control_socket(&wait_socket, Duration::from_secs(60), || None)
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            !waiter.is_finished(),
+            "the wait gave up before the socket opened"
+        );
+        release.send(()).unwrap();
+        waiter.join().unwrap().unwrap();
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_socket_wait_names_a_wrapper_that_exits_first() {
+        // #2742: a wrapper that exits before opening its socket is refused
+        // at once, by name, with its exit status and the tail of its log.
+        let dir =
+            std::env::temp_dir().join(format!("agentctl-ctlsocket-exits-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("headless.log");
+        fs::write(&log_path, "wrapper starting\nboom: cannot start\n").unwrap();
+        let socket = hcontrol::socket_path(&dir);
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let error = wait_for_control_socket(&socket, Duration::from_secs(60), || {
+            match child.try_wait() {
+                Ok(Some(status)) => Some(format!(
+                    "the headless wrapper (pid {pid}) exited ({status}) before opening its control socket; log tail:\n{}",
+                    log_tail(&log_path, 20)
+                )),
+                _ => None,
+            }
+        })
+        .unwrap_err();
+        let named = error.to_string();
+        assert!(named.contains(&format!("pid {pid}")), "{named}");
+        assert!(named.contains("exit status: 3"), "{named}");
+        assert!(named.contains("boom: cannot start"), "{named}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
