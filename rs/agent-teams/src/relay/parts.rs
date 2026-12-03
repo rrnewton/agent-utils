@@ -1289,7 +1289,7 @@ fn deliver_rest(
                 "unparseable-{}",
                 &sha256_hex(crate::relay::strip_provider_notes(&body).as_bytes())[..12]
             );
-            let _ = super::remove_quarantined(state, &qid, peer_sender);
+            let _ = super::remove_quarantined(state, &qid, &peer_sender);
             mark(state, &id, |doc| {
                 doc["delivered_parts"] = json!(delivered_mark);
                 doc["intent_parts"] = json!(settled_parts(doc));
