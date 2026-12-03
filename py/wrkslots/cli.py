@@ -2971,6 +2971,23 @@ def _is_public_remote_url(url: str) -> bool:
     )
 
 
+#: Public forges a listed destination may name (#2728): warning only.
+_PUBLIC_FORGE_HOSTS = ("github.com", "gitlab.com", "bitbucket.org", "codeberg.org")
+
+#: Salvage listings this process has already warned about (#2728).
+_WARNED_SALVAGE_LISTINGS: set[str] = set()
+
+
+def _public_forge_host(url: str) -> str | None:
+    host = _remote_url_host(url)
+    if host is None:
+        return None
+    for forge in _PUBLIC_FORGE_HOSTS:
+        if host == forge or host.endswith("." + forge):
+            return host
+    return None
+
+
 def _remote_url_host(url: str) -> str | None:
     """The lowercased host of a network URL, or None for a local path."""
 
@@ -2980,7 +2997,7 @@ def _remote_url_host(url: str) -> str | None:
         authority = scheme.group(1).split("/", 1)[0]
         host = authority.rsplit("@", 1)[-1].split(":", 1)[0]
         return host.lower().rstrip(".") or None
-    scp = re.match(r"^(?:[^@/]+@)?([^/:]+):", text)
+    scp = re.match(r"^(?:.*@)?([^/:@]+):", text)
     if scp is not None and "/" not in text.split(":", 1)[0]:
         return scp.group(1).lower().rstrip(".") or None
     return None
@@ -3033,6 +3050,32 @@ def _normalize_repository_url(url: str) -> str:
     if path.endswith(".git"):
         path = path[: -len(".git")]
     return f"repo://{host}{':' + port if port else ''}/{path}"
+
+
+def _warn_salvage_listings(remotes: Sequence[str]) -> None:
+    """Warn once per process on a forge or alias salvage listing (#2728)."""
+
+    for listing in remotes:
+        if listing in _WARNED_SALVAGE_LISTINGS:
+            continue
+        forge = _public_forge_host(listing)
+        if forge is not None:
+            _WARNED_SALVAGE_LISTINGS.add(listing)
+            print(
+                f"WARNING: salvage push remote {listing} names a "
+                f"public forge ({forge}); make sure this repository is "
+                "private; salvage may push to it only as the exact listed "
+                "destination (#2728)",
+                file=sys.stderr,
+            )
+        elif _normalize_repository_url(listing).startswith("alias:"):
+            _WARNED_SALVAGE_LISTINGS.add(listing)
+            print(
+                f"WARNING: salvage push remote {listing!r} is not "
+                "a local path or file URL; salvage may push to it only as "
+                "the exact listed destination (#2728)",
+                file=sys.stderr,
+            )
 
 
 def _is_local_or_file_destination(url: str) -> bool:
@@ -5704,16 +5747,7 @@ def _load_config(
             _validate_salvage_push_remote,
         )
     )
-    for _salvage_listing in salvage_push_remotes:
-        if _is_public_remote_url(
-            _salvage_listing
-        ) or _normalize_repository_url(_salvage_listing).startswith("alias:"):
-            print(
-                f"WARNING: salvage push remote {_salvage_listing!r} is not "
-                "a local path or file URL; salvage may push to it only as "
-                "the exact listed destination (#2728)",
-                file=sys.stderr,
-            )
+    _warn_salvage_listings(salvage_push_remotes)
     remote_ssh_commands = (
         ()
         if "remote_ssh_commands" not in raw

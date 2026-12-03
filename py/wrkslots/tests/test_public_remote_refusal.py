@@ -118,6 +118,7 @@ SHARED_SPELLINGS = [
     ("https://a@b@github.com/Owner/Repo", "repo://github.com/Owner/Repo", True),
     ("https://github.com./owner/repo", "repo://github.com/owner/repo", True),
     ("gh:owner/repo", "alias:gh:owner/repo", False),
+    ("a@b@github.com:o/r", "repo://github.com/o/r", True),
     ("/private/mirror/repo.git", "local:/private/mirror/repo.git", False),
     ("/path/x://y", "local:/path/x://y", False),
     ("a/b@c:d", "local:a/b@c:d", False),
@@ -128,6 +129,17 @@ def test_shared_spelling_table() -> None:
     for url, normalized, is_public in SHARED_SPELLINGS:
         assert cli._normalize_repository_url(url) == normalized, url
         assert cli._is_public_remote_url(url) is is_public, url
+
+
+def test_forge_warning_fires_once_per_process(capsys: pytest.CaptureFixture[str]) -> None:
+    cli._WARNED_SALVAGE_LISTINGS.discard("https://gitlab.com/owner/repo")
+    cli._warn_salvage_listings(("https://gitlab.com/owner/repo",))
+    cli._warn_salvage_listings(("https://gitlab.com/owner/repo",))
+    err = capsys.readouterr().err
+    assert err.count("make sure this repository is private") == 1
+    assert "gitlab.com" in err
+    assert cli._public_forge_host("https://ci.codeberg.org/owner/repo") == "ci.codeberg.org"
+    assert cli._public_forge_host("https://example.invalid/owner/repo") is None
 
 
 def test_destination_allowed_only_by_exact_normalized_listing() -> None:

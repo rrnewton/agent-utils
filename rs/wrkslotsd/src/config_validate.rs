@@ -784,18 +784,41 @@ pub(crate) fn normalize_repository_url(url: &str) -> String {
     }
 }
 
+/// Public forges a listed destination may name (#2728): warning only.
+const PUBLIC_FORGE_HOSTS: [&str; 4] = ["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"];
+
+/// Salvage listings this process has already warned about (#2728).
+static WARNED_SALVAGE_LISTINGS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn public_forge_host(url: &str) -> Option<String> {
+    let host = remote_url_host(url)?;
+    for forge in PUBLIC_FORGE_HOSTS {
+        if host == forge || host.ends_with(&format!(".{forge}")) {
+            return Some(host);
+        }
+    }
+    None
+}
+
 fn validate_salvage_remote(value: &str) -> Result<String> {
     if value.is_empty() || value.trim() != value || value.contains('\0') {
         return Err("salvage push remotes must be non-empty remote URLs".to_owned());
     }
-    // A listing stays loadable; the publish paths decide (#2728). Warn on
-    // the shapes an operator most often misreads: a public host, which may
-    // be pushed to only as this exact listed destination, and an alias,
-    // whose real target only their SSH configuration knows.
-    if is_public_remote_url(value) || normalize_repository_url(value).starts_with("alias:") {
-        eprintln!(
-            "WARNING: salvage push remote {value:?} is not a local path or file URL; salvage may push to it only as the exact listed destination (#2728)"
-        );
+    // A listing stays loadable; the publish paths decide (#2728). Warn
+    // once per process on the shapes an operator most often misreads.
+    let mut warned = WARNED_SALVAGE_LISTINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if warned.insert(value.to_owned()) {
+        if let Some(forge) = public_forge_host(value) {
+            eprintln!(
+                "WARNING: salvage push remote {value} names a public forge ({forge}); make sure this repository is private; salvage may push to it only as the exact listed destination (#2728)"
+            );
+        } else if normalize_repository_url(value).starts_with("alias:") {
+            eprintln!(
+                "WARNING: salvage push remote {value:?} is not a local path or file URL; salvage may push to it only as the exact listed destination (#2728)"
+            );
+        }
     }
     Ok(value.to_owned())
 }
@@ -2244,10 +2267,30 @@ mod tests {
             ),
             ("/path/x://y", "local:/path/x://y", false),
             ("a/b@c:d", "local:a/b@c:d", false),
+            ("a@b@github.com:o/r", "repo://github.com/o/r", true),
         ] {
             assert_eq!(normalize_repository_url(url), normalized, "{url}");
             assert_eq!(is_public_remote_url(url), is_public, "{url}");
         }
+    }
+
+    #[test]
+    fn forge_listings_are_named_for_a_warning() {
+        assert_eq!(
+            public_forge_host("https://gitlab.com/owner/repo"),
+            Some("gitlab.com".to_owned())
+        );
+        assert_eq!(
+            public_forge_host("https://ci.codeberg.org/owner/repo"),
+            Some("ci.codeberg.org".to_owned())
+        );
+        assert_eq!(
+            public_forge_host("https://example.invalid/owner/repo"),
+            None
+        );
+        // Validating twice stays loadable (the warning itself dedupes).
+        assert!(validate_salvage_remote("https://bitbucket.org/owner/repo").is_ok());
+        assert!(validate_salvage_remote("https://bitbucket.org/owner/repo").is_ok());
     }
 
     #[test]
