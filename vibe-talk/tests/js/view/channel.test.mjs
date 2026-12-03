@@ -1883,7 +1883,9 @@ test("`#624 voice-page-modularity`: the keepers hold a reader on the newest line
       pinsView: () => ({ only: false }),
       measureReplyArrows: () => log.push("arrows"),
     });
-    assert.deepStrictEqual(watchers.map((one) => one.watched), [["scroll-area"], ["side-scroll"], ["side-log"], ["pane-discord"], ["discord-log"], ["side-log"]],
+    // `#2617`: Main's dock watcher also watches the list itself, so a row above a jump's
+    // landed target settling taller (only the list's height changes) re-places the target.
+    assert.deepStrictEqual(watchers.map((one) => one.watched), [["scroll-area", "discord-log"], ["side-scroll"], ["side-log"], ["pane-discord"], ["discord-log"], ["side-log"]],
       "a list went unwatched, or the right column's own rooms were watched");
     const [mainDock, sideDock, footKeeper, mainFootKeeper, arrows, sideArrows] = watchers;
     const run = (act) => { log.length = 0; act(); return [...log]; };
