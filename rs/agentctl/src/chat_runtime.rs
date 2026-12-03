@@ -7379,9 +7379,26 @@ impl BridgeState {
         marks.tools.iter().copied().collect()
     }
 
+    /// When the followed transcript recorded prompts, newest last; empty without
+    /// a transcript, or while none is followed (#2205). A prompt is never a turn
+    /// boundary (a queued prompt is typed into a running turn); the never-printed
+    /// watch reads prompts only to require a turn end to follow the request's
+    /// own prompt.
+    pub(crate) fn transcript_prompt_times(&self) -> Vec<u64> {
+        let Some(marks) = &self.turn_marks else {
+            return Vec::new();
+        };
+        let marks = marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !marks.following {
+            return Vec::new();
+        }
+        marks.prompts.iter().copied().collect()
+    }
+
     /// When the followed transcript recorded turn ends, newest last; empty without
-    /// a transcript, or while none is followed (#2205). Prompts are not turn
-    /// boundaries: a queued prompt is typed into a running turn.
+    /// a transcript, or while none is followed (#2205).
     pub(crate) fn transcript_end_times(&self) -> Vec<u64> {
         let Some(marks) = &self.turn_marks else {
             return Vec::new();
@@ -15445,6 +15462,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             {
                 continue;
             }
+            // A late block counts once, however many parts it is stored as (#2205).
+            let mut late_counted = false;
             for part in &parts {
                 if expected > MAX_REPLY_ORDINAL {
                     refused.push(refusal(&"reply ordinal space is exhausted"));
@@ -15463,13 +15482,20 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 } else {
                     part.clone()
                 };
-                let reply = match ReplyRecord::new(key, expected, stored_body) {
+                let mut reply = match ReplyRecord::new(key, expected, stored_body) {
                     Ok(reply) => reply,
                     Err(error) => {
                         refused.push(refusal(&error));
                         continue 'blocks;
                     }
                 };
+                // A late block keeps its written time as its capture time, so the
+                // send path ages it from when it was written (#2205, liaison 1531).
+                if from_transcript {
+                    if let Some(written) = transcript.late.get(body) {
+                        reply.captured_at_millis = *written;
+                    }
+                }
                 let path = self.reply_path(key, expected);
                 let (bytes, exists) = if fs::symlink_metadata(&path).is_ok() {
                     let (saved, _actual_bytes): (ReplyRecord, u64) =
@@ -15519,8 +15545,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 checkpoint.reply_bytes = next_state_bytes;
                 if from_transcript {
                     transcript_ordinals.push(expected);
-                    if let Some(written) = transcript.late.get(body) {
-                        late_written.push(*written);
+                    if !late_counted {
+                        if let Some(written) = transcript.late.get(body) {
+                            late_written.push(*written);
+                            late_counted = true;
+                        }
                     }
                 }
                 if parts.len() > 1 {
@@ -15826,19 +15855,28 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             _ => crate::chat_links::strip_link_titles(&linked_body),
         };
         // A reply sent long after it was written carries a late tag of its own paragraph, never
-        // held back (#2420 D3, owner decision: warning at most, never delay).
+        // held back (#2420 D3, owner decision: warning at most, never delay). A block
+        // written before this process began (a late block, #2205 liaison 1531) carries
+        // the relative-age line instead, aged at send time by the same formatter; it
+        // is delivered plain in every other respect, never held.
         let now = unix_millis();
-        let linked_body = match self.late_reply_after {
-            Some(after)
-                if u128::from(now.saturating_sub(reply.captured_at_millis))
-                    >= after.as_millis() =>
-            {
-                format!(
-                    "[late reply: written {}, sent only now]\n\n{linked_body}",
-                    format_age(now, reply.captured_at_millis)
-                )
+        let linked_body = if let Some(prefix) =
+            late_reply_prefix(reply.captured_at_millis, self.began_at_millis, now)
+        {
+            format!("{prefix}\n\n{linked_body}")
+        } else {
+            match self.late_reply_after {
+                Some(after)
+                    if u128::from(now.saturating_sub(reply.captured_at_millis))
+                        >= after.as_millis() =>
+                {
+                    format!(
+                        "[late reply: written {}, sent only now]\n\n{linked_body}",
+                        format_age(now, reply.captured_at_millis)
+                    )
+                }
+                _ => linked_body,
             }
-            _ => linked_body,
         };
         let body_text = outbound_text(&self.config.agent_label, &linked_body);
         // #2629: every reply post names the message it answers, where that
@@ -21101,10 +21139,19 @@ fn merge_transcript_blocks(
             let nonce = (*named)?;
             let (key, admitted) = attribution.open_since.get(nonce)?;
             let at = source.at_millis?;
-            // A late block (written before this process began) is delivered only
-            // for a retained open request with no reply stored yet (#2205
-            // liaison conditions); for an answered one it is left to the watch.
-            if at < attribution.began_at_millis && attribution.started.contains_key(nonce) {
+            // A late block (written before this process began) for an answered
+            // request is skipped by capture ONLY when this change newly
+            // recognizes it (a continuation number no request owns): assigned-ID
+            // blocks keep main's behaviour and are posted, as before (#2205,
+            // liaison 1532, owner 396). A skipped continuation is never silent:
+            // the capture-miss watch warns on it (its began guard exempts
+            // continuations) and the log line below names it.
+            let newly_recognized = parse_reply_alias(&source.identifier).is_some()
+                && !attribution.aliases.contains_key(&source.identifier);
+            if at < attribution.began_at_millis
+                && attribution.started.contains_key(nonce)
+                && newly_recognized
+            {
                 return None;
             }
             (at >= *admitted).then(|| {
@@ -22574,6 +22621,19 @@ fn format_age(now: u64, then: u64) -> String {
         3_600..86_400 => format!("{}h ago", seconds / 3_600),
         _ => format!("{}d ago", seconds / 86_400),
     }
+}
+
+/// The late line a reply written before this process began carries at send
+/// (#2205, liaison 1531): a relative age by the shared [`format_age`], never a
+/// clock time. `None` for a reply written by this process. Pure, so a test
+/// injects its clock.
+fn late_reply_prefix(captured_at_millis: u64, began_at_millis: u64, now: u64) -> Option<String> {
+    (captured_at_millis < began_at_millis).then(|| {
+        format!(
+            "(late reply, written {})",
+            format_age(now, captured_at_millis)
+        )
+    })
 }
 
 fn outbound_text(agent_label: &str, body: &str) -> String {
@@ -36689,8 +36749,7 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
     }
 
     #[test]
-    fn a_late_block_is_delivered_once_for_an_open_unanswered_request_and_never_for_an_answered_one()
-    {
+    fn a_late_block_is_delivered_once_and_an_answered_request_keeps_mains_behaviour() {
         // #2205 liaison conditions (a)+(b): a block written before this process
         // began goes out exactly once for a retained open unanswered request,
         // and not at all for an answered one, even across a restart.
@@ -36727,8 +36786,9 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
             reopened.read_reply(&key, 1).expect("reply").body,
             "written earlier"
         );
-        // Answered: a second, late, block for the same request is not delivered
-        // by capture; the capture-miss watch judges it instead.
+        // Answered, under its own recognized ID: main's behaviour is kept, the
+        // late second block IS delivered by capture (never lossier than main,
+        // #2205 round 4); only newly-recognized continuations are skipped here.
         let id2 = format!("{nonce}_2");
         let reopened = BridgeState::open(&root)
             .expect("reopen again")
@@ -36737,12 +36797,31 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
                 ..FixedTranscript::default()
             }))
             .with_began_at_millis(began);
-        assert!(reopened
-            .capture_snapshot("")
-            .expect("answered capture")
-            .replies
-            .is_empty());
+        let capture = reopened.capture_snapshot("").expect("answered capture");
+        assert_eq!(capture.replies, [(key.clone(), vec![2])], "{capture:?}");
+        assert_eq!(
+            reopened.read_reply(&key, 2).expect("second").body,
+            "late second"
+        );
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_late_reply_prefix_ages_from_the_blocks_own_time_with_an_injected_clock() {
+        // #2205 liaison 1531: relative age only, by the shared formatter.
+        let now = 1_000_000_000_000_u64;
+        let began = now;
+        assert_eq!(
+            late_reply_prefix(now - 5 * 60_000, began, now).as_deref(),
+            Some("(late reply, written 5m ago)")
+        );
+        assert_eq!(
+            late_reply_prefix(now - 75 * 60_000, began, now).as_deref(),
+            Some("(late reply, written 1h ago)")
+        );
+        // Written by this process: no line.
+        assert_eq!(late_reply_prefix(now, began, now), None);
+        assert_eq!(late_reply_prefix(now + 60_000, began, now), None);
     }
 
     #[test]

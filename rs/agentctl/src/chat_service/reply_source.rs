@@ -211,6 +211,7 @@ pub(crate) fn find_never_printed(
     blocks: &[TranscriptBlock],
     tool_times: &[u64],
     end_times: &[u64],
+    prompt_times: &[u64],
     now_millis: u64,
     grace: Duration,
     began_at_millis: u64,
@@ -240,10 +241,19 @@ pub(crate) fn find_never_printed(
                 .copied()
                 .filter(|at| *at >= delivered)
                 .min()?;
+            // The end must also follow the request's own prompt, when one is
+            // recorded: a request delivered while its input still queued behind
+            // a running turn is judged by its own turn, not that turn's end.
+            let own_prompt = prompt_times
+                .iter()
+                .copied()
+                .filter(|at| *at >= delivered)
+                .min();
             let boundary = end_times
                 .iter()
                 .copied()
                 .filter(|at| *at >= delivered && *at > first_tool)
+                .filter(|at| own_prompt.is_none_or(|prompt| *at > prompt))
                 .min()
                 .filter(|at| *at >= began_at_millis)?;
             (now_millis.saturating_sub(boundary) >= grace).then(|| Miss {
@@ -380,8 +390,12 @@ impl ReplySourceWatch {
                     // A block already past the grace when this watch began is never
                     // judged here: a first deploy must not post or alarm on old
                     // blocks in the reader's window (#2205).
+                    // A late continuation capture skipped (#2205, liaison 1532)
+                    // is exempt: the watch, not capture, judges it, and it warns
+                    // or posts - never silently.
+                    let continuation = !entry.key.is_empty() && entry.block_id != entry.reply_id;
                     let grace_millis = u64::try_from(self.grace.as_millis()).unwrap_or(u64::MAX);
-                    if entry.block_at_millis.saturating_add(grace_millis) < began {
+                    if !continuation && entry.block_at_millis.saturating_add(grace_millis) < began {
                         continue;
                     }
                     let miss = Miss {
@@ -408,6 +422,7 @@ impl ReplySourceWatch {
             &state.transcript_blocks(),
             &state.transcript_tool_times(),
             &state.transcript_end_times(),
+            &state.transcript_prompt_times(),
             now,
             self.grace,
             began,
@@ -939,6 +954,7 @@ mod tests {
                 &[],
                 &[11 * minute],
                 &[12 * minute],
+                &[],
                 15 * minute,
                 CAPTURE_MISS_GRACE,
                 0
@@ -959,6 +975,7 @@ mod tests {
             &[],
             &[11 * minute],
             &[12 * minute, 25 * minute],
+            &[],
             30 * minute,
             CAPTURE_MISS_GRACE,
             13 * minute
@@ -972,6 +989,7 @@ mod tests {
             &[],
             &[11 * minute],
             &[10 * minute + 30_000],
+            &[11 * minute],
             15 * minute,
             CAPTURE_MISS_GRACE,
             0
@@ -990,6 +1008,7 @@ mod tests {
             &[],
             &[11 * minute, 40 * minute, 70 * minute],
             &[],
+            &[],
             71 * minute,
             CAPTURE_MISS_GRACE,
             0
@@ -1001,6 +1020,7 @@ mod tests {
             &[],
             &[11 * minute],
             &[70 * minute],
+            &[],
             71 * minute,
             CAPTURE_MISS_GRACE,
             0
@@ -1012,6 +1032,7 @@ mod tests {
             &[],
             &[5 * minute],
             &[12 * minute],
+            &[],
             15 * minute,
             CAPTURE_MISS_GRACE,
             0
@@ -1031,6 +1052,7 @@ mod tests {
                 &[],
                 &tools,
                 &ends,
+                &[],
                 15 * minute,
                 CAPTURE_MISS_GRACE,
                 0
@@ -1045,6 +1067,7 @@ mod tests {
             &blocks,
             &tools,
             &ends,
+            &[],
             15 * minute,
             CAPTURE_MISS_GRACE,
             0
@@ -1058,6 +1081,7 @@ mod tests {
                 &stale,
                 &tools,
                 &ends,
+                &[],
                 15 * minute,
                 CAPTURE_MISS_GRACE,
                 0
