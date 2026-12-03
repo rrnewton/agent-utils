@@ -811,7 +811,9 @@ CONFIG_KEY_DOCS: dict[str, str] = {
     ),
     "salvage_push_remotes": (
         "Remote URLs that removal may push salvage commits to. Absent or empty allows none: "
-        "uncommitted work on any other remote is kept in a verified local bundle instead."
+        "uncommitted work on any other remote is kept in a verified local bundle instead. "
+        "A public remote (github.com) is refused even when listed (#2728): unlanded work "
+        "is kept locally or pushed only to a private remote."
     ),
     "remote_ssh_commands": (
         "Per-remote SSH settings (#1940): a map from remote name to structured fields "
@@ -2951,6 +2953,42 @@ def _slot_identity(value: object, label: str) -> SlotIdentity:
             f"angle brackets, or control characters, at most {_IDENTITY_MAX_CHARS} characters"
         )
     return SlotIdentity(name=name, email=email)
+
+
+def _is_public_remote_url(url: str) -> bool:
+    """Whether ``url`` names a public hosting remote (#2728).
+
+    Public means the host is github.com, in any transport spelling
+    (https, http, ssh, git, or scp-like). A URL alone cannot prove a
+    repository there is private, so every github.com destination is
+    treated as public and salvage never publishes to it. Local paths
+    and file URLs are not public; other checks govern them.
+    """
+
+    text = url.strip()
+    host: str | None = None
+    scheme = re.match(
+        r"^(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::[0-9]+)?(?:/|$)",
+        text,
+        re.IGNORECASE,
+    )
+    if scheme is not None:
+        host = scheme.group(1)
+    else:
+        scp = re.match(r"^(?:[^@/:]+@)?([^/:]+):", text)
+        if scp is not None and "/" not in text.split(":", 1)[0]:
+            host = scp.group(1)
+    return host is not None and host.lower().rstrip(".") == "github.com"
+
+
+def _assert_not_public_remote_url(url: str, what: str) -> None:
+    if _is_public_remote_url(url):
+        raise Refusal(
+            f"{what} is a public remote (github.com); unlanded work is "
+            "never published there (#2728). remedy: keep the work in a "
+            "verified local bundle, or list only a private remote in "
+            "salvage_push_remotes"
+        )
 
 
 def _validate_salvage_push_remote(value: str) -> str:
@@ -6945,6 +6983,8 @@ def _init_salvage_push_remotes(
         remotes = tuple(
             _validate_salvage_push_remote(value) for value in args.salvage_push_remote
         )
+        for remote in remotes:
+            _assert_not_public_remote_url(remote, f"salvage push remote {remote!r}")
         if len(remotes) != len(set(remotes)):
             raise Refusal("salvage push remotes must not contain duplicates")
         return remotes
@@ -26616,6 +26656,64 @@ class _GitVcs:
             return ()
         return tuple(line for line in effective.stdout.splitlines() if line)
 
+    def remote_effective_push_urls(self, path: Path, remote: str) -> tuple[str, ...]:
+        """Every push URL ``remote`` resolves to under the invoking user's
+        configuration (its pushurl and pushInsteadOf rewrites), or () when
+        that read fails. See remote_effective_urls."""
+
+        user_env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("GIT_") or key.startswith("GIT_CONFIG_")
+        }
+        user_env.update(
+            {"LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+        )
+        try:
+            effective = subprocess.run(
+                ["git", "-C", str(path), "remote", "get-url", "--push", "--all", remote],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=user_env,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ()
+        if effective.returncode != 0:
+            return ()
+        return tuple(line for line in effective.stdout.splitlines() if line)
+
+    def assert_salvage_destination_private(
+        self, checkout: Path, remote: str, authority: _RemoteAuthority
+    ) -> None:
+        """Refuse a salvage push whose resolved destination is public (#2728).
+
+        Classifies the recorded URL and every URL Git resolves the remote
+        to under the operator's own configuration (insteadOf, pushurl and
+        pushInsteadOf rewrites included). An unresolvable remote refuses:
+        a destination that cannot be proven private is not published to.
+        """
+
+        _assert_not_public_remote_url(authority.url, "salvage push destination")
+        for label, urls in (
+            ("fetch", self.remote_effective_urls(checkout, remote)),
+            ("push", self.remote_effective_push_urls(checkout, remote)),
+        ):
+            if not urls:
+                raise Refusal(
+                    f"cannot resolve remote {remote!r} {label} URL under the "
+                    "operator configuration; refusing the salvage push "
+                    "instead of publishing to an unproven destination "
+                    "(#2728). remedy: keep the work in a verified local "
+                    "bundle, or fix the remote so it resolves to a private "
+                    "destination"
+                )
+            for url in urls:
+                _assert_not_public_remote_url(
+                    url, f"resolved {label} URL of remote {remote!r}"
+                )
+
     def assert_remote_authority(
         self, checkout: Path, remote: str, authority: _RemoteAuthority
     ) -> None:
@@ -28583,6 +28681,7 @@ class _GitVcs:
     ) -> None:
         _validate_remote(remote)
         _validate_full_ref(ref, "remote salvage ref")
+        self.assert_salvage_destination_private(checkout, remote, authority)
         if _REMOTE_PROOF_SCOPE.get() is not None:
             raise Refusal(
                 "a salvage push needs the network a remote proof cannot "
@@ -28610,6 +28709,7 @@ class _GitVcs:
         """
 
         _validate_full_ref(ref, "remote salvage ref")
+        _assert_not_public_remote_url(url, "salvage push destination")
         existing = self._remote_ref_sha_at_url(
             isolated, url, ref, env_overrides=object_env
         )
@@ -36155,7 +36255,13 @@ def _default_salvage_archive_root(config: Config) -> Path:
 
 
 def _salvage_push_allowed(config: Config, authority: _RemoteAuthority) -> bool:
-    """Whether salvage may push to this remote (configuration.salvage_push_remotes)."""
+    """Whether salvage may push to this remote (configuration.salvage_push_remotes).
+
+    A public destination is never allowed (#2728), even when listed:
+    salvage then keeps the work in a verified local bundle instead.
+    """
+    if _is_public_remote_url(authority.url):
+        return False
     return any(
         _same_repository_remote(allowed, authority.url)
         for allowed in config.salvage_push_remotes
@@ -94448,6 +94554,7 @@ def _ownerless_clone_push(
 
     if not assignments:
         return
+    _assert_not_public_remote_url(url, "ownerless clone rescue destination")
     with vcs._isolated_repository(repository.git_dir / "objects") as (isolated, env):
         arguments = ["push", "--porcelain", "--atomic"]
         arguments.extend(f"--force-with-lease={ref}:" for _value, ref in assignments)

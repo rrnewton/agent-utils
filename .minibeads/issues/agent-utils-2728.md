@@ -1,0 +1,37 @@
+---
+title: 'no-rescue-refs-to-public-remote: unlanded work is preserved privately, never pushed to a public remote'
+status: open
+priority: 1
+issue_type: bug
+assignee: mu-rescuerefs
+labels:
+- wrkslots
+- safety
+created_at: 2026-12-02T11:14:00-05:00
+updated_at: 2026-12-02T16:30:00-05:00
+---
+
+# Description
+
+Hundreds of rescue refs holding unlanded work were found on this repository's public GitHub remote. Their commits are not on `main`: WIP snapshots, stash captures, salvage bundles and archived branches whose messages and diffs carry workstation names, home-directory paths and consumer-project names that the tree itself is scrubbed of. The owner rule is that unlanded work goes to private storage only; every one of those pushes broke it, by hand or through a tool that honoured a public destination.
+
+A read-only scan, a verified private mirror of every ref, and per-family attribution were delivered to the coordinator (kept outside this tree, since the evidence itself names what must not be published). No wrkslots-shaped or TTL-shaped ref was among them: the governed salvage paths were not the vector, except that `salvage_push_remotes` would honour a public URL if one were listed.
+
+# Design
+
+Resolution plan, in landing order:
+
+- One public-remote classifier (host github.com, any transport spelling) shared by every wrkslots publish path: `push_salvage`/`_push_salvage_ref`, TTL rescue, absent-agent rescue, and ownerless-clone rescue, with Rust-edition parity. Classification uses the resolved URL — push URL and insteadOf/pushInsteadOf rewrites under the operator's own configuration included — and an unresolvable destination refuses (fail closed). A public URL refuses as a destination even when `salvage_push_remotes` lists it (a new listing through init refuses too); there is no flag that re-allows a public destination. Refused salvage keeps its work in a verified local bundle, and refused TTL rescue falls back to its bundle as it already does for a failed push.
+- Rule text in `AGENTS.md` and the wrkslots user guide: unlanded work is preserved only in a verified local bundle or on a private remote; rescue, salvage, and archived-rescue refs are never pushed to the public remote, and landed branches are archived on the private mirror.
+- Tests: classifier spellings, config refusal, and push-time refusals for a public authority, a public push URL, an insteadOf rewrite to a public URL (fake home, never the real one), and an unresolvable remote; TTL rescue bundles instead of pushing when its destination resolves public. New test files are classified in `validation/components.json` before any gate.
+- Held, deliberately not in this change: a pre-push hook guard (a new global behaviour for every clone; separate design after this lands), deletion of the public refs, and any server-side ruleset (both the owner's call, with a dry-run command list and a reachability note prepared for that decision).
+
+# Acceptance Criteria
+
+- No wrkslots publish path can push to a public remote: the focused tests above pass, including the resolved-URL cases, and a public entry in `salvage_push_remotes` is refused in both editions.
+- Focused wrkslots suites (network, TTL rescue, lifecycle salvage selections) stay green; the change then passes one gate with no waivers.
+- The public refs themselves are untouched by this change: nothing is deleted and nothing is pushed.
+
+# Notes
+
+Number pre-assigned by the coordinator. The scan and mirror evidence lives outside this tree because it necessarily names what this change keeps private; the coordinator holds the paths. Related: the salvage allowlist behaviour (`salvage_push_remotes`) and the TTL rescue executor, both covered above.

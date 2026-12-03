@@ -136,6 +136,15 @@ moving the branch loses nothing. Preservation snapshots belong outside
 2026-10-14 cleanup is recorded in
 `ai_docs/reports/research/2026-10-14-branch-triage/REPORT.md`.
 
+Unlanded work — WIP commits, rescue and salvage refs, stash snapshots — is
+preserved only in a verified local bundle or on a private remote, never on a
+public one (#2728 no-rescue-refs-to-public-remote). This repository's GitHub
+remote is public: do not push rescue, salvage, or archived-rescue refs to it,
+by hand or through a tool, and do not list a public URL in
+`salvage_push_remotes` as a destination (wrkslots refuses the push, resolved URL included). Archive a
+landed branch under `archived/` on the private mirror, not on the public
+remote.
+
 ## Repository Boundary
 
 Everything above describes **this repository** and nothing else.

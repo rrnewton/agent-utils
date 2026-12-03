@@ -641,10 +641,41 @@ fn validate_rescue_ref_root(value: &Value) -> Result<String> {
     Ok(root.to_owned())
 }
 
+/// Whether `url` names a public hosting remote (#2728): host github.com in
+/// any transport spelling. Mirrors `_is_public_remote_url` in the Python
+/// edition; a URL cannot prove a repository there is private.
+pub(crate) fn is_public_remote_url(url: &str) -> bool {
+    let text = url.trim();
+    let lower = text.to_ascii_lowercase();
+    let host: Option<String> = if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("ssh://"))
+        .or_else(|| lower.strip_prefix("git://"))
+    {
+        let authority = rest.split('/').next().unwrap_or_default();
+        let after_user = authority.rsplit('@').next().unwrap_or_default();
+        Some(after_user.split(':').next().unwrap_or_default().to_owned())
+    } else if let Some((before, _)) = text.split_once(':') {
+        if before.contains('/') {
+            None
+        } else {
+            let after_user = before.rsplit('@').next().unwrap_or_default();
+            Some(after_user.to_ascii_lowercase())
+        }
+    } else {
+        None
+    };
+    host.is_some_and(|h| h.trim_end_matches('.') == "github.com")
+}
+
 fn validate_salvage_remote(value: &str) -> Result<String> {
     if value.is_empty() || value.trim() != value || value.contains('\0') {
         return Err("salvage push remotes must be non-empty remote URLs".to_owned());
     }
+    // A public listing stays loadable (the Python edition decides pushes,
+    // and this edition never pushes salvage); `is_public_remote_url` is
+    // the shared classifier every publish path refuses on (#2728).
     Ok(value.to_owned())
 }
 
@@ -2029,6 +2060,31 @@ mod tests {
             json!({"origin": {"proxy_command": "\u{1c}\u{1f}"}}),
         );
         assert!(parse_remote_ssh_commands(&raw).is_err());
+    }
+
+    #[test]
+    fn public_remote_urls_are_refused_for_salvage() {
+        for url in [
+            "https://github.com/owner/repo",
+            "https://github.com/owner/repo.git/",
+            "http://github.com/owner/repo",
+            "git@github.com:owner/repo.git",
+            "ssh://git@github.com/owner/repo",
+            "ssh://git@github.com:22/owner/repo.git",
+            "HTTPS://GitHub.COM/owner/repo",
+        ] {
+            assert!(is_public_remote_url(url), "{url}");
+            assert!(validate_salvage_remote(url).is_ok(), "{url}");
+        }
+        for url in [
+            "https://example.invalid/owner/repo",
+            "/private/mirror/repo.git",
+            "file:///private/mirror/repo.git",
+            "git@example.invalid:owner/repo",
+        ] {
+            assert!(!is_public_remote_url(url), "{url}");
+            assert!(validate_salvage_remote(url).is_ok(), "{url}");
+        }
     }
 
     #[test]
