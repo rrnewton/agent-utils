@@ -7,7 +7,7 @@ assignee: mu-edenwalk
 labels:
 - wrkslots
 created_at: 2026-12-02T10:43:05-05:00
-updated_at: 2026-12-02T10:43:05-05:00
+updated_at: 2026-12-03T08:30:00-05:00
 ---
 
 # Description
@@ -34,4 +34,4 @@ Safety-critical (wrkslots remove/seal): a cold review runs beside the gate. Rela
 
 Accepted residual (coordinator ruling, 2026-12-02): a linked worktree of a repository declared by NO record, hidden deep inside a DECLARED Eden checkout, is not found — neither the mount-pruned walk nor the registration loop sees it. The scan still probes the mount root's own `.git` file (one lstat, no descent), which catches a worktree rooted at the mount root but not deep nesting. Descending a declared Eden tree is exactly the defect being fixed, and a git linked worktree deep inside a declared Eden (non-git VCS) checkout is not a shape produced today. Undeclared mount roots inside a slot refuse by name with the declare-or-move remedy; that replaces silently deleting unknown mounted content and is not a barrier on any declared tree.
 
-Budget measurement and the chosen validate-remove default (at least 10x the measured scan on a large same-filesystem fixture, CPU-seconds) are recorded here once measured, before the fix lands.
+Budget measurement (2026-12-03, booked as measure-2718): the scan took 12.118 CPU-seconds worst of two runs (11.191 best) over a 255,100-directory same-filesystem fixture (250,000 leaf directories), process CPU at load1 ~167-177. Ten times the worst case is 121 seconds; the chosen default in both editions is 600 CPU-seconds (about 49x the measured worst case, roughly 12.7M directories at the measured rate), a hang backstop that may only be raised with --scan-seconds (Python edition). Step A carries the mount pruning, the backstop, and Rust parity; the lock-free scan move (Step B) follows with its own design note after Step A.
