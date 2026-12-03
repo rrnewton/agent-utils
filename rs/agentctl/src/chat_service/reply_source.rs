@@ -311,6 +311,9 @@ pub(crate) struct ReplySourceWatch {
     /// history), so a skewed transcript only shifts these warnings; capture
     /// itself never consults `began`.
     began_at_millis: Option<u64>,
+    /// Told was seeded from the previous process's reply-source record, so a
+    /// restart never re-warns a warn-only block (#2205).
+    seeded: bool,
 }
 
 impl Default for ReplySourceWatch {
@@ -324,6 +327,7 @@ impl Default for ReplySourceWatch {
             held_notice: None,
             runaways_told: BTreeSet::new(),
             began_at_millis: None,
+            seeded: false,
         }
     }
 }
@@ -410,7 +414,9 @@ impl ReplySourceWatch {
                     let miss = Miss {
                         warn_only: entry.answered
                             && entry.block_id != entry.reply_id
-                            && entry.block_at_millis < began,
+                            && entry.block_at_millis.saturating_add(
+                                u64::try_from(self.grace.as_millis()).unwrap_or(u64::MAX),
+                            ) < began,
                         key: entry.key,
                         reply_id: entry.reply_id,
                         block_id: entry.block_id,
@@ -439,6 +445,48 @@ impl ReplySourceWatch {
             self.grace,
             began,
         );
+        // Seed told from the previous process's record (reply-source.json holds
+        // key, reply ID and block time): a restart never re-warns a warn-only
+        // block it already warned about (#2205). Only warn-only entries seed.
+        if !self.seeded {
+            self.seeded = true;
+            if let Some(previous) = state.reply_source_record() {
+                let recorded: Vec<(String, String, u64)> = previous["capture_misses"]
+                    .as_array()
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|entry| entry["kind"] == "late-continuation")
+                            .filter_map(|entry| {
+                                Some((
+                                    entry["key"].as_str()?.to_owned(),
+                                    entry["reply_id"].as_str()?.to_owned(),
+                                    entry["block_at_millis"].as_u64()?,
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for miss in misses.iter().filter(|miss| miss.warn_only) {
+                    if recorded.iter().any(|(key, reply_id, at)| {
+                        key == &miss.key
+                            && reply_id == &miss.reply_id
+                            && at == &miss.block_at_millis
+                    }) {
+                        self.told.insert(
+                            told_key(miss),
+                            Told {
+                                miss: miss.clone(),
+                                kind: Kind::Uncaptured,
+                                coordinator: true,
+                                tried_at_millis: None,
+                                attempts: 0,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         // A miss answered since, by `chat reply` or a later capture, is no longer one; nor is a
         // refused screen table whose request has been answered.
         self.told.retain(|key, told| match told.kind {
@@ -838,9 +886,13 @@ impl ReplySourceWatch {
                     "key": told.miss.key,
                     // No new persisted kind (#2205): a never-printed miss is recorded as
                     // uncaptured, so older readers of this v1 record see no new value.
-                    "kind": match told.kind {
-                        Kind::Uncaptured | Kind::NeverPrinted => "uncaptured",
-                        Kind::ScreenTable => "screen-table-posted",
+                    "kind": if told.miss.warn_only {
+                        "late-continuation"
+                    } else {
+                        match told.kind {
+                            Kind::Uncaptured | Kind::NeverPrinted => "uncaptured",
+                            Kind::ScreenTable => "screen-table-posted",
+                        }
                     },
                     "reply_id": told.miss.reply_id,
                     "block_at_millis": told.miss.block_at_millis,

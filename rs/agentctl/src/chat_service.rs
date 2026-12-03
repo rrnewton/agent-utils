@@ -559,6 +559,15 @@ pub fn late_blocks(
         Box::new(Vec::new),
         source,
     );
+    // Judge lateness by the bridge's clock, not this command's start: the last
+    // reply-source record the service wrote stands for when it last scanned.
+    let state = match state.reply_source_record() {
+        Some(record) => match record["written_at_millis"].as_u64() {
+            Some(written) => state.with_began_at_millis(written),
+            None => state,
+        },
+        None => state,
+    };
     let state = state.with_transcript_replies(Box::new(transcript));
     let entries = state.late_continuation_blocks()?;
     let mut lines = Vec::new();
@@ -18339,6 +18348,18 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             record["capture_misses"].as_array().expect("misses").len(),
             2
         );
+        assert_eq!(
+            record["capture_misses"][0]["kind"], "late-continuation",
+            "{record}"
+        );
+        // A restart (a fresh watch on the same state) warns nobody again: told
+        // is seeded from the record the first watch wrote (#2205 round 6).
+        let mut restarted = reply_source::ReplySourceWatch::with_grace_and_began(
+            Duration::ZERO,
+            candidate.delivered_at_millis + 10_800_000,
+        );
+        restarted.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "no re-warning: {:?}", roots.posts);
         fs::remove_dir_all(root).ok();
     }
 

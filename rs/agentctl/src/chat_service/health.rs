@@ -736,6 +736,17 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
         .and_then(|record| record["capture_misses"].as_array())
         .map(|misses| misses.iter().collect())
         .unwrap_or_default();
+    // Late continuations are counted, never a degraded verdict (#2205, 1539).
+    let (late_misses, misses): (Vec<&Value>, Vec<&Value>) = misses
+        .into_iter()
+        .partition(|miss| miss["kind"] == "late-continuation");
+    let late_line = (running && !late_misses.is_empty()).then(|| {
+        format!(
+            "late continuations: {} late continuation block(s) of {} were not posted;              `agentctl chat late-blocks` lists them",
+            late_misses.len(),
+            configuration.agent_name
+        )
+    });
     if running && !misses.is_empty() {
         problems.degraded.push(format!(
             "{} reply block(s) in {}'s transcript were never captured or never printed \
@@ -1070,6 +1081,9 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
         }
     );
     if let Some(line) = &binding_line {
+        let _ = writeln!(text, "{line}");
+    }
+    if let Some(line) = &late_line {
         let _ = writeln!(text, "{line}");
     }
     for entry in held.iter().take(MAX_LISTED) {

@@ -7141,8 +7141,9 @@ impl BridgeState {
         self
     }
 
-    /// Pretend this process opened the state at `millis` (tests: late blocks).
-    #[cfg(test)]
+    /// Say this process opened the state at `millis`, for judging what is late
+    /// (#2205): a test pretends, and `chat late-blocks` uses the bridge's last
+    /// recorded reply-source time, so the listing shares the bridge's clock.
     pub(crate) fn with_began_at_millis(mut self, millis: u64) -> Self {
         self.began_at_millis = millis;
         self
@@ -7621,6 +7622,7 @@ impl BridgeState {
     /// was written). They are warned about, never posted; `chat late-blocks`
     /// lists them so nothing is unreachable.
     pub fn late_continuation_blocks(&self) -> Result<Vec<LateContinuation>> {
+        let _snapshot = self.lock_state_snapshot()?;
         let records = self.request_records()?;
         let aliases = self.alias_routes_all();
         let known_nonces: BTreeSet<String> = records
