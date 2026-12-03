@@ -42698,7 +42698,7 @@ def test_undeclared_scan_never_descends_across_a_mount(
 
 
 def test_undeclared_scan_probes_declared_mount_root(tmp_path: Path) -> None:
-    """#2718: a declared mount is pruned; only its root .git is probed."""
+    """#2718: a declared Eden mount is pruned; only its root .git is probed."""
 
     slot = tmp_path / "slot"
     mount = slot / "checkout"
@@ -42715,7 +42715,7 @@ def test_undeclared_scan_probes_declared_mount_root(tmp_path: Path) -> None:
         {},
         frozenset(),
         {},
-        declared_paths=frozenset({mount}),
+        eden_paths=frozenset({mount}),
         stat_fn=stat_fn,
         undeclared_mounts=probed_mounts,
     )
@@ -42727,7 +42727,7 @@ def test_undeclared_scan_probes_declared_mount_root(tmp_path: Path) -> None:
         {mount: common},
         frozenset(),
         {},
-        declared_paths=frozenset({mount}),
+        eden_paths=frozenset({mount}),
         stat_fn=stat_fn,
         undeclared_mounts=[],
     )
@@ -42755,6 +42755,129 @@ def test_undeclared_scan_budget_refuses_fail_closed(tmp_path: Path) -> None:
     finally:
         wrkslots._ITEM_DEADLINE.reset(token)
     assert slot.is_dir()
+
+
+def test_undeclared_scan_walks_a_declared_git_mount(tmp_path: Path) -> None:
+    """#2718 MUST 2: a declared Git mount is walked, never pruned.
+
+    Agent teardown deletes through a Git checkout, so an undeclared
+    linked worktree inside a mounted Git checkout must still refuse,
+    exactly as on main. Only Eden mounts are pruned.
+    """
+
+    slot = tmp_path / "slot"
+    mount = slot / "checkout"
+    inner = mount / "deep" / "linked"
+    inner.mkdir(parents=True)
+    common = tmp_path / "outside" / ".git"
+    admin = common / "worktrees" / "linked"
+    admin.mkdir(parents=True)
+    (inner / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    own_common = tmp_path / "own" / ".git"
+    found = wrkslots._undeclared_nested_linked_worktree(
+        slot,
+        {mount: own_common},
+        frozenset(),
+        {},
+        stat_fn=_fake_mount_stat(mount),
+        undeclared_mounts=[],
+    )
+    assert found is not None and found[0] == inner
+
+
+def test_validate_remove_installs_the_default_scan_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#2718: a validate remove with no item deadline gets the scan budget."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    slot_path = prepare_dead_validate_slots(project, ("slot01",))["slot01"]
+    original_mode = stat.S_IMODE(slot_path.stat().st_mode)
+    tree = checkout(project, slot_type="validate")
+    for index in range(300):
+        (tree / f"scan{index:03d}").mkdir()
+    stub_validate_batch_censuses(monkeypatch)
+    monkeypatch.setattr(wrkslots, "_UNDECLARED_SCAN_DEFAULT_CPU_SECONDS", 0.0)
+
+    refused = wrkslots.main(
+        [
+            "--project-root",
+            str(project),
+            "remove",
+            "slot01",
+            "--validate-complete",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--expected-generation",
+            "1",
+        ]
+    )
+
+    assert refused == 3, capsys.readouterr().err
+    assert "CPU work budget" in capsys.readouterr().err
+    assert slot_path.is_dir()
+    # The refusal unwinds through the batch's own seal recovery: the
+    # fence is restored and the seal retired before the refusal is
+    # reported, so nothing is left for `recover` and a retry with a
+    # real budget removes cleanly.
+    config = wrkslots._load_config(str(project), "testhost")
+    assert not wrkslots._validate_batch_seal_journal_path(config).exists()
+    assert stat.S_IMODE(slot_path.stat().st_mode) == original_mode
+    monkeypatch.setattr(wrkslots, "_UNDECLARED_SCAN_DEFAULT_CPU_SECONDS", 600.0)
+    removed = wrkslots.main(
+        [
+            "--project-root",
+            str(project),
+            "remove",
+            "slot01",
+            "--validate-complete",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--expected-generation",
+            "1",
+        ]
+    )
+    assert removed == 0, capsys.readouterr().err
+    assert not slot_path.exists()
+
+
+def test_validate_remove_refuses_an_unstatable_declared_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#2718: an ENOTCONN declared checkout refuses by name; slot kept."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    slot_path = prepare_dead_validate_slots(project, ("slot01",))["slot01"]
+    tree = checkout(project, slot_type="validate")
+    stub_validate_batch_censuses(monkeypatch)
+    real_lstat = os.lstat
+
+    def dead_lstat(path: object) -> os.stat_result:
+        if Path(path) == tree:  # type: ignore[arg-type]
+            raise OSError(errno.ENOTCONN, "transport endpoint is not connected")
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", dead_lstat)
+    refused = wrkslots.main(
+        [
+            "--project-root",
+            str(project),
+            "remove",
+            "slot01",
+            "--validate-complete",
+            "--coordinator-pid",
+            str(os.getpid()),
+            "--expected-generation",
+            "1",
+        ]
+    )
+
+    assert refused == 3, capsys.readouterr().err
+    assert slot_path.is_dir()
 
 
 @pytest.mark.parametrize(

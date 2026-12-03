@@ -1242,11 +1242,14 @@ _AGENT_REMOVE_BATCH_ITEM_SECONDS = 60.0
 #: #2718: CPU budget for one undeclared-nested-linked-worktree scan on a
 #: remove path that has no agent-batch item deadline (a validate remove,
 #: an ordinary remove, retire-pending). This is a hang backstop, not an
-#: interactive timeout: the default is at least 10x the scan measured on
-#: a large same-filesystem fixture (measurement recorded in the issue
-#: Notes), CPU-seconds so it is load-invariant, and ``--scan-seconds``
-#: may only raise it (see ``_resolve_scan_seconds``). On expiry the scan
-#: refuses fail-closed (``moment``) and nothing is deleted.
+#: interactive timeout. Measured 2026-12-03 (both editions' comment):
+#: 12.118 CPU-seconds worst of two runs over a 255,100-directory
+#: same-filesystem fixture at load1 ~167-177 (process CPU, so
+#: load-invariant); 10x that is 121 seconds, and the 600 default is
+#: ~49x the measured worst case (about 12.7M directories at the
+#: measured rate). ``--scan-seconds`` may only raise it (see
+#: ``_resolve_scan_seconds``). On expiry the scan refuses fail-closed
+#: (``moment``) and nothing is deleted.
 _UNDECLARED_SCAN_DEFAULT_CPU_SECONDS = 600.0
 _UNDECLARED_SCAN_MAX_CPU_SECONDS = 3600.0
 #: The ``--scan-seconds`` choice of the command in flight, if any.
@@ -19803,7 +19806,7 @@ def _undeclared_nested_linked_worktree(
     tolerated_paths: AbstractSet[Path],
     cache_patterns_by_checkout: Mapping[Path, tuple[str, ...]],
     *,
-    declared_paths: AbstractSet[Path] = frozenset(),
+    eden_paths: AbstractSet[Path] = frozenset(),
     stat_fn: Callable[[Path], os.stat_result] | None = None,
     undeclared_mounts: list[Path] | None = None,
 ) -> tuple[Path, Path, Path] | None:
@@ -19825,18 +19828,24 @@ def _undeclared_nested_linked_worktree(
     The walk never descends across a mount boundary (#2718): a
     subdirectory on a different filesystem than the slot root (an
     Eden/FUSE checkout is its own mount) is judged without descending.
-    Only the slot's own declared checkout may be pruned that way (its
-    root ``.git`` file is still probed, one lstat, no descent); every
-    other mount root — and any directory whose lstat fails with
+    Only the slot's own *Eden* checkouts (``eden_paths``) may be
+    pruned that way (their root ``.git`` file is still probed, one
+    lstat, no descent): a declared *Git* checkout on its own mount is
+    walked exactly as on main, because agent teardown deletes through
+    it and an undeclared linked worktree inside it must still refuse.
+    Every other mount root — and any directory whose lstat fails with
     anything but ENOENT — is appended to ``undeclared_mounts`` so the
     caller refuses it fail-closed by name.  Accepted residual: a
     linked worktree of a repository declared by no record, hidden deep
-    inside a *declared* mount, is seen by neither this probe nor the
-    registration loop; descending a declared Eden tree is the defect
-    #2718 fixes.  Every 256 directories spends the active CPU budget
-    (#2219 machinery, see ``_item_seconds_left``) and every 4096
-    reports progress on stderr.  ``stat_fn`` is the device seam
-    (``os.lstat`` when not given), resolved at call time.
+    inside a *declared Eden* mount, is seen by neither this probe nor
+    the registration loop; descending a declared Eden tree is the
+    defect #2718 fixes.  Every 256 directories spends the active CPU
+    budget (#2219 machinery, see ``_item_seconds_left``) and every
+    4096 reports progress on stderr; neither backstop can interrupt
+    one blocked syscall (an lstat into a hung FUSE daemon), which is
+    no worse than main, where the walk had no bound at all.
+    ``stat_fn`` is the device seam (``os.lstat`` when not given),
+    resolved at call time.
     """
 
     candidates: list[tuple[Path, Path, Path]] = []
@@ -19917,10 +19926,15 @@ def _undeclared_nested_linked_worktree(
         candidates.append((candidate, repository, common))
 
     device_stat = os.lstat if stat_fn is None else stat_fn
+    root_unstatable = False
     try:
-        root_device: int | None = device_stat(target_slot).st_dev
-    except OSError:
-        root_device = None
+        device_stat(target_slot)
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
+            # The slot root itself cannot be stated (a dead FUSE
+            # mount, say): fail closed by name, as the Rust scan does.
+            mounts.append(target_slot.absolute())
+            root_unstatable = True
     visited = 0
     for dirpath, dirnames, _filenames in os.walk(target_slot):
         visited += 1
@@ -19943,12 +19957,21 @@ def _undeclared_nested_linked_worktree(
                     flush=True,
                 )
         base = Path(dirpath)
+        # Crossing is judged against the parent directory's device,
+        # so descending a declared Git mount does not make every
+        # directory inside it look like a mount of its own.
+        parent_device: int | None = None
+        if not root_unstatable:
+            try:
+                parent_device = device_stat(base).st_dev
+            except OSError:
+                parent_device = None
         kept: list[str] = []
         for name in sorted(dirnames):
             if name == ".git":
                 continue
             child = base / name
-            if root_device is not None:
+            if parent_device is not None:
                 try:
                     child_device = device_stat(child).st_dev
                 except OSError as exc:
@@ -19959,14 +19982,16 @@ def _undeclared_nested_linked_worktree(
                     # say) cannot be proven disposable: fail closed.
                     mounts.append(child.absolute())
                     continue
-                if child_device != root_device:
+                if child_device != parent_device:
                     absolute = child.absolute()
-                    if (
-                        absolute in declared_paths
-                        or absolute in expected_common_by_path
-                    ):
-                        # Own declared checkout: probe its root only.
+                    if absolute in eden_paths:
+                        # Own Eden checkout: probe its root only.
                         classify(absolute, probe=True)
+                        continue
+                    if absolute in expected_common_by_path:
+                        # Own Git checkout on its own mount: walked
+                        # exactly as on main (#2718 MUST 2).
+                        kept.append(name)
                         continue
                     mounts.append(absolute)
                     continue
@@ -19999,10 +20024,12 @@ def _assert_no_cross_repository_target_registrations(
     target_slot = _slot_directory(config, record.slot, record.slot_type).absolute()
     expected_common_by_path: dict[Path, Path] = {}
     declared_paths: set[Path] = set()
+    eden_paths: set[Path] = set()
     for checkout in record.checkouts:
         path = _stored_path(config, checkout.path, "checkout path").absolute()
         declared_paths.add(path)
         if checkout.vcs == "eden":
+            eden_paths.add(path)
             continue
         _relative, repository = _stored_repository_path(config, checkout.repository)
         expected_common_by_path[path] = vcs.common_directory(repository)
@@ -20098,7 +20125,7 @@ def _assert_no_cross_repository_target_registrations(
                 expected_common_by_path,
                 tolerated_paths,
                 cache_patterns_by_checkout,
-                declared_paths=declared_paths,
+                eden_paths=eden_paths,
                 undeclared_mounts=mounts,
             )
         finally:
@@ -20119,6 +20146,16 @@ def _assert_no_cross_repository_target_registrations(
             )
         if mounts:
             mount = sorted(mounts, key=str)[0]
+            if mount in declared_paths or mount in expected_common_by_path:
+                # A declared checkout that cannot even be stated (a
+                # dead Eden daemon, say) is a dead mount, not an
+                # undeclared tree (#2718 SHOULD 1).
+                raise _target_storage_refusal(
+                    _dead_mount_detail(mount, record.slot),
+                    _dead_mount_remedy(mount),
+                    record,
+                    before_any_change=before_any_change,
+                )
             raise _target_storage_refusal(
                 f"mounted tree {mount} inside target slot {record.slot} "
                 "is declared by no record; its contents were not walked "
@@ -21701,7 +21738,7 @@ def _item_budget_refusal(what: str) -> Refusal:
         remedy = (
             "nothing in the slot was deleted and the slot was kept; retry it "
             "later, or remove it alone with 'wrkslots remove "
-            "--no-lock-budget', which has no such budget"
+            "--no-lock-budget' (the undeclared-scan backstop still applies)"
         )
     return Refusal(
         f"this {label} used its {seconds:g}-second CPU work "
@@ -21728,7 +21765,7 @@ def _item_backstop_refusal(what: str) -> Refusal:
         remedy = (
             "nothing in the slot was deleted and the slot was kept; retry it "
             "later, or remove it alone with 'wrkslots remove "
-            "--no-lock-budget', which has no such budget"
+            "--no-lock-budget' (the undeclared-scan backstop still applies)"
         )
     return Refusal(
         f"this {label} exceeded its {wall:g}-second "
@@ -112369,7 +112406,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "raise the undeclared nested linked worktree scan CPU bound to "
             "SECONDS (default: 600 CPU-seconds; may only raise that default, "
             "at most 3600 seconds; the bound is a hang backstop and expiring "
-            "it deletes nothing; default: not given, so the default applies)"
+            "it deletes nothing)"
         ),
     )
     retire_pending.add_argument(
@@ -112937,7 +112974,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "raise the undeclared nested linked worktree scan CPU bound to "
             "SECONDS (default: 600 CPU-seconds; may only raise that default, "
             "at most 3600 seconds; the bound is a hang backstop and expiring "
-            "it deletes nothing; default: not given, so the default applies)"
+            "it deletes nothing)"
         ),
     )
     remove.add_argument(
@@ -113157,7 +113194,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "raise the undeclared nested linked worktree scan CPU bound to "
             "SECONDS (default: 600 CPU-seconds; may only raise that default, "
             "at most 3600 seconds; the bound is a hang backstop and expiring "
-            "it deletes nothing; default: not given, so the default applies)"
+            "it deletes nothing)"
         ),
     )
     remove_validate_batch.add_argument(
