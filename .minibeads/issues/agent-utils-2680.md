@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T09:57:00-05:00
-updated_at: 2026-12-01T09:57:00-05:00
+updated_at: 2026-12-03T06:31:00-05:00
 ---
 
 # Description
@@ -33,3 +33,22 @@ The product has no such race: no product code writes or polls these files. The o
 # Notes
 
 Filed 2026-12-01 by cl-flaketriage for coordb; the number is from coordb. Same family as the torn admission-state reads fixed in gate.py by #1954. Related: owner rule 346.
+
+2026-12-03 (cl-flaketriage): the fix is 88178bfe4. Each of the three helpers writes `<file>.part` and renames it into place with `os.replace`, so the file appears only whole. A comment names the torn read, and every assertion is unchanged.
+
+Focused runs on 88178bfe4: 10 rounds of the three tests, all passed, 30 of 30. They ran with no-new-privs set and the wrkslots sudo guard on; no test was skipped. Per run, load1 was:
+
+| run | start | end |
+|---|---|---|
+| 1 | 160.5 | 158.8 |
+| 2 | 158.8 | 160.2 |
+| 3 | 160.2 | 170.2 |
+| 4 | 170.2 | 170.1 |
+| 5 | 170.1 | 171.8 |
+| 6 | 171.8 | 162.8 |
+| 7 | 162.8 | 161.1 |
+| 8 | 161.1 | 160.7 |
+| 9 | 160.7 | 155.1 |
+| 10 | 155.1 | 159.4 |
+
+Those runs show only that the change breaks nothing. They are not the fix's proof under load. The fix is structural: the identity file now appears only whole, by rename, so no reader can see it created but not yet written, at any load. So no run on a hot host is needed (coordb's review of 88178bfe4, 2026-12-03).
