@@ -5704,6 +5704,16 @@ def _load_config(
             _validate_salvage_push_remote,
         )
     )
+    for _salvage_listing in salvage_push_remotes:
+        if _is_public_remote_url(
+            _salvage_listing
+        ) or _normalize_repository_url(_salvage_listing).startswith("alias:"):
+            print(
+                f"WARNING: salvage push remote {_salvage_listing!r} is not "
+                "a local path or file URL; salvage may push to it only as "
+                "the exact listed destination (#2728)",
+                file=sys.stderr,
+            )
     remote_ssh_commands = (
         ()
         if "remote_ssh_commands" not in raw
@@ -28752,9 +28762,22 @@ class _GitVcs:
         commit: str,
         ref: str,
         authority: _RemoteAuthority,
+        salvage_push_remotes: Sequence[str] = (),
     ) -> None:
         _validate_remote(remote)
         _validate_full_ref(ref, "remote salvage ref")
+        if not _is_local_or_file_destination(
+            authority.url
+        ) and not _salvage_destination_allowed(
+            authority.url, salvage_push_remotes
+        ):
+            raise Refusal(
+                f"salvage destination {authority.url!r} is not a local "
+                "path or file URL and is not listed by exact normalized "
+                "repository URL in salvage_push_remotes (#2728); "
+                "remedy: keep the work in a verified local bundle, or "
+                "list the exact destination"
+            )
         self.assert_salvage_destination_resolved(checkout, remote, authority)
         if _REMOTE_PROOF_SCOPE.get() is not None:
             raise Refusal(
@@ -28783,13 +28806,6 @@ class _GitVcs:
         """
 
         _validate_full_ref(ref, "remote salvage ref")
-        if _normalize_repository_url(url).startswith("alias:"):
-            raise Refusal(
-                f"salvage push destination {url!r} is an SSH-config alias "
-                "whose real target cannot be proven here (#2728); "
-                "remedy: keep the work in a verified local bundle, or "
-                "name the full destination URL"
-            )
         existing = self._remote_ref_sha_at_url(
             isolated, url, ref, env_overrides=object_env
         )
@@ -42517,6 +42533,7 @@ def _salvage_one_checkout(
             facts.commit,
             salvage_ref,
             facts.remote_authority,
+            salvage_push_remotes=config.salvage_push_remotes,
         )
     except Refusal as exc:
         if archive_root is None:
@@ -44340,7 +44357,8 @@ def _salvage_ownerless_checkout(
     )
     _validate_full_ref(ref, "ownerless worktree salvage ref")
     vcs.push_salvage(
-        path, checkout.remote, facts.commit, ref, facts.remote_authority
+        path, checkout.remote, facts.commit, ref, facts.remote_authority,
+        salvage_push_remotes=config.salvage_push_remotes,
     )
     return {
         "checkout": checkout.name,
@@ -94632,12 +94650,6 @@ def _ownerless_clone_push(
 
     if not assignments:
         return
-    if _normalize_repository_url(url).startswith("alias:"):
-        raise Refusal(
-            f"ownerless clone rescue destination {url!r} is an SSH-config "
-            "alias whose real target cannot be proven here (#2728); "
-            "remedy: name the full destination URL"
-        )
     with vcs._isolated_repository(repository.git_dir / "objects") as (isolated, env):
         arguments = ["push", "--porcelain", "--atomic"]
         arguments.extend(f"--force-with-lease={ref}:" for _value, ref in assignments)
@@ -94669,6 +94681,7 @@ def _ownerless_clone_rescue(
     remote_urls: Mapping[str, str],
     *,
     before_push: Callable[[list[dict[str, object]]], None],
+    salvage_push_remotes: Sequence[str] = (),
 ) -> list[dict[str, object]]:
     """Push every planned rescue ref; ``before_push`` journals the plan first.
 
@@ -94680,14 +94693,14 @@ def _ownerless_clone_rescue(
     date = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
     plan, _listings = _ownerless_clone_plan(vcs, slot, date, inventory, remote_urls)
     for repository, url, _entries in plan:
-        authorized = remote_urls[repository.key]
-        if not _is_local_or_file_destination(url) and not _salvage_destination_allowed(
-            url, (authorized,)
-        ):
+        if not _is_local_or_file_destination(
+            url
+        ) and not _salvage_destination_allowed(url, salvage_push_remotes):
             raise Refusal(
                 f"ownerless clone rescue destination {url!r} for repository "
-                f"{repository.key} is not its authorized remote URL "
-                "(#2728); nothing was journaled or pushed"
+                f"{repository.key} is not a local path or file URL and is "
+                "not listed by exact normalized repository URL in "
+                "salvage_push_remotes (#2728); nothing was journaled or pushed"
             )
     receipts: list[dict[str, object]] = [
         {
@@ -95108,7 +95121,8 @@ def _recover_ownerless_clone_steps(
 
         receipts.extend(
             _ownerless_clone_rescue(
-                vcs, target.name, inventory, remote_urls, before_push=journal_plan
+                vcs, target.name, inventory, remote_urls, before_push=journal_plan,
+                salvage_push_remotes=config.salvage_push_remotes,
             )
         )
         receipts = _ownerless_clone_verified_receipts(vcs, inventory, receipts)
@@ -98285,6 +98299,7 @@ def _recover_absent_agent_row(
                 checkout.head,
                 _as_str(receipt["remote_ref"], "agent-row rescue ref"),
                 authority,
+                salvage_push_remotes=config.salvage_push_remotes,
             )
         preserved.append(dict(receipt))
         journal["preserved"] = preserved

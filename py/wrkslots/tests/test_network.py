@@ -269,7 +269,10 @@ def test_https_shaped_remote_fetch_and_salvage_use_transport_helper(
         "https salvage",
     )
     ref = "refs/salvage/testhost/https-shaped"
-    vcs.push_salvage(repository, "origin", commit, ref, authority)
+    vcs.push_salvage(
+        repository, "origin", commit, ref, authority,
+        salvage_push_remotes=(authorized_url,),
+    )
     assert lifecycle.git(remote, "rev-parse", ref).stdout.strip() == commit
 
     commands = proxy_commands(log)

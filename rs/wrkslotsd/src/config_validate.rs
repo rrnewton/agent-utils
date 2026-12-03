@@ -641,32 +641,67 @@ fn validate_rescue_ref_root(value: &Value) -> Result<String> {
     Ok(root.to_owned())
 }
 
-/// Whether `url` names a public hosting remote (#2728): host github.com in
-/// any transport spelling. Mirrors `_is_public_remote_url` in the Python
-/// edition; a URL cannot prove a repository there is private.
-pub(crate) fn is_public_remote_url(url: &str) -> bool {
+/// The lowercased host of a network URL, or None for a local path.
+/// Mirrors `_remote_url_host` in the Python edition (shared test table).
+fn remote_url_host(url: &str) -> Option<String> {
     let text = url.trim();
-    let lower = text.to_ascii_lowercase();
-    let host: Option<String> = if let Some(rest) = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-        .or_else(|| lower.strip_prefix("ssh://"))
-        .or_else(|| lower.strip_prefix("git://"))
-    {
-        let authority = rest.split('/').next().unwrap_or_default();
-        let after_user = authority.rsplit('@').next().unwrap_or_default();
-        Some(after_user.split(':').next().unwrap_or_default().to_owned())
-    } else if let Some((before, _)) = text.split_once(':') {
-        if before.contains('/') {
-            None
-        } else {
-            let after_user = before.rsplit('@').next().unwrap_or_default();
-            Some(after_user.to_ascii_lowercase())
+    if let Some(pos) = text.find("://") {
+        let scheme = &text[..pos];
+        let valid_scheme = !scheme.is_empty()
+            && scheme.chars().enumerate().all(|(i, c)| {
+                if i == 0 {
+                    c.is_ascii_alphabetic()
+                } else {
+                    c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')
+                }
+            });
+        if valid_scheme {
+            let authority = text[pos + 3..].split('/').next().unwrap_or_default();
+            let host = authority
+                .rsplit('@')
+                .next()
+                .unwrap_or_default()
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let host = host.trim_end_matches('.');
+            return if host.is_empty() {
+                None
+            } else {
+                Some(host.to_owned())
+            };
         }
-    } else {
-        None
-    };
-    host.is_some_and(|h| h.trim_end_matches('.') == "github.com")
+    }
+    if let Some(pos) = text.find(':') {
+        let before = &text[..pos];
+        if !before.contains('/') {
+            if let Some((_, host)) = before.rsplit_once('@') {
+                let host = host.to_ascii_lowercase();
+                let host = host.trim_end_matches('.');
+                return if host.is_empty() {
+                    None
+                } else {
+                    Some(host.to_owned())
+                };
+            }
+            let host = before.to_ascii_lowercase();
+            let host = host.trim_end_matches('.');
+            return if host.is_empty() {
+                None
+            } else {
+                Some(host.to_owned())
+            };
+        }
+    }
+    None
+}
+
+/// Whether `url` names a public hosting remote (#2728): host github.com
+/// or any subdomain of it, in any transport spelling. Mirrors
+/// `_is_public_remote_url` in the Python edition (shared test table).
+pub(crate) fn is_public_remote_url(url: &str) -> bool {
+    remote_url_host(url).is_some_and(|h| h == "github.com" || h.ends_with(".github.com"))
 }
 
 /// One canonical spelling of a repository destination (#2728), mirroring
@@ -681,7 +716,19 @@ pub(crate) fn normalize_repository_url(url: &str) -> String {
     {
         return format!("file:{}", &text[7..]);
     }
-    if let Some(pos) = text.find("://") {
+    let scheme_pos = text.find("://").filter(|pos| {
+        let scheme = &text[..*pos];
+        !scheme.is_empty()
+            && !scheme.contains('/')
+            && scheme.chars().enumerate().all(|(i, c)| {
+                if i == 0 {
+                    c.is_ascii_alphabetic()
+                } else {
+                    c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')
+                }
+            })
+    });
+    if let Some(pos) = scheme_pos {
         let rest = &text[pos + 3..];
         let (authority, path) = match rest.split_once('/') {
             Some((a, p)) => (a, p),
@@ -693,6 +740,7 @@ pub(crate) fn normalize_repository_url(url: &str) -> String {
             None => (hostport, ""),
         };
         let mut host = host_raw.to_ascii_lowercase();
+        host = host.trim_end_matches('.').to_owned();
         if !host.contains('.') && host != "localhost" {
             return format!("alias:{text}");
         }
@@ -714,7 +762,7 @@ pub(crate) fn normalize_repository_url(url: &str) -> String {
             format!("repo://{host}:{port}/{path}")
         }
     } else if let Some((before, path)) = text.split_once(':') {
-        if before.contains('/') && !before.contains('@') {
+        if before.contains('/') {
             return format!("local:{text}");
         }
         let host_raw = before.rsplit('@').next().unwrap_or_default();
@@ -722,6 +770,7 @@ pub(crate) fn normalize_repository_url(url: &str) -> String {
             return format!("alias:{text}");
         }
         let mut host = host_raw.to_ascii_lowercase();
+        host = host.trim_end_matches('.').to_owned();
         if host == "ssh.github.com" {
             host = "github.com".to_owned();
         }
@@ -2186,6 +2235,19 @@ mod tests {
             normalize_repository_url("/private/mirror/repo.git"),
             "local:/private/mirror/repo.git"
         );
+        // Shared with the Python spelling table.
+        for (url, normalized, is_public) in [
+            (
+                "https://github.com./owner/repo",
+                "repo://github.com/owner/repo",
+                true,
+            ),
+            ("/path/x://y", "local:/path/x://y", false),
+            ("a/b@c:d", "local:a/b@c:d", false),
+        ] {
+            assert_eq!(normalize_repository_url(url), normalized, "{url}");
+            assert_eq!(is_public_remote_url(url), is_public, "{url}");
+        }
     }
 
     #[test]

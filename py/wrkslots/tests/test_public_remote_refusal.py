@@ -108,6 +108,28 @@ def test_private_remote_urls_are_not_public(url: str) -> None:
     assert cli._validate_salvage_push_remote(url) == url
 
 
+SHARED_SPELLINGS = [
+    # (url, normalized, is_public) — one table, mirrored in the Rust tests.
+    ("https://github.com/Owner/Repo", "repo://github.com/Owner/Repo", True),
+    ("https://github.com/Owner/Repo.git/", "repo://github.com/Owner/Repo", True),
+    ("git@github.com:Owner/Repo.git", "repo://github.com/Owner/Repo", True),
+    ("ssh://git@ssh.github.com:443/Owner/Repo", "repo://github.com/Owner/Repo", True),
+    ("git+ssh://git@github.com/Owner/Repo", "repo://github.com/Owner/Repo", True),
+    ("https://a@b@github.com/Owner/Repo", "repo://github.com/Owner/Repo", True),
+    ("https://github.com./owner/repo", "repo://github.com/owner/repo", True),
+    ("gh:owner/repo", "alias:gh:owner/repo", False),
+    ("/private/mirror/repo.git", "local:/private/mirror/repo.git", False),
+    ("/path/x://y", "local:/path/x://y", False),
+    ("a/b@c:d", "local:a/b@c:d", False),
+]
+
+
+def test_shared_spelling_table() -> None:
+    for url, normalized, is_public in SHARED_SPELLINGS:
+        assert cli._normalize_repository_url(url) == normalized, url
+        assert cli._is_public_remote_url(url) is is_public, url
+
+
 def test_destination_allowed_only_by_exact_normalized_listing() -> None:
     listed = ["https://github.com/Owner/Repo"]
     # Every transport spelling of the one listed repository is allowed.
@@ -153,24 +175,14 @@ def test_salvage_push_refuses_an_unresolvable_remote(tmp_path: Path) -> None:
         )
 
 
-def test_push_salvage_ref_refuses_an_alias_url(tmp_path: Path) -> None:
+def test_push_salvage_refuses_an_unlisted_alias_url(tmp_path: Path) -> None:
     repo, _remote = _repo(tmp_path)
     head = _git(repo, "rev-parse", "HEAD")
-    with pytest.raises(cli.Refusal, match="alias"):
-        cli._GitVcs()._push_salvage_ref(
-            repo, {}, "gh:owner/repo", head,
-            "refs/salvage/testhost/slot-a/work",
-        )
-
-
-def test_ownerless_clone_push_refuses_an_alias_url(tmp_path: Path) -> None:
-    stub = cli._CloneRepository(
-        key="repo", git_dir=tmp_path, checkouts=(), configured_remotes=(), tips=()
-    )
-    with pytest.raises(cli.Refusal, match="alias"):
-        cli._ownerless_clone_push(
-            cli._GitVcs(), stub, "gh:owner/repo",
-            [("a" * 40, "refs/rescue/slot-a-20261114")],
+    _git(repo, "remote", "set-url", "origin", "gh:owner/repo")
+    with pytest.raises(cli.Refusal, match="not listed"):
+        cli._GitVcs().push_salvage(
+            repo, "origin", head, "refs/salvage/testhost/slot-a/work",
+            _authority("gh:owner/repo"),
         )
 
 
@@ -184,23 +196,26 @@ def test_ttl_refuses_an_insteadof_rewrite_to_an_unlisted_public_remote(
 ) -> None:
     repo, _remote = _repo(tmp_path)
     _git(repo, "remote", "set-url", "origin", "mirror:repo")
-    _write_global(
-        '[url "https://github.com/owner/repo"]\n\tinsteadOf = mirror:\n',
-    )
+    _git(repo, "config", "url.https://github.com/owner/repo.insteadOf", "mirror:")
     vcs = cli._GitVcs()
     assert not cli._ttl_push_allowed(vcs, repo, "origin", ())
     assert cli._ttl_push_allowed(
         vcs, repo, "origin", ("https://github.com/owner/reporepo",)
     )
+    # A rewrite only the global configuration knows is never the push's
+    # destination: the alias itself is judged, and it is not listed.
+    _git(repo, "config", "--unset", "url.https://github.com/owner/repo.insteadOf")
+    _write_global(
+        '[url "https://example.invalid/owner/repo"]\n\tinsteadOf = mirror:\n',
+    )
+    assert not cli._ttl_push_allowed(vcs, repo, "origin", ())
 
 
 def test_ttl_bundles_instead_of_pushing_to_a_rewritten_public_remote(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, remote = _repo(tmp_path)
-    _write_global(
-        f'[url "https://github.com/owner/repo"]\n\tinsteadOf = {remote}\n',
-    )
+    _git(repo, "config", "url.https://github.com/owner/repo.insteadOf", str(remote))
     (repo / "work.txt").write_text("stranded\n", encoding="utf-8")
 
     receipt = cli._execute_ttl_rescue(
