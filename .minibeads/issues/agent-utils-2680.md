@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T09:57:00-05:00
-updated_at: 2026-12-03T06:31:00-05:00
+updated_at: 2026-12-03T07:12:00-05:00
 ---
 
 # Description
@@ -52,3 +52,22 @@ Focused runs on 88178bfe4: 10 rounds of the three tests, all passed, 30 of 30. T
 | 10 | 155.1 | 159.4 |
 
 Those runs show only that the change breaks nothing. They are not the fix's proof under load. The fix is structural: the identity file now appears only whole, by rename, so no reader can see it created but not yet written, at any load. So no run on a hot host is needed (coordb's review of 88178bfe4, 2026-12-03).
+
+Hot-line evidence, 2026-12-03, asked for in review. The host was under the load1 237 line, so each round ran starved in its own transient CPU-quota scope (CPUQuota=25%, a quarter of one CPU), with no-new-privs set and the sudo guard on. That made each round take 81-109 s instead of about 21 s.
+
+The fix (88178bfe4), 10 rounds of the three tests: all passed, 30 of 30, and none tore.
+
+| round | load1 start | load1 end | result |
+|---|---|---|---|
+| 1 | 181.9 | 225.5 | 3 passed |
+| 2 | 225.5 | 204.0 | 3 passed |
+| 3 | 204.0 | 220.3 | 3 passed |
+| 4 | 220.3 | 197.7 | 3 passed |
+| 5 | 197.7 | 189.9 | 3 passed |
+| 6 | 189.9 | 192.6 | 3 passed |
+| 7 | 192.6 | 185.2 | 3 passed |
+| 8 | 185.2 | 191.2 | 3 passed |
+| 9 | 191.2 | 192.9 | 3 passed |
+| 10 | 192.9 | 189.7 | 3 passed |
+
+The old file (88178bfe4~1, main before the fix), the same way: it tore once in 10 rounds. Round 3 failed `test_namespace_local_operator_pid_is_not_proven_dead_from_the_host` at its read (line 975) with `json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)`. That is the gate's signature, which proves the cause. Rounds 1-2 and 4-10 passed. load1 ran 157-195 across those rounds.
