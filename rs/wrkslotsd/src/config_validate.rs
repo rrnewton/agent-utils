@@ -792,6 +792,9 @@ static WARNED_SALVAGE_LISTINGS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::n
 
 fn public_forge_host(url: &str) -> Option<String> {
     let host = remote_url_host(url)?;
+    if is_public_remote_url(url) {
+        return Some(host);
+    }
     for forge in PUBLIC_FORGE_HOSTS {
         if host == forge || host.ends_with(&format!(".{forge}")) {
             return Some(host);
