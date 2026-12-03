@@ -17195,7 +17195,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                         Ok(None | Some(QueueMessageState::Cancelled)) => {
                             checked_a_queue = true;
                         }
-                        Err(error) if !present(queue_name) => {
+                        Err(_) if !present(queue_name) => {
                             // No record by that name: its queue cannot be
                             // addressed by it. The lineage queues below are
                             // the ones that could hold the prompt.
