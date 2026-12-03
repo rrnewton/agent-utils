@@ -18528,6 +18528,98 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         fs::remove_dir_all(root).ok();
     }
 
+    // #2205 round 8: a pending seed entry expires once its request is no
+    // longer retained, so health's late count cannot carry it forever.
+    #[test]
+    fn a_pending_seed_entry_expires_with_its_request() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        state
+            .submit_reply(&key, "001", "first")
+            .expect("store first");
+        let at = Some(candidate.delivered_at_millis);
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let state = state
+            .with_transcript_replies(Box::new(HeldBlocks(vec![chat_runtime::TranscriptBlock {
+                identifier: "002".into(),
+                body: "old two".into(),
+                at_millis: at,
+            }])))
+            .with_reply_source(source);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut first = reply_source::ReplySourceWatch::with_grace_and_began(
+            Duration::ZERO,
+            candidate.delivered_at_millis + 7_200_000,
+        );
+        let mut roots = RecordingRoots::default();
+        first.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
+        // A watch seeded from that record, stepped on a state that retains no
+        // requests at all: the entry expires out of that state's record.
+        let other_root = test_scratch_root().join(format!(
+            "agentctl-chat-service-{}-{}",
+            std::process::id(),
+            NEXT_STATE.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        fs::create_dir(&other_root).expect("other root");
+        let other_source = crate::chat_transcript::SharedReplySource::default();
+        *other_source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let other = BridgeState::initialize(&other_root, state.config().clone())
+            .expect("other state")
+            .with_transcript_replies(Box::new(FollowedEmpty))
+            .with_reply_source(other_source);
+        let mut seeded = reply_source::ReplySourceWatch::seeded_with(
+            Duration::ZERO,
+            candidate.delivered_at_millis + 10_800_000,
+            &state,
+        );
+        seeded.step(&other, &manager, &stop, delivery, Some(&mut roots));
+        let record = other.reply_source_record().expect("recorded");
+        assert!(
+            record["capture_misses"]
+                .as_array()
+                .expect("misses")
+                .iter()
+                .all(|miss| miss["kind"] != "late-continuation"),
+            "{record}"
+        );
+        assert_eq!(roots.posts.len(), 1, "no warning: {:?}", roots.posts);
+        fs::remove_dir_all(root).ok();
+        fs::remove_dir_all(other_root).ok();
+    }
+
     // #2205 MUST 5 (step join): a delivered request whose turn ended with tool calls
     // and no printed block warns the owner once and is recorded; a still-running
     // turn (no boundary in the marks) warns nobody.

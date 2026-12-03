@@ -491,6 +491,13 @@ impl ReplySourceWatch {
             self.grace,
             began,
         );
+        // Pending seed entries expire with their request: once it is no longer
+        // retained (retired or gone), its entry leaves the record and health.
+        if !self.pending_seed.is_empty() {
+            if let Ok(keys) = state.request_keys() {
+                self.pending_seed.retain(|(key, _, _)| keys.contains(key));
+            }
+        }
         // Apply the creation-time seed: a warn-only block the previous process
         // already warned about is told here, so it is never warned again.
         if !self.pending_seed.is_empty() {
