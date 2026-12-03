@@ -9849,6 +9849,12 @@ pub struct PlayQuery {
     /// `#376 read-aloud-blocks`. One block of the message, counting from 0 in the order the
     /// preparation listed them. Omitted, the whole message.
     pub block: Option<usize>,
+    /// `#2625 vibe-talk-read-aloud-block0-asked-twice`. Why the page asks for this audio: a
+    /// short slug naming the reader's gesture (`tap`, `jump`) or the page's own machinery
+    /// (`resume`, `view-switch`, `retry`, `autoplay`), recorded on the request's log line so a
+    /// repeated ask can be told from a reader asking again. Omitted by pages older than the
+    /// field. At most 32 lowercase letters, digits, `-` and `_`.
+    pub reason: Option<String>,
 }
 
 fn millis(duration: std::time::Duration) -> u64 {
@@ -9881,6 +9887,19 @@ pub async fn play_speech(
     }) {
         return Err(ApiError::bad_request(
             "selection must be 1 to 64 letters, digits, '-' or '_'",
+        ));
+    }
+    // `#2625`: the ask's reason, validated as the failure reports' reasons are
+    // (`speech_playback_failure`): a short slug, or nothing from an older page.
+    if query.reason.as_deref().is_some_and(|reason| {
+        reason.is_empty()
+            || reason.len() > 32
+            || !reason
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    }) {
+        return Err(ApiError::bad_request(
+            "reason must be 1 to 32 lowercase letters, digits, '_' or '-'",
         ));
     }
     // `SpeechTicket` found it live a moment ago, but it can lapse in between.
@@ -9958,6 +9977,8 @@ pub async fn play_speech(
         // length of what it was asked to say. `#375 read-aloud-latency`.
         said_chars = said.chars().count(),
         block = query.block,
+        // `#2625`: why the page asked — a reader's gesture or the page's own machinery.
+        reason = query.reason.as_deref(),
         session = session.map(|session| session.generation),
         turn = session.map(|session| session.turn),
         session_reused = session.map(|session| session.reused),

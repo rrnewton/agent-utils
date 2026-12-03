@@ -1259,7 +1259,7 @@ async fn read_aloud_logs_each_phase_and_never_the_message() {
         tokio::task::yield_now().await;
     }
     assert_eq!(
-        call(&harness, "GET", &url, None, None).await,
+        call(&harness, "GET", &format!("{url}?reason=resume"), None, None).await,
         StatusCode::OK
     );
     assert_eq!(
@@ -1311,6 +1311,9 @@ async fn read_aloud_logs_each_phase_and_never_the_message() {
     let audible = line_with("read-aloud reached audible playback");
     assert!(audible.contains("tap_to_speech_ms=1210"), "{audible}");
     assert!(audible.contains("tap_to_audible_ms=543"), "{audible}");
+    // `#2625 vibe-talk-read-aloud-block0-asked-twice`: the ask itself names why it was made.
+    let asked = line_with("read-aloud audio reached the server");
+    assert!(asked.contains("reason=\"resume\""), "{asked}");
     assert!(
         !text.contains(SPOKEN),
         "message text reached the INFO log:\n{text}"

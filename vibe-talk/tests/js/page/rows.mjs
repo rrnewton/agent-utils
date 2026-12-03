@@ -3564,7 +3564,7 @@ test("a prepared read PLAYS AS IT ARRIVES, rather than after the ~225 KB an <aud
   assert.equal(page.players.length, 0, "the read was handed to an <audio>, which waits seconds to start");
   assert.equal(page.audioStreams.length, 1, "the prepared read was not fetched");
   const [stream] = page.audioStreams;
-  assert.match(stream.url, /^\/api\/v1\/speech\/ticket-for-1000000000000000001\?selection=tap-[0-9a-f]{16}$/);
+  assert.match(stream.url, /^\/api\/v1\/speech\/ticket-for-1000000000000000001\?selection=tap-[0-9a-f]{16}&reason=tap$/);
   assert.equal(stream.options.cache, "no-store");
   const audio = page.audio;
 

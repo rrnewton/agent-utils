@@ -5356,6 +5356,11 @@ const TUNING_BANDS = {
   // show for Read to start there: a visible slice a reader can recognise,
   // never the whole screenful (a tall first item would never start).
   MEANINGFUL_VISIBLE_PX: [8, 200, "visible pixels of the first item for Read to start there"],
+  // `#2625 vibe-talk-read-aloud-block0-asked-twice`. Asks for one block on one ticket by the
+  // page's own machinery (resume, view switch, retry) without a fresh gesture: one would let
+  // a single cut-off read give up at the first hiccup it exists to ride out, and a far larger
+  // count lets a stuck resume ask a vendor to say the same block over and over.
+  READ_REASK_LIMIT: [1, 5, "asks for one block on one ticket without a fresh gesture before the read skips the block"],
   MIN_READ_PREROLL_MS: [0, 0, "the least pre-roll before a cold chunk (0 turns it off)"],
   MAX_READ_PREROLL_MS: [500, 5000, "the most pre-roll before a cold chunk"],
   DEFAULT_READ_PREROLL_MS: [100, 1000, "the default pre-roll before a cold chunk"],

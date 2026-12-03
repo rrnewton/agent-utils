@@ -1,5 +1,5 @@
 // Read-aloud transport and its controls, owned together (`#624 voice-page-modularity`).
-import { browserSpeechChunks, chunkStartSilenceMs, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, sentenceEnds, silenceFrameCount, silentBefore, speechElapsedMs, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
+import { browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, sentenceEnds, silenceFrameCount, silentBefore, speechElapsedMs, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
 import { READ_NO_SPEECH_MS, cloudFailureText } from "../../present/call/index.ts";
 import { DEVICE_SETTINGS, DEFAULT_READ_STEER_WIDTH_PX, MAX_READ_SPEED, MIN_READ_SPEED, clampReadSpeed, clampReadSteerWidth } from "../../core/settings/index.ts";
 import { cardRootOf, idsOf, rowMessages, rowSeen } from "../../view/channel/index.ts";
@@ -10,7 +10,16 @@ import { createFollowPause, createStartScrollWatch, followBand, followBehavior, 
 import type { Message } from "../../contract/index.ts";
 import type { ApiRequestOptions } from "../../core/api/index.ts";
 import type { DeviceSettings, ReadAudioSource } from "../../core/settings/index.ts";
-import type { PreparedBlock, PreparedEntry, SpeechMoment } from "../../core/speech/index.ts";
+import type { PreparedBlock, PreparedEntry, ReadReason, SpeechMoment } from "../../core/speech/index.ts";
+
+/**
+ * `#2625 vibe-talk-read-aloud-block0-asked-twice`. How many times one prepared ticket may be
+ * asked for the same block by the page's own machinery (a held resume, a view-switch carry, a
+ * failure retry) without a fresh gesture from the reader. A gesture asks without limit and
+ * starts the count over. Beyond this the read skips the block: a vendor is never asked to say
+ * the same block over and over by machinery alone.
+ */
+export const READ_REASK_LIMIT = 3;
 import type { AudioPort, SpeechSynthesisPort } from "../../ports/index.ts";
 import type { ElementById } from "../dom/index.ts";
 
@@ -35,7 +44,7 @@ interface Point { x: number; y: number }
  * maps back (`documentModelBlockForListed`). For a message read there is no
  * model and `block` stays the prepared list's own index.
  */
-interface ReadFrom { part: number; block: number | null; piece?: number; offset?: number; recovery?: number; hold?: boolean; chunk?: number }
+interface ReadFrom { part: number; block: number | null; piece?: number; offset?: number; recovery?: number; hold?: boolean; chunk?: number; reason?: ReadReason; heardMs?: number; skipHeard?: boolean }
 
 /**
  * `#1838 vibe-talk-reader-continues-into-thread`. A read captured before a view switch, so the
@@ -50,6 +59,9 @@ export interface ReaderSnapshot {
   block: number | null;
   chunk: number | null;
   paused: boolean;
+  /** `#2625`: how much of the block's audio had been heard at the capture, and whether that was all of it. */
+  heardMs?: number;
+  heardDone?: boolean;
 }
 interface Timeline { startsAt: number | null; endsAt: number; finished: boolean; gaps: readonly (readonly [number, number])[] }
 interface ReadPlayer {
@@ -116,6 +128,10 @@ interface Playing {
   paused: boolean;
   stale?: boolean;
   wasHeld?: boolean;
+  /** `#2625`: how much of the current part's audio had been heard when the read was held, in milliseconds. */
+  heardMs?: number;
+  /** `#2625`: whether that was all of the current part's audio. */
+  heardDone?: boolean;
   utterance?: SpeechSynthesisUtterance | null;
   speechTimer?: ReturnType<typeof setTimeout> | null;
   chunk?: number;
@@ -1411,6 +1427,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       const playing = nowPlaying;
       const segment = playing.segments && typeof playing.segment === "number"
         ? playing.segments[playing.segment] : undefined;
+      const heldAt = heardInSegment(playing);
       return {
         id: String(playing.id),
         parts: Array.isArray(playing.parts) ? playing.parts.map(String) : [String(playing.id)],
@@ -1418,6 +1435,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         block: segment ? segment.block : null,
         chunk: typeof playing.chunk === "number" ? playing.chunk : null,
         paused: playing.paused === true,
+        heardMs: Math.max(playing.heardMs ?? 0, heldAt.heardMs),
+        heardDone: playing.heardDone === true || heldAt.done,
       };
     }
     if (pendingRead !== null) {
@@ -1446,6 +1465,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       part: snapshot.part, block: snapshot.block,
       ...(snapshot.chunk !== null ? { chunk: snapshot.chunk } : {}),
       hold: snapshot.paused,
+      // `#2625`: carried over the switch at the place it had heard to — a block heard whole
+      // is skipped, a block part-heard is played from there, not from its top.
+      reason: "view-switch",
+      heardMs: snapshot.heardMs ?? 0,
+      skipHeard: snapshot.heardDone === true,
     }))();
     return true;
   }
@@ -1776,7 +1800,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (typeof timer.unref === "function") timer.unref();
   }
 
-  function streamingPlayer(url: string, context: AudioContext, clock = readClock()) {
+  function streamingPlayer(url: string, context: AudioContext, clock = readClock(), skipMs = 0) {
+    // `#2625 vibe-talk-read-aloud-block0-asked-twice`. A resumed or carried read's first part
+    // is played from what was already heard: that much of its audio, as it is decoded, is
+    // dropped instead of scheduled, so the voice carries on where it left off.
+    let skipLeftMs = Math.max(0, skipMs);
     const listeners = new Map<string, ((...details: unknown[]) => void)[]>();
     const emit = (type: string, ...details: unknown[]) => {
       for (const fn of listeners.get(type) || []) fn(...details);
@@ -1856,6 +1884,19 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       endIfDone();
     };
     const schedule = (buffer: AudioBuffer) => {
+      // `#2625`: drop what a resumed read already heard, whole buffers or the head of one.
+      if (skipLeftMs > 0) {
+        const drop = Math.min(buffer.length, Math.round((skipLeftMs / 1000) * buffer.sampleRate));
+        skipLeftMs -= (drop / buffer.sampleRate) * 1000;
+        if (drop >= buffer.length) return;
+        if (drop > 0) {
+          const rest = context.createBuffer(buffer.numberOfChannels, buffer.length - drop, buffer.sampleRate);
+          for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
+            rest.getChannelData(channel).set(buffer.getChannelData(channel).subarray(drop));
+          }
+          buffer = rest;
+        }
+      }
       const node = context.createBufferSource();
       node.buffer = buffer;
       node.connect(context.destination);
@@ -2115,9 +2156,18 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * A player for one streamed part: Web Audio as it arrives where the browser can, else `<audio>`.
    * The parts of one read share `clock`, so each begins where the one before it ends.
    */
-  function streamedSpeechPlayer(url: string, clock: { playAt: number }): TransportPlayer {
+  function streamedSpeechPlayer(url: string, clock: { playAt: number }, skipMs = 0): TransportPlayer {
     const context = readAloudAudioContext();
-    return context === null ? deps.browserPorts().audio.element(url) : streamingPlayer(url, context, clock);
+    if (context === null) {
+      const element = deps.browserPorts().audio.element(url);
+      // `#2625`: an element that can seek starts where the read was heard to; one that
+      // cannot (a stream with no ranges) starts the block, as before.
+      if (skipMs > 0) {
+        try { (element as unknown as { currentTime: number }).currentTime = skipMs / 1000; } catch (_error) { /* unseekable */ }
+      }
+      return element;
+    }
+    return streamingPlayer(url, context, clock, skipMs);
   }
 
   // --- reading a message block by block: `#376 read-aloud-blocks` ---------------------------------
@@ -3400,7 +3450,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     } as Playing;
   }
 
-  function jumpReading(index: number) {
+  function jumpReading(index: number, reason: ReadReason = "jump", heardMs = 0) {
     const playing = effectivePlaying();
     if (playing === null || !playing.segments) return false;
     const at = Math.max(0, Math.min(playing.segments!.length - 1, index));
@@ -3423,17 +3473,17 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // `#2266`: a document jump re-enters `readDocument` in its model space:
     // the segment's prepared piece becomes the model block and piece it is of.
     const documentFrom = (): ReadFrom => {
-      if (segment.block === null) return { part: segment.part, block: null, hold };
+      if (segment.block === null) return { part: segment.part, block: null, hold, reason, heardMs };
       const listed = playing.blocks && playing.blocks[segment.part] ? playing.blocks[segment.part]! : null;
-      if (!listed) return { part: segment.part, block: segment.block, hold };
+      if (!listed) return { part: segment.part, block: segment.block, hold, reason, heardMs };
       const { block, piece } = documentModelPieceForListed(listed, playing.document!.kinds, segment.block);
-      return { part: segment.part, block, piece, hold };
+      return { part: segment.part, block, piece, hold, reason, heardMs };
     };
     try {
       // `#1039 documents-read-parity`: a document read is rebuilt from its retained payload.
       deps.guardQuietly(() => playing.kind === "document" && playing.document
         ? readDocument(playing.document, documentFrom())
-        : readAloud(playing.parts, { part: segment.part, block: segment.block, hold }))();
+        : readAloud(playing.parts, { part: segment.part, block: segment.block, hold, reason, heardMs }))();
     } finally {
       readJumping = false;
     }
@@ -3453,6 +3503,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   const segmentRetries = new Set<number>();
 
   /**
+   * `#2625 vibe-talk-read-aloud-block0-asked-twice`. Per ticket-and-block, how often the
+   * page's own machinery has asked without a fresh gesture (`createBlockAskLedger` in
+   * web/src/core/speech): the cap a resume, a view-switch carry or a retry cannot pass.
+   */
+  const blockAskLedger = createBlockAskLedger(READ_REASK_LIMIT);
+
+  /**
    * `#1872`. Try segment `at` once more, on fresh tickets, by the jump path: a part that
    * arrived with no speech in time (`no_audio`), or truncated or undecodable
    * (`malformed`), may be a slow vendor or an aborted prefetch rather than a dead one.
@@ -3462,7 +3519,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (segmentRetries.has(at)) return false;
     segmentRetries.add(at);
     forgetPreparedSpeech();
-    return jumpReading(at);
+    return jumpReading(at, "retry");
   }
 
   /**
@@ -3719,6 +3776,25 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * because its timers are its own; `#554 read-pause-reply-resume`). The position — the block, and
    * where in it the clock had got to, or the sentence — is kept.
    */
+  /**
+   * `#2625 vibe-talk-read-aloud-block0-asked-twice`. How much of the part being heard had been
+   * heard, from its player's own timeline — the arithmetic the sentence light already trusts
+   * (`heardPosition`), with the part's expected length from its text at the learned pace while
+   * its audio is still arriving. A held or carried read resumes from here, never from the top
+   * of a block already heard.
+   */
+  function heardInSegment(playing: Playing): { heardMs: number; done: boolean } {
+    const player = playing.players && typeof playing.segment === "number" ? playing.players[playing.segment] : undefined;
+    const timeline = player && typeof player.timeline === "function" ? player.timeline() : null;
+    if (timeline === null || readAloudContext === null) return { heardMs: playing.heardMs ?? 0, done: false };
+    const segment = playing.segments ? playing.segments[playing.segment || 0] : null;
+    const listed = segment && segment.block !== null && playing.blocks ? playing.blocks[segment.part]?.[segment.block] : null;
+    const chars = Number(listed && listed.chars) || 0;
+    const pace = readSpeed === null ? 1 : readSpeed / 100;
+    const perChar = learnedSecondsPerChar === null ? READ_SECONDS_PER_CHAR / pace : learnedSecondsPerChar;
+    return heardPosition(timeline, readAloudContext.currentTime, chars * perChar * 1000);
+  }
+
   function pauseReading() {
     const playing = nowPlaying;
     if (playing === null || playing.paused) return;
@@ -3738,7 +3814,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     } else {
       return;
     }
-    nowPlaying = { ...nowPlaying!, paused: true, wasHeld: true };
+    const heldAt = heardInSegment(playing);
+    nowPlaying = { ...nowPlaying!, paused: true, wasHeld: true, heardMs: heldAt.heardMs, heardDone: heldAt.done };
     holdReadingSentence(heard);
     mediaSessionState("paused");
     // The strip and the transport, React with them (`renderReadSteer` draws the transport too).
@@ -3822,12 +3899,25 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     nowPlaying = { ...playing, paused: false, stale: false };
     renderReadTransport();
     const at = playing.segment!;
-    if (Array.isArray(playing.segments!) && playing.segments![at]! && jumpReading(at)) return;
+    // `#2625 vibe-talk-read-aloud-block0-asked-twice`. A held read resumes from what was
+    // heard: a block heard to its end is not asked for again (the read goes on to the next
+    // one), and a block part-heard is asked for only because its audio is gone — and then
+    // played from where it was heard to, not from its top.
+    const heldAt = heardInSegment(playing);
+    const done = playing.heardDone === true || heldAt.done;
+    const heardMs = Math.max(playing.heardMs ?? 0, heldAt.heardMs);
+    if (Array.isArray(playing.segments!) && playing.segments![at]!) {
+      if (done) {
+        // Heard to its end and nothing after it: the read is over, not to be asked again.
+        if (at + 1 >= playing.segments!.length) { stopReading(); return; }
+        if (jumpReading(at + 1, "resume")) return;
+      } else if (jumpReading(at, "resume", heardMs)) return;
+    }
     if (playing.kind === "document" && playing.document) {
       const payload = playing.document;
-      deps.guardQuietly(() => readDocument(payload, { part: 0, block: null }))();
+      deps.guardQuietly(() => readDocument(payload, { part: 0, block: null, reason: "resume", heardMs }))();
     } else if (Array.isArray(playing.parts) && playing.parts.length > 0) {
-      deps.guardQuietly(() => readAloud(playing.parts, { part: 0, block: null }))();
+      deps.guardQuietly(() => readAloud(playing.parts, { part: 0, block: null, reason: "resume", heardMs }))();
     }
   }
 
@@ -3888,7 +3978,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       let attempt;
       try {
         // `#1039 documents-read-parity`: a document is tried again as a document, on a fresh ticket.
-        attempt = payload !== null ? readDocument({ ...payload, entry: null }, from) : readAloud(parts, from);
+        attempt = payload !== null ? readDocument({ ...payload, entry: null }, { ...from, reason: "retry" }) : readAloud(parts, { ...from, reason: "retry" });
       } finally {
         readJumping = false;
       }
@@ -4082,8 +4172,29 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     ready: (PreparedEntry | null)[]; objectUrls: string[]; segments: SpeechSegment[];
     sources: string[]; first: number; recovery: number; hold: boolean; onEnded: () => void;
     kind: "message" | "document"; payload: DocumentPayload | null;
+    reason: ReadReason; heardMs: number;
   }) {
-    const { id, parts, ticket, tapBegan, streamed, ready, objectUrls, segments, sources, first, hold, onEnded, kind, payload } = read;
+    const { id, parts, ticket, tapBegan, streamed, ready, objectUrls, segments, sources, hold, onEnded, kind, payload, reason, heardMs } = read;
+    let { first } = read;
+    // `#2625 vibe-talk-read-aloud-block0-asked-twice`. The re-ask cap: machinery (a resume,
+    // a view switch, a retry) may ask one ticket for the same block at most
+    // READ_REASK_LIMIT times without a fresh gesture; a gesture asks freely and resets
+    // the count. Past the cap the read skips the block instead of asking again.
+    if (streamed && segments.length > 0) {
+      const gesture = isGestureReason(reason);
+      while (first < segments.length) {
+        const segment = segments[first]!;
+        const entry = ready[segment.part];
+        const key = `${entry ? entry.url : sources[first]!}|${segment.block === null ? "" : segment.block}`;
+        if (blockAskLedger.ask(key, gesture)) break;
+        first += 1;
+      }
+      if (first >= segments.length) {
+        setReadState("ready");
+        deps.setStatus("That read was asked for too many times; tap it to hear it again.");
+        return;
+      }
+    }
     let { recovery } = read;
     const isDocument = kind === "document";
     const clock = readClock();
@@ -4212,7 +4323,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     };
     const addPlayer = (at: number) => {
       requestBegan[at]! = speechTimingNow();
-      const audio = streamed ? streamedSpeechPlayer(sources[at]!, clock) : deps.browserPorts().audio.element(sources[at]!);
+      // `#2625`: the first part of a resumed or carried read plays from what was heard,
+      // not from its top; every other part starts whole.
+      const audio = streamed ? streamedSpeechPlayer(sources[at]!, clock, at === first ? heardMs : 0) : deps.browserPorts().audio.element(sources[at]!);
       players[at]! = audio;
       // Only the Web Audio player hears its own samples; an `<audio>` element cannot.
       const hearsSpeech = "hearsSpeech" in audio && audio.hearsSpeech === true;
@@ -4438,7 +4551,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    *
    * @param {Array<string>} ids the row's Discord ids, oldest first.
    */
-  async function readAloud(ids: string[], from: ReadFrom | null = null) {
+  async function readAloud(ids: string[], from: ReadFrom | null = null, askedReason?: ReadReason) {
     const tapBegan = speechTimingNow();
     const parts = ids.map(String);
     // THE ROW'S IDENTITY is its first message, everywhere: the highlight, the pending mark and the
@@ -4548,18 +4661,29 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // `#376 read-aloud-blocks`. What is played, in order: every block of every message in the row, or
     // the whole message where it is one block or was not prepared in blocks.
     const segments = streamed ? speechSegments(ready) : parts.map((_part, part) => ({ part, block: null }));
+    // `#2625 vibe-talk-read-aloud-block0-asked-twice`. Why this read asks, named on every
+    // request it makes, so the server's log can tell the reader's gesture from the page's
+    // own machinery (a resume, a view switch, a retry).
+    const reason: ReadReason = from?.reason ?? askedReason ?? (from !== null && from.recovery ? "retry" : "tap");
     const sources = streamed
       ? segments.map((segment) => `${ready[segment.part]!.url}?selection=${selection}` +
-        (segment.block === null ? "" : `&block=${segment.block}`))
+        (segment.block === null ? "" : `&block=${segment.block}`) + `&reason=${reason}`)
       : objectUrls;
     // Where this read starts: the block a jump asked for, else the first.
-    const first = from === null ? 0 : Math.max(0, segments.findIndex((segment) =>
+    let first = from === null ? 0 : Math.max(0, segments.findIndex((segment) =>
       segment.part === from.part && (from.block === null || segment.block === null || segment.block >= from.block)));
+    // `#2625`: a carried read whose block was heard whole starts at the next one — that
+    // block is not asked for again. Nothing unheard left: the read is simply over.
+    if (from?.skipHeard && first >= 0) {
+      if (first + 1 < segments.length) first += 1;
+      else { setReadState("ready"); return; }
+    }
     // `#487 read-aloud-recovery`. How many times this read has been started again after a part failed
     // on the way, since a part last played to its end.
     const recovery = from !== null && Number.isInteger(from.recovery) ? from.recovery! : 0;
     await playPreparedRead({
       id, parts, ticket, tapBegan, streamed, ready, objectUrls, segments, sources, first, recovery,
+      reason, heardMs: from?.heardMs ?? 0,
       kind: "message", payload: null,
       // A jump made while held cues its block up held (`#434 read-aloud-pause`).
       hold: from !== null && from.hold === true,
@@ -4658,8 +4782,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     }
     pendingRead = null;
     const selection = speechSelection();
+    // `#2625`: why this read asks, named on its requests as a message read names it.
+    const reason: ReadReason = from?.reason ?? (from !== null && from.recovery ? "retry" : "tap");
     const sources = segments.map((segment) => `${entry!.url}?selection=${selection}` +
-      (segment.block === null ? "" : `&block=${segment.block}`));
+      (segment.block === null ? "" : `&block=${segment.block}`) + `&reason=${reason}`);
     // `#2266`: `from.block` is the caller's model block; map it to a prepared
     // piece here, the inverse of reporting, and never compare the two spaces.
     // A target past the last spoken piece clamps to the last segment.
@@ -4676,6 +4802,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const recovery = from !== null && Number.isInteger(from.recovery) ? from.recovery! : 0;
     await playPreparedRead({
       id, parts, ticket, tapBegan, streamed: true, ready, objectUrls: [], segments, sources, first, recovery,
+      reason, heardMs: from?.heardMs ?? 0,
       kind: "document", payload,
       hold: from !== null && from.hold === true,
       onEnded: () => {

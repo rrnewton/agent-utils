@@ -25,3 +25,5 @@ export type { DocumentBlockGroup } from "./read-steering.ts";
 export { DEFAULT_READ_PREROLL_MS, chunkStartSilenceMs, silenceFrameCount } from "./preroll.ts";
 export { outputRateFrom } from "./format.ts";
 export { recoveryMayRetry } from "./restored-turns.ts";
+export { createBlockAskLedger, heardPosition, isGestureReason } from "./resume.ts";
+export type { ReadReason } from "./resume.ts";

@@ -1570,6 +1570,53 @@ async fn a_message_of_several_blocks_is_prepared_and_played_block_by_block() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// `#2625 vibe-talk-read-aloud-block0-asked-twice`. A speech request may name why the page
+/// asks (a gesture, a resume, a view switch, a retry, autoplay), for the request's log line;
+/// a request without one, as every older page sends, still plays; one that is not a short
+/// slug is refused before anything is spoken.
+#[tokio::test]
+async fn a_speech_request_names_why_it_asks() {
+    let (mut state, chat, _elevenlabs) =
+        testing::state_from_toml(&testing::config_toml_without_elevenlabs());
+    state.speech = Arc::new(IndependentSpeech);
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    let id = chat.seed(&channel, "Reader", "one block only");
+    let app = router(state);
+    let (status, bytes) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/channels/{READ_CHANNEL}/speech/prepare"),
+        Some(json!({"ids": [id.0]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let prepared: Value = serde_json::from_slice(&bytes).expect("prepared");
+    let url = prepared["prepared"][0]["url"].as_str().expect("ticket");
+    for reason in ["tap", "jump", "resume", "view-switch", "retry", "autoplay"] {
+        let (status, _bytes) = call(&app, "GET", &format!("{url}?reason={reason}"), None).await;
+        assert_eq!(status, StatusCode::OK, "reason {reason} was refused");
+    }
+    let (status, _bytes) = call(&app, "GET", url, None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a request naming no reason was refused"
+    );
+    let long = "x".repeat(33);
+    for bad in ["", "HasCaps", "has.dot", long.as_str()] {
+        let (status, bytes) = call(&app, "GET", &format!("{url}?reason={bad}"), None).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "reason {bad:?} was accepted"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).expect("error")["error"],
+            "bad_request"
+        );
+    }
+}
+
 /// `#486 read-aloud-pieces`. A paragraph of typed "•" bullets is prepared as one piece per bullet
 /// line, each naming the drawn block it is a piece of, and plays without its bullet; a block that
 /// fits in one piece is listed as one piece of one.

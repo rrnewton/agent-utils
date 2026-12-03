@@ -969,7 +969,7 @@ test("...so the tap itself fetches NOTHING and plays the prepared URL straight a
   );
   assert.match(
     page.players[0].url,
-    /^\/api\/v1\/speech\/ticket-for-1000000000000000001\?selection=tap-[0-9a-f]{16}$/,
+    /^\/api\/v1\/speech\/ticket-for-1000000000000000001\?selection=tap-[0-9a-f]{16}&reason=tap$/,
     "the player was not handed the prepared URL for this tap"
   );
   assert.equal(page.players[0].playCount, 1, "nothing was played");
@@ -1118,6 +1118,7 @@ async function blockedRead(options = {}) {
 
 const blockOf = (url) => new URL(url, "http://page").searchParams.get("block");
 const selectionOf = (url) => new URL(url, "http://page").searchParams.get("selection");
+const reasonOf = (url) => new URL(url, "http://page").searchParams.get("reason");
 
 /** Every element in `node`, depth first. */
 const everyElement = (node) => (node.children || []).flatMap((kid) => [kid, ...everyElement(kid)]);
@@ -1746,6 +1747,86 @@ test("`#434 read-aloud-pause`: a resume after the speech ticket ended re-prepare
   assert.equal(page.el("read-steer-count").text(), "2 of 3", "the resume moved the read off the paused block");
   assert.equal(page.audio.state, "running", "the resumed read is not playing");
   assert.equal(page.el("read-aloud-label").text(), "Pause");
+});
+
+test("`#2625 vibe-talk-read-aloud-block0-asked-twice`: a held resume names itself a resume, and Previous at the first block still restarts it as a gesture", async () => {
+  const { page, rows } = await blockedRead({ mediaSession: true });
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  const first = page.audioStreams.at(-1);
+  assert.equal(blockOf(first.url), "0");
+  assert.equal(reasonOf(first.url), "tap", "the tap's own ask does not name itself");
+
+  // Previous at the first block: an explicit gesture, restarting the block from its top,
+  // exactly as before — uncapped, and named a jump.
+  page.mediaSession.handlers.previoustrack();
+  await page.settle();
+  const restarted = page.audioStreams.at(-1);
+  assert.notEqual(restarted, first, "Previous at the first block asked for nothing");
+  assert.equal(blockOf(restarted.url), "0", "Previous at the first block did not restart it");
+  assert.equal(reasonOf(restarted.url), "jump", "the Previous restart does not name itself a gesture");
+
+  // Held, its ticket ended, resumed: the paused block is asked for again (its audio is
+  // gone) — and the ask names itself a resume, not a fresh tap.
+  await page.el("read-next").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "2 of 3");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audio.state, "suspended", "the premise: the read is not paused");
+  page.speechTicketSuffix = "-again";
+  page.setClock(page.clock() + page.speechTicketTtlSeconds * 1000 + 1_000);
+  const streams = page.audioStreams.length;
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.ok(page.audioStreams.length > streams, "the held resume asked for no audio");
+  const resumed = page.audioStreams.at(-1);
+  assert.equal(blockOf(resumed.url), "1", "the held resume did not resume the paused block");
+  assert.equal(reasonOf(resumed.url), "resume", "the held resume's ask does not name itself");
+});
+
+test("`#2625 vibe-talk-read-aloud-block0-asked-twice`: a read carried over a view switch resumes from what was heard, and machinery alone cannot ask one block forever", async () => {
+  const { page, rows } = await blockedRead({ mediaSession: true });
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  const askedFor = (block) => page.audioStreams.filter((stream) => blockOf(stream.url) === block).length;
+  assert.equal(askedFor("0"), 1, "the premise: the tap did not ask for the first block once");
+
+  // Carried over a switch with its first block heard whole: that block is NOT asked for
+  // again; the carried read starts at the next one and names the switch as its reason.
+  const carried = page.pure(`(() => {
+    const owner = readAloudOwner();
+    const snapshot = owner.readerSnapshot();
+    snapshot.heardDone = true;
+    return owner.resumeReader(snapshot);
+  })()`);
+  assert.equal(carried, true, "the carried read was not resumed");
+  await page.settle();
+  assert.equal(askedFor("0"), 1, "a block heard whole was asked for again after the switch");
+  const next = page.audioStreams.at(-1);
+  assert.equal(blockOf(next.url), "1", "the carried read did not carry on at the next block");
+  assert.equal(reasonOf(next.url), "view-switch", "the carried read's ask does not name the switch");
+
+  // Carried again and again with nothing heard (no gesture in between): the first block
+  // is asked for at most READ_REASK_LIMIT times by machinery, then skipped — never the
+  // eight asks of the live log.
+  const again = async () => {
+    page.pure(`(() => {
+      const owner = readAloudOwner();
+      const snapshot = owner.readerSnapshot();
+      snapshot.part = 0;
+      snapshot.block = 0;
+      snapshot.heardDone = false;
+      snapshot.heardMs = 0;
+      return owner.resumeReader(snapshot);
+    })()`);
+    await page.settle();
+  };
+  await again();
+  await again();
+  await again();
+  await again();
+  assert.ok(askedFor("0") <= 4, `machinery asked for the first block ${askedFor("0")} times on one ticket`);
 });
 
 test("`#434 read-aloud-pause`: the device voice stops at the sentence on Pause and says it again on Resume, from the Read button", async () => {
@@ -2444,7 +2525,7 @@ test("a block that says nothing is drawn and skipped, and a message of ONE block
   await rows[1].dispatch("click", {});
   await page.settle();
   const whole = page.audioStreams.at(-1);
-  assert.match(whole.url, /ticket-for-1000000000000000002\?selection=tap-[0-9a-f]{16}$/, "a one-block message was read by block");
+  assert.match(whole.url, /ticket-for-1000000000000000002\?selection=tap-[0-9a-f]{16}&reason=tap$/, "a one-block message was read by block");
   assertReactAlone(page, "a one-block read");
   const mark = page.el("discord-log").children[1].descendants().find((n) => n.className === "msg-author reading-mark");
   assert.equal(mark.text(), "reading");
@@ -5871,7 +5952,7 @@ test("`#1039 documents-read-parity`: a cloud document handed its entry plays it 
   await readDocumentNow(page, { key: "given", texts: ["Given first block here.", "Given second block here."], entry });
   assert.deepEqual(page.prepareCalls, [], "a given entry was prepared again");
   assert.deepEqual(prepareRequests(page), []);
-  assert.match(page.players[0].url, /^\/api\/v1\/speech\/ticket-for-doc-given\?selection=tap-.*&block=0$/,
+  assert.match(page.players[0].url, /^\/api\/v1\/speech\/ticket-for-doc-given\?selection=tap-.*&block=0&reason=tap$/,
     "the given ticket was not the one played");
   assert.equal(page.el("read-steer-count").text(), "1 of 2");
   await playPlayersToEnd(page, 2);

@@ -209,3 +209,45 @@ test("`#2624 vibe-talk-nested-chunk-navigator`: big arrows land on the first chu
   assert.equal(readGroupIndex(starts, 5), 1);
   assert.equal(readGroupIndex([], 0), -1);
 });
+
+test("`#2625 vibe-talk-read-aloud-block0-asked-twice`: how much of a part was heard, and whether that was all of it", () => {
+  const { heardPosition } = SPEECH_PIECES;
+  // Nothing scheduled yet: nothing heard, and not done.
+  assert.deepEqual(heardPosition(null, 10, 5000), { heardMs: 0, done: false });
+  assert.deepEqual(heardPosition({ startsAt: null, endsAt: 0, finished: false, gaps: [] }, 10, 5000), { heardMs: 0, done: false });
+  // Ten seconds arrived (2..12), all of it here: at 7s, five seconds heard, not done.
+  const whole = { startsAt: 2, endsAt: 12, finished: true, gaps: [] };
+  assert.deepEqual(heardPosition(whole, 7, 10000), { heardMs: 5000, done: false });
+  assert.deepEqual(heardPosition(whole, 12, 10000), { heardMs: 10000, done: true });
+  assert.deepEqual(heardPosition(whole, 99, 10000), { heardMs: 10000, done: true }, "past the end heard more than there is");
+  // An underrun's gap (4..6) is silence, not speech: at 8s, four seconds heard.
+  const gapped = { startsAt: 2, endsAt: 12, finished: true, gaps: [[4, 6]] };
+  assert.deepEqual(heardPosition(gapped, 8, 8000), { heardMs: 4000, done: false });
+  assert.deepEqual(heardPosition(gapped, 12, 8000), { heardMs: 8000, done: true });
+  // Still arriving: the expected length rules, so a part is not done early.
+  const arriving = { startsAt: 2, endsAt: 7, finished: false, gaps: [] };
+  assert.deepEqual(heardPosition(arriving, 7, 10000), { heardMs: 5000, done: false });
+  assert.deepEqual(heardPosition(arriving, 7, 4000), { heardMs: 5000, done: true });
+});
+
+test("`#2625 vibe-talk-read-aloud-block0-asked-twice`: machinery may ask one ticket for one block only so often without a gesture", () => {
+  const { createBlockAskLedger, isGestureReason } = SPEECH_PIECES;
+  assert.equal(isGestureReason("tap"), true);
+  assert.equal(isGestureReason("jump"), true);
+  for (const reason of ["resume", "view-switch", "retry", "autoplay"]) {
+    assert.equal(isGestureReason(reason), false, `${reason} counted as a gesture`);
+  }
+  const ledger = createBlockAskLedger(2);
+  // A gesture asks freely and starts the count over.
+  assert.equal(ledger.ask("ticket|0", true), true);
+  assert.equal(ledger.ask("ticket|0", false), true, "the first machinery ask was refused");
+  assert.equal(ledger.ask("ticket|0", false), true, "the second machinery ask was refused");
+  assert.equal(ledger.ask("ticket|0", false), false, "machinery asked a third time without a gesture");
+  assert.equal(ledger.ask("ticket|0", false), false, "machinery asked a fourth time without a gesture");
+  // Another block, and another ticket, keep their own counts.
+  assert.equal(ledger.ask("ticket|1", false), true, "one block's cap starved another");
+  assert.equal(ledger.ask("other|0", false), true, "one ticket's cap starved another");
+  // A fresh gesture on the capped block asks again at once.
+  assert.equal(ledger.ask("ticket|0", true), true, "a gesture was capped");
+  assert.equal(ledger.ask("ticket|0", false), true, "the count did not start over after a gesture");
+});

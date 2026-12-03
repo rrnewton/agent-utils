@@ -4324,7 +4324,7 @@ const autoplay = createAutoplay({
   paneRowFor: (pane, id, card) => paneRowFor(pane, id, card),
   read: (row) => (row.hasAttribute("data-card")
     ? guardQuietly(() => readAloudOwner().readCardAloud(row))()
-    : guardQuietly(() => readAloudOwner().readAloud(idsOf(row)))()),
+    : guardQuietly(() => readAloudOwner().readAloud(idsOf(row), null, "autoplay"))()),
   setStatus: (text) => setStatus(text),
 });
 
