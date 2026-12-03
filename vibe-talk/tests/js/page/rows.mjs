@@ -6113,8 +6113,10 @@ test("#2720: a dismissed summaries banner stays dismissed over a reload", async 
   await signIn(first);
   await first.el("summarizer-health-dismiss").click();
   await first.settle();
-  const page = newPage(first.storage);
-  page.summarizerWarning = first.summarizerWarning;
+  assert.equal(first.storage.get("vibe-talk.voice.summarizer-banner-dismissed"), "degraded:message");
+  // The server's state is arranged before a line of the page runs: its first request goes
+  // out while the script is still loading, and must already find the failure standing.
+  const page = reloadWith(first.storage, [], (p) => { p.summarizerWarning = first.summarizerWarning; });
   await signIn(page);
   assert.equal(page.el("summarizer-health-banner").hidden, true, "a reload re-opened a dismissed banner");
   assert.equal(page.el("summarizer-health-marker").hidden, false, "a reload lost the marker");
