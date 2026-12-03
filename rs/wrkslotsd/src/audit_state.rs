@@ -1628,6 +1628,52 @@ struct NestedGitRun {
     stderr: Vec<u8>,
 }
 
+/// The program `nested_git_run` starts: Git, unless a test on this thread named a stand-in (#2754).
+fn nested_git_program() -> std::ffi::OsString {
+    #[cfg(test)]
+    if let Some(program) = nested_git_seams::PROGRAM.with(|program| program.borrow().clone()) {
+        return program;
+    }
+    std::ffi::OsString::from("git")
+}
+
+/// This process's CPU as `nested_git_run` counts it: the real reading, unless a test on this
+/// thread holds it still (#2754).
+fn nested_git_cpu_seconds() -> f64 {
+    #[cfg(test)]
+    if let Some(seconds) = nested_git_seams::OWN_CPU.with(|seconds| seconds.get()) {
+        return seconds;
+    }
+    process_cpu_seconds()
+}
+
+/// The running Git child's live CPU as `nested_git_run` counts it: the real reading, unless a
+/// test on this thread injects one (#2754).
+fn nested_git_live_cpu_seconds(pid: u32) -> Option<f64> {
+    #[cfg(test)]
+    if let Some(reading) = nested_git_seams::LIVE_CPU
+        .with(|reading| reading.borrow_mut().as_mut().map(|reading| reading(pid)))
+    {
+        return reading;
+    }
+    live_pid_cpu_seconds(pid)
+}
+
+/// Test-only stand-ins for `nested_git_run`'s program and CPU readings, per thread, so a test
+/// can make the live child reading alone reach the allowance (#2754).
+#[cfg(test)]
+mod nested_git_seams {
+    use std::cell::{Cell, RefCell};
+
+    type LiveReading = Box<dyn FnMut(u32) -> Option<f64>>;
+
+    thread_local! {
+        pub(super) static PROGRAM: RefCell<Option<std::ffi::OsString>> = const { RefCell::new(None) };
+        pub(super) static OWN_CPU: Cell<Option<f64>> = const { Cell::new(None) };
+        pub(super) static LIVE_CPU: RefCell<Option<LiveReading>> = const { RefCell::new(None) };
+    }
+}
+
 /// Run one judgment Git command with the oracle's controlled
 /// environment and bound; every failure is the refusal text.
 fn nested_git_run(
@@ -1653,7 +1699,7 @@ fn nested_git_run(
             args_text.join(" ")
         )));
     }
-    let mut command = std::process::Command::new("git");
+    let mut command = std::process::Command::new(nested_git_program());
     command.args([
         "--no-pager",
         "--no-replace-objects",
@@ -1700,11 +1746,11 @@ fn nested_git_run(
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
     let started = std::time::Instant::now();
-    let cpu_before = process_cpu_seconds();
+    let cpu_before = nested_git_cpu_seconds();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            budget.spent_seconds += process_cpu_seconds() - cpu_before;
+            budget.spent_seconds += nested_git_cpu_seconds() - cpu_before;
             return Err(refuse(format!("cannot execute Git: {error}")));
         }
     };
@@ -1725,13 +1771,13 @@ fn nested_git_run(
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
-                let live = live_pid_cpu_seconds(child.id()).unwrap_or(0.0);
-                let cpu_elapsed = process_cpu_seconds() - cpu_before + live;
+                let live = nested_git_live_cpu_seconds(child.id()).unwrap_or(0.0);
+                let cpu_elapsed = nested_git_cpu_seconds() - cpu_before + live;
                 let wall_elapsed = started.elapsed().as_secs_f64();
                 if cpu_elapsed >= seconds || wall_elapsed >= wall_backstop_seconds(seconds) {
                     let _ = child.kill();
                     let _ = child.wait();
-                    budget.spent_seconds += process_cpu_seconds() - cpu_before;
+                    budget.spent_seconds += nested_git_cpu_seconds() - cpu_before;
                     return Err(refuse(format!(
                         "git {} did not finish within {} CPU seconds",
                         args_text.join(" "),
@@ -1743,7 +1789,7 @@ fn nested_git_run(
             Err(error) => break Err(error),
         }
     };
-    budget.spent_seconds += process_cpu_seconds() - cpu_before;
+    budget.spent_seconds += nested_git_cpu_seconds() - cpu_before;
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
     match status {
@@ -2319,8 +2365,12 @@ fn judge_audited_nested(
 
 #[cfg(test)]
 mod nested_git_tests {
-    use super::{judge_nested_git, NestedGitBudget};
+    use super::{
+        judge_nested_git, nested_git_run, nested_git_seams, NestedGitBudget, NestedGitRun,
+    };
+    use std::cell::Cell;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
 
     fn git(cwd: &Path, args: &[&str]) {
         let status = std::process::Command::new("git")
@@ -2474,6 +2524,115 @@ mod nested_git_tests {
         let error = judge(&repo, &cache).unwrap_err();
         assert!(error.contains(&outside.display().to_string()), "{error}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #2754: a running Git child's CPU counts toward the command's allowance through the live
+    // reading. A stand-in for Git that waits and burns no CPU, this thread's own CPU held at
+    // 0.0 and an injected live reading make that reading alone decide; no verdict depends on
+    // real CPU or wall time.
+
+    /// Installs the stand-in program and the readings on this thread; clears them on drop.
+    struct Seams;
+
+    impl Seams {
+        fn install(program: &Path, live: impl FnMut(u32) -> Option<f64> + 'static) -> Self {
+            nested_git_seams::PROGRAM
+                .with(|slot| *slot.borrow_mut() = Some(program.as_os_str().to_owned()));
+            nested_git_seams::OWN_CPU.with(|slot| slot.set(Some(0.0)));
+            nested_git_seams::LIVE_CPU.with(|slot| *slot.borrow_mut() = Some(Box::new(live)));
+            Seams
+        }
+    }
+
+    impl Drop for Seams {
+        fn drop(&mut self) {
+            nested_git_seams::PROGRAM.with(|slot| *slot.borrow_mut() = None);
+            nested_git_seams::OWN_CPU.with(|slot| slot.set(None));
+            nested_git_seams::LIVE_CPU.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    fn stand_in_git(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("git");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn run_stand_in(dir: &Path) -> Result<NestedGitRun, String> {
+        let mut budget = NestedGitBudget {
+            total_seconds: 10.0,
+            spent_seconds: 0.0,
+        };
+        nested_git_run(
+            &dir.join(".git"),
+            &[std::ffi::OsString::from("rev-parse")],
+            &mut budget,
+        )
+    }
+
+    #[test]
+    fn a_live_git_reading_at_the_allowance_refuses_the_command() {
+        let dir = temp("live-at-allowance");
+        let release = dir.join("release");
+        // Ends on its own only when released. The reading releases it at read 200, a hang
+        // guard: an allowance that counts the reading kills it at the first read, and one
+        // that ignores it lets the command succeed instead of waiting for the wall backstop.
+        let program = stand_in_git(
+            &dir,
+            &format!(
+                "while [ ! -e '{}' ]; do sleep 0.01; done",
+                release.display()
+            ),
+        );
+        let reads = Rc::new(Cell::new(0_usize));
+        let counted = Rc::clone(&reads);
+        let seams = Seams::install(&program, move |_pid| {
+            counted.set(counted.get() + 1);
+            if counted.get() == 200 {
+                std::fs::write(&release, b"").unwrap();
+            }
+            Some(10.0)
+        });
+        let result = run_stand_in(&dir);
+        drop(seams);
+        let error = result.err().expect("the allowance refuses the command");
+        assert!(
+            error.contains("did not finish within 10 CPU seconds"),
+            "{error}"
+        );
+        assert_eq!(reads.get(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_git_reading_just_under_the_allowance_lets_the_command_finish() {
+        let dir = temp("live-under-allowance");
+        let release = dir.join("release");
+        // Waits until the first live reading has been taken, then succeeds.
+        let program = stand_in_git(
+            &dir,
+            &format!(
+                "while [ ! -e '{}' ]; do sleep 0.01; done",
+                release.display()
+            ),
+        );
+        let reads = Rc::new(Cell::new(0_usize));
+        let counted = Rc::clone(&reads);
+        let seams = Seams::install(&program, move |_pid| {
+            counted.set(counted.get() + 1);
+            if counted.get() == 1 {
+                std::fs::write(&release, b"").unwrap();
+            }
+            Some(9.99)
+        });
+        let result = run_stand_in(&dir);
+        drop(seams);
+        let run = result.expect("a reading under the allowance lets the command finish");
+        assert!(run.success, "code {}", run.code);
+        assert!(reads.get() >= 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

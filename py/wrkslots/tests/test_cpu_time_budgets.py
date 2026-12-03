@@ -7,7 +7,11 @@ no verdict depends on real wall time.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import threading
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -147,3 +151,232 @@ def test_census_completes_when_wall_passes_old_wall_budget(
     measured, _counters = fixture.run(100000)
     assert measured["subject"].status == "complete"
     assert measured["subject"].bytes == fixture.expected_bytes("subject")
+
+
+# #2754: a running child's CPU is sampled live (``cli._live_pid_cpu_seconds``) because it reaches
+# the process total only once the child is reaped. These tests inject that reading, so the
+# children below sleep or block and burn no real CPU: only the injected value can reach a
+# budget, and no verdict depends on real CPU or wall time.
+
+
+class LiveChildReading:
+    """Inject the live child CPU reading in one census phase and count the polls it answered.
+
+    ``phase`` is ``binding`` (the root-binding worker), ``walk`` (a traversal worker before
+    the root reaches its finalize phase) or ``finalize`` (a finalizing traversal worker).
+    Every other poll reads 0.0.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, value: float, phase: str) -> None:
+        self.value, self.phase = value, phase
+        self.operation = ""
+        self.finalizing = False
+        self.injected = 0
+        real_worker = cli._run_audit_cache_worker
+        real_resume = cli._resume_audit_cache_root
+
+        def worker(
+            operation: str,
+            work: Callable[[], Mapping[str, object]],
+            *,
+            deadline: cli._CensusBudget | float,
+            result_limit: int,
+        ) -> Mapping[str, object]:
+            previous, self.operation = self.operation, operation
+            try:
+                return real_worker(operation, work, deadline=deadline, result_limit=result_limit)
+            finally:
+                self.operation = previous
+
+        def resume(
+            cache: cli.CacheDirectory,
+            root_identity: Sequence[int],
+            root: dict[str, object],
+            *,
+            budget: cli._AuditWorkBudget,
+            deadline: cli._CensusBudget | float,
+            finalize: bool = True,
+        ) -> bool:
+            previous = self.finalizing
+            self.finalizing = finalize and root.get("phase") == "finalize"
+            try:
+                return real_resume(
+                    cache, root_identity, root, budget=budget, deadline=deadline, finalize=finalize
+                )
+            finally:
+                self.finalizing = previous
+
+        monkeypatch.setattr(cli, "_run_audit_cache_worker", worker)
+        monkeypatch.setattr(cli, "_resume_audit_cache_root", resume)
+        monkeypatch.setattr(cli, "_live_pid_cpu_seconds", self.read)
+
+    def current_phase(self) -> str:
+        if self.operation == "root binding":
+            return "binding"
+        if self.operation == "traversal":
+            return "finalize" if self.finalizing else "walk"
+        return ""
+
+    def read(self, _pid: int) -> float | None:
+        if self.current_phase() == self.phase:
+            self.injected += 1
+            return self.value
+        return 0.0
+
+
+@pytest.mark.parametrize(
+    ("phase", "status"),
+    [("binding", "error"), ("walk", "error"), ("finalize", "partial")],
+)
+def test_census_counts_a_live_child_reading_that_reaches_the_cpu_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, status: str
+) -> None:
+    fixture = _fixture(tmp_path, {"subject": (2,)})
+    FakeClocks().install(monkeypatch)
+    # The fixture's census runs with a 5-second CPU limit; its own CPU reads 0.0 throughout.
+    reading = LiveChildReading(monkeypatch, 5.0, phase)
+    measured, _counters = fixture.run(100000)
+    assert reading.injected >= 1
+    assert measured["subject"].status == status
+    assert measured["subject"].bytes is None
+
+
+@pytest.mark.parametrize("phase", ["binding", "walk", "finalize"])
+def test_census_completes_with_a_live_child_reading_just_under_the_cpu_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    fixture = _fixture(tmp_path, {"subject": (2,)})
+    FakeClocks().install(monkeypatch)
+    reading = LiveChildReading(monkeypatch, 4.99, phase)
+    measured, _counters = fixture.run(100000)
+    assert reading.injected >= 1
+    assert measured["subject"].status == "complete"
+    assert measured["subject"].bytes == fixture.expected_bytes("subject")
+
+
+class BlockedChild:
+    """A child in its own process group that waits on a pipe the test holds, burning no CPU."""
+
+    def __init__(self) -> None:
+        read_fd, self.write_fd = os.pipe()
+        try:
+            self.process = subprocess.Popen(
+                [sys.executable, "-c", "import os,sys; os.read(int(sys.argv[1]), 1)", str(read_fd)],
+                pass_fds=(read_fd,),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        finally:
+            os.close(read_fd)
+
+    def release(self) -> None:
+        os.write(self.write_fd, b"x")
+
+    def close(self) -> None:
+        os.close(self.write_fd)
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+        for stream in (self.process.stdout, self.process.stderr):
+            if stream is not None:
+                stream.close()
+
+
+class InjectedChildReading:
+    """Answer every live read of ``child`` with ``value``, releasing it at read ``release_at``.
+
+    A reading just under the allowance releases the child at the first read, so the command
+    finishes once the reading has been consulted. A reading at the allowance releases it only
+    at a late read, a hang guard: a budget that counts the reading kills the child at the first
+    read, and one that ignores it lets the command finish instead of hanging.
+    """
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        child: BlockedChild,
+        value: float,
+        *,
+        release_at: int,
+    ) -> None:
+        self.child, self.value, self.release_at = child, value, release_at
+        self.reads = 0
+        monkeypatch.setattr(cli, "_live_pid_cpu_seconds", self.read)
+
+    def read(self, pid: int) -> float | None:
+        assert pid == self.child.process.pid
+        self.reads += 1
+        if self.reads == self.release_at:
+            self.child.release()
+        return self.value
+
+
+# Each check: (command seconds, item seconds or None, own CPU at the call, the reading that
+# reaches the allowance). "own" is a command's CPU allowance with no item active (as for a
+# nested-Git judgment), "item" is the remove-agent-batch item total, and "item-command" is a
+# command's own allowance while an item is active.
+_COMMUNICATE_CHECKS = {
+    "own": (5.0, None, 0.0, 5.0),
+    "item": (1000.0, 60.0, 50.0, 10.0),
+    "item-command": (5.0, 60.0, 0.0, 5.0),
+}
+
+
+def _communicate_with_reading(
+    monkeypatch: pytest.MonkeyPatch, check: str, value: float, *, release_at: int
+) -> tuple[BlockedChild, InjectedChildReading, object]:
+    seconds, item_seconds, own_cpu, _limit = _COMMUNICATE_CHECKS[check]
+    clocks = FakeClocks().install(monkeypatch)
+    refusal = cli.Refusal("the injected CPU refusal")
+    child = BlockedChild()
+    reading = InjectedChildReading(monkeypatch, child, value, release_at=release_at)
+    context = (
+        None if item_seconds is None else cli._AgentRemoveBatchContext({}, item_seconds=item_seconds)
+    )
+    outcome: object
+    try:
+        with cli._agent_batch_item_deadline(context):
+            clocks.cpu = own_cpu
+            try:
+                outcome = cli._communicate_within(
+                    child.process,
+                    None,
+                    seconds=seconds,
+                    what="the injected command",
+                    timeout_refusal=None,
+                    cpu_refusal=refusal,
+                )
+            except cli.Refusal as caught:
+                assert caught is refusal
+                outcome = caught
+    finally:
+        child.close()
+    return child, reading, outcome
+
+
+@pytest.mark.parametrize("check", sorted(_COMMUNICATE_CHECKS))
+def test_communicate_within_counts_a_live_child_reading_that_reaches_the_allowance(
+    monkeypatch: pytest.MonkeyPatch, check: str
+) -> None:
+    limit = _COMMUNICATE_CHECKS[check][3]
+    child, reading, outcome = _communicate_with_reading(monkeypatch, check, limit, release_at=100)
+    assert isinstance(outcome, cli.Refusal)
+    # Counted at the first read, before the hang guard could release the child, so only the
+    # budget's group kill ended it.
+    assert reading.reads == 1
+    assert child.process.returncode is not None and child.process.returncode < 0
+
+
+@pytest.mark.parametrize("check", sorted(_COMMUNICATE_CHECKS))
+def test_communicate_within_lets_a_command_finish_with_a_live_reading_just_under_it(
+    monkeypatch: pytest.MonkeyPatch, check: str
+) -> None:
+    limit = _COMMUNICATE_CHECKS[check][3]
+    child, reading, outcome = _communicate_with_reading(
+        monkeypatch, check, limit - 0.01, release_at=1
+    )
+    assert outcome == (b"", b"")
+    assert reading.reads >= 1
+    assert child.process.returncode == 0
