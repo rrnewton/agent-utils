@@ -27,7 +27,7 @@ from agentctl.errors import (
 )
 from agentctl.sessions import Sessions
 from agentctl.stop_recovery import stop_refusal_message
-from agentctl.subagents import AgentRecord
+from agentctl.subagents import AgentRecord, token_marker
 import agentctl.codex_goal as native_goal
 from .test_herdr_subagents import FakeManagedClient
 
@@ -2327,7 +2327,7 @@ def test_suggestion4_captured_advice_cannot_retire_a_replacement_and_replays_exa
     command = shlex.split(message.split("Recovery command: ", 1)[1])
     assert command == [
         "agentctl", "--registry=" + str(sessions.registry), "--herdr-bin=missing herdr's $(literal)",
-        "stop", "foreign", "--retire-dead-adoption", "--expected-token=" + token,
+        "stop", "foreign", "--retire-dead-adoption", "--expected-token=" + token_marker(token),
         "--expected-record-sha256=" + digest,
     ]
     replacement = path.read_bytes()
@@ -2341,7 +2341,9 @@ def test_suggestion4_captured_advice_cannot_retire_a_replacement_and_replays_exa
     assert cli.main(command[1:]) == 0
     completed = json.loads(capsys.readouterr().out)
     assert completed["retired_dead_adoption"] is True
-    assert (Path(completed["archive"]) / "agent.json").read_bytes() == raw
+    assert token not in completed["archive"]
+    archived = next((sessions.registry / "archive").glob("foreign-*"))
+    assert (archived / "agent.json").read_bytes() == raw
 
 
 @pytest.mark.parametrize("proof", ["alive", "unknown", "error", "identity-lock-error"])
@@ -2414,8 +2416,10 @@ def test_suggestion4_older_cli_retirement_and_stop_only_boundary_use_real_privat
     assert captured.err == ""
     result = json.loads(captured.out)
     assert result["retired_dead_adoption"] is True and result["record_sha256"] == digest
-    assert (Path(result["archive"]) / "agent.json").read_bytes() == raw
-    assert not (Path(result["archive"]) / "queue").exists()
+    assert token not in result["archive"]
+    archived = next((sessions.registry / "archive").glob("foreign-*"))
+    assert (archived / "agent.json").read_bytes() == raw
+    assert not (archived / "queue").exists()
 
 
 def test_retired_queue_item_is_set_aside_without_replacing_the_cancelled_copy(

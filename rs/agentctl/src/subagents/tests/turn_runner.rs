@@ -541,7 +541,7 @@ fn status_names_the_retirement_command_instead_of_another_edition() {
         probe,
         format!(
             "agent \"worker\" is a headless turn-runner worker (mode \"headless\", backend \"tmux\"); this agentctl does not drive turn runners. Once its runner has exited, retire it with: agentctl stop worker --expected-token={}",
-            worker.token
+            crate::subagents::token_marker(&worker.token)
         )
     );
     assert!(!probe.contains("Python"));

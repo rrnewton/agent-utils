@@ -304,7 +304,8 @@ mod tests {
         assert_eq!(
             context.command(&recovery),
             format!(
-                "agentctl '--registry=/work/record dir/'\"'\"'registry'\"'\"'' '--herdr-bin=-herdr $literal '\"'\"'quoted'\"'\"'' stop worker --expected-token=-generation --recover-legacy-adoption --expected-record-sha256={digest} --skip-cloud-halt"
+                "agentctl '--registry=/work/record dir/'\"'\"'registry'\"'\"'' '--herdr-bin=-herdr $literal '\"'\"'quoted'\"'\"'' stop worker --expected-token={} --recover-legacy-adoption --expected-record-sha256={digest} --skip-cloud-halt",
+                crate::subagents::token_marker("-generation")
             )
         );
         assert_eq!(
@@ -393,7 +394,7 @@ mod tests {
         let context = StopContext::new(Path::new("/work/registry"), Path::new("literal-herdr"));
         assert_eq!(
             context.command(&action),
-            format!("agentctl --registry=/work/registry --herdr-bin=literal-herdr stop foreign --retire-dead-adoption --expected-token=-generation --expected-record-sha256={digest}")
+            format!("agentctl --registry=/work/registry --herdr-bin=literal-herdr stop foreign --retire-dead-adoption --expected-token={} --expected-record-sha256={digest}", crate::subagents::token_marker("-generation"))
         );
         assert_eq!(
             action.clone().for_assertions(&StopOptions::default()),

@@ -22,7 +22,7 @@ import agentctl.subagents as subagents_module
 from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane, PaneShellProof
 from agentctl.errors import AgentDeliveryError, HerdrUnavailable
 from agentctl.sessions import Sessions
-from agentctl.subagents import AgentRecord, ManagedAgents
+from agentctl.subagents import AgentRecord, ManagedAgents, token_marker
 from .test_agentctl_adopt import prepare_legacy_dead, setup_foreign
 from .test_herdr_subagents import FakeManagedClient, setup
 
@@ -2983,7 +2983,7 @@ def test_stop_refusal_managed_dead_command_is_quoted_and_bound_to_failed_generat
     recovery = _stop_recovery_argv(captured.err)
     assert recovery == [
         "agentctl", "--registry=" + str(selected), "--herdr-bin=" + binary,
-        "stop", "worker", "--expected-token=" + token,
+        "stop", "worker", "--expected-token=" + token_marker(token),
     ]
     assert record_path.read_bytes() == original and fake.closed == []
 
@@ -3001,7 +3001,7 @@ def test_stop_refusal_managed_dead_command_is_quoted_and_bound_to_failed_generat
     assert cli.main(recovery[1:]) == 0
     stopped = json.loads(capsys.readouterr().out)
     assert stopped["managed_dead"] is True and fake.closed == ["w1:t1"]
-    assert Path(stopped["archive"]).name == "worker-" + token
+    assert Path(stopped["archive"]).name == "worker-" + token_marker(token)
 
 
 @pytest.mark.parametrize("edition", ["primary", "legacy"])
@@ -3050,7 +3050,7 @@ def test_stop_refusal_legacy_adoption_command_binds_exact_raw_digest(
     assert "legacy record has no identity-bound" in captured.err
     recovery = _stop_recovery_argv(captured.err)
     assert recovery[3:] == [
-        "stop", "foreign", "--expected-token=" + token,
+        "stop", "foreign", "--expected-token=" + token_marker(token),
         "--recover-legacy-adoption", "--expected-record-sha256=" + digest,
     ]
     assert record_path.read_bytes() == original and fake.closed == []
@@ -3213,7 +3213,7 @@ def test_stop_refusal_pending_revive_uses_only_the_journal_generation(
     if asserted:
         assert advice[3:] == ["doctor"]
     else:
-        assert advice[3:] == ["revive", "worker", "--expected-token=" + old.token]
+        assert advice[3:] == ["revive", "worker", "--expected-token=" + token_marker(old.token)]
         assert cli.main(advice[1:]) == 0
         assert json.loads(capsys.readouterr().out)["revived"] is True
         assert len(fake.launched) == 2 and fake.closed == [old.tab_id]
