@@ -42775,8 +42775,11 @@ def test_validate_complete_kill_mid_scan_recovers_and_retries(
     project, _repository, _remote = make_project(tmp_path)
     slot_path = prepare_dead_validate_slots(project, ("slot01",))["slot01"]
     original_mode = stat.S_IMODE(slot_path.stat().st_mode)
+    # Inside the checkout, not the slot root: the slot directory itself
+    # is judged strictly, the walked checkout tree is not.
+    tree = checkout(project, slot_type="validate")
     for index in range(300):
-        (slot_path / f"scan{index:03d}").mkdir()
+        (tree / f"scan{index:03d}").mkdir()
     interrupted = raw_command_with_census_authority_stub(
         project,
         "remove",
