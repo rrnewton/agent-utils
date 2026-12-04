@@ -604,7 +604,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         entry.phase = "handed";
         const credential = outgoingQueuedUnder.has(entry.id)
           ? outgoingQueuedUnder.get(entry.id)! : currentCredential();
-        outgoingJobs.set(entry.id, { credential, stopped: false, cancel: null, attemptOver: false });
+        const job: DispatchJob = { credential, stopped: false, cancel: null, attemptOver: false };
+        outgoingJobs.set(entry.id, job);
+        watchHanded(entry, job);
       }
       persistOutgoingMessages();
       renderOutgoingEverywhere();
@@ -620,6 +622,59 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       persistOutgoingMessages();
       pumpOutgoing();
     });
+  }
+
+  /** The outcome-ask body for a handed post: where its wire says it goes, under its key. */
+  function handedBody(entry: DispatchEntry): OutgoingBody {
+    const wire = entry.wire && entry.wire.text === entry.remaining ? entry.wire : null;
+    const body: OutgoingBody = { text: entry.remaining, idempotency_key: entry.id };
+    const replyTo = wire ? wire.replyTo : (entry.replyTo && !entry.continueIn ? entry.replyTo : null);
+    const threadId = wire ? wire.threadId : (entry.continueIn || entry.threadId || null);
+    if (replyTo) body.reply_to = replyTo;
+    if (threadId) body.thread_id = threadId;
+    if ((wire ? wire.postToMain : entry.postToMain === true) && !entry.continueIn) body.post_to_main = true;
+    if ((wire ? wire.raw : entry.raw === true) && !entry.continueIn) body.raw = true;
+    return body;
+  }
+
+  /**
+   * While a handed post's settle has not arrived, ask what became of it, one ask at a
+   * time: the event is the way a settle is learned, and this is its safety net for a
+   * page whose stream is down or was reconnected across the settle. It posts nothing:
+   * the outcome route only ever answers. An answer settles the row through the same
+   * `noteSendSettled` the event drives.
+   */
+  function watchHanded(entry: DispatchEntry, job: DispatchJob): void {
+    const tick = () => {
+      if (job.stopped || job.attemptOver || outbox.get(entry.id) !== entry || entry.phase !== "handed") return;
+      outgoingOutcome(entry, handedBody(entry), 0, null).then((answer) => {
+        if (job.stopped || job.attemptOver || outbox.get(entry.id) !== entry || entry.phase !== "handed") return;
+        if (answer && answer.state === "failed") {
+          noteSendSettled(entry.id, {
+            state: "failed", posted: 0, parts: [],
+            detail: String(answer.detail || ""), retryable: true,
+          });
+          return;
+        }
+        if (answer && answer.error === "partially_posted") {
+          noteSendSettled(entry.id, {
+            state: "partial", posted: Math.max(0, Number(answer.posted) || 0), parts: [],
+            unsent: typeof answer.unsent === "string" ? answer.unsent : "",
+            detail: typeof answer.detail === "string" ? answer.detail : null,
+          });
+          return;
+        }
+        if (answer && answer.state !== "posting" &&
+            (Array.isArray(answer.parts) ? answer.parts.length : answer.posted)) {
+          noteSendSettled(entry.id, { state: "posted", posted: 1, parts: [] });
+          return;
+        }
+        deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
+      }, () => {
+        if (!job.stopped && !job.attemptOver) deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
+      });
+    };
+    deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
   }
 
   /**
