@@ -540,7 +540,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     // been attempted before, is a backlog and goes at once.
     const eligible = [...outbox.values()].filter((entry) =>
       entry.state === "sending" && entry.phase === "queued" && !needsPlacing(entry) &&
-      IDEMPOTENCY_KEY.test(entry.id) && entry.remaining);
+      !entry.resolveOnly && IDEMPOTENCY_KEY.test(entry.id) && entry.remaining);
     if (!eligible.length) return;
     if (eligible.length < 2 && eligible.every((entry) => entry.fresh)) return;
     let marked = false;
@@ -795,7 +795,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     // hand-over takes, or a lone send, which starts below as it always has.
     const batchBacklog = [...outbox.values()].filter((entry) =>
       entry.state === "sending" && entry.phase === "queued" && !needsPlacing(entry) &&
-      IDEMPOTENCY_KEY.test(entry.id) && entry.remaining).length >= 2;
+      !entry.resolveOnly && IDEMPOTENCY_KEY.test(entry.id) && entry.remaining).length >= 2;
     // Starting one can finish it at once — signed out, offline — and that asks for a pump of its own, which
     // makes this one go round again (`outgoingPump`).
     outgoingPump.pump(() => {
