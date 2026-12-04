@@ -20034,17 +20034,25 @@ def _undeclared_nested_linked_worktree(
                 note_unstatable(base, exc)
                 continue
         entries: list[os.DirEntry[str]] | None = None
+
+        def list_entries() -> list[os.DirEntry[str]]:
+            iterator = os.scandir(base)
+            try:
+                return list(iterator)
+            finally:
+                close = getattr(iterator, "close", None)
+                if close is not None:
+                    close()
+
         try:
-            with os.scandir(base) as iterator:
-                entries = list(iterator)
+            entries = list_entries()
         except OSError as exc:
             if exc.errno == errno.ENOENT:
                 # A directory removed mid-scan: rescan it once, and
                 # refuse if it is still inconsistent (#2757, liaison
                 # 1695). It is never silently dropped.
                 try:
-                    with os.scandir(base) as iterator:
-                        entries = list(iterator)
+                    entries = list_entries()
                 except OSError as retry_exc:
                     note_unstatable(base, retry_exc)
             else:
