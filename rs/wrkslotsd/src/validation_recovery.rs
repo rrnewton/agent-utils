@@ -3463,6 +3463,30 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    /// A Python driver file for ONE oracle call (`#2761`). The lib tests run in parallel threads of one
+    /// process, so a name keyed only by the process id was shared: one test truncated or deleted the file
+    /// while another's Python was starting on it, which then ran an empty script, exited 0 with no output,
+    /// and failed as "oracle json". Each call writes its own file (process id plus a counter), and the
+    /// caller removes it after the call.
+    fn driver_file(name: &str, source: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("wrkslotsd-{name}-{}-{n}.py", std::process::id()));
+        std::fs::write(&path, source).expect("driver");
+        path
+    }
+
+    /// The oracle's JSON answer, or a panic naming what the Python child printed (`#2761`).
+    fn oracle_json(output: &std::process::Output) -> Value {
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "oracle json: {error}; stdout {:?}; stderr {:?}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+
     const DRIVER: &str = r####"import json, sys
 sys.path.insert(0, "py")
 from pathlib import Path
@@ -3528,6 +3552,35 @@ else:
 print(json.dumps(out, sort_keys=True))
 "####;
 
+    #[test]
+    fn concurrent_oracle_calls_never_share_a_driver_file() {
+        // `#2761`: many threads ask for a driver at once, as parallel lib tests do; every call gets its own
+        // path, written whole, and removing one leaves the others in place.
+        let source = "print('driver')\n".repeat(64);
+        let paths: Vec<PathBuf> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| driver_file("validation-driver-race", &source)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("thread"))
+                .collect()
+        });
+        let distinct: std::collections::BTreeSet<&PathBuf> = paths.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            paths.len(),
+            "driver paths shared: {paths:?}"
+        );
+        let _ = std::fs::remove_file(&paths[0]);
+        for path in &paths[1..] {
+            assert_eq!(std::fs::read_to_string(path).expect("driver read"), source);
+        }
+        for path in &paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     fn fixture(tag: &str) -> (Cfg, PathBuf) {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
@@ -3560,11 +3613,7 @@ print(json.dumps(out, sort_keys=True))
     }
 
     fn oracle(root: &Path, case: &str) -> Value {
-        let driver = std::env::temp_dir().join(format!(
-            "wrkslotsd-validation-driver-{}.py",
-            std::process::id()
-        ));
-        std::fs::write(&driver, DRIVER).expect("driver");
+        let driver = driver_file("validation-driver", DRIVER);
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -3585,7 +3634,7 @@ print(json.dumps(out, sort_keys=True))
             "oracle failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice(&output.stdout).expect("oracle json")
+        oracle_json(&output)
     }
 
     fn attempt<T>(result: Result<T>) -> Value
@@ -3754,11 +3803,7 @@ except Exception as exc:
             None,
             true,
         ));
-        let driver = std::env::temp_dir().join(format!(
-            "wrkslotsd-validation-facts-driver-{}.py",
-            std::process::id()
-        ));
-        std::fs::write(&driver, FACTS_DRIVER).expect("driver");
+        let driver = driver_file("validation-facts-driver", FACTS_DRIVER);
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -3781,7 +3826,7 @@ except Exception as exc:
             "oracle failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let expected: Value = serde_json::from_slice(&output.stdout).expect("oracle json");
+        let expected: Value = oracle_json(&output);
         assert_eq!(mine, expected);
         assert!(!driver.exists(), "validation driver leaked: {driver:?}");
         let _ = std::fs::remove_dir_all(&root);
@@ -3996,11 +4041,7 @@ print(json.dumps(out, sort_keys=True))
             &record_target,
             &|path| crate::remove_write::assert_slot_unused(path, i64::from(std::process::id())),
         );
-        let driver = std::env::temp_dir().join(format!(
-            "wrkslotsd-validation-disposition-driver-{}.py",
-            std::process::id()
-        ));
-        std::fs::write(&driver, DISPOSITION_DRIVER).expect("driver");
+        let driver = driver_file("validation-disposition-driver", DISPOSITION_DRIVER);
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -4024,7 +4065,7 @@ print(json.dumps(out, sort_keys=True))
             "oracle failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let expected: Value = serde_json::from_slice(&output.stdout).expect("oracle json");
+        let expected: Value = oracle_json(&output);
         match (&mine, expected.get("ok").and_then(Value::as_str)) {
             (Ok((disp, _, _)), Some(value)) => {
                 let mine_value = match disp {
@@ -4061,6 +4102,8 @@ print(json.dumps(out, sort_keys=True))
             &record_target,
             &|path| crate::remove_write::assert_slot_unused(path, i64::from(std::process::id())),
         );
+        // Its own driver: the first call's file was removed after that call (`#2761`).
+        let driver = driver_file("validation-disposition-driver", DISPOSITION_DRIVER);
         let output = std::process::Command::new("python3")
             .arg(&driver)
             .arg(&root)
@@ -4079,7 +4122,7 @@ print(json.dumps(out, sort_keys=True))
             "oracle failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let expected: Value = serde_json::from_slice(&output.stdout).expect("oracle json");
+        let expected: Value = oracle_json(&output);
         let Err(error) = mine else {
             panic!("expected shape refusal, got {mine:?} vs oracle {expected}");
         };
