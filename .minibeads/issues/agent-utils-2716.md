@@ -3,11 +3,11 @@ title: 'agentctl-retire-dead-pane-missing-record: a dead record whose Herdr agen
 status: open
 priority: 2
 issue_type: bug
-assignee: mu-bootrecovery
+assignee: mu-bootrecovery2
 labels:
 - agentctl
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T20:13:00-05:00
+updated_at: 2026-12-03T21:04:00-05:00
 ---
 
 # Description
@@ -34,3 +34,5 @@ A dead managed record cannot be retired when its pid is gone and its Herdr agent
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Staffed with mu-bootrecovery, after #2687 (same retire code). Related: #2687, #2662.
+
+Restaffed 2026-12-03 with mu-bootrecovery2 (was mu-bootrecovery).

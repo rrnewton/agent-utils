@@ -3,9 +3,9 @@ title: 'headless-repin-test-single-shot-liveness: judge the post-crash repin fro
 status: open
 priority: 2
 issue_type: bug
-assignee: mu-bootrecovery
+assignee: mu-bootrecovery2
 created_at: 2026-12-01T12:04:00-05:00
-updated_at: 2026-12-01T12:04:00-05:00
+updated_at: 2026-12-03T21:04:00-05:00
 ---
 
 # Description
@@ -26,3 +26,5 @@ Judge from event order instead of a single-shot read: the pin for the second gen
 # Notes
 
 Sequenced after #2662 agentctl-revive-old-generation-pane-not-found. The gate red that filed this was waived for landing 1b of #2668 headless-wrapper-quarantines-inputs-on-crash-restart after paired rate probes on both trees came back equal-zero.
+
+Restaffed 2026-12-03 with mu-bootrecovery2 (was mu-bootrecovery).

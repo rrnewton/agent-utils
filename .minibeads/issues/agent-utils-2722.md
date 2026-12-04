@@ -3,12 +3,12 @@ title: 'vibe-talk-summaries-health-live-push: summaries-health changes reach the
 status: open
 priority: 2
 issue_type: feature
-assignee: unassigned
+assignee: mu-summhealth
 labels:
 - vibe-talk
 - summaries
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T20:13:00-05:00
+updated_at: 2026-12-03T21:04:00-05:00
 ---
 
 # Description
@@ -30,3 +30,5 @@ Summaries-health changes (a class or kind appears or clears) reach the page only
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Unstaffed. A follow-up to #2720; starts after #2720 lands.
+
+Staffed 2026-12-03 with mu-summhealth.

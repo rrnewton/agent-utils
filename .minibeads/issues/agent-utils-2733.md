@@ -3,12 +3,12 @@ title: 'agentctl-workspace-hygiene: a team''s Herdr workspace keeps the coordina
 status: open
 priority: 2
 issue_type: feature
-assignee: unassigned
+assignee: mu-ownerasks
 labels:
 - agentctl
 - herdr
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T20:13:00-05:00
+updated_at: 2026-12-03T21:04:00-05:00
 ---
 
 # Description
@@ -30,3 +30,5 @@ The owner asked that a team's Herdr workspace keep the coordinator's agentctl co
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Unstaffed. An owner request. Related: #2716, #2662.
+
+Staffed 2026-12-03 with mu-ownerasks.

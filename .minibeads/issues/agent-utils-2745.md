@@ -3,12 +3,12 @@ title: 'agentctl-tabs-direct-reports-after-coordinator: the Herdr tab order puts
 status: open
 priority: 2
 issue_type: feature
-assignee: unassigned
+assignee: mu-ownerasks
 labels:
 - agentctl
 - herdr
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T20:13:00-05:00
+updated_at: 2026-12-03T21:04:00-05:00
 ---
 
 # Description
@@ -35,3 +35,5 @@ So lanes whose names sort early come before pinned lieutenants.
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Unstaffed. Small. An owner directive relayed by the other team's lead.
+
+Staffed 2026-12-03 with mu-ownerasks.

@@ -3,12 +3,12 @@ title: 'vibe-talk-summaries-agent-cert-named: an agent certificate in place of t
 status: open
 priority: 1
 issue_type: feature
-assignee: unassigned
+assignee: mu-summhealth
 labels:
 - vibe-talk
 - summaries
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T20:13:00-05:00
+updated_at: 2026-12-03T21:04:00-05:00
 ---
 
 # Description
@@ -31,3 +31,5 @@ Summaries authenticate with the client identity file set in `summaries.llm.clien
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Owner priority. Unstaffed.
+
+Staffed 2026-12-03 with mu-summhealth.

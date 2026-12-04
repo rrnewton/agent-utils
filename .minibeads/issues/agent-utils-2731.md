@@ -3,12 +3,12 @@ title: 'agentctl-native-session-every-harness: every retired lane''s archive kee
 status: open
 priority: 2
 issue_type: feature
-assignee: unassigned
+assignee: mu-ownerasks
 labels:
 - agentctl
 - harness
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T20:13:00-05:00
+updated_at: 2026-12-03T21:04:00-05:00
 ---
 
 # Description
@@ -32,3 +32,5 @@ The owner wants any past agent to be resumable, so every retired lane's archived
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Unstaffed. An owner request.
+
+Staffed 2026-12-03 with mu-ownerasks.
