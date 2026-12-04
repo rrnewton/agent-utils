@@ -42988,17 +42988,17 @@ def test_scan_listing_failure_refuses_fail_closed(
     failing = blocked if where == "inner" else slot_root
     real_scandir = os.scandir
 
-    def dead_scandir(path: object) -> object:
-        if Path(path) == failing:  # type: ignore[arg-type]
+    def dead_scandir(path: str | Path) -> object:
+        if Path(path) == failing:
             # Real scandir errors always carry the failing filename;
             # without it the scan's no-filename fallback would file
             # the slot root instead of this directory.
             raise OSError(
                 error_number,
                 os.strerror(error_number),
-                os.fspath(path),  # type: ignore[arg-type]
+                os.fspath(path),
             )
-        return real_scandir(path)  # type: ignore[arg-type]
+        return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", dead_scandir)
     with pytest.raises(wrkslots.StateError, match=expected) as caught:
@@ -43064,10 +43064,10 @@ def test_scan_unreadable_entry_type_refuses(
         def is_dir(self, *, follow_symlinks: bool = True) -> bool:
             raise OSError(errno.ENOTCONN, "transport endpoint is not connected")
 
-    def fake_scandir(path: object) -> object:
-        if Path(path) == tree:  # type: ignore[arg-type]
+    def fake_scandir(path: str | Path) -> object:
+        if Path(path) == tree:
             return iter([UnreadableEntry()])
-        return real_scandir(path)  # type: ignore[arg-type]
+        return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", fake_scandir)
     with pytest.raises(wrkslots.StateError, match="dead FUSE entry"):
@@ -43104,10 +43104,10 @@ def test_scan_vanished_entry_refuses(
         def is_dir(self, *, follow_symlinks: bool = True) -> bool:
             raise OSError(errno.ENOENT, "no such file or directory")
 
-    def fake_scandir(path: object) -> object:
-        if Path(path) == parent:  # type: ignore[arg-type]
+    def fake_scandir(path: str | Path) -> object:
+        if Path(path) == parent:
             return iter([VanishedEntry()])
-        return real_scandir(path)  # type: ignore[arg-type]
+        return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", fake_scandir)
     with pytest.raises(wrkslots.StateError, match="could not be listed or inspected"):
