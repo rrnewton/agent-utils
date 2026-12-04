@@ -6677,7 +6677,6 @@ async fn drain_one(
     post: crate::send_outbox::OutboxPost,
     last_try: bool,
 ) -> DrainStep {
-    tracing::warn!(key = %post.key, dest = ?post.destination(), seq = post.seq, last_try, "PROBE drain_one");
     let channel = crate::model::ChannelId(post.channel.clone());
     let (result, _) = post_settled(
         &state,
