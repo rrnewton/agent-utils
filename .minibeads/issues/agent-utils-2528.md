@@ -9,7 +9,7 @@ labels:
 - test-robustness
 - hot-host
 created_at: 2026-11-28T18:40:00-05:00
-updated_at: 2026-11-29T00:21:00-05:00
+updated_at: 2026-12-04T14:37:00-05:00
 ---
 
 # Description
@@ -47,3 +47,5 @@ Owner rule 346: no wall-clock pass/fail budget in a gating test.
 # Notes
 
 Allocated by the lead coordinator on 2026-11-28 from the 1139af83 gate row (unassigned). The same gate had two other unrelated reds, classified separately (#2526 read-pause-reply walk; the #2463 typing flake). Related: #1068 (an earlier message-cache test flake under gate load, closed), the owner's rule 346.
+
+2026-12-04, new sightings: `cache::privacy_tests::an_erase_landing_during_a_compaction_is_compacted_too` failed with "the writer did not catch up" (`src/cache/fixtures.rs:140`) on 1139af830 (2026-11-28, run 1795906260006143667-a7f89f7d) and on b852e8566 (2026-12-01, run 1796090463723407285-64752908). `cache::tests::eviction_converges_below_the_size_limit_in_a_bounded_number_of_chunks` failed in `quiesce_blocking(60 s)` (`src/cache/tests.rs:2816`) on 1139af830. This issue stays P2 and owns only the fix for the wall-bound wait (the liaison, 2026-12-04). The correctness proof (the writer/compaction ordering, and a deterministic test that lands an erase mid-compaction, with a mutation red) belongs to #2795 (P1); see it.

@@ -8,7 +8,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-11-29T20:35:00-05:00
-updated_at: 2026-11-30T07:14:00-05:00
+updated_at: 2026-12-04T14:37:00-05:00
 closed_at: 2026-11-30T07:14:00-05:00
 ---
 
@@ -48,3 +48,5 @@ The acceptance criteria:
 - The named cause is recorded above: a solely-owned drop joins its writer; a writer handle held on another thread, or a shared cache handle outliving its removal from the sink, kept the lock (and the writer) past the drop.
 - The original test and the whole `cache::` suite pass 3x under CPUQuota 25% (294 passed per run, load1 213); the only failure in those runs is the separate #2586 sink flake, which also fails on the code without this fix.
 - Three new deterministic tests, red without the fix and green with it, with no sleeps: a close waiting on a writer handle held by another thread (the owed drop record is in the file at the reopen), a restart after close meeting no lock while the old shared handle still lives, and a close past a shortened backstop naming the held handle while the lock stays held.
+
+2026-12-04, a possible regression: the cache was `Locked` in `a_drop_record_still_owed_is_written_as_the_writer_stops` (`fixtures.rs:195`) on beb188fad (2026-11-30, run 1795997599268479832-82785943). Reopen only if it recurs. #2795 tracks it as a related case.

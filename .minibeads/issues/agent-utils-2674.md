@@ -1,7 +1,7 @@
 ---
 title: 'vibe-talk-documents-browser-popup-timeout: the documents walk waited 120 s for the new tab a Control-click on a document link should open'
 status: open
-priority: 2
+priority: 1
 issue_type: bug
 assignee: cl-flaketriage
 labels:
@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T09:57:00-05:00
-updated_at: 2026-12-01T12:55:00-05:00
+updated_at: 2026-12-04T14:37:00-05:00
 ---
 
 # Description
@@ -37,3 +37,7 @@ It is raised at `vibe-talk/tests/documents_browser.py` line 940 (at f9ffbe2ed): 
 Filed 2026-12-01 by cl-flaketriage for coordb (liaison 1416); the number is from coordb. No commit between f9ffbe2ed and main 5b96ed514 touches `documents_browser.py`. Related: #2624, #2656, owner rule 346. No known-red entry (#2536).
 
 2026-12-01 (cl-flaketriage): not reproduced (6 of 6 local runs green, 11 to 14 s, load1 140 to 172), and this is still the only kept sighting of the form. A probe found a walk race: after opening guide.md the walk waited for "#doc-body h1", which the PREVIOUS document's heading ("Demo deployment report", read before the walk went back to the list) already met; in 3 of 3 probed runs the guide's link was not there yet at that moment, and the Control-click relied on Playwright's auto-wait while the reader swapped documents. Coordinator's decision: fix that race and instrument the popup wait, without claiming the fix explains the timeout: a walk race fixed; the timeout is a single sighting, now instrumented. The walk now waits for guide.md's own heading and for the link that carries its GitHub address (condition waits under the hang backstop), a control at the start of the walk shows that wait refuses the previous document's heading, and a popup that never comes fails naming the reader's heading, the link's href and what the click hit. The issue stays open for the next sighting.
+
+2026-12-04, a second sighting of this form: the gate of #2759's change (gate 1796376874783131336-87cc009b) failed `vibe-talk.check.documents-browser` with "the ctrl+click on the guide's link opened no page by the hang backstop". Solo reruns through `gate.py --rerun -- common/bin/dagrun run --dag validation.dag.yaml --keep-going --selected vibe-talk.check.documents-browser` were green on the change's tree 25801545d (208 s) and on main 50c0fc2c2 (195 s). The change doesn't touch `documents_browser.py` or the page. Cause unknown.
+
+Priority raised to P1 the same day (the liaison, 2026-12-04; owner rule 346: gating checks must hold on a hot host). Next step: a CPU-quota repro of the documents walk, in a `systemd-run --user --scope` with CPUQuota (the team's recipe). If the form recurs a third time before a fix, the plan is to disable only that one walk step, not the whole documents-browser check. #2674 would be named in the skip, and this issue would say how to re-enable it. The liaison sees that plan first.

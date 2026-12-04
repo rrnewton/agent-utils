@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - vibe-talk
 created_at: 2026-12-01T17:00:00-05:00
-updated_at: 2026-12-01T17:00:00-05:00
+updated_at: 2026-12-04T14:37:00-05:00
 ---
 
 # Description
@@ -22,3 +22,8 @@ After the reader jumps to Newest and the newest page settles, their first scroll
 # Notes
 
 Probe evidence (local fixture, real Chromium, 2026-12-01, load1 258-283): after Newest stood with 52 rows held (a one-row far island plus the newest window of a 5,000-row channel), one evaluate scroll to scrollTop = 0 sent no timeline read at all over 120 s (only the 45 s polls, read_cursor=newest). A later identical scroll was answered with GET timeline?view=flat&limit=50&before=5150&reason=older and the rows grew 52 to 102 with the reader's place kept. Time series over the first scroll: scrollTop 0 and rows 52 unchanged at every 2 s sample. Where it sits: the channel list's scroll handling against the settle that follows a newest read (settleAfterRead and the anchor/follow machinery in web/src/view/channel/readcore.ts and its scroll listeners); the perf lane observes it from outside the page, so the inside trace - which listener drops or defers the event, and what re-arms the older load on the second scroll - is for the page lanes. Impact is a reader-visible stall at exactly the moment they go looking for older messages: the first flick to the top appears broken, the second works. No fix is attempted in the perf lane; its walk's repeated scrolls are measurement-only.
+
+2026-12-04, about 1:15 to 1:35 PM ET: mu-clientperf ran its far-jump walk on 10493dec5 (test only, with a report-only evicted-Newest stage), one run at load1 207-209. After the far jump, deep scrollback loaded 15 older pages (851 distinct rows seen), while the rows held plateaued at 302 (the 300-row phone budget plus the island). The newest row stayed mounted throughout, and going to Newest from there cost 0 upstream reads, with 302 rows held after. So with today's single loading strategy, scrollback does not evict anything and Newest stays O(1). The same run reported:
+- scrollback paint 2,214 ms, the swallowed-first-scroll cadence this issue tracks;
+- far jump: 1 search read and 0 jump reads;
+- perf budget (816 rows): identical to the standing baseline.

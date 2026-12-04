@@ -8,7 +8,7 @@ labels:
 - agentctl
 - restore
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T20:13:00-05:00
+updated_at: 2026-12-04T14:37:00-05:00
 ---
 
 # Description
@@ -34,3 +34,5 @@ After the user manager restarted on 2026-12-03, `restore --boot` timed out twice
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Unstaffed.
+
+2026-12-04: two gaps carried over through this issue's review rounds are filed as #2787 agentctl-restore-fresh-prompt-lineage-and-teams-serial (P1). A revive-fresh that the completion pass completes loses the FRESH prompt and the lineage entry, and restore-teams runs registries one after another.
