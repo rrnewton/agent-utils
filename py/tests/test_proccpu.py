@@ -302,18 +302,18 @@ def test_each_stat_read_treats_a_released_task_as_gone_and_garbage_as_a_failure(
     assert held is not None and held.pid == 4242
 
 
+# How long a native test waits on a setup step (building its fixture, probing for PID namespaces)
+# or on its fixture (its next line of output, a state it must reach, its exit) before it calls the
+# run hung: a stop for a hang, never a measure of speed (owner rule 346, #2765).
+_NATIVE_HANG_TIMEOUT_S = 120
+
+
 @pytest.fixture
 def native_helper(tmp_path: Path) -> Path:
     source = Path(__file__).parents[2] / "rs/testrun-core/tests/fixtures/proccpu-helper.c"
     target = tmp_path / "cpu-helper"
-    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-pthread", str(source), "-o", str(target)], check=True, timeout=30)
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-pthread", str(source), "-o", str(target)], check=True, timeout=_NATIVE_HANG_TIMEOUT_S)
     return target
-
-
-# How long a native test waits on its fixture (its next line of output, a state it must reach,
-# its exit) before it calls the run hung: a stop for a hang, never a measure of speed (owner rule
-# 346, #2765).
-_NATIVE_HANG_TIMEOUT_S = 120
 
 
 def _line(child: subprocess.Popen[str]) -> str:
@@ -953,9 +953,11 @@ def test_native_second_snapshot_skips_other_sessions_in_pid_namespace() -> None:
     if unshare is None:
         pytest.skip("unshare is unavailable")
     flags = ["--user", "--map-root-user", "--pid", "--fork", "--mount-proc"]
-    probe = subprocess.run([unshare, *flags, "true"], capture_output=True, text=True, timeout=10)
+    probe = subprocess.run([unshare, *flags, "true"], capture_output=True, text=True, timeout=_NATIVE_HANG_TIMEOUT_S)
     if probe.returncode != 0:
         pytest.skip(f"PID namespaces unavailable: {probe.stderr.strip()}")
+    # The nested run builds the fixture and waits on it, each under the hang timeout, so its own
+    # stop sits well above them; it too only stops a hung run (owner rule 346, #2765).
     result = subprocess.run(
         [
             unshare,
@@ -972,7 +974,7 @@ def test_native_second_snapshot_skips_other_sessions_in_pid_namespace() -> None:
         ],
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=4 * _NATIVE_HANG_TIMEOUT_S,
         cwd=Path(__file__).parents[1],
     )
     assert result.returncode == 0, result.stdout + result.stderr
