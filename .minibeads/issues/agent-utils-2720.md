@@ -142,3 +142,13 @@ store, per-key live apply). Overlap with #2714 vibe-talk-glossary-hide-terms
 builds are booked one at a time on the coordinator's word (disk hold);
 landing is direct to main on the coordinator's word only, after one
 owner-priority path-selected gate.
+
+Breach, recorded 2026-12-04 (liaison 1688): the screenshot-matrix evidence
+run for this issue ran OUT OF TURN — booked by the lane
+(mu-bannerdismiss-2720-matrix2) with no coordinator slot message and no
+disk step, overlapping the #2644 and #2625 evidence runs, at 3.05e9 bytes
+measured. The liaison counted the matrix as evidence rather than spend
+the disk twice; in-turn checks (BUILD.txt naming the shot commit, the
+served asset names from the run's server log, the matrix and missing-cell
+notes) still apply. From then on, evidence runs start only on the
+coordinator's slot message naming the lane.
