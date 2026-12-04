@@ -10,7 +10,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-04T00:14:00-05:00
-updated_at: 2026-12-04T12:50:00-05:00
+updated_at: 2026-12-04T12:58:00-05:00
 ---
 
 # Description
@@ -20,13 +20,13 @@ updated_at: 2026-12-04T12:50:00-05:00
 # Design
 
 - First a pre-fix check: does the red come from those lanes' own changes, or from main?
-- Reproduce under a CPU quota in a scratch scope.
-- Replace any wall-clock wait in the test with a condition wait under the hang backstop (owner rule 346), with the assertion unchanged.
+- Reproduce under a CPU quota in a scratch scope. Done, but the quota alone did not reproduce the red; see the amended criterion below.
+- Replace any wall-clock wait in the test with a condition wait under the hang backstop (owner rule 346), with the assertion unchanged. Amended 2026-12-04: the test itself has no wall-clock wait. The owner-loop harness's 300 ms grace between `done` and the stop is kept. After the fix it decides no verdict: wherever the stop falls in a pass, the request keeps its recorded error. The grace is in `owner_loop_timed`, which every owner-loop test shares, so any change to it belongs with #2563, which owns that harness's guards.
 
 # Acceptance Criteria
 
 - The pre-fix check is recorded in Notes.
-- A red under a CPU quota on the current test, and green with the fix under the same quota, with the runs and load1 in Notes.
+- ~~A red under a CPU quota on the current test, and green with the fix under the same quota, with the runs and load1 in Notes.~~ Amended 2026-12-04, liaison 1768: the CPU-quota red of the owner-loop test was NOT reproduced. `the_owner_loop_queues_a_headless_coordinators_requests_without_herdr` passed 3/3 at CPUQuota=25% both before and after the fix. Instead, a deterministic red/green on the path the original red implies. `a_pass_cut_short_by_the_loops_stop_keeps_the_requests_recorded_error` stops the loop in the middle of a pass whose drain the stop refuses. It is red on the code before the fix and green with it. The Notes map the original red's log line to that path and record the runs and load1.
 - No assertion is weakened.
 
 # Notes
@@ -40,6 +40,8 @@ Pre-fix check, from main's code: `chat_service.rs` is unchanged on main since cl
 Mechanism: both red logs (one full library run each, 2026-12-03) panic at the post-loop assert with `chat delivery was cancelled before queue drain`. Neither log has an `owner-loop test harness:` line, so no hang guard tripped. `done` had seen the request settled: pending, with "the headless wrapper is not running". The harness then sleeps 300 ms and stops the loop. A delivery pass that ran into that stop failed its drain because the runtime was cancelled. `deliver_request_with` recorded that refusal as the request's delivery error, replacing the real reason. A real bridge restart leaves the same misleading error on a pending request. #2563 describes the same test failing a different way: a hang guard stopping a slow loop.
 
 The fix: `CoordinatorDelivery::cancelled()` says whether the loop running a delivery is stopping. It defaults to false. The service delivery answers from its stop state, and the wrappers forward it. `deliver_request_with` notes the request's phase and delivery error when its pass starts. When the pass fails while the loop is stopping, it puts the two fields back through `BridgeState::restore_delivery_state` and answers Pending with the kept error. That can happen at the first message-state read, at the drain or submit, or at the message-state read after it. `restore_delivery_state` writes only those two fields under the state lock, so a blocked span is not extended to the stop. The same refusal while the loop runs on is still recorded.
+
+How the new test forces that path: the original red's line is `chat delivery was cancelled before queue drain`, printed by the post-loop assert as the request's error. That error comes from one interleaving. A pass starts on a request already pending with "the headless wrapper is not running". The loop's stop lands before the pass's drain. The drain refuses because the runtime is cancelled, and `deliver_request_with` records the refusal over the reason. `a_pass_cut_short_by_the_loops_stop_keeps_the_requests_recorded_error` builds exactly that state with no timing. The request is pending with that reason. The test double's queue holds the prompt. Its next drain is refused with the same message. Its `cancelled()` answers yes, as the stopped loop's does. The test then asserts the request keeps its phase, error and blocked span. On the code before the fix the pass records the refusal (`Pending("chat delivery was cancelled before queue drain")`, the original red's text). With the fix the request keeps its reason. The same refusal while the loop runs on is still recorded.
 
 Runs, in one step: a debug test build, each test in its own user scope, host load1 143 to 166.
 - Red on the test-only commit: the new test `a_pass_cut_short_by_the_loops_stop_keeps_the_requests_recorded_error` fails with `Pending("chat delivery was cancelled before queue drain")`.
