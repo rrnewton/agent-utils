@@ -97,10 +97,9 @@ fn effort_argument_replaces_an_earlier_setting() {
 }
 
 #[test]
-fn headless_stop_checks_the_printed_marker_before_any_wrapper_contact() {
+fn headless_stop_accepts_the_printed_marker_and_refuses_a_foreign_one() {
     // #2743: the headless stop dispatch accepts the marker of its own
-    // generation (failing later for the absent wrapper, never as a
-    // replacement) and refuses a foreign marker as a replacement.
+    // generation and refuses a foreign marker as a replacement.
     let fixture = Fixture::new();
     let manager = fixture.manager();
     manager
@@ -126,7 +125,9 @@ fn headless_stop_checks_the_printed_marker_before_any_wrapper_contact() {
         )
         .unwrap_err();
     assert!(wrong.to_string().contains("was replaced"), "{wrong}");
-    let error = manager
+    // The marker passes the dispatch check: with no wrapper ever launched,
+    // the stop is recorded and the record archived.
+    let stopped = manager
         .stop_with_options(
             "lead",
             StopOptions {
@@ -134,9 +135,9 @@ fn headless_stop_checks_the_printed_marker_before_any_wrapper_contact() {
                 ..StopOptions::default()
             },
         )
-        .unwrap_err();
-    assert!(!error.to_string().contains("was replaced"), "{error}");
-    assert!(!error.to_string().contains(&record.token), "{error}");
+        .unwrap();
+    assert_eq!(stopped["stop_recorded"], true, "{stopped}");
+    assert!(!stopped.to_string().contains(&record.token), "{stopped}");
 }
 
 #[test]
