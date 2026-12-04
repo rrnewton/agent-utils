@@ -1,0 +1,37 @@
+---
+title: 'agentctl-tabs-direct-reports-after-coordinator: the Herdr tab order puts the coordinator''s standing direct reports right after it'
+status: open
+priority: 2
+issue_type: feature
+assignee: unassigned
+labels:
+- agentctl
+- herdr
+created_at: 2026-12-03T20:13:00-05:00
+updated_at: 2026-12-03T20:13:00-05:00
+---
+
+# Description
+
+Owner directive: the coordinator and its lieutenants sit at the front of the Herdr tab list. The canonical order today (`role_for` and `canonical_tabs` in `tab_order.rs`) is:
+- the liaison or bridge target;
+- the designated coordinator;
+- other coordinator-role agents;
+- all other lanes, by name.
+
+So lanes whose names sort early come before pinned lieutenants.
+
+# Design
+
+- Add a rank right after the designated coordinator for its standing direct reports: pinned agents whose `managed_by` resolves to the designated coordinator.
+- Other lanes follow, by name.
+
+# Acceptance Criteria
+
+- With a designated coordinator, two pinned direct reports and several lanes whose names sort earlier, the canonical order puts the direct reports right after the coordinator.
+- Unpinned lanes keep their name order.
+- A test covers it.
+
+# Notes
+
+Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Unstaffed. Small. An owner directive relayed by the other team's lead.
