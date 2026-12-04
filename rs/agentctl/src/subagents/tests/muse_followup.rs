@@ -408,6 +408,54 @@ fn a_prompt_accepted_while_it_is_taken_back_is_never_typed_twice() {
 }
 
 #[test]
+fn a_journal_accepted_prompt_taken_back_is_never_typed_twice() {
+    // #2683 delta MUST B: Muse accepts the prompt in its journal — no user
+    // turn drawn yet — in the same moment the take-back clears the editor.
+    // The journal guard (not the screen transcript check) is what stops the
+    // re-type: deleting it makes this test go Pending and fail.
+    let fixture = Fixture::new();
+    let manager = start_idle_muse(&fixture);
+    let journal = fixture.root.join("muse-journal.jsonl");
+    fs::write(&journal, "").unwrap();
+    *fixture.client.muse_journal_path.lock().unwrap() = Some(journal.clone());
+    {
+        let mut editor = fixture.client.muse_editor.lock().unwrap();
+        let editor = editor.as_mut().unwrap();
+        editor.ignore_enter = true;
+        editor.journal_on_clear = Some(journal);
+    }
+    let error = manager
+        .send_identified_with_runtime(
+            "worker",
+            "accepted in journal only",
+            held(),
+            "journal-accepted",
+            &Clock::default(),
+        )
+        .unwrap_err();
+    assert!(
+        !matches!(error, AgentError::Pending(_)),
+        "a journal-accepted prompt must not stay pending: {error}"
+    );
+    assert!(error.to_string().contains("journal"), "{error}");
+    assert_eq!(fixture.client.literal_pastes.lock().unwrap().len(), 1);
+    assert!(manager
+        .queue("worker")
+        .unwrap()
+        .join("failed/journal-accepted.json")
+        .exists());
+    assert!(fixture
+        .client
+        .muse_editor
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .staged()
+        .is_none());
+}
+
+#[test]
 fn an_operator_draft_an_approval_form_or_a_slash_command_holds_the_prompt_untyped() {
     let fixture = Fixture::new();
     let manager = start_busy_muse(&fixture, false);

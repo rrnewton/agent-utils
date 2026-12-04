@@ -413,8 +413,10 @@ fn two_contenders_typing_into_one_ready_pane_each_type_exactly_once() {
                 None,
             )
         });
-        first.join().unwrap().unwrap();
-        second.join().unwrap().unwrap();
+        let first = first.join().unwrap().unwrap();
+        let second = second.join().unwrap().unwrap();
+        assert_eq!(first.delivered, ["contender-1"], "{first:?}");
+        assert_eq!(second.delivered, ["contender-2"], "{second:?}");
     });
     let runs = fixture.client.runs.lock().unwrap().clone();
     for text in ["first contender", "second contender"] {
@@ -424,6 +426,147 @@ fn two_contenders_typing_into_one_ready_pane_each_type_exactly_once() {
             "{runs:?}"
         );
     }
+}
+
+#[test]
+fn an_urgent_retry_that_types_but_cannot_confirm_is_possibly_submitted() {
+    // #2683 delta MUST A: after the interrupt, the retry types the prompt but
+    // confirmation fails, so it is quarantined. That outcome is "possibly
+    // delivered; do NOT resend", never "pending, safe to send again" — and
+    // the prompt exists exactly once, in failed/.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-quarantine-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    *fixture.client.screen_after_escape.lock().unwrap() =
+        Some("• done\n\n» Ask Codex to do anything\n".to_owned());
+    fixture
+        .client
+        .fail_first_wait
+        .store(true, Ordering::SeqCst);
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: type once only",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(30)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-quar"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentError::PossiblySubmitted(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("do NOT resend"), "{error}");
+    let queue = manager.queue("worker").unwrap();
+    assert_eq!(
+        agent::message_state(&queue, "urgent-quar").unwrap(),
+        Some(agent::QueueMessageState::Failed)
+    );
+    let runs = fixture.client.runs.lock().unwrap().clone();
+    assert_eq!(
+        runs.iter()
+            .filter(|run| run.contains("type once only"))
+            .count(),
+        1,
+        "{runs:?}"
+    );
+}
+
+#[test]
+fn an_urgent_send_with_no_running_turn_presses_no_escape() {
+    // #2683 delta SHOULD 10: a busy-looking pane with no visible running
+    // turn gets no key at all, and the reason says so.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-no-turn-2683");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "working", "$ sleep 3600\nsome shell output\n");
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: no turn to interrupt",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(10)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-noturn"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert!(
+        error.to_string().contains("no running turn is visible"),
+        "{error}"
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape was pressed without a running turn"
+    );
+}
+
+#[test]
+fn an_urgent_send_with_no_time_left_presses_no_escape() {
+    // #2683 delta MUST C: with no deadline left to interrupt AND type,
+    // Escape would kill the turn and type nothing, so nothing is pressed.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-no-time-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: out of time",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::ZERO),
+                ..DrainOptions::default()
+            },
+            Some("urgent-notime"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(error.exit_code(), 75);
+    assert!(
+        error.to_string().contains("no time left")
+            || error.to_string().contains("nothing was queued"),
+        "{error}"
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape was pressed with no time to type"
+    );
 }
 
 #[test]

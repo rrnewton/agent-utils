@@ -33,6 +33,10 @@ pub(super) struct MuseEditor {
     /// turn), as when Muse took the prompt while agentctl was taking it back
     /// out (#2683 journal/transcript race model).
     pub(super) accept_on_clear: bool,
+    /// A clearing key appends an accepted record for the staged prompt to
+    /// this journal file WITHOUT drawing a user turn, as when Muse accepted
+    /// in its journal before drawing (#2683 delta MUST B).
+    pub(super) journal_on_clear: Option<std::path::PathBuf>,
     /// A command approval form takes the editor's place.
     pub(super) approval: bool,
     /// Muse's peer-approval dialog takes the editor's place (#974).
@@ -93,6 +97,7 @@ impl Default for MuseEditor {
             busy: false,
             ignore_enter: false,
             accept_on_clear: false,
+            journal_on_clear: None,
             approval: false,
             peer_approval: false,
             garble: false,
@@ -355,7 +360,24 @@ impl MuseEditor {
             return;
         }
         if key == "ctrl+u" && !self.approval {
-            if self.accept_on_clear {
+            if let Some(journal) = self.journal_on_clear.clone() {
+                if let Some(prompt) = self.staged.take() {
+                    let record = serde_json::json!({
+                        "payload_type": "runtime.user_intent.accepted",
+                        "payload": {"model_messages": [
+                            {"content": [{"kind": "text", "text": prompt}]}
+                        ]},
+                    });
+                    let mut line = record.to_string();
+                    line.push('\n');
+                    let _ = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&journal)
+                        .and_then(|mut file| {
+                            std::io::Write::write_all(&mut file, line.as_bytes())
+                        });
+                }
+            } else if self.accept_on_clear {
                 if let Some(prompt) = self.staged.take() {
                     self.history.push(format!("❯ {prompt}\n◆ response"));
                 }

@@ -4994,6 +4994,35 @@ pub(crate) fn pending_retryable(detail: &str) -> bool {
     detail.contains(NOT_READY) || detail.contains(LOCK_BOUND_HELD)
 }
 
+/// Why a prompt is pending, as a structured decision for callers that would
+/// act on it (#2683): classified here, beside the wordings that produce the
+/// reasons, so no caller pattern-matches raw sentences of its own. Only
+/// `NotReady` is a busy pane an interrupt can help.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingReason {
+    /// The pane was not ready yet: a busy pane, the one reason to interrupt.
+    NotReady,
+    /// Another holder kept a lock past its bound, or a drain yielded to a
+    /// priority waiter: interrupting the turn cannot help and must not fire.
+    LockWait,
+    /// Anything else (a blocked pane, a refused paste, an open dialog): a
+    /// person's attention, not an interrupt.
+    Other,
+}
+
+pub(crate) fn classify_pending(detail: &str) -> PendingReason {
+    if detail.contains(LOCK_BOUND_HELD)
+        || detail.contains("stayed locked by another operation")
+        || detail.contains("yielding the agent lock")
+    {
+        PendingReason::LockWait
+    } else if detail.contains(NOT_READY) {
+        PendingReason::NotReady
+    } else {
+        PendingReason::Other
+    }
+}
+
 /// Whether the pending prompt `identifier` has used up `max_attempts`, so that probing again
 /// cannot type it (#703 send-lock-free-wait).
 pub(crate) fn pending_out_of_attempts(root: &Path, identifier: &str, max_attempts: u64) -> bool {
@@ -12240,6 +12269,29 @@ mod tests {
         assert_eq!(
             message_state(root, "target-held-1").unwrap(),
             Some(QueueMessageState::Pending)
+        );
+    }
+
+    #[test]
+    fn pending_reasons_classify_for_the_interrupt_allowlist() {
+        // #2683 delta MUST C: only a busy/not-ready pane may be interrupted;
+        // lock waits (including a drain yielding to a priority waiter) and
+        // everything else must not fire Escape.
+        assert_eq!(
+            classify_pending("pane w1:p1 did not become idle/done within 10s; last status=working"),
+            PendingReason::NotReady
+        );
+        assert_eq!(
+            classify_pending("a lock of queue /q stayed held for the drain's 5s lock bound"),
+            PendingReason::LockWait
+        );
+        assert_eq!(
+            classify_pending("yielding the agent lock to a priority waiter"),
+            PendingReason::LockWait
+        );
+        assert_eq!(
+            classify_pending("pane w1:p1 is blocked; answer it in the pane"),
+            PendingReason::Other
         );
     }
 
