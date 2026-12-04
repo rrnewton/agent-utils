@@ -75,6 +75,9 @@ export interface DispatchEntry {
   /** Just queued by the composer and never attempted: a lone fresh send goes one at
    * a time as it always has; the batch is for a backlog (`#2644`). */
   fresh?: boolean;
+  /** A posted settle held behind an earlier send to the same destination (`#2644`):
+   * settles are learned as they land, but a row is drawn where its send belongs. */
+  settledHeld?: SendSettled;
   /** When automatic retrying of this send began (`#2614`); cleared when it is sent or retried by hand. */
   retryingSince?: number;
   /** The outcome check could not say whether this send posted (`#2614`): it waits for a person. */
@@ -687,6 +690,25 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     const entry = outbox.get(id);
     if (!entry || (entry.phase !== "handed" && entry.phase !== "handing")) return;
     if (settled.state === "posted") {
+      // Drawn where its send belongs: an earlier send to the same destination still
+      // handed over holds this settle until it settles, or the channel would show
+      // the later message above the earlier one. Retried on the progress cadence.
+      const destination = outgoingDestination(entry.channel, entry.threadId || null);
+      for (const other of outbox.values()) {
+        if (other === entry) break;
+        if (other.channel !== entry.channel || other.state === "sent" || !other.remaining) continue;
+        if (outgoingDestination(other.channel, other.threadId || null) !== destination) continue;
+        if (other.phase === "handed" || other.phase === "handing") {
+          entry.settledHeld = settled;
+          deps.clock.setTimeout(() => {
+            const held = entry.settledHeld;
+            if (!held) return;
+            entry.settledHeld = undefined;
+            if (outbox.get(entry.id) === entry) noteSendSettled(entry.id, held);
+          }, OUTGOING_PROGRESS_MS);
+          return;
+        }
+      }
       // The post's own answer settles the row through the one success path every send
       // takes (`dispatchOutgoingMessage`, asked without posting): the event says it
       // landed, and the parts, the receipt and the read it marks all follow from that
