@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-04T00:14:00-05:00
-updated_at: 2026-12-04T01:35:00-05:00
+updated_at: 2026-12-04T02:10:00-05:00
 ---
 
 # Description
@@ -51,3 +51,11 @@ This is a correct-by-construction rule-346 fix: the old 5 s budgets were not sho
 
 Follow-ups, not changed here:
 - (follow-up) The Rust native tests call `reader.seconds()` once. The Python ones retry a "scan deadline" refusal for up to 30 s (`_seconds`, #389).
+
+Runs on the fixed tree (2026-12-04), each in its own user scope through the disk-floor wrapper, temp files under a scratch directory, load1 114 to 138:
+- The fixed Rust test alone (`cargo test -p testrun-core --lib -- --exact proccpu::tests::native_exited_leader_with_live_worker_remains_measurable`) at a 10% CPU quota: 3 of 3 green.
+- `cargo test -p testrun-core --lib proccpu` at a 25% CPU quota, 3 rounds: 30 of 31 passed each round, the fixed test included. In every round `native_public_compatibility_and_unusual_comm` went red at its key-reuse assert (`assert_eq!(compatibility[&pid].0.key, key)`, left 2, right 1).
+- The Python `tests/test_proccpu.py` at a 25% CPU quota: 35 of 35 passed, 3 of 3.
+- Clippy (release, all targets, warnings denied), `cargo fmt --check`, mypy with the repository's strict flags, and `check_issue_parse`: all clean.
+
+The `native_public_compatibility_and_unusual_comm` red is a separate, pre-existing load-sensitivity, filed as #2773. The analysis comes from the code, not from a run of the old code. `subtree_cpu_seconds()` stamps its compatibility entry before the cold /proc scan runs. Entries older than `SNAPSHOT_TTL` (500 ms) are dropped. So when that scan takes longer than 500 ms of wall time, as it does under a 25% quota, the test's second call gets a new owner and key. This change does not touch that path or that test. The test has no red in the kept gate evidence. #2773's first step is a red under a quota on main.
