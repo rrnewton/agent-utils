@@ -19853,7 +19853,10 @@ def _undeclared_nested_linked_worktree(
     one blocked syscall (an lstat into a hung FUSE daemon), which is
     no worse than main, where the walk had no bound at all.
     ``stat_fn`` is the device seam (``os.lstat`` when not given),
-    resolved at call time.
+    resolved at call time. The scan runs before the removal's path
+    fence, so a rename racing it can move a subtree out of the
+    scanned shape; that subtree is then judged by the deletion-time
+    nested-repository checks, not here.
     """
 
     candidates: list[tuple[Path, Path, Path]] = []
@@ -19961,12 +19964,18 @@ def _undeclared_nested_linked_worktree(
             root_unstatable = True
     def _note_walk_error(exc: OSError) -> None:
         # A directory that cannot even be listed (its scandir fails)
-        # is judged exactly like one whose lstat fails (#2757); the
-        # slot root itself is already filed by the lstat above.
-        if exc.errno == errno.ENOENT or not exc.filename:
+        # is judged exactly like one whose lstat fails (#2757),
+        # INCLUDING the slot root itself: its lstat may have succeeded
+        # a moment earlier (the daemon died in between, or the root
+        # lists for nobody). Only a root whose lstat already failed
+        # is filed twice, and the caller names the first entry.
+        if exc.errno == errno.ENOENT:
+            return
+        if not exc.filename:
+            note_unstatable(target_slot, exc)
             return
         failed = Path(exc.filename)
-        if failed.absolute() == target_slot.absolute():
+        if failed.absolute() == target_slot.absolute() and root_unstatable:
             return
         note_unstatable(failed, exc)
 
@@ -19998,11 +20007,23 @@ def _undeclared_nested_linked_worktree(
         # so descending a declared Git mount does not make every
         # directory inside it look like a mount of its own.
         parent_device: int | None = None
+        parent_unstatable = False
         if not root_unstatable:
             try:
                 parent_device = device_stat(base).st_dev
-            except OSError:
-                parent_device = None
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    parent_device = None
+                else:
+                    # A directory that cannot be re-stated cannot be
+                    # proven disposable: file it and descend no
+                    # further (#2757 SHOULD 5).
+                    note_unstatable(base, exc)
+                    parent_unstatable = True
+        if parent_unstatable:
+            dirnames[:] = []
+            classify(base)
+            continue
         kept: list[str] = []
         for name in sorted(dirnames):
             if name == ".git":
@@ -20212,6 +20233,19 @@ def _assert_no_cross_repository_target_registrations(
                     "contents cannot be proven disposable and nothing "
                     "was deleted",
                     "restore access to the named checkout, then rerun "
+                    "the removal",
+                    record,
+                    before_any_change=before_any_change,
+                )
+            if error_numbers.get(mount) is not None:
+                # Filed by a failed lstat or listing, not by crossing
+                # a mount boundary: say so (#2757 NIT).
+                raise _target_storage_refusal(
+                    f"directory {mount} inside target slot {record.slot} "
+                    f"could not be listed or inspected{errno_suffix(mount)}; "
+                    "its contents cannot be proven disposable and nothing "
+                    "was deleted",
+                    "restore access to the named directory, then rerun "
                     "the removal",
                     record,
                     before_any_change=before_any_change,

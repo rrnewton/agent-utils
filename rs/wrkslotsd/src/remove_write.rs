@@ -4874,6 +4874,32 @@ struct NestedScanOutcome {
     budget_refusal: Option<String>,
 }
 
+/// List one directory for the scan: (name, path, is_dir), sorted.
+///
+/// An entry whose type cannot be read falls back to its link
+/// metadata, so an unknown type is never silently a non-directory.
+fn read_directory(path: &Path) -> std::io::Result<Vec<(String, PathBuf, bool)>> {
+    let entries = std::fs::read_dir(path)?;
+    let mut names: Vec<(String, PathBuf, bool)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let entry_path = entry.path();
+        let is_dir = match entry.file_type() {
+            Ok(kind) => kind.is_dir(),
+            Err(_) => std::fs::symlink_metadata(&entry_path)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false),
+        };
+        names.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry_path,
+            is_dir,
+        ));
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// Whether a device-read failure is a dead-mount errno (#2757).
 fn device_failure_is_dead(error: &std::io::Error) -> bool {
     crate::storage_state::is_dead_mount_errno(error.raw_os_error())
@@ -4882,7 +4908,15 @@ fn device_failure_is_dead(error: &std::io::Error) -> bool {
 /// The errno suffix of a scan refusal text, when there is one.
 fn errno_text(error: Option<i32>) -> String {
     error
-        .map(|number| format!(" (errno {number})"))
+        .map(|number| {
+            let name = match number {
+                5 => " EIO",
+                13 => " EACCES",
+                107 => " ENOTCONN",
+                _ => "",
+            };
+            format!(" (errno {number}{name})")
+        })
         .unwrap_or_default()
 }
 
@@ -4931,11 +4965,13 @@ fn mount_refusal(mount: &Path, slot: &str, declared: bool, error: Option<i32>) -
 /// Eden* mount, is not seen. Neither backstop can interrupt one
 /// blocked syscall (an lstat into a hung FUSE daemon), which is no
 /// worse than before, when the walk had no bound at all.
+#[allow(clippy::too_many_arguments)]
 fn scan_undeclared_nested_linked(
     slot_dir: &Path,
     declared: &BTreeSet<PathBuf>,
     eden: &BTreeSet<PathBuf>,
     device_of: &dyn Fn(&Path) -> Option<u64>,
+    list_of: &dyn Fn(&Path) -> std::io::Result<Vec<(String, PathBuf, bool)>>,
     cpu_budget: f64,
 ) -> NestedScanOutcome {
     let cpu_started = crate::audit_state::process_cpu_seconds();
@@ -5019,21 +5055,20 @@ fn scan_undeclared_nested_linked(
         }
         let probe_only = crossed && eden.contains(&directory);
         if !probe_only {
-            let entries = match std::fs::read_dir(&directory) {
-                Ok(entries) => entries,
-                Err(_) => continue,
+            // A directory that cannot be listed is filed, never
+            // skipped (#2757 MUST): only a vanished directory is.
+            let names = match list_of(&directory) {
+                Ok(names) => names,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if device_failure_is_dead(&error) => {
+                    dead.push((directory.clone(), error.raw_os_error()));
+                    continue;
+                }
+                Err(error) => {
+                    mounts.push((directory.clone(), error.raw_os_error()));
+                    continue;
+                }
             };
-            let mut names: Vec<(String, PathBuf, bool)> = Vec::new();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-                names.push((
-                    entry.file_name().to_string_lossy().into_owned(),
-                    path,
-                    is_dir,
-                ));
-            }
-            names.sort();
             for (name, path, is_dir) in names {
                 if is_dir && name != ".git" {
                     match device_of(&path) {
@@ -5155,6 +5190,7 @@ fn refuse_undeclared_nested_linked_worktree(
         &declared,
         &eden,
         &directory_device,
+        &read_directory,
         UNDECLARED_SCAN_CPU_SECONDS,
     );
     let NestedScanOutcome {
@@ -7080,6 +7116,7 @@ mod nested_scan_tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &fake_device,
+            &super::read_directory,
             600.0,
         );
         assert!(found.is_none());
@@ -7093,7 +7130,14 @@ mod nested_scan_tests {
             mounts,
             budget_refusal: refusal,
             ..
-        } = scan_undeclared_nested_linked(&slot, &declared, &BTreeSet::new(), &fake_device, 600.0);
+        } = scan_undeclared_nested_linked(
+            &slot,
+            &declared,
+            &BTreeSet::new(),
+            &fake_device,
+            &super::read_directory,
+            600.0,
+        );
         assert_eq!(found.map(|item| item.0), Some(inner));
         assert!(mounts.is_empty());
         assert!(refusal.is_none());
@@ -7106,7 +7150,14 @@ mod nested_scan_tests {
             mounts,
             budget_refusal: refusal,
             ..
-        } = scan_undeclared_nested_linked(&slot, &declared, &eden, &fake_device, 600.0);
+        } = scan_undeclared_nested_linked(
+            &slot,
+            &declared,
+            &eden,
+            &fake_device,
+            &super::read_directory,
+            600.0,
+        );
         assert_eq!(found.map(|item| item.0), Some(mount.clone()));
         assert!(mounts.is_empty());
         assert!(refusal.is_none());
@@ -7128,6 +7179,7 @@ mod nested_scan_tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &one_device,
+            &super::read_directory,
             0.0,
         );
         let refusal = refusal.expect("a spent budget must refuse");
@@ -7143,8 +7195,14 @@ mod nested_scan_tests {
                 Some(1)
             }
         };
-        let NestedScanOutcome { mounts, .. } =
-            scan_undeclared_nested_linked(&slot, &BTreeSet::new(), &BTreeSet::new(), &flaky, 600.0);
+        let NestedScanOutcome { mounts, .. } = scan_undeclared_nested_linked(
+            &slot,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &flaky,
+            &super::read_directory,
+            600.0,
+        );
         assert_eq!(mounts, vec![(slot.join("d000"), None)]);
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -7177,5 +7235,58 @@ mod nested_scan_tests {
         );
         let undeclared = mount_refusal(path, "slot01", false, None);
         assert!(undeclared.contains("declared by no record"), "{undeclared}");
+    }
+
+    #[test]
+    fn scan_listing_failures_file_fail_closed() {
+        // #2757 MUST: a directory that cannot be LISTED is filed,
+        // root included; only a vanished directory is skipped. Red
+        // on main, where read_dir errors were dropped silently.
+        let (base, slot, _mount, _admin) = fixture("listing");
+        let blocked = slot.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let one_device = |_path: &Path| -> Option<u64> { Some(1) };
+        for (errno, expect_dead) in [(107, true), (13, false)] {
+            let failing = blocked.clone();
+            let list_of = move |path: &Path| -> std::io::Result<Vec<(String, PathBuf, bool)>> {
+                if path == failing {
+                    Err(std::io::Error::from_raw_os_error(errno))
+                } else {
+                    super::read_directory(path)
+                }
+            };
+            let outcome = scan_undeclared_nested_linked(
+                &slot,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &one_device,
+                &list_of,
+                600.0,
+            );
+            if expect_dead {
+                assert_eq!(outcome.dead, vec![(blocked.clone(), Some(107))]);
+            } else {
+                assert_eq!(outcome.mounts, vec![(blocked.clone(), Some(13))]);
+            }
+        }
+        // The slot root itself: same filing, never a silent pass.
+        let root = slot.clone();
+        let list_root = move |path: &Path| -> std::io::Result<Vec<(String, PathBuf, bool)>> {
+            if path == root {
+                Err(std::io::Error::from_raw_os_error(107))
+            } else {
+                super::read_directory(path)
+            }
+        };
+        let outcome = scan_undeclared_nested_linked(
+            &slot,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &one_device,
+            &list_root,
+            600.0,
+        );
+        assert_eq!(outcome.dead, vec![(slot.clone(), Some(107))]);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

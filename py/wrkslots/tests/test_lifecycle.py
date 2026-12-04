@@ -42951,6 +42951,57 @@ def test_scan_declared_eacces_refuses_as_uninspectable(
 
 
 @pytest.mark.parametrize(
+    ("where", "error_number", "expected"),
+    (
+        ("inner", errno.ENOTCONN, "dead FUSE entry"),
+        ("inner", errno.EACCES, "could not be listed or inspected"),
+        ("root", errno.ENOTCONN, "dead FUSE entry"),
+        ("root", errno.EACCES, "could not be listed or inspected"),
+    ),
+)
+def test_scan_listing_failure_refuses_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+    error_number: int,
+    expected: str,
+) -> None:
+    """#2757 MUST: a directory that cannot be LISTED refuses, root included.
+
+    Red on main (the walk silently skipped unlistable directories)
+    and, for the root shapes, on the first #2757 commit (which filed
+    every failing directory except the root).
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    blocked = tree / "blocked"
+    blocked.mkdir()
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    slot_root = wrkslots._slot_directory(config, "slot01", record.slot_type)
+    failing = blocked if where == "inner" else slot_root
+    real_scandir = os.scandir
+
+    def dead_scandir(path: object) -> object:
+        if Path(path) == failing:  # type: ignore[arg-type]
+            raise OSError(error_number, os.strerror(error_number))
+        return real_scandir(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "scandir", dead_scandir)
+    with pytest.raises(wrkslots.StateError, match=expected):
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    assert tree.is_dir()
+
+
+@pytest.mark.parametrize(
     ("interrupt", "sealed"),
     (
         # Seal written, no target sealed yet (empty seal shape).
