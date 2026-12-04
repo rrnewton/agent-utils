@@ -8,7 +8,7 @@ labels:
 - agentctl
 - chat
 created_at: 2026-12-03T08:18:29-05:00
-updated_at: 2026-12-03T08:18:29-05:00
+updated_at: 2026-12-04T16:53:00-05:00
 ---
 
 # Description
@@ -33,3 +33,5 @@ A chat bridge thread bound to an agent (the bound agent) was left pointing at th
 # Notes
 
 Incident sighting 2026-12-03 (morning, ET): two bound threads on a live bridge, six owner requests admitted over roughly half an hour sat un-typed against a stopped bound name while its running successor held the old token as a former token; the owner saw the first reaction and no follow-up. Agent and thread identifiers from the sighting are deliberately not recorded here; neutral labels (bound agent, successor) describe the roles. Related: the userguide's binding-lifetime promise for the chat bridge.
+
+2026-12-04 status (cl-flaketriage, from git): nothing for this issue has landed on main, where its only commit is the issue file, d090bac18. Work in progress is on the branch `mu-bindfollow/2744`: 11 commits on 2026-12-03 (08f51d3e9..60b3802eb), several marked WIP or untested. Among them: following a bound thread only by its generation token, settling bound requests against their lineage queues, and reporting gone-agent uncertain requests at once. Everything in the acceptance criteria is still left: the fixture tests, the delivery-path list and cause verdict, and the checks on the change.

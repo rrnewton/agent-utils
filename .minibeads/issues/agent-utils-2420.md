@@ -10,7 +10,7 @@ labels:
 - chat
 - bridge
 created_at: 2026-11-27T19:08:38-05:00
-updated_at: 2026-11-27T19:21:12-05:00
+updated_at: 2026-12-04T16:53:00-05:00
 ---
 
 # Description
@@ -173,3 +173,7 @@ So no check in the relay or the chat bridges may lose or delay a message unless 
     orphan, a forgery) it is UNVERIFIED, under its own key, with no proof line
     and no reply command. Test:
     a_lone_part_post_is_never_rendered_as_a_standalone_envelope.
+
+2026-12-04 status (cl-flaketriage, from main's git log):
+- Done on main (36 commits name this issue): part A, a body that differs from its hash is delivered with a warning, never quarantined (f8678f91e). The quarantine reconciliation is recorded (9fbf33004). The relay changes R1-R15 are in: unparseable or tag-mismatched posts delivered with warnings; late, superseded, over-size and over-rate messages delivered with warnings; quarantine drains and retries that never delete an undelivered post; pump entries reported, not skipped. So are the chat bridge's C3, C4, D1 and D3 (screen-read tables, uncaptured reply blocks, the post-rate breaker, stale replies). R12 chunking is on main (af8f87ba4, 595079b3a), with the never-truncate and never-halt work split out as #2439 and #2440.
+- Left: R12's rollout. The route switch `chunk_posts` defaults to off, and these Notes make turning it on wait for every host's receiver upgrade and round-trip proof, recorded above as pending for one host. R4b's known limit is filed as #2446 (open). The chat-bridge silent losses from the audit are filed as #2430 (open). This issue stays open for R12's rollout.

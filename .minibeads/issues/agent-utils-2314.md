@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-refreshing-pill-covers-message-text: the floating freshness pill, now the only sign a background re-read is out, hides message text under it'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-arrival
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-26T16:40:00-05:00
-updated_at: 2026-11-26T16:40:00-05:00
+updated_at: 2026-12-04T16:53:00-05:00
+closed_at: 2026-12-04T16:53:00-05:00
 ---
 
 # Description
@@ -42,3 +43,7 @@ Pick one with the liaison before building; capture the matrix (R16) in the held,
 # Notes
 
 Related: `#2291` (removed the in-flow line for background reads, which made the pill the only sign), `#1320` and `#1862` (the pill floats and reserves no room), `#1837` (the current pill dismisses itself), `#2298 vibe-talk-ui-rules-and-design-review` (the review that found this; rules gap). The review's crops and the before/after shot matrix are with `#2291`'s lane evidence.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] Closed 2026-12-04: the owner decided "no change" on 2026-11-27 at 7:05 PM ET. The floating freshness pill stays as it is, and nothing was changed for this issue.
