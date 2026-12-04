@@ -244,15 +244,24 @@ const SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// The snapshot (`SNAPSHOT.<machine>.json` beside the log, never inside
 /// it) is advisory in both editions: its self-hash, machine, the
 /// per-file identity sweep and the tip digest are verified here, and
-/// any defect falls back to the full replay above. Two deliberate
-/// limits. Only a snapshot at the tip serves: the Rust pending
-/// operations carry the digest of the event that opened them, which
-/// the snapshot does not store, so a tail fold cannot be reconstructed
-/// exactly and is replayed in full instead. And the snapshot's config
-/// digest is not checked: this replay is path-independent by design
-/// (configuration-coupled path checks remain with Python), so a fold
-/// frozen under another configuration cannot smuggle a
-/// configuration-dependent judgment into this summary. The streamed
+/// any defect falls back to the full replay above. The identity sweep
+/// cannot distinguish a same-tick inode reuse with the same size on a
+/// prefix file; that theoretical rewrite is the writer's own filesystem
+/// racing itself, and the tip digest still binds the fold to the chain
+/// the writer verified. Only a snapshot at the tip serves: the Rust
+/// pending operations carry the digest of the event that opened them,
+/// which the snapshot does not store, so a tail fold cannot be
+/// reconstructed exactly and is replayed in full instead.
+///
+/// The snapshot path must not widen what this replay accepts, so it
+/// refuses folds the full replay would judge differently: a fold with
+/// quarantined records (the Python fold quarantines by configuration,
+/// this replay never does, so the archive counters could disagree),
+/// records that fail this edition's own record validators, and pending
+/// journals whose operation this edition does not know. The config
+/// digest itself is not ported: those refusals are what make an
+/// unchecked digest safe here. Prefix event envelopes stay
+/// writer-validated, exactly as in the Python resume; the streamed
 /// replay and its per-event consumers never resume.
 fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
     use std::os::unix::fs::MetadataExt as _;
@@ -269,7 +278,19 @@ fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
     {
         return None;
     }
-    let raw: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    let mut bytes = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?
+        .take(SNAPSHOT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > SNAPSHOT_MAX_BYTES {
+        return None;
+    }
+    let raw: Value = serde_json::from_slice(&bytes).ok()?;
     let object = raw.as_object()?;
     let recorded = object.get("sha256")?.as_str()?;
     let mut payload = object.clone();
@@ -354,17 +375,45 @@ fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
     let fold = object.get("fold")?.as_object()?;
     let active_revision = fold.get("active_revision")?.as_u64()?;
     let archive_revision = fold.get("archive_revision")?.as_u64()?;
-    let active_records = fold.get("active_records")?.as_array()?;
-    if active_records.iter().any(|entry| {
-        !entry
-            .as_array()
-            .is_some_and(|pair| pair.len() == 2 && pair[0].is_string() && pair[1].is_object())
-    }) {
+    if !fold
+        .get("quarantined_records")?
+        .as_array()
+        .is_some_and(|records| records.is_empty())
+    {
         return None;
     }
+    let active_records = fold.get("active_records")?.as_array()?;
+    for entry in active_records {
+        let pair = entry.as_array()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        let validated =
+            validate_active_record(&pair[1], &machine, "event snapshot active record").ok()?;
+        if pair[0].as_str()? != validated.meta.slot {
+            return None;
+        }
+    }
     let archive_records = fold.get("archive_records")?.as_array()?;
-    if archive_records.iter().any(|entry| !entry.is_object()) {
-        return None;
+    for entry in archive_records {
+        validate_archive_record(entry, &machine, "event snapshot archive record").ok()?;
+    }
+    let companions = fold.get("companions")?.as_object()?;
+    for entry in companions.get("pending-operations")?.as_array()? {
+        let pair = entry.as_array()?;
+        if pair.len() != 2 || !pair[0].is_string() {
+            return None;
+        }
+        let kind = pair[1].as_object()?.get("kind")?.as_str()?;
+        if !JOURNAL_OPERATIONS.contains(&kind) {
+            return None;
+        }
+    }
+    for entry in companions.get("holds")?.as_array()? {
+        let pair = entry.as_array()?;
+        if pair.len() != 2 || !pair[0].is_string() || !pair[1].is_object() {
+            return None;
+        }
     }
     let active_count = active_records.len() as u64;
     let archive_count = archive_records.len() as u64;

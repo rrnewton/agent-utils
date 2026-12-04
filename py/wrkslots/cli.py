@@ -12667,6 +12667,16 @@ def _verify_event_paths(
         return tuple(events), tuple(trusted)
     memo = _ACTIVE_EVENT_MEMO[-1].files
     bracketed = _ACTIVE_EVENT_MEMO[-1].bracketed
+
+    def note_bracketed(
+        key: tuple[str, str], identity: _EventFileIdentity | None
+    ) -> None:
+        # Bounded like the event memo itself (#2705 review): a scope
+        # that verifies more files than the cap keeps only the latest.
+        if key not in bracketed and len(bracketed) >= _EVENT_MEMO_ENTRIES_LIMIT:
+            bracketed.clear()
+        bracketed[key] = identity
+
     observed_ns = _event_memo_clock_ns()
     for expected_sequence, path in enumerate(paths, start=1):
         key = (str(path), machine)
@@ -12682,13 +12692,14 @@ def _verify_event_paths(
             kept = identity
             # The kept entry entered the memo only once settled, under
             # this same identity, so the identity still names its bytes.
-            bracketed[key] = identity
+            note_bracketed(key, identity)
         else:
             raw = _event_from_path(path, machine, expected_sequence, previous)
-            bracketed[key] = (
+            note_bracketed(
+                key,
                 identity
                 if identity is not None and _event_file_identity(path) == identity
-                else None
+                else None,
             )
             if (
                 identity is not None
@@ -13195,6 +13206,24 @@ def _load_event_snapshot(
     return count, tip, fold, identities
 
 
+def _snapshot_count_hint(config: Config, machine: str) -> int:
+    """The existing snapshot's claimed count, unverified (#2705 review).
+
+    Only a work-skipping hint for the writer's threshold: any defect
+    reads as 0, and the verified load in `_write_event_snapshot` still
+    governs whether a write replaces the snapshot.
+    """
+
+    try:
+        raw = json.loads(_snapshot_path(config, machine).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+    count = raw.get("count")
+    return count if type(count) is int and count > 0 else 0
+
+
 def _maybe_write_event_snapshot(
     config: Config,
     machine: str,
@@ -13238,6 +13267,13 @@ def _write_event_snapshot(
     events: Sequence[Mapping[str, object]] | None = None,
 ) -> None:
     if any(identity is None for identity in identities) or len(identities) != count:
+        return
+    # The threshold decides before any O(N) freezing work (#2705
+    # review): an unverified count read is enough to skip, because a
+    # forged count can only suppress an advisory write, never serve
+    # state; the verified check below still governs the write itself.
+    hinted = _snapshot_count_hint(config, machine)
+    if count - hinted < max(_SNAPSHOT_MIN_TAIL, hinted // 10):
         return
     states = dict(companions) if companions is not None else {}
     if any(spec.name not in states for spec in _COMPANION_FOLDS):
@@ -13298,6 +13334,17 @@ def _write_event_snapshot(
         text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
         encoded = text.encode("utf-8")
         if len(encoded) > _SNAPSHOT_MAX_BYTES:
+            # Silent here was the original symptom (#2705 review): the
+            # snapshot simply never appeared. Name it, once per command.
+            if _ACTIVE_EVENT_MEMO:
+                warned = _ACTIVE_EVENT_MEMO[-1].snapshot_warnings
+                if machine in warned:
+                    return
+                warned.add(machine)
+            print(
+                "wrkslots: event snapshot not written (oversize); full replay",
+                file=sys.stderr,
+            )
             return
         _atomic_write_bytes(path, encoded)
     except (OSError, Refusal, StateError, TypeError, ValueError):

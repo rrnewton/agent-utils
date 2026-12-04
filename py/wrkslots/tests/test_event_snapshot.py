@@ -68,6 +68,24 @@ def _cold_fold(config: cli.Config) -> object:
         return cli._states_from_events(config, config.machine)
 
 
+def _companions_served_and_cold(config: cli.Config) -> tuple[dict[str, object], dict[str, object]]:
+    """Every companion fold as the snapshot serves it, then cold (#2705)."""
+
+    served: dict[str, object] = {}
+    with cli._event_memo_scope():
+        assert cli._load_event_snapshot(config, config.machine) is not None
+        for spec in cli._COMPANION_FOLDS:
+            state, _total = cli._resumable_event_fold(config, config.machine, spec)
+            served[str(spec.name)] = state
+    _snapshot_path(config).unlink()
+    cold: dict[str, object] = {}
+    with cli._event_memo_scope():
+        for spec in cli._COMPANION_FOLDS:
+            state, _total = cli._resumable_event_fold(config, config.machine, spec)
+            cold[str(spec.name)] = state
+    return served, cold
+
+
 def _count_parses(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     parses: list[int] = []
     parse = cli._event_from_path
@@ -165,17 +183,10 @@ def test_snapshot_written_while_an_operation_is_pending(
     _locked_fold(config)
     assert _snapshot_path(config).exists()
     with cli._event_memo_scope():
-        assert cli._load_event_snapshot(config, config.machine) is not None
-        served, _total = cli._resumable_event_fold(
-            config, config.machine, cli._PENDING_FOLD
-        )
         states = cli._states_from_events(config, config.machine)
+    served, cold = _companions_served_and_cold(config)
+    assert served == cold and served["pending-operations"]
     assert states == _cold_fold(config)
-    with cli._event_memo_scope():
-        cold, _total = cli._resumable_event_fold(
-            config, config.machine, cli._PENDING_FOLD
-        )
-    assert served == cold and served
 
 
 def test_oversize_snapshot_falls_back(
@@ -216,6 +227,8 @@ def test_snapshot_written_while_a_foreign_journal_is_pending(
     assert journal_path in cli._outstanding_journals(config)
     with cli._event_memo_scope():
         states = cli._states_from_events(config, config.machine)
+    served, cold = _companions_served_and_cold(config)
+    assert served == cold
     assert states == _cold_fold(config)
     assert journal_path in cli._outstanding_journals(config)
 
@@ -436,18 +449,7 @@ def test_snapshot_written_when_a_companion_fold_is_behind(
         with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
             cli._states_from_events(config, config.machine)
     assert _snapshot_path(config).exists()
-    served: dict[str, object] = {}
-    with cli._event_memo_scope():
-        assert cli._load_event_snapshot(config, config.machine) is not None
-        for spec in cli._COMPANION_FOLDS:
-            state, _total = cli._resumable_event_fold(config, config.machine, spec)
-            served[str(spec.name)] = state
-    _snapshot_path(config).unlink()
-    cold: dict[str, object] = {}
-    with cli._event_memo_scope():
-        for spec in cli._COMPANION_FOLDS:
-            state, _total = cli._resumable_event_fold(config, config.machine, spec)
-            cold[str(spec.name)] = state
+    served, cold = _companions_served_and_cold(config)
     assert served == cold
 
 
@@ -501,13 +503,16 @@ def test_snapshot_written_by_a_mutation_read_with_a_young_tail(
 ) -> None:
     """A mutation's list-form read freezes a just-appended log (#2705).
 
-    No clock is shifted: every event is younger than the memo's
-    stability window, so no file is memo-kept and no verified chain is
-    retained. The write uses the identities bracketed around this
-    load's own parse-and-hash verification instead, and the snapshot
-    answer is the full-replay answer.
+    The memo clock is frozen at the moment the fixture is built, so
+    every event is younger than the stability window however slow the
+    host is: no file is memo-kept and no verified chain is retained.
+    The write uses the identities bracketed around this load's own
+    parse-and-hash verification instead, and the snapshot answer —
+    derived state and every companion — is the full-replay answer.
     """
 
+    frozen_ns = time.time_ns()
+    monkeypatch.setattr(cli, "_event_memo_clock_ns", lambda: frozen_ns)
     monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
     _project, config = _project_with_events(tmp_path, count=6)
     with cli._event_memo_scope():
@@ -520,4 +525,19 @@ def test_snapshot_written_by_a_mutation_read_with_a_young_tail(
         served = cli._states_from_events(config, config.machine)
     assert served == result
     assert parses == [], f"snapshot-served read parsed {parses}, want none"
+    served_folds, cold_folds = _companions_served_and_cold(config)
+    assert served_folds == cold_folds
     assert result == _cold_fold(config)
+
+
+def test_oversize_snapshot_write_warns_instead_of_silently_skipping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An oversize fold names why no snapshot appeared (#2705 review)."""
+
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    monkeypatch.setattr(cli, "_SNAPSHOT_MAX_BYTES", 64)
+    _project, config = _project_with_events(tmp_path, count=6)
+    _locked_fold(config)
+    assert not _snapshot_path(config).exists()
+    assert "event snapshot not written (oversize)" in capsys.readouterr().err

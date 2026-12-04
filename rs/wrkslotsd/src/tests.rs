@@ -1555,6 +1555,72 @@ fn corrupt_or_touched_snapshot_falls_back_to_a_full_replay() {
     assert_eq!(summary.active_revision, 3);
 }
 
+fn resign_snapshot(path: &Path) {
+    let mut value: Value =
+        serde_json::from_slice(&fs::read(path).expect("read snapshot")).expect("parse snapshot");
+    value
+        .as_object_mut()
+        .expect("snapshot object")
+        .remove("sha256");
+    let digest = canonical_sha256(&value).expect("snapshot digest");
+    value
+        .as_object_mut()
+        .expect("snapshot object")
+        .insert("sha256".to_owned(), Value::String(digest));
+    fs::write(path, serde_json::to_vec(&value).expect("encode snapshot"))
+        .expect("write snapshot");
+}
+
+#[test]
+fn snapshot_with_quarantined_records_falls_back() {
+    let scratch = Scratch::new();
+    let events = scratch.events();
+    one_event_log(&events);
+    let path = write_test_snapshot(&events, 99, 7);
+    rewrite_json(&path, |value| {
+        value["fold"]["quarantined_records"] = json!([{"slot": "slot-a"}]);
+    });
+    resign_snapshot(&path);
+    let summary = replay(&events).expect("full replay");
+    assert_eq!(summary.active_revision, 3);
+}
+
+#[test]
+fn snapshot_with_an_unknown_pending_operation_falls_back() {
+    let scratch = Scratch::new();
+    let events = scratch.events();
+    one_event_log(&events);
+    let path = write_test_snapshot(&events, 99, 7);
+    rewrite_json(&path, |value| {
+        value["fold"]["companions"]["pending-operations"] = json!([[
+            "CREATE.7.node-a.6.slot-a.journal",
+            {"kind": "create-eden", "slot": "slot-a"}
+        ]]);
+    });
+    resign_snapshot(&path);
+    let summary = replay(&events).expect("full replay");
+    assert_eq!(summary.active_revision, 3);
+}
+
+#[test]
+fn rewritten_tip_at_the_same_count_falls_back() {
+    let scratch = Scratch::new();
+    let events = scratch.events();
+    one_event_log(&events);
+    write_test_snapshot(&events, 99, 7);
+    let tip_path = events.join("00000000000000000001.json");
+    rewrite_json(&tip_path, |value| {
+        value["recorded_at"] = json!("2026-09-22T09:35:02+00:00");
+        let mut core = value.as_object().expect("event object").clone();
+        core.remove("sha256");
+        let digest = canonical_sha256(&Value::Object(core)).expect("event digest");
+        value["sha256"] = Value::String(digest);
+    });
+    let summary = replay(&events).expect("full replay");
+    assert_eq!(summary.active_revision, 3);
+    assert_eq!(summary.tip_sha256, latest_event_tip(&scratch));
+}
+
 #[test]
 fn python_written_snapshot_serves_the_rust_summary() {
     let scratch = Scratch::new();
@@ -1590,6 +1656,19 @@ print('written')
     );
     let summary = replay(&events).expect("snapshot-served replay");
     assert_eq!(summary, expected);
+    // Prove the snapshot was served, not silently refused: a re-signed
+    // fold that disagrees with the log changes the answer, where a
+    // full replay would still give the log's own revision.
+    let snapshot_path = events
+        .parent()
+        .expect("control")
+        .join("SNAPSHOT.node-a.json");
+    rewrite_json(&snapshot_path, |value| {
+        value["fold"]["active_revision"] = json!(expected.active_revision + 99);
+    });
+    resign_snapshot(&snapshot_path);
+    let served = replay(&events).expect("tampered snapshot replay");
+    assert_eq!(served.active_revision, expected.active_revision + 99);
 }
 
 #[test]
