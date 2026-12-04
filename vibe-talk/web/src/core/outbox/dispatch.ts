@@ -805,8 +805,8 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         // The server takes the whole backlog at once where it has the batch route
         // (`#2644`): a placed, keyed entry waits for the hand-over, not for its own POST.
         // A lone fresh send is no backlog and starts here, as it always has.
-        if (deps.batch && !batchUnsupported && !needsPlacing(entry) && IDEMPOTENCY_KEY.test(entry.id) &&
-            (batchBacklog || !entry.fresh)) continue;
+        if (deps.batch && !batchUnsupported && !needsPlacing(entry) && !entry.resolveOnly &&
+            IDEMPOTENCY_KEY.test(entry.id) && (batchBacklog || !entry.fresh)) continue;
         startOutgoing(entry);
       }
     });
