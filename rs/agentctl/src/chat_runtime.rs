@@ -23177,7 +23177,12 @@ pub(crate) mod tests {
             agent_name: &str,
             options: DrainOptions,
         ) -> std::result::Result<Option<String>, String> {
-            if let Some(reason) = self.drain_blocked.lock().expect("drain blocked lock").take() {
+            if let Some(reason) = self
+                .drain_blocked
+                .lock()
+                .expect("drain blocked lock")
+                .take()
+            {
                 *self.drains.lock().expect("drain lock") += 1;
                 return Ok(Some(reason));
             }
@@ -31069,7 +31074,10 @@ A reply written only in your thinking is not delivered: print each pair as ordin
             matches!(&result, CoordinatorDeliveryResult::Pending(detail) if detail == WAITING),
             "{result:?}"
         );
-        assert_eq!(*target.message_state_reads.lock().expect("read count lock"), 2);
+        assert_eq!(
+            *target.message_state_reads.lock().expect("read count lock"),
+            2
+        );
         let record = state.read_request(&key).expect("request");
         assert_eq!(record.phase, RequestPhase::Pending);
         assert_eq!(record.delivery_error.as_deref(), Some(WAITING));
