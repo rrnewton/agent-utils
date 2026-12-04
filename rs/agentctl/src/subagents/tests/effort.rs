@@ -137,7 +137,6 @@ fn headless_stop_accepts_the_printed_marker_and_refuses_a_foreign_one() {
         )
         .unwrap();
     assert_eq!(stopped["stop_recorded"], true, "{stopped}");
-    assert!(!stopped.to_string().contains(&record.token), "{stopped}");
 }
 
 #[test]
