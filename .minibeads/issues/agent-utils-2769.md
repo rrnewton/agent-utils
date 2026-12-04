@@ -1,13 +1,14 @@
 ---
 title: 'agent-teams-unparseable-possibly-submitted-requarantined: an unparseable post that may already be typed must never be quarantined for a replay'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - agent-teams
 - transport
 created_at: 2026-12-03T23:41:33-05:00
-updated_at: 2026-12-03T23:41:33-05:00
+updated_at: 2026-12-04T10:28:38-05:00
+closed_at: 2026-12-04T10:28:38-05:00
 ---
 
 # Description
@@ -34,3 +35,9 @@ This is the same defect class that #2566 fixed on the raw unverified-post path (
 # Notes
 
 Found by the #2566 round-17 delta review (code reading); the defect is also present on the base this issue was filed from. agent-teams is Rust-only, so there is no Python edition of this change. The delivered-record already carries a `possibly_submitted` marker on the raw unverified path; reusing that same optional field needs no schema change, and older builds reading the record ignore fields they do not know, so a mixed-version pair stays safe. Priority 1 under the no-lossy-or-duplicating-transport rule.
+
+## Resolution
+
+[watermelon-full-preview, mu-unparsedup] Landed on main as 50c0fc2c2 (gated as 5efeb8b0c, path-selected gate pass with 36 steps including the agent-teams tests, 2026-12-04). Three behaviours changed. First, on the confirmed unparseable path a possibly-submitted hand-over counts as handed on: the post is recorded once with `possibly_submitted: true`, logged, and answered `possibly-delivered`, never quarantined and never re-handed; only a true refusal still quarantines. Second, a quarantine retry that reaches a possibly-submitted hand-over, or that answers `known` from the delivered record, now settles the entry and closes its alarm instead of leaving a replay invitation behind (`relay trust` counts `possibly-delivered` as released too). Third, a possibly-submitted alarm raise is stamped like an accepted one, so the alarm text is not retyped at the next relay activity and repeats only on its interval. The audit found the ledger and late-parts callers already safe. Four new end-to-end tests cover these paths, each red on the base and green with the fix, with no wall-clock waits.
+
+Follow-ups, not part of this issue: #2775, #2776 and #2777 (parallel-only test flakes in the health and parts suites), and #2783 (the raw unverified path records an `unverified-` key but quarantines under an `unparseable-` key, so a `known` retry of such an entry can leave a false alarm).
