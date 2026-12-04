@@ -3930,71 +3930,136 @@ pub(crate) fn set_tokens_shown(shown: bool) {
     SHOW_TOKENS.store(shown, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Replace every record-token value in pretty-printed JSON with its marker,
-/// without disturbing any other byte: values under a token key, and any
-/// `<nanos>-<pid>` token embedded in a string such as an archive path.
-pub(crate) fn scrub_printed_tokens(text: &str) -> String {
-    // A token embedded in an archive path: `<nanos>-<pid>` at the path's end
-    // segment. Only archive values are scanned this way, so lookalike
-    // identifiers elsewhere (message IDs share the shape) stay untouched.
-    let mut result = text.to_owned();
-    if let Some(at) = result.find("\"archive\": \"") {
-        let start = at + "\"archive\": \"".len();
-        if let Some(end) = result[start..].find('"').map(|e| start + e) {
-            let value = result[start..end].to_owned();
-            if let Some(dash) = value.rfind('-') {
-                if let Some(prev) = value[..dash].rfind('-') {
-                    let candidate = &value[prev + 1..];
-                    let mut parts = candidate.splitn(2, '-');
-                    let numeric = matches!(parts.next(), Some(p) if p.len() >= 10 && p.bytes().all(|b| b.is_ascii_digit()))
-                        && matches!(parts.next(), Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-                    if numeric {
-                        let marker = crate::subagents::token_marker(candidate);
-                        result.replace_range(start + prev + 1..end, &marker);
+/// Replace every record-token value in a printed JSON tree with its marker:
+/// values under a token key (except the headless takeover nonce, whose holder
+/// compares it raw), former-generation lists, archive paths (split on the
+/// result's own agent name, so any token shape is covered), and any collected
+/// token embedded in another string such as a runtime home under an archive.
+pub(crate) fn redact_token_value_tree(value: &mut Value) {
+    fn collect(value: &Value, parent: &str, tokens: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, item) in map {
+                    if matches!(key.as_str(), "token" | "previous_token" | "designated_token")
+                        && parent != "takeover"
+                    {
+                        if let Some(token) = item.as_str() {
+                            tokens.push(token.to_owned());
+                        }
+                    } else if key == "former_tokens" {
+                        if let Some(items) = item.as_array() {
+                            for item in items {
+                                if let Some(token) = item.as_str() {
+                                    tokens.push(token.to_owned());
+                                }
+                            }
+                        }
                     }
+                    collect(item, key, tokens);
                 }
             }
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, parent, tokens);
+                }
+            }
+            _ => {}
         }
     }
-    // Former generation tokens, printed as a string array.
-    if let Some(at) = result.find("\"former_tokens\": [") {
-        let start = at + "\"former_tokens\": [".len();
-        if let Some(end) = result[start..].find(']').map(|e| start + e) {
-            let inner = result[start..end].to_owned();
-            let scrubbed = inner
-                .split('"')
-                .enumerate()
-                .map(|(i, piece)| {
-                    if i % 2 == 1 && !piece.is_empty() {
-                        crate::subagents::token_marker(piece)
+    fn scrub_string(text: &str, tokens: &[String], name: Option<&str>) -> String {
+        let mut out = text.to_owned();
+        for token in tokens {
+            if token.len() >= 8 && out.contains(token.as_str()) {
+                out = out.replace(token.as_str(), &crate::subagents::token_marker(token));
+            }
+        }
+        // An archive path component NAME-<token>, at the end or mid-path.
+        if let Some(name) = name {
+            if !name.is_empty() {
+                let prefix = format!("{name}-");
+                let mut rebuilt = String::with_capacity(out.len());
+                let mut rest = out.as_str();
+                while let Some(at) = rest.find(&prefix) {
+                    let after = &rest[at + prefix.len()..];
+                    let token_len = after
+                        .find(|c: char| c == '/' || c == '"' || c.is_whitespace())
+                        .unwrap_or(after.len());
+                    let candidate = &after[..token_len];
+                    let archive_context = rest[..at].ends_with("/archive/")
+                        || rest[..at].ends_with("archive/");
+                    if archive_context
+                        && !candidate.is_empty()
+                        && !candidate.starts_with("sha256:")
+                    {
+                        rebuilt.push_str(&rest[..at + prefix.len()]);
+                        rebuilt.push_str(&crate::subagents::token_marker(candidate));
+                        rest = &after[token_len..];
                     } else {
-                        piece.to_owned()
+                        rebuilt.push_str(&rest[..at + prefix.len()]);
+                        rest = after;
                     }
-                })
-                .collect::<Vec<_>>()
-                .join("\"");
-            result.replace_range(start..end, &scrubbed);
+                }
+                rebuilt.push_str(rest);
+                out = rebuilt;
+            }
+        }
+        out
+    }
+    fn walk(value: &mut Value, parent: &str, name: Option<String>, tokens: &[String]) {
+        match value {
+            Value::Object(map) => {
+                let own = map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or(name);
+                for (key, item) in map.iter_mut() {
+                    if matches!(key.as_str(), "token" | "previous_token" | "designated_token")
+                        && parent != "takeover"
+                    {
+                        if let Some(token) = item.as_str() {
+                            *item = Value::String(crate::subagents::token_marker(token));
+                            continue;
+                        }
+                    }
+                    if key == "former_tokens" {
+                        if let Some(items) = item.as_array_mut() {
+                            for entry in items {
+                                if let Some(token) = entry.as_str() {
+                                    *entry =
+                                        Value::String(crate::subagents::token_marker(token));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    walk(item, key, own.clone(), tokens);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, parent, name.clone(), tokens);
+                }
+            }
+            Value::String(text) => {
+                // Identifier fields are keyed by name, never by value shape:
+                // a message or session ID stays exact even if it resembles
+                // a token.
+                if !matches!(
+                    parent,
+                    "message_id" | "session" | "session_id" | "request_id" | "goal_message_id"
+                ) {
+                    *text = scrub_string(text, tokens, name.as_deref());
+                }
+            }
+            _ => {}
         }
     }
-    for key in ["\"token\"", "\"previous_token\"", "\"designated_token\""] {
-        let needle = format!("{key}: \"");
-        let mut rebuilt = String::with_capacity(result.len());
-        let mut rest = result.as_str();
-        while let Some(at) = rest.find(&needle) {
-            let value_start = at + needle.len();
-            let Some(value_end) = rest[value_start..].find('"') else {
-                break;
-            };
-            rebuilt.push_str(&rest[..value_start]);
-            rebuilt.push_str(&crate::subagents::token_marker(
-                &rest[value_start..value_start + value_end],
-            ));
-            rest = &rest[value_start + value_end..];
-        }
-        rebuilt.push_str(rest);
-        result = rebuilt;
-    }
-    result
+    let mut tokens = Vec::new();
+    collect(value, "", &mut tokens);
+    tokens.sort();
+    tokens.dedup();
+    walk(value, "", None, &tokens);
 }
 
 fn write_json(value: &impl Serialize) -> io::Result<()> {
@@ -4002,8 +4067,9 @@ fn write_json(value: &impl Serialize) -> io::Result<()> {
     if tokens_shown() {
         serde_json::to_writer_pretty(&mut output, value)?;
     } else {
-        let text = serde_json::to_string_pretty(value)?;
-        output.write_all(scrub_printed_tokens(&text).as_bytes())?;
+        let mut tree = serde_json::to_value(value)?;
+        redact_token_value_tree(&mut tree);
+        output.write_all(serde_json::to_string_pretty(&tree)?.as_bytes())?;
     }
     output.write_all(b"\n")
 }
@@ -9129,19 +9195,21 @@ mod tests {
     #[test]
     fn printed_json_scrubs_token_values_but_not_message_ids() {
         // #2743: default output carries markers; lookalike IDs stay exact.
-        let text = serde_json::to_string_pretty(&json!({
+        let mut parsed = json!({
             "name": "worker",
             "token": "1700000000000000000-4242",
             "previous_token": "1700000000000000001-4242",
             "created_by": {"agent": "boss", "token": "1700000000000000000-4242"},
             "former_tokens": ["1700000000000000001-4242"],
             "archive": "/registry/archive/worker-1700000000000000000-4242",
+            "runtime_home": "/registry/archive/worker-1700000000000000000-4242/runtime",
+            "headless": {"takeover": {"token": "takeover-nonce-1"}},
             "message_id": "1700000000000000000-4242",
-        }))
-        .unwrap();
-        let shown = scrub_printed_tokens(&text);
-        assert!(!shown.contains("1700000000000000001-4242"));
-        let parsed: Value = serde_json::from_str(&shown).unwrap();
+        });
+        redact_token_value_tree(&mut parsed);
+        assert!(
+            !serde_json::to_string(&parsed).contains("1700000000000000001-4242")
+        );
         assert_eq!(
             parsed["token"],
             json!(crate::subagents::token_marker("1700000000000000000-4242"))
@@ -9155,6 +9223,37 @@ mod tests {
             .unwrap()
             .contains(&crate::subagents::token_marker("1700000000000000000-4242")));
         assert_eq!(parsed["message_id"], json!("1700000000000000000-4242"));
+        assert!(parsed["runtime_home"]
+            .as_str()
+            .unwrap()
+            .contains(&crate::subagents::token_marker("1700000000000000000-4242")));
+        // The takeover nonce is not a record token: its holder compares it raw.
+        assert_eq!(parsed["headless"]["takeover"]["token"], json!("takeover-nonce-1"));
+    }
+
+    #[test]
+    fn printed_json_scrubs_every_row_of_a_multi_agent_list() {
+        // #2743: every row's former tokens and archive paths are masked, not
+        // only the first (the structural scrub walks the whole tree).
+        let mut rows = json!([
+            {"name": "one", "token": "1700000000000000000-4242",
+             "former_tokens": ["1600000000000000000-4242"],
+             "archive": "/r/archive/one-1700000000000000000-4242"},
+            {"name": "two", "token": "0123456789abcdef0123456789abcdef",
+             "former_tokens": ["0123456789abcdef0123456789abcde0"],
+             "archive": "/r/archive/two-0123456789abcdef0123456789abcdef"},
+        ]);
+        redact_token_value_tree(&mut rows);
+        let shown = serde_json::to_string(&rows).unwrap();
+        for raw in [
+            "1700000000000000000-4242",
+            "1600000000000000000-4242",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcde0",
+        ] {
+            assert!(!shown.contains(raw), "{raw} leaked: {shown}");
+        }
+        assert_eq!(rows[1]["former_tokens"][0], json!(crate::subagents::token_marker("0123456789abcdef0123456789abcde0")));
     }
 
     #[test]

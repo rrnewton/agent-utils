@@ -7399,7 +7399,7 @@ pub struct StopOptions {
 /// first 12 lowercase hex digits of the token's SHA-256, prefixed so a reader
 /// knows it is a marker and not a value. 48 bits distinguish generations of
 /// one record; the comparison is per-record, never a global lookup.
-pub(crate) fn token_marker(token: &str) -> String {
+pub fn token_marker(token: &str) -> String {
     format!(
         "sha256:{:.12}",
         format!("{:x}", Sha256::digest(token.as_bytes()))
@@ -7422,7 +7422,15 @@ pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
 
 /// How a token value may be shown: its marker, or itself when already a marker.
 pub(crate) fn token_display(value: &str) -> String {
-    if value.starts_with("sha256:") {
+    if value
+        .strip_prefix("sha256:")
+        .is_some_and(|marker| {
+            marker.len() == 12
+                && marker
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    {
         value.to_owned()
     } else {
         token_marker(value)
@@ -19041,7 +19049,7 @@ its drain would also type, so it was not queued",
         if options
             .expected_token
             .as_deref()
-            .is_some_and(|expected| expected != record.token)
+            .is_some_and(|expected| !token_matches(expected, &record.token))
         {
             return Err(fail(format!(
                 "agent {agent_name:?} was replaced before this operation"

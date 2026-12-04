@@ -121,23 +121,65 @@ def expected_token_shape(value: str) -> bool:
     return bool(_MARKER.fullmatch(value) or _TOKEN_SHAPE.fullmatch(value))
 
 
+_ID_KEYS = frozenset({"message_id", "session", "session_id", "request_id", "goal_message_id"})
+
+
+def _collect_tokens(value: object, parent: str, tokens: list[str]) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in ("token", "previous_token", "designated_token") and parent != "takeover":
+                if isinstance(item, str):
+                    tokens.append(item)
+            elif key == "former_tokens" and isinstance(item, list):
+                tokens.extend(str(v) for v in item)
+            _collect_tokens(item, key, tokens)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_tokens(item, parent, tokens)
+
+
+def _scrub_string(text: str, tokens: list[str], name: object) -> str:
+    out = text
+    for token in tokens:
+        if len(token) >= 8 and token in out:
+            out = out.replace(token, token_marker(token))
+    if isinstance(name, str) and name and "/archive/" in out:
+        prefix = name + "-"
+        head, sep, rest = out.partition("/archive/")
+        if sep and rest.startswith(prefix):
+            candidate = rest[len(prefix):].split("/")[0]
+            if candidate and not candidate.startswith("sha256:"):
+                out = head + sep + prefix + token_marker(candidate) + rest[len(prefix) + len(candidate):]
+    return out
+
+
 def redact_token_values(value: object) -> object:
     """Copy a printed result with every record-token value replaced by its marker."""
-    if isinstance(value, dict):
-        out: dict[str, object] = {}
-        for key, item in value.items():
-            if key in ("token", "previous_token", "designated_token") and isinstance(item, str):
-                out[key] = token_marker(item)
-            elif key == "former_tokens" and isinstance(item, list):
-                out[key] = [token_marker(str(v)) for v in item]
-            elif key == "archive" and isinstance(item, str):
-                out[key] = _redact_archive(item, value.get("name"))
-            else:
-                out[key] = redact_token_values(item)
-        return out
-    if isinstance(value, list):
-        return [redact_token_values(item) for item in value]
-    return value
+    tokens: list[str] = []
+    _collect_tokens(value, "", tokens)
+    unique = sorted(set(tokens))
+
+    def walk(item: object, parent: str, name: object) -> object:
+        if isinstance(item, dict):
+            own = item.get("name") if isinstance(item.get("name"), str) else name
+            out: dict[str, object] = {}
+            for key, sub in item.items():
+                if key in ("token", "previous_token", "designated_token") and parent != "takeover" and isinstance(sub, str):
+                    out[key] = token_marker(sub)
+                elif key == "former_tokens" and isinstance(sub, list):
+                    out[key] = [token_marker(str(v)) for v in sub]
+                elif key == "archive" and isinstance(sub, str):
+                    out[key] = _redact_archive(_scrub_string(sub, unique, own), own)
+                else:
+                    out[key] = walk(sub, key, own)
+            return out
+        if isinstance(item, list):
+            return [walk(sub, parent, name) for sub in item]
+        if isinstance(item, str) and parent not in _ID_KEYS:
+            return _scrub_string(item, unique, name)
+        return item
+
+    return walk(value, "", None)
 
 
 def _redact_archive(path: str, name: object = None) -> str:

@@ -662,7 +662,10 @@ fn write_json(value: &impl Serialize) -> Result<(), CliError> {
     let text = if crate::cli::tokens_shown() {
         text
     } else {
-        crate::cli::scrub_printed_tokens(&text)
+        let mut tree = canonical.clone();
+        crate::cli::redact_token_value_tree(&mut tree);
+        serde_json::to_string_pretty(&tree)
+            .map_err(|error| CliError::Output(io::Error::other(error)))?
     };
     output
         .write_all(text.as_bytes())

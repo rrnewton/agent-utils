@@ -945,7 +945,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if options
             .expected_token
             .as_deref()
-            .is_some_and(|expected| expected != record.token)
+            .is_some_and(|expected| !super::token_matches(expected, &record.token))
         {
             return Err(fail(format!(
                 "agent {name:?} was replaced before this operation"

@@ -90,7 +90,11 @@ impl RecoveryAction {
         if options
             .expected_token
             .as_deref()
-            .is_some_and(|expected| self.token() != Some(expected))
+            .is_some_and(|expected| {
+                !self
+                    .token()
+                    .is_some_and(|token| super::token_matches(expected, token))
+            })
             || options
                 .expected_record_sha256
                 .as_deref()

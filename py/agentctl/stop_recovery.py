@@ -30,8 +30,9 @@ def stop_refusal_message(
         action = RecoveryAction("doctor")
     from agentctl.subagents import token_marker, token_matches
 
-    if ((expected_token is not None and action.token is not None
-            and not token_matches(expected_token, action.token))
+    if ((expected_token is not None
+            and not (action.token is not None
+                     and token_matches(expected_token, action.token)))
             or (expected_record_sha256 is not None
                 and expected_record_sha256 != action.record_sha256)):
         action = RecoveryAction("doctor")

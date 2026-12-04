@@ -3536,7 +3536,9 @@ and it refuses after the record is replaced, exactly as a mismatched raw
 token refuses. `--show-tokens` prints the exact values instead, for
 debugging only; whole replies are often saved or shared, so do not share
 `--show-tokens` output. Printed recovery commands and revive hints carry
-the marker, never the value.
+the marker, never the value. A printed archive path carries the marker in
+place of the token, so it does not name a directory on disk; rerun with
+`--show-tokens` when you need the exact archive path.
 
 ```sh
 agentctl stop reviewer
