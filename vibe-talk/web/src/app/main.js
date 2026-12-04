@@ -8769,6 +8769,7 @@ const watchFrameOwner = createWatchFrame({
   onSettingsFrame: (frame) => onSettingsFrame(frame),
   noteSelfAuthor: (id) => noteSelfAuthor(id),
   settleFromServer: (key) => settleFromServer(key),
+  noteSendSettled: (event) => outboxDispatch.noteSendSettled(event.key, /** @type {any} */ (event)),
 });
 const { startWatchAll, stopWatchAll, onWatchAllFrame } = watchFrameOwner;
 

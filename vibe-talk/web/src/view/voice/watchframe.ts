@@ -35,6 +35,8 @@ export interface WatchFrameDependencies {
   onSettingsFrame(frame: WatchFrame): void;
   noteSelfAuthor(id: unknown): void;
   settleFromServer(key: string): void;
+  /** A queued post settled on the server (`#2644`): settle its outbox row from the event. */
+  noteSendSettled?(event: { key: string; state: string; posted: number; parts: unknown[]; unsent?: string | null; detail?: string | null; retryable?: boolean }): void;
 }
 
 /** Following the stream of every channel, frame by frame. */
@@ -70,6 +72,18 @@ export function createWatchFrame(deps: WatchFrameDependencies): WatchFrameOwner 
     }
     if (frame.event === "settings") {
       deps.onSettingsFrame(frame);
+      return undefined;
+    }
+    // `#2644 vibe-talk-send-backlog-server-drain`. A queued post settled on the server:
+    // its row settles from this event, whichever stream carried it.
+    if (frame.event === "send_settled") {
+      let event = null;
+      try {
+        event = JSON.parse(frame.data || "null");
+      } catch (_error) {
+        return undefined;
+      }
+      if (is("LiveSendSettledEvent", event)) deps.noteSendSettled?.(event);
       return undefined;
     }
     if (frame.event !== "message" || !frame.data) return undefined;
