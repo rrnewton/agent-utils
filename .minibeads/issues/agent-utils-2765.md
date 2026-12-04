@@ -1,6 +1,6 @@
 ---
 title: 'dagrun-proccpu-native-exited-leader-red: rust.dagrun.test went red once on proccpu::tests::native_exited_leader_with_live_worker_remains_measurable'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -9,7 +9,8 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-04T00:14:00-05:00
-updated_at: 2026-12-04T02:10:00-05:00
+updated_at: 2026-12-04T03:12:00-05:00
+closed_at: 2026-12-04T03:12:00-05:00
 ---
 
 # Description
@@ -59,3 +60,7 @@ Runs on the fixed tree (2026-12-04), each in its own user scope through the disk
 - Clippy (release, all targets, warnings denied), `cargo fmt --check`, mypy with the repository's strict flags, and `check_issue_parse`: all clean.
 
 The `native_public_compatibility_and_unusual_comm` red is a separate, pre-existing load-sensitivity, filed as #2773. The analysis comes from the code, not from a run of the old code. `subtree_cpu_seconds()` stamps its compatibility entry before the cold /proc scan runs. Entries older than `SNAPSHOT_TTL` (500 ms) are dropped. So when that scan takes longer than 500 ms of wall time, as it does under a 25% quota, the test's second call gets a new owner and key. This change does not touch that path or that test. The test has no red in the kept gate evidence. #2773's first step is a red under a quota on main.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] Closed 2026-12-04. The observed red (`Unavailable("malformed stat")` from the post-work `seconds()`, on gate heads db4ceb4e6 and e8ca72e8e) is fixed by #1595/#2737 (419f439ca..6b61cc06a): a task reaped while its stat is read is gone, not malformed. Neither red head contained that fix, and rust.dagrun.test had no red in the 23 full gates after it landed. This issue is the owner-rule-346 cleanup of the same tests. It landed on main as b3e999d17, 548982ca1, e06d640e5, b3f7a8657 and 3597bf8a0 (code), with Notes 52f7b7e28 and 2d3124287, from the gated tree 1773567c7. The landed files are byte-identical to the gated ones. Gate 1796370799550528646-ee6df95c: pass, 63 steps, nothing failed or incomplete. The native tests' 5 s wall-time waits (the exited leader's Z, the fixture's output, the Python fixtures' exit) and the Python setup timeouts (fixture build, namespace probe) are now 120 s hang timeouts, with no assertion changed. The separate load-sensitivity of `native_public_compatibility_and_unusual_comm` is #2773.
