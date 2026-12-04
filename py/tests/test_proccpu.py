@@ -310,8 +310,9 @@ def native_helper(tmp_path: Path) -> Path:
     return target
 
 
-# How long a native test waits on its fixture (its next line of output, a state it must reach)
-# before it calls the run hung: a stop for a hang, never a measure of speed (owner rule 346, #2765).
+# How long a native test waits on its fixture (its next line of output, a state it must reach,
+# its exit) before it calls the run hung: a stop for a hang, never a measure of speed (owner rule
+# 346, #2765).
 _NATIVE_HANG_TIMEOUT_S = 120
 
 
@@ -374,7 +375,7 @@ def test_native_unreaped_zombie_and_reaping_keep_cpu_and_close_fds(native_helper
         finally:
             reader.close()
             child.stdin.write("x"); child.stdin.flush()
-            child.wait(timeout=5)
+            child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
         with pytest.raises(cpu.Unavailable, match="closed"):
             reader.seconds()
     assert len(list(Path("/proc/self/fd").iterdir())) == before
@@ -405,7 +406,7 @@ def test_native_exited_leader_with_live_worker(native_helper: Path) -> None:
         finally:
             reader.close()
             child.stdin.write("x"); child.stdin.flush()
-            child.wait(timeout=5)
+            child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
 def test_native_cache_reuses_success_and_refusal_but_requires_owner(native_helper: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -437,14 +438,14 @@ def test_native_cache_reuses_success_and_refusal_but_requires_owner(native_helpe
             child.stdin.write("r"); child.stdin.flush()
             assert _line(child) == "reaped"
             child.stdin.write("x"); child.stdin.flush()
-            child.wait(timeout=5)
+            child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
             for reader in (first, second):
                 with pytest.raises(cpu.Unavailable):
                     reader.seconds()  # A still-fresh successful cache cannot revive a gone owner.
         finally:
             first.close(); second.close()
             if child.poll() is None:
-                child.kill(); child.wait(timeout=5)
+                child.kill(); child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
 def test_an_off_cpu_stall_does_not_use_up_the_scan_budget(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -474,7 +475,7 @@ def test_an_off_cpu_stall_does_not_use_up_the_scan_budget(monkeypatch: pytest.Mo
             assert value >= 0.0
         finally:
             reader.close()
-            child.kill(); child.wait(timeout=5)
+            child.kill(); child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
 def test_scan_work_past_the_cpu_budget_is_refused() -> None:
@@ -548,7 +549,7 @@ def test_a_snapshot_over_either_budget_is_refused() -> None:
             reader.close()
             with cpu._lock:
                 cpu._snapshot_at = float("-inf")
-            child.kill(); child.wait(timeout=5)
+            child.kill(); child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
 def test_resource_and_scan_errors_are_unavailable_without_fd_leaks(native_helper: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -578,7 +579,7 @@ def test_resource_and_scan_errors_are_unavailable_without_fd_leaks(native_helper
             child.stdin.write("r"); child.stdin.flush()
             assert _line(child) == "reaped"
             child.stdin.write("x"); child.stdin.flush()
-            child.wait(timeout=5)
+            child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
 def test_pid_t_range_is_checked_before_opening_proc(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -618,7 +619,7 @@ def test_new_owned_reader_evicts_expired_compatibility_registration(native_helpe
             child.stdin.write("r"); child.stdin.flush()
             assert _line(child) == "reaped"
             child.stdin.write("x"); child.stdin.flush()
-            child.wait(timeout=5)
+            child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
 def test_native_nonleader_exec_preserves_held_identity(native_helper: Path) -> None:
@@ -644,11 +645,11 @@ def test_native_nonleader_exec_preserves_held_identity(native_helper: Path) -> N
             assert reader.key == key
             print(json.dumps({"native": "nonleader-exec", "pid": child.pid, "owner": key, "before_cpu": before, "after_cpu": after}))
             child.stdin.write("x"); child.stdin.flush()
-            assert child.wait(timeout=5) == 0
+            assert child.wait(timeout=_NATIVE_HANG_TIMEOUT_S) == 0
         finally:
             reader.close()
             if child.poll() is None:
-                child.kill(); child.wait(timeout=5)
+                child.kill(); child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
 def test_native_ptrace_reparent_keeps_zombie_until_real_parent_reaps(native_helper: Path) -> None:
@@ -686,11 +687,11 @@ def test_native_ptrace_reparent_keeps_zombie_until_real_parent_reaps(native_help
             finally:
                 pair.close()
             child.stdin.write("x"); child.stdin.flush()
-            assert child.wait(timeout=5) == 0
+            assert child.wait(timeout=_NATIVE_HANG_TIMEOUT_S) == 0
         finally:
             reader.close()
             if child.poll() is None:
-                child.kill(); child.wait(timeout=5)
+                child.kill(); child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
 def test_native_public_compatibility_and_unusual_comm(native_helper: Path) -> None:
@@ -713,7 +714,7 @@ def test_native_public_compatibility_and_unusual_comm(native_helper: Path) -> No
         child.stdin.write("r"); child.stdin.flush()
         assert _line(child) == "reaped"
         child.stdin.write("x"); child.stdin.flush()
-        child.wait(timeout=5)
+        child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
         assert cpu.subtree_cpu_seconds(child.pid) is None
         assert child.pid not in cpu._compat
 
@@ -749,7 +750,7 @@ def test_clock_rate_errors_are_typed_at_owned_and_compatibility_apis(native_help
             child.stdin.write("r"); child.stdin.flush()
             assert _line(child) == "reaped"
             child.stdin.write("x"); child.stdin.flush()
-            child.wait(timeout=5)
+            child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
             assert cpu.subtree_cpu_seconds(child.pid) is None
 
 
@@ -773,7 +774,7 @@ def test_missing_namespace_metadata_is_distinct_and_closes_fds(native_helper: Pa
         child.stdin.write("r"); child.stdin.flush()
         assert _line(child) == "reaped"
         child.stdin.write("x"); child.stdin.flush()
-        child.wait(timeout=5)
+        child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
 @pytest.mark.parametrize("groups", [1, 4, 16])
@@ -811,7 +812,7 @@ def test_native_shared_sampling_cost_and_availability(native_helper: Path, group
             child.stdin.write("r"); child.stdin.flush()
             assert _line(child) == "reaped"
             child.stdin.write("x"); child.stdin.flush()
-            child.wait(timeout=5)
+            child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
             child.stdin.close()
             assert child.stdout is not None
             child.stdout.close()
@@ -937,11 +938,11 @@ def test_native_second_snapshot_skips_other_sessions(native_helper: Path) -> Non
             reader.close()
             for helper in helpers:
                 helper.kill()
-                helper.wait(timeout=5)
+                helper.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
             child.stdin.write("r"); child.stdin.flush()
             assert _line(child) == "reaped"
             child.stdin.write("x"); child.stdin.flush()
-            assert child.wait(5) == 0
+            assert child.wait(timeout=_NATIVE_HANG_TIMEOUT_S) == 0
 
 
 def test_native_second_snapshot_skips_other_sessions_in_pid_namespace() -> None:
