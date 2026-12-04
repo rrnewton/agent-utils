@@ -16,9 +16,9 @@
 mod parts;
 pub use parts::{
     assembly_summary, chunked_posts, deliver_due_assemblies, dismiss_possibly,
-    parked_assembly_count, possibly_parts_summary, refused_parts_summary, render_part_post,
-    split_body, unsettled_parts_summary, DismissOutcome, BODY_PART_FENCE, BODY_PART_SCHEMA,
-    MAX_CHUNKED_BODY_BYTES,
+    held_orphans_summary, parked_assembly_count, possibly_parts_summary, refused_parts_summary,
+    render_part_post, split_body, unsettled_parts_summary, DismissOutcome, BODY_PART_FENCE,
+    BODY_PART_SCHEMA, MAX_CHUNKED_BODY_BYTES,
 };
 
 use crate::deliver::deliverer_for;
@@ -3148,7 +3148,14 @@ fn deliver_unparseable_confirmed(
         prune_raw_posts(state);
         prune_unparseable_delivered(posts, now_unix_ms());
     }
-    write_json_atomic(&path, &doc)?;
+    // Handed over already: a record that cannot be written is logged,
+    // never an error a caller would retry (#2566 review round 17).
+    if let Err(error) = write_json_atomic(&path, &doc) {
+        log_event(
+            state,
+            &json!({"event": "relay-in", "outcome": "unparseable-record-not-written", "key": key, "error": error.to_string()}),
+        );
+    }
     log_event(
         state,
         &json!({"event": "relay-in", "outcome": "unparseable-delivered", "route": route, "peer_sender": peer_sender, "key": key, "local_team": declaration.team}),
@@ -3451,7 +3458,15 @@ fn deliver_raw_unverified(
             }));
             prune_unparseable_delivered(posts, now_unix_ms());
         }
-        write_json_atomic(&path, &doc)?;
+        // Handed over (possibly) already: a record that cannot be written
+        // is logged, never an error a caller would retry or quarantine
+        // (#2566 review round 17: that would type it a second time).
+        if let Err(error) = write_json_atomic(&path, &doc) {
+            log_event(
+                state,
+                &json!({"event": "relay-in", "outcome": "unverified-record-not-written", "key": key, "error": error.to_string()}),
+            );
+        }
         drop(_lock);
         return Ok(result(
             "possibly-delivered",
@@ -3472,7 +3487,13 @@ fn deliver_raw_unverified(
         }));
         prune_unparseable_delivered(posts, now_unix_ms());
     }
-    write_json_atomic(&path, &doc)?;
+    // Handed over already: see the possibly branch above.
+    if let Err(error) = write_json_atomic(&path, &doc) {
+        log_event(
+            state,
+            &json!({"event": "relay-in", "outcome": "unverified-record-not-written", "key": key, "error": error.to_string()}),
+        );
+    }
     log_event(
         state,
         &json!({"event": "relay-in", "outcome": "unverified-delivered", "route": route, "peer_sender": peer_sender, "key": key, "why": why, "local_team": declaration.team}),
@@ -3565,12 +3586,18 @@ fn record_unparseable_confirmed(
     }
     let now_ms = now_unix_ms();
     let mut alarm_index: Option<usize> = None;
-    {
+    'alarm: {
+        // The post is quarantined already: an alarm that cannot be written
+        // is logged, never reported as a failed quarantine, which would
+        // leave the caller keeping the text too (#2566 review round 17).
         let mut doc = load_json_list(&alarms_path(state), "alarms");
-        let list = doc
-            .get_mut("alarms")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| DataError::new("relay-alarms", "alarms is not a list"))?;
+        let Some(list) = doc.get_mut("alarms").and_then(Value::as_array_mut) else {
+            log_event(
+                state,
+                &json!({"event": "unparseable-alarm-not-written", "sender_id": peer_sender, "id": id, "error": "alarms is not a list"}),
+            );
+            break 'alarm;
+        };
         for (index, alarm) in list.iter().enumerate() {
             if alarm.get("sender_id").and_then(Value::as_str) == Some(peer_sender)
                 && alarm.get("local_team").and_then(Value::as_str)
@@ -3612,7 +3639,13 @@ fn record_unparseable_confirmed(
             }));
             alarm_index = Some(list.len() - 1);
         }
-        write_json_atomic(&alarms_path(state), &doc)?;
+        if let Err(error) = write_json_atomic(&alarms_path(state), &doc) {
+            log_event(
+                state,
+                &json!({"event": "unparseable-alarm-not-written", "sender_id": peer_sender, "id": id, "error": error.to_string()}),
+            );
+            alarm_index = None;
+        }
     }
     log_event(
         state,

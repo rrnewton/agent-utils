@@ -388,7 +388,10 @@ fn make_room(
             };
             let holds = !ints_of(&fresh, "possibly_parts").is_empty()
                 || !refused_parts(&fresh).is_empty()
-                || !unsettled_parts(&fresh).is_empty();
+                || !unsettled_parts(&fresh).is_empty()
+                || fresh["orphans"]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty());
             if !holds {
                 // Every verified part is delivered: nothing to tell or
                 // keep (#2566 review round 16); a missing part that
@@ -446,34 +449,31 @@ fn deliver_marked(state: &Path, this_host: &str, id: &str, now: i64) {
     }
 }
 
-/// Deliver an orphan-only assembly's parts as UNVERIFIED, under its lock (skipped while a sweep
-/// holds it), then take exactly the orphans delivered out of the record under the store lock: an
-/// orphan that arrived meanwhile stays for the next sweep, and the record (with its lock file)
-/// goes once none remain (#2566 review round 15). Returns how many orphans were handed on.
+/// Deliver a record's held orphans as UNVERIFIED, under its lock (skipped while a sweep holds
+/// it): parts whose envelope never arrived, and parts an envelope's arrival found failing their
+/// signed hash. Exactly the orphans handed on (delivered, known, possibly, or quarantined) then
+/// leave the record under the store lock; an orphan that arrived meanwhile, or whose attempt
+/// failed with an error before any hand-over, stays held, and a failure counts and backs off
+/// (#2566 review rounds 15-17). An orphan-only record goes when none remain. Returns how many
+/// orphans were handed on.
 fn deliver_and_drop_orphans(state: &Path, this_host: &str, id: &str, why_prefix: &str) -> usize {
     let Ok(_held) = assembly_lock(state, id) else {
         return 0;
     };
-    let Some(doc) = load_assembly(state, id).filter(|doc| doc["envelope"].is_null()) else {
-        if load_assembly(state, id).is_none() {
-            let _ = std::fs::remove_file(lock_path(state, id));
-        }
+    let Some(doc) = load_assembly(state, id) else {
+        let _ = std::fs::remove_file(lock_path(state, id));
         return 0;
     };
-    let sent = deliver_orphans(state, this_host, &doc, why_prefix);
-    let failed: Vec<usize> = doc["orphans"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    if doc["orphans"].as_array().is_none_or(Vec::is_empty) {
+        return 0;
+    }
+    let results = deliver_orphans(state, this_host, &doc, why_prefix);
+    let failed: Vec<usize> = results
         .iter()
-        .filter(|orphan| {
-            !sent
-                .iter()
-                .any(|done| done["index"] == orphan["index"] && done["text"] == orphan["text"])
-        })
-        .filter_map(|orphan| orphan["index"].as_u64().map(|n| n as usize))
+        .filter(|(_, handed)| !handed)
+        .filter_map(|(orphan, _)| orphan["index"].as_u64().map(|n| n as usize))
         .collect();
-    let attempts = drop_delivered_orphans(state, id, &sent, !failed.is_empty());
+    let attempts = drop_delivered_orphans(state, id, &results);
     // An orphan whose hand-over keeps failing is never retried
     // silently forever (#2566 review round 16, owner rule: no lossy
     // transport): from the third failed attempt the team is told; the
@@ -481,61 +481,72 @@ fn deliver_and_drop_orphans(state: &Path, this_host: &str, id: &str, why_prefix:
     if attempts.is_some_and(|attempts| attempts >= 3) {
         tell_parts(state, &doc, id, Tell::OrphanRefused, &failed);
     }
-    sent.len()
+    results.iter().filter(|(_, handed)| *handed).count()
 }
 
-/// Backoff before retry `attempts` (1-based): 60 s doubling, at most 32 minutes.
+/// Backoff after failed attempt `attempts` (1-based): 2 minutes after the first, doubling up to
+/// 32 minutes (60 s x 2^min(attempts, 5)).
 fn retry_backoff_ms(attempts: u64) -> i64 {
     60_000i64.saturating_mul(1i64 << attempts.min(5))
 }
 
-/// Take the orphans in `sent` out of an orphan-only record under the store lock, removing the
-/// record (and its lock file) when none remain. When some orphan's hand-over failed (`failed`),
-/// the record counts the attempt and backs off; returns the attempts so far in that case. The
-/// caller holds the assembly lock.
-fn drop_delivered_orphans(state: &Path, id: &str, sent: &[Value], failed: bool) -> Option<u64> {
+/// Settle one delivery round of a record's orphans under the store lock: the orphans handed on
+/// leave it, the failed ones stay with the reason they were tried under (so a retry uses the same
+/// key), and a failure counts the attempt and backs off. An orphan-only record goes when none
+/// remain; a record with an envelope keeps its parts and resets the counter. Returns the attempts
+/// so far when some orphan failed. The caller holds the assembly lock.
+fn drop_delivered_orphans(state: &Path, id: &str, results: &[(Value, bool)]) -> Option<u64> {
     let Ok(_store) = lock_store(state) else {
         return None;
     };
-    match load_assembly(state, id) {
-        Some(mut fresh) if fresh["envelope"].is_null() => {
-            let remaining: Vec<Value> = fresh["orphans"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|orphan| {
-                    !sent.iter().any(|done| {
-                        done["index"] == orphan["index"] && done["text"] == orphan["text"]
-                    })
-                })
-                .collect();
-            if remaining.is_empty() {
-                remove_assembly_locked(state, id);
-                None
-            } else {
-                fresh["orphans"] = json!(remaining);
-                let attempts = failed.then(|| {
-                    let attempts = fresh["orphan_attempts"].as_u64().unwrap_or(0) + 1;
-                    fresh["orphan_attempts"] = json!(attempts);
-                    fresh["orphan_next_at"] = json!(now_unix_ms() + retry_backoff_ms(attempts));
-                    attempts
-                });
-                let _ = save_assembly(state, id, &fresh);
-                attempts
-            }
+    let same = |a: &Value, b: &Value| a["index"] == b["index"] && a["text"] == b["text"];
+    let Some(mut fresh) = load_assembly(state, id) else {
+        let _ = std::fs::remove_file(lock_path(state, id));
+        return None;
+    };
+    let remaining: Vec<Value> = fresh["orphans"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|orphan| {
+            !results
+                .iter()
+                .any(|(done, handed)| *handed && same(done, orphan))
+        })
+        .map(|orphan| {
+            results
+                .iter()
+                .find(|(tried, handed)| !handed && same(tried, &orphan))
+                .map_or(orphan, |(tried, _)| tried.clone())
+        })
+        .collect();
+    let failed = results.iter().any(|(_, handed)| !handed);
+    if remaining.is_empty() {
+        if fresh["envelope"].is_null() {
+            remove_assembly_locked(state, id);
+        } else {
+            fresh["orphans"] = json!([]);
+            fresh["orphan_attempts"] = json!(0);
+            fresh["orphan_next_at"] = json!(0);
+            let _ = save_assembly(state, id, &fresh);
         }
-        Some(_) => None,
-        None => {
-            let _ = std::fs::remove_file(lock_path(state, id));
-            None
-        }
+        return None;
     }
+    fresh["orphans"] = json!(remaining);
+    let attempts = failed.then(|| {
+        let attempts = fresh["orphan_attempts"].as_u64().unwrap_or(0) + 1;
+        fresh["orphan_attempts"] = json!(attempts);
+        fresh["orphan_next_at"] = json!(now_unix_ms() + retry_backoff_ms(attempts));
+        attempts
+    });
+    let _ = save_assembly(state, id, &fresh);
+    attempts
 }
 
-/// Park an orphan-only record still held 7 days after its first part (its orphans could not be
-/// handed over), under its lock and the store lock, with a notice (#2566 review round 16).
-fn park_orphans(state: &Path, id: &str) {
+/// Park a record still holding orphans 7 days after its first part (they could not be handed
+/// over), under its lock and the store lock, with a notice (#2566 review rounds 16-17).
+fn park_held_orphans(state: &Path, id: &str) {
     let Ok(_held) = assembly_lock(state, id) else {
         return;
     };
@@ -543,11 +554,15 @@ fn park_orphans(state: &Path, id: &str) {
         return;
     };
     match load_assembly(state, id) {
-        Some(doc) if doc["envelope"].is_null() => {
+        Some(doc)
+            if doc["orphans"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty()) =>
+        {
             park_assembly(
                 state,
                 &doc,
-                "held 7 days since its first part; no envelope arrived and its parts could not be handed over",
+                "held 7 days since its first part; parts delivered UNVERIFIED could not be handed over",
             );
         }
         Some(_) => {}
@@ -557,16 +572,26 @@ fn park_orphans(state: &Path, id: &str) {
     }
 }
 
-/// Deliver an orphan-only assembly's parts, each on its own as UNVERIFIED.
-/// Returns the orphans handed on: delivered, already known, possibly delivered, or quarantined
-/// (each then has another keeper); one whose attempt failed with an error stays out of the list,
-/// so its record keeps it for the next sweep (#2566 review round 15).
-fn deliver_orphans(state: &Path, this_host: &str, doc: &Value, why_prefix: &str) -> Vec<Value> {
+/// Deliver a record's held orphans, each on its own as UNVERIFIED, under the reason each was
+/// first tried under (kept on the orphan, so a retry uses the same key). Returns each orphan
+/// (with its reason) and whether it was handed on: delivered, already known, possibly delivered,
+/// or quarantined (each then has another keeper). One whose attempt failed with an error before
+/// any hand-over is not, so its record keeps it (#2566 review rounds 15-17).
+fn deliver_orphans(
+    state: &Path,
+    this_host: &str,
+    doc: &Value,
+    why_prefix: &str,
+) -> Vec<(Value, bool)> {
     let id = doc["id"].as_str().unwrap_or("?");
-    let mut handed_on = Vec::new();
-    for orphan in doc["orphans"].as_array().cloned().unwrap_or_default() {
+    let mut results = Vec::new();
+    for mut orphan in doc["orphans"].as_array().cloned().unwrap_or_default() {
         let index = orphan["index"].as_u64().unwrap_or(0);
-        let why = format!("orphan body part {index} of {id}, {why_prefix}");
+        let why = orphan["why"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("orphan body part {index} of {id}, {why_prefix}"));
+        orphan["why"] = json!(why);
         let attempt = unverified_part(
             state,
             this_host,
@@ -578,11 +603,9 @@ fn deliver_orphans(state: &Path, this_host: &str, doc: &Value, why_prefix: &str)
             &why,
             OnRefusal::Quarantine,
         );
-        if attempt.is_ok() {
-            handed_on.push(orphan);
-        }
+        results.push((orphan, attempt.is_ok()));
     }
-    handed_on
+    results
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -633,7 +656,7 @@ pub(super) fn chunk_envelope_in(
         return unverified(state, this_host, route, peer_sender, channel, text, &why);
     }
     let now = now_unix_ms();
-    let mut late_unverified: Vec<(String, String)> = Vec::new();
+    let held_unverified: bool;
     let mut set_aside = Vec::new();
     {
         let _lock = lock_store(state)?;
@@ -665,9 +688,12 @@ pub(super) fn chunk_envelope_in(
             doc["to_team"] = json!(declaration.team);
             doc["thread"] = json!(thread);
             doc["post_text"] = json!(text);
-            // Parts that arrived before their envelope are checked now.
+            // Parts that arrived before their envelope are checked now. One
+            // that fails its check stays in the record, with its reason,
+            // until it is handed on UNVERIFIED (#2566 review round 17): the
+            // record is never saved emptied of a text nothing else keeps.
             let orphans = doc["orphans"].as_array().cloned().unwrap_or_default();
-            doc["orphans"] = json!([]);
+            let mut kept: Vec<Value> = Vec::new();
             for orphan in orphans {
                 let index = orphan["index"].as_u64().unwrap_or(0) as usize;
                 let part_text = orphan["text"].as_str().unwrap_or_default().to_string();
@@ -681,20 +707,41 @@ pub(super) fn chunk_envelope_in(
                         doc["parts"][index.to_string()] = json!(restored);
                     }
                     PartCheck::Duplicate => {}
-                    PartCheck::Unverified(why) => late_unverified.push((part_text, why)),
+                    PartCheck::Unverified(why) => {
+                        let mut item = orphan.clone();
+                        item["why"] = json!(why);
+                        kept.push(item);
+                    }
                 }
             }
+            doc["orphans"] = json!(kept);
         }
         let first = envelope["body"].as_str().unwrap_or_default();
         if doc["parts"].get("1").is_none() {
             match part_hash(&doc, 1).and_then(|hash| restore_part(first, &hash)) {
                 Some(restored) => doc["parts"]["1"] = json!(restored),
-                None => late_unverified.push((
-                    first.to_string(),
-                    format!("part 1 of {id} does not match its signed hash"),
-                )),
+                None => {
+                    let item = json!({
+                        "index": 1, "of": parts, "text": first, "at": now,
+                        "why": format!("part 1 of {id} does not match its signed hash"),
+                    });
+                    if !doc["orphans"].is_array() {
+                        doc["orphans"] = json!([]);
+                    }
+                    if let Some(list) = doc["orphans"].as_array_mut() {
+                        if !list.iter().any(|held| {
+                            held["index"] == item["index"] && held["text"] == item["text"]
+                        }) {
+                            list.push(item);
+                        }
+                    }
+                }
             }
         }
+        held_unverified = doc["orphans"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty())
+            && now >= doc["orphan_next_at"].as_i64().unwrap_or(0);
         doc["last_at"] = json!(now);
         if let Some(bound) = keep_bound {
             doc["force_partial"] = json!(bound);
@@ -704,19 +751,9 @@ pub(super) fn chunk_envelope_in(
     for aside in &set_aside {
         deliver_marked(state, this_host, aside, now);
     }
-    for (part_text, why) in late_unverified {
-        // These texts left the record above: an error here must not
-        // drop them (#2566 review round 16).
-        let _ = unverified_part_kept(
-            state,
-            this_host,
-            route,
-            peer_sender,
-            channel,
-            &id,
-            &part_text,
-            &why,
-        );
+    if held_unverified {
+        // First attempt now; a failure stays held for the sweep's retry.
+        deliver_and_drop_orphans(state, this_host, &id, "");
     }
     log_event(
         state,
@@ -941,7 +978,8 @@ enum Tell {
     Refused,
     /// Handed toward the deliverer, outcome unrecorded, and the deliverer cannot be asked yet.
     Unsettled,
-    /// Orphan parts (no envelope arrived) whose UNVERIFIED hand-over keeps failing.
+    /// Held orphans (no envelope arrived, or failing their signed hash) whose UNVERIFIED
+    /// hand-over keeps failing.
     OrphanRefused,
 }
 
@@ -976,7 +1014,7 @@ impl Tell {
             Tell::Possibly => "late body parts may have been delivered; their text is kept in the assembly for reconciliation, never retyped (see agent-teams relay possibly)",
             Tell::Refused => "late body parts were refused before typing (never typed) and are kept for retry with backoff (see agent-teams relay status)",
             Tell::Unsettled => "late body parts were handed toward the deliverer with no recorded outcome, and the deliverer cannot be asked yet; they are kept, never retyped blind, and reconciled once it can answer (see agent-teams relay status)",
-            Tell::OrphanRefused => "body parts whose message envelope never arrived could not be handed over (an error before delivery); they are kept and retried with backoff, and parked with a notice 7 days after the first part (see agent-teams relay status)",
+            Tell::OrphanRefused => "body parts to be delivered UNVERIFIED (their envelope never arrived, or they fail their signed hash) could not be handed over (an error before delivery); they are kept and retried with backoff, and parked with a notice 7 days after the first part (see agent-teams relay status)",
         }
     }
 }
@@ -1278,7 +1316,10 @@ fn expire_if_due(state: &Path, id: &str, now: i64) {
         }
         let held = !ints_of(&doc, "possibly_parts").is_empty()
             || !refused_parts(&doc).is_empty()
-            || !unsettled_parts(&doc).is_empty();
+            || !unsettled_parts(&doc).is_empty()
+            || doc["orphans"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty());
         if held && now - doc["first_at"].as_i64().unwrap_or(now) >= ASSEMBLY_PARK_MS {
             park_assembly(state, &doc, "held 7 days since its first post");
             return;
@@ -1380,7 +1421,10 @@ fn prune_parked(state: &Path, peer_sender: Option<&str>) {
         } else {
             "its poster's parked texts passed 16 MiB"
         };
-        let team = parked["to_team"].as_str().unwrap_or_default();
+        // Its message's team, else (a parked orphan record) the team
+        // serving its route (#2566 review round 17).
+        let team = notice_team(state, &parked);
+        let team = team.as_str();
         let id = parked["id"].as_str().unwrap_or("?");
         let notice = json!({
             "event": "parked-parts-pruned-notice", "team": team, "id": id,
@@ -2289,13 +2333,29 @@ pub fn deliver_due_assemblies(state: &Path, this_host: &str) -> usize {
                 );
             }
             if age >= ASSEMBLY_PARK_MS {
-                park_orphans(state, &id);
+                park_held_orphans(state, &id);
             }
             continue;
         }
         // Progress decides delivery and (for partials) expiry on its
         // own fresh load under the assembly lock; an error there never
         // falls through to any expiry here (#2566 review).
+        // Parts an envelope's arrival found failing their signed hash, whose
+        // UNVERIFIED hand-over failed: retried with backoff, parked at the
+        // cap (#2566 review round 17).
+        if doc["orphans"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty())
+        {
+            let age = now - doc["first_at"].as_i64().unwrap_or(now);
+            let due = now >= doc["orphan_next_at"].as_i64().unwrap_or(0);
+            if due || age >= ASSEMBLY_PARK_MS {
+                delivered += deliver_and_drop_orphans(state, this_host, &id, "");
+            }
+            if age >= ASSEMBLY_PARK_MS {
+                park_held_orphans(state, &id);
+            }
+        }
         match progress(state, this_host, &id, now) {
             Ok(Some(done)) => {
                 if done.outcome != "deferred" && done.outcome != NOT_RECORDED {
@@ -2320,7 +2380,8 @@ pub fn deliver_due_assemblies(state: &Path, this_host: &str) -> usize {
             match load_assembly(state, &id) {
                 Some(fresh)
                     if fresh["state"] == "complete"
-                        && now - fresh["last_at"].as_i64().unwrap_or(now) >= ASSEMBLY_KEEP_MS =>
+                        && now - fresh["last_at"].as_i64().unwrap_or(now) >= ASSEMBLY_KEEP_MS
+                        && fresh["orphans"].as_array().is_none_or(Vec::is_empty) =>
                 {
                     remove_assembly_locked(state, &id);
                 }
@@ -2340,26 +2401,8 @@ pub fn deliver_due_assemblies(state: &Path, this_host: &str) -> usize {
 pub fn refused_parts_summary(state: &Path) -> Vec<(String, u64, Vec<usize>)> {
     all_assemblies(state)
         .iter()
+        .filter(|doc| !doc["envelope"].is_null())
         .filter_map(|doc| {
-            if doc["envelope"].is_null() {
-                // Orphan parts whose hand-over failed, in backoff.
-                let attempts = doc["orphan_attempts"].as_u64().unwrap_or(0);
-                let orphans: Vec<usize> = doc["orphans"]
-                    .as_array()
-                    .map(|list| {
-                        list.iter()
-                            .filter_map(|o| o["index"].as_u64().map(|n| n as usize))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                return (attempts > 0 && !orphans.is_empty()).then(|| {
-                    (
-                        doc["id"].as_str().unwrap_or("?").to_string(),
-                        attempts,
-                        orphans,
-                    )
-                });
-            }
             let attempts = doc["rest_attempts"].as_u64().unwrap_or(0);
             let refused = refused_parts(doc);
             if attempts == 0 || refused.is_empty() || doc["state"].as_str() == Some("complete") {
@@ -2371,6 +2414,33 @@ pub fn refused_parts_summary(state: &Path) -> Vec<(String, u64, Vec<usize>)> {
                     refused,
                 ))
             }
+        })
+        .collect()
+}
+
+/// Records holding orphans whose UNVERIFIED hand-over failed with an error and is in retry
+/// backoff (#2566 review rounds 16-17), for `relay status`: the record's ID, the attempts so far,
+/// and the held part numbers. Their envelope never arrived, or they fail their signed hash.
+pub fn held_orphans_summary(state: &Path) -> Vec<(String, u64, Vec<usize>)> {
+    all_assemblies(state)
+        .iter()
+        .filter_map(|doc| {
+            let attempts = doc["orphan_attempts"].as_u64().unwrap_or(0);
+            let orphans: Vec<usize> = doc["orphans"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|orphan| orphan["index"].as_u64().map(|n| n as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (attempts > 0 && !orphans.is_empty()).then(|| {
+                (
+                    doc["id"].as_str().unwrap_or("?").to_string(),
+                    attempts,
+                    orphans,
+                )
+            })
         })
         .collect()
 }
@@ -3761,8 +3831,8 @@ mod round14_tests {
         // arriving post saves orphan {3} (under the store lock only).
         let held = assembly_lock(&state, id).unwrap();
         let doc = load_assembly(&state, id).unwrap();
-        let sent = deliver_orphans(&state, "host-a", &doc, "test");
-        assert_eq!(sent.len(), 1);
+        let results = deliver_orphans(&state, "host-a", &doc, "test");
+        assert_eq!(results.iter().filter(|(_, handed)| *handed).count(), 1);
         {
             let _store = lock_store(&state).unwrap();
             let mut arrived = load_assembly(&state, id).unwrap();
@@ -3772,7 +3842,7 @@ mod round14_tests {
                 .push(json!({"index": 3, "of": 3, "text": "late-three", "at": 0}));
             save_assembly(&state, id, &arrived).unwrap();
         }
-        drop_delivered_orphans(&state, id, &sent, false);
+        drop_delivered_orphans(&state, id, &results);
         drop(held);
         let kept = load_assembly(&state, id).expect("the newer orphan keeps the record");
         assert_eq!(
@@ -3904,6 +3974,11 @@ mod round14_tests {
         assert_eq!(kept["orphans"].as_array().map(Vec::len), Some(1));
         assert_eq!(kept["orphan_attempts"], json!(1), "{kept}");
         assert!(kept["orphan_next_at"].as_i64().unwrap_or(0) > now_unix_ms());
+        // Inside the backoff window (set explicitly, so a slow host cannot
+        // outrun it): no attempt.
+        let mut doc = load_assembly(&state, id).unwrap();
+        doc["orphan_next_at"] = json!(now_unix_ms() + HOUR);
+        save_assembly(&state, id, &doc).unwrap();
         deliver_due_assemblies(&state, "host-a");
         assert_eq!(
             load_assembly(&state, id).unwrap()["orphan_attempts"],
@@ -3952,18 +4027,9 @@ mod round14_tests {
         assert_eq!(notices_with(&state, "tools", "parked").len(), 1);
     }
 
-    #[test]
-    fn an_envelopes_unverified_orphan_is_quarantined_when_delivery_errors() {
-        // MUST 4 (round 16): when the envelope arrives, a held orphan
-        // that fails its signed hash leaves the record for an UNVERIFIED
-        // delivery; if that errors (no deliverer), its text is
-        // quarantined, never dropped.
-        let (state, _id, _doc) = fixture_with(Opts {
-            deliverer: "broken",
-            relay_channel: true,
-            ..Opts::default()
-        });
-        let id = "tm-sim-00000000000000cc";
+    /// A chunked envelope for `id` ("part-onepart-two" in 2 parts), signed with the sender key
+    /// kept in `state`, and the `tools` declaration.
+    fn signed_envelope(state: &Path, id: &str) -> (Value, crate::model::Declaration) {
         let mut envelope = crate::envelope::build_envelope(
             id,
             "k",
@@ -3982,20 +4048,39 @@ mod round14_tests {
             None,
             "part-onepart-two",
         );
-        super::super::sign_envelope(&state, &mut envelope).unwrap();
+        super::super::sign_envelope(state, &mut envelope).unwrap();
         envelope["body"] = json!("part-one");
         envelope["body_parts"] = json!(2);
         envelope["part_sha256"] = json!([sha256_hex(b"part-one"), sha256_hex(b"part-two")]);
-        super::super::sign_envelope_parts(&state, &mut envelope).unwrap();
-        let mut held = new_assembly(id, "relay-x", "UBOT", "C1", now_unix_ms());
-        held["orphans"] = json!([{"index": 2, "of": 2, "text": "forged-two", "at": 0}]);
-        save_assembly(&state, id, &held).unwrap();
-        let declaration = crate::proof::load_declarations(&state)
+        super::super::sign_envelope_parts(state, &mut envelope).unwrap();
+        let declaration = crate::proof::load_declarations(state)
             .unwrap()
             .into_iter()
             .find(|(team, _, _)| team == "tools")
             .map(|(_, _, declaration)| declaration)
             .unwrap();
+        (envelope, declaration)
+    }
+
+    #[test]
+    fn an_envelopes_unverified_orphan_survives_a_double_failure() {
+        // MUST B (round 17): when the envelope arrives, a held orphan that
+        // fails its signed hash must be handed on UNVERIFIED; with the
+        // deliverer unbuildable AND the quarantine unwritable, its text
+        // stays in the record (never saved emptied), and once the
+        // deliverer works a sweep types it exactly once.
+        let (state, _id, _doc) = fixture_with(Opts {
+            deliverer: "broken",
+            relay_channel: true,
+            ..Opts::default()
+        });
+        let id = "tm-sim-00000000000000cc";
+        let (envelope, declaration) = signed_envelope(&state, id);
+        let mut held = new_assembly(id, "relay-x", "UBOT", "C1", now_unix_ms());
+        held["orphans"] = json!([{"index": 2, "of": 2, "text": "forged-two", "at": 0}]);
+        save_assembly(&state, id, &held).unwrap();
+        // The quarantine cannot be written: its file is a directory.
+        std::fs::create_dir_all(state.join("relay/quarantine.json")).unwrap();
         let _ = chunk_envelope_in(
             &state,
             "host-a",
@@ -4007,14 +4092,29 @@ mod round14_tests {
             &envelope,
             &declaration,
         );
-        let kept: Vec<String> = super::super::quarantined_posts(&state)
-            .iter()
-            .filter_map(|post| post["post"].as_str().map(str::to_string))
-            .collect();
+        let kept = load_assembly(&state, id).expect("record");
         assert!(
-            kept.iter().any(|text| text == "forged-two"),
-            "the orphan's text was dropped: {kept:?}"
+            kept["orphans"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|o| o["text"] == "forged-two")),
+            "the orphan's text was dropped: {kept}"
         );
+        // The deliverer works again; the retry types it once.
+        write_declaration(&state, "hook-inbox", "unused", true);
+        let mut doc = load_assembly(&state, id).unwrap();
+        doc["orphan_next_at"] = json!(0);
+        save_assembly(&state, id, &doc).unwrap();
+        deliver_due_assemblies(&state, "host-a");
+        deliver_due_assemblies(&state, "host-a");
+        let inbox = state.join("teams.d/tools/hook-inbox");
+        assert_eq!(
+            items_with(&inbox, "forged-two"),
+            1,
+            "{:?}",
+            names_in(&inbox)
+        );
+        let after = load_assembly(&state, id).expect("record");
+        assert_eq!(after["orphans"], json!([]), "{after}");
     }
 
     #[test]
@@ -4099,5 +4199,132 @@ mod round14_tests {
         assert_eq!(reload(&state)["delivered_parts"], json!([1, 2]));
         assert_eq!(items_with(&state.join("inbox-as-file"), "part-two"), 1);
         assert_eq!(open_alarms(&state), 0);
+    }
+
+    #[test]
+    fn a_parked_orphans_removal_is_told_to_the_routes_team() {
+        // SHOULD A (round 17): a parked orphan record has no message team;
+        // its 30-day removal is told to the team serving its route.
+        let (state, _id, _doc) = fixture_with(Opts {
+            relay_channel: true,
+            ..Opts::default()
+        });
+        let dir = state.join("relay/parked-parts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("p000000000000-tm-sim-4444444444444444-4.json");
+        std::fs::write(
+            &old,
+            json!({"id": "tm-sim-4444444444444444", "to_team": null, "route": "relay-x",
+                   "channel": "C1", "peer_sender": "UBOT", "envelope": null,
+                   "orphans": [{"index": 2, "of": 3, "text": "late-two"}]})
+            .to_string(),
+        )
+        .unwrap();
+        let file = std::fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86_400),
+        )
+        .unwrap();
+        drop(file);
+        deliver_due_assemblies(&state, "host-a");
+        assert!(!old.exists(), "kept past 30 days");
+        assert_eq!(
+            notices_with(&state, "tools", "pruned").len(),
+            1,
+            "{:?}",
+            names_in(&state.join("teams.d/tools/notices"))
+        );
+    }
+
+    #[test]
+    fn a_record_write_failure_after_hand_over_never_retypes_an_orphan() {
+        // MUST C (round 17): the orphan is handed over, then the relay's
+        // record write fails. It was typed: the record must not keep it
+        // for a retry that would type it again.
+        let (state, _id, _doc) = fixture_with(Opts {
+            relay_channel: true,
+            ..Opts::default()
+        });
+        let id = "tm-sim-00000000000000ee";
+        orphan_record(&state, id, 25 * HOUR);
+        std::fs::create_dir_all(state.join("relay/unparseable-delivered.json")).unwrap();
+        deliver_due_assemblies(&state, "host-a");
+        if let Some(mut doc) = load_assembly(&state, id) {
+            doc["orphan_next_at"] = json!(0);
+            save_assembly(&state, id, &doc).unwrap();
+        }
+        deliver_due_assemblies(&state, "host-a");
+        let inbox = state.join("teams.d/tools/hook-inbox");
+        assert_eq!(items_with(&inbox, "late-two"), 1, "{:?}", names_in(&inbox));
+        assert!(load_assembly(&state, id).is_none(), "kept after hand-over");
+    }
+
+    #[test]
+    fn a_record_write_failure_after_hand_over_is_never_quarantined() {
+        // MUST C (round 17): a part post delivered UNVERIFIED on arrival is
+        // handed over, then the record write fails: never quarantined with
+        // an alarm that invites a second typing.
+        let (state, _id, _doc) = fixture_with(Opts {
+            relay_channel: true,
+            ..Opts::default()
+        });
+        std::fs::create_dir_all(state.join("relay/unparseable-delivered.json")).unwrap();
+        let part = json!({"schema": BODY_PART_SCHEMA, "id": ID, "index": 2, "of": 2,
+                          "text": "a different part two"});
+        let out = chunk_part_in(&state, "host-a", "relay-x", "UBOT", "C1", "post", &part);
+        assert!(out.is_ok(), "{:?}", out.err());
+        let inbox = state.join("teams.d/tools/hook-inbox");
+        assert_eq!(items_with(&inbox, "a different part two"), 1);
+        assert!(
+            super::super::quarantined_posts(&state).is_empty(),
+            "{:?}",
+            super::super::quarantined_posts(&state)
+        );
+        assert_eq!(open_alarms(&state), 0);
+    }
+
+    #[test]
+    fn relay_status_lists_held_orphans_on_their_own_line() {
+        // SHOULD D (round 17): orphans in retry backoff are not "late parts
+        // refused before typing".
+        let (state, _id, _doc) = fixture_with(Opts {
+            relay_channel: true,
+            ..Opts::default()
+        });
+        let id = "tm-sim-00000000000000ff";
+        orphan_record(&state, id, 25 * HOUR);
+        let mut doc = load_assembly(&state, id).unwrap();
+        doc["orphan_attempts"] = json!(2);
+        save_assembly(&state, id, &doc).unwrap();
+        assert!(
+            refused_parts_summary(&state)
+                .iter()
+                .all(|(row, _, _)| row != id),
+            "{:?}",
+            refused_parts_summary(&state)
+        );
+        assert_eq!(
+            held_orphans_summary(&state),
+            vec![(id.to_string(), 2, vec![2])]
+        );
+    }
+
+    #[test]
+    fn a_quarantine_whose_alarm_fails_is_the_only_keeper() {
+        // NIT (round 17): the hand-over is refused, the orphan is
+        // quarantined, but the alarm cannot be written: the quarantine
+        // keeps the text, and the record must not keep it too.
+        let (state, _id, _doc) = fixture_with(Opts {
+            deliverer: "refused",
+            relay_channel: true,
+            ..Opts::default()
+        });
+        let id = "tm-sim-0000000000000a0a";
+        orphan_record(&state, id, 25 * HOUR);
+        std::fs::create_dir_all(state.join("relay/alarms.json")).unwrap();
+        deliver_due_assemblies(&state, "host-a");
+        let quarantined = super::super::quarantined_posts(&state).len();
+        let held = load_assembly(&state, id).is_some();
+        assert_eq!((quarantined, held), (1, false), "two keepers or none");
     }
 }

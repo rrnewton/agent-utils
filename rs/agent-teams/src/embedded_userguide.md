@@ -498,8 +498,8 @@ through the ledger as usual.
 - **Late parts the receiver cannot hand over yet** are kept in the record and
   never dropped. A late-parts hand-over refused before typing (the
   deliverer refuses, or the team or its deliverer is missing) is retried
-  with backoff, 1 minute doubling to 32; from the third refusal on, the
-  receiving team gets a `late-parts-refused-notice`. Late parts whose first
+  with backoff (2 minutes after the first, doubling to 32); from the third
+  refusal on, the receiving team gets a `late-parts-refused-notice`. Late parts whose first
   delivery was not accepted go UNVERIFIED, and when that hand-over is
   refused the record keeps them for the same retry (they are not
   quarantined). A hand-over whose outcome cannot be proven makes those
@@ -527,7 +527,10 @@ through the ledger as usual.
   - a parts list its key did not sign;
   - an orphan part with no envelope after 24 hours.
   The first line carries `· warning: UNVERIFIED: <why>; reconfirm before
-  acting`.
+  acting`. A part whose UNVERIFIED hand-over fails with an error before
+  delivery stays in its record and is retried with the same backoff; from
+  the third failure the team gets an `orphan-parts-refused-notice`, and 7
+  days after the first part the record is parked like a late part.
 - **Bounds:** assembly state is bounded at 16 assemblies per posting bot and
   8 MiB in total. A bot that reaches a bound has ITS OWN oldest assembly
   delivered at once as a partial, its first line naming the bound; one

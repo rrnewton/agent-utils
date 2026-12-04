@@ -3159,6 +3159,10 @@ fn quarantine_summary(globals: &Globals) -> Value {
         .into_iter()
         .map(|(id, parts)| json!({"id": id, "possibly_parts": parts}))
         .collect();
+    let held_orphans: Vec<Value> = crate::relay::held_orphans_summary(&globals.state)
+        .into_iter()
+        .map(|(id, attempts, parts)| json!({"id": id, "attempts": attempts, "parts": parts}))
+        .collect();
     let unsettled: Vec<Value> = crate::relay::unsettled_parts_summary(&globals.state)
         .into_iter()
         .map(|(id, parts)| json!({"id": id, "unsettled_parts": parts}))
@@ -3171,6 +3175,7 @@ fn quarantine_summary(globals: &Globals) -> Value {
         "body_part_assembly_bytes": assembly_bytes,
         "possibly_delivered_parts": possibly,
         "unsettled_parts": unsettled,
+        "held_orphans": held_orphans,
         "parked_assemblies": crate::relay::parked_assembly_count(&globals.state),
     })
 }
@@ -3292,6 +3297,14 @@ fn cmd_relay_status(globals: &Globals, args: &[String]) -> Result<i32, DataError
             "late parts handed over with no recorded outcome, kept until the deliverer can be asked: {} part(s) {}",
             crate::envelope::escape_field(row["id"].as_str().unwrap_or("?")),
             row["unsettled_parts"]
+        );
+    }
+    for row in quarantine["held_orphans"].as_array().into_iter().flatten() {
+        println!(
+            "body parts to deliver UNVERIFIED (no envelope arrived, or failing their signed hash) whose hand-over failed, retrying with backoff: {} part(s) {} ({} attempt(s))",
+            crate::envelope::escape_field(row["id"].as_str().unwrap_or("?")),
+            row["parts"],
+            row["attempts"]
         );
     }
     let parked = quarantine["parked_assemblies"].as_u64().unwrap_or(0);
