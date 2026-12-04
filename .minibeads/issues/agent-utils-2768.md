@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-chat-owner-loop-headless-test-load-sensitive: the chat owner-loop headless test fails under full parallel load'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -10,7 +10,8 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-04T00:14:00-05:00
-updated_at: 2026-12-04T14:09:00-05:00
+updated_at: 2026-12-04T16:29:00-05:00
+closed_at: 2026-12-04T16:29:00-05:00
 ---
 
 # Description
@@ -97,3 +98,11 @@ Is #803's test on this change's path? (a read-only trace; lines in `rs/agentctl/
 - During the loop the request is already delivered. `deliver_request_with` gets no work for it, and would return at `:18538` if it did.
 
 #803 is therefore attributed as is.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] Closed 2026-12-04. Landed on main as 938cadd9c (nine commits, 2bedef4ab..938cadd9c). `land-main --replay-base 126e5f29f` replayed the gated branch onto main e205949d5. The landed files are byte-identical to the gated tree 87a5d0bec. Gate run 1796417578595657172-9f0edeb5: pass, 54 steps, nothing failed, incomplete or known-red. In it, `rust.agentctl.test` ran 3,398 cases, 3,395 passed and 0 failed.
+
+The fix: a delivery pass that the owner loop's stop cuts short puts its request back as it found it, phase and recorded error, instead of recording the stop's own refusal. That holds at every site where the stop can end a pass. The stop reaches the delivery through every wrapper the loop and repoint build.
+
+The two `chat_service` reds seen during the work are attributed as the Notes record. #2563's was reproduced on main, alone, under a CPU quota, with the same signature. #803's test is not on this change's path, by a read-only trace. Acceptance criterion 2 is amended as recorded above: the owner-loop test's CPU-quota red was not reproduced, and the deterministic red/green on the path the original red implies stands in for it.
