@@ -490,12 +490,17 @@ fn dead_runner_stop_accepts_the_printed_marker_and_refuses_it_after_replacement(
     // seam runs without a nested PID namespace, unlike the process test.
     let worker = Worker::new();
     assert_eq!(
-        worker.stop(Some(&crate::subagents::token_marker(&worker.token))).unwrap()["turn_runner_dead"],
+        worker
+            .stop(Some(&crate::subagents::token_marker(&worker.token)))
+            .unwrap()["turn_runner_dead"],
         true
     );
 
     let worker = Worker::new();
-    let path = worker.fixture.root.join("registry/agents/worker/agent.json");
+    let path = worker
+        .fixture
+        .root
+        .join("registry/agents/worker/agent.json");
     let mut document = agent::read_private_json(&path).unwrap();
     document["token"] = json!("replacement-generation");
     agent::atomic_json(&path, &document).unwrap();

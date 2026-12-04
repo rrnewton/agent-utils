@@ -694,7 +694,12 @@ fn revive_with_a_pending_journal_accepts_the_printed_marker() {
         .revive("worker", true, Some("sha256:000000000000"), TIMEOUT)
         .is_err());
     let pane = candidate.pane_id.clone().unwrap();
-    fixture.client.dead_panes.lock().unwrap().insert(pane.clone());
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(pane.clone());
     fixture
         .client
         .panes

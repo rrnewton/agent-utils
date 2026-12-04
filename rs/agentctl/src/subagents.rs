@@ -17640,11 +17640,7 @@ its drain would also type, so it was not queued",
                 return Err(fail(format!(
                     "refusing to overwrite existing agent archive {}",
                     destination
-                        .with_file_name(format!(
-                            "{}-{}",
-                            record.name,
-                            token_marker(&record.token)
-                        ))
+                        .with_file_name(format!("{}-{}", record.name, token_marker(&record.token)))
                         .display()
                 )))
             }

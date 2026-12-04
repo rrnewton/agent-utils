@@ -1120,7 +1120,10 @@ fn promote_accepts_the_printed_marker_and_refuses_it_after_replacement() {
     // generation only.
     let (fixture, record) = failed_codex_launch();
     let marker = crate::subagents::token_marker(&record.token);
-    let result = fixture.manager().promote("liteinst", Some(&marker)).unwrap();
+    let result = fixture
+        .manager()
+        .promote("liteinst", Some(&marker))
+        .unwrap();
     assert_eq!(result["promoted"], true);
 
     let (fixture, mut record) = failed_codex_launch();
@@ -1132,7 +1135,10 @@ fn promote_accepts_the_printed_marker_and_refuses_it_after_replacement() {
         .promote("liteinst", Some(&old_marker))
         .unwrap_err();
     assert!(error.to_string().contains("was replaced"), "{error}");
-    assert!(!error.to_string().contains("replacement-generation"), "{error}");
+    assert!(
+        !error.to_string().contains("replacement-generation"),
+        "{error}"
+    );
     assert_eq!(
         fixture.manager().load("liteinst").unwrap().lifecycle,
         "launch_failed"
@@ -1149,7 +1155,11 @@ fn bind_profile_accepts_the_printed_marker_and_refuses_it_after_replacement() {
     let old = fixture.manager().load("foreign").unwrap();
     let bound = fixture
         .manager()
-        .bind_profile("foreign", "fast", &crate::subagents::token_marker(&old.token))
+        .bind_profile(
+            "foreign",
+            "fast",
+            &crate::subagents::token_marker(&old.token),
+        )
         .unwrap();
     assert_eq!(bound["profile"], "fast", "{bound}");
 
@@ -1162,11 +1172,18 @@ fn bind_profile_accepts_the_printed_marker_and_refuses_it_after_replacement() {
     fixture.manager().save(&record).unwrap();
     let error = fixture
         .manager()
-        .bind_profile("foreign", "fast", &crate::subagents::token_marker(&old_token))
+        .bind_profile(
+            "foreign",
+            "fast",
+            &crate::subagents::token_marker(&old_token),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("was replaced"), "{error}");
     assert!(!error.to_string().contains(&old_token), "{error}");
-    assert!(!error.to_string().contains("replacement-generation"), "{error}");
+    assert!(
+        !error.to_string().contains("replacement-generation"),
+        "{error}"
+    );
     assert_eq!(fixture.manager().load("foreign").unwrap().profile, None);
 }
 
