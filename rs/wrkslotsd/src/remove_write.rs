@@ -4899,6 +4899,9 @@ fn read_directory(path: &Path) -> std::io::Result<Vec<(String, PathBuf, bool)>> 
     Ok(names)
 }
 
+/// The scan's directory lister seam (#2757).
+type DirectoryLister = dyn Fn(&Path) -> std::io::Result<Vec<(String, PathBuf, bool)>>;
+
 /// Whether a device-read failure is a dead-mount errno (#2757).
 fn device_failure_is_dead(error: &std::io::Error) -> bool {
     crate::storage_state::is_dead_mount_errno(error.raw_os_error())
@@ -4985,7 +4988,7 @@ fn scan_undeclared_nested_linked(
     declared: &BTreeSet<PathBuf>,
     eden: &BTreeSet<PathBuf>,
     device_of: &dyn Fn(&Path) -> Option<u64>,
-    list_of: &dyn Fn(&Path) -> std::io::Result<Vec<(String, PathBuf, bool)>>,
+    list_of: &DirectoryLister,
     cpu_budget: f64,
 ) -> NestedScanOutcome {
     let cpu_started = crate::audit_state::process_cpu_seconds();
