@@ -926,6 +926,13 @@ declare namespace VibeTalk {
      */
     owner_author_ids?: string[];
     /**
+     * The account this server posts as, when the provider has reported it
+     * (`#2723`): the username for the page's banner and Settings line, and
+     * whether it is one of the owner's own accounts. Absent until the provider
+     * reports its account, and from an older server.
+     */
+    posting_identity?: PostingIdentity | null;
+    /**
      * Each configured chat provider and what it can do, in configuration order.
      *
      * Every channel names its provider by key ([`ChannelInfo::provider`]). The deployment-wide
@@ -1687,6 +1694,28 @@ declare namespace VibeTalk {
      * Events this subscriber missed, or `0` when the count is unknown.
      */
     missed: number;
+  }
+
+  /**
+   * The data of a live stream `summaries_health` event (`#2722
+   * vibe-talk-summaries-health-live-push`): the summariser health standing as
+   * `healthz` and the client-config answer report it, whole rather than a delta.
+   * Carried on the live streams as SSE event `summaries_health`, with no `id` (as a
+   * settings or labels event has none), so it never moves a resume cursor. A page
+   * applies it exactly as it applies a client-config answer's warning: `overall`
+   * not `ok` shows the banner with `headline`, and `ok` clears it at once, without
+   * a re-read or a sign-in. Every stream also carries the current standing at
+   * attach, whatever it is, so a page that was away learns it on reattach.
+   */
+  interface LiveSummariesHealthEvent {
+    /**
+     * One line naming the active cause, when degraded.
+     */
+    headline?: string | null;
+    /**
+     * `ok` or `degraded`, as `healthz` reports the summariser.
+     */
+    overall: string;
   }
 
   /**
@@ -2563,6 +2592,26 @@ declare namespace VibeTalk {
    * How the web app plays messages with the selected provider.
    */
   type Playback = "browser" | "audio";
+
+  /**
+   * The account this server posts as, as the provider reported it (`#2723`).
+   */
+  interface PostingIdentity {
+    /**
+     * The account's provider-stable id.
+     */
+    account_id: string;
+    /**
+     * How the account stands to the owner: `owner`, `expected` (a bot by
+     * design) or `other` (the warning case). A deployment with no owner
+     * account configured sends none of this field at all.
+     */
+    standing: string;
+    /**
+     * The account's name, as the provider shows it to people.
+     */
+    username: string;
+  }
 
   /**
    * How the owner's words reach the voice agent. `#272 voice-agent-instructions`.
@@ -4296,6 +4345,7 @@ declare namespace VibeTalk {
     MessageLabelsResponse: MessageLabelsResponse;
     ThreadLayoutResponse: ThreadLayoutResponse;
     ChannelLayoutResponse: ChannelLayoutResponse;
+    LiveSummariesHealthEvent: LiveSummariesHealthEvent;
   }
 
   /** A contract type a peer may extend with new `type` tags. */

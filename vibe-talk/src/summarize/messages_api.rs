@@ -596,8 +596,8 @@ impl MessagesApiSummarizer {
             .join("\n");
         if text.trim().is_empty() {
             return Attempt::Failed(SummaryError::Shape(format!(
-                "the model answered with no text (stop_reason {})",
-                parsed.stop_reason.as_deref().unwrap_or("absent")
+                "the model answered with no text (stop_reason {}; raise summaries.llm.max_tokens)",
+                reason_word(parsed.stop_reason.as_deref())
             )));
         }
         self.note(|s| s.answered += 1);
@@ -901,6 +901,24 @@ pub(crate) fn describe_failure(
     line
 }
 
+/// An upstream stop/finish word as a person may read it: one of the words the
+/// providers actually send, and `unrecognised` for anything else. The raw word
+/// is upstream text, so it is never echoed unbounded onto a page; the tracing
+/// lines keep it for the server log.
+#[must_use]
+pub(crate) fn reason_word(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("stop" | "end_turn") => "stop",
+        Some("length" | "max_tokens") => "length",
+        Some("tool_calls" | "tool_use") => "tool use",
+        Some("content_filter" | "refusal") => "refusal",
+        Some("stop_sequence") => "stop sequence",
+        Some("pause_turn") => "pause",
+        Some(_) => "unrecognised",
+        None => "absent",
+    }
+}
+
 /// The first [`MAX_DETAIL_CHARS`] characters of `text`, on one line.
 fn excerpt(text: &str) -> String {
     let flat: String = text
@@ -920,6 +938,10 @@ fn excerpt(text: &str) -> String {
 impl Summarizer for MessagesApiSummarizer {
     fn summarizer_health(&self) -> Option<super::health::SummarizerHealthReport> {
         Some(self.health.report(std::time::Instant::now()))
+    }
+
+    fn attach_health_listener(&self, listener: super::health::HealthListener) {
+        self.health.set_listener(listener);
     }
 
     fn describe(&self) -> &'static str {

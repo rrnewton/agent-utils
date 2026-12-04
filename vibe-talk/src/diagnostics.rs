@@ -188,6 +188,9 @@ pub struct DiagnosticsReport {
 /// starvation counters. `#1564`.
 #[must_use]
 pub fn summarizer_health(state: &AppState) -> crate::summarize::health::SummarizerHealthReport {
+    // Taken before the computation: a slower read that started earlier can
+    // never publish its standing over a faster recovery's (liaison 1756).
+    let generation = state.live.next_summaries_generation();
     let base = state.summarizer.summarizer_health().unwrap_or(
         crate::summarize::health::SummarizerHealthReport {
             overall: "ok".to_owned(),
@@ -199,7 +202,22 @@ pub fn summarizer_health(state: &AppState) -> crate::summarize::health::Summariz
             },
         },
     );
-    crate::summarize::health::merge_thread_naming(base, state.thread_names.health_counts())
+    let report =
+        crate::summarize::health::merge_thread_naming(base, state.thread_names.health_counts());
+    // `#2722 vibe-talk-summaries-health-live-push`: a health read that finds the
+    // standing changed (a gateway block, a kind going loud or recovering,
+    // thread-naming starvation) pushes it to every open page at once; the hub
+    // dedups on overall plus class and drops a publish older than its last, so
+    // an unchanged read pushes nothing. The backends' own listener (attached
+    // in `main`) covers a change no read has noticed yet.
+    state.live.publish_summaries_health(
+        crate::contract::LiveSummariesHealthEvent {
+            overall: report.overall.clone(),
+            headline: report.headline.clone(),
+        },
+        generation,
+    );
+    report
 }
 
 /// Redact every secret this deployment holds out of a string.
@@ -605,8 +623,26 @@ async fn chat_token(state: &AppState, deadline: &Deadline) -> Vec<Check> {
             // The account's name as the provider shows it to people: a Slack token's owner by
             // display name, not by a handle that may be a number (`#325 provider-diagnostics-ids`).
             Ok(Ok(identity)) => Diagnosis::Confirmed(format!(
-                "{provider} accepted the token; it belongs to {} ({})",
-                identity.username, identity.id
+                "{provider} accepted the token; it belongs to {} ({}); {}",
+                identity.username,
+                identity.id,
+                // `#2723`: posting as the owner, as the expected bot, with no
+                // owner configured to compare against, or naming the account.
+                match crate::posting::standing(state) {
+                    Some(standing) if standing.relation == crate::posting::Relation::Owner => {
+                        "posting as you".to_owned()
+                    }
+                    Some(standing) if standing.relation == crate::posting::Relation::Expected => {
+                        format!("posting as {} (the expected account)", identity.username)
+                    }
+                    Some(standing) if standing.relation == crate::posting::Relation::Unknown => {
+                        format!(
+                            "posting as {}; no owner account is configured",
+                            identity.username
+                        )
+                    }
+                    _ => format!("posting as {}, not you", identity.username),
+                }
             )),
             Ok(Err(error)) => probe::classify(&error),
         };

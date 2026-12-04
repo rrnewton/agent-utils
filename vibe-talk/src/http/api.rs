@@ -215,7 +215,25 @@ impl From<OpError> for ApiError {
                 // 503 for both: a summariser that is not configured and one that cannot be
                 // reached are equally "this server cannot do this right now", and neither is the
                 // caller's fault. The CODE tells them apart, which is what a client branches on.
-                return Self::new(StatusCode::SERVICE_UNAVAILABLE, code, inner.to_string());
+                // The detail is categorised (`#2723` (e)): a gateway's raw answer can
+                // carry upstream addresses or tokens, so it goes to the log and the
+                // person reading the page gets the plain reason. A not-configured
+                // error is this server's own words naming a setting, and keeps them.
+                let detail = match &inner {
+                    // This server's own words: a setting to add, or a shape
+                    // remedy it wrote itself. Neither is an upstream body.
+                    crate::summarize::SummaryError::NotConfigured(_)
+                    | crate::summarize::SummaryError::Shape(_) => inner.to_string(),
+                    other => {
+                        tracing::debug!(
+                            target: "summarizer_health",
+                            error = %other,
+                            "a summariser failure is answered with its categorised reason"
+                        );
+                        crate::summarize::health::plain_reason_text(&other.to_string())
+                    }
+                };
+                return Self::new(StatusCode::SERVICE_UNAVAILABLE, code, detail);
             }
         };
         Self::new(status, code, value.to_string())
@@ -1022,6 +1040,12 @@ fn health_body(state: &AppState) -> serde_json::Value {
             "overall": health.overall,
             "headline": health.headline,
         },
+        // `#2723` (liaison 1743 (c)): the posting standing word alone. The
+        // public health check names no account: the username and id stay in
+        // diagnostics and client-config, behind authentication.
+        "posting": crate::posting::standing(state).map(|standing| serde_json::json!({
+            "standing": standing.relation.as_str(),
+        })),
         "route_health": {
             "routes": routes,
             "alerts": alerts,
@@ -1270,6 +1294,17 @@ pub async fn client_config(
         coding_agents_named_only: default_provider
             .is_some_and(crate::config::ProviderConfig::coding_agents_named_only),
         providers,
+        posting_identity: crate::posting::standing(&state).and_then(|standing| {
+            // `unknown` (no owner account configured) is diagnostics' alone:
+            // the page gets no posting field and shows no banner for it.
+            (standing.relation != crate::posting::Relation::Unknown).then(|| {
+                crate::contract::PostingIdentity {
+                    username: standing.username.clone(),
+                    account_id: standing.id,
+                    standing: standing.relation.as_str().to_owned(),
+                }
+            })
+        }),
         summaries_unavailable: state.summarizer.unavailable_reason(),
         summarizer_warning: {
             let health = crate::diagnostics::summarizer_health(&state);

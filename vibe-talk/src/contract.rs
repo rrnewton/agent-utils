@@ -40,6 +40,19 @@ pub struct ApiErrorBody {
     pub detail: String,
 }
 
+/// The account this server posts as, as the provider reported it (`#2723`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PostingIdentity {
+    /// The account's name, as the provider shows it to people.
+    pub username: String,
+    /// The account's provider-stable id.
+    pub account_id: String,
+    /// How the account stands to the owner: `owner`, `expected` (a bot by
+    /// design) or `other` (the warning case). A deployment with no owner
+    /// account configured sends none of this field at all.
+    pub standing: String,
+}
+
 /// What the web app needs to know at startup.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ClientConfigResponse {
@@ -245,6 +258,12 @@ pub struct ClientConfigResponse {
     /// degraded. `#1564`. Absent when healthy; the page shows it as one persistent banner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summarizer_warning: Option<String>,
+    /// The account this server posts as, when the provider has reported it
+    /// (`#2723`): the username for the page's banner and Settings line, and
+    /// whether it is one of the owner's own accounts. Absent until the provider
+    /// reports its account, and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting_identity: Option<PostingIdentity>,
     /// Whether this server names threads and sums them up. `#528 thread-card-markdown-and-cap`.
     ///
     /// The page reads it as "a summary is coming": a thread whose first message is too long for
@@ -1772,6 +1791,24 @@ pub struct LiveLabelsEvent {
     pub revision: i64,
 }
 
+/// The data of a live stream `summaries_health` event (`#2722
+/// vibe-talk-summaries-health-live-push`): the summariser health standing as
+/// `healthz` and the client-config answer report it, whole rather than a delta.
+/// Carried on the live streams as SSE event `summaries_health`, with no `id` (as a
+/// settings or labels event has none), so it never moves a resume cursor. A page
+/// applies it exactly as it applies a client-config answer's warning: `overall`
+/// not `ok` shows the banner with `headline`, and `ok` clears it at once, without
+/// a re-read or a sign-in. Every stream also carries the current standing at
+/// attach, whatever it is, so a page that was away learns it on reattach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveSummariesHealthEvent {
+    /// `ok` or `degraded`, as `healthz` reports the summariser.
+    pub overall: String,
+    /// One line naming the active cause, when degraded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headline: Option<String>,
+}
+
 /// `GET /api/v1/channels/{channel_id}/message-labels` (`#2279`): every message of the channel
 /// that carries a label added from its menu, each with its labels as served now. The list is
 /// COMPLETE for the channel: a page bringing its copies current after a missed event applies each
@@ -2481,6 +2518,8 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<ThreadLayoutResponse>(),
         // `#2426` R5a. Appended, for the same reason.
         generator.subschema_for::<ChannelLayoutResponse>(),
+        // `#2722 vibe-talk-summaries-health-live-push`. Appended, for the same reason.
+        generator.subschema_for::<LiveSummariesHealthEvent>(),
     ]
 }
 

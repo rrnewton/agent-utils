@@ -513,6 +513,12 @@ pub struct OwnerConfig {
     /// Accounts that are his beyond each provider's `owner_user_id`: an older account, a second
     /// workspace's, a bridge's id for him. Trimmed; never empty strings.
     pub user_ids: Vec<String>,
+    /// The account this server is expected to post as when it does not post as the
+    /// owner (`#2723`): a deployment that posts through a bot by design names it
+    /// here, and posting as it is then the expected standing, not a warning.
+    /// This is the account ID the provider reports, never its username: a
+    /// username here matches nothing and the warning it meant to suppress stays.
+    pub expected_posting_account: Option<String>,
 }
 
 /// The longest `[owner] name` kept: a name, not a paragraph a model would read as an instruction.
@@ -525,6 +531,7 @@ struct FileOwner {
     name: Option<String>,
     #[serde(default)]
     user_ids: Vec<String>,
+    expected_posting_account: Option<String>,
 }
 
 /// Resolve and check `[owner]`. A blank name is no name; a blank id is refused, because it would
@@ -561,7 +568,21 @@ fn owner_config(file: FileOwner) -> Result<OwnerConfig, ConfigError> {
             user_ids.push(id);
         }
     }
-    Ok(OwnerConfig { name, user_ids })
+    let expected_posting_account = match file.expected_posting_account {
+        Some(id) if !id.trim().is_empty() => Some(id.trim().to_owned()),
+        Some(_) => {
+            return Err(ConfigError::Invalid {
+                field: "owner.expected_posting_account".to_owned(),
+                detail: "holds an empty id; remove it".to_owned(),
+            });
+        }
+        None => None,
+    };
+    Ok(OwnerConfig {
+        name,
+        user_ids,
+        expected_posting_account,
+    })
 }
 
 /// Whether a message body is rewritten before it is spoken.
@@ -6428,6 +6449,10 @@ provider = "slack"
         let too_long = "x".repeat(MAX_OWNER_NAME_CHARS + 1);
         for (owner, field) in [
             ("user_ids = [\"\"]".to_owned(), "owner.user_ids"),
+            (
+                "expected_posting_account = \"\"".to_owned(),
+                "owner.expected_posting_account",
+            ),
             (format!("name = \"{too_long}\""), "owner.name"),
             ("name = \"Ada\\nLovelace\"".to_owned(), "owner.name"),
         ] {

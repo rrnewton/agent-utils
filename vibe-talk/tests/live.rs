@@ -114,12 +114,22 @@ async fn open(
         .expect("router responds")
 }
 
+/// The stream text with summaries-health frames removed: every stream now
+/// carries the summaries standing at attach (`#2722`), and these helpers
+/// read message-shaped events.
+fn without_summaries(text: &str) -> String {
+    text.split("\n\n")
+        .filter(|frame| !frame.contains("event: summaries_health"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// Read frames until `want` complete SSE events have arrived, or fail by timing out.
 ///
 /// An SSE event ends at a blank line, so counting `\n\n` counts events.
 async fn read_events(body: &mut Body, want: usize) -> String {
     let mut text = String::new();
-    while text.matches("\n\n").count() < want {
+    while without_summaries(&text).matches("\n\n").count() < want {
         let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
             .await
             .unwrap_or_else(|_| {
@@ -131,7 +141,7 @@ async fn read_events(body: &mut Body, want: usize) -> String {
             text.push_str(&String::from_utf8_lossy(data));
         }
     }
-    text
+    without_summaries(&text)
 }
 
 /// Read frames until the stream ENDS, or fail by timing out.
@@ -253,6 +263,25 @@ fn payloads(text: &str) -> Vec<serde_json::Value> {
         .filter_map(|line| line.strip_prefix("data:"))
         .filter_map(|json| serde_json::from_str(json.trim()).ok())
         .collect()
+}
+
+/// Read frames exactly as sent, summaries-health frames included: the
+/// attach-standing test's reader.
+async fn read_events_raw(body: &mut Body, want: usize) -> String {
+    let mut text = String::new();
+    while text.matches("\n\n").count() < want {
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("the stream produced nothing within five seconds; so far: {text:?}")
+            })
+            .expect("the stream ended before it delivered anything")
+            .expect("the frame is readable");
+        if let Some(data) = frame.data_ref() {
+            text.push_str(&String::from_utf8_lossy(data));
+        }
+    }
+    text
 }
 
 #[tokio::test]
@@ -1136,4 +1165,213 @@ async fn a_reaction_deep_in_the_open_page_arrives() {
     assert_eq!(live.kind, vibe_talk::live::LiveKind::Update);
     assert_eq!(live.message.id, target);
     assert_eq!(live.message.reactions, Some(thumbs(3)));
+}
+
+/// `#2722` attach standing: a stream attaching after the standing changed
+/// carries it as its first summaries frame, and one reattaching after a
+/// recovery published while it was away hears `ok` first (`#2723` d4 M1/M2).
+#[tokio::test]
+async fn a_stream_attaching_after_a_change_carries_the_standing_first() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vibe_talk::summarize::meta_gateway::MetaGatewaySummarizer;
+    use vibe_talk::summarize::{Summarizer as _, SummaryRequest};
+
+    let ok = Arc::new(AtomicBool::new(false));
+    let stub_ok = Arc::clone(&ok);
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let ok = Arc::clone(&stub_ok);
+            async move {
+                if ok.load(Ordering::SeqCst) {
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "id": "chatcmpl-fixture", "object": "chat.completion",
+                            "model": "fixture-model",
+                            "choices": [{"index": 0, "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": "A short fixture summary.", "refusal": serde_json::Value::Null}}],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({
+                            "error": {"message": "Forbidden: blocked by AI Gateway agentic identity enforcement (rule: fixture)", "type": "forbidden"}
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let stub = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let summarizer = Arc::new(MetaGatewaySummarizer::new(vibe_talk::config::LlmConfig {
+        backend: vibe_talk::config::LlmBackend::MetaGateway,
+        dialect: vibe_talk::config::LlmDialect::Anthropic,
+        base_url: format!("http://{addr}/v1"),
+        model: "fixture-model".to_owned(),
+        models: vibe_talk::config::KindModels::default(),
+        reasoning_effort: vibe_talk::config::ReasoningEffort::Low,
+        project: None,
+        region: None,
+        api_key_file: None,
+        bearer_token_file: None,
+        bearer_token_command: None,
+        client_identity_file: None,
+        ca_bundle_file: None,
+        extra_headers: std::collections::BTreeMap::new(),
+        max_tokens: vibe_talk::config::DEFAULT_META_GATEWAY_MAX_TOKENS,
+        timeout_secs: 10,
+        claude_program: "claude".to_owned(),
+        pool_size: 1,
+        recycle_turns: 1,
+        recycle_tokens: 1,
+        effort: None,
+        requests_per_minute: 60,
+        burst: 10,
+        fallback_cooldown_seconds: 300,
+    }));
+    let (state, discord, _store) = vibe_talk::testing::state_with_backend(
+        &vibe_talk::testing::config_toml(),
+        Arc::clone(&summarizer) as Arc<dyn vibe_talk::summarize::Summarizer>,
+    );
+    let harness = Harness {
+        router: router(state.clone()),
+        discord,
+        live: Arc::clone(&state.live),
+        state,
+    };
+    let message = vibe_talk::model::Message {
+        edited_timestamp: None,
+        thread: None,
+        id: vibe_talk::model::MessageId("1".to_owned()),
+        channel_id: ChannelId(READ_CHANNEL.to_owned()),
+        author: "fixture".to_owned(),
+        author_id: vibe_talk::model::UserId("2".to_owned()),
+        author_is_bot: false,
+        content: "a wall of text to summarise".to_owned(),
+        spoken_content: String::new(),
+        content_html: String::new(),
+        noise: false,
+        labels: Vec::new(),
+        plain_labels: Vec::new(),
+        manual_labels: Vec::new(),
+        timestamp: "2026-01-01T00:00:00Z".to_owned(),
+        spoken_time: "midnight".to_owned(),
+        reply_to: None,
+        reactions: None,
+        heading: None,
+        mentions: Vec::new(),
+        upstream_url: None,
+        upstream_app_url: None,
+        op_key: None,
+        observed_ms: None,
+        sent_refs: Vec::new(),
+        sent_vestigial: false,
+    };
+
+    // Degraded before any stream attaches.
+    assert!(summarizer
+        .summarize(&SummaryRequest::new(&message, &[], 160))
+        .await
+        .is_err());
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = read_events_raw(&mut body, 1).await;
+    assert!(
+        first.contains("event: summaries_health") && first.contains("\"overall\":\"degraded\""),
+        "the first frame was not the degraded standing: {first:?}"
+    );
+    drop(body);
+
+    // Recovery while detached; the reattach hears `ok` first.
+    ok.store(true, Ordering::SeqCst);
+    assert!(summarizer
+        .summarize(&SummaryRequest::new(&message, &[], 160))
+        .await
+        .is_ok());
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    let first = read_events_raw(&mut body, 1).await;
+    assert!(
+        first.contains("event: summaries_health") && first.contains("\"overall\":\"ok\""),
+        "the reattach did not hear the recovery first: {first:?}"
+    );
+    drop(body);
+
+    // The all-channels stream: cursor id frame first, then the standing.
+    let response = open(&harness, "/api/v1/live/stream", Some(READ_TOKEN), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let frames = read_events_raw(&mut body, 2).await;
+    let cursor_at = frames.find("id:").expect("cursor frame");
+    let standing_at = frames
+        .find("event: summaries_health")
+        .expect("standing frame");
+    assert!(
+        cursor_at < standing_at,
+        "cursor must precede the standing: {frames:?}"
+    );
+    assert!(frames.contains("\"overall\":\"ok\""), "{frames:?}");
+    stub.abort();
+}
+
+/// `#2723` d4 M1: a stream attaching to a fresh, healthy server carries the
+/// `ok` standing as its first summaries frame. Under the conditional attach
+/// (send only when degraded or after a prior publish) this assert fails:
+/// a fresh harness has neither, so the first frame would be a replay
+/// message or nothing — which is exactly the restart case M1 names.
+#[tokio::test]
+async fn a_fresh_stream_carries_the_ok_standing_first() {
+    let harness = harness();
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = read_events_raw(&mut body, 1).await;
+    assert!(
+        first.contains("event: summaries_health") && first.contains("\"overall\":\"ok\""),
+        "the first frame on a fresh stream was not the ok standing: {first:?}"
+    );
+    drop(body);
+
+    let response = open(&harness, "/api/v1/live/stream", Some(READ_TOKEN), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let frames = read_events_raw(&mut body, 2).await;
+    let cursor_at = frames.find("id:").expect("cursor frame");
+    let standing_at = frames
+        .find("event: summaries_health")
+        .expect("standing frame");
+    assert!(
+        cursor_at < standing_at,
+        "cursor must precede the standing: {frames:?}"
+    );
+    assert!(frames.contains("\"overall\":\"ok\""), "{frames:?}");
 }

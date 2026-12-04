@@ -294,6 +294,14 @@ impl ChatClient for Recorder {
         self.note("self_author_id");
         Some("self".to_owned())
     }
+    fn posting_identity(&self) -> Option<vibe_talk::chat::ChatIdentity> {
+        self.note("posting_identity");
+        Some(vibe_talk::chat::ChatIdentity {
+            id: "poster".to_owned(),
+            username: "poster-name".to_owned(),
+            workspace: None,
+        })
+    }
     fn owner_author_id(&self) -> Option<String> {
         self.note("owner_author_id");
         Some("owner".to_owned())
@@ -768,6 +776,14 @@ async fn every_method_reaches_the_wrapped_clients_own_override_and_each_upstream
     ran("claims_source");
     assert_eq!(client.self_author_id().as_deref(), Some("self"));
     ran("self_author_id");
+    assert_eq!(
+        client
+            .posting_identity()
+            .map(|identity| identity.username)
+            .as_deref(),
+        Some("poster-name")
+    );
+    ran("posting_identity");
     assert_eq!(client.owner_author_id().as_deref(), Some("owner"));
     ran("owner_author_id");
     assert_eq!(

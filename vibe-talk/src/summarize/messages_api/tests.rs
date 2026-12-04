@@ -389,7 +389,7 @@ async fn a_refusal_and_an_empty_answer_are_failures_and_not_blank_rows() {
     assert!(matches!(refused, SummaryError::Refused(_)), "{refused:?}");
     let empty = summarise(&under, "x").await.expect_err("no text");
     assert!(matches!(empty, SummaryError::Shape(_)), "{empty:?}");
-    assert!(empty.to_string().contains("max_tokens"), "{empty}");
+    assert!(empty.to_string().contains("stop_reason length"), "{empty}");
     let garbage = summarise(&under, "x").await.expect_err("not json");
     assert!(matches!(garbage, SummaryError::Shape(_)), "{garbage:?}");
 }

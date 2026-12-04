@@ -574,6 +574,11 @@
         "7",
         "U0OLD"
       ],
+      "posting_identity": {
+        "account_id": "U000FIXTURE",
+        "standing": "other",
+        "username": "fixture-bot"
+      },
       "providers": [
         {
           "channel_discovery_supported": false,
@@ -1121,6 +1126,15 @@
     {
       "detail": "re-read",
       "missed": 12
+    }
+  ],
+  "LiveSummariesHealthEvent": [
+    {
+      "headline": "summaries degraded for message: primary failed: boom",
+      "overall": "degraded"
+    },
+    {
+      "overall": "ok"
     }
   ],
   "Message": [

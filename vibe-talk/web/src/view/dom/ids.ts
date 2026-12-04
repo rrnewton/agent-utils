@@ -524,6 +524,7 @@ export interface ElementById {
   "post-confirm-text": HTMLParagraphElement;
   "post-confirm-title": HTMLHeadingElement;
   "post-confirm-where": HTMLParagraphElement;
+  "posting-as": HTMLParagraphElement;
   "prompt-blockers": HTMLTextAreaElement;
   "prompt-state": HTMLParagraphElement;
   "prompt-summary": HTMLTextAreaElement;
@@ -781,6 +782,8 @@ export interface ElementById {
   "summarize-collapsed": HTMLInputElement;
   "summarizer-health-banner": HTMLDivElement;
   "summarizer-health-detail": HTMLSpanElement;
+  "summarizer-health-full": HTMLDetailsElement;
+  "summarizer-health-full-text": HTMLSpanElement;
   "summary-note": HTMLParagraphElement;
   "talk": HTMLButtonElement;
   "talk-label": HTMLSpanElement;

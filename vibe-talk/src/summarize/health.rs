@@ -70,6 +70,107 @@ pub fn classify(error: &SummaryError) -> ReasonClass {
     }
 }
 
+/// The headline for an agent-identity block, in the owner's words. `#2723
+/// vibe-talk-summaries-agent-cert-named`, reworked on observed outcomes: this is
+/// what the page and `healthz` say when the gateway's own answer names its
+/// agent-identity enforcement, and nothing else earns this sentence.
+pub const AGENT_IDENTITY_HEADLINE: &str =
+    "summaries blocked: the AI gateway requires an agent identity for this request";
+
+/// A gateway failure as the health surface names it, from the response the gateway
+/// actually gave (`#2723`, observed outcomes only — never from a configured path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservedFailure {
+    /// A 403 whose body or reason names the agent-identity enforcement.
+    AgentIdentity,
+    /// Any other HTTP failure, by status.
+    Http(u16),
+}
+
+/// Classify a failure from its words: the status line, gateway error code and body
+/// a backend folded into its error (`describe_failure`'s one line). `None` when the
+/// failure is not an HTTP answer at all (a timeout, an unusable answer).
+#[must_use]
+pub fn classify_observed(error: &SummaryError) -> Option<ObservedFailure> {
+    classify_observed_text(&error.to_string())
+}
+
+/// [`classify_observed`] on an error's kept words (a kind's `last_error`).
+///
+/// The agent-identity class needs BOTH the enforcement words and the 403 status:
+/// a refusal that merely quotes the phrase, at any other status, is that status's
+/// own failure and not this block.
+#[must_use]
+pub fn classify_observed_text(text: &str) -> Option<ObservedFailure> {
+    let flat = text.to_ascii_lowercase();
+    let status = http_status(&flat);
+    let enforcement = flat.contains("agentic identity enforcement")
+        || flat.contains("agent identity enforcement")
+        || flat.contains("agent-identity enforcement");
+    if enforcement && status == Some(403) {
+        return Some(ObservedFailure::AgentIdentity);
+    }
+    status.map(ObservedFailure::Http)
+}
+
+/// The first `HTTP <status>` in a folded failure line. Byte-wise, never a str
+/// slice: failure text can hold non-ASCII words before the status, and slicing a
+/// str at a byte offset that is not a char boundary panics.
+fn http_status(flat: &str) -> Option<u16> {
+    let bytes = flat.as_bytes();
+    for at in 0..bytes.len().saturating_sub(5) {
+        if bytes[at..at + 5] == *b"http " {
+            let digits: Vec<u8> = bytes[at + 5..]
+                .iter()
+                .copied()
+                .take_while(u8::is_ascii_digit)
+                .collect();
+            if digits.len() == 3 {
+                return std::str::from_utf8(&digits).ok()?.parse().ok();
+            }
+        }
+    }
+    None
+}
+
+/// The one user-facing reason for a failure, categorised and naming no raw
+/// gateway body: the raw words stay in the server's logs, and every surface a
+/// person reads (healthz, the banner, diagnostics) shows only this.
+#[must_use]
+pub fn plain_reason_text(text: &str) -> String {
+    let flat = text.to_ascii_lowercase();
+    match classify_observed_text(text) {
+        Some(ObservedFailure::AgentIdentity) => AGENT_IDENTITY_HEADLINE.to_owned(),
+        Some(ObservedFailure::Http(401)) => {
+            "the gateway does not accept this server's identity (HTTP 401)".to_owned()
+        }
+        Some(ObservedFailure::Http(403)) => {
+            "the gateway refused this request (HTTP 403)".to_owned()
+        }
+        Some(ObservedFailure::Http(429)) => {
+            "the gateway is rate limiting this server (HTTP 429)".to_owned()
+        }
+        Some(ObservedFailure::Http(status @ 500..=599)) => {
+            format!("the gateway is unavailable (HTTP {status})")
+        }
+        Some(ObservedFailure::Http(status @ 400..=499)) => {
+            format!("the gateway refused this request (HTTP {status})")
+        }
+        Some(ObservedFailure::Http(status)) => {
+            format!("the gateway answered with an error (HTTP {status})")
+        }
+        None if flat.contains("timed out")
+            || flat.contains("timeout")
+            || flat.contains("did not answer within")
+            || flat.contains("deadline") =>
+        {
+            "the model did not answer in time".to_owned()
+        }
+        None if flat.contains("declined") => "the model declined to answer".to_owned(),
+        None => "the summariser could not complete this request".to_owned(),
+    }
+}
+
 /// Whether an error says the model itself is gone (withdrawn, renamed, never existed).
 #[must_use]
 pub fn is_withdrawn(error: &SummaryError) -> bool {
@@ -202,11 +303,26 @@ impl KindState {
     }
 }
 
+/// One health standing as a change listener hears it (`#2722`): the report at the
+/// moment the standing changed.
+pub type HealthListener = std::sync::Arc<dyn Fn(SummarizerHealthReport) + Send + Sync + 'static>;
+
 /// Shared fallback + health state for one backend instance.
-#[derive(Debug)]
 pub struct SummarizerHealth {
     cooldown: Duration,
     kinds: Mutex<HashMap<SummaryKind, KindState>>,
+    listener: Mutex<Option<HealthListener>>,
+    /// An observed agent-identity block stands until a success clears it (`#2723`).
+    agent_blocked: Mutex<bool>,
+}
+
+impl std::fmt::Debug for SummarizerHealth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SummarizerHealth")
+            .field("cooldown", &self.cooldown)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SummarizerHealth {
@@ -216,6 +332,76 @@ impl SummarizerHealth {
         Self {
             cooldown,
             kinds: Mutex::new(HashMap::new()),
+            listener: Mutex::new(None),
+            agent_blocked: Mutex::new(false),
+        }
+    }
+
+    /// Hear every change of standing from now on (`#2722
+    /// vibe-talk-summaries-health-live-push`): the listener is called with the new
+    /// report when a kind's class appears or clears, and not for an outcome that
+    /// leaves the standing as it was. One listener; a later one replaces it.
+    pub fn set_listener(&self, listener: HealthListener) {
+        *self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listener);
+    }
+
+    /// Call the listener with the standing after every outcome (`#2722`, liaison
+    /// 1756): a thread-naming recovery can ride on an outcome that leaves this
+    /// backend's own standing unchanged, so the tracker does not dedup here.
+    /// The hub dedups on overall plus class, so an unchanged standing costs one
+    /// comparison and pushes nothing.
+    fn notify_if_changed(&self) {
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(listener) = listener {
+            listener(self.report(Instant::now()));
+        }
+    }
+
+    /// Note an observed failure's block standing; log the flip, once each way.
+    fn note_observed(&self, error: &SummaryError) {
+        if !matches!(
+            classify_observed(error),
+            Some(ObservedFailure::AgentIdentity)
+        ) {
+            return;
+        }
+        let mut blocked = self
+            .agent_blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*blocked {
+            *blocked = true;
+            drop(blocked);
+            // The raw gateway answer lives here and nowhere user-facing: this
+            // flip log (once per flip) is its one home (`#2723` (e)).
+            tracing::error!(
+                target: "summarizer_health",
+                error = %error,
+                "{AGENT_IDENTITY_HEADLINE}"
+            );
+        }
+    }
+
+    /// A success clears an observed block; log that flip, once.
+    fn note_recovered(&self) {
+        let mut blocked = self
+            .agent_blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *blocked {
+            *blocked = false;
+            drop(blocked);
+            tracing::info!(
+                target: "summarizer_health",
+                "summaries are no longer blocked: the gateway answered"
+            );
         }
     }
 
@@ -287,55 +473,65 @@ impl SummarizerHealth {
 
     /// Record a success on `model`: it becomes active and counts toward recovery.
     pub fn record_success(&self, kind: SummaryKind, model: &str, now: Instant) {
-        let mut kinds = self.lock();
-        let Some(state) = kinds.get_mut(&kind) else {
-            return;
-        };
-        state.cooled_until.remove(model);
-        state.active = model.to_owned();
-        state.consecutive_failures = 0;
-        state.consecutive_successes += 1;
-        state.window.push_back((now, true));
-        state.prune(now);
-        if state.loud && state.consecutive_successes >= RECOVER_SUCCESSES {
-            state.loud = false;
-            state.reason = None;
-            tracing::info!(
-                target: "summarizer_health",
-                kind = kind.as_str(),
-                model = model,
-                "summariser recovered; health cleared"
-            );
+        {
+            let mut kinds = self.lock();
+            let Some(state) = kinds.get_mut(&kind) else {
+                return;
+            };
+            state.cooled_until.remove(model);
+            state.active = model.to_owned();
+            state.consecutive_failures = 0;
+            state.consecutive_successes += 1;
+            state.window.push_back((now, true));
+            state.prune(now);
+            if state.loud && state.consecutive_successes >= RECOVER_SUCCESSES {
+                state.loud = false;
+                state.reason = None;
+                tracing::info!(
+                    target: "summarizer_health",
+                    kind = kind.as_str(),
+                    model = model,
+                    "summariser recovered; health cleared"
+                );
+            }
         }
+        self.note_recovered();
+        self.notify_if_changed();
     }
 
     /// Record a request that failed on every model it tried. Returns true when this
     /// outcome turned the kind loud (and the ERROR line was logged).
     pub fn record_all_failed(&self, kind: SummaryKind, error: &SummaryError, now: Instant) -> bool {
-        let mut kinds = self.lock();
-        let Some(state) = kinds.get_mut(&kind) else {
-            return false;
+        let turned_loud = {
+            let mut kinds = self.lock();
+            let Some(state) = kinds.get_mut(&kind) else {
+                return false;
+            };
+            state.consecutive_failures += 1;
+            state.consecutive_successes = 0;
+            state.reason = Some(classify(error));
+            state.last_error = Some(error.to_string());
+            state.window.push_back((now, false));
+            state.prune(now);
+            if state.evaluate_loud() {
+                tracing::error!(
+                    target: "summarizer_health",
+                    kind = kind.as_str(),
+                    active_model = %state.active,
+                    chain = %state.chain.join(","),
+                    consecutive_failures = state.consecutive_failures,
+                    reason = ?state.reason,
+                    error = %error,
+                    "summariser failing loudly: summaries degraded"
+                );
+                true
+            } else {
+                false
+            }
         };
-        state.consecutive_failures += 1;
-        state.consecutive_successes = 0;
-        state.reason = Some(classify(error));
-        state.last_error = Some(error.to_string());
-        state.window.push_back((now, false));
-        state.prune(now);
-        if state.evaluate_loud() {
-            tracing::error!(
-                target: "summarizer_health",
-                kind = kind.as_str(),
-                active_model = %state.active,
-                chain = %state.chain.join(","),
-                consecutive_failures = state.consecutive_failures,
-                reason = ?state.reason,
-                error = %error,
-                "summariser failing loudly: summaries degraded"
-            );
-            return true;
-        }
-        false
+        self.note_observed(error);
+        self.notify_if_changed();
+        turned_loud
     }
 
     /// The per-kind report (without thread naming, which diagnostics folds in).
@@ -364,14 +560,14 @@ impl SummarizerHealth {
                                 state.active,
                                 kind.as_str(),
                                 state.chain.first().cloned().unwrap_or_default(),
-                                state.last_error.clone().unwrap_or_default()
+                                plain_reason_text(state.last_error.as_deref().unwrap_or_default())
                             )
                         }
                         _ => format!(
                             "summaries degraded for {}: {} failed: {}",
                             kind.as_str(),
                             state.chain.first().cloned().unwrap_or_default(),
-                            state.last_error.clone().unwrap_or_default()
+                            plain_reason_text(state.last_error.as_deref().unwrap_or_default())
                         ),
                     });
                 }
@@ -385,8 +581,20 @@ impl SummarizerHealth {
                 consecutive_failures: state.consecutive_failures,
                 window_attempts: state.window.len(),
                 window_failures: state.failures(),
-                last_error: state.last_error.clone(),
+                // Categorised only (`#2723` (e)): the raw gateway words stay in
+                // the server's logs, never on a surface a person reads.
+                last_error: state.last_error.as_deref().map(plain_reason_text),
             });
+        }
+        // `#2723`: an observed agent-identity block is the standing, whatever the
+        // per-kind thresholds say: it names the headline until a success clears it.
+        let blocked = *self
+            .agent_blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if blocked {
+            overall = "degraded";
+            headline = Some(AGENT_IDENTITY_HEADLINE.to_owned());
         }
         SummarizerHealthReport {
             overall: overall.to_owned(),
@@ -476,6 +684,241 @@ mod tests {
         );
         let later = now + Duration::from_secs(301);
         assert_eq!(health.order(SummaryKind::Message, &chain, later), chain);
+    }
+
+    #[test]
+    fn the_listener_hears_every_outcome_and_the_hub_dedups() {
+        // Liaison 1756: the tracker calls the listener on EVERY outcome (a
+        // thread-naming recovery can ride on one that changes nothing here);
+        // dedup on overall plus class is the hub's job, tested in live.rs.
+        let (health, chain) = health();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let heard = std::sync::Arc::clone(&seen);
+        health.set_listener(std::sync::Arc::new(move |report| {
+            heard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((report.overall, report.headline));
+        }));
+        let now = Instant::now();
+        let _ = health.order(SummaryKind::Message, &chain, now);
+        assert!(!health.record_all_failed(SummaryKind::Message, &err("gateway refused"), now));
+        assert!(!health.record_all_failed(SummaryKind::Message, &err("gateway refused"), now));
+        assert!(health.record_all_failed(SummaryKind::Message, &err("gateway refused"), now));
+        health.record_success(SummaryKind::Message, "primary", now);
+        health.record_success(SummaryKind::Message, "primary", now);
+        let seen = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            seen.len(),
+            5,
+            "every outcome reached the listener: {seen:?}"
+        );
+        assert_eq!(seen[2].0, "degraded");
+        assert_eq!(seen[4], ("ok".to_owned(), None));
+    }
+
+    #[test]
+    fn a_real_listener_publishes_a_failure_then_a_recovery_to_the_hub() {
+        // Liaison 1756 wiring proof, in process: a backend outcome -> the real
+        // listener -> a real LiveHub -> a subscriber hears degraded, then ok.
+        let (health, chain) = health();
+        let hub = std::sync::Arc::new(crate::live::LiveHub::new());
+        let mut heard = hub.subscribe_summaries_health();
+        let publish = std::sync::Arc::clone(&hub);
+        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        health.set_listener(std::sync::Arc::new(move |report| {
+            let next = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            publish.publish_summaries_health(
+                crate::contract::LiveSummariesHealthEvent {
+                    overall: report.overall,
+                    headline: report.headline,
+                },
+                next,
+            );
+        }));
+        let now = Instant::now();
+        let _ = health.order(SummaryKind::Message, &chain, now);
+        for _ in 0..3 {
+            health.record_all_failed(SummaryKind::Message, &err("gateway refused"), now);
+        }
+        let mut saw_degraded = false;
+        while let Ok(event) = heard.try_recv() {
+            saw_degraded |= event.overall == "degraded";
+        }
+        assert!(saw_degraded, "the failure was never published as degraded");
+        health.record_success(SummaryKind::Message, "primary", now);
+        health.record_success(SummaryKind::Message, "primary", now);
+        let mut last = None;
+        while let Ok(event) = heard.try_recv() {
+            last = Some(event);
+        }
+        assert_eq!(
+            last.map(|event| event.overall),
+            Some("ok".to_owned()),
+            "the recovery was published"
+        );
+    }
+
+    #[test]
+    fn other_http_failures_get_plain_reasons_and_keep_the_loud_threshold() {
+        for (words, reason) in [
+            (
+                "HTTP 403: Forbidden: no access to this model",
+                "the gateway refused this request (HTTP 403)",
+            ),
+            (
+                "HTTP 401: Unauthorized",
+                "the gateway does not accept this server's identity (HTTP 401)",
+            ),
+            (
+                "HTTP 500: Internal Server Error",
+                "the gateway is unavailable (HTTP 500)",
+            ),
+        ] {
+            let (health, chain) = health();
+            let now = Instant::now();
+            let _ = health.order(SummaryKind::Message, &chain, now);
+            let failure = SummaryError::Refused(words.to_owned());
+            assert!(
+                !matches!(
+                    classify_observed(&failure),
+                    Some(ObservedFailure::AgentIdentity)
+                ),
+                "{words} is not the agent-identity enforcement"
+            );
+            health.record_all_failed(SummaryKind::Message, &failure, now);
+            assert_eq!(
+                health.report(now).overall,
+                "ok",
+                "one {words} blip is not loud yet"
+            );
+            health.record_all_failed(SummaryKind::Message, &failure, now);
+            health.record_all_failed(SummaryKind::Message, &failure, now);
+            let report = health.report(now);
+            assert_eq!(report.overall, "degraded");
+            assert!(
+                report.headline.as_deref().unwrap_or("").contains(reason),
+                "headline for {words} is not the plain reason: {:?}",
+                report.headline
+            );
+            assert!(
+                !report
+                    .headline
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Forbidden")
+                    && !report
+                        .headline
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Unauthorized"),
+                "the raw gateway body leaked into the headline: {:?}",
+                report.headline
+            );
+        }
+        assert_eq!(classify_observed(&err("did not answer within 30s")), None);
+    }
+
+    #[test]
+    fn non_ascii_failure_words_never_panic_the_classifiers() {
+        // Review MUST 1: a curly quote before the status used to panic every
+        // health read by slicing a str at a byte offset.
+        let (health, chain) = health();
+        let now = Instant::now();
+        let _ = health.order(SummaryKind::Message, &chain, now);
+        let flowery = SummaryError::Refused("I can’t reach it: HTTP 500: it’s broken".to_owned());
+        assert_eq!(
+            classify_observed(&flowery),
+            Some(ObservedFailure::Http(500))
+        );
+        for _ in 0..3 {
+            health.record_all_failed(SummaryKind::Message, &flowery, now);
+        }
+        let report = health.report(now);
+        assert_eq!(report.overall, "degraded");
+        assert!(report
+            .headline
+            .as_deref()
+            .unwrap_or("")
+            .contains("the gateway is unavailable (HTTP 500)"));
+    }
+
+    #[test]
+    fn the_agent_identity_class_requires_the_403_status() {
+        // Liaison 1743 (d): the enforcement words at another status are that
+        // status's own failure, not the agent-identity block.
+        let at_500 =
+            SummaryError::Refused("HTTP 500: agentic identity enforcement exploded".to_owned());
+        assert_eq!(classify_observed(&at_500), Some(ObservedFailure::Http(500)));
+        let at_403 = SummaryError::Refused("HTTP 403: agentic identity enforcement".to_owned());
+        assert_eq!(
+            classify_observed(&at_403),
+            Some(ObservedFailure::AgentIdentity)
+        );
+    }
+
+    #[test]
+    fn a_fallback_headline_carries_no_raw_gateway_body() {
+        // Review MUST 2 + liaison 1743 (e): while a backup serves and the kind
+        // is still loud, the headline used to carry the primary's raw answer.
+        let (health, chain) = health();
+        let now = Instant::now();
+        let _ = health.order(SummaryKind::Message, &chain, now);
+        let raw =
+            SummaryError::Refused("HTTP 500: gateway exploded in a plume of raw detail".to_owned());
+        for _ in 0..3 {
+            health.record_all_failed(SummaryKind::Message, &raw, now);
+        }
+        health.record_success(SummaryKind::Message, "backup", now);
+        let report = health.report(now);
+        assert_eq!(
+            report.overall, "degraded",
+            "one success does not clear loud"
+        );
+        let headline = report.headline.as_deref().unwrap_or("");
+        assert!(headline.contains("using backup for message"), "{headline}");
+        assert!(
+            !headline.contains("plume"),
+            "raw body in headline: {headline}"
+        );
+        assert!(headline.contains("the gateway is unavailable (HTTP 500)"));
+        assert!(report.per_kind[0]
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("the gateway is unavailable (HTTP 500)"));
+    }
+
+    #[test]
+    fn a_block_as_the_first_outcome_after_attach_is_pushed() {
+        // Review MUST 3: attach takes its baseline from the standing now, so a
+        // first outcome that blocks is a change, not a silent starting point.
+        let (health, chain) = health();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let heard = std::sync::Arc::clone(&seen);
+        health.set_listener(std::sync::Arc::new(move |report| {
+            heard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(report.overall);
+        }));
+        let now = Instant::now();
+        let _ = health.order(SummaryKind::Message, &chain, now);
+        health.record_all_failed(
+            SummaryKind::Message,
+            &SummaryError::Refused("HTTP 403: agentic identity enforcement".to_owned()),
+            now,
+        );
+        let seen = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            *seen,
+            vec!["degraded".to_owned()],
+            "the block was never pushed"
+        );
     }
 
     #[test]

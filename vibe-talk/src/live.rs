@@ -518,6 +518,26 @@ pub struct LiveHub {
     /// carried on the same streams, as an event of its own name with no cursor. No replay tail:
     /// a page that missed one reads the labels with the message next time, merged at serve time.
     labels: broadcast::Sender<crate::contract::LiveLabelsEvent>,
+    /// Summariser-health changes, for every open page (`#2722
+    /// vibe-talk-summaries-health-live-push`): carried on the same streams as
+    /// messages, as an event of their own name, never as a message. No replay
+    /// tail: a page that reconnects re-reads client-config, which carries the
+    /// same standing, so a change missed here is a delay and never a divergence.
+    summaries_health: broadcast::Sender<crate::contract::LiveSummariesHealthEvent>,
+    /// The key of the last summaries-health standing this hub published, so a
+    /// standing is pushed once, when its class appears or clears, and not on
+    /// every outcome or count behind it.
+    summaries_last: Mutex<Option<String>>,
+    /// The last summaries-health standing published, kept for a stream that
+    /// attaches after it changed: the hub has no replay tail for these, so
+    /// the attach itself must carry the current standing or a page that
+    /// subscribed a moment late would miss it until the next change.
+    summaries_event: Mutex<Option<crate::contract::LiveSummariesHealthEvent>>,
+    /// The generation of the last summaries-health publish, so a standing
+    /// computed before a recovery can never be published after it.
+    summaries_generation: Mutex<u64>,
+    /// The generation counter diagnostics takes before computing a standing.
+    summaries_counter: std::sync::atomic::AtomicU64,
     /// How many reaction updates and corrections this hub has published: the uniqueness of
     /// their event ids. A subscriber resumes after the LAST event of the id it names, so an
     /// update or correction reusing its message's create id would silently swallow everything
@@ -545,6 +565,7 @@ impl LiveHub {
         let (hint_generation, _receiver) = watch::channel(0);
         let (all_sender, _) = broadcast::channel(ALL_BROADCAST_CAPACITY);
         let (settings_sender, _) = broadcast::channel(16);
+        let (summaries_sender, _) = broadcast::channel(16);
         let mut epoch = [0_u8; 8];
         getrandom::fill(&mut epoch)
             .expect("the system CSPRNG must be available to name a live hub");
@@ -577,6 +598,11 @@ impl LiveHub {
             settings: settings_sender,
             older: broadcast::channel(OLDER_CAPACITY).0,
             labels: broadcast::channel(LABELS_CAPACITY).0,
+            summaries_health: summaries_sender,
+            summaries_last: Mutex::new(None),
+            summaries_event: Mutex::new(None),
+            summaries_generation: Mutex::new(0),
+            summaries_counter: std::sync::atomic::AtomicU64::new(0),
             reaction_memory: Mutex::new(BTreeMap::new()),
             updates: std::sync::atomic::AtomicU64::new(0),
         }
@@ -642,6 +668,66 @@ impl LiveHub {
     #[must_use]
     pub fn subscribe_labels(&self) -> broadcast::Receiver<crate::contract::LiveLabelsEvent> {
         self.labels.subscribe()
+    }
+
+    /// The generation for one summaries-health computation, taken before it
+    /// starts: a publish made with an older generation than the last one is
+    /// dropped, so a slow health read can never re-raise a cleared banner.
+    #[must_use]
+    pub fn next_summaries_generation(&self) -> u64 {
+        self.summaries_counter
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// Tell every open page that the summariser-health standing changed
+    /// (`#2722 vibe-talk-summaries-health-live-push`). A standing this hub
+    /// already published is not pushed again: the event is for a class
+    /// appearing or clearing, not for every outcome behind it, and a publish
+    /// older than the last one is dropped. Returns whether an event went out.
+    pub fn publish_summaries_health(
+        &self,
+        event: crate::contract::LiveSummariesHealthEvent,
+        generation: u64,
+    ) -> bool {
+        {
+            let mut published = lock(&self.summaries_generation);
+            if generation <= *published {
+                return false;
+            }
+            // Record the generation BEFORE the standing comparison: a publish
+            // that is deduped still proves computations up to it are done, and
+            // a slower older one behind it must not publish over it.
+            *published = generation;
+            *lock(&self.summaries_event) = Some(event.clone());
+            let mut last = lock(&self.summaries_last);
+            let key = standing_key(&event);
+            if last.as_ref() == Some(&key) {
+                return false;
+            }
+            *last = Some(key);
+            // Sent under the generation lock (`broadcast::send` never blocks):
+            // released first, two concurrent publishes could deliver out of
+            // order and leave the page showing a standing the hub dedups away.
+            // No subscriber is not an error: nobody is open to tell.
+            let _ = self.summaries_health.send(event);
+        }
+        true
+    }
+
+    /// The summaries-health standing as last published, for a stream
+    /// attaching after it changed.
+    #[must_use]
+    pub fn current_summaries_health(&self) -> Option<crate::contract::LiveSummariesHealthEvent> {
+        lock(&self.summaries_event).clone()
+    }
+
+    /// Summariser-health changes from now on, for one stream to carry (`#2722`).
+    #[must_use]
+    pub fn subscribe_summaries_health(
+        &self,
+    ) -> broadcast::Receiver<crate::contract::LiveSummariesHealthEvent> {
+        self.summaries_health.subscribe()
     }
 
     /// Ends of older-history walks from now on, for one stream to carry.
@@ -1868,6 +1954,10 @@ const OLDER_CAPACITY: usize = 64;
 /// vibe-talk-post-facto-labels`.
 pub const EVENT_LABELS: &str = "labels";
 
+/// The SSE event name for a summariser-health change. `#2722
+/// vibe-talk-summaries-health-live-push`.
+pub const EVENT_SUMMARIES_HEALTH: &str = "summaries_health";
+
 /// How many `labels` events one slow subscriber may fall behind before it skips some: each is
 /// one owner tap, so a page this far behind is reading a fresh copy anyway.
 const LABELS_CAPACITY: usize = 256;
@@ -1935,7 +2025,13 @@ pub fn events(
         older_receiver: broadcast::Receiver<crate::contract::LiveOlderEvent>,
         /// Label changes, this channel's carried (`#2279`).
         labels_receiver: broadcast::Receiver<crate::contract::LiveLabelsEvent>,
+        summaries_receiver: broadcast::Receiver<crate::contract::LiveSummariesHealthEvent>,
+        /// The standing at attach, sent once before anything live: a page
+        /// whose own first summary requests beat its subscription must still
+        /// learn the banner state it missed.
+        summaries_initial: Option<crate::contract::LiveSummariesHealthEvent>,
     }
+    let (summaries_receiver, summaries_initial) = attach_summaries(&app);
     let markup = crate::render::markup_for(&app.config, &channel);
     let profiles = crate::render::profile_base_for(&app.config, &channel);
     let settings_receiver = app.live.subscribe_settings();
@@ -1956,12 +2052,18 @@ pub fn events(
         settings_receiver,
         older_receiver,
         labels_receiver,
+        summaries_receiver,
+        // A reset stream ends at its reset frame: no attach standing after it.
+        summaries_initial: summaries_initial.filter(|_| !subscription.reset_on_attach),
     };
     futures_util::stream::unfold(start, |mut state| async move {
         if state.reset_on_attach {
             state.reset_on_attach = false;
             state.done = true;
             return Some((Ok(reset_event(0)), state));
+        }
+        if let Some(event) = state.summaries_initial.take() {
+            return Some((Ok(summaries_health_event(&event)), state));
         }
         while let Some(mut held) = state.replay.pop_front() {
             // `#1886` part A: a transcript message in the tail is not
@@ -2047,6 +2149,18 @@ pub fn events(
                             }
                         }
                     }
+                    summaries = state.summaries_receiver.recv() => {
+                        match summaries {
+                            Ok(event) => {
+                                return Some((Ok(summaries_health_event(&event)), state));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {
+                                state.summaries_receiver =
+                                    state.app.live.subscribe_summaries_health();
+                            }
+                        }
+                    }
                 }
             };
             match next {
@@ -2124,7 +2238,10 @@ pub fn all_events(
         older_receiver: broadcast::Receiver<crate::contract::LiveOlderEvent>,
         /// Label changes, for listed channels (`#2279`).
         labels_receiver: broadcast::Receiver<crate::contract::LiveLabelsEvent>,
+        summaries_receiver: broadcast::Receiver<crate::contract::LiveSummariesHealthEvent>,
+        summaries_initial: Option<crate::contract::LiveSummariesHealthEvent>,
     }
+    let (summaries_receiver, summaries_initial) = attach_summaries(&app);
     let settings_receiver = app.live.subscribe_settings();
     let older_receiver = app.live.subscribe_older();
     let labels_receiver = app.live.subscribe_labels();
@@ -2139,6 +2256,8 @@ pub fn all_events(
         settings_receiver,
         older_receiver,
         labels_receiver,
+        summaries_receiver,
+        summaries_initial: summaries_initial.filter(|_| !subscription.reset_on_attach),
     };
     futures_util::stream::unfold(start, |mut state| async move {
         if state.reset_on_attach {
@@ -2149,6 +2268,9 @@ pub fn all_events(
         if let Some(position) = state.start.take() {
             let cursor = state.app.live.all_cursor(position);
             return Some((Ok(axum::response::sse::Event::default().id(cursor)), state));
+        }
+        if let Some(event) = state.summaries_initial.take() {
+            return Some((Ok(summaries_health_event(&event)), state));
         }
         let (arrival, from_tail) = if let Some(held) = state.replay.pop_front() {
             (held, true)
@@ -2191,6 +2313,18 @@ pub fn all_events(
                             Err(broadcast::error::RecvError::Lagged(_))
                             | Err(broadcast::error::RecvError::Closed) => {
                                 state.labels_receiver = state.app.live.subscribe_labels();
+                            }
+                        }
+                    }
+                    summaries = state.summaries_receiver.recv() => {
+                        match summaries {
+                            Ok(event) => {
+                                return Some((Ok(summaries_health_event(&event)), state));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {
+                                state.summaries_receiver =
+                                    state.app.live.subscribe_summaries_health();
                             }
                         }
                     }
@@ -2417,6 +2551,75 @@ fn labels_event(event: &crate::contract::LiveLabelsEvent) -> axum::response::sse
             axum::response::sse::Event::default()
                 .event(EVENT_LABELS)
                 .data("{}")
+        })
+}
+
+/// The standing a stream carries at attach, whatever it is: a page reads
+/// client-config only at sign-in, so a recovery published while it was away
+/// would otherwise leave a stale banner up until the next change. An `ok`
+/// standing changes nothing on a page whose banner is already down.
+fn summaries_initial_event(
+    report: crate::summarize::health::SummarizerHealthReport,
+) -> crate::contract::LiveSummariesHealthEvent {
+    crate::contract::LiveSummariesHealthEvent {
+        overall: report.overall,
+        headline: report.headline,
+    }
+}
+
+/// Subscribe, then read the standing, then say it: a publish between the two
+/// is queued in the receiver and drained here (it is no newer than the
+/// standing just read), so the stream's first summaries frame is the current
+/// standing and nothing older can follow it.
+fn attach_summaries(
+    app: &AppState,
+) -> (
+    broadcast::Receiver<crate::contract::LiveSummariesHealthEvent>,
+    Option<crate::contract::LiveSummariesHealthEvent>,
+) {
+    let mut receiver = app.live.subscribe_summaries_health();
+    let report = crate::diagnostics::summarizer_health(app);
+    while receiver.try_recv().is_ok() {}
+    // Whatever the standing is, the stream carries it: a page that saw
+    // degraded from one server process and reconnects to a fresh healthy
+    // one must still hear the recovery, or its banner stays stale.
+    let initial = app
+        .live
+        .current_summaries_health()
+        .unwrap_or_else(|| summaries_initial_event(report));
+    (receiver, Some(initial))
+}
+
+/// What identifies a summaries-health standing for pushing: its overall word
+/// and its headline with every number folded out, so a thread-naming count that
+/// moves inside one standing is not a new event for every open page.
+fn standing_key(event: &crate::contract::LiveSummariesHealthEvent) -> String {
+    // Only the thread-naming headline carries volatile numbers (its counts);
+    // folding digits anywhere else would merge standings that differ only by
+    // a model whose name holds a digit.
+    let raw = event.headline.as_deref().unwrap_or_default();
+    let headline: String = if raw.starts_with("thread names delayed") {
+        raw.chars()
+            .map(|c| if c.is_ascii_digit() { '#' } else { c })
+            .collect()
+    } else {
+        raw.to_owned()
+    };
+    format!("{}|{headline}", event.overall)
+}
+
+/// A live stream `summaries_health` event (`#2722`): no `id`, as a settings
+/// event has none, so it never moves a subscriber's resume cursor.
+fn summaries_health_event(
+    event: &crate::contract::LiveSummariesHealthEvent,
+) -> axum::response::sse::Event {
+    axum::response::sse::Event::default()
+        .event(EVENT_SUMMARIES_HEALTH)
+        .json_data(event)
+        .unwrap_or_else(|_| {
+            axum::response::sse::Event::default()
+                .event(EVENT_SUMMARIES_HEALTH)
+                .data("{\"overall\":\"ok\"}")
         })
 }
 
@@ -3421,6 +3624,135 @@ mod tests {
             Some(parent),
             "a live event of the reply lost what it answers"
         );
+    }
+
+    #[test]
+    fn a_summaries_health_change_is_pushed_once_when_it_appears_and_once_when_it_clears() {
+        // `#2722 vibe-talk-summaries-health-live-push`.
+        let hub = LiveHub::new();
+        let mut heard = hub.subscribe_summaries_health();
+        let degraded = crate::contract::LiveSummariesHealthEvent {
+            overall: "degraded".to_owned(),
+            headline: Some("summaries degraded for message: primary failed: boom".to_owned()),
+        };
+        let ok = crate::contract::LiveSummariesHealthEvent {
+            overall: "ok".to_owned(),
+            headline: None,
+        };
+        assert!(hub.publish_summaries_health(degraded.clone(), 1));
+        assert!(
+            !hub.publish_summaries_health(degraded.clone(), 1),
+            "the same standing again is not a change to push"
+        );
+        assert_eq!(heard.try_recv(), Ok(degraded));
+        assert!(heard.try_recv().is_err(), "no second event for one change");
+        // A count moving inside one standing is not a new push (review MUST 4).
+        let counted = |n: u64| crate::contract::LiveSummariesHealthEvent {
+            overall: "degraded".to_owned(),
+            headline: Some(format!(
+                "thread names delayed: {n} threads unnamed, naming paused on 3 channels"
+            )),
+        };
+        assert!(hub.publish_summaries_health(counted(4), 3));
+        assert!(
+            !hub.publish_summaries_health(counted(9), 4),
+            "a changed count inside one class pushed again"
+        );
+        assert_eq!(heard.try_recv(), Ok(counted(4)));
+        assert!(hub.publish_summaries_health(ok.clone(), 5));
+        assert_eq!(heard.try_recv(), Ok(ok));
+        // A slower computation's older generation never republishes (liaison
+        // 1756): the recovery at generation 5 stands over this stale degraded.
+        let stale = crate::contract::LiveSummariesHealthEvent {
+            overall: "degraded".to_owned(),
+            headline: Some("summaries degraded for message: primary failed: boom".to_owned()),
+        };
+        assert!(
+            !hub.publish_summaries_health(stale, 2),
+            "a stale generation published"
+        );
+        // Reversed order (delta review): the recovery's publish is deduped
+        // against the standing already published, and the slower block
+        // computation behind it must still be dropped by its generation.
+        let hub2 = LiveHub::new();
+        let mut heard2 = hub2.subscribe_summaries_health();
+        let ok2 = crate::contract::LiveSummariesHealthEvent {
+            overall: "ok".to_owned(),
+            headline: None,
+        };
+        let degraded2 = crate::contract::LiveSummariesHealthEvent {
+            overall: "degraded".to_owned(),
+            headline: Some(
+                "summaries blocked: the AI gateway requires an agent identity for this request"
+                    .to_owned(),
+            ),
+        };
+        assert!(hub2.publish_summaries_health(ok2.clone(), 1));
+        assert_eq!(heard2.try_recv(), Ok(ok2.clone()));
+        // The recovery computation (gen 3) finds the same standing: deduped,
+        // but its generation is recorded.
+        assert!(!hub2.publish_summaries_health(ok2.clone(), 3));
+        // The slower block computation (gen 2) now arrives: stale, dropped.
+        assert!(
+            !hub2.publish_summaries_health(degraded2, 2),
+            "a stale blocked standing republished"
+        );
+        assert!(
+            heard2.try_recv().is_err(),
+            "the banner would have come back"
+        );
+        // Models differing only by a digit are different standings to push.
+        let model = |name: &str| crate::contract::LiveSummariesHealthEvent {
+            overall: "degraded".to_owned(),
+            headline: Some(format!(
+                "using {name} for message: other failed: the gateway is unavailable (HTTP 500)"
+            )),
+        };
+        assert!(hub.publish_summaries_health(model("small-elk-1"), 6));
+        assert!(hub.publish_summaries_health(model("small-elk-2"), 7));
+        assert_eq!(
+            hub.current_summaries_health(),
+            Some(model("small-elk-2")),
+            "the hub keeps the last standing for a late stream"
+        );
+        let degraded_report = crate::summarize::health::SummarizerHealthReport {
+            overall: "degraded".to_owned(),
+            headline: Some("summaries blocked".to_owned()),
+            per_kind: Vec::new(),
+            thread_naming: crate::summarize::health::ThreadNamingHealth {
+                state: "ok".to_owned(),
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            summaries_initial_event(degraded_report),
+            crate::contract::LiveSummariesHealthEvent {
+                overall: "degraded".to_owned(),
+                headline: Some("summaries blocked".to_owned()),
+            },
+            "a stream attaching to a degraded standing carries it at once"
+        );
+        let ok_report = crate::summarize::health::SummarizerHealthReport {
+            overall: "ok".to_owned(),
+            headline: None,
+            per_kind: Vec::new(),
+            thread_naming: crate::summarize::health::ThreadNamingHealth {
+                state: "ok".to_owned(),
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            summaries_initial_event(ok_report).overall,
+            "ok",
+            "a reattaching page hears the recovery it missed"
+        );
+        // The SSE form names the event and carries no stream id.
+        let frame = summaries_health_event(&crate::contract::LiveSummariesHealthEvent {
+            overall: "degraded".to_owned(),
+            headline: None,
+        });
+        let rendered = format!("{frame:?}");
+        assert!(rendered.contains(EVENT_SUMMARIES_HEALTH), "{rendered}");
     }
 
     #[test]

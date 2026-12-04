@@ -360,6 +360,10 @@ pub enum SummaryError {
     #[error("the summariser could not be reached: {0}")]
     Transport(String),
     /// The summariser answered, but not with a summary.
+    ///
+    /// The words are always this server's own: an upstream stop or finish word
+    /// reaches a Shape only through [`messages_api::reason_word`]'s allowlist,
+    /// never verbatim, so the API layer may show a Shape's text as written.
     #[error("the summariser answered with something this server cannot use: {0}")]
     Shape(String),
 }
@@ -418,6 +422,14 @@ pub trait Summarizer: Send + Sync {
     /// an empty, healthy surface rather than inventing one.
     fn summarizer_health(&self) -> Option<health::SummarizerHealthReport> {
         None
+    }
+
+    /// Hear summariser-health changes from now on (`#2722
+    /// vibe-talk-summaries-health-live-push`): called with the new report when a
+    /// health class appears or clears. The default keeps no such state, so there
+    /// is nothing to hear; a backend that tracks health overrides this.
+    fn attach_health_listener(&self, listener: health::HealthListener) {
+        let _ = listener;
     }
 
     /// Whether this backend can name threads with [`Summarizer::name_thread`].

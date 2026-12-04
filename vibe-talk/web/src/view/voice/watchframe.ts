@@ -33,6 +33,8 @@ export interface WatchFrameDependencies {
   voiceCall(): WatchCall;
   relayMode(): string;
   onSettingsFrame(frame: WatchFrame): void;
+  /** `#2722`: the summariser-health standing changed (a `LiveSummariesHealthEvent`). */
+  onSummariesHealthEvent?(event: { overall?: unknown; headline?: unknown }): void;
   noteSelfAuthor(id: unknown): void;
   settleFromServer(key: string): void;
 }
@@ -70,6 +72,19 @@ export function createWatchFrame(deps: WatchFrameDependencies): WatchFrameOwner 
     }
     if (frame.event === "settings") {
       deps.onSettingsFrame(frame);
+      return undefined;
+    }
+    // `#2722 vibe-talk-summaries-health-live-push`: the watch-all stream is the
+    // only stream a page with no channel open has, so the standing rides it too.
+    // Applying it is idempotent — the same application the channel stream makes.
+    if (frame.event === "summaries_health") {
+      let event = null;
+      try {
+        event = JSON.parse(frame.data || "null");
+      } catch (_error) {
+        return undefined;
+      }
+      if (is("LiveSummariesHealthEvent", event)) deps.onSummariesHealthEvent?.(event);
       return undefined;
     }
     if (frame.event !== "message" || !frame.data) return undefined;

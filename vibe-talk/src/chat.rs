@@ -1083,6 +1083,16 @@ pub trait ChatClient: Send + Sync {
     /// Returns [`ChatError`] when the provider cannot authenticate or describe the account.
     async fn identity(&self) -> Result<ChatIdentity, ChatError>;
 
+    /// The account this client posts as, once [`ChatClient::identity`] has learned it.
+    ///
+    /// Synchronous and learned, never a fresh provider call: a health or config read
+    /// that asked the provider again would spend the provider's budget on a standing
+    /// that changes only when the credential does. `None` until the account is known,
+    /// and for a client that cannot learn it this way.
+    fn posting_identity(&self) -> Option<ChatIdentity> {
+        None
+    }
+
     /// Fetch one page of a channel, returned oldest first.
     ///
     /// `before` walks backward and `after` walks forward. They are mutually exclusive. These are

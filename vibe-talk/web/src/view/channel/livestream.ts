@@ -38,6 +38,8 @@ export interface LiveStreamDependencies {
   onOlderEvent(event: { channel_id?: unknown; view?: unknown; thread_id?: unknown; before?: unknown; ok?: unknown }): void;
   /** `#2279`: a message's labels changed from a message menu (a `LiveLabelsEvent`). */
   onLabelsEvent?(event: unknown): void;
+  /** `#2722`: the summariser-health standing changed (a `LiveSummariesHealthEvent`). */
+  onSummariesHealthEvent?(event: { overall?: unknown; headline?: unknown }): void;
   hiddenNow(): boolean;
   noteHiddenMessage(): void;
   relayToAgent(message: Message, selfPosted: boolean, replayed?: boolean, arrival?: unknown): void;
@@ -238,6 +240,19 @@ function onStreamFrame(frame: LiveFrame): void {
       return;
     }
     if (deps.contractIs("LiveLabelsEvent", event)) deps.onLabelsEvent?.(event);
+    return;
+  }
+  // `#2722 vibe-talk-summaries-health-live-push`. The summariser-health standing changed:
+  // the whole standing, carrying no message, applied to the banner at once — a recovery
+  // clears it here, without a re-read or a sign-in, and no poll is added for it.
+  if (frame.event === "summaries_health") {
+    let event = null;
+    try {
+      event = JSON.parse(frame.data || "null");
+    } catch (_error) {
+      return;
+    }
+    if (deps.contractIs("LiveSummariesHealthEvent", event)) deps.onSummariesHealthEvent?.(event);
     return;
   }
   if (!frame.data) {

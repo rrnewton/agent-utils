@@ -810,6 +810,11 @@ impl ChatClient for ChatRouter {
             .and_then(|index| self.entries[index].client.self_author_id())
     }
 
+    fn posting_identity(&self) -> Option<crate::chat::ChatIdentity> {
+        self.default
+            .and_then(|index| self.entries[index].client.posting_identity())
+    }
+
     fn owner_author_id(&self) -> Option<String> {
         self.default
             .and_then(|index| self.entries[index].client.owner_author_id())

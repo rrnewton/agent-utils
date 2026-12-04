@@ -483,6 +483,69 @@ test("`#624 voice-page-modularity`: client-config puts its facts and settings in
   assert.ok(log.indexOf("stream:C1") < log.indexOf("server.markConfigApplied:") && log.indexOf("server.markConfigApplied:") < log.indexOf("messageCache.saveCacheShell:[object Object]"), "config not marked applied after the stream, before the cache shell");
 });
 
+test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises and clears the banner", () => {
+  const { createClientConfig } = VIEW_SETTINGS;
+  const els = {};
+  const clientConfig = createClientConfig({
+    el: (id) => (els[id] ||= {
+      textContent: "", hidden: true, children: [],
+      ownerDocument: {
+        createElement: () => ({ className: "", textContent: "", title: "" }),
+      },
+      replaceChildren(...nodes) {
+        this.children = nodes;
+        this.textContent = nodes.map((n) => n.textContent).join("");
+      },
+    }),
+  });
+  clientConfig.applySummarizerWarning("summaries degraded for message: primary failed: boom");
+  assert.equal(els["summarizer-health-banner"].hidden, false);
+  // Liaison 1706 (R5): the open banner is one short line; the full reason is behind it.
+  assert.equal(els["summarizer-health-detail"].textContent, "Summaries may be incomplete");
+  assert.equal(els["summarizer-health-full"].hidden, false);
+  assert.equal(
+    els["summarizer-health-full-text"].textContent,
+    "summaries degraded for message: primary failed: boom",
+  );
+  clientConfig.applySummarizerWarning("");
+  assert.equal(els["summarizer-health-banner"].hidden, true, "a cleared warning left the banner up");
+  assert.equal(els["summarizer-health-detail"].textContent, "");
+  // `#2723` posting half: not the owner names the username on banner and Settings.
+  clientConfig.applyPostingIdentity({ username: "fixture-bot", standing: "other" });
+  assert.equal(els["summarizer-health-banner"].hidden, false);
+  assert.equal(els["summarizer-health-detail"].textContent, "Posting as fixture-bot, not you");
+  assert.equal(
+    els["summarizer-health-full-text"].textContent,
+    "Messages you send now go out under fixture-bot",
+  );
+  // Both standings at once stack one line each (R7), never wrap mid-standing.
+  clientConfig.applySummarizerWarning("summaries degraded for message: primary failed: boom");
+  assert.deepEqual(
+    els["summarizer-health-detail"].children.map((c) => [c.className, c.textContent, c.title]),
+    [
+      ["health-line", "Summaries may be incomplete", "Summaries may be incomplete"],
+      ["health-line", "Posting as fixture-bot, not you", "Posting as fixture-bot, not you"],
+    ],
+  );
+  assert.equal(els["posting-as"].hidden, false);
+  assert.equal(els["posting-as"].textContent, "Posting as fixture-bot, not you");
+  // A decided block names itself on the chip; a serving degradation does not.
+  clientConfig.applySummarizerWarning(
+    "summaries blocked: the AI gateway requires an agent identity for this request",
+  );
+  assert.deepEqual(
+    els["summarizer-health-detail"].children.map((c) => c.textContent),
+    ["Summaries blocked", "Posting as fixture-bot, not you"],
+  );
+  clientConfig.applySummarizerWarning("");
+  clientConfig.applyPostingIdentity({ username: "fixture-owner", standing: "owner" });
+  assert.equal(els["summarizer-health-banner"].hidden, true, "posting as the owner raised a banner");
+  assert.equal(els["posting-as"].textContent, "Posting as you");
+  clientConfig.applyPostingIdentity({ username: "fixture-bot", standing: "expected" });
+  assert.equal(els["summarizer-health-banner"].hidden, true, "an expected bot raised a banner");
+  assert.equal(els["posting-as"].textContent, "Posting as fixture-bot");
+});
+
 test("`#624 voice-page-modularity`: sign-in shows the main screen on a network failure and sign-in on a refusal", async () => {
   const { createSignIn, SAVE_LABEL } = VIEW_SETTINGS;
   assert.equal(SAVE_LABEL, "Save token");

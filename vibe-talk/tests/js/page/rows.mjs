@@ -5710,9 +5710,14 @@ test("a degraded summariser shows one health banner naming the model in use", as
   const banner = page.el("summarizer-health-banner");
   assert.equal(banner.hidden, false, "the health banner stayed hidden while degraded");
   assert.match(
-    page.el("summarizer-health-detail").textContent,
+    page.el("summarizer-health-full-text").textContent,
     /muse-spark-1\.4-internal/,
-    "the banner does not name the model in use",
+    "the banner detail does not name the model in use",
+  );
+  assert.equal(
+    page.el("summarizer-health-detail").textContent,
+    "Summaries may be incomplete",
+    "the open banner is not the one short line",
   );
   const healthy = newPage();
   await signIn(healthy);
@@ -5721,5 +5726,117 @@ test("a degraded summariser shows one health banner naming the model in use", as
     healthy.el("summarizer-health-banner").hidden,
     true,
     "a healthy server showed the health banner",
+  );
+});
+
+test("posting as a bot, not the owner, is named on the banner and in Settings", async () => {
+  // `#2723` posting half (liaison 1693/1706): the open banner is the one short
+  // line, the full sentence behind its disclosure, and Settings names the user.
+  const page = newPage();
+  page.postingIdentity = { username: "fixture-bot", account_id: "U000FIXTURE", standing: "other" };
+  await signIn(page);
+  await showDiscord(page, [message({ id: "7000000000000000002", content: longMessage("deploy") })]);
+  assert.equal(page.el("summarizer-health-banner").hidden, false);
+  assert.equal(page.el("summarizer-health-detail").textContent, "Posting as fixture-bot, not you");
+  assert.equal(
+    page.el("summarizer-health-full-text").textContent,
+    "Messages you send now go out under fixture-bot",
+  );
+  assert.equal(page.el("posting-as").hidden, false);
+  assert.equal(page.el("posting-as").textContent, "Posting as fixture-bot, not you");
+  // The line sits outside the agent-settings group, which Settings hides
+  // when the voice provider has no settings page (review MUST 5).
+  assert.equal(
+    page.el("agent-settings").descendants().includes(page.el("posting-as")),
+    false,
+    "the posting line is inside the group Settings hides without a settings page",
+  );
+  // Liaison 1743 (a): `unknown` (or no field at all) shows no banner and no
+  // Settings line — no owner account is configured to compare against.
+  const unknown = newPage();
+  unknown.postingIdentity = { username: "fixture-bot", account_id: "U000FIXTURE", standing: "unknown" };
+  await signIn(unknown);
+  await showDiscord(unknown, [message({ id: "7000000000000000002", content: longMessage("deploy") })]);
+  assert.equal(unknown.el("summarizer-health-banner").hidden, true, "an unknown standing raised a banner");
+  assert.equal(unknown.el("posting-as").hidden, true, "an unknown standing showed a Settings line");
+  const absent = newPage();
+  await signIn(absent);
+  await showDiscord(absent, [message({ id: "7000000000000000002", content: longMessage("deploy") })]);
+  assert.equal(absent.el("summarizer-health-banner").hidden, true);
+  assert.equal(absent.el("posting-as").hidden, true);
+  const owner = newPage();
+  owner.postingIdentity = { username: "fixture-owner", account_id: "U000OWNER", standing: "owner" };
+  await signIn(owner);
+  await showDiscord(owner, [message({ id: "7000000000000000002", content: longMessage("deploy") })]);
+  assert.equal(owner.el("summarizer-health-banner").hidden, true, "posting as the owner raised a banner");
+  assert.equal(owner.el("posting-as").textContent, "Posting as you");
+});
+
+test("a pushed summaries-health change updates the banner without a re-read, and a recovery clears it", async () => {
+  // `#2722 vibe-talk-summaries-health-live-push`: the server pushes the standing on the
+  // live stream; the page applies it where it stands — it does not wait for the next
+  // sign-in to clear the banner after a recovery, and no poll is added for it.
+  const page = newPage();
+  page.summarizerWarning =
+    "using muse-spark-1.4-internal for message: small-elk-internal failed: gateway refused";
+  await signIn(page);
+  await showDiscord(page, [message({ id: "7000000000000000002", content: longMessage("deploy") })]);
+  assert.equal(page.el("summarizer-health-banner").hidden, false, "the banner did not start up");
+  await deliver(page, page.stream(),
+    `event: summaries_health\ndata: ${JSON.stringify({ overall: "ok", headline: null })}\n\n`);
+  assert.equal(
+    page.el("summarizer-health-banner").hidden,
+    true,
+    "the banner stayed up after a pushed recovery until the next sign-in",
+  );
+  assert.equal(page.el("summarizer-health-detail").textContent, "");
+  assert.equal(page.el("summarizer-health-full-text").textContent, "");
+  await deliver(page, page.stream(),
+    `event: summaries_health\ndata: ${JSON.stringify({ overall: "degraded", headline: "summaries degraded for message: primary failed: gateway refused" })}\n\n`);
+  assert.equal(
+    page.el("summarizer-health-banner").hidden,
+    false,
+    "a pushed degradation did not raise the banner without a re-read",
+  );
+  assert.match(page.el("summarizer-health-full-text").textContent, /primary failed/);
+});
+
+test("a server restart clears a stale degraded banner on reattach", async () => {
+  // `#2723` (liaison 2026-12-05): the page shows degraded, the server
+  // restarts healthy, and the reattached stream's first standing frame
+  // clears the banner — no re-read, no sign-in.
+  const page = newPage();
+  page.summarizerWarning =
+    "summaries blocked: the AI gateway requires an agent identity for this request";
+  await signIn(page);
+  await showDiscord(page, [message({ id: "7000000000000000002", content: longMessage("deploy") })]);
+  assert.equal(page.el("summarizer-health-banner").hidden, false, "the banner did not start up");
+  assert.match(page.el("summarizer-health-detail").textContent, /Summaries blocked/);
+
+  const configReads = () =>
+    page.requests.filter((request) => request === "GET /api/v1/client-config").length;
+  const configReadsBefore = configReads();
+
+  // The server goes away: the stream drops and the banner is stale.
+  page.stream().drop();
+  await page.settle();
+  assert.equal(page.el("summarizer-health-banner").hidden, false, "the banner cleared while the server was down");
+  assert.ok(page.expireTimers(sourceConstant("LIVE_RETRY_MS")) > 0, "no retry was scheduled");
+  await page.settle();
+  assert.equal(page.streamOpens.length, 2, "the page never reattached");
+
+  // The fresh server carries its standing at attach: ok clears the banner.
+  await deliver(page, page.stream(),
+    `event: summaries_health\ndata: ${JSON.stringify({ overall: "ok", headline: null })}\n\n`);
+  assert.equal(
+    page.el("summarizer-health-banner").hidden,
+    true,
+    "the stale banner stayed up after the restart's standing arrived",
+  );
+  assert.equal(page.el("summarizer-health-detail").textContent, "");
+  assert.equal(
+    configReads(),
+    configReadsBefore,
+    "the banner cleared by re-reading client-config, not by the pushed standing",
   );
 });

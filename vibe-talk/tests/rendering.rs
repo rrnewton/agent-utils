@@ -432,7 +432,7 @@ async fn a_live_event_carries_the_rendered_body_and_the_stream_is_never_compress
     .expect("the fake reads");
     assert_eq!(tick.published, 1);
     let mut text = String::new();
-    while !text.contains("\n\n") {
+    while !text.contains("event: message") {
         let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
             .await
             .expect("an event within five seconds")
@@ -444,9 +444,10 @@ async fn a_live_event_carries_the_rendered_body_and_the_stream_is_never_compress
     }
     let payload: Value = text
         .lines()
-        .find_map(|line| line.strip_prefix("data:"))
-        .map(|json| serde_json::from_str(json.trim()).expect("json"))
-        .expect("a data line");
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|json| serde_json::from_str::<Value>(json.trim()).ok())
+        .find(|value| value.get("message").is_some())
+        .expect("a message data line");
     assert_eq!(payload["message"]["content"], "- a\n- b");
     assert_eq!(
         payload["message"]["content_html"],

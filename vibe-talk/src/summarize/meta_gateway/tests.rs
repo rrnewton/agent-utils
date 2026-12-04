@@ -584,6 +584,77 @@ async fn all_models_failing_goes_loud_after_the_threshold() {
 }
 
 #[tokio::test]
+async fn an_agent_identity_403_is_named_at_once_and_clears_on_success() {
+    // `#2723` (observed outcomes): the recorded shape of the gateway's answer,
+    // with fixture words only.
+    let mock = Mock::start(vec![
+        failing(
+            403,
+            r#"{"error":{"message":"Forbidden: blocked by AI Gateway agentic identity enforcement (rule: fixture, calling product: vibe-talk)","type":"forbidden"}}"#,
+        ),
+        Reply::text("Recovered."),
+    ])
+    .await;
+    let under = MetaGatewaySummarizer::new(gateway(&mock));
+    assert!(summarise(&under, "a wall of text").await.is_err());
+    let health = under.summarizer_health().expect("health tracked");
+    assert_eq!(health.overall, "degraded");
+    assert_eq!(
+        health.headline.as_deref(),
+        Some(crate::summarize::health::AGENT_IDENTITY_HEADLINE),
+        "{health:?}"
+    );
+    assert_eq!(
+        summarise(&under, "again").await.expect("answers"),
+        "Recovered."
+    );
+    let health = under.summarizer_health().expect("health tracked");
+    assert_eq!(health.overall, "ok", "a success clears the block");
+    assert!(health.headline.is_none());
+}
+
+#[tokio::test]
+async fn an_unrecognised_finish_reason_is_never_echoed() {
+    // The finish word is upstream text: only allowlisted words are named.
+    let mock = Mock::start(vec![Reply {
+        status: 200,
+        headers: vec![("content-type", "application/json".to_owned())],
+        body: json!({
+            "id": "chatcmpl-test", "object": "chat.completion", "model": "test-gateway-model",
+            "choices": [{"index": 0, "finish_reason": "evil-upstream-word",
+                         "message": {"role": "assistant", "content": "", "refusal": null}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        })
+        .to_string(),
+    }])
+    .await;
+    let under = MetaGatewaySummarizer::new(gateway(&mock));
+    let error = summarise(&under, "a wall of text")
+        .await
+        .expect_err("empty answer");
+    let words = error.to_string();
+    assert!(words.contains("finish_reason unrecognised"), "{words}");
+    assert!(!words.contains("evil-upstream-word"), "{words}");
+}
+
+#[tokio::test]
+async fn a_plain_403_is_not_the_agent_identity_block() {
+    let mock = Mock::start(vec![failing(
+        403,
+        r#"{"error":{"message":"Forbidden: no access to this model","type":"forbidden"}}"#,
+    )])
+    .await;
+    let under = MetaGatewaySummarizer::new(gateway(&mock));
+    assert!(summarise(&under, "a wall of text").await.is_err());
+    let health = under.summarizer_health().expect("health tracked");
+    assert_eq!(
+        health.overall, "ok",
+        "one plain 403 is neither loud nor the block"
+    );
+    assert!(health.headline.is_none());
+}
+
+#[tokio::test]
 async fn the_primary_is_retried_after_the_cooldown() {
     let mock = Mock::start(vec![
         failing(500, "down"),

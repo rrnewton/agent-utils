@@ -47,6 +47,7 @@ export interface ClientConfigLike {
   client_settings_supported?: boolean;
   summaries_unavailable?: string;
   summarizer_warning?: string;
+  posting_identity?: { username?: string; standing?: string } | null;
   replay_enabled?: boolean;
   transcript_records_supported?: boolean;
   replay_unavailable?: string;
@@ -131,10 +132,95 @@ export interface ClientConfigDependencies {
 /** What applying client-config is, to the page. */
 export interface ClientConfig {
   apply(config: ClientConfigLike): void;
+  /** Apply one summaries-health warning on its own (`#2722`): the live push's half of `apply`. */
+  applySummarizerWarning(warning: string): void;
+  /** Apply the posting account on its own (`#2723`): the banner and Settings halves. */
+  applyPostingIdentity(identity: ClientConfigLike["posting_identity"]): void;
 }
 
 /** Make the client-config applier from the page's owners, handed in as they stand. */
 export function createClientConfig(deps: ClientConfigDependencies): ClientConfig {
+  // `#1564` + `#2722 vibe-talk-summaries-health-live-push` + `#2723`: the one place
+  // the health banner is raised or cleared, from a client-config answer or from
+  // the live push alike, so a recovery pushed to the page clears it without a
+  // re-read or a sign-in. Liaison 1706 (R5): the open banner shows one short line
+  // per standing; the full reason sits behind the banner's own disclosure.
+  let summariesWarning = "";
+  let postingShort = "";
+  let postingDetail = "";
+  function renderHealthBanner(): void {
+    const shortLines: string[] = [];
+    const fullLines: string[] = [];
+    if (summariesWarning) {
+      // A decided block is named as one; a degraded-but-serving standing
+      // keeps the incomplete wording.
+      shortLines.push(
+        summariesWarning.startsWith("summaries blocked:")
+          ? "Summaries blocked"
+          : "Summaries may be incomplete",
+      );
+      fullLines.push(summariesWarning);
+    }
+    if (postingShort) {
+      shortLines.push(postingShort);
+      fullLines.push(postingDetail);
+    }
+    const detail = deps.el("summarizer-health-detail");
+    const doc = detail.ownerDocument;
+    if (doc && typeof detail.replaceChildren === "function") {
+      detail.replaceChildren(
+        ...shortLines.map((line) => {
+          const chip = doc.createElement("span");
+          chip.className = "health-line";
+          chip.textContent = line;
+          chip.title = line;
+          return chip;
+        }),
+      );
+    } else {
+      detail.textContent = shortLines.join("\n");
+    }
+    deps.el("summarizer-health-full-text").textContent = fullLines.join("\n");
+    deps.el("summarizer-health-full").hidden = fullLines.length === 0;
+    deps.el("summarizer-health-banner").hidden = shortLines.length === 0;
+  }
+
+  function applySummarizerWarning(warning: string): void {
+    summariesWarning = typeof warning === "string" ? warning.trim() : "";
+    renderHealthBanner();
+  }
+
+  // `#2723` posting half: the account this server posts as, from the provider's own
+  // report in the client-config answer. Not the owner: the banner and Settings
+  // name the username (healthz and diagnostics name its id as well). The owner:
+  // no banner, and Settings says he is the one posting.
+  function applyPostingIdentity(identity: ClientConfigLike["posting_identity"]): void {
+    const username =
+      identity && typeof identity.username === "string" ? identity.username.trim() : "";
+    const settings = deps.el("posting-as");
+    postingShort = "";
+    postingDetail = "";
+    if (!identity || !username) {
+      settings.hidden = true;
+      settings.textContent = "";
+    } else if (identity.standing === "owner") {
+      settings.hidden = false;
+      settings.textContent = "Posting as you";
+    } else if (identity.standing === "expected") {
+      settings.hidden = false;
+      settings.textContent = `Posting as ${username}`;
+    } else if (identity.standing === "other") {
+      postingShort = `Posting as ${username}, not you`;
+      postingDetail = `Messages you send now go out under ${username}`;
+      settings.hidden = false;
+      settings.textContent = postingShort;
+    } else {
+      settings.hidden = true;
+      settings.textContent = "";
+    }
+    renderHealthBanner();
+  }
+
   function applyClientConfig(config: ClientConfigLike): void {
     const speech = config.read_aloud;
     const effectiveSpeech = speech || {
@@ -244,12 +330,9 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     deps.summaryRows.setDisabledByServer(
       typeof config.summaries_unavailable === "string" ? config.summaries_unavailable.trim() : "");
     // `#1564`: one persistent health banner naming the model in use; only the server clears it.
-    {
-      const warning = typeof config.summarizer_warning === "string" ? config.summarizer_warning.trim() : "";
-      deps.el("summarizer-health-detail").textContent =
-        warning ? `Summaries may be incomplete \u2014 ${warning}` : "";
-      deps.el("summarizer-health-banner").hidden = !warning;
-    }
+    applySummarizerWarning(
+      typeof config.summarizer_warning === "string" ? config.summarizer_warning : "");
+    applyPostingIdentity(config.posting_identity ?? null);
     if (deps.summaryRows.disabledByServer() && deps.summaryRows.mode()) deps.setSummaryMode(false);
     // ...and back on when the server can summarise again and the owner's setting still says so.
     else if (!deps.summaryRows.disabledByServer() && !deps.summaryRows.mode() && deps.storedSummarizeCollapsed()) deps.setSummaryMode(true);
@@ -308,5 +391,5 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     }
   }
 
-  return { apply: applyClientConfig };
+  return { apply: applyClientConfig, applySummarizerWarning, applyPostingIdentity };
 }

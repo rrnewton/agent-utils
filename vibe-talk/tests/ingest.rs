@@ -802,9 +802,19 @@ async fn open_stream(app: &axum::Router, after: Option<&str>) -> axum::response:
         .expect("router responds")
 }
 
+/// The stream text with summaries-health frames removed: every stream now
+/// carries the summaries standing at attach (`#2722`), and these helpers
+/// read message-shaped events.
+fn without_summaries(text: &str) -> String {
+    text.split("\n\n")
+        .filter(|frame| !frame.contains("event: summaries_health"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 async fn read_events(body: &mut Body, want: usize) -> String {
     let mut text = String::new();
-    while text.matches("\n\n").count() < want {
+    while without_summaries(&text).matches("\n\n").count() < want {
         let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
             .await
             .expect("stream event timeout")
@@ -814,5 +824,5 @@ async fn read_events(body: &mut Body, want: usize) -> String {
             text.push_str(&String::from_utf8_lossy(data));
         }
     }
-    text
+    without_summaries(&text)
 }

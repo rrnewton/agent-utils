@@ -28,6 +28,7 @@ function makeFrames() {
     }),
     relayMode: () => state.relay,
     onSettingsFrame: () => calls.push("settings"),
+    onSummariesHealthEvent: (event) => calls.push(["summariesHealth", event.overall]),
     noteSelfAuthor: (id) => calls.push(["selfAuthor", id]),
     settleFromServer: (key) => calls.push(["settle", key]),
   });
@@ -59,6 +60,19 @@ test("a reset refreshes settings and reports the gap to a call that can hear it"
   assert.deepEqual(calls, ["refreshSettings"], "with relay off nothing is reported");
   assert.equal(owner.onWatchAllFrame({ event: "settings", data: "" }), undefined);
   assert.deepEqual(calls, ["refreshSettings", "settings"]);
+});
+
+test("a summaries_health frame reaches the health owner; junk is dropped", () => {
+  // `#2722` (liaison 1756): the watch-all stream is the only stream a page
+  // with no channel open has, so the standing rides it too.
+  const { owner, calls } = makeFrames();
+  owner.onWatchAllFrame({
+    event: "summaries_health",
+    data: JSON.stringify({ overall: "degraded", headline: "summaries degraded" }),
+  });
+  owner.onWatchAllFrame({ event: "summaries_health", data: "not json" });
+  owner.onWatchAllFrame({ event: "summaries_health", data: "{}" });
+  assert.deepEqual(calls, [["summariesHealth", "degraded"]]);
 });
 
 test("a message frame is relayed with its tail and resume marks; junk is dropped", () => {

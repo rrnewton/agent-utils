@@ -74,6 +74,12 @@ impl Owner {
         Self::new(config.owner.name.clone(), configured)
     }
 
+    /// Whether any account at all is configured as his.
+    #[must_use]
+    pub fn has_accounts(&self) -> bool {
+        !self.ids.is_empty()
+    }
+
     /// Whether `author_id` is one of his accounts.
     #[must_use]
     pub fn is_owner(&self, author_id: &str) -> bool {

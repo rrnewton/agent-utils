@@ -226,3 +226,82 @@ button[disabled] {
   padding: 0;
   accent-color: var(--accent);
 }
+
+/* #2723: the health banner's full reasons sit behind its Details disclosure,
+   one standing per line. The open detail overlays the list below the banner
+   instead of growing the banner in flow, so opening it moves neither the
+   row being read nor the composer (R12). */
+#summarizer-health-banner {
+  position: relative;
+  /* One slot height for every visible standing, so a live change between
+     degraded and recovered moves nothing below it (R12): the two-chip
+     height, with the Details row pinned to the slot's foot. */
+  min-height: 8.75rem;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+}
+#summarizer-health-banner[hidden] {
+  display: none;
+}
+#summarizer-health-full {
+  margin-top: auto;
+}
+#summarizer-health-full-text {
+  white-space: pre-line;
+}
+#summarizer-health-detail {
+  overflow-wrap: anywhere;
+}
+.health-line {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  padding: 2px 10px;
+  margin-bottom: 4px;
+  /* One line per chip: a long username ellipsizes instead of wrapping the
+     banner past its reserved height (the full name is in Details). */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
+}
+#summarizer-health-full > summary {
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  list-style: none;
+}
+#summarizer-health-full > summary::-webkit-details-marker {
+  display: none;
+}
+#summarizer-health-full > summary::before {
+  content: "";
+  width: 16px;
+  height: 16px;
+  margin-inline-end: 4px;
+  background: currentColor;
+  clip-path: polygon(30% 20%, 70% 50%, 30% 80%, 45% 80%, 85% 50%, 45% 20%);
+  flex: 0 0 auto;
+}
+#summarizer-health-full[open] > summary::before {
+  /* Turn in place: the translate restores the ink centre the rotation moves. */
+  transform: translate(1.2px, -1.2px) rotate(90deg);
+}
+#summarizer-health-full[open] > #summarizer-health-full-text {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  /* Above the status pill (--z-pill), below modal sheets: a Details the
+     reader opened must not have its text covered by a transient pill. */
+  z-index: var(--z-menu, 50);
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--shadow) 25%, transparent);
+}

@@ -362,12 +362,131 @@ async fn healthz_is_public_and_says_nothing_about_the_configuration() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(payload["status"], "ok");
     let rendered = payload.to_string();
-    for secret in [READ_TOKEN, WRITE_TOKEN, "test-bot-token", WRITE_CHANNEL] {
+    // `#2723` (liaison 1743 (c)): the posting account's username and id are
+    // not healthz's to name either; they live behind authentication.
+    for secret in [
+        READ_TOKEN,
+        WRITE_TOKEN,
+        "test-bot-token",
+        WRITE_CHANNEL,
+        "vibe-talk-fake-bot",
+        "3000000000000000001",
+    ] {
         assert!(
             !rendered.contains(secret),
             "healthz leaked {secret}: {rendered}"
         );
     }
+}
+
+/// `#2723` posting half: healthz carries only the standing word (liaison
+/// 1743 (c)); username AND id live in client-config behind auth. With no
+/// owner account configured the standing is `unknown` and the page is sent
+/// no posting field at all.
+#[tokio::test]
+async fn the_posting_account_is_named_on_healthz_and_client_config() {
+    let harness = harness();
+    let (status, payload) = call(&harness, "GET", "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["posting"]["standing"], "unknown");
+    assert!(payload["posting"].get("username").is_none());
+    assert!(payload["posting"].get("id").is_none());
+    let (status, payload) = call(
+        &harness,
+        "GET",
+        "/api/v1/client-config",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        payload["posting_identity"].is_null(),
+        "unknown earns no page field"
+    );
+}
+
+/// With an owner account configured and the provider posting as another
+/// account, client-config names username AND id with the `other` standing,
+/// and healthz still names neither.
+#[tokio::test]
+async fn a_non_owner_posting_account_is_named_behind_auth_only() {
+    let toml = format!(
+        "{}\n[owner]\nuser_ids = [\"U000OWNERFIXTURE\"]\n",
+        vibe_talk::testing::config_toml()
+    );
+    let (state, discord, elevenlabs) = vibe_talk::testing::state_from_toml(&toml);
+    let harness = Harness {
+        router: router(state),
+        discord,
+        elevenlabs: Some(elevenlabs),
+    };
+    let (status, payload) = call(&harness, "GET", "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["posting"]["standing"], "other");
+    let rendered = payload.to_string();
+    assert!(!rendered.contains("vibe-talk-fake-bot"), "{rendered}");
+    assert!(!rendered.contains("3000000000000000001"), "{rendered}");
+    let (status, payload) = call(
+        &harness,
+        "GET",
+        "/api/v1/client-config",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        payload["posting_identity"]["username"],
+        "vibe-talk-fake-bot"
+    );
+    assert_eq!(
+        payload["posting_identity"]["account_id"],
+        "3000000000000000001"
+    );
+    assert_eq!(payload["posting_identity"]["standing"], "other");
+}
+
+/// A configured expected posting account is the expected standing, not `other`.
+#[tokio::test]
+async fn an_expected_posting_account_is_not_a_warning() {
+    let toml = format!(
+        "{}\n[owner]\nuser_ids = [\"U000OWNERFIXTURE\"]\nexpected_posting_account = \"3000000000000000001\"\n",
+        vibe_talk::testing::config_toml()
+    );
+    let (state, discord, elevenlabs) = vibe_talk::testing::state_from_toml(&toml);
+    let harness = Harness {
+        router: router(state),
+        discord,
+        elevenlabs: Some(elevenlabs),
+    };
+    let (status, payload) = call(
+        &harness,
+        "GET",
+        "/api/v1/client-config",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["posting_identity"]["standing"], "expected");
+}
+
+#[tokio::test]
+async fn a_posting_account_named_as_the_owner_is_the_owner() {
+    let toml = format!(
+        "{}\n[owner]\nuser_ids = [\"3000000000000000001\"]\n",
+        vibe_talk::testing::config_toml()
+    );
+    let (state, discord, elevenlabs) = vibe_talk::testing::state_from_toml(&toml);
+    let harness = Harness {
+        router: router(state),
+        discord,
+        elevenlabs: Some(elevenlabs),
+    };
+    let (status, payload) = call(&harness, "GET", "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["posting"]["standing"], "owner");
 }
 
 #[tokio::test]
@@ -3534,6 +3653,50 @@ async fn a_summariser_that_fails_answers_503_with_a_machine_code_and_a_reason() 
     let (status, payload) = call(&harness, "GET", &uri, Some(READ_TOKEN), None).await;
     assert_eq!(status, StatusCode::OK, "{payload}");
     assert_eq!(payload["state"], "generated", "{payload}");
+}
+
+/// `#2723` (e), broad: a gateway-shaped failure's raw words never reach the wire
+/// on a summary route either — the detail is the categorised reason, and the raw
+/// answer stays in the server's log.
+#[tokio::test]
+async fn a_gateway_shaped_summary_failure_answers_with_a_categorised_reason() {
+    let summarizer = Arc::new(vibe_talk::summarize::fake::FakeSummarizer::new());
+    let (state, discord, _store) = vibe_talk::testing::state_with_backend(
+        &vibe_talk::testing::config_toml(),
+        Arc::clone(&summarizer) as Arc<dyn vibe_talk::summarize::Summarizer>,
+    );
+    let harness = Harness {
+        router: router(state),
+        discord,
+        elevenlabs: None,
+    };
+    summaries_on(&harness).await;
+    let id = harness
+        .discord
+        .seed(
+            &ChannelId(WRITE_CHANNEL.to_owned()),
+            "codex-eng",
+            &"the mac runner went offline mid-deploy and nothing reported. ".repeat(12),
+        )
+        .0;
+    let uri = format!("/api/v1/channels/{WRITE_CHANNEL}/messages/{id}/summary");
+    summarizer.fail_next(
+        "HTTP 403: Forbidden: blocked by AI Gateway agentic identity enforcement \
+         (rule: fixture, calling product: vibe-talk) at https://gateway.invalid/secret-path",
+    );
+    let (status, payload) = call(&harness, "GET", &uri, Some(READ_TOKEN), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let rendered = payload.to_string();
+    assert!(
+        !rendered.contains("gateway.invalid") && !rendered.contains("agentic identity"),
+        "the raw gateway answer reached the wire: {rendered}"
+    );
+    assert!(
+        payload["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("requires an agent identity")),
+        "the detail is not the categorised reason: {payload}"
+    );
 }
 
 /// A deployment with no ElevenLabs credentials answers 503 `summarizer_not_configured`, by name.

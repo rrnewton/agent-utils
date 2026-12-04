@@ -161,6 +161,10 @@ impl Summarizer for ClaudeSessionSummarizer {
     fn summarizer_health(&self) -> Option<super::health::SummarizerHealthReport> {
         Some(self.health.report(std::time::Instant::now()))
     }
+
+    fn attach_health_listener(&self, listener: super::health::HealthListener) {
+        self.health.set_listener(listener);
+    }
     fn describe(&self) -> &'static str {
         "Claude session"
     }

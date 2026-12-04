@@ -979,6 +979,14 @@ impl ChatClient for FakeDiscord {
         self.lock().upstream_read_marks_enabled
     }
 
+    fn posting_identity(&self) -> Option<ChatIdentity> {
+        Some(ChatIdentity {
+            id: FAKE_BOT_USER_ID.to_owned(),
+            username: FAKE_BOT_USERNAME.to_owned(),
+            workspace: None,
+        })
+    }
+
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {
         // Through the real URL builder, so this fake cannot drift from the endpoint the live
         // client calls, and through the same limiter, so a queued 429 is spent here too.

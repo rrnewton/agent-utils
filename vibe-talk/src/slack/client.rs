@@ -257,6 +257,9 @@ pub struct HttpSlackClient {
     /// the proof that the transport passes `metadata` through both ways. Until then reads are not
     /// promised to return one. `#465 replication-c6-op-key-marker`.
     op_keys_returned: std::sync::atomic::AtomicBool,
+    /// The account this client posts as, as `identity` last reported it (`#2723`):
+    /// kept so a health or config read can name it without asking the provider again.
+    posting: Mutex<Option<crate::chat::ChatIdentity>>,
 }
 
 impl HttpSlackClient {
@@ -335,6 +338,7 @@ impl HttpSlackClient {
             writes_in_flight: std::sync::atomic::AtomicUsize::new(0),
             writes_done: tokio::sync::Notify::new(),
             op_keys_returned: std::sync::atomic::AtomicBool::new(false),
+            posting: Mutex::new(None),
         })
     }
 
@@ -1375,6 +1379,13 @@ impl ChatClient for HttpSlackClient {
         self.self_id()
     }
 
+    fn posting_identity(&self) -> Option<crate::chat::ChatIdentity> {
+        self.posting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn owner_author_id(&self) -> Option<String> {
         self.owner_user_id.clone()
     }
@@ -1755,7 +1766,7 @@ impl ChatClient for HttpSlackClient {
                     Some((name, _)) => name,
                     None => handle.to_owned(),
                 };
-                Ok::<_, ChatError>(ChatIdentity {
+                let identity = ChatIdentity {
                     id: id.to_owned(),
                     username,
                     // A blank team id is no workspace at all: one user id can then not be told
@@ -1766,7 +1777,12 @@ impl ChatClient for HttpSlackClient {
                         .map(str::trim)
                         .filter(|team| !team.is_empty())
                         .map(str::to_owned),
-                })
+                };
+                *self
+                    .posting
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(identity.clone());
+                Ok::<_, ChatError>(identity)
             })
             .await
             .map_err(|error| error.with_provider(&self.provider_name))

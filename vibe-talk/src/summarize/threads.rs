@@ -520,9 +520,12 @@ enum Lookup {
 }
 
 /// The thread names this server knows, and the queues of threads waiting for one.
-#[derive(Debug)]
 pub struct ThreadNames {
     state: Mutex<NamesState>,
+    /// Heard after every settled naming turn (`#2722`, liaison 1756): a naming
+    /// recovery changes the merged health standing without any backend outcome,
+    /// so this is how it reaches the push. The hub dedups.
+    listener: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync + 'static>>>,
     /// One naming at a time, across every channel: the summariser's limiter paces the model calls,
     /// and this and [`ThreadNames::interval`] pace the chat-provider reads that come before them,
     /// which nothing else would. It also makes the re-read of a filed name in
@@ -537,6 +540,15 @@ pub struct ThreadNames {
     /// settings route as the owner changes it ([`ThreadNames::note_settings`]), so the store is
     /// read for it once per process, not once per page.
     card_max_lines: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Debug for ThreadNames {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ThreadNames")
+            .field("interval", &self.interval)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -877,6 +889,7 @@ impl ThreadNames {
     pub fn with_interval(interval: Duration) -> Self {
         Self {
             state: Mutex::new(NamesState::default()),
+            listener: Mutex::new(None),
             turn: tokio::sync::Semaphore::new(1),
             interval,
             card_max_lines: std::sync::atomic::AtomicUsize::new(0),
@@ -926,6 +939,26 @@ impl ThreadNames {
             self.card_max_lines(deps).await
         } else {
             MIN_CARD_MAX_LINES
+        }
+    }
+
+    /// Hear every settled naming turn from now on (`#2722`): the listener is
+    /// called after the turn's outcome is filed, whatever it was.
+    pub fn set_listener(&self, listener: std::sync::Arc<dyn Fn() + Send + Sync + 'static>) {
+        *self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listener);
+    }
+
+    fn note_settled(&self) {
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(listener) = listener {
+            listener();
         }
     }
 
@@ -1495,8 +1528,19 @@ impl ThreadNames {
         }
     }
 
-    /// File what one naming turn came to.
+    /// File what one naming turn came to, then tell the listener (`#2722`).
     fn settle(
+        &self,
+        channel: &ChannelId,
+        thread: String,
+        waiting: Waiting,
+        outcome: Result<Option<ThreadRecord>, TurnFailure>,
+    ) {
+        self.settle_filed(channel, thread, waiting, outcome);
+        self.note_settled();
+    }
+
+    fn settle_filed(
         &self,
         channel: &ChannelId,
         thread: String,
@@ -2131,6 +2175,60 @@ async fn file_name(deps: &ThreadDeps, channel: &ChannelId, thread: &str, name: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settled_turn_tells_the_listener() {
+        // `#2722` (liaison 1756): a naming recovery rides on a settled turn,
+        // so the listener hears it even though no backend outcome happened.
+        // Driven through `settle` itself: removing its listener call goes red.
+        let names = ThreadNames::new();
+        let heard = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = std::sync::Arc::clone(&heard);
+        names.set_listener(std::sync::Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let (state, _discord) = crate::testing::state();
+        let snapshot = ThreadSummary {
+            class: None,
+            hue: None,
+            id: "t".to_owned(),
+            root: None,
+            title: String::new(),
+            reply_count: Some(1),
+            reply_count_exact: true,
+            updated_at: String::new(),
+            display_name: None,
+            summary: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+        };
+        let waiting = Waiting {
+            deps: ThreadDeps::from_state(&state),
+            activity: activity_of(&snapshot),
+            most_replies: snapshot.reply_count,
+            shown: snapshot.clone(),
+            snapshot,
+            prior: None,
+            queued_at: Instant::now(),
+            sequence: 0,
+        };
+        names.settle(
+            &ChannelId("c".to_owned()),
+            "t".to_owned(),
+            waiting,
+            Ok(None),
+        );
+        assert_eq!(heard.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn a_slug_is_two_to_four_lowercase_hyphenated_words_and_nothing_else() {

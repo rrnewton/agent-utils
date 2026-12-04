@@ -704,10 +704,20 @@ async fn a_store_that_fails_hides_nothing() {
     assert!(filter.is_noise(placeholder));
 }
 
+/// The stream text with summaries-health frames removed: every stream now
+/// carries the summaries standing at attach (`#2722`), and these helpers
+/// read message-shaped events.
+fn without_summaries(text: &str) -> String {
+    text.split("\n\n")
+        .filter(|frame| !frame.contains("event: summaries_health"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// Read SSE frames until `want` events have arrived, or fail by timing out.
 async fn read_events(body: &mut Body, want: usize) -> String {
     let mut text = String::new();
-    while text.matches("\n\n").count() < want {
+    while without_summaries(&text).matches("\n\n").count() < want {
         let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
             .await
             .unwrap_or_else(|_| panic!("the stream produced nothing in five seconds: {text:?}"))
@@ -717,7 +727,7 @@ async fn read_events(body: &mut Body, want: usize) -> String {
             text.push_str(&String::from_utf8_lossy(data));
         }
     }
-    text
+    without_summaries(&text)
 }
 
 async fn open_stream(harness: &Harness) -> Body {

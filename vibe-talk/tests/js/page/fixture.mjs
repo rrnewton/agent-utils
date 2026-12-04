@@ -2229,6 +2229,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         // Absent unless a test says the server cannot summarise at all.
         summaries_unavailable: page.summariesUnavailable,
         summarizer_warning: page.summarizerWarning,
+        // `#2723`: absent unless a test names the posting account, as a server
+        // whose provider has not reported one sends none.
+        posting_identity: page.postingIdentity,
         token_scope: page.tokenScope,
         // `#196 auto-read-noise`. Absent when a test sets it to `undefined`, as an older server
         // (or one whose store is failing) sends it.

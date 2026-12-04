@@ -3646,6 +3646,8 @@ function restoreSearchEntryPlace() {
 let labelsFilterRef = null;
 /** `#2279 vibe-talk-post-facto-labels`: the label picker's glue, mounted with the Labels drop-down. */
 let postFactoLabelsRef = null;
+/** `#2722 vibe-talk-summaries-health-live-push`: the client-config owner's banner half, set when it is created below. */
+let summariesHealthRef = null;
 const searchOpenControl = createSearchOpenControl({
   keepingFilterPlace,
   restoreEntryPlace: () => restoreSearchEntryPlace(),
@@ -8405,7 +8407,8 @@ const liveStream = createLiveStream({
   voiceCanSendText: () => voiceCall().canSendText(), relayMode,
   reportUnrelayed: (messages, reason) => voiceCall().reportUnrelayed(/** @type {any} */ (messages), /** @type {any} */ (reason)),
   refreshServerSettings: async () => { await refreshServerSettings(); }, onSettingsFrame: (frame) => onSettingsFrame(frame), onOlderEvent: (event) => timelineView.takeOlderEvent(event),
-  onLabelsEvent: (event) => postFactoLabelsRef?.onLabelsEvent(/** @type {any} */ (event)), hiddenNow: () => document.hidden,
+  onLabelsEvent: (event) => postFactoLabelsRef?.onLabelsEvent(/** @type {any} */ (event)),
+  onSummariesHealthEvent: (event) => summariesHealthRef?.(/** @type {any} */ (event)), hiddenNow: () => document.hidden,
   noteHiddenMessage: () => hiddenStream.noteMessage(),
   relayToAgent: (message, selfPosted, replayed, arrival) => voiceCall().relayToAgent(message, selfPosted, replayed, arrival),
   refreshAfterMutation: () => refreshAfterLiveMutation(), noteChannelReadFailure,
@@ -8773,6 +8776,7 @@ const watchFrameOwner = createWatchFrame({
   voiceCall: () => voiceCall(),
   relayMode: () => relayMode(),
   onSettingsFrame: (frame) => onSettingsFrame(frame),
+  onSummariesHealthEvent: (event) => summariesHealthRef?.(event),
   noteSelfAuthor: (id) => noteSelfAuthor(id),
   settleFromServer: (key) => settleFromServer(key),
 });
@@ -8911,7 +8915,7 @@ const voiceProvider = createVoiceProvider();
  * web/src/view/settings/clientconfig.ts (`createClientConfig`, `#624 voice-page-modularity`).
  * The page destructures its act under its old name.
  */
-const { apply: applyClientConfig } = createClientConfig({
+const { apply: applyClientConfig, applySummarizerWarning } = createClientConfig({
   el: (id) => el(id),
   setTitle: (title) => { document.title = title; },
   readAloud: () => readAloudOwner(),
@@ -8944,6 +8948,9 @@ const { apply: applyClientConfig } = createClientConfig({
   saveUiState: () => saveUiState(),
   keyHints,
 });
+summariesHealthRef = (event) => {
+  applySummarizerWarning(event && event.overall !== "ok" ? String(event.headline || "") : "");
+};
 
 
 

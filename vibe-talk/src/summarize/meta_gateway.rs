@@ -46,8 +46,8 @@ use tokio::time::Instant;
 
 use super::agent::{plain_uncut, PLAIN_TEXT_RULE};
 use super::messages_api::{
-    build_client, causes, describe_failure, error_code, marked_as_cut, read_bounded, retry_after,
-    stamp, unusable_file, BACKGROUND_MAX_WAIT, MAX_ATTEMPTS, MAX_PAUSE,
+    build_client, causes, describe_failure, error_code, marked_as_cut, read_bounded, reason_word,
+    retry_after, stamp, unusable_file, BACKGROUND_MAX_WAIT, MAX_ATTEMPTS, MAX_PAUSE,
 };
 use super::rate_limit::{Priority, RateLimiter};
 use super::threads::{parse_thread_answer, ThreadNaming, ThreadRequest, THREAD_RULE, THREAD_STYLE};
@@ -532,7 +532,7 @@ impl MetaGatewaySummarizer {
                 "the model answered with no text (finish_reason {}); if it spent its whole \
                  output budget reasoning, raise summaries.llm.max_tokens or lower \
                  summaries.llm.reasoning_effort",
-                choice.finish_reason.as_deref().unwrap_or("absent")
+                reason_word(choice.finish_reason.as_deref())
             )));
         }
         self.note(|s| s.answered += 1);
@@ -585,8 +585,8 @@ pub fn parse_discuss_step(body: &[u8]) -> Result<super::discuss::ModelStep, Summ
     let text = choice.message.content.unwrap_or_default();
     if text.trim().is_empty() {
         return Err(SummaryError::Shape(format!(
-            "the model answered with no text (finish_reason {})",
-            choice.finish_reason.as_deref().unwrap_or("absent")
+            "the model answered with no text (finish_reason {}; raise summaries.llm.max_tokens)",
+            reason_word(choice.finish_reason.as_deref())
         )));
     }
     Ok(super::discuss::ModelStep::Text(text))
@@ -760,6 +760,10 @@ enum StepAttempt {
 impl Summarizer for MetaGatewaySummarizer {
     fn summarizer_health(&self) -> Option<super::health::SummarizerHealthReport> {
         Some(self.health.report(std::time::Instant::now()))
+    }
+
+    fn attach_health_listener(&self, listener: super::health::HealthListener) {
+        self.health.set_listener(listener);
     }
 
     fn describe(&self) -> &'static str {

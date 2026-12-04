@@ -425,6 +425,10 @@ enabled = true
 # [owner]
 # name = "Ada Lovelace"        # one line, at most 80 characters; unset, "the user"
 # user_ids = ["U0OLDACCOUNT"]  # extra account ids that are yours; never an empty string
+# expected_posting_account = "U0BOTACCOUNT"  # a deployment that posts through a bot by design
+#                               # names that account here, and posting as it is then expected
+#                               # rather than warned about on the page (#2723). The account
+#                               # ID the provider reports, not its username.
 
 [elevenlabs]
 # Optional: the Discord half of this server works without them. Set BOTH to use the app's calls and

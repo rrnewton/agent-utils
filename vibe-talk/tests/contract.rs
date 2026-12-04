@@ -20,15 +20,16 @@ use vibe_talk::contract::{
     ClientSettings, CommittedPostResponse, ComposerDraft, ComposerDrafts,
     DeleteComposerDraftRequest, DraftScope, LabelCount, LabelGroupRequest, LabelGroupsResponse,
     LabelsResponse, LiveDeleteEvent, LiveDelivery, LiveLabelsEvent, LiveMessageEvent,
-    LiveOlderEvent, LiveResetEvent, MessageCacheHistory, MessageCacheRequest, MessageCacheStatus,
-    MessageLabelChangeResponse, MessageLabelRequest, MessageLabelsResponse, MessagesResponse,
-    NoiseRules, PendingPost, PendingPostResponse, PinChangeResponse, PinsResponse, ProposalSettled,
-    ProviderDescription, ReplayUnavailable, ReplyDismissals, SearchResponse, SearchScope,
-    ThreadLayoutEntry, ThreadLayoutFlags, ThreadLayoutResponse, ThreadPinChangeResponse,
-    ThreadPinsResponse, TimelineAround, TimelineResponse, TokenScope, TranscriptRole,
-    TranscriptThreadInfo, TranscriptsResponse, UpstreamClearAttemptView, UpstreamClearNowOutcome,
-    UpstreamClearNowResponse, UpstreamClearState, VibeTalkV1ClientFrame, VibeTalkV1ServerFrame,
-    VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
+    LiveOlderEvent, LiveResetEvent, LiveSummariesHealthEvent, MessageCacheHistory,
+    MessageCacheRequest, MessageCacheStatus, MessageLabelChangeResponse, MessageLabelRequest,
+    MessageLabelsResponse, MessagesResponse, NoiseRules, PendingPost, PendingPostResponse,
+    PinChangeResponse, PinsResponse, ProposalSettled, ProviderDescription, ReplayUnavailable,
+    ReplyDismissals, SearchResponse, SearchScope, ThreadLayoutEntry, ThreadLayoutFlags,
+    ThreadLayoutResponse, ThreadPinChangeResponse, ThreadPinsResponse, TimelineAround,
+    TimelineResponse, TokenScope, TranscriptRole, TranscriptThreadInfo, TranscriptsResponse,
+    UpstreamClearAttemptView, UpstreamClearNowOutcome, UpstreamClearNowResponse,
+    UpstreamClearState, VibeTalkV1ClientFrame, VibeTalkV1ServerFrame, VoicePostPrefix,
+    VoicePromptSettings, VoiceSend, VoiceSettings,
 };
 use vibe_talk::contract::{ChannelHistoryState, HistoryModeChoice, HistoryModeRequest};
 use vibe_talk::contract::{PromptDelivery, PromptTransport, SessionPrompt};
@@ -350,6 +351,11 @@ fn client_config(
         ],
         summaries_unavailable: (!full).then(|| "elevenlabs.api_key is not configured".into()),
         summarizer_warning: None,
+        posting_identity: full.then(|| vibe_talk::contract::PostingIdentity {
+            username: "fixture-bot".into(),
+            account_id: "U000FIXTURE".into(),
+            standing: "other".into(),
+        }),
         thread_names_supported: full,
         discuss_available: full,
         glossary_available: full,
@@ -934,6 +940,18 @@ fn samples() -> Value {
                 manual_labels: Vec::new(),
                 derived: false,
                 revision: 1_790_000_000_001,
+            }),
+        ],
+        // `#2722 vibe-talk-summaries-health-live-push`: a degraded standing with its
+        // headline, and a recovery with none.
+        "LiveSummariesHealthEvent": [
+            to(&LiveSummariesHealthEvent {
+                overall: "degraded".into(),
+                headline: Some("summaries degraded for message: primary failed: boom".into()),
+            }),
+            to(&LiveSummariesHealthEvent {
+                overall: "ok".into(),
+                headline: None,
             }),
         ],
         "MessageLabelsResponse": [

@@ -975,6 +975,26 @@ async fn main() -> anyhow::Result<()> {
         route_health: Arc::new(vibe_talk::route_health::RouteHealth::new()),
         read_aloud_counters: Arc::clone(&read_aloud_counters),
     };
+    // `#2722 vibe-talk-summaries-health-live-push`: the summariser's health changes
+    // go to every open page on the live streams as they happen, so the summaries
+    // banner appears and clears without a re-read or a sign-in. The one producer
+    // is the merged report diagnostics computes (thread naming and the observed
+    // block folded in), so a backend outcome can neither clear a banner another
+    // cause still holds nor push a standing diagnostics would not report.
+    {
+        let health_state = state.clone();
+        state
+            .summarizer
+            .attach_health_listener(Arc::new(move |_report| {
+                let _ = vibe_talk::diagnostics::summarizer_health(&health_state);
+            }));
+        // A naming recovery changes the merged standing with no backend
+        // outcome behind it, so naming turns get the same recompute.
+        let naming_state = state.clone();
+        state.thread_names.set_listener(Arc::new(move || {
+            let _ = vibe_talk::diagnostics::summarizer_health(&naming_state);
+        }));
+    }
     // `#208 persistent-cache`. A cache installed behind the sink keeps the store's summaries in
     // step with what it learns: a summary of an edited or deleted message, or of an erased
     // channel's, is deleted.

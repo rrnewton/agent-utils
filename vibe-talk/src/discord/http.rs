@@ -1134,6 +1134,8 @@ pub struct HttpDiscordClient {
     channel_registration: bool,
     upstream_read_marks: bool,
     owner_user_id: Option<String>,
+    /// The account this client posts as, as `identity` last reported it (`#2723`).
+    posting: std::sync::Mutex<Option<crate::chat::ChatIdentity>>,
     /// The most one post may carry; see [`DiscordConfig::post_limit`].
     post_limit: crate::chat::PostLimit,
     /// Whether posts go with their mention syntax defused; see [`DiscordConfig::defuses_mentions`].
@@ -1249,6 +1251,7 @@ impl HttpDiscordClient {
                 .map(str::to_owned),
             unserved: Unserved::default(),
             limiter: RateLimiter::new(),
+            posting: std::sync::Mutex::new(None),
         })
     }
 
@@ -1638,12 +1641,24 @@ impl ChatClient for HttpDiscordClient {
     }
 
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {
-        async {
+        let identity = async {
             let value = self.send(identity_request(&self.api_base)).await?;
             parse_identity(&value)
         }
         .await
-        .map_err(|error| error.with_provider(self.provider_name()))
+        .map_err(|error| error.with_provider(self.provider_name()))?;
+        *self
+            .posting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(identity.clone());
+        Ok(identity)
+    }
+
+    fn posting_identity(&self) -> Option<crate::chat::ChatIdentity> {
+        self.posting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn fetch_page(
@@ -2449,6 +2464,7 @@ mod tests {
             guild_id: None,
             unserved: Unserved::default(),
             limiter: RateLimiter::new(),
+            posting: std::sync::Mutex::new(None),
         };
         client
             .mark_read_upstream(&channel(), &MessageId("999".to_owned()))
@@ -2482,6 +2498,7 @@ mod tests {
             guild_id: None,
             unserved: Unserved::default(),
             limiter: RateLimiter::new(),
+            posting: std::sync::Mutex::new(None),
         }
     }
 
@@ -2726,6 +2743,7 @@ mod tests {
             guild_id: None,
             unserved: Unserved::default(),
             limiter: RateLimiter::new(),
+            posting: std::sync::Mutex::new(None),
         };
         let registered = client
             .register_channel("https://chat.example/space/thread", "release thread")
@@ -2798,6 +2816,7 @@ mod tests {
             guild_id: None,
             unserved: Unserved::default(),
             limiter: RateLimiter::new(),
+            posting: std::sync::Mutex::new(None),
         };
         assert!(matches!(
             client.register_channel("source", "label").await.expect_err("invalid policy").cause(),
@@ -2859,6 +2878,7 @@ mod tests {
             guild_id: None,
             unserved: Unserved::default(),
             limiter: RateLimiter::new(),
+            posting: std::sync::Mutex::new(None),
         };
         assert!(matches!(
             client.register_channel("source", "label").await.expect_err("invalid policy").cause(),
@@ -2924,6 +2944,7 @@ mod tests {
                 guild_id: None,
                 unserved: Unserved::default(),
                 limiter: RateLimiter::new(),
+                posting: std::sync::Mutex::new(None),
             };
             let error = client
                 .register_channel("source", "label")
@@ -2982,6 +3003,7 @@ mod tests {
             guild_id: None,
             unserved: Unserved::default(),
             limiter: RateLimiter::new(),
+            posting: std::sync::Mutex::new(None),
         };
         let error = client
             .register_channel("source", "label")
@@ -3066,6 +3088,7 @@ mod tests {
             guild_id: None,
             unserved: Unserved::default(),
             limiter: RateLimiter::new(),
+            posting: std::sync::Mutex::new(None),
         };
         client
             .post_message(&ChannelId("managed-123".to_owned()), "hello", None)

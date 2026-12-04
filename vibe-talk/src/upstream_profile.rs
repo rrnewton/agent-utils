@@ -1504,6 +1504,10 @@ impl ChatClient for ProfiledClient {
         self.inner.self_author_id()
     }
 
+    fn posting_identity(&self) -> Option<crate::chat::ChatIdentity> {
+        self.inner.posting_identity()
+    }
+
     fn owner_author_id(&self) -> Option<String> {
         self.inner.owner_author_id()
     }
