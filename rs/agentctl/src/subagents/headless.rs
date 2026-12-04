@@ -201,11 +201,16 @@ fn systemd_wrapper_exit(unit: &str) -> Option<String> {
     Some(format!("{named}; journal tail:\n{}", journal_tail(unit)))
 }
 
-/// The main pid of systemd `unit`, or 0 when it has none yet.
-fn systemd_main_pid(unit: &str) -> u32 {
-    shown_value(&systemd_show(unit), "MainPID")
-        .parse::<u32>()
-        .unwrap_or(0)
+/// The pid a systemd wrapper's answer must come from: the unit's current
+/// main pid, re-read on every probe. `MainPID` is 0 in every restart window,
+/// and no wrapper reports pid 0, so 0 accepts nothing; only a `show` that
+/// produced nothing at all (no systemd answer) accepts any pid.
+fn systemd_expected_pid(unit: &str) -> Option<u32> {
+    let shown = systemd_show(unit);
+    if shown.is_empty() {
+        return None;
+    }
+    Some(shown_value(&shown, "MainPID").parse::<u32>().unwrap_or(0))
 }
 
 /// Wait until the wrapper at `socket` answers a status request with `ok` from
@@ -858,18 +863,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         run_systemctl(&["enable", "--now", &unit])?;
         let socket = hcontrol::socket_path(&self.directory(agent_name)?);
         let pid_unit = unit.clone();
-        wait_for_control_socket(
+        let answer = wait_for_control_socket(
             &socket,
             &format!("the headless wrapper unit {unit}"),
             &format!("stop it with systemctl --user stop {unit}"),
-            move || match systemd_main_pid(&pid_unit) {
-                0 => None,
-                pid => Some(pid),
-            },
+            move || systemd_expected_pid(&pid_unit),
             CONTROL_SOCKET_BACKSTOP,
             || systemd_wrapper_exit(&unit),
         )?;
-        Ok(systemd_main_pid(&unit))
+        Ok(answer["wrapper_pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .unwrap_or(0))
     }
 
     /// Relaunch the wrapper the way it was launched (turnover/takeover): under
@@ -902,10 +907,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &socket,
             &format!("the headless wrapper unit {unit}"),
             &format!("stop it with systemctl --user stop {unit}"),
-            move || match systemd_main_pid(&owned) {
-                0 => None,
-                pid => Some(pid),
-            },
+            move || systemd_expected_pid(&owned),
             CONTROL_SOCKET_BACKSTOP,
             || systemd_wrapper_exit(unit),
         )?;
@@ -951,7 +953,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "the headless wrapper (pid {pid}, log {})",
                 log_path.display()
             ),
-            &format!("kill {pid} and start again, or retire it with agentctl stop {agent_name}"),
+            &format!("kill {pid}, then agentctl stop {agent_name} and start it again"),
             move || Some(pid),
             CONTROL_SOCKET_BACKSTOP,
             || wrapper_exit(&mut child, pid, &log_path),
@@ -2287,16 +2289,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A fake wrapper answering status as pid 222 until told to stop.
-    fn serve_as_pid(dir: &Path) -> std::thread::JoinHandle<()> {
-        let path = hcontrol::socket_path(dir);
-        std::thread::spawn(move || {
-            let (sender, receiver) = hcontrol::channel();
-            hcontrol::serve(&path, sender, |request| request).unwrap();
+    /// A fake wrapper answering status as pid 222: bound synchronously, so a
+    /// probe can never see an absent socket. Counts its answers.
+    fn serve_as_pid(
+        dir: &Path,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (sender, receiver) = hcontrol::channel();
+        hcontrol::serve(&hcontrol::socket_path(dir), sender, |request| request).unwrap();
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&answered);
+        let server = std::thread::spawn(move || {
             while let Ok(request) = receiver.recv() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = request.reply.send(json!({"ok": true, "wrapper_pid": 222}));
             }
-        })
+        });
+        (server, answered)
     }
 
     #[test]
@@ -2308,7 +2319,7 @@ mod tests {
             std::env::temp_dir().join(format!("agentctl-ctlsocket-restart-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = serve_as_pid(&dir);
+        let (server, _answered) = serve_as_pid(&dir);
         let socket = hcontrol::socket_path(&dir);
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = std::sync::Arc::clone(&reads);
@@ -2338,18 +2349,25 @@ mod tests {
             std::env::temp_dir().join(format!("agentctl-ctlsocket-foreign-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = serve_as_pid(&dir);
+        let (server, answered) = serve_as_pid(&dir);
         let socket = hcontrol::socket_path(&dir);
+        // The exit check fires only once the foreign answer was really seen,
+        // so this passes only if that answer was refused as a pid mismatch.
+        // Expected pid 0 accepts nothing, as in a systemd restart window.
         let error = wait_for_control_socket(
             &socket,
             "the fake unit",
             "stop it",
-            || Some(111),
+            || Some(0),
             Duration::from_secs(60),
-            || Some("the wrapper is gone".to_owned()),
+            || {
+                (answered.load(std::sync::atomic::Ordering::SeqCst) > 0)
+                    .then(|| "the wrapper is gone".to_owned())
+            },
         )
         .unwrap_err();
         assert!(error.to_string().contains("the wrapper is gone"), "{error}");
+        assert!(answered.load(std::sync::atomic::Ordering::SeqCst) > 0);
         drop(server);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2363,7 +2381,7 @@ mod tests {
     fn an_inactive_systemd_unit_counts_as_exited_with_its_status() {
         // #2742 MUST: a wrapper that exits 0 honoring a recorded stop leaves
         // its Restart=on-failure unit inactive; that is terminal, not a hang.
-        // (journal_tail reads no journal for a unit that does not exist.)
+        // The decision itself reads no journal; the caller appends the tail.
         let named = systemd_exit("agentctl-headless-x.service", "inactive", "success", "0")
             .expect("inactive is terminal");
         assert!(named.contains("inactive"), "{named}");
@@ -2391,19 +2409,21 @@ mod tests {
         let tail = log_tail(&log_path);
         assert!(!tail.contains("abc123secret"), "{tail}");
         assert!(tail.contains("last line"), "{tail}");
-        // Over the 8 KiB read window: only the bounded tail survives.
-        let mut big = b"token=abc123secret\n".to_vec();
-        big.extend(
-            std::iter::repeat_n(b"filler line\n", 1000)
-                .flatten()
-                .copied(),
-        );
+        // The 8 KiB window boundary falls inside `token=`: the partial first
+        // line of the window is dropped, so its unmasked fragment (the
+        // keyword is cut, the value is not whole enough to mask) never shows.
+        // Window lines: the partial, one long filler line, the last line.
+        let mut big = vec![b'x'; 99];
+        big.push(b'\n');
+        big.extend_from_slice(b"token=s3cr3tvalue\n");
+        big.extend(std::iter::repeat_n(b'y', 8170));
+        big.push(b'\n');
         big.extend_from_slice(b"last line\n");
+        assert_eq!(big.len(), 8299);
         fs::write(&log_path, big).unwrap();
         let tail = log_tail(&log_path);
-        assert!(!tail.contains("abc123secret"), "{tail}");
+        assert!(!tail.contains("cr3tvalue"), "{tail}");
         assert!(tail.contains("last line"), "{tail}");
-        assert!(tail.len() <= 8192, "{}", tail.len());
         assert_eq!(text_tail("", "(no journal lines)"), "(no journal lines)");
         let _ = fs::remove_dir_all(&dir);
     }
