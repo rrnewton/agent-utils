@@ -7356,7 +7356,6 @@ mod nested_scan_tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
-    #[test]
     fn running_as_root() -> bool {
         std::fs::read_to_string("/proc/self/loginuid")
             .map(|text| text.trim() == "0")
