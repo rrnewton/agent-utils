@@ -19971,15 +19971,26 @@ def _undeclared_nested_linked_worktree(
         # A directory that cannot be listed is filed exactly like
         # one whose lstat fails (#2757), INCLUDING the slot root
         # itself: its lstat may have succeeded a moment earlier (the
-        # daemon died in between, or the root lists for nobody). Only
-        # a root whose lstat already failed is not filed twice. A
-        # directory that vanished outright needs no filing (the
-        # post-fence process-use census judges what is actually
-        # there); a live FUSE answering ENOENT for a directory that
-        # still exists is filed, not skipped.
-        if directory.absolute() == target_slot.absolute() and root_unstatable:
-            return
-        if exc.errno == errno.ENOENT and not os.path.lexists(directory):
+        # daemon died in between, or the root lists for nobody); the
+        # walk loop skips listing a root whose lstat already failed,
+        # so this helper never files it twice. A directory that
+        # vanished outright needs no filing (the post-fence
+        # process-use census judges what is actually there); a live
+        # FUSE answering ENOENT for a directory that still exists is
+        # filed, not skipped.
+        if exc.errno == errno.ENOENT:
+            # Vanished outright needs no filing (the post-fence
+            # process-use census judges what is actually there), but
+            # that must be PROVEN: a live FUSE can answer ENOENT for
+            # a directory that still exists.
+            try:
+                os.lstat(directory)
+            except OSError as stat_exc:
+                if stat_exc.errno == errno.ENOENT:
+                    return
+                note_unstatable(directory, stat_exc)
+                return
+            note_unstatable(directory, exc)
             return
         note_unstatable(directory, exc)
 
@@ -20022,10 +20033,23 @@ def _undeclared_nested_linked_worktree(
                 # proven disposable: file it and descend no further.
                 note_unstatable(base, exc)
                 continue
+        entries: list[os.DirEntry[str]] | None = None
         try:
-            entries = list(os.scandir(base))
+            with os.scandir(base) as iterator:
+                entries = list(iterator)
         except OSError as exc:
-            file_listing_failure(base, exc)
+            if exc.errno == errno.ENOENT:
+                # A directory removed mid-scan: rescan it once, and
+                # refuse if it is still inconsistent (#2757, liaison
+                # 1695). It is never silently dropped.
+                try:
+                    with os.scandir(base) as iterator:
+                        entries = list(iterator)
+                except OSError as retry_exc:
+                    note_unstatable(base, retry_exc)
+            else:
+                file_listing_failure(base, exc)
+        if entries is None:
             continue
         for entry in sorted(entries, key=lambda item: item.name):
             if entry.name == ".git":
@@ -20034,8 +20058,9 @@ def _undeclared_nested_linked_worktree(
             try:
                 is_directory = entry.is_dir(follow_symlinks=False)
             except OSError as exc:
-                # An entry whose type cannot be read is filed, never
-                # silently treated as a non-directory (#2757).
+                # An entry whose type cannot be read — including one
+                # removed mid-scan — is filed, never silently treated
+                # as a non-directory (#2757, liaison 1695).
                 note_unstatable(child, exc)
                 continue
             if not is_directory:
@@ -20044,8 +20069,8 @@ def _undeclared_nested_linked_worktree(
                 try:
                     child_device = device_stat(child).st_dev
                 except OSError as exc:
-                    if exc.errno == errno.ENOENT:
-                        continue
+                    # Even a vanished child refuses: it may have
+                    # been a worktree a moment ago (#2757, 1695).
                     note_unstatable(child, exc)
                     continue
                 if child_device != parent_device:

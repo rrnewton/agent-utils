@@ -1189,9 +1189,10 @@ Before deleting anything, a removal scans the slot for an undeclared nested link
 (a `.git` file whose gitdir lives under a `worktrees` directory). The scan never descends
 across a mount boundary: the slot's own Eden checkouts are pruned (only their root `.git`
 file is probed), a declared Git checkout on its own mount is walked as usual, and any other
-mount point inside the slot — or a directory whose lstat or listing fails — refuses the
-removal by name with the declare-or-move remedy, deleting nothing. A directory failing
-with a dead-FUSE errno (ENOTCONN, EIO) refuses with the dead-mount remedy instead. The
+mount point inside the slot refuses the removal by name with the declare-or-move remedy,
+deleting nothing; a directory whose lstat or listing fails refuses with a restore-access
+remedy, and one failing with a dead-FUSE errno (ENOTCONN, EIO) with the dead-mount remedy
+instead. The
 scan is bounded by a CPU hang backstop of 600 CPU-seconds (about 49x the scan measured over
 a 255,100-directory tree); raise it for one invocation with `--scan-seconds SECONDS` on
 `remove`, `remove-validate-batch` or `retire-pending`, for example
