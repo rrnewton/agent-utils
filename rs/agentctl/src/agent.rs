@@ -5016,8 +5016,7 @@ pub(crate) enum PendingReason {
 /// The wording a lock wait uses when another operation holds the lock (written
 /// by the sender that reports it, classified by [`classify_pending`]): shared,
 /// never copied, so the two cannot drift apart (#2683 delta review 3).
-pub(crate) const LOCKED_BY_ANOTHER_OPERATION: &str =
-    "stayed locked by another operation until the";
+pub(crate) const LOCKED_BY_ANOTHER_OPERATION: &str = "stayed locked by another operation until the";
 /// The wording a drain uses when it yields its agent's lock to a priority
 /// waiter (written by the drain, classified by [`classify_pending`]).
 pub(crate) const YIELDING_TO_A_PRIORITY_WAITER: &str =
@@ -12291,9 +12290,7 @@ mod tests {
         // lock waits (including a drain yielding to a priority waiter) and
         // everything else must not fire Escape.
         assert_eq!(
-            classify_pending(&format!(
-                "pane w1:p1 {NOT_READY} 10s; last status=working"
-            )),
+            classify_pending(&format!("pane w1:p1 {NOT_READY} 10s; last status=working")),
             PendingReason::NotReady
         );
         assert_eq!(

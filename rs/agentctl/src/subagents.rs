@@ -15808,9 +15808,10 @@ its drain would also type, so it was not queued",
         &self,
         agent_name: &str,
         bound: Duration,
+        deadline: Instant,
         urgent: Option<(&str, &Path)>,
     ) -> Result<Value> {
-        self.interrupt_with_bound(agent_name, false, None, Some(bound), urgent)
+        self.interrupt_with_bound(agent_name, false, None, Some(bound), Some(deadline), urgent)
     }
 
     /// Flush a draft agentctl itself typed that is still sitting unsent in
@@ -16270,7 +16271,7 @@ its drain would also type, so it was not queued",
         require_held: bool,
         watched: Option<u64>,
     ) -> Result<Value> {
-        self.interrupt_with_bound(agent_name, require_held, watched, None, None)
+        self.interrupt_with_bound(agent_name, require_held, watched, None, None, None)
     }
 
     /// [`Self::interrupt_with`], with the lifecycle-lock wait bounded by `bound`
@@ -16285,6 +16286,7 @@ its drain would also type, so it was not queued",
         require_held: bool,
         watched: Option<u64>,
         bound: Option<Duration>,
+        deadline: Option<Instant>,
         urgent: Option<(&str, &Path)>,
     ) -> Result<Value> {
         let system = agent::SystemRuntime::default();
@@ -16401,9 +16403,24 @@ its drain would also type, so it was not queued",
         };
         let runtime = agent::SystemRuntime::default();
         let guarded = client.guarded(&runtime)?;
-        // Both settle waits honour the caller's remaining time when bounded
-        // (an urgent send's deadline), never the full settle (#2683 SHOULD 5).
-        let settle = bound.map_or(INTERRUPT_SETTLE, |bound| bound.min(INTERRUPT_SETTLE));
+        // Both settle waits honour the caller's deadline, recomputed now
+        // that the lock is held (#2683 delta review 4): a long lock wait
+        // leaves only what is actually left, and with no typing budget left
+        // no key is pressed at all.
+        let settle = deadline.map_or(INTERRUPT_SETTLE, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(INTERRUPT_SETTLE)
+        });
+        if deadline.is_some_and(|deadline| {
+            deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(2)
+        }) {
+            return Ok(json!({
+                "interrupted": false,
+                "submitted": false,
+                "detail": "not enough time left in the send deadline to interrupt and still type; nothing was pressed",
+            }));
+        }
         guarded.send_keys(&pane, "Escape")?;
         // The turn has stopped once its running row is gone, or once its queue has emptied (a
         // harness that submits queued input itself starts the next turn at once).
@@ -16627,8 +16644,8 @@ its drain would also type, so it was not queued",
                     "detail": format!("{detail}; the prompt was delivered"),
                 },
             }))),
-            Some(agent::QueueMessageState::Failed) => Some(Err(
-                AgentError::PossiblySubmitted(agent::UndeliveredMessage {
+            Some(agent::QueueMessageState::Failed) => Some(Err(AgentError::PossiblySubmitted(
+                agent::UndeliveredMessage {
                     message: format!(
                         "urgent interrupted={interrupted}: {detail}; the prompt is \
                          quarantined in failed/ as possibly delivered — do NOT \
@@ -16636,10 +16653,10 @@ its drain would also type, so it was not queued",
                     ),
                     message_id: identifier.to_owned(),
                     artifact: queue.join("failed").join(format!("{identifier}.json")),
-                }),
-            )),
-            Some(agent::QueueMessageState::Inflight) => Some(Err(
-                AgentError::PossiblySubmitted(agent::UndeliveredMessage {
+                },
+            ))),
+            Some(agent::QueueMessageState::Inflight) => Some(Err(AgentError::PossiblySubmitted(
+                agent::UndeliveredMessage {
                     message: format!(
                         "urgent interrupted={interrupted}: {detail}; the prompt is \
                          still crossing the injection barrier in inflight/ and may \
@@ -16648,8 +16665,8 @@ its drain would also type, so it was not queued",
                     ),
                     message_id: identifier.to_owned(),
                     artifact: queue.join("inflight").join(format!("{identifier}.json")),
-                }),
-            )),
+                },
+            ))),
             Some(agent::QueueMessageState::Cancelled) => {
                 let reason = agent::read_private_json(
                     &queue
@@ -16671,16 +16688,25 @@ its drain would also type, so it was not queued",
                     )
                 })
                 .unwrap_or_else(|| "cancelled".to_owned());
-                Some(Err(AgentError::delivery(format!(
+                Some(Err(AgentError::Delivery(format!(
                     "urgent interrupted={interrupted}: {detail}; message {identifier} \
                      was set aside untyped ({reason}); it is retained under \
                      {}/cancelled",
                     queue.display()
                 ))))
             }
-            None => Some(Err(AgentError::delivery(format!(
-                "message {identifier} disappeared without a durable terminal artifact"
-            )))),
+            None => Some(Err(AgentError::PossiblySubmitted(
+                agent::UndeliveredMessage {
+                    message: format!(
+                        "urgent interrupted={interrupted}: {detail}; message \
+                         {identifier} disappeared without a durable terminal \
+                         artifact, so it may have been delivered — do NOT \
+                         resend it (a resend dedupes on its request id)"
+                    ),
+                    message_id: identifier.to_owned(),
+                    artifact: queue.to_path_buf(),
+                },
+            ))),
         }
     }
 
@@ -16727,15 +16753,23 @@ its drain would also type, so it was not queued",
         .map(|inbox| inbox.join(format!("{identifier}.json")))
         .find(|path| std::fs::symlink_metadata(path).is_ok())
         .unwrap_or_else(|| queue.join("inbox").join(format!("{identifier}.json")));
-        let still_pending = |interrupted: bool, detail: String| {
-            AgentError::Pending(agent::UndeliveredMessage {
+        // The one choke point for every "still pending" exit (#2683 delta
+        // review 4): the judge runs first, so no exit can call a prompt that
+        // left the inbox "safe to send again" — whichever wait timed out,
+        // whichever check refused, the state decides.
+        let still_pending = |interrupted: bool, detail: String| -> Result<Value> {
+            if let Some(judged) = self.judge_urgent_exit(&queue, &identifier, interrupted, &detail)
+            {
+                return judged;
+            }
+            Err(AgentError::Pending(agent::UndeliveredMessage {
                 message: format!(
                     "urgent interrupted={interrupted}: {detail}; the prompt stays \
                      pending, safe to send again"
                 ),
                 message_id: identifier.clone(),
                 artifact: artifact.clone(),
-            })
+            }))
         };
         // Why the prompt is pending decides whether an interrupt may help at
         // all, from structured state, never from the caller's guess: the
@@ -16748,76 +16782,76 @@ its drain would also type, so it was not queued",
         let document = match agent::read_private_json(&artifact) {
             Ok(document) => document,
             Err(error) => {
-                return Err(still_pending(
+                return still_pending(
                     false,
                     format!(
                         "the urgent prompt's queue document could not be read \
                          ({error}); not interrupting on unproven state"
                     ),
-                ));
+                );
             }
         };
         if document.contains_key("stranded_at") {
-            return Err(still_pending(
+            return still_pending(
                 false,
                 format!("not interrupting a pane with a stranded paste: {reason}"),
-            ));
+            );
         }
         if document
             .get("delivery_error")
             .and_then(serde_json::Value::as_str)
             .is_some_and(crate::submission::is_input_stalled)
         {
-            return Err(still_pending(
+            return still_pending(
                 false,
                 format!("not interrupting a pane whose input is stalled: {reason}"),
-            ));
+            );
         }
         // No time left to interrupt AND type within the caller's deadline:
         // pressing Escape would kill the turn and type nothing.
         let remaining = total.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return Err(still_pending(
+            return still_pending(
                 false,
                 format!(
                     "no time left in the send deadline to interrupt and type; \
                      nothing was pressed; the prompt was not typed ({reason})"
                 ),
-            ));
+            );
         }
         match agent::classify_pending(reason) {
             agent::PendingReason::NotReady => {}
             agent::PendingReason::LockWait => {
-                return Err(still_pending(
+                return still_pending(
                     false,
                     format!(
                         "not interrupting for a lock wait, which a key cannot \
                          help: {reason}"
                     ),
-                ));
+                );
             }
             agent::PendingReason::Other => {
-                return Err(still_pending(
+                return still_pending(
                     false,
                     format!(
                         "not interrupting: the pending reason is not a busy \
                          pane: {reason}"
                     ),
-                ));
+                );
             }
         }
         // The interrupt also needs a minimum typing budget after it: with
         // only enough time to press Escape, the turn would die and nothing
         // would be typed.
         if remaining <= Duration::from_secs(2) {
-            return Err(still_pending(
+            return still_pending(
                 false,
                 format!(
                     "not enough time left in the send deadline to interrupt \
                      and still type; nothing was pressed; the prompt was not \
                      typed ({reason})"
                 ),
-            ));
+            );
         }
         // A running turn must be visible before Escape is even considered;
         // the interrupt re-reads the screen under its own lock and refuses
@@ -16826,32 +16860,34 @@ its drain would also type, so it was not queued",
         let screen = self.turn_screen(&record)?;
         if let Some(adapter) = crate::harness_tui::harness_tui(Some(&record.harness)) {
             if adapter.classify(&screen).state == crate::harness_tui::State::BlockingQuestion {
-                return Err(still_pending(
-                    false,
-                    format!("not interrupting a blocked pane: {reason}"),
-                ));
+                return still_pending(false, format!("not interrupting a blocked pane: {reason}"));
             }
         }
         if !crate::turn_state::read_screen(&screen).running {
-            return Err(still_pending(
+            return still_pending(
                 false,
                 format!(
                     "no running turn is visible, so nothing was pressed; \
                      the prompt was not typed ({reason})"
                 ),
-            ));
+            );
         }
         let bound = remaining.min(Duration::from_secs(30));
-        let report = match self.interrupt_turn(agent_name, bound, Some((&identifier, &queue))) {
+        let report = match self.interrupt_turn(
+            agent_name,
+            bound,
+            started + total,
+            Some((&identifier, &queue)),
+        ) {
             Ok(report) => report,
             Err(error) => {
-                return Err(still_pending(
+                return still_pending(
                     false,
                     format!(
                         "the urgent prompt was not typed ({reason}); interrupting \
                          the turn failed, so it stays pending: {error}"
                     ),
-                ));
+                );
             }
         };
         let interrupted = report["interrupted"] == json!(true);
@@ -16862,27 +16898,25 @@ its drain would also type, so it was not queued",
         if !interrupted {
             // The prompt may have left the inbox while the interrupt waited
             // (a watcher delivered it in the gap): the one judge decides.
-            if let Some(judged) =
-                self.judge_urgent_exit(&queue, &identifier, false, &detail)
-            {
+            if let Some(judged) = self.judge_urgent_exit(&queue, &identifier, false, &detail) {
                 return judged;
             }
-            return Err(still_pending(
+            return still_pending(
                 false,
                 format!("the prompt was not typed ({reason}); {detail}"),
-            ));
+            );
         }
         // The deadline is recomputed now, after the interrupt spent its share:
         // the retry gets only what is left of the caller's own deadline.
         let remaining = total.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return Err(still_pending(
+            return still_pending(
                 true,
                 format!(
                     "{detail}; no time left in the send deadline to type the \
                      prompt, so it stays pending"
                 ),
-            ));
+            );
         }
         let retry = DrainOptions {
             ready_timeout: remaining,
@@ -16898,8 +16932,9 @@ its drain would also type, so it was not queued",
         // reported "safe to send again", or a resend types it twice.
         let state = agent::message_state(&queue, &identifier).ok().flatten();
         match retried {
-            Ok(result) if result.outcome == agent::QueueOutcome::Delivered
-                || state == Some(agent::QueueMessageState::Processed) =>
+            Ok(result)
+                if result.outcome == agent::QueueOutcome::Delivered
+                    || state == Some(agent::QueueMessageState::Processed) =>
             {
                 let mut value = json!(result);
                 value["urgent"] = json!({
@@ -16909,12 +16944,10 @@ its drain would also type, so it was not queued",
                 Ok(value)
             }
             Ok(result) => {
-                if let Some(judged) =
-                    self.judge_urgent_exit(&queue, &identifier, true, &detail)
-                {
+                if let Some(judged) = self.judge_urgent_exit(&queue, &identifier, true, &detail) {
                     return judged;
                 }
-                Err(still_pending(
+                still_pending(
                     true,
                     format!(
                         "{detail}; the urgent prompt still was not delivered: {}",
@@ -16923,24 +16956,20 @@ its drain would also type, so it was not queued",
                             .as_deref()
                             .unwrap_or("the pane did not take it")
                     ),
-                ))
+                )
             }
-            Err(AgentError::PossiblySubmitted(error)) => {
-                Err(AgentError::PossiblySubmitted(error))
-            }
+            Err(AgentError::PossiblySubmitted(error)) => Err(AgentError::PossiblySubmitted(error)),
             Err(AgentError::Pending(next)) => {
-                if let Some(judged) =
-                    self.judge_urgent_exit(&queue, &identifier, true, &detail)
-                {
+                if let Some(judged) = self.judge_urgent_exit(&queue, &identifier, true, &detail) {
                     return judged;
                 }
-                Err(still_pending(
+                still_pending(
                     true,
                     format!(
                         "{detail}; the urgent prompt still was not delivered: {}",
                         next.message
                     ),
-                ))
+                )
             }
             Err(error) => Err(error),
         }

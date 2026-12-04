@@ -373,9 +373,7 @@ impl MuseEditor {
                     let _ = std::fs::OpenOptions::new()
                         .append(true)
                         .open(&journal)
-                        .and_then(|mut file| {
-                            std::io::Write::write_all(&mut file, line.as_bytes())
-                        });
+                        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
                 }
             } else if self.accept_on_clear {
                 if let Some(prompt) = self.staged.take() {

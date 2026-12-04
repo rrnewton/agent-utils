@@ -444,10 +444,7 @@ fn an_urgent_retry_that_types_but_cannot_confirm_is_possibly_submitted() {
     );
     *fixture.client.screen_after_escape.lock().unwrap() =
         Some("• done\n\n» Ask Codex to do anything\n".to_owned());
-    fixture
-        .client
-        .fail_first_wait
-        .store(true, Ordering::SeqCst);
+    fixture.client.fail_first_wait.store(true, Ordering::SeqCst);
     fixture.client.keys_sent.lock().unwrap().clear();
     let error = manager
         .send_urgent(
@@ -463,10 +460,7 @@ fn an_urgent_retry_that_types_but_cannot_confirm_is_possibly_submitted() {
             Duration::ZERO,
         )
         .unwrap_err();
-    assert!(
-        matches!(error, AgentError::PossiblySubmitted(_)),
-        "{error}"
-    );
+    assert!(matches!(error, AgentError::PossiblySubmitted(_)), "{error}");
     assert!(error.to_string().contains("do NOT resend"), "{error}");
     let queue = manager.queue("worker").unwrap();
     assert_eq!(
@@ -669,10 +663,7 @@ fn an_urgent_prompt_a_watcher_quarantined_in_the_gap_is_possibly_submitted() {
             Duration::ZERO,
         )
         .unwrap_err();
-    assert!(
-        matches!(error, AgentError::PossiblySubmitted(_)),
-        "{error}"
-    );
+    assert!(matches!(error, AgentError::PossiblySubmitted(_)), "{error}");
     assert!(error.to_string().contains("do NOT resend"), "{error}");
     assert!(
         !fixture
@@ -684,6 +675,319 @@ fn an_urgent_prompt_a_watcher_quarantined_in_the_gap_is_possibly_submitted() {
             .any(|(_, key)| key == "Escape"),
         "Escape was pressed for a quarantined prompt"
     );
+}
+
+#[test]
+fn the_urgent_exit_judge_maps_every_queue_state() {
+    // #2683 delta review 4: the one judge, arm by arm. Only inbox-pending
+    // may be called pending; everything else is terminal truth.
+    let fixture = Fixture::new();
+    let manager = start(&fixture, "codex");
+    let queue = manager.queue("worker").unwrap();
+    let file = |lane: &str| queue.join(lane).join("judge-p.json");
+    agent::enqueue(&queue, "judge me", Some("judge-p")).unwrap();
+    assert!(manager
+        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .is_none());
+    fs::create_dir_all(queue.join("processed")).unwrap();
+    fs::rename(file("inbox"), file("processed")).unwrap();
+    let delivered = manager
+        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered["outcome"], "delivered", "{delivered}");
+    fs::create_dir_all(queue.join("failed")).unwrap();
+    fs::rename(file("processed"), file("failed")).unwrap();
+    let failed = manager
+        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(failed, AgentError::PossiblySubmitted(_)),
+        "{failed}"
+    );
+    assert!(
+        failed
+            .undelivered()
+            .unwrap()
+            .artifact
+            .ends_with("failed/judge-p.json"),
+        "{failed}"
+    );
+    fs::create_dir_all(queue.join("inflight")).unwrap();
+    fs::rename(file("failed"), file("inflight")).unwrap();
+    let inflight = manager
+        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(inflight, AgentError::PossiblySubmitted(_)),
+        "{inflight}"
+    );
+    assert!(
+        inflight
+            .undelivered()
+            .unwrap()
+            .artifact
+            .ends_with("inflight/judge-p.json"),
+        "{inflight}"
+    );
+    fs::create_dir_all(queue.join("cancelled")).unwrap();
+    fs::rename(file("inflight"), file("cancelled")).unwrap();
+    agent::atomic_json(
+        &file("cancelled"),
+        &json!({"cancel_reason": "expired", "cancel_detail": "ttl passed"}),
+    )
+    .unwrap();
+    let cancelled = manager
+        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .unwrap()
+        .unwrap_err();
+    assert!(cancelled.to_string().contains("set aside"), "{cancelled}");
+    fs::remove_file(file("cancelled")).unwrap();
+    let gone = manager
+        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(gone, AgentError::PossiblySubmitted(_)),
+        "a disappeared prompt is never safe to resend: {gone}"
+    );
+}
+
+#[test]
+fn an_urgent_prompt_delivered_before_the_interrupt_is_judged_at_entry() {
+    // #2683 delta review 4: the mover lands after the first probe (the
+    // inbox file carries its failed attempt) and the pane then refuses
+    // reads: only the entry judge, running before any screen read, can
+    // still return delivered. Deleting it makes this an error.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-entry-judge-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    let queue = manager.queue("worker").unwrap();
+    fixture.client.keys_sent.lock().unwrap().clear();
+    std::thread::scope(|scope| {
+        let inbox = queue.join("inbox/urgent-entry.json");
+        let processed = queue.join("processed/urgent-entry.json");
+        let client = &fixture.client;
+        scope.spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                if fs::read_to_string(&inbox).is_ok_and(|text| text.contains("delivery_error")) {
+                    let _ = fs::create_dir_all(processed.parent().expect("parent"));
+                    let _ = fs::rename(&inbox, &processed);
+                    client.fail_read.store(true, Ordering::SeqCst);
+                    return;
+                }
+                assert!(std::time::Instant::now() < until, "never pending");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let result = manager
+            .send_urgent(
+                "worker",
+                "urgent: entry judged",
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(300),
+                    working_timeout: Duration::from_millis(50),
+                    deadline: Some(Duration::from_secs(30)),
+                    ..DrainOptions::default()
+                },
+                Some("urgent-entry"),
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert_eq!(result["outcome"], "delivered", "{result}");
+        assert_eq!(result["urgent"]["interrupted"], false, "{result}");
+    });
+    assert!(!fixture
+        .client
+        .keys_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, key)| key == "Escape"));
+}
+
+#[test]
+fn an_urgent_send_refuses_to_interrupt_for_a_lock_wait() {
+    // #2683 delta review 4: the urgent prompt is already queued, and its
+    // first probe can only wait for the lifecycle lock. A lock wait is not
+    // a busy pane: no interrupt, no key, prompt stays pending.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-lockwait-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    agent::enqueue(
+        &manager.queue("worker").unwrap(),
+        "urgent: lock wait",
+        Some("urgent-lockwait"),
+    )
+    .unwrap();
+    let holder = manager.lock("worker").expect("first lock is free");
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: lock wait",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(3)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-lockwait"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    drop(holder);
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("not interrupting for a lock wait"),
+        "{error}"
+    );
+    assert!(!fixture
+        .client
+        .keys_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, key)| key == "Escape"));
+    let queue = manager.queue("worker").unwrap();
+    assert_eq!(
+        agent::message_state(&queue, "urgent-lockwait").unwrap(),
+        Some(agent::QueueMessageState::Pending)
+    );
+}
+
+#[test]
+fn an_urgent_send_refuses_to_interrupt_a_blocked_pane() {
+    // #2683 delta review 4: an approval prompt is a person's decision; the
+    // urgent path names it and presses nothing.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-blocked-2683");
+    let manager = start(&fixture, "codex");
+    let approval = CODEX_LONG.replace(
+        "» Ask Codex to do anything",
+        "Would you like to run the following command?\n  $ rm -rf target\n› 1. Yes",
+    );
+    show(&fixture, "working", &approval);
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: at an approval",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(10)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-blocked"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert!(error.to_string().contains("not interrupting"), "{error}");
+    assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_urgent_send_with_only_a_sliver_of_time_presses_no_escape() {
+    // #2683 delta review 4: nonzero time, but not enough to interrupt AND
+    // type (the 2 s typing budget): deleting that guard lets Escape kill
+    // the turn and type nothing, so this goes red.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-sliver-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: sliver",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_millis(1500)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-sliver"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert!(
+        error.to_string().contains("not enough time left"),
+        "{error}"
+    );
+    assert!(!fixture
+        .client
+        .keys_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, key)| key == "Escape"));
+}
+
+#[test]
+fn a_pressed_escape_that_stops_nothing_is_reported_as_pressed() {
+    // #2683 delta review 4: Escape was pressed and the turn kept running:
+    // the report says pressed, within the caller's remaining time, not a
+    // bare "interrupted=false" after a full settle.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-pressed-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    *fixture.client.screen_after_escape.lock().unwrap() =
+        Some("$ sleep 3600\nsome shell output\nesc to interrupt\n".to_owned());
+    fixture
+        .client
+        .escape_keeps_working
+        .store(true, Ordering::SeqCst);
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: unstoppable",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(4)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-pressed"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert!(error.to_string().contains("pressed Escape"), "{error}");
+    assert!(fixture
+        .client
+        .keys_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, key)| key == "Escape"));
 }
 
 #[test]
