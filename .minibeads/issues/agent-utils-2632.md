@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-thread-unread-count-one-fold: a thread''s "N unread" is one fold over the page''s read state, pushed locally to every surface that shows it'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: mu-unreadcount
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - ui
 created_at: 2026-11-30T20:51:20-05:00
-updated_at: 2026-11-30T20:51:20-05:00
+updated_at: 2026-12-04T07:30:00-05:00
+closed_at: 2026-12-04T07:30:00-05:00
 ---
 
 # Description
@@ -43,3 +44,15 @@ Overlap: `replycounts.ts` and `app/main.js` are also touched by #2618 vibe-talk-
 # Notes
 
 Owner report 2026-11-30 (6:44 PM ET), liaison spec 1368; the owner's DRY rule (6:41 PM ET) is the reason the copies fold into one. Related: #222 unread-replies (the fold and the server counts it reconciles), #1986 (the server counts on the root record and summary), #306 done-stale-across-views (read-state copies following a mark at once), #2618, #2623, #2624.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] Closed 2026-12-04. The fix landed on main as ee7c3ba17 ("vibe-talk: a thread's unread is one fold over the page's read state, on every surface (#2632)"). `threadUnreadOf` in `core/channels` is now the one fold. The server's `unread_count` seeds it through `canon.unreadSeeds`, and local held flips move it from there. The card, the thread header and the Main chip move at once on a mark inside a thread, with no round trip. `syncUnreadReplies` rebuilds the thread list's cards on a local read-state change, including the return by Escape. The issue file was filed in 35cdda047. No other commit on main names #2632.
+
+Deploy: vibe-talk release ee7c3ba1 went live at about 10:55 PM ET on 2026-12-03. Its build finished at 10:55 PM ET, and the deploy history's line, written when the deploy starts, says 10:53 PM ET. The 15-minute watch exited 0. It counted 0 app errors or panics, 0 hint panics, 0 shim errors and 0 restarts.
+
+The owner's real page load: the liaison verified it at 7:25 AM ET on 2026-12-04. The page made GET / and then loaded the bundle `voice.7cfe3b1e`, with 0 errors. That page was served by the later release 01d39782, whose deploy started at 3:54 AM ET and whose watch exited 0. That release still carries this change:
+- ee7c3ba17 is an ancestor of 01d39782.
+- The fold's files (`core/channels/tally.ts`, `core/channels/canon.ts`, `view/channel/sidecards.ts`, `view/channel/threadstrip.ts`) are byte-identical in the two commits.
+- Only two later commits edit this commit's files: e94aaa9ea and 4a38eb2ed, both #2617. They add the jump-target landing to `app/main.js`, `replycounts.ts` and a view test, and change none of the unread-count lines.
+- The bundle name `voice.7cfe3b1e` is embedded in release 01d39782's binary and not in ee7c3ba1's.
