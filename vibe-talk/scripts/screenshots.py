@@ -4252,6 +4252,9 @@ def _act_failed_send_and_draft(driver: Driver) -> None:
     """
     _act_open_channel(driver)
     driver.page.route("**/api/v1/channels/*/reply*", _refuse_send)
+    # `#2644`: the page hands its backlog to `/api/v1/reply/batch` first; refuse that
+    # too, or the send goes through the batch and never reads as refused.
+    driver.page.route("**/api/v1/reply/batch", _refuse_send)
     try:
         driver.page.fill("#channel-compose-text", REFUSED_SEND_TEXT)
         driver.click("channel-send")
@@ -4261,6 +4264,7 @@ def _act_failed_send_and_draft(driver: Driver) -> None:
         )
     finally:
         driver.page.unroute("**/api/v1/channels/*/reply*", _refuse_send)
+        driver.page.unroute("**/api/v1/reply/batch", _refuse_send)
     driver.js(
         "(() => { const rows = document.querySelectorAll('#discord-log > li'); "
         "rows[rows.length - 1].id = 'draft-probe'; return true; })()"
