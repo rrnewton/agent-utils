@@ -131,7 +131,7 @@ def redact_token_values(value: object) -> object:
             elif key == "former_tokens" and isinstance(item, list):
                 out[key] = [token_marker(str(v)) for v in item]
             elif key == "archive" and isinstance(item, str):
-                out[key] = _redact_archive(item)
+                out[key] = _redact_archive(item, value.get("name"))
             else:
                 out[key] = redact_token_values(item)
         return out
@@ -140,12 +140,19 @@ def redact_token_values(value: object) -> object:
     return value
 
 
-def _redact_archive(path: str) -> str:
-    head, sep, tail = path.rpartition("-")
-    if not sep:
+def _redact_archive(path: str, name: object = None) -> str:
+    # Archive directories are named NAME-<token>: with the result's own name
+    # known, everything after it is the token, whatever its shape.
+    directory, sep, base = path.rpartition("/")
+    if isinstance(name, str) and name and base.startswith(name + "-"):
+        token = base[len(name) + 1:]
+        if token:
+            return directory + sep + name + "-" + token_marker(token)
+    head, dash, tail = path.rpartition("-")
+    if not dash:
         return path
-    before, sep2, _pid = head.rpartition("-")
-    if not sep2:
+    before, dash2, _pid = head.rpartition("-")
+    if not dash2:
         return path
     candidate = head[len(before) + 1:] + "-" + tail
     parts = candidate.split("-")
