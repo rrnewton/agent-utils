@@ -59,6 +59,16 @@ or certificate location. The corrected acceptance is keyed on OBSERVED outcomes:
   When it is the owner there is no banner and Settings says `Posting as you`.
   A flip logs once; the banner appears or clears on the next client-config
   refresh, with no new timer.
+- Posting surfaces, corrected (liaison 1743, superseding the healthz line
+  above): the PUBLIC, unauthenticated healthz carries NO username and NO id —
+  only the posting standing word (`owner`, `expected`, `other`, `unknown`).
+  Username and id stay in diagnostics and in client-config, both behind
+  authentication. With `[owner] expected_posting_account` configured, posting
+  as that (bot-by-design) account is the `expected` standing: Settings names
+  the username, no banner. With no owner account configured at all the
+  standing is `unknown`: no banner, and diagnostics alone says no owner
+  account is configured. A first observation after a boot that finds the
+  account is not the owner's is itself a logged flip.
 - Banner shape (liaison 1706): the open banner shows ONE short line
   (`Summaries may be incomplete`, or `Posting as <username>, not you`); the
   full detail — the gateway's plain reason, and ids where the surface carries
