@@ -17359,8 +17359,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 }
                 Settled::Uncertain(detail, answered, report_now) => {
                     let wrap_note = if new_target.is_none()
-                        && (record.raw_text.is_some()
-                            || crate::goal_command::argument(&record.message.text).is_some())
+                        && (record.raw_text.is_some() || verbatim_kind.is_some())
                     {
                         Some(format!("was for {old_name}; binding ended/replaced"))
                     } else {
@@ -17378,7 +17377,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     // at once in the thread, not after an age bound —
                     // unless a just-revived lineage queue may still carry
                     // it, when the aged resolution decides instead.
-                    if changed && new_target.is_none() && answered.is_none() && report_now {
+                    if changed && new_target.is_none() && answered.is_none() && *report_now {
                         self.report_uncertain_at_once(&record.key, old_name, detail)?;
                     }
                     changed
@@ -19534,7 +19533,14 @@ fn resolve_uncertain_delivery(
             state.persist_checkpoint(&mut checkpoint)?;
         }
     }
-    let record = state.read_request(key).unwrap_or_else(|_| record.clone());
+    let current;
+    let record = match state.read_request(key) {
+        Ok(fresh) => {
+            current = fresh;
+            &current
+        }
+        Err(_) => record,
+    };
     let agent_name = record.agent_for(&state.config.agent_name);
     let agent_name = &agent_name;
     match delivery.message_state(agent_name, &record.delivery_message_id) {
@@ -28005,8 +28011,8 @@ pub(crate) mod tests {
             .put_delivery_phase(&key, RequestPhase::DeliveryUncertain, Some("stuck"))
             .unwrap();
         let mut record = state.read_request(&key).unwrap();
-        record.delivery_started_at_millis =
-            Some(record.admitted_at_millis.saturating_sub(31 * 60 * 1_000));
+        record.admitted_at_millis = record.admitted_at_millis.saturating_sub(31 * 60 * 1_000);
+        record.delivery_started_at_millis = Some(record.admitted_at_millis);
         let mut checkpoint = state.read_checkpoint().unwrap();
         state
             .write_request_accounted(&record, &mut checkpoint)
