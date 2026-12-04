@@ -75,6 +75,9 @@ export interface DispatchEntry {
   /** Just queued by the composer and never attempted: a lone fresh send goes one at
    * a time as it always has; the batch is for a backlog (`#2644`). */
   fresh?: boolean;
+  /** Handed over by THIS page: a reopened page never arms a retry of its own for a
+   * send it did not watch go out (`#195`), however the settle reads. */
+  handedHere?: boolean;
   /** A posted settle held behind an earlier send to the same destination (`#2644`):
    * settles are learned as they land, but a row is drawn where its send belongs. */
   settledHeld?: SendSettled;
@@ -605,6 +608,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           continue;
         }
         entry.phase = "handed";
+        entry.handedHere = true;
         const credential = outgoingQueuedUnder.has(entry.id)
           ? outgoingQueuedUnder.get(entry.id)! : currentCredential();
         const job: DispatchJob = { credential, stopped: false, cancel: null, attemptOver: false };
@@ -748,7 +752,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // cannot post it twice — the row says it failed and when it goes again, never
       // that it is still Sending. As with a post whose own answer was a moment's
       // failure, it reads unconfirmed: it may have posted, and only its thread waits.
-      if (settled.retryable) {
+      if (settled.retryable && entry.handedHere) {
         entry.state = "unconfirmed";
         entry.mayHavePosted = true;
         const armed = planOutgoingRetry(entry, now(), "not-posted");
