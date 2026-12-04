@@ -330,6 +330,26 @@ fn dead_adoption_retirement_accepts_the_printed_marker() {
 }
 
 #[test]
+fn overwrite_refusal_masks_the_token_in_its_archive_path() {
+    // #2743: refusing to overwrite an archive names it with the marker.
+    let (fixture, record) = adopted();
+    let archive = fixture.root.join("registry/archive");
+    fs::create_dir_all(archive.join(format!("foreign-{}", record.token))).unwrap();
+    let error = fixture
+        .manager()
+        .archive_destination(&record)
+        .unwrap_err();
+    assert!(error.to_string().contains("refusing to overwrite"), "{error}");
+    assert!(!error.to_string().contains(&record.token), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&crate::subagents::token_marker(&record.token)),
+        "{error}"
+    );
+}
+
+#[test]
 fn dead_adoption_retirement_keeps_a_missing_queue_absent() {
     let (fixture, record) = adopted();
     let directory = fixture.root.join("registry/agents/foreign");

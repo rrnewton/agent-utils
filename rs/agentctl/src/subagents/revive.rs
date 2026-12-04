@@ -1607,7 +1607,12 @@ fn operation_directory(registry: &Path, journal: &Journal) -> PathBuf {
 }
 
 fn parse_journal(path: &Path) -> Result<Journal> {
-    let invalid = || fail(format!("invalid revive journal: {}", path.display()));
+    let invalid = || {
+        fail(format!(
+            "invalid revive journal: {}",
+            display_token_shapes(&path.display().to_string())
+        ))
+    };
     let root = pin_directory(path.parent().ok_or_else(invalid)?, "revive")?;
     let file_name = path
         .file_name()

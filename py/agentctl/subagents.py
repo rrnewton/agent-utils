@@ -472,7 +472,7 @@ def _validate_rename_journal(value: object, path: Path) -> dict[str, object]:
     keys = {"schema", "token", "old", "new", "adapter", "pane_id", "tab_id",
             "terminal_id", "workspace_id", "journal_id", "started_at"}
     if not isinstance(value, dict) or not keys <= set(value):
-        raise AgentDeliveryError(f"invalid rename journal: {path}")
+        raise AgentDeliveryError(f"invalid rename journal: {display_token_shapes(str(path))}")
     journal = cast(dict[str, object], value)
     started = journal["started_at"]
     if (journal["schema"] != "agentctl-rename/v1"
@@ -490,7 +490,7 @@ def _validate_rename_journal(value: object, path: Path) -> dict[str, object]:
             or not _JOURNAL_ID.fullmatch(journal["journal_id"])
             or isinstance(started, bool) or not isinstance(started, (int, float))
             or not math.isfinite(started)):
-        raise AgentDeliveryError(f"invalid rename journal: {path}")
+        raise AgentDeliveryError(f"invalid rename journal: {display_token_shapes(str(path))}")
     return journal
 
 
@@ -2800,7 +2800,13 @@ class ManagedAgents:
     def _move_to_archive(self, name: str, destination: Path, archive: Path) -> None:
         """Move the agent's directory, from either layout, into the archive and publish both entries."""
         source = self._directory(name)
-        os.rename(source, destination)
+        try:
+            os.rename(source, destination)
+        except OSError as exc:
+            raise AgentDeliveryError(
+                f"cannot archive agent {display_token_shapes(str(source))} as "
+                f"{display_token_shapes(str(destination))}: {exc.strerror or exc}"
+            ) from exc
         agent._fsync_dir(str(archive))
         agent._fsync_dir(str(source.parent))
         self._raise_archived_stranded(name, destination / "queue")

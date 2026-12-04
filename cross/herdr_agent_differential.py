@@ -2002,7 +2002,7 @@ def _revive_interop(harness: Harness, report: Report) -> None:
                                 batch=False, action="recover")
                 recovery_arguments = (("revive", "--all", *common) if phase == "published"
                                       else ("revive", "worker", "--expected-token",
-                                            "sha256:" + hashlib.sha256(old_token.encode("utf-8")).hexdigest()[:12],
+                                            _printed_token(old_token),
                                             *common))
                 recovered = harness._invoke_one(consumer, root, recovery_arguments)
                 try:
@@ -2022,7 +2022,7 @@ def _revive_interop(harness: Harness, report: Report) -> None:
                     label + "/cross-edition-completion",
                     recovered.returncode == 0 and isinstance(result, dict)
                     and result.get("revived") is True
-                    and result.get("previous_token") == "sha256:" + hashlib.sha256(old_token.encode("utf-8")).hexdigest()[:12]
+                    and result.get("previous_token") == _printed_token(old_token)
                     and result.get("tab_closed") is True,
                     f"other edition could not complete the saved transaction: {recovered!r}",
                 )

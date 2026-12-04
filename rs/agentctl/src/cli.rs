@@ -3984,11 +3984,10 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                 while let Some(at) = rest.find(&prefix) {
                     let after = &rest[at + prefix.len()..];
                     let token_len = after
-                        .find(|c: char| c == '/' || c == '"' || c.is_whitespace())
+                        .find(|c: char| c == '/')
                         .unwrap_or(after.len());
                     let candidate = &after[..token_len];
-                    let archive_context =
-                        rest[..at].ends_with("/archive/") || rest[..at].ends_with("archive/");
+                    let archive_context = rest[..at].ends_with("/archive/");
                     // Only a token-shaped segment is masked: a name such
                     // as NAME-stale-<record sha256> holds no token.
                     let shaped = tokens.iter().any(|token| token == candidate)
@@ -4002,7 +4001,9 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                                 .is_some_and(|part| part.len() >= 10))
                         || (candidate.len() >= 32
                             && !candidate.contains('-')
-                            && candidate.bytes().all(|b| b.is_ascii_hexdigit()));
+                            && candidate
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
                     if archive_context && shaped && !candidate.starts_with("sha256:") {
                         rebuilt.push_str(&rest[..at + prefix.len()]);
                         rebuilt.push_str(&crate::subagents::token_marker(candidate));
@@ -9277,6 +9278,43 @@ mod tests {
                 "0123456789abcdef0123456789abcde0"
             ))
         );
+    }
+
+    #[test]
+    fn display_token_shapes_masks_token_shaped_segments() {
+        // #2743 shared table (same cases in the Python test): digit-led and
+        // letter-led 32-hex, nanos-pid, and names that must stay readable.
+        let marker = crate::subagents::token_marker;
+        for (raw, shown) in [
+            (
+                "worker-0123456789abcdef0123456789abcdef",
+                format!("worker-{}", marker("0123456789abcdef0123456789abcdef")),
+            ),
+            (
+                "worker-abcdef0123456789abcdef0123456789",
+                format!("worker-{}", marker("abcdef0123456789abcdef0123456789")),
+            ),
+            (
+                "worker-1796397645818201107-3660124",
+                format!("worker-{}", marker("1796397645818201107-3660124")),
+            ),
+            (
+                ".orphan-0123456789abcdef0123456789abcdef-journal1",
+                format!(".orphan-{}-journal1", marker("0123456789abcdef0123456789abcdef")),
+            ),
+            (
+                "foreign-0123456789abcdef0123456789abcdef-adopt-failed",
+                format!("foreign-{}-adopt-failed", marker("0123456789abcdef0123456789abcdef")),
+            ),
+            ("worker-deadbeef", "worker-deadbeef".to_owned()),
+            (
+                "550e8400-e29b-41d4-a716-446655440000",
+                "550e8400-e29b-41d4-a716-446655440000".to_owned(),
+            ),
+            ("worker-stale-place", "worker-stale-place".to_owned()),
+        ] {
+            assert_eq!(crate::subagents::display_token_shapes(raw), shown, "{raw}");
+        }
     }
 
     #[test]

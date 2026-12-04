@@ -693,6 +693,11 @@ fn revive_with_a_pending_journal_accepts_the_printed_marker() {
         .manager()
         .revive("worker", true, Some("sha256:000000000000"), TIMEOUT)
         .is_err());
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&marker), TIMEOUT)
+        .unwrap();
+    assert!(plan["action"].is_string(), "{plan}");
     let pane = candidate.pane_id.clone().unwrap();
     fixture
         .client

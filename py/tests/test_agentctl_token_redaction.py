@@ -74,6 +74,28 @@ def test_redact_replaces_values_and_keeps_field_names() -> None:
     assert parsed["message_id"] == FAKE_TOKEN
 
 
+def test_display_token_shapes_masks_token_shaped_segments() -> None:
+    from agentctl.subagents import display_token_shapes
+
+    cases = [
+        ("worker-0123456789abcdef0123456789abcdef",
+         "worker-" + token_marker("0123456789abcdef0123456789abcdef")),
+        ("worker-abcdef0123456789abcdef0123456789",
+         "worker-" + token_marker("abcdef0123456789abcdef0123456789")),
+        ("worker-1796397645818201107-3660124",
+         "worker-" + token_marker("1796397645818201107-3660124")),
+        (".orphan-0123456789abcdef0123456789abcdef-journal1",
+         ".orphan-" + token_marker("0123456789abcdef0123456789abcdef") + "-journal1"),
+        ("foreign-0123456789abcdef0123456789abcdef-adopt-failed",
+         "foreign-" + token_marker("0123456789abcdef0123456789abcdef") + "-adopt-failed"),
+        ("worker-deadbeef", "worker-deadbeef"),
+        ("550e8400-e29b-41d4-a716-446655440000", "550e8400-e29b-41d4-a716-446655440000"),
+        ("worker-stale-place", "worker-stale-place"),
+    ]
+    for raw, shown in cases:
+        assert display_token_shapes(raw) == shown, raw
+
+
 def test_stale_archive_name_stays_readable() -> None:
     digest = "a" * 64
     parsed = redact_token_values({
@@ -144,6 +166,54 @@ def test_adopt_failed_error_carries_marker_not_value(
     assert "diagnostic record archived at" in message
     assert token not in message
     assert token_marker(token) in message
+
+
+def test_invalid_rename_journal_error_masks_the_token_in_its_path(
+    tmp_path: Path,
+) -> None:
+    from agentctl.subagents import _validate_rename_journal
+
+    token = "0123456789abcdef0123456789abcdef"
+    path = tmp_path / ".renames" / f"{token}.json"
+    with pytest.raises(AgentDeliveryError) as refused:
+        _validate_rename_journal({}, path)  # noqa: SLF001
+    message = str(refused.value)
+    assert "invalid rename journal" in message
+    assert token not in message
+    assert token_marker(token) in message
+
+
+def test_snapshots_and_named_revive_accept_the_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    sessions, token, _registry = _adopt(tmp_path, monkeypatch)
+    marker = token_marker(token)
+    # Managed snapshot (subagents._managed_record_snapshot via the pinned dir).
+    with sessions._pinned_agent_directory("worker") as pinned:  # noqa: SLF001
+        snap = sessions._managed_record_snapshot(pinned, expected_token=marker)  # noqa: SLF001
+        assert snap.record.token == token
+        with pytest.raises(AgentDeliveryError):
+            sessions._managed_record_snapshot(  # noqa: SLF001
+                pinned, expected_token=token_marker(OTHER_TOKEN))
+    # Legacy snapshot needs the raw record digest beside the marker, and a
+    # record without a saved shell identity.
+    record_path = tmp_path / "registry" / "agents" / "worker" / "agent.json"
+    document = json.loads(record_path.read_text(encoding="utf-8"))
+    document.pop("foreign_shell_identity", None)
+    record_path.write_text(json.dumps(document), encoding="utf-8")
+    raw = record_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    with sessions._pinned_agent_directory("worker") as pinned:  # noqa: SLF001
+        legacy = sessions._legacy_record_snapshot(  # noqa: SLF001
+            pinned, expected_token=marker, expected_digest=digest)
+        assert legacy.record.token == token
+    # Named revive in dry-run form accepts the marker and refuses a foreign one.
+    plan = sessions.revive("worker", dry_run=True, expected_token=marker)
+    assert plan["name"] == "worker"
+    with pytest.raises(AgentDeliveryError):
+        sessions.revive("worker", dry_run=True, expected_token=token_marker(OTHER_TOKEN))
 
 
 def test_recovery_command_carries_marker_not_value() -> None:

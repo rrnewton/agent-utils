@@ -723,7 +723,12 @@ impl RenameJournal {
     /// ignored (#813 agent-record-schema-forward-compat): a journal is written once, finished
     /// with the fields this build knows, and removed, never rewritten.
     fn parse(value: &Value, path: &Path) -> Result<Self> {
-        let invalid = || fail(format!("invalid rename journal: {}", path.display()));
+        let invalid = || {
+            fail(format!(
+                "invalid rename journal: {}",
+                display_token_shapes(&path.display().to_string())
+            ))
+        };
         let object = value.as_object().ok_or_else(invalid)?;
         if RENAME_JOURNAL_KEYS
             .iter()
@@ -7426,16 +7431,23 @@ pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
 /// A directory or file name as it may be shown: token-shaped segments
 /// (a `<nanos>-<pid>` generation or a 32+ hex generation) become markers.
 pub(crate) fn display_token_shapes(name: &str) -> String {
+    // Scan maximal lowercase-hex runs: test the <digits>-<digits> shape
+    // first, then a 32+ hex generation (digit-led included).
+    let is_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
     let mut out = String::with_capacity(name.len());
     let bytes = name.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index].is_ascii_digit() {
+        if is_hex(bytes[index]) {
             let start = index;
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
+            while index < bytes.len() && is_hex(bytes[index]) {
                 index += 1;
             }
-            if index < bytes.len()
+            let run = &name[start..index];
+            let digits = run.bytes().all(|byte| byte.is_ascii_digit());
+            if digits
+                && run.len() >= 10
+                && index < bytes.len()
                 && bytes[index] == b'-'
                 && index + 1 < bytes.len()
                 && bytes[index + 1].is_ascii_digit()
@@ -7444,25 +7456,15 @@ pub(crate) fn display_token_shapes(name: &str) -> String {
                 while end < bytes.len() && bytes[end].is_ascii_digit() {
                     end += 1;
                 }
-                if index - start >= 10 {
-                    out.push_str(&token_marker(&name[start..end]));
-                    index = end;
-                    continue;
-                }
-            }
-            out.push_str(&name[start..index]);
-            continue;
-        }
-        if bytes[index].is_ascii_hexdigit() {
-            let start = index;
-            while index < bytes.len() && bytes[index].is_ascii_hexdigit() {
-                index += 1;
-            }
-            if index - start >= 32 {
-                out.push_str(&token_marker(&name[start..index]));
+                out.push_str(&token_marker(&name[start..end]));
+                index = end;
                 continue;
             }
-            out.push_str(&name[start..index]);
+            if run.len() >= 32 {
+                out.push_str(&token_marker(run));
+                continue;
+            }
+            out.push_str(run);
             continue;
         }
         let width = name[index..].chars().next().map_or(1, char::len_utf8);

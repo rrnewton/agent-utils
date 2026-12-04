@@ -25,8 +25,8 @@ from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256,
     _PinnedAgentDirectory, _missing_target, _name, _native_session,
     _rename_directory_noreplace_at, _slot_shell_command, discovered_slot_project,
-    expected_token_shape, harness_arguments, token_marker, token_matches,
-    wrkslots_executable,
+    display_token_shapes, expected_token_shape, harness_arguments,
+    token_marker, token_matches, wrkslots_executable,
 )
 
 _TOKEN = re.compile(r"[a-z0-9-]{1,80}\Z")
@@ -65,7 +65,7 @@ def journals(manager: ManagedAgents) -> list[dict[str, object]]:
             value = json.loads(manager._record_bytes(pinned, file_name=path.name))
         # A key a newer agentctl added is kept and ignored (#809 chat-bridge-json-forward-compat).
         if not isinstance(value, dict) or not _JOURNAL_KEYS <= set(value):
-            raise AgentDeliveryError("invalid revive journal")
+            raise AgentDeliveryError(f"invalid revive journal: {display_token_shapes(str(path))}")
         journal = cast(dict[str, object], value)
         name, old, new, started, proof = (journal[key] for key in ("name", "old_token", "new_token", "started_at", "proof"))
         try:
@@ -88,7 +88,7 @@ def journals(manager: ManagedAgents) -> list[dict[str, object]]:
                     or not _SHA256.fullmatch(journal["ready_record_sha256"])))
                 or (journal["phase"] != "launching" and journal["ready_record_sha256"] is None)
                 or not isinstance(proof, dict) or not _PROOF_KEYS <= set(proof)):
-            raise AgentDeliveryError("invalid revive journal")
+            raise AgentDeliveryError(f"invalid revive journal: {display_token_shapes(str(path))}")
         _validate_proof(cast(dict[str, object], proof))
         cast(dict[str, object], proof).setdefault("gone_entry", False)
         found.append(journal)
