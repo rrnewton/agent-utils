@@ -89,7 +89,7 @@ export interface LiveStreamDependencies {
   noteOutgoingEcho(id: string): void;
   settleFromServer(id: string): void;
   /** A queued post settled on the server (`#2644`): settle its outbox row from the event. */
-  noteSendSettled?(event: { key: string; state: string; posted: number; parts: unknown[]; unsent?: string | null; detail?: string | null }): void;
+  noteSendSettled?(event: { key: string; state: string; posted: number; parts?: unknown[]; unsent?: string | null; detail?: string | null }): void;
   noteSelfAuthor(authorId: unknown): void;
   loadState(): { freshness: string; freshAt: number; generation: number };
   renderChannelFreshness(): void;

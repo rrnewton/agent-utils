@@ -36,7 +36,7 @@ export interface WatchFrameDependencies {
   noteSelfAuthor(id: unknown): void;
   settleFromServer(key: string): void;
   /** A queued post settled on the server (`#2644`): settle its outbox row from the event. */
-  noteSendSettled?(event: { key: string; state: string; posted: number; parts: unknown[]; unsent?: string | null; detail?: string | null; retryable?: boolean }): void;
+  noteSendSettled?(event: { key: string; state: string; posted: number; parts?: unknown[]; unsent?: string | null; detail?: string | null; retryable?: boolean }): void;
 }
 
 /** Following the stream of every channel, frame by frame. */
