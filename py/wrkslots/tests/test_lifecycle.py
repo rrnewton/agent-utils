@@ -43066,14 +43066,15 @@ def test_scan_unreadable_entry_type_refuses(
 
     def fake_scandir(path: str | Path) -> object:
         if Path(path) == tree:
-            return iter([UnreadableEntry()])
+            return contextlib.nullcontext(iter([UnreadableEntry()]))
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", fake_scandir)
-    with pytest.raises(wrkslots.StateError, match="dead FUSE entry"):
+    with pytest.raises(wrkslots.StateError, match="dead FUSE entry") as caught:
         wrkslots._assert_no_cross_repository_target_registrations(
             config, states, record, refuse_undeclared_nested_linked=True
         )
+    assert str(tree / "blocked") in str(caught.value)
     assert tree.is_dir()
 
 
@@ -43106,15 +43107,33 @@ def test_scan_vanished_entry_refuses(
 
     def fake_scandir(path: str | Path) -> object:
         if Path(path) == parent:
-            return iter([VanishedEntry()])
+            return contextlib.nullcontext(iter([VanishedEntry()]))
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", fake_scandir)
-    with pytest.raises(wrkslots.StateError, match="could not be listed or inspected"):
+    with pytest.raises(
+        wrkslots.StateError, match="could not be listed or inspected"
+    ) as caught:
         wrkslots._assert_no_cross_repository_target_registrations(
             config, states, record, refuse_undeclared_nested_linked=True
         )
+    assert str(parent / "gone") in str(caught.value)
     assert tree.is_dir()
+
+def test_scan_missing_root_refuses(tmp_path: Path) -> None:
+    """#2757 (liaison 1720): a slot root gone at scan start refuses.
+
+    It can be a vanished mount; both editions refuse, never pass.
+    """
+
+    missing = tmp_path / "missing-slot"
+    mounts: list[Path] = []
+    found = wrkslots._undeclared_nested_linked_worktree(
+        missing, {}, frozenset(), {}, undeclared_mounts=mounts
+    )
+    assert found is None
+    assert mounts == [missing]
+
 
 
 @pytest.mark.parametrize(

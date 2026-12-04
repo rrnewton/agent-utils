@@ -1258,6 +1258,22 @@ _SCAN_SECONDS_HELP = (
     "at most 3600 seconds; the bound is a hang backstop and expiring "
     "it deletes nothing)"
 )
+#: The errno names a scan refusal prints, shared with the Rust
+#: edition so both name the same failures the same way (#2757).
+_SCAN_ERRNO_NAMES: dict[int, str] = {
+    1: "EPERM",
+    2: "ENOENT",
+    5: "EIO",
+    13: "EACCES",
+    19: "ENODEV",
+    20: "ENOTDIR",
+    30: "EROFS",
+    36: "ENAMETOOLONG",
+    40: "ELOOP",
+    107: "ENOTCONN",
+    112: "EHOSTDOWN",
+    116: "ESTALE",
+}
 #: The ``--scan-seconds`` choice of the command in flight, if any.
 _UNDECLARED_SCAN_SECONDS: contextvars.ContextVar[float | None] = (
     contextvars.ContextVar("wrkslots_undeclared_scan_seconds", default=None)
@@ -19971,27 +19987,10 @@ def _undeclared_nested_linked_worktree(
         # A directory that cannot be listed is filed exactly like
         # one whose lstat fails (#2757), INCLUDING the slot root
         # itself: its lstat may have succeeded a moment earlier (the
-        # daemon died in between, or the root lists for nobody); the
+        # daemon died in between, or the root lists for nobody). The
         # walk loop skips listing a root whose lstat already failed,
-        # so this helper never files it twice. A directory that
-        # vanished outright needs no filing (the post-fence
-        # process-use census judges what is actually there); a live
-        # FUSE answering ENOENT for a directory that still exists is
-        # filed, not skipped.
-        if exc.errno == errno.ENOENT:
-            # Vanished outright needs no filing (the post-fence
-            # process-use census judges what is actually there), but
-            # that must be PROVEN: a live FUSE can answer ENOENT for
-            # a directory that still exists.
-            try:
-                os.lstat(directory)
-            except OSError as stat_exc:
-                if stat_exc.errno == errno.ENOENT:
-                    return
-                note_unstatable(directory, stat_exc)
-                return
-            note_unstatable(directory, exc)
-            return
+        # so this never files it twice. ENOENT never reaches here:
+        # the caller rescans once and files that outcome itself.
         note_unstatable(directory, exc)
 
     visited = 0
@@ -20036,13 +20035,8 @@ def _undeclared_nested_linked_worktree(
         entries: list[os.DirEntry[str]] | None = None
 
         def list_entries() -> list[os.DirEntry[str]]:
-            iterator = os.scandir(base)
-            try:
+            with os.scandir(base) as iterator:
                 return list(iterator)
-            finally:
-                close = getattr(iterator, "close", None)
-                if close is not None:
-                    close()
 
         try:
             entries = list_entries()
@@ -20201,7 +20195,8 @@ def _assert_no_cross_repository_target_registrations(
             number = error_numbers.get(path)
             if number is None:
                 return ""
-            return f" (errno {number} {errno.errorcode.get(number, 'unknown')})"
+            name = _SCAN_ERRNO_NAMES.get(number)
+            return f" (errno {number} {name})" if name else f" (errno {number})"
         # #2718: without an agent-batch item deadline the scan installs
         # its own #2219 budget (a hang backstop, fail-closed), so no
         # remove path walks unbounded.

@@ -4874,6 +4874,18 @@ struct NestedScanOutcome {
     budget_refusal: Option<String>,
 }
 
+/// Whether one listed entry is a directory for the scan.
+///
+/// A type that cannot be read counts as a directory, so the
+/// caller's device check files the entry (or refuses it as
+/// vanished); it is never silently a non-directory.
+fn entry_is_dir(kind: std::io::Result<std::fs::FileType>) -> bool {
+    match kind {
+        Ok(kind) => kind.is_dir(),
+        Err(_) => true,
+    }
+}
+
 /// List one directory for the scan: (name, path, is_dir), sorted.
 ///
 /// An entry whose type cannot be read is pushed as a directory, so
@@ -4885,10 +4897,7 @@ fn read_directory(path: &Path) -> std::io::Result<Vec<(String, PathBuf, bool)>> 
     for entry in entries {
         let entry = entry?;
         let entry_path = entry.path();
-        let is_dir = match entry.file_type() {
-            Ok(kind) => kind.is_dir(),
-            Err(_) => true,
-        };
+        let is_dir = entry_is_dir(entry.file_type());
         names.push((
             entry.file_name().to_string_lossy().into_owned(),
             entry_path,
@@ -4916,10 +4925,13 @@ fn errno_text(error: Option<i32>) -> String {
                 2 => " ENOENT",
                 5 => " EIO",
                 13 => " EACCES",
+                19 => " ENODEV",
                 20 => " ENOTDIR",
+                30 => " EROFS",
                 36 => " ENAMETOOLONG",
                 40 => " ELOOP",
                 107 => " ENOTCONN",
+                112 => " EHOSTDOWN",
                 116 => " ESTALE",
                 _ => "",
             };
@@ -5003,9 +5015,11 @@ fn scan_undeclared_nested_linked(
     if device_of(slot_dir).is_none() {
         match std::fs::symlink_metadata(slot_dir) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A slot root that is simply gone can be a vanished
+                // mount: refuse, never pass (#2757, liaison 1720).
                 return NestedScanOutcome {
                     found: None,
-                    mounts,
+                    mounts: vec![(slot_dir.to_path_buf(), error.raw_os_error())],
                     dead,
                     budget_refusal: None,
                 };
@@ -5085,8 +5099,8 @@ fn scan_undeclared_nested_linked(
             let names = match list_of(&directory) {
                 Ok(names) => names,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    // A directory removed mid-scan: rescan it once,
-                    // and refuse if still inconsistent (#2757, 1695).
+                    // A directory removed mid-scan: rescan it once;
+                    // a still-failing rescan files it (#2757, 1695).
                     match list_of(&directory) {
                         Ok(names) => names,
                         Err(error) if device_failure_is_dead(&error) => {
@@ -5123,9 +5137,6 @@ fn scan_undeclared_nested_linked(
                         },
                     }
                 }
-            }
-            if declared.contains(&directory) {
-                continue;
             }
         }
         let marker = directory.join(".git");
@@ -7294,7 +7305,8 @@ mod nested_scan_tests {
     #[test]
     fn scan_listing_failures_file_fail_closed() {
         // #2757 MUST: a directory that cannot be LISTED is filed,
-        // root included; only a vanished directory is skipped. Red
+        // root included; a vanished directory rescans once, then
+        // files. Red
         // on main, where read_dir errors were dropped silently.
         let (base, slot, _mount, _admin) = fixture("listing");
         let blocked = slot.join("blocked");
@@ -7345,16 +7357,26 @@ mod nested_scan_tests {
     }
 
     #[test]
-    fn scan_dead_git_marker_and_vanished_entry_refuse() {
-        // #2757 MUST 4 + liaison 1695, scan level. A .git marker that
-        // cannot be stated files its directory; an entry removed
-        // mid-scan refuses instead of being dropped.
+    fn running_as_root() -> bool {
+        std::fs::read_to_string("/proc/self/loginuid")
+            .map(|text| text.trim() == "0")
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn scan_dead_git_marker_refuses() {
+        // #2757 MUST 4: the marker branch itself. Mode 0o400 keeps
+        // the directory listable, so only the .git lstat can fail.
+        // Skipped as root, where mode bits do not refuse.
         use std::os::unix::fs::PermissionsExt as _;
+        if running_as_root() {
+            return;
+        }
         let (base, slot, _mount, _admin) = fixture("marker");
         let blocked = slot.join("blocked");
         std::fs::create_dir_all(&blocked).unwrap();
         std::fs::write(blocked.join(".git"), "gitdir: /elsewhere/worktrees/x\n").unwrap();
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o400)).unwrap();
         let one_device = |_path: &Path| -> Option<u64> { Some(1) };
         let outcome = scan_undeclared_nested_linked(
             &slot,
@@ -7366,17 +7388,80 @@ mod nested_scan_tests {
         );
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(outcome.mounts, vec![(blocked.clone(), Some(13))]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
-        // Vanished entry: listed as a directory, gone by stat time.
+    #[test]
+    fn scan_declared_marker_failure_refuses() {
+        // #2757 MUST 1: a declared checkout reaches the marker
+        // judgement; an unstatable .git refuses there too.
+        use std::os::unix::fs::PermissionsExt as _;
+        if running_as_root() {
+            return;
+        }
+        let (base, slot, _mount, _admin) = fixture("declmarker");
+        let repo = slot.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".git"), "gitdir: /elsewhere/worktrees/x\n").unwrap();
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let declared: BTreeSet<PathBuf> = [repo.clone()].into_iter().collect();
+        let one_device = |_path: &Path| -> Option<u64> { Some(1) };
+        let outcome = scan_undeclared_nested_linked(
+            &slot,
+            &declared,
+            &BTreeSet::new(),
+            &one_device,
+            &super::read_directory,
+            600.0,
+        );
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(outcome.mounts, vec![(repo.clone(), Some(13))]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn entry_is_dir_counts_unreadable_type_as_directory() {
+        use super::entry_is_dir;
+        assert!(entry_is_dir(Err(std::io::Error::from_raw_os_error(13))));
+        let dir = std::env::temp_dir();
+        assert!(entry_is_dir(std::fs::metadata(&dir).map(|m| m.file_type())));
+        let file = std::env::current_exe().unwrap();
+        assert!(!entry_is_dir(
+            std::fs::metadata(&file).map(|m| m.file_type())
+        ));
+    }
+
+    #[test]
+    fn scan_vanished_entry_refuses_and_siblings_still_scan() {
+        // #2757 (1695) + r3 MUST 3: one entry vanishes mid-scan; its
+        // sibling subtree is still scanned and judged.
+        let (base, slot, _mount, _admin) = fixture("vanish");
+        let sibling = slot.join("sibling");
+        let worktree = sibling.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let admin = base
+            .join("outside")
+            .join(".git")
+            .join("worktrees")
+            .join("linked");
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
         let gone = slot.join("gone");
         let slot_root = slot.clone();
         let list_of = move |path: &Path| -> std::io::Result<Vec<(String, PathBuf, bool)>> {
             if path == slot_root {
-                Ok(vec![("gone".to_string(), gone.clone(), true)])
+                Ok(vec![
+                    ("gone".to_string(), gone.clone(), true),
+                    ("sibling".to_string(), sibling.clone(), true),
+                ])
             } else {
                 super::read_directory(path)
             }
         };
+        let one_device = |_path: &Path| -> Option<u64> { Some(1) };
         let outcome = scan_undeclared_nested_linked(
             &slot,
             &BTreeSet::new(),
@@ -7386,6 +7471,32 @@ mod nested_scan_tests {
             600.0,
         );
         assert_eq!(outcome.mounts, vec![(slot.join("gone"), Some(2))]);
+        assert_eq!(
+            outcome.found.map(|item| item.0),
+            Some(slot.join("sibling").join("wt"))
+        );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scan_missing_root_refuses() {
+        // #2757 (liaison 1720): a slot root gone at scan start can
+        // be a vanished mount; both editions refuse, never pass.
+        let base = std::env::temp_dir().join(format!(
+            "wrkslots-nested-scan-missing-{}",
+            std::process::id()
+        ));
+        let slot = base.join("slot");
+        let one_device = |_path: &Path| -> Option<u64> { Some(1) };
+        let outcome = scan_undeclared_nested_linked(
+            &slot,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &one_device,
+            &super::read_directory,
+            600.0,
+        );
+        assert_eq!(outcome.mounts, vec![(slot.clone(), Some(2))]);
+        assert!(outcome.found.is_none());
     }
 }

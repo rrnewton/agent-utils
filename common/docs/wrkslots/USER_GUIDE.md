@@ -1192,7 +1192,8 @@ file is probed), a declared Git checkout on its own mount is walked as usual, an
 mount point inside the slot refuses the removal by name with the declare-or-move remedy,
 deleting nothing; a directory whose lstat or listing fails refuses with a restore-access
 remedy, and one failing with a dead-FUSE errno (ENOTCONN, EIO) with the dead-mount remedy
-instead. The
+instead; an entry that vanishes mid-scan, or a `.git` marker that cannot be stated, also
+refuses. The
 scan is bounded by a CPU hang backstop of 600 CPU-seconds (about 49x the scan measured over
 a 255,100-directory tree); raise it for one invocation with `--scan-seconds SECONDS` on
 `remove`, `remove-validate-batch` or `retire-pending`, for example
