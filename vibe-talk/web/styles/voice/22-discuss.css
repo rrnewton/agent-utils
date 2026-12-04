@@ -998,6 +998,10 @@
   }
 
   #screen-main[data-discuss="docked"] > #connection-banner,
+  /* `#2720 vibe-talk-summaries-banner-dismiss`: the health banner and its marker hold the
+     reading column too, so the sheet never covers the banner's x (R9). */
+  #screen-main[data-discuss="docked"] > #summarizer-health-banner,
+  #screen-main[data-discuss="docked"] > #summarizer-health-marker,
   #screen-main[data-discuss="docked"] > #channel-navigation,
   #screen-main[data-discuss="docked"] > #channel-freshness-anchor,
   #screen-main[data-discuss="docked"] > #scroll-area {

@@ -1098,6 +1098,9 @@
   }
 
   #screen-main[data-columns="two"] > #connection-banner,
+  /* `#2720 vibe-talk-summaries-banner-dismiss`: as in the docked Discuss column above. */
+  #screen-main[data-columns="two"] > #summarizer-health-banner,
+  #screen-main[data-columns="two"] > #summarizer-health-marker,
   #screen-main[data-columns="two"] > #channel-navigation,
   #screen-main[data-columns="two"] > #channel-freshness-anchor,
   #screen-main[data-columns="two"] > #scroll-area {
