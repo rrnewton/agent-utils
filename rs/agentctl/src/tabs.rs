@@ -336,18 +336,25 @@ pub fn shape_preview(
                 .to_owned();
             let mut parts = vec![reason];
             if let Some(pane_id) = row.pane_id.clone() {
-                if let Some(seat) = live_seat_by_tab.get(&row.tab_id) {
-                    parts.push(format!("the tab keeps {seat}'s live seat"));
-                }
                 if let Some(remaining) = remaining {
                     parts.push(format!("{}s of grace remaining", remaining.ceil() as u64));
                 }
                 // The verdict names the pane (and `pane_id` carries
-                // it); `label` stays the tab's label as documented.
-                row.verdict = format!(
-                    "preview: would close pane {pane_id} after grace ({})",
-                    parts.join("; ")
-                );
+                // it); `label` stays the tab's label as documented. A
+                // tab with a live seat says so outside the reason, so
+                // a reader who sees the seat's tab label never reads
+                // the row as closing that seat (liaison 1722).
+                row.verdict = match live_seat_by_tab.get(&row.tab_id) {
+                    Some(seat) => format!(
+                        "preview: would close pane {pane_id} after grace ({}); \
+                         the tab keeps {seat}'s live seat",
+                        parts.join("; ")
+                    ),
+                    None => format!(
+                        "preview: would close pane {pane_id} after grace ({})",
+                        parts.join("; ")
+                    ),
+                };
             } else {
                 if let Some(remaining) = remaining {
                     parts.push(format!("{}s of grace remaining", remaining.ceil() as u64));
@@ -1256,7 +1263,7 @@ mod tests {
         assert_eq!(
             split.row.verdict,
             "preview: would close pane w1:p2 after grace \
-             (bare idle shell; the tab keeps agent-a's live seat; 590s of grace remaining)"
+             (bare idle shell; 590s of grace remaining); the tab keeps agent-a's live seat"
         );
         assert!(shaped
             .iter()
