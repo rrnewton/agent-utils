@@ -2238,6 +2238,7 @@ mod tests {
         super::super::lattice_checks::a_stale_mark_cannot_undo_a_forget(&store).await;
         super::super::lattice_checks::post_keys_are_kept_and_bounded(&FakeStore::new()).await;
         super::super::lattice_checks::outbox_posts_are_kept_and_dropped(&FakeStore::new()).await;
+        super::super::lattice_checks::outbox_batch_filing_is_atomic(&FakeStore::new()).await;
         super::super::lattice_checks::reply_pointers_are_kept_in_order(&FakeStore::new()).await;
     }
 

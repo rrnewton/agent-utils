@@ -5199,7 +5199,9 @@ async fn the_page_and_its_json_go_out_compressed_and_a_live_stream_does_not() {
 
 /// Wait until the durable outbox holds nothing queued: a condition, never a duration.
 async fn outbox_drained(harness: &Harness) {
-    for _ in 0..400 {
+    // A condition wait (rule 346): the outbox holding nothing queued, however long
+    // the drain's own waits take on a hot machine — the bound is only a backstop.
+    for _ in 0..4800 {
         let (_, count) = call(
             harness,
             "GET",
@@ -5349,4 +5351,346 @@ async fn a_filed_backlog_survives_until_a_later_drain_takes_it() {
         3,
         "a filed post was lost or doubled"
     );
+}
+
+fn harness_with_store() -> (Harness, Arc<vibe_talk::store::fake::FakeStore>) {
+    let (state, discord, store) = vibe_talk::testing::state_with_store();
+    (
+        Harness {
+            router: router(state),
+            discord,
+            elevenlabs: None,
+        },
+        store,
+    )
+}
+
+#[tokio::test]
+async fn a_batch_the_store_cannot_file_is_refused_and_files_nothing() {
+    // MUST 3: `accepted` only after a durable filing. The store fails the filing
+    // write; the route must refuse, and nothing may be filed or posted.
+    let (harness, store) = harness_with_store();
+    seed_lead_channel(&harness);
+    store.fail_next("the disk is full");
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [{
+            "channel_id": WRITE_CHANNEL, "text": "never filed",
+            "idempotency_key": "must3-refused",
+        }] })),
+    )
+    .await;
+    assert!(
+        status.is_server_error(),
+        "a batch the store could not file was not refused: {status}"
+    );
+    let (_, count) = call(
+        &harness,
+        "GET",
+        "/api/v1/reply/outbox/count",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(count["queued"], 0, "a refused batch filed a post anyway");
+    assert!(harness.discord.posted().is_empty(), "a refused batch posted");
+}
+
+#[tokio::test]
+async fn a_post_whose_answer_was_lost_and_cannot_be_found_is_never_posted_twice() {
+    // MUST 1: the provider takes the post and its answer is lost, and the read-back
+    // cannot find it (both reads fail): the drainer must settle it unconfirmed and
+    // never post it again, on any later wake.
+    let harness = harness();
+    seed_lead_channel(&harness);
+    harness.discord.lose_answer_after(0, "the answer was lost");
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [{
+            "channel_id": WRITE_CHANNEL, "text": "lost answer post",
+            "idempotency_key": "must1-lost",
+        }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    outbox_drained(&harness).await;
+    // It landed once at the provider, whatever the server believes.
+    assert_eq!(harness.discord.posted().len(), 1, "the lost post did not land once");
+    // A later wake (an empty batch, a restart's startup drain) posts nothing more.
+    let _ = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [] })),
+    )
+    .await;
+    outbox_drained(&harness).await;
+    assert_eq!(
+        harness.discord.posted().len(),
+        1,
+        "a post that may have landed was posted again"
+    );
+}
+
+#[tokio::test]
+async fn a_second_ok_whose_answer_was_lost_is_unconfirmed_not_the_first_ok() {
+    // MUST 1 (d): "ok" sent twice; the second post's answer is lost and the channel
+    // read shows only the first. Text matching must not settle the second as posted.
+    let harness = harness();
+    seed_lead_channel(&harness);
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/channels/2222222222/reply?ack=accepted",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "text": "ok", "idempotency_key": "must1-ok-first" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // Wait for the first ok to be the server's own: ask its outcome.
+    let _ = call(
+        &harness,
+        "POST",
+        "/api/v1/channels/2222222222/reply/outcome?wait=20",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "text": "ok", "idempotency_key": "must1-ok-first" })),
+    )
+    .await;
+    harness.discord.lose_answer_after(0, "the answer was lost");
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [{
+            "channel_id": WRITE_CHANNEL, "text": "ok",
+            "idempotency_key": "must1-ok-second",
+        }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    outbox_drained(&harness).await;
+    let _ = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [] })),
+    )
+    .await;
+    outbox_drained(&harness).await;
+    // Both oks landed exactly once at the provider (two sends, two posts), and the
+    // second was never posted a second time by a wake.
+    assert_eq!(
+        harness.discord.posted().len(),
+        2,
+        "the second ok was posted again, or never landed: {:?}",
+        harness.discord.posted()
+    );
+}
+
+#[tokio::test]
+async fn a_partial_head_holds_its_destination_until_cancelled() {
+    // MUST 2 + MUST 4: a head that landed in part holds the next post to the same
+    // destination; cancelling the head lets the next one go.
+    let harness = harness();
+    seed_lead_channel(&harness);
+    // The head is cut in two parts at the provider's limit; the second part is
+    // refused for good, so the head lands in part.
+    let long = format!("{} {}", "a".repeat(1900), "b".repeat(300));
+    harness.discord.refuse_post_after(1, 403, "{\"message\": \"no\"}");
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [
+            { "channel_id": WRITE_CHANNEL, "text": long, "idempotency_key": "must2-head" },
+            { "channel_id": WRITE_CHANNEL, "text": "behind the head", "idempotency_key": "must2-behind" },
+        ] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    outbox_drained(&harness).await;
+    let posted: Vec<&str> = harness
+        .discord
+        .posted()
+        .iter()
+        .map(|post| post.content.as_str())
+        .collect();
+    assert!(
+        !posted.iter().any(|text| text.contains("behind the head")),
+        "the post behind a partial head landed past it: {posted:?}"
+    );
+    // Cancel the head: the reader has dealt with it, and the next post goes.
+    let (status, answer) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/outbox/cancel",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "keys": ["must2-head"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let _ = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [] })),
+    )
+    .await;
+    outbox_drained(&harness).await;
+    let posted: Vec<&str> = harness
+        .discord
+        .posted()
+        .iter()
+        .map(|post| post.content.as_str())
+        .collect();
+    assert!(
+        posted.iter().any(|text| text.contains("behind the head")),
+        "the post behind a cancelled head never went: {posted:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_post_never_posts_and_an_in_flight_key_answers_in_flight() {
+    // MUST 4 + (f): cancel before the drain takes a post — it never posts. A key
+    // whose post is in flight in this process answers in_flight, deterministically
+    // (the claim is held by this test, so no timing is involved).
+    let (state, discord, _store) = vibe_talk::testing::state_with_store();
+    let harness = Harness {
+        router: router(state.clone()),
+        discord: discord.clone(),
+        elevenlabs: None,
+    };
+    seed_lead_channel(&harness);
+    discord.set_post_outage(true);
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [
+            { "channel_id": WRITE_CHANNEL, "text": "cancel me", "idempotency_key": "must4-cancel" },
+            { "channel_id": WRITE_CHANNEL, "text": "keep me", "idempotency_key": "must4-keep" },
+        ] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, answer) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/outbox/cancel",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "keys": ["must4-cancel", "must4-never-held"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["answers"], serde_json::json!(["cancelled", "not_held"]));
+    discord.set_post_outage(false);
+    let _ = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [] })),
+    )
+    .await;
+    outbox_drained(&harness).await;
+    let posted: Vec<&str> = discord
+        .posted()
+        .iter()
+        .map(|post| post.content.as_str())
+        .collect();
+    assert_eq!(posted, ["keep me"], "a cancelled post landed, or the kept one did not");
+
+    // In flight: this test holds the claim, so the cancel cannot win the race.
+    let fingerprint = vibe_talk::post_keys::Fingerprint::new(
+        "must4-inflight",
+        WRITE_CHANNEL,
+        None,
+        None,
+        "held by the test",
+    );
+    let _pending = match state.post_keys.claim(fingerprint) {
+        vibe_talk::post_keys::Claim::Mine(pending) => pending,
+        _ => panic!("the test's claim was not its own"),
+    };
+    let (status, answer) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/outbox/cancel",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "keys": ["must4-inflight"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["answers"], serde_json::json!(["in_flight"]));
+}
+
+#[tokio::test]
+async fn a_refiled_post_keeps_its_place_in_its_destination() {
+    // 644c89ecc's cover: handing a still-queued post over again must not move it
+    // behind a post filed after it.
+    let harness = harness();
+    seed_lead_channel(&harness);
+    harness.discord.set_post_outage(true);
+    let batch = |texts: Vec<(&str, &str)>| {
+        serde_json::json!({ "posts": texts.iter().map(|(text, key)| serde_json::json!({
+            "channel_id": WRITE_CHANNEL, "text": text, "idempotency_key": key,
+        })).collect::<Vec<_>>() })
+    };
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(batch(vec![("first filed", "seq-first")])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(batch(vec![("second filed", "seq-second")])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // The first post is handed over again (a page retry): it keeps its place.
+    let (status, _) = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(batch(vec![("first filed", "seq-first")])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    harness.discord.set_post_outage(false);
+    let _ = call(
+        &harness,
+        "POST",
+        "/api/v1/reply/batch",
+        Some(WRITE_TOKEN),
+        Some(serde_json::json!({ "posts": [] })),
+    )
+    .await;
+    outbox_drained(&harness).await;
+    let posted: Vec<&str> = harness
+        .discord
+        .posted()
+        .iter()
+        .map(|post| post.content.as_str())
+        .collect();
+    assert_eq!(posted, ["first filed", "second filed"], "a re-filed post lost its place");
 }

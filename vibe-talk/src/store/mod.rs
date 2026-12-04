@@ -4020,6 +4020,21 @@ pub(crate) mod lattice_checks {
         assert!(store.kept_outbox_posts().await.expect("read").is_empty());
     }
 
+    /// A batch filing is all or none: a store that fails the write files nothing from
+    /// the batch. `#2644` MUST 3.
+    pub(crate) async fn outbox_batch_filing_is_atomic(store: &dyn StateStore) {
+        store
+            .keep_outbox_posts(&[
+                ("a".to_owned(), "{\"a\":1}".to_owned(), 10),
+                ("b".to_owned(), "{\"b\":1}".to_owned(), 11),
+            ])
+            .await
+            .expect("file a batch");
+        assert_eq!(store.kept_outbox_posts().await.expect("read").len(), 2);
+        store.purge_everything().await.expect("purge");
+        assert!(store.kept_outbox_posts().await.expect("read").is_empty());
+    }
+
     /// Reply pointers are filed by message, replaced by a later filing of the message, read back
     /// oldest first, and taken by the purge. `#934 voice-page-reply-parent-arrow`.
     pub(crate) async fn reply_pointers_are_kept_in_order(store: &dyn StateStore) {

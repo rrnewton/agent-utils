@@ -9319,6 +9319,7 @@ mod tests {
         super::super::lattice_checks::a_stale_mark_cannot_undo_a_forget(&store).await;
         super::super::lattice_checks::post_keys_are_kept_and_bounded(&store).await;
         super::super::lattice_checks::outbox_posts_are_kept_and_dropped(&store).await;
+        super::super::lattice_checks::outbox_batch_filing_is_atomic(&store).await;
         super::super::lattice_checks::reply_pointers_are_kept_in_order(&store).await;
         // Both survive a restart: they are rows, not memory.
         let channel = ChannelId("1111111111".to_owned());
