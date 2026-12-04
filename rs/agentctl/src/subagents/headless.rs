@@ -81,7 +81,15 @@ fn log_tail(path: &Path) -> String {
     if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut bytes).is_err() {
         return format!("(the log at {} could not be read)", path.display());
     }
-    text_tail(&String::from_utf8_lossy(&bytes), "(the log is empty)")
+    let text = String::from_utf8_lossy(&bytes);
+    // A mid-line start can cut a masked keyword, leaving a fragment that no
+    // longer masks: drop that first partial line.
+    let text = if start > 0 {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &text
+    };
+    text_tail(text, "(the log is empty)")
 }
 
 /// The bounded, masked tail of `text`, oldest first.
@@ -134,19 +142,19 @@ fn wrapper_exit(child: &mut std::process::Child, pid: u32, log_path: &Path) -> O
 /// The named failure for a systemd wrapper whose unit is `state`, if `state`
 /// is terminal: a wrapper that exits cleanly before opening its socket (it
 /// honors a recorded stop, #2695) leaves its `Restart=on-failure` unit
-/// `inactive`, which is as final as `failed`.
+/// `inactive`, which is as final as `failed`. Journal text is the caller's.
 fn systemd_exit(unit: &str, state: &str, result: &str, status: &str) -> Option<String> {
     if state != "failed" && state != "inactive" {
         return None;
     }
     Some(format!(
-        "the headless wrapper unit {unit} is {state} before opening its control socket (Result={result}, ExecMainStatus={status}); journal tail:\n{}",
-        journal_tail(unit)
+        "the headless wrapper unit {unit} is {state} before opening its control socket (Result={result}, ExecMainStatus={status})"
     ))
 }
 
-/// Whether the systemd wrapper `unit` has exited before opening its socket.
-fn systemd_wrapper_exit(unit: &str) -> Option<String> {
+/// One `systemctl show` of `unit` as key/value pairs (systemd prints in its
+/// own order, and a not-loaded unit prints fewer lines).
+fn systemd_show(unit: &str) -> Vec<(String, String)> {
     let shown = std::process::Command::new(crate::restore::systemctl_program())
         .args([
             "--user",
@@ -157,30 +165,46 @@ fn systemd_wrapper_exit(unit: &str) -> Option<String> {
             "Result",
             "-p",
             "ExecMainStatus",
-            "--value",
+            "-p",
+            "MainPID",
             unit,
         ])
         .output()
         .ok()
         .and_then(|out| String::from_utf8(out.stdout).ok())
         .unwrap_or_default();
-    let mut fields = shown.lines();
-    systemd_exit(
+    shown
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            Some((key.trim().to_owned(), value.trim().to_owned()))
+        })
+        .collect()
+}
+
+fn shown_value<'a>(shown: &'a [(String, String)], key: &str) -> &'a str {
+    shown
+        .iter()
+        .find(|(name, _)| name == key)
+        .map_or("", |(_, value)| value.as_str())
+}
+
+/// Whether the systemd wrapper `unit` has exited before opening its socket.
+fn systemd_wrapper_exit(unit: &str) -> Option<String> {
+    let shown = systemd_show(unit);
+    let named = systemd_exit(
         unit,
-        fields.next().unwrap_or_default().trim(),
-        fields.next().unwrap_or_default().trim(),
-        fields.next().unwrap_or_default().trim(),
-    )
+        shown_value(&shown, "ActiveState"),
+        shown_value(&shown, "Result"),
+        shown_value(&shown, "ExecMainStatus"),
+    )?;
+    Some(format!("{named}; journal tail:\n{}", journal_tail(unit)))
 }
 
 /// The main pid of systemd `unit`, or 0 when it has none yet.
 fn systemd_main_pid(unit: &str) -> u32 {
-    std::process::Command::new(crate::restore::systemctl_program())
-        .args(["--user", "show", "-p", "MainPID", "--value", unit])
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|text| text.trim().parse::<u32>().ok())
+    shown_value(&systemd_show(unit), "MainPID")
+        .parse::<u32>()
         .unwrap_or(0)
 }
 
@@ -193,7 +217,7 @@ fn wait_for_control_socket(
     socket: &Path,
     label: &str,
     stop_hint: &str,
-    expected_pid: Option<u32>,
+    mut expected_pid: impl FnMut() -> Option<u32>,
     backstop: Duration,
     mut exited: impl FnMut() -> Option<String>,
 ) -> Result<Value> {
@@ -201,10 +225,13 @@ fn wait_for_control_socket(
     let mut probe = Duration::from_millis(25);
     let mut last: String;
     loop {
+        // Re-read every probe: a unit that restarted its wrapper answers
+        // from its new main pid, which is the pid to accept (#2742).
+        let expected = expected_pid();
         match hcontrol::request(socket, &json!({"op": "status"}), Duration::from_secs(2)) {
             Ok(answer)
                 if answer["ok"] == true
-                    && expected_pid.is_none_or(|pid| {
+                    && expected.is_none_or(|pid| {
                         answer["wrapper_pid"].as_u64() == Some(u64::from(pid))
                     }) =>
             {
@@ -214,7 +241,7 @@ fn wait_for_control_socket(
                 last = format!(
                     "the socket answered from pid {} instead of {}",
                     answer["wrapper_pid"],
-                    expected_pid.unwrap_or_default()
+                    expected.unwrap_or_default()
                 );
             }
             Ok(answer) => {
@@ -830,12 +857,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         run_systemctl(&["daemon-reload"])?;
         run_systemctl(&["enable", "--now", &unit])?;
         let socket = hcontrol::socket_path(&self.directory(agent_name)?);
-        let expected = systemd_main_pid(&unit);
+        let pid_unit = unit.clone();
         wait_for_control_socket(
             &socket,
             &format!("the headless wrapper unit {unit}"),
             &format!("stop it with systemctl --user stop {unit}"),
-            (expected != 0).then_some(expected),
+            move || match systemd_main_pid(&pid_unit) {
+                0 => None,
+                pid => Some(pid),
+            },
             CONTROL_SOCKET_BACKSTOP,
             || systemd_wrapper_exit(&unit),
         )?;
@@ -867,11 +897,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// that reports success before the wrapper can be spoken to is no start.
     fn wait_for_unit_wrapper(&self, agent_name: &str, unit: &str) -> Result<()> {
         let socket = hcontrol::socket_path(&self.directory(agent_name)?);
+        let owned = unit.to_owned();
         wait_for_control_socket(
             &socket,
             &format!("the headless wrapper unit {unit}"),
             &format!("stop it with systemctl --user stop {unit}"),
-            None,
+            move || match systemd_main_pid(&owned) {
+                0 => None,
+                pid => Some(pid),
+            },
             CONTROL_SOCKET_BACKSTOP,
             || systemd_wrapper_exit(unit),
         )?;
@@ -917,8 +951,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "the headless wrapper (pid {pid}, log {})",
                 log_path.display()
             ),
-            &format!("stop it with agentctl stop {agent_name}"),
-            Some(pid),
+            &format!("kill {pid} and start again, or retire it with agentctl stop {agent_name}"),
+            move || Some(pid),
             CONTROL_SOCKET_BACKSTOP,
             || wrapper_exit(&mut child, pid, &log_path),
         );
@@ -2205,7 +2239,7 @@ mod tests {
                 &wait_socket,
                 "the fake wrapper",
                 "stop it",
-                None,
+                || None,
                 Duration::from_secs(60),
                 || None,
             )
@@ -2241,7 +2275,7 @@ mod tests {
             &socket,
             "the fake wrapper",
             "stop it",
-            Some(pid),
+            move || Some(pid),
             Duration::from_secs(60),
             || wrapper_exit(&mut child, pid, &log_path),
         )
@@ -2250,6 +2284,73 @@ mod tests {
         assert!(named.contains(&format!("pid {pid}")), "{named}");
         assert!(named.contains("exit status: 3"), "{named}");
         assert!(named.contains("boom: cannot start"), "{named}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A fake wrapper answering status as pid 222 until told to stop.
+    fn serve_as_pid(dir: &Path) -> std::thread::JoinHandle<()> {
+        let path = hcontrol::socket_path(dir);
+        std::thread::spawn(move || {
+            let (sender, receiver) = hcontrol::channel();
+            hcontrol::serve(&path, sender, |request| request).unwrap();
+            while let Ok(request) = receiver.recv() {
+                let _ = request.reply.send(json!({"ok": true, "wrapper_pid": 222}));
+            }
+        })
+    }
+
+    #[test]
+    fn control_socket_wait_accepts_a_restarted_wrappers_new_pid() {
+        // #2742 MUST-1: a unit's first wrapper exits and systemd restarts it;
+        // the healthy second wrapper answers from its new main pid, which
+        // the wait must accept instead of holding the stale first pid.
+        let dir =
+            std::env::temp_dir().join(format!("agentctl-ctlsocket-restart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let server = serve_as_pid(&dir);
+        let socket = hcontrol::socket_path(&dir);
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&reads);
+        let answer = wait_for_control_socket(
+            &socket,
+            "the fake unit",
+            "stop it",
+            move || {
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Some(111)
+                } else {
+                    Some(222)
+                }
+            },
+            Duration::from_secs(60),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(answer["wrapper_pid"], 222);
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_socket_wait_refuses_a_foreign_pid() {
+        let dir =
+            std::env::temp_dir().join(format!("agentctl-ctlsocket-foreign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let server = serve_as_pid(&dir);
+        let socket = hcontrol::socket_path(&dir);
+        let error = wait_for_control_socket(
+            &socket,
+            "the fake unit",
+            "stop it",
+            || Some(111),
+            Duration::from_secs(60),
+            || Some("the wrapper is gone".to_owned()),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("the wrapper is gone"), "{error}");
+        drop(server);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2290,6 +2391,19 @@ mod tests {
         let tail = log_tail(&log_path);
         assert!(!tail.contains("abc123secret"), "{tail}");
         assert!(tail.contains("last line"), "{tail}");
+        // Over the 8 KiB read window: only the bounded tail survives.
+        let mut big = b"token=abc123secret\n".to_vec();
+        big.extend(
+            std::iter::repeat_n(b"filler line\n", 1000)
+                .flatten()
+                .copied(),
+        );
+        big.extend_from_slice(b"last line\n");
+        fs::write(&log_path, big).unwrap();
+        let tail = log_tail(&log_path);
+        assert!(!tail.contains("abc123secret"), "{tail}");
+        assert!(tail.contains("last line"), "{tail}");
+        assert!(tail.len() <= 8192, "{}", tail.len());
         assert_eq!(text_tail("", "(no journal lines)"), "(no journal lines)");
         let _ = fs::remove_dir_all(&dir);
     }

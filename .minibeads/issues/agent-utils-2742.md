@@ -31,3 +31,5 @@ Starting (or restarting, reviving or handing back) a headless agent waits a fixe
 # Notes
 
 Sighting: a console test on a loaded gate host failed at start with "the headless wrapper (pid N) did not open its control socket within 10 s" (2026-12-01). Owner rule: nothing real-time-sensitive; wait on events or conditions with generous backstops, and every check passes with the host above 75% CPU. Related: #565 headless-coordinator, #671 headless-approval-surface, #1879, #2695.
+
+Test-environment note (2026-12-03): under a long lane TMPDIR the existing wrapper tests `queued_items_at_an_idle_boundary_arrive_as_one_prompt_owner_first`, `console_input_from_inside_the_harness_is_refused_and_logged` and `a_bare_interrupt_holds_the_queue_until_a_console_line` fail at fixture setup because their control-socket path exceeds the 108-byte Unix socket limit; the same three pass with the default temp dir. Both runs are recorded in the lane evidence; the latent path-length gap is #2755, not this issue.
