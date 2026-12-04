@@ -961,7 +961,7 @@ test("`#624 voice-page-modularity`: the outbox composition makes the store, the 
 test("`#2644 vibe-talk-send-backlog-server-drain`: the whole backlog goes in one batch, rows stay pending until their settle events, and an older server falls back", async () => {
   const { createOutboxDispatch, createOutboxStore } = OUTBOX;
   const flush = async () => { for (let i = 0; i < 30; i += 1) await Promise.resolve(); };
-  const makeDispatch = (batch, calls) => {
+  const makeDispatch = (batch, calls, placeReplyTarget = async () => "thread") => {
     const saved = new Map();
     const storage = {
       getItem: (key) => saved.get(key) ?? null,
@@ -981,7 +981,7 @@ test("`#2644 vibe-talk-send-backlog-server-drain`: the whole backlog goes in one
       token: () => "tok", identity: () => "me", online: () => true,
       channelWritable: () => true, originView: () => "main", persist: () => store.save(),
       renderOutgoing: () => {}, renderRows: () => {},
-      placeReplyTarget: async () => "thread",
+      placeReplyTarget,
       postsOnce: () => true, serviceOf: () => "upstream",
       readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
       refusalWords: () => "", redact: (text) => text, threadOf: () => null,
@@ -993,17 +993,22 @@ test("`#2644 vibe-talk-send-backlog-server-drain`: the whole backlog goes in one
     return { store, dispatch };
   };
 
-  // One batch, in the order written, and no per-message POST at all.
+  // A backlog — three sends waiting behind an unplaced reply — goes in one batch, in
+  // the order written, when the reply is dismissed, and no per-message POST at all.
   const batches = [];
   const singleCalls = [];
   const { store, dispatch } = makeDispatch(async (posts) => {
     batches.push(posts.map((post) => post.text));
     return { accepted: posts.map((post) => post.idempotency_key) };
-  }, singleCalls);
+  }, singleCalls, () => new Promise(() => {}));
   const request = (text, threadId) => ({ channel: "c", threadId, replyTo: null, text, marksRead: null });
+  void dispatch.queue({ channel: "c", threadId: null, replyTo: "m1", text: "head", marksRead: null, placement: "unknown" });
   void dispatch.queue(request("A", "t1"));
   void dispatch.queue(request("B", "t1"));
   void dispatch.queue(request("C", "t2"));
+  await flush();
+  const head = [...store.values()].find((entry) => entry.text === "head");
+  dispatch.drop(head.id);
   await flush();
   assert.deepStrictEqual(batches, [["A", "B", "C"]], "the backlog did not go in one batch, in order");
   assert.deepStrictEqual(singleCalls, [], "a handed-over post also went one at a time");

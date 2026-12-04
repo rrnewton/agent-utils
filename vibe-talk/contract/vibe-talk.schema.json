@@ -2249,6 +2249,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "retryable": {
+          "default": false,
+          "description": "A failed post whose failure was a moment, not an answer: the server still holds\nit queued, and the page may hand it over again on its own schedule. Absent in\nevents published before the field existed, which name permanent failures.",
+          "type": "boolean"
+        },
         "state": {
           "description": "`posted`, `partial` or `failed`.",
           "type": "string"
@@ -2265,7 +2270,8 @@
         "key",
         "channel_id",
         "state",
-        "posted"
+        "posted",
+        "retryable"
       ],
       "type": "object"
     },

@@ -1721,6 +1721,12 @@ declare namespace VibeTalk {
      */
     posted: number;
     /**
+     * A failed post whose failure was a moment, not an answer: the server still holds
+     * it queued, and the page may hand it over again on its own schedule. Absent in
+     * events published before the field existed, which name permanent failures.
+     */
+    retryable: boolean;
+    /**
      * `posted`, `partial` or `failed`.
      */
     state: string;

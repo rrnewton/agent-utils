@@ -1943,6 +1943,7 @@ async fn the_purge_route_erases_all_three_records_and_leaves_the_store_usable() 
             "post_keys",
             "reply_pointers",
             "discuss_records",
+            "send_outbox",
             "thread_class",
             "composer_drafts",
             "message_cache"

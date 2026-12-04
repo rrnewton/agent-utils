@@ -23615,7 +23615,7 @@ return errors === 0;
 validate319.evaluated = {"props":{"as_of":true,"authors":true,"channel_id":true,"entries":true,"more_before":true,"newer":true,"reaches_start":true,"total":true,"total_exact":true,"view":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.LiveSendSettledEvent = validate322;
-const schema215 = {"properties":{"channel_id":{"$ref":"#/$defs/ChannelId"},"detail":{"type":["string","null"]},"key":{"type":"string"},"parts":{"items":{"$ref":"#/$defs/Message"},"type":"array"},"posted":{"format":"uint","minimum":0,"type":"integer"},"state":{"type":"string"},"unsent":{"type":["string","null"]}},"required":["key","channel_id","state","posted"],"type":"object"};
+const schema215 = {"properties":{"channel_id":{"$ref":"#/$defs/ChannelId"},"detail":{"type":["string","null"]},"key":{"type":"string"},"parts":{"items":{"$ref":"#/$defs/Message"},"type":"array"},"posted":{"format":"uint","minimum":0,"type":"integer"},"retryable":{"default":false,"type":"boolean"},"state":{"type":"string"},"unsent":{"type":["string","null"]}},"required":["key","channel_id","state","posted","retryable"],"type":"object"};
 
 function validate322(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -23630,7 +23630,7 @@ evaluated0.items = undefined;
 if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
-if(((((data.key === undefined) && (missing0 = "key")) || ((data.channel_id === undefined) && (missing0 = "channel_id"))) || ((data.state === undefined) && (missing0 = "state"))) || ((data.posted === undefined) && (missing0 = "posted"))){
+if((((((data.key === undefined) && (missing0 = "key")) || ((data.channel_id === undefined) && (missing0 = "channel_id"))) || ((data.state === undefined) && (missing0 = "state"))) || ((data.posted === undefined) && (missing0 = "posted"))) || ((data.retryable === undefined) && (missing0 = "retryable"))){
 validate322.errors = [{instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0},message:"must have required property '"+missing0+"'"}];
 return false;
 }
@@ -23723,10 +23723,10 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.state !== undefined){
+if(data.retryable !== undefined){
 const _errs13 = errors;
-if(typeof data.state !== "string"){
-validate322.errors = [{instancePath:instancePath+"/state",schemaPath:"#/properties/state/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+if(typeof data.retryable !== "boolean"){
+validate322.errors = [{instancePath:instancePath+"/retryable",schemaPath:"#/properties/retryable/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
 return false;
 }
 var valid0 = _errs13 === errors;
@@ -23735,17 +23735,30 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.unsent !== undefined){
-let data7 = data.unsent;
+if(data.state !== undefined){
 const _errs15 = errors;
-if((typeof data7 !== "string") && (data7 !== null)){
-validate322.errors = [{instancePath:instancePath+"/unsent",schemaPath:"#/properties/unsent/type",keyword:"type",params:{type: schema215.properties.unsent.type},message:"must be string,null"}];
+if(typeof data.state !== "string"){
+validate322.errors = [{instancePath:instancePath+"/state",schemaPath:"#/properties/state/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
 var valid0 = _errs15 === errors;
 }
 else {
 var valid0 = true;
+}
+if(valid0){
+if(data.unsent !== undefined){
+let data8 = data.unsent;
+const _errs17 = errors;
+if((typeof data8 !== "string") && (data8 !== null)){
+validate322.errors = [{instancePath:instancePath+"/unsent",schemaPath:"#/properties/unsent/type",keyword:"type",params:{type: schema215.properties.unsent.type},message:"must be string,null"}];
+return false;
+}
+var valid0 = _errs17 === errors;
+}
+else {
+var valid0 = true;
+}
 }
 }
 }
@@ -23763,7 +23776,7 @@ return false;
 validate322.errors = vErrors;
 return errors === 0;
 }
-validate322.evaluated = {"props":{"channel_id":true,"detail":true,"key":true,"parts":true,"posted":true,"state":true,"unsent":true},"dynamicProps":false,"dynamicItems":false};
+validate322.evaluated = {"props":{"channel_id":true,"detail":true,"key":true,"parts":true,"posted":true,"retryable":true,"state":true,"unsent":true},"dynamicProps":false,"dynamicItems":false};
 // ---- Ajv standalone output ends ----
 const variants = module.exports;
 const roots = ["ApiErrorBody","ClientConfigResponse","VoiceSession","TimelineResponse","PendingPostResponse","CommittedPostResponse","LiveMessageEvent","LiveDeleteEvent","LiveResetEvent","VibeTalkV1ServerFrame","VibeTalkV1ClientFrame","Message","ThreadSummary","PinsResponse","ThreadPinsResponse","ThreadPinChangeResponse","PinChangeResponse","UpstreamClearState","BookmarkResponse","UpstreamClearNowResponse","VoiceSettings","MessagesResponse","VoicePromptSettings","VoicePostPrefix","MessageCacheStatus","MessageCacheRequest","ClientSettings","ChannelHistoryState","HistoryModeRequest","SearchResponse","CatchupRequest","CatchupResponse","CatchupPreview","CatchupRecordResponse","CatchupFollowupRequest","CatchupFollowupResponse","CatchupUpdateRequest","TranscriptsResponse","LabelsResponse","LabelGroupsResponse","LabelGroupRequest","ComposerDrafts","PutComposerDraftRequest","PutComposerDraftResponse","DeleteComposerDraftRequest","LiveOlderEvent","LiveLabelsEvent","MessageLabelRequest","MessageLabelChangeResponse","MessageLabelsResponse","ThreadLayoutResponse","ChannelLayoutResponse","LiveSendSettledEvent"];
