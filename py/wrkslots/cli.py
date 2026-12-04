@@ -19857,9 +19857,10 @@ def _undeclared_nested_linked_worktree(
     lstat, no descent): a declared *Git* checkout on its own mount is
     walked exactly as on main, because agent teardown deletes through
     it and an undeclared linked worktree inside it must still refuse.
-    Every other mount root — and any directory whose lstat fails with
-    anything but ENOENT — is appended to ``undeclared_mounts`` so the
-    caller refuses it fail-closed by name.  Accepted residual: a
+    Every other mount root — and any directory whose lstat or
+    listing fails, for any errno — is appended to
+    ``undeclared_mounts`` (or the dead list) so the caller refuses it
+    fail-closed by name.  Accepted residual: a
     linked worktree of a repository declared by no record, hidden deep
     inside a *declared Eden* mount, is seen by neither this probe nor
     the registration loop; descending a declared Eden tree is the

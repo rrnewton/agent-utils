@@ -4987,8 +4987,8 @@ fn mount_refusal(mount: &Path, slot: &str, declared: bool, error: Option<i32>) -
 /// (their root `.git` file is still probed, no descent): a declared
 /// *Git* checkout on its own mount is walked exactly as before,
 /// because teardown deletes through it. Any other crossed mount —
-/// and any directory whose device cannot be read (other than one
-/// that vanished) — is reported so the caller refuses it fail-closed
+/// and any directory whose device cannot be read (a vanished one
+/// included) — is reported so the caller refuses it fail-closed
 /// by name. Accepted residual, as in Python: a linked worktree of a
 /// repository declared by no record, hidden deep inside a *declared
 /// Eden* mount, is not seen. Neither backstop can interrupt one
@@ -5095,7 +5095,7 @@ fn scan_undeclared_nested_linked(
         let probe_only = crossed && eden.contains(&directory);
         if !probe_only {
             // A directory that cannot be listed is filed, never
-            // skipped (#2757 MUST): only a vanished directory is.
+            // skipped (#2757 MUST), a vanished one included.
             let names = match list_of(&directory) {
                 Ok(names) => names,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -7357,9 +7357,16 @@ mod nested_scan_tests {
     }
 
     fn running_as_root() -> bool {
-        std::fs::read_to_string("/proc/self/loginuid")
-            .map(|text| text.trim() == "0")
-            .unwrap_or(false)
+        rustix::process::geteuid().is_root()
+    }
+
+    /// Restores a directory's mode even when the test panics.
+    struct ModeGuard(PathBuf);
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
     }
 
     #[test]
@@ -7376,6 +7383,7 @@ mod nested_scan_tests {
         std::fs::create_dir_all(&blocked).unwrap();
         std::fs::write(blocked.join(".git"), "gitdir: /elsewhere/worktrees/x\n").unwrap();
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let _guard = ModeGuard(blocked.clone());
         let one_device = |_path: &Path| -> Option<u64> { Some(1) };
         let outcome = scan_undeclared_nested_linked(
             &slot,
@@ -7403,6 +7411,7 @@ mod nested_scan_tests {
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(repo.join(".git"), "gitdir: /elsewhere/worktrees/x\n").unwrap();
         std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let _guard = ModeGuard(repo.clone());
         let declared: BTreeSet<PathBuf> = [repo.clone()].into_iter().collect();
         let one_device = |_path: &Path| -> Option<u64> { Some(1) };
         let outcome = scan_undeclared_nested_linked(
@@ -7460,12 +7469,11 @@ mod nested_scan_tests {
                 super::read_directory(path)
             }
         };
-        let one_device = |_path: &Path| -> Option<u64> { Some(1) };
         let outcome = scan_undeclared_nested_linked(
             &slot,
             &BTreeSet::new(),
             &BTreeSet::new(),
-            &one_device,
+            &super::directory_device,
             &list_of,
             600.0,
         );
@@ -7486,16 +7494,41 @@ mod nested_scan_tests {
             std::process::id()
         ));
         let slot = base.join("slot");
-        let one_device = |_path: &Path| -> Option<u64> { Some(1) };
         let outcome = scan_undeclared_nested_linked(
             &slot,
             &BTreeSet::new(),
             &BTreeSet::new(),
-            &one_device,
+            &super::directory_device,
             &super::read_directory,
             600.0,
         );
         assert_eq!(outcome.mounts, vec![(slot.clone(), Some(2))]);
         assert!(outcome.found.is_none());
+    }
+
+    #[test]
+    fn scan_unlistable_directory_files_through_real_lister() {
+        // #2757 MUST 2: a non-ENOENT read_dir error through the
+        // production lister files the directory; it is never
+        // swallowed into an empty listing. Skipped as root.
+        use std::os::unix::fs::PermissionsExt as _;
+        if running_as_root() {
+            return;
+        }
+        let (base, slot, _mount, _admin) = fixture("unlistable");
+        let blocked = slot.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _guard = ModeGuard(blocked.clone());
+        let outcome = scan_undeclared_nested_linked(
+            &slot,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &super::directory_device,
+            &super::read_directory,
+            600.0,
+        );
+        assert_eq!(outcome.mounts, vec![(blocked.clone(), Some(13))]);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

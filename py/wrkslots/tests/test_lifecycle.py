@@ -43120,6 +43120,7 @@ def test_scan_vanished_entry_refuses(
     assert str(parent / "gone") in str(caught.value)
     assert tree.is_dir()
 
+
 def test_scan_missing_root_refuses(tmp_path: Path) -> None:
     """#2757 (liaison 1720): a slot root gone at scan start refuses.
 
@@ -43133,6 +43134,63 @@ def test_scan_missing_root_refuses(tmp_path: Path) -> None:
     )
     assert found is None
     assert mounts == [missing]
+
+def test_scan_child_stat_vanish_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2757 MUST 1: a child deleted between listing and stat refuses.
+
+    The device check's lstat gets ENOENT for one child; its siblings
+    are still judged. Red on the old skip-at-that-line behaviour.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    gone = tree / "gone"
+    gone.mkdir()
+    (tree / "kept").mkdir()
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    real_lstat = os.lstat
+
+    def vanishing_lstat(path: str | Path) -> os.stat_result:
+        if Path(path) == gone:
+            raise OSError(errno.ENOENT, "no such file or directory")
+        return real_lstat(path)
+
+    monkeypatch.setattr(os, "lstat", vanishing_lstat)
+    with pytest.raises(
+        wrkslots.StateError, match="could not be listed or inspected"
+    ) as caught:
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    assert str(gone) in str(caught.value)
+
+
+def test_scan_errno_name_tables_match() -> None:
+    """#2757 SHOULD 1: the two errno-name copies are identical.
+
+    Each edition keeps its own literal table (one shared source is
+    impossible across the language boundary); this test is what
+    keeps the copies in step.
+    """
+
+    root = Path(wrkslots.__file__).resolve().parents[2]
+    rust = (root / "rs" / "wrkslotsd" / "src" / "remove_write.rs").read_text(
+        encoding="utf-8"
+    )
+    arms = {
+        int(number): name
+        for number, name in re.findall(r'(\d+) => " ([A-Z]+)"', rust)
+    }
+    assert arms == wrkslots._SCAN_ERRNO_NAMES
+
 
 
 
