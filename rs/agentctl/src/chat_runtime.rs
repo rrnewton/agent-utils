@@ -18675,6 +18675,10 @@ pub(crate) fn deliver_request_with(
             finish_raw_delivery(state, &record);
             Ok(CoordinatorDeliveryResult::Uncertain(detail))
         }
+        // Still waiting while the loop is stopping: a drain the stop cut short can end without an
+        // error but with a reason the stop caused (a readiness wait it ended), which is not why
+        // the request waits either, so it goes back as the pass found it (#2768).
+        Ok(Some(QueueMessageState::Pending) | None) if delivery.cancelled() => put_back(),
         Ok(Some(QueueMessageState::Pending) | None) => {
             let detail = operation_error
                 .or_else(|| blocked.map(|reason| format!("request remains pending: {reason}")))
@@ -23132,6 +23136,13 @@ pub(crate) mod tests {
         drain_error: Mutex<Option<String>>,
         /// Say that the loop running the delivery is stopping (#2768).
         stopping: Mutex<bool>,
+        /// How many times the queue's state was read.
+        message_state_reads: Mutex<u64>,
+        /// Refuse the queue read with this number (counted from 1) with this error, once.
+        message_state_error: Mutex<Option<(u64, String)>>,
+        /// End the next drain early with this reason, typing nothing, as a drain that stopped
+        /// before the queue's inbox was empty reports why.
+        drain_blocked: Mutex<Option<String>>,
     }
 
     impl CoordinatorDelivery for FakeDelivery {
@@ -23152,7 +23163,25 @@ pub(crate) mod tests {
             _agent_name: &str,
             _message_id: &str,
         ) -> std::result::Result<Option<QueueMessageState>, String> {
+            let mut reads = self.message_state_reads.lock().expect("read count lock");
+            *reads += 1;
+            let mut refusal = self.message_state_error.lock().expect("read error lock");
+            if let Some((_, error)) = refusal.take_if(|(at, _)| *at == *reads) {
+                return Err(error);
+            }
             Ok(*self.queue_state.lock().expect("queue state lock"))
+        }
+
+        fn drain_reporting(
+            &self,
+            agent_name: &str,
+            options: DrainOptions,
+        ) -> std::result::Result<Option<String>, String> {
+            if let Some(reason) = self.drain_blocked.lock().expect("drain blocked lock").take() {
+                *self.drains.lock().expect("drain lock") += 1;
+                return Ok(Some(reason));
+            }
+            self.drain(agent_name, options).map(|()| None)
         }
 
         fn submit(
@@ -30972,6 +31001,115 @@ A reply written only in your thinking is not delivered: print each pair as ordin
         let record = state.read_request(key).expect("request");
         assert_eq!(record.phase, RequestPhase::Pending);
         assert_eq!(record.delivery_error.as_deref(), Some(refused));
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// Why the request in [`waiting_request`] waits.
+    const WAITING: &str = "the headless wrapper is not running";
+
+    /// A bridge state holding one request, pending because [`WAITING`], and a delivery whose
+    /// queue still holds its prompt (#2768).
+    fn waiting_request(name: &str) -> (PathBuf, BridgeState, String, FakeDelivery) {
+        let root = temporary(name);
+        let state = BridgeState::initialize(&root, config()).expect("initialize state");
+        let admission = state
+            .admit_batch(&delivery(1, "cursor-1", "receipt-1"))
+            .expect("admit request");
+        let key = admission.new_request_keys[0].clone();
+        state
+            .set_delivery_phase(&key, RequestPhase::Pending, Some(WAITING))
+            .expect("record why it waits");
+        let target = FakeDelivery::default();
+        *target.queue_state.lock().expect("queue state lock") = Some(QueueMessageState::Pending);
+        (root, state, key, target)
+    }
+
+    /// The first read of the queue in a pass, refused because the loop is stopping, is not the
+    /// queue's answer (#2768): the request keeps the error it had, and no drain runs. The same
+    /// refusal while the loop runs on is recorded.
+    #[test]
+    fn a_queue_read_the_stop_refuses_keeps_the_requests_recorded_error() {
+        let refused = "the agent's queue could not be read: the bridge is stopping";
+        let (root, state, key, target) = waiting_request("stopped-first-read");
+        *target.message_state_error.lock().expect("read error lock") = Some((1, refused.into()));
+        *target.stopping.lock().expect("stopping lock") = true;
+        let result =
+            deliver_request_with(&state, &target, &key, DrainOptions::default()).expect("pass");
+        assert!(
+            matches!(&result, CoordinatorDeliveryResult::Pending(detail) if detail == WAITING),
+            "{result:?}"
+        );
+        assert_eq!(*target.drains.lock().expect("drain lock"), 0);
+        let record = state.read_request(&key).expect("request");
+        assert_eq!(record.phase, RequestPhase::Pending);
+        assert_eq!(record.delivery_error.as_deref(), Some(WAITING));
+        *target.message_state_reads.lock().expect("read count lock") = 0;
+        *target.message_state_error.lock().expect("read error lock") = Some((1, refused.into()));
+        *target.stopping.lock().expect("stopping lock") = false;
+        deliver_request_with(&state, &target, &key, DrainOptions::default()).expect("pass");
+        let record = state.read_request(&key).expect("request");
+        assert_eq!(record.delivery_error.as_deref(), Some(refused));
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// The read of the queue after a drain, refused because the loop is stopping, is not the
+    /// queue's answer either (#2768): the request keeps the error it had. The same refusal while
+    /// the loop runs on is recorded.
+    #[test]
+    fn a_recovery_probe_the_stop_refuses_keeps_the_requests_recorded_error() {
+        let refused = "the agent's queue could not be read: the bridge is stopping";
+        let (root, state, key, target) = waiting_request("stopped-probe");
+        // The drain runs and leaves its prompt waiting, so the pass reads the queue again.
+        *target.drain_blocked.lock().expect("drain blocked lock") = Some("busy".into());
+        *target.message_state_error.lock().expect("read error lock") = Some((2, refused.into()));
+        *target.stopping.lock().expect("stopping lock") = true;
+        let result =
+            deliver_request_with(&state, &target, &key, DrainOptions::default()).expect("pass");
+        assert!(
+            matches!(&result, CoordinatorDeliveryResult::Pending(detail) if detail == WAITING),
+            "{result:?}"
+        );
+        assert_eq!(*target.message_state_reads.lock().expect("read count lock"), 2);
+        let record = state.read_request(&key).expect("request");
+        assert_eq!(record.phase, RequestPhase::Pending);
+        assert_eq!(record.delivery_error.as_deref(), Some(WAITING));
+        *target.message_state_reads.lock().expect("read count lock") = 0;
+        *target.drain_blocked.lock().expect("drain blocked lock") = Some("busy".into());
+        *target.message_state_error.lock().expect("read error lock") = Some((2, refused.into()));
+        *target.stopping.lock().expect("stopping lock") = false;
+        deliver_request_with(&state, &target, &key, DrainOptions::default()).expect("pass");
+        let record = state.read_request(&key).expect("request");
+        assert_eq!(record.delivery_error.as_deref(), Some(refused));
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// A drain that the stop cuts short can end without an error, with a reason the stop caused
+    /// (#2768): with the prompt still waiting, the request keeps the error it had rather than
+    /// that reason. The same reason while the loop runs on is recorded.
+    #[test]
+    fn a_drain_the_stop_ends_early_keeps_the_requests_recorded_error() {
+        let ended = "the composer did not become ready: the wait was cancelled";
+        let (root, state, key, target) = waiting_request("stopped-drain-blocked");
+        *target.drain_blocked.lock().expect("drain blocked lock") = Some(ended.into());
+        *target.stopping.lock().expect("stopping lock") = true;
+        let result =
+            deliver_request_with(&state, &target, &key, DrainOptions::default()).expect("pass");
+        assert!(
+            matches!(&result, CoordinatorDeliveryResult::Pending(detail) if detail == WAITING),
+            "{result:?}"
+        );
+        assert_eq!(*target.drains.lock().expect("drain lock"), 1);
+        let record = state.read_request(&key).expect("request");
+        assert_eq!(record.phase, RequestPhase::Pending);
+        assert_eq!(record.delivery_error.as_deref(), Some(WAITING));
+        *target.drain_blocked.lock().expect("drain blocked lock") = Some(ended.into());
+        *target.stopping.lock().expect("stopping lock") = false;
+        deliver_request_with(&state, &target, &key, DrainOptions::default()).expect("pass");
+        let record = state.read_request(&key).expect("request");
+        assert_eq!(
+            record.delivery_error.as_deref(),
+            Some(format!("request remains pending: {ended}").as_str())
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 

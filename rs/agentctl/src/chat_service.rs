@@ -17166,6 +17166,32 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         None
     }
 
+    /// The owner loop hands each pass a `TypingWatch` over a `CancellableDelivery`, and a pass
+    /// that its stop cuts short puts its request back only if that chain says it is stopping
+    /// (#2768). So the chain answers no while the loop runs and yes once its stop is set.
+    #[test]
+    fn the_owner_loops_delivery_chain_says_when_its_stop_is_set() {
+        let (state, _key, root) = state_with_request();
+        let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
+            .expect("construct client");
+        let manager = ManagedAgents::new(&client, &root.join("registry")).expect("manager");
+        let stop = StopState::default();
+        let notes = TypingNotes::default();
+        let chain = TypingWatch {
+            delivery: &CancellableDelivery {
+                manager: &manager,
+                runtime: StopRuntime::new(&stop),
+            },
+            notes: &notes,
+            state: &state,
+            receipts: None,
+        };
+        assert!(!crate::chat_runtime::CoordinatorDelivery::cancelled(&chain));
+        stop.stop();
+        assert!(crate::chat_runtime::CoordinatorDelivery::cancelled(&chain));
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
     #[test]
     fn the_owner_loop_queues_a_headless_coordinators_requests_without_herdr() {
         // A headless coordinator has no pane: its requests go to its queue, which its wrapper

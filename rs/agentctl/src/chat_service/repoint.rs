@@ -366,6 +366,7 @@ mod tests {
 
     use super::super::{wake_service, wake_service_with, ReplyWakeListener, REPLY_WAKE_SOCKET};
     use super::*;
+    use crate::client::HerdrClient;
 
     #[test]
     fn a_repoint_wake_sets_the_flag_and_is_not_taken_for_a_reply() {
@@ -399,6 +400,30 @@ mod tests {
         listener
             .stop(Instant::now() + Duration::from_secs(5))
             .expect("stop the listener");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A repoint reads the previous agent's queue through `PreviousQueue` over the owner loop's
+    /// `CancellableDelivery`, so the loop's stop reaches the passes it runs too (#2768).
+    #[test]
+    fn the_previous_queue_says_when_the_loops_stop_is_set() {
+        let root = std::env::temp_dir().join(format!("agentctl-rp-stop-{}", std::process::id()));
+        crate::agent::create_private_directory(&root, "test state", false, true).expect("root");
+        let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
+            .expect("construct client");
+        let manager = ManagedAgents::new(&client, &root.join("registry")).expect("manager");
+        let stop = super::super::StopState::default();
+        let inner = super::super::CancellableDelivery {
+            manager: &manager,
+            runtime: super::super::StopRuntime::new(&stop),
+        };
+        let previous = PreviousQueue {
+            inner: &inner,
+            manager: &manager,
+        };
+        assert!(!chat_runtime::CoordinatorDelivery::cancelled(&previous));
+        stop.stop();
+        assert!(chat_runtime::CoordinatorDelivery::cancelled(&previous));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
