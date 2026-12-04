@@ -550,10 +550,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     handingTurn.clear();
     const queued = [...outbox.values()].filter((entry) =>
       entry.state === "sending" && entry.phase === "handing" && entry.remaining);
-    if (!queued.length || !deps.online() || !currentCredential()) {
-      for (const entry of queued) entry.phase = "queued";
-      return;
-    }
+    // No online or credential pre-check: the request itself speaks, and a failure
+    // falls back to one attempt at a time, whose own checks hold the row properly.
+    if (!queued.length) return;
     batchInFlight = true;
     persistOutgoingMessages();
     const posts: OutgoingBatchPost[] = queued.map((entry) => {
