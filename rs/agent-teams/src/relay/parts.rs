@@ -24,8 +24,8 @@ use super::{
     deliver_raw_unverified, deliverer_for, is_confirmed_sender, load_declarations, lock_store,
     log_event, record_unparseable_stranger, relay_in_envelope, render_post_with_limit,
     restore_slack_bullets, result, sign_envelope_parts, strip_provider_notes,
-    undo_slack_link_markup, unverified_record, verify_envelope_parts, OnRefusal, RelayInResult,
-    NOT_RECORDED,
+    undo_slack_link_markup, unverified_deliverer, unverified_record, unverified_record_keys,
+    verify_envelope_parts, OnRefusal, RelayInResult, NOT_RECORDED,
 };
 use crate::envelope::{sha256_hex, valid_message_id};
 use crate::jsonfile::DataResult;
@@ -383,6 +383,7 @@ fn make_room(
             // Re-read under the assembly lock: the sweep that last held
             // it may have changed it (the store lock keeps marks out now).
             let Some(fresh) = load_assembly(state, &id) else {
+                let _ = std::fs::remove_file(lock_path(state, &id));
                 continue;
             };
             if park_assembly(
@@ -418,21 +419,68 @@ fn deliver_marked(state: &Path, this_host: &str, id: &str, now: i64) {
         return;
     };
     if doc["envelope"].is_null() {
-        let Ok(_held) = assembly_lock(state, id) else {
-            return;
-        };
-        let Some(doc) = load_assembly(state, id).filter(|doc| doc["envelope"].is_null()) else {
-            return;
-        };
-        deliver_orphans(
+        deliver_and_drop_orphans(
             state,
             this_host,
-            &doc,
+            id,
             "set aside early, its poster reached a bound",
         );
-        remove_assembly_locked(state, id);
     } else {
         let _ = progress(state, this_host, id, now);
+    }
+}
+
+/// Deliver an orphan-only assembly's parts as UNVERIFIED, under its lock (skipped while a sweep
+/// holds it), then take exactly the orphans delivered out of the record under the store lock: an
+/// orphan that arrived meanwhile stays for the next sweep, and the record (with its lock file)
+/// goes once none remain (#2566 review round 15). Returns how many orphans were handed on.
+fn deliver_and_drop_orphans(state: &Path, this_host: &str, id: &str, why_prefix: &str) -> usize {
+    let Ok(_held) = assembly_lock(state, id) else {
+        return 0;
+    };
+    let Some(doc) = load_assembly(state, id).filter(|doc| doc["envelope"].is_null()) else {
+        if load_assembly(state, id).is_none() {
+            let _ = std::fs::remove_file(lock_path(state, id));
+        }
+        return 0;
+    };
+    let delivered = deliver_orphans(state, this_host, &doc, why_prefix);
+    let sent = doc["orphans"].as_array().cloned().unwrap_or_default();
+    drop_delivered_orphans(state, id, &sent);
+    delivered
+}
+
+/// Take the orphans in `sent` out of an orphan-only record under the store lock, removing the
+/// record (and its lock file) when none remain. The caller holds the assembly lock.
+fn drop_delivered_orphans(state: &Path, id: &str, sent: &[Value]) {
+    let Ok(_store) = lock_store(state) else {
+        return;
+    };
+    match load_assembly(state, id) {
+        // An envelope arrived meanwhile: its own checks own the parts.
+        Some(fresh) if !fresh["envelope"].is_null() => {}
+        Some(mut fresh) => {
+            let remaining: Vec<Value> = fresh["orphans"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|orphan| {
+                    !sent.iter().any(|done| {
+                        done["index"] == orphan["index"] && done["text"] == orphan["text"]
+                    })
+                })
+                .collect();
+            if remaining.is_empty() {
+                remove_assembly_locked(state, id);
+            } else {
+                fresh["orphans"] = json!(remaining);
+                let _ = save_assembly(state, id, &fresh);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(lock_path(state, id));
+        }
     }
 }
 
@@ -975,6 +1023,26 @@ fn reconcile_intent(state: &Path, doc: &Value, id: &str) -> Value {
     let Ok(deliverer) = deliverer_for(&declaration, &team_dir, &ledger_path) else {
         return doc.clone();
     };
+    // An UNVERIFIED hand-over went to the team serving the post's route
+    // (#2566 review round 15): that deliverer is asked about its key.
+    // When the first delivery was not accepted (the UNVERIFIED path) and
+    // no such deliverer can be built, nobody can be asked: unsettled.
+    let route_deliverer = unverified_deliverer(
+        state,
+        doc["route"].as_str().unwrap_or_default(),
+        doc["channel"].as_str().unwrap_or_default(),
+    );
+    let first_delivered = crate::ledger::read_entry(
+        state,
+        &declaration.team,
+        &crate::ledger::resolve_local_id(state, &declaration.team, id),
+    )
+    .is_some_and(|entry| {
+        matches!(
+            crate::ledger::entry_state(&entry),
+            "accepted" | "claimed" | "typing" | "presented" | "delivered" | "possibly_submitted"
+        )
+    });
     let delivered_id = crate::envelope::delivered_id(&doc["envelope"]);
     let set_hash = sha256_hex(
         outstanding
@@ -1007,8 +1075,18 @@ fn reconcile_intent(state: &Path, doc: &Value, id: &str) -> Value {
         (Some(true), _) | (_, Some(true)) => (false, true),
         (None, None) => (false, false),
     };
-    for key in &keys {
-        match deliverer.contains(key) {
+    // The relay's own record answers first; with no record, an
+    // UNVERIFIED-path hand-over whose deliverer cannot be built stays
+    // unsettled (nobody can say whether it arrived).
+    if !present && !unknown && !first_delivered && route_deliverer.is_none() {
+        return doc.clone();
+    }
+    let mut answers = vec![deliverer.contains(&keys[0]), deliverer.contains(&keys[1])];
+    if let Some(route_deliverer) = &route_deliverer {
+        answers.push(route_deliverer.contains(&keys[1]));
+    }
+    for answer in answers {
+        match answer {
             Some(true) => present = true,
             None => unknown = true,
             Some(false) => {}
@@ -1073,48 +1151,101 @@ fn complete_if_covered(doc: &mut Value) {
 /// team is told. Otherwise, after ASSEMBLY_KEEP_MS idle, one holding nothing is removed, and one
 /// still holding parts is kept with each kind told truthfully, once per part.
 fn expire_if_due(state: &Path, id: &str, now: i64) {
-    let Some(doc) = load_assembly(state, id) else {
-        return;
+    // The decision and any removal or park run under the store lock too
+    // (#2566 review round 15): a part saved by an arriving post (which
+    // holds only the store lock) is either seen here or arrives after
+    // the removal, as a new record; it is never removed unseen.
+    let held_doc = {
+        let Ok(_store) = lock_store(state) else {
+            return;
+        };
+        let Some(doc) = load_assembly(state, id) else {
+            return;
+        };
+        if !matches!(
+            doc["state"].as_str(),
+            Some("partial") | Some("refused-kept")
+        ) {
+            return;
+        }
+        let held = !ints_of(&doc, "possibly_parts").is_empty()
+            || !refused_parts(&doc).is_empty()
+            || !unsettled_parts(&doc).is_empty();
+        if held && now - doc["first_at"].as_i64().unwrap_or(now) >= ASSEMBLY_PARK_MS {
+            park_assembly(state, &doc, "held 7 days since its first post");
+            return;
+        }
+        if now - doc["last_at"].as_i64().unwrap_or(now) < ASSEMBLY_KEEP_MS {
+            return;
+        }
+        if !held {
+            crate::sender::log_event(
+                state,
+                &json!({"event": "assembly-expired", "id": id, "state": doc["state"]}),
+            );
+            remove_assembly_locked(state, id);
+            return;
+        }
+        doc
     };
-    if !matches!(
-        doc["state"].as_str(),
-        Some("partial") | Some("refused-kept")
-    ) {
-        return;
-    }
-    let possibly = ints_of(&doc, "possibly_parts");
-    let refused = refused_parts(&doc);
-    let unsettled = unsettled_parts(&doc);
-    let held = !possibly.is_empty() || !refused.is_empty() || !unsettled.is_empty();
-    if held && now - doc["first_at"].as_i64().unwrap_or(now) >= ASSEMBLY_PARK_MS {
-        park_assembly(state, &doc, "held 7 days since its first post");
-        return;
-    }
-    if now - doc["last_at"].as_i64().unwrap_or(now) < ASSEMBLY_KEEP_MS {
-        return;
-    }
-    if !held {
-        crate::sender::log_event(
-            state,
-            &json!({"event": "assembly-expired", "id": id, "state": doc["state"]}),
-        );
-        remove_assembly_locked(state, id);
-        return;
-    }
+    // Kept: each held kind told truthfully, once per part (tell_parts
+    // marks through the store lock, so outside it).
+    let possibly = ints_of(&held_doc, "possibly_parts");
+    let refused = refused_parts(&held_doc);
+    let unsettled = unsettled_parts(&held_doc);
     if !possibly.is_empty() {
-        tell_parts(state, &doc, id, Tell::Possibly, &possibly);
+        tell_parts(state, &held_doc, id, Tell::Possibly, &possibly);
     }
     if !refused.is_empty() {
-        tell_parts(state, &doc, id, Tell::Refused, &refused);
+        tell_parts(state, &held_doc, id, Tell::Refused, &refused);
     }
     if !unsettled.is_empty() {
-        tell_parts(state, &doc, id, Tell::Unsettled, &unsettled);
+        tell_parts(state, &held_doc, id, Tell::Unsettled, &unsettled);
     }
 }
 
 /// `relay/parked-parts/`: assemblies parked at the hard age cap or by a poster's bound.
 fn parked_dir(state: &Path) -> PathBuf {
     state.join("relay").join("parked-parts")
+}
+
+/// How long a parked file is kept, and the most bytes all parked files may hold.
+const PARKED_KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
+const MAX_PARKED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Prune parked files (#2566 review round 15: bounded storage): older than 30 days, then the
+/// oldest while all of them together pass 64 MiB. Each removal is logged; the team was told the
+/// retention when the file was parked.
+fn prune_parked(state: &Path) {
+    let Ok(entries) = std::fs::read_dir(parked_dir(state)) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), entry.path()))
+        })
+        .collect();
+    files.sort();
+    let now = std::time::SystemTime::now();
+    let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    for (modified, len, path) in files {
+        let old = now
+            .duration_since(modified)
+            .is_ok_and(|age| age >= PARKED_KEEP);
+        if !old && total <= MAX_PARKED_BYTES {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+            crate::sender::log_event(
+                state,
+                &json!({"event": "parked-parts-pruned", "path": path.to_string_lossy(), "why": if old { "30 days" } else { "64 MiB of parked texts" }}),
+            );
+        }
+    }
 }
 
 /// Park an assembly (#2566 review round 14, SHOULD C): write it, texts included, to
@@ -1135,6 +1266,7 @@ fn park_assembly(state: &Path, doc: &Value, why: &str) -> bool {
         .to_string();
     let first_at = doc["first_at"].as_i64().unwrap_or(0);
     let path = parked_dir(state).join(format!("{stem}-{first_at}.json"));
+    prune_parked(state);
     let mut parked = doc.clone();
     parked["parked_at"] = json!(format_rfc3339_ms(now_unix_ms()));
     parked["parked_reason"] = json!(why);
@@ -1159,7 +1291,7 @@ fn park_assembly(state: &Path, doc: &Value, why: &str) -> bool {
         "path": path.to_string_lossy(),
         // The reason names the file: the coordinator's watcher shows
         // only this line.
-        "reason": format!("a message sent in parts was parked ({why}): every kept part text is in {}; nothing retries it, so read it and ask the sender for anything you still need", path.display()),
+        "reason": format!("a message sent in parts was parked ({why}): every kept part text is in {}, kept 30 days (fewer if parked texts pass 64 MiB); nothing retries it, so read it and ask the sender for anything you still need", path.display()),
         "at": format_rfc3339_ms(now_unix_ms()),
     });
     let safe = crate::envelope::delivered_id(&json!({"id": id, "from": {"team": team}}));
@@ -1177,44 +1309,96 @@ fn park_assembly(state: &Path, doc: &Value, why: &str) -> bool {
     true
 }
 
-/// Quarantine entries an older build wrote for this assembly's late parts (#2566 review round
-/// 14, upgrade path), settled on the first partial sweep under the assembly lock so that one
-/// keeper owns each text. An entry is recognised by its poster, the reason naming this message's
-/// late parts, and its text being exactly some set of this assembly's verified parts. Two older
-/// shapes exist:
-/// - Before #2566 (no `intent_parts` field): the build marked those parts delivered before the
-///   hand-over, so the assembly never retries them; the quarantine stays their owner, untouched.
-/// - Earlier #2566 builds (`intent_parts` present): the assembly still owns and retries the text,
-///   so the entry is removed and its alarm closed, here, before the sweep's own attempt.
-///
-/// The check runs once (`legacy_quarantine_settled`); this build never quarantines kept parts.
+/// Quarantine entries an older build wrote for this assembly's late parts (#2566 review rounds
+/// 14-15, upgrade path), settled under the assembly lock so that one keeper owns each text. The
+/// assembly's shape is recorded at its first sweep under this build (`legacy_shape`):
+/// - `none` (no `intent_parts` field yet: written before #2566, or by this build): a build
+///   before #2566 marked late parts delivered BEFORE handing them over, so the assembly never
+///   retries them and the quarantine stays their only keeper, untouched.
+/// - `earlier-2566` (`intent_parts` present): an earlier #2566 build, which quarantined text the
+///   assembly also kept. At every sweep, each entry from this poster whose reason names this
+///   message's late parts is removed and its alarm closed: for a partial assembly when its text
+///   is exactly some set of the verified parts (the assembly keeps and retries that text); for a
+///   completed one whatever its text (every part was delivered or dismissed by the assembly).
 fn settle_legacy_quarantine(state: &Path, doc: &Value, id: &str) -> Value {
-    if doc["legacy_quarantine_settled"].as_bool() == Some(true) {
-        return doc.clone();
-    }
-    if doc.get("intent_parts").is_some() {
-        let peer = doc["peer_sender"].as_str().unwrap_or_default();
-        let named = format!("late parts of {id},");
-        for post in super::quarantined_posts(state) {
-            if post["peer_sender"].as_str() != Some(peer)
-                || !post["reason"]
-                    .as_str()
-                    .is_some_and(|reason| reason.contains(&named))
-            {
-                continue;
-            }
-            let (Some(qid), Some(text)) = (post["id"].as_str(), post["post"].as_str()) else {
-                continue;
+    let shape = match doc["legacy_shape"].as_str() {
+        Some(shape) => shape.to_string(),
+        None => {
+            let shape = if doc.get("intent_parts").is_some() {
+                "earlier-2566"
+            } else {
+                "none"
             };
-            if match_part_set(doc, text).is_some() {
-                let _ = super::settle_quarantined(state, qid, peer, "settled-by-assembly");
-            }
+            let _ = mark(state, id, |doc| doc["legacy_shape"] = json!(shape));
+            shape.to_string()
+        }
+    };
+    if shape != "earlier-2566" {
+        return load_assembly(state, id).unwrap_or_else(|| doc.clone());
+    }
+    let complete = doc["state"].as_str() == Some("complete");
+    let peer = doc["peer_sender"].as_str().unwrap_or_default();
+    let named = format!("late parts of {id},");
+    for post in super::quarantined_posts(state) {
+        if post["peer_sender"].as_str() != Some(peer)
+            || !post["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains(&named))
+        {
+            continue;
+        }
+        let (Some(qid), Some(text)) = (post["id"].as_str(), post["post"].as_str()) else {
+            continue;
+        };
+        if complete || match_part_set(doc, text).is_some() {
+            let _ = super::settle_quarantined(state, qid, peer, "settled-by-assembly");
         }
     }
-    let _ = mark(state, id, |doc| {
-        doc["legacy_quarantine_settled"] = json!(true);
-    });
     load_assembly(state, id).unwrap_or_else(|| doc.clone())
+}
+
+/// Parts of `set` an older build's quarantine entry already put in front of the team through a
+/// hand retry (#2566 upgrade path): the relay recorded that text under its unparseable key for
+/// this poster. Any assembly: the whole set. An `earlier-2566` assembly (the only shape whose
+/// text was also quarantined): every subset of `set` up to 12 parts, else each single part and
+/// the whole set, hashing at most 8 MiB of text.
+fn hand_retried_parts(state: &Path, doc: &Value, set: &[usize]) -> Vec<usize> {
+    let peer = doc["peer_sender"].as_str().unwrap_or_default();
+    let keys = unverified_record_keys(state, peer);
+    if !keys.keys().any(|key| key.starts_with("unparseable-")) {
+        return Vec::new();
+    }
+    let mut candidates: Vec<Vec<usize>> = vec![set.to_vec()];
+    if doc["legacy_shape"].as_str() == Some("earlier-2566") {
+        if set.len() <= 12 {
+            for mask in 1u32..(1u32 << set.len()) {
+                let subset: Vec<usize> = (0..set.len())
+                    .filter(|bit| mask & (1 << bit) != 0)
+                    .map(|bit| set[bit])
+                    .collect();
+                if subset.len() < set.len() {
+                    candidates.push(subset);
+                }
+            }
+        } else {
+            candidates.extend(set.iter().map(|n| vec![*n]));
+        }
+    }
+    let mut found: Vec<usize> = Vec::new();
+    let mut hashed = 0usize;
+    for subset in candidates {
+        let text = joined(doc, &subset, false);
+        hashed += text.len();
+        if hashed > 8 * 1024 * 1024 {
+            break;
+        }
+        if keys.get(&unparseable_key(&text)) == Some(&false) {
+            found.extend(subset);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// The set of verified parts (in index order) whose texts joined are exactly `text`, if any.
@@ -1314,6 +1498,13 @@ fn progress(
                 || now - doc["first_at"].as_i64().unwrap_or(now) >= PARTIAL_AFTER_MS =>
         {
             deliver_partial(state, this_host, doc, forced.as_deref()).map(Some)
+        }
+        // An earlier #2566 build's quarantine entries for a completed
+        // message are settled too (its parts were all delivered or
+        // dismissed by the assembly).
+        "complete" => {
+            settle_legacy_quarantine(state, &doc, id);
+            Ok(None)
         }
         // A legacy refused-kept assembly retries as partial (#2566 round 12).
         "partial" | "refused-kept" => {
@@ -1549,19 +1740,25 @@ fn deliver_rest(
     if !first_delivered {
         let why = late_unverified_why(&id);
         let key = unverified_part_key(&id, &why, &body);
-        // Already handed over under either key this text may carry (a
-        // crash after a hand-over, before its mark; or an older build's
-        // quarantine entry retried by hand): settled from the record,
-        // never typed again. A possibly-submitted record stays possibly.
-        let unparseable = unparseable_key(&body);
-        let recorded = match (
-            unverified_record(state, &key, &peer_sender),
-            unverified_record(state, &unparseable, &peer_sender),
-        ) {
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            (None, None) => None,
-        };
+        // An older build's quarantine entry for some of these parts,
+        // retried by hand, already put them in front of the team: they
+        // are marked delivered, never typed again; the rest goes at the
+        // next sweep.
+        let hand = hand_retried_parts(state, &doc, late);
+        if !hand.is_empty() {
+            mark_late_delivered(state, &id, &hand)?;
+            return Ok(result(
+                "known",
+                format!(
+                    "late parts {} of {parts} of {id} were already delivered by a quarantine retry",
+                    ranges(&hand)
+                ),
+            ));
+        }
+        // Already handed over under this hand-over's own key (a crash
+        // after the hand-over, before its mark): settled from the
+        // record, never typed again. Possibly submitted stays possibly.
+        let recorded = unverified_record(state, &key, &peer_sender);
         match recorded {
             Some(false) => {
                 mark_late_delivered(state, &id, late)?;
@@ -1853,19 +2050,12 @@ pub fn deliver_due_assemblies(state: &Path, this_host: &str) -> usize {
         }
         if doc["envelope"].is_null() {
             if now - doc["first_at"].as_i64().unwrap_or(now) >= ASSEMBLY_KEEP_MS {
-                // Under the assembly lock, removed with the record.
-                let Ok(_held) = assembly_lock(state, &id) else {
-                    continue;
-                };
-                if let Some(fresh) = load_assembly(state, &id).filter(|d| d["envelope"].is_null()) {
-                    delivered += deliver_orphans(
-                        state,
-                        this_host,
-                        &fresh,
-                        "no signed envelope arrived within 24 hours",
-                    );
-                    remove_assembly_locked(state, &id);
-                }
+                delivered += deliver_and_drop_orphans(
+                    state,
+                    this_host,
+                    &id,
+                    "no signed envelope arrived within 24 hours",
+                );
             }
             continue;
         }
@@ -1888,31 +2078,44 @@ pub fn deliver_due_assemblies(state: &Path, this_host: &str) -> usize {
             let Ok(_held) = assembly_lock(state, &id) else {
                 continue;
             };
-            let still_idle = load_assembly(state, &id).is_some_and(|fresh| {
-                fresh["state"] == "complete"
-                    && now - fresh["last_at"].as_i64().unwrap_or(now) >= ASSEMBLY_KEEP_MS
-            });
-            if still_idle {
-                remove_assembly_locked(state, &id);
+            // Decided under the store lock too: a re-offered copy saved
+            // meanwhile keeps it.
+            let Ok(_store) = lock_store(state) else {
+                continue;
+            };
+            match load_assembly(state, &id) {
+                Some(fresh)
+                    if fresh["state"] == "complete"
+                        && now - fresh["last_at"].as_i64().unwrap_or(now) >= ASSEMBLY_KEEP_MS =>
+                {
+                    remove_assembly_locked(state, &id);
+                }
+                Some(_) => {}
+                None => {
+                    let _ = std::fs::remove_file(lock_path(state, &id));
+                }
             }
         }
     }
     delivered
 }
 
-/// Assemblies whose late parts are in refused-retry backoff
-/// (#2566 review round 12), for `relay status`.
-pub fn refused_parts_summary(state: &Path) -> Vec<(String, u64)> {
+/// Assemblies whose late parts were refused before typing and are in retry backoff (#2566
+/// review rounds 12-15), for `relay status`: the message ID, the attempts so far, and the parts
+/// never handed over (parts with an unrecorded outcome are listed as unsettled instead).
+pub fn refused_parts_summary(state: &Path) -> Vec<(String, u64, Vec<usize>)> {
     all_assemblies(state)
         .iter()
         .filter_map(|doc| {
             let attempts = doc["rest_attempts"].as_u64().unwrap_or(0);
-            if attempts == 0 || doc["state"].as_str() == Some("complete") {
+            let refused = refused_parts(doc);
+            if attempts == 0 || refused.is_empty() || doc["state"].as_str() == Some("complete") {
                 None
             } else {
                 Some((
                     doc["envelope"]["id"].as_str().unwrap_or("?").to_string(),
                     attempts,
+                    refused,
                 ))
             }
         })
@@ -2152,8 +2355,8 @@ mod fixtures {
 
     /// Fixture options.
     pub(super) struct Opts {
-        /// `hook-inbox` (works), `refused` (its inbox path is a file), or `command` (cannot
-        /// prove presence).
+        /// `hook-inbox` (works), `refused` (its inbox path is a file), `command` (cannot
+        /// prove presence), or `broken` (its deliverer cannot be built).
         pub(super) deliverer: &'static str,
         /// Parts in the signed list (2 or 3); parts 1 and 2 are held verified.
         pub(super) parts: usize,
@@ -2252,6 +2455,8 @@ mod fixtures {
                 std::fs::write(&file, "not a directory").unwrap();
                 json!({"kind": "hook-inbox", "inbox_dir": file.to_string_lossy()})
             }
+            // An agentctl-queue deliverer with no registry cannot be built.
+            "broken" => json!({"kind": "agentctl-queue"}),
             _ => json!({"kind": "command", "argv": ["/nonexistent-parts-deliverer"]}),
         };
         let mut declaration = json!({
@@ -2422,7 +2627,12 @@ mod intent_tests {
 
     #[test]
     fn status_lists_possibly_and_refused_parts() {
-        let (state, id, mut doc) = fixture("command");
+        let (state, id, mut doc) = fixture_with(Opts {
+            deliverer: "command",
+            parts: 3,
+            ..Opts::default()
+        });
+        doc["parts"]["3"] = json!(TEXTS[2]);
         doc["possibly_parts"] = json!([2]);
         doc["rest_attempts"] = json!(2);
         save_assembly(&state, &id, &doc).unwrap();
@@ -2430,7 +2640,7 @@ mod intent_tests {
         assert_eq!(possibly.len(), 1, "{possibly:?}");
         assert_eq!(possibly[0].1, vec![2]);
         let refused = refused_parts_summary(&state);
-        assert_eq!(refused, vec![(id.clone(), 2)]);
+        assert_eq!(refused, vec![(id.clone(), 2, vec![3])]);
     }
 
     #[test]
@@ -2612,6 +2822,8 @@ mod round14_tests {
         let (state, id, _doc) = unverified_refused();
         let now = now_unix_ms();
         progress(&state, "host-a", &id, now).unwrap();
+        // The refused text stays with its assembly only.
+        assert!(super::super::quarantined_posts(&state).is_empty());
         fix_inbox(&state);
         let _ = super::super::retry_quarantine(&state, "host-a", None).unwrap();
         progress(&state, "host-a", &id, now + HOUR).unwrap();
@@ -2944,6 +3156,22 @@ mod round14_tests {
         deliver_due_assemblies(&state, "host-a");
         let told = notices_with(&state, "tools", "possibly-parts");
         assert_eq!(told.len(), 2, "part 2 told twice: {told:?}");
+        let mut parts: Vec<u64> = Vec::new();
+        for name in &told {
+            let notice: Value = serde_json::from_str(
+                &std::fs::read_to_string(state.join("teams.d/tools/notices").join(name)).unwrap(),
+            )
+            .unwrap();
+            parts.extend(
+                notice["parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_u64),
+            );
+        }
+        parts.sort_unstable();
+        assert_eq!(parts, vec![2, 3], "each part named once: {told:?}");
     }
 
     #[test]
@@ -3124,5 +3352,200 @@ mod round14_tests {
         progress(&state, "host-a", &id, now_unix_ms()).unwrap();
         assert!(hook_items(&state).is_empty(), "{:?}", hook_items(&state));
         assert_eq!(reload(&state)["delivered_parts"], json!([1, 2]));
+    }
+
+    // Round 15 (cold review of c2e6a0040) -------------------------------------------------
+
+    #[test]
+    fn a_manual_retry_right_after_the_upgrade_types_each_part_once() {
+        // An earlier #2566 build left Q("part-two") with an open alarm
+        // while the assembly also keeps part 2; the owner's first
+        // action under this build is a manual retry (no sweep before).
+        let (state, _id, _doc) = fixture_with(Opts {
+            first_delivered: false,
+            relay_channel: true,
+            ..Opts::default()
+        });
+        edit(&state, |doc| {
+            doc["intent_parts"] = json!([1]);
+            doc["rest_attempts"] = json!(1);
+            doc["rest_next_at"] = json!(0);
+            doc["last_at"] = json!(now_unix_ms() - 20 * 60_000);
+        });
+        old_build_quarantine(&state, "part-two");
+        let _ = super::super::retry_quarantine(&state, "host-a", None).unwrap();
+        let inbox = state.join("teams.d/tools/hook-inbox");
+        assert_eq!(items_with(&inbox, "part-two"), 1, "{:?}", names_in(&inbox));
+        assert_eq!(open_alarms(&state), 0, "{:?}", super::super::alarms(&state));
+        assert!(super::super::quarantined_posts(&state).is_empty());
+    }
+
+    #[test]
+    fn a_smaller_set_retried_by_hand_before_the_upgrade_is_not_retyped() {
+        // An earlier #2566 build quarantined {2}; it was retried by hand
+        // (recorded under its unparseable key, entry gone); the
+        // assembly now holds {2,3} late: only part 3 is typed.
+        let (state, id, _doc) = fixture_with(Opts {
+            parts: 3,
+            first_delivered: false,
+            relay_channel: true,
+            ..Opts::default()
+        });
+        edit(&state, |doc| {
+            doc["parts"]["3"] = json!(TEXTS[2]);
+            doc["intent_parts"] = json!([1]);
+        });
+        let key = format!(
+            "unparseable-{}",
+            &sha256_hex(strip_provider_notes("part-two").as_bytes())[..12]
+        );
+        std::fs::create_dir_all(state.join("relay")).unwrap();
+        std::fs::write(
+            state.join("relay/unparseable-delivered.json"),
+            json!({"schema": "agent-teams-unparseable-delivered/v1", "posts": [
+                {"key": key, "peer_sender": "UBOT", "route": "relay-x", "local_team": "tools",
+                 "at": format_rfc3339_ms(now_unix_ms())}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let now = now_unix_ms();
+        progress(&state, "host-a", &id, now).unwrap();
+        progress(&state, "host-a", &id, now + HOUR).unwrap();
+        let inbox = state.join("teams.d/tools/hook-inbox");
+        assert_eq!(items_with(&inbox, "part-two"), 0, "{:?}", names_in(&inbox));
+        assert_eq!(
+            items_with(&inbox, "part-three"),
+            1,
+            "{:?}",
+            names_in(&inbox)
+        );
+        assert_eq!(reload(&state)["delivered_parts"], json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn an_older_builds_entry_for_a_completed_message_is_settled() {
+        // Under an earlier #2566 build: {2} refused and quarantined, then
+        // {2,3} delivered and the message completed. The leftover entry
+        // must not stay alarmed or be typed again by a retry.
+        let (state, id, _doc) = fixture_with(Opts {
+            parts: 3,
+            first_delivered: false,
+            relay_channel: true,
+            ..Opts::default()
+        });
+        old_build_quarantine(&state, "part-two");
+        edit(&state, |doc| {
+            doc["state"] = json!("complete");
+            doc["delivered_parts"] = json!([1, 2, 3]);
+            doc["intent_parts"] = json!([1, 2, 3]);
+            doc["parts"] = json!({"1": "", "2": "", "3": ""});
+        });
+        progress(&state, "host-a", &id, now_unix_ms()).unwrap();
+        assert_eq!(open_alarms(&state), 0, "{:?}", super::super::alarms(&state));
+        let _ = super::super::retry_quarantine(&state, "host-a", None).unwrap();
+        let inbox = state.join("teams.d/tools/hook-inbox");
+        assert_eq!(items_with(&inbox, "part-two"), 0, "{:?}", names_in(&inbox));
+    }
+
+    #[test]
+    fn a_missing_deliverer_on_the_unverified_path_is_a_refusal() {
+        // The deliverer cannot be built: nothing is handed over, so the
+        // intent is released, the attempt counted and backed off.
+        let (state, id, _doc) = fixture_with(Opts {
+            deliverer: "broken",
+            first_delivered: false,
+            relay_channel: true,
+            ..Opts::default()
+        });
+        edit(&state, |doc| {
+            doc["intent_parts"] = json!([1]);
+            doc["last_at"] = json!(now_unix_ms() - 20 * 60_000);
+        });
+        let now = now_unix_ms();
+        let first = progress(&state, "host-a", &id, now);
+        assert!(first.is_ok(), "{:?}", first.err());
+        let after = reload(&state);
+        assert_eq!(after["intent_parts"], json!([1]), "{after}");
+        assert_eq!(after["rest_attempts"], json!(1), "{after}");
+        assert!(after["rest_next_at"].as_i64().unwrap_or(0) > now, "{after}");
+    }
+
+    #[test]
+    fn status_never_calls_unsettled_parts_refused() {
+        // Two refusals, then a hand-over whose outcome was never
+        // recorded: status lists it as unsettled, not refused.
+        let (state, _id, _doc) = fixture("hook-inbox");
+        edit(&state, |doc| doc["rest_attempts"] = json!(2));
+        std::fs::remove_file(state.join("teams.d/tools/declaration.json")).unwrap();
+        assert!(
+            refused_parts_summary(&state).is_empty(),
+            "{:?}",
+            refused_parts_summary(&state)
+        );
+        assert_eq!(
+            unsettled_parts_summary(&state),
+            vec![(ID.to_string(), vec![2])]
+        );
+    }
+
+    #[test]
+    fn an_orphan_arriving_during_orphan_delivery_is_kept() {
+        // Orphan {2} is delivered after 24 h; orphan {3} was saved after
+        // that sweep read the record: {3} stays held, never removed.
+        let (state, _id, _doc) = fixture_with(Opts {
+            parts: 3,
+            relay_channel: true,
+            ..Opts::default()
+        });
+        let id = "tm-sim-00000000000000aa";
+        let mut orphan = new_assembly(id, "relay-x", "UBOT", "C1", now_unix_ms() - 25 * HOUR);
+        orphan["orphans"] = json!([{"index": 2, "of": 3, "text": "late-two", "at": 0}]);
+        save_assembly(&state, id, &orphan).unwrap();
+        // The window between deliver_orphans and the removal: an
+        // arriving post saves orphan {3} (under the store lock only).
+        let held = assembly_lock(&state, id).unwrap();
+        let doc = load_assembly(&state, id).unwrap();
+        let sent = deliver_orphans(&state, "host-a", &doc, "test");
+        {
+            let _store = lock_store(&state).unwrap();
+            let mut arrived = load_assembly(&state, id).unwrap();
+            arrived["orphans"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"index": 3, "of": 3, "text": "late-three", "at": 0}));
+            save_assembly(&state, id, &arrived).unwrap();
+        }
+        drop_delivered_orphans(&state, id, doc["orphans"].as_array().unwrap());
+        drop(held);
+        assert_eq!(sent, 1);
+        let kept = load_assembly(&state, id).expect("the newer orphan keeps the record");
+        assert_eq!(
+            kept["orphans"],
+            json!([{"index": 3, "of": 3, "text": "late-three", "at": 0}])
+        );
+    }
+
+    #[test]
+    fn old_parked_files_are_pruned_when_another_is_parked() {
+        let (state, id, _doc) = fixture("command");
+        let dir = state.join("relay/parked-parts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("tm-sim-1111111111111111-1.json");
+        std::fs::write(&old, "{}").unwrap();
+        let file = std::fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86_400),
+        )
+        .unwrap();
+        drop(file);
+        progress(&state, "host-a", &id, now_unix_ms()).unwrap();
+        edit(&state, |doc| {
+            doc["first_at"] = json!(now_unix_ms() - 8 * 24 * HOUR);
+        });
+        deliver_due_assemblies(&state, "host-a");
+        let left = names_in(&dir);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(!old.exists(), "{left:?}");
     }
 }

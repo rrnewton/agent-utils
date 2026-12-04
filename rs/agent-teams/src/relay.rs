@@ -1727,6 +1727,33 @@ pub fn relay_in(
     in_thread: bool,
     text: &str,
 ) -> DataResult<RelayInResult> {
+    relay_in_with_sweep(
+        state,
+        this_host,
+        route,
+        peer_sender,
+        channel,
+        thread,
+        in_thread,
+        text,
+        true,
+    )
+}
+
+/// [`relay_in`], with the sweep of due assemblies first (`sweep`) or not: a quarantine replay
+/// sweeps once before it reads its list, never between the list and a replay (#2566 review).
+#[allow(clippy::too_many_arguments)]
+fn relay_in_with_sweep(
+    state: &Path,
+    this_host: &str,
+    route: &str,
+    peer_sender: &str,
+    channel: &str,
+    thread: &str,
+    in_thread: bool,
+    text: &str,
+    sweep: bool,
+) -> DataResult<RelayInResult> {
     // Our own plain-text unparseable receipt is itself unparseable: never
     // quarantine it, or the two sides ping-pong receipts forever (#763).
     if strip_provider_notes(text).trim()
@@ -1739,7 +1766,9 @@ pub fn relay_in(
     }
     // Messages sent in parts whose missing parts are due, or whose late parts arrived, are
     // delivered first (#2420 R12).
-    let _ = parts::deliver_due_assemblies(state, this_host);
+    if sweep {
+        let _ = parts::deliver_due_assemblies(state, this_host);
+    }
     let parsed = match parse_post(text) {
         Ok(parsed) => parsed,
         Err(reason) => {
@@ -2897,6 +2926,52 @@ pub(super) fn unverified_record(state: &Path, key: &str, peer_sender: &str) -> O
                 .map(|post| post.get("possibly_submitted").and_then(Value::as_bool) == Some(true))
         })
 }
+
+/// Every key the unparseable-delivered record holds for `peer_sender`, each with whether it is
+/// recorded only as possibly submitted.
+pub(super) fn unverified_record_keys(
+    state: &Path,
+    peer_sender: &str,
+) -> std::collections::HashMap<String, bool> {
+    std::fs::read_to_string(state.join("relay").join(UNPARSEABLE_DELIVERED_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|doc| {
+            doc.get("schema").and_then(Value::as_str) == Some(UNPARSEABLE_DELIVERED_SCHEMA)
+        })
+        .and_then(|doc| doc.get("posts").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|post| post.get("peer_sender").and_then(Value::as_str) == Some(peer_sender))
+        .filter_map(|post| {
+            post.get("key").and_then(Value::as_str).map(|key| {
+                (
+                    key.to_string(),
+                    post.get("possibly_submitted").and_then(Value::as_bool) == Some(true),
+                )
+            })
+        })
+        .collect()
+}
+
+/// The deliverer an UNVERIFIED post on `route` and `channel` goes to, chosen exactly as
+/// `deliver_raw_unverified` chooses it (the team whose declaration serves that route), or None
+/// when no team serves it or its deliverer cannot be built.
+pub(super) fn unverified_deliverer(
+    state: &Path,
+    route: &str,
+    channel: &str,
+) -> Option<Box<dyn crate::deliver::Deliverer>> {
+    let declarations = load_declarations(state).ok()?;
+    let (_, _, declaration) = declarations.iter().find(|(_, _, declaration)| {
+        declaration.relay_channels.iter().any(|entry| {
+            entry.route == route && (entry.channel.is_empty() || entry.channel == channel)
+        })
+    })?;
+    let team_dir = state.join("teams.d").join(&declaration.team);
+    let ledger_path = crate::ledger::entry_path(state, &declaration.team, "unparseable");
+    deliverer_for(declaration, &team_dir, &ledger_path).ok()
+}
 /// Most bytes of an unparseable post's text delivered; the rest is cut with a note.
 const MAX_UNPARSEABLE_DELIVERED_BYTES: usize = 32 * 1024;
 
@@ -3321,8 +3396,27 @@ fn deliver_raw_unverified(
     });
     let team_dir = state.join("teams.d").join(&declaration.team);
     let ledger_path = crate::ledger::entry_path(state, &declaration.team, "unparseable");
-    let deliverer = deliverer_for(declaration, &team_dir, &ledger_path)?;
-    let _lock = lock_store(state)?;
+    // Nothing is handed over before these two steps: in Report mode their
+    // errors are refusals the keeper retries (#2566 review round 15),
+    // never an error that leaves its intent recorded.
+    let deliverer = match deliverer_for(declaration, &team_dir, &ledger_path) {
+        Ok(deliverer) => deliverer,
+        Err(error) if on_refusal == OnRefusal::Report => {
+            return quarantine(format!(
+                "UNVERIFIED relay post ({why}) with no deliverer: {error}"
+            ))
+        }
+        Err(error) => return Err(error),
+    };
+    let _lock = match lock_store(state) {
+        Ok(lock) => lock,
+        Err(error) if on_refusal == OnRefusal::Report => {
+            return quarantine(format!(
+                "UNVERIFIED relay post ({why}) not handed over: {error}"
+            ))
+        }
+        Err(error) => return Err(error),
+    };
     let mut doc = read_delivered();
     if already(&doc) {
         return Ok(result(
@@ -4480,6 +4574,12 @@ pub fn retry_quarantine(
     only_id: Option<&str>,
 ) -> DataResult<Vec<(String, String)>> {
     let mut results = Vec::new();
+    // Sweep once BEFORE the list is read (#2566 review round 15): an
+    // assembly settles an older build's entry for its own late parts
+    // (and retries them itself) in its sweep, so a replay below never
+    // types text an assembly also types. Replays then run without a
+    // sweep of their own, and only for entries still quarantined.
+    let _ = parts::deliver_due_assemblies(state, this_host);
     for post in quarantined_posts(state) {
         let id = post
             .get("id")
@@ -4498,9 +4598,17 @@ pub fn retry_quarantine(
             results.push((id, "no-stored-post".to_string()));
             continue;
         };
+        let still_quarantined = quarantined_posts(state).iter().any(|current| {
+            current.get("id").and_then(Value::as_str) == Some(id.as_str())
+                && current.get("peer_sender").and_then(Value::as_str) == Some(peer_sender.as_str())
+        });
+        if !still_quarantined {
+            results.push((id, "settled-elsewhere".to_string()));
+            continue;
+        }
         let route = post.get("route").and_then(Value::as_str).unwrap_or("");
         let channel = post.get("channel").and_then(Value::as_str).unwrap_or("");
-        let out = relay_in(
+        let out = relay_in_with_sweep(
             state,
             this_host,
             route,
@@ -4509,6 +4617,7 @@ pub fn retry_quarantine(
             "",
             false,
             raw,
+            false,
         )?;
         // A post leaves the quarantine only once nothing is lost (#2420 R11): its message is
         // recorded delivered in the receiving team's ledger, or the post was a receipt or an
