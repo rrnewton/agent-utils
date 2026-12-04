@@ -76,7 +76,10 @@ fn a_wrapper_whose_directory_moved_between_open_and_lock_refuses_and_gives_the_l
 /// `FAKE_MODE=silent` never acknowledges; `FAKE_MODE=crash` exits on
 /// the first input; `FAKE_MODE=queuecrash` acknowledges (`queued`) then exits;
 /// `FAKE_MODE=queueonly` acknowledges but never starts; `FAKE_MODE=crashmid`
-/// exits inside a `SLOW` turn. It appends its argv to `FAKE_ARGS_LOG` and records received inputs in
+/// exits inside a `SLOW` turn; `FAKE_MODE=crashblock` counts its generation
+/// in `FAKE_SELF_LOG`: generation 1 exits on the first input, later
+/// generations block on it until a `release` file appears beside the log,
+/// then exit. It appends its argv to `FAKE_ARGS_LOG` and records received inputs in
 /// `FAKE_TRANSCRIPT` the way Claude Code's transcript does.
 const FAKE_HARNESS: &str = r#"
 import json, os, queue, sys, threading, time
@@ -85,6 +88,12 @@ if os.environ.get("FAKE_ARGS_LOG"):
     with open(os.environ["FAKE_ARGS_LOG"], "a") as log:
         log.write(json.dumps(args) + "\n")
 mode = os.environ.get("FAKE_MODE", "normal")
+generation = 0
+if mode == "crashblock":
+    with open(os.environ["FAKE_SELF_LOG"], "a") as log:
+        log.write("spawn %d\n" % os.getpid())
+    with open(os.environ["FAKE_SELF_LOG"]) as log:
+        generation = len(log.read().splitlines())
 session = args[args.index("--session-id") + 1] if "--session-id" in args else args[args.index("--resume") + 1]
 transcript = os.environ.get("FAKE_TRANSCRIPT")
 inputs = queue.Queue()
@@ -242,6 +251,13 @@ while True:
         continue
     if mode == "silent":
         continue
+    if mode == "crashblock":
+        if generation <= 1:
+            sys.exit(3)
+        release = os.path.join(os.path.dirname(os.environ["FAKE_SELF_LOG"]), "release")
+        while not os.path.exists(release):
+            time.sleep(0.05)
+        sys.exit(3)
     if mode == "crash":
         sys.exit(3)
     if mode == "queuecrash":
@@ -1313,10 +1329,15 @@ fn a_harness_that_dies_inside_a_turn_is_restarted_and_the_agent_told() {
 }
 
 /// Hooks that pin like `RecordIdentity` (#1221): clear the old pin first,
-/// then record the stable post-exec identity in a record file.
+/// then record the stable post-exec identity in a record file. The exit
+/// gate snapshots the harness pin file after the reap and before the
+/// wrapper clears it, so a test can judge the file's last content without
+/// racing the clear.
 #[derive(Debug)]
 struct PinHooks {
     record: PathBuf,
+    harness_file: PathBuf,
+    exit_snapshot: std::sync::Mutex<Option<agent_queue::identity::ProcessIdentity>>,
 }
 
 impl Hooks for PinHooks {
@@ -1326,6 +1347,12 @@ impl Hooks for PinHooks {
             .map_err(|error| error.to_string())?;
         atomic_json(&self.record, &json!({"identity": live.identity}))
             .map_err(|error| error.to_string())
+    }
+
+    fn harness_exit_gate(&self) {
+        if let Some(identity) = pinned_identity(&self.harness_file) {
+            *self.exit_snapshot.lock().unwrap() = Some(identity);
+        }
     }
 }
 
@@ -1424,6 +1451,8 @@ fn an_execing_launcher_pins_the_post_exec_harness_on_start_and_wrapper_restart()
     .unwrap();
     let hooks = Arc::new(PinHooks {
         record: fixture.root.join("record-pin.json"),
+        harness_file: fixture.agent_directory.join(HARNESS_FILE),
+        exit_snapshot: std::sync::Mutex::new(None),
     });
     atomic_json(&hooks.record, &json!({"identity": stale})).unwrap();
 
@@ -1484,16 +1513,25 @@ fn an_execing_launcher_pins_the_post_exec_harness_on_start_and_wrapper_restart()
 }
 
 #[test]
-#[ignore = "#2690: single-shot liveness read races under load (rule 346)"]
 fn an_execing_launcher_repins_after_an_unexpected_harness_exit() {
-    let mut fixture = Fixture::new("launcher-crash", "crash");
+    // #2690: the verdict is recorded state and event order, never a
+    // process-liveness read raced against the second generation's exit.
+    // Generation 1 crashes on the input; generation 2 blocks on it until
+    // released, so the repin is judged while generation 2 is provably
+    // up. The harness pin file is deleted on every harness exit, so its
+    // content is judged from the exit gate's snapshot, taken after the
+    // reap and before the clear, never from a post-exit read.
+    let mut fixture = Fixture::new("launcher-crashblock", "crashblock");
     fixture.use_exec_launcher();
     fixture.config.max_restarts = 1;
     let hooks = Arc::new(PinHooks {
         record: fixture.root.join("record-pin.json"),
+        harness_file: fixture.agent_directory.join(HARNESS_FILE),
+        exit_snapshot: std::sync::Mutex::new(None),
     });
     let handle = fixture.start_pinned(&hooks);
     let first_pid = spawned_pid(&fixture, 0);
+    let first_identity = pinned_identity_for(&hooks.record, first_pid);
     fixture.enqueue("doomed", "anything", json!({}));
     fixture.wait("harness restarted", || {
         fixture
@@ -1505,16 +1543,37 @@ fn an_execing_launcher_repins_after_an_unexpected_harness_exit() {
     });
     let second_pid = spawned_pid(&fixture, 1);
     assert_ne!(second_pid, first_pid);
-    fixture.wait("repinned after crash", || {
-        pinned_identity(&hooks.record).is_some_and(|identity| identity.pid == u64::from(second_pid))
-            && pinned_identity(&fixture.agent_directory.join(HARNESS_FILE))
-                .is_some_and(|identity| identity.pid == u64::from(second_pid))
-    });
+    // Generation 2 is blocked on the redelivered input until released
+    // below, so each of these reads is of a process that cannot exit.
+    let repinned = pinned_identity_for(&hooks.record, second_pid);
+    assert_ne!(repinned, first_identity);
+    let fresh = agent_queue::identity::observe(u64::from(second_pid)).unwrap();
     assert_eq!(
-        agent_queue::identity::liveness(&pinned_identity_for(&hooks.record, second_pid)),
+        repinned, fresh.identity,
+        "pin must be the post-exec identity, not the launcher's"
+    );
+    let environ = fs::read(format!("/proc/{second_pid}/environ")).unwrap();
+    assert!(
+        environ
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == b"MCP_TIMEOUT=60000"),
+        "launcher export must reach the harness"
+    );
+    assert_eq!(
+        agent_queue::identity::liveness(&repinned),
         agent_queue::identity::ProcessLiveness::Alive
     );
-    fixture.stop(handle);
+    // Release generation 2: it crashes, the restart is spent, and the
+    // wrapper gives up on its own.
+    fs::write(fixture.root.join("release"), b"").unwrap();
+    fixture.wait("restart-limit stop", || {
+        fixture.has_event("lifecycle.stopped", |data| data["cause"] == "restart-limit")
+    });
+    assert_eq!(handle.join().unwrap().unwrap(), 1);
+    // The exit gate saw the pin file before exit handling cleared it: it
+    // held the same post-exec identity as the hook record.
+    assert_eq!(*hooks.exit_snapshot.lock().unwrap(), Some(repinned));
+    assert!(!fixture.agent_directory.join(HARNESS_FILE).exists());
 }
 
 #[test]
