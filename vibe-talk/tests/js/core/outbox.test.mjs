@@ -1341,3 +1341,58 @@ test("`#2644` MUST 4: dismissing a handed row cancels it on the server, and a po
   assert.equal(behind.state, "sent", "the held settle did not apply when the head went");
   assert.deepStrictEqual(appended, ["behind"], "the held post was not drawn when it settled");
 });
+
+test("`#2644`: an outcome ask is never handed over (the 1cf086f15 cover)", async () => {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const flush = async () => { for (let i = 0; i < 40; i += 1) await Promise.resolve(); };
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const batches = [];
+  const asks = [];
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (path, options) => {
+      if (String(path).includes("/outcome")) {
+        asks.push(options.body.text);
+        return { parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] };
+      }
+      return { parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] };
+    },
+    batch: async (posts) => {
+      batches.push(posts.map((post) => post.text));
+      return { accepted: posts.map((post) => post.idempotency_key) };
+    },
+    token: () => "tok", identity: () => "me", online: () => true,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "first", marksRead: null });
+  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "behind it", marksRead: null });
+  void dispatch.queue({ channel: "c", threadId: "t2", replyTo: null, text: "also held", marksRead: null });
+  await flush();
+  const entry = [...store.values()].find((held) => held.text === "also held");
+  assert.equal(entry.phase, "handed");
+  batches.length = 0;
+  // Its settle arrives: the row settles through the outcome ask, and that ask is
+  // never itself handed over in a later batch.
+  dispatch.noteSendSettled(entry.id, { state: "posted", posted: 1, parts: [] });
+  await flush();
+  assert.equal(entry.state, "sent", "the posted settle did not settle through its ask");
+  assert.deepStrictEqual(asks, ["also held"], "the settle did not ask what became of it");
+  assert.deepStrictEqual(batches, [], "an outcome ask was handed over");
+});
