@@ -18527,10 +18527,12 @@ pub(crate) fn deliver_request_with(
     let put_back = || -> Result<CoordinatorDeliveryResult> {
         let (phase, error) = found.clone();
         state.restore_delivery_state(key, phase, error.as_deref())?;
-        Ok(CoordinatorDeliveryResult::Pending(error.unwrap_or_else(|| {
-            "the bridge stopped during this delivery; the request waits for its next pass"
-                .to_owned()
-        })))
+        Ok(CoordinatorDeliveryResult::Pending(error.unwrap_or_else(
+            || {
+                "the bridge stopped during this delivery; the request waits for its next pass"
+                    .to_owned()
+            },
+        )))
     };
     match record.phase {
         RequestPhase::Delivered => return Ok(CoordinatorDeliveryResult::AlreadyDelivered),
