@@ -10,7 +10,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-04T00:14:00-05:00
-updated_at: 2026-12-04T12:58:00-05:00
+updated_at: 2026-12-04T14:05:00-05:00
 ---
 
 # Description
@@ -54,3 +54,37 @@ Runs, in one step: a debug test build, each test in its own user scope, host loa
 - `cargo fmt --check` found one layout diff, fixed with rustfmt's own lines. Release clippy with warnings denied is clean.
 
 No assertion is weakened. The owner-loop test is unchanged. The new test asserts that a pass the stop cuts short keeps the request's phase, error and blocked span, and that the same refusal is still recorded while the loop runs. Not shown: a red of the owner-loop test itself under a CPU quota. It passed 3/3 at 25% both before and after the fix.
+
+## Review folds and the A/B of the two chat_service reds (2026-12-04, cl-flaketriage)
+
+The cold review's SHOULDs are folded in. There are tests for the other two put-back sites: the first queue read and the read after the drain. The test double can now refuse the Nth queue read once, and end a drain early with a reason. A new guarded arm keeps a request that is still pending while the loop is stopping as the pass found it. Before, a drain the stop ended early could record "request remains pending: <a reason the stop caused>". Two tests check that the loop's wrappers pass the stop through: the owner loop's `TypingWatch` over `CancellableDelivery`, and repoint's `PreviousQueue` over `CancellableDelivery`.
+
+One step: a debug test build, each test alone in its own user scope, host load1 137 to 155.
+- On the fold tip, the six #2768 tests pass and `chat_runtime::tests` passes 436/436.
+- Five mutants, each built and run, then restored. Each turned its test red:
+
+| Mutant | Test | Red |
+|---|---|---|
+| no first-read guard | `a_queue_read_the_stop_refuses_keeps_the_requests_recorded_error` | the read refusal recorded |
+| no re-probe guard | `a_recovery_probe_the_stop_refuses_keeps_the_requests_recorded_error` | the read refusal recorded |
+| no still-pending guard | `a_drain_the_stop_ends_early_keeps_the_requests_recorded_error` | `request remains pending: <the stop's reason>` recorded |
+| `TypingWatch::cancelled` answers false | `the_owner_loops_delivery_chain_says_when_its_stop_is_set` | assertion failed |
+| `PreviousQueue::cancelled` answers false | `the_previous_queue_says_when_the_loops_stop_is_set` | assertion failed |
+
+- `cargo fmt --check` found two layout diffs in the new test code, fixed with rustfmt's own lines. Release clippy with warnings denied is clean, and `check_issue_parse` is ok.
+
+A/B of the two `chat_service` tests that were red in the earlier module run. Each ran alone on the fold tip and on main as it then stood, under the same conditions in the same step, plus one `chat_service::` module run per tree.
+- A = `a_headless_reply_block_is_captured_by_the_owner_loop_from_its_event_log` (#2563).
+- B = `a_reminder_the_queue_does_not_type_waits_until_the_coordinator_is_busy_and_idle_again` (#803).
+
+| Run | Fold tip | Main |
+|---|---|---|
+| A alone, no quota | 3/3 (1.55 to 1.59 s) | 3/3 (1.55 to 1.56 s) |
+| A alone, CPUQuota=25% | 3/3 (1.72 to 1.81 s) | 2/3: one red at the 240 s WALL guard |
+| B alone, no quota | 3/3 (4.50 to 4.53 s) | 3/3 (4.51 to 5.80 s) |
+| B alone, CPUQuota=25% | 3/3 (5.33 to 5.63 s) | 3/3 (5.28 to 5.55 s) |
+| `chat_service::` module | 295 of 296: A red at the 240 s WALL guard | 294/294 (one green, weak evidence) |
+
+Attribution:
+- A (#2563): main showed the same red without this change, alone under a 25% quota, with the same signature as the fold tip's module red. The harness printed "the WALL guard (240s) stopped the loop before `done`" with about 0.6 s of loop-thread CPU, the loop thread asleep on a futex, then 0 replies captured against 1. The red predates this change.
+- B (#803): no red in 14 runs on either tree in this step (12 alone, 2 in the module runs). Its attribution rests only on the signature of the one red in the earlier module run: the 360 s WALL guard (12 x the test's 30 s limit), the loop thread running with 62 s of CPU, then 0 reminders typed against 1, which is #803's "expected one reminder typed, got 0". It has not been seen red on main.
