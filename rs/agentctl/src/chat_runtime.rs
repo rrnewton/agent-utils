@@ -6303,6 +6303,11 @@ pub(crate) trait CoordinatorDelivery {
         self.submit(agent_name, text, message_id, options)
     }
     fn drain(&self, agent_name: &str, options: DrainOptions) -> std::result::Result<(), String>;
+    /// Whether the loop running this delivery is stopping (#2768). A delivery that cannot tell
+    /// says no.
+    fn cancelled(&self) -> bool {
+        false
+    }
     /// [`Self::drain`], also saying why it stopped before typing every prompt in the queue's
     /// inbox, if it did. A delivery that cannot say gives `None`.
     fn drain_reporting(
@@ -23077,9 +23082,17 @@ pub(crate) mod tests {
         screen_reads: Mutex<u64>,
         /// What the queue recorded for a typed `/goal` command: its answer, or its failure.
         goal: Mutex<(Option<String>, Option<String>)>,
+        /// Refuse the next drain with this error, leaving the queue as it is.
+        drain_error: Mutex<Option<String>>,
+        /// Say that the loop running the delivery is stopping (#2768).
+        stopping: Mutex<bool>,
     }
 
     impl CoordinatorDelivery for FakeDelivery {
+        fn cancelled(&self) -> bool {
+            *self.stopping.lock().expect("stopping lock")
+        }
+
         fn goal_outcome(
             &self,
             _agent_name: &str,
@@ -23125,6 +23138,9 @@ pub(crate) mod tests {
             _options: DrainOptions,
         ) -> std::result::Result<(), String> {
             *self.drains.lock().expect("drain lock") += 1;
+            if let Some(error) = self.drain_error.lock().expect("drain error lock").take() {
+                return Err(error);
+            }
             *self.queue_state.lock().expect("queue state lock") =
                 Some(QueueMessageState::Processed);
             Ok(())
@@ -30853,6 +30869,63 @@ A reply written only in your thinking is not delivered: print each pair as ordin
             .delivery_error
             .as_deref()
             .is_some_and(|error| error.contains("queued for typing again")));
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// #2768: a pass that the loop's stop cuts short records no outcome. A headless request
+    /// waiting with the reason its wake failed keeps that reason, and its phase, when the next
+    /// pass's drain is refused because the loop is stopping. It used to record the refusal
+    /// ("chat delivery was cancelled before queue drain") in place of the reason. A drain that
+    /// fails while the loop runs on is still recorded.
+    #[test]
+    fn a_pass_cut_short_by_the_loops_stop_keeps_the_requests_recorded_error() {
+        let root = temporary("stopped-pass");
+        let state = BridgeState::initialize(&root, config()).expect("initialize state");
+        let admission = state
+            .admit_batch(&delivery(1, "cursor-1", "receipt-1"))
+            .expect("admit request");
+        let key = &admission.new_request_keys[0];
+        let waiting = "the headless wrapper is not running";
+        let refused = "chat delivery was cancelled before queue drain";
+        state
+            .set_delivery_phase(key, RequestPhase::Pending, Some(waiting))
+            .expect("record why it waits");
+        // Its wait opened a blocked span ("target-down"), dated well before this pass, which a
+        // pass that the stop cuts short must leave where it was.
+        let mut record = state.read_request(key).expect("request");
+        let span = BlockedDelivery {
+            cause: "target-down".to_owned(),
+            since_millis: 1_000,
+            last_millis: 2_000,
+        };
+        record.blocked = Some(span.clone());
+        let mut checkpoint = state.read_checkpoint().expect("checkpoint");
+        state
+            .write_request_accounted(&record, &mut checkpoint)
+            .expect("date the blocked span");
+        state.persist_checkpoint(&mut checkpoint).expect("persist");
+        let target = FakeDelivery::default();
+        *target.queue_state.lock().expect("queue state lock") = Some(QueueMessageState::Pending);
+        *target.drain_error.lock().expect("drain error lock") = Some(refused.to_owned());
+        *target.stopping.lock().expect("stopping lock") = true;
+        let result =
+            deliver_request_with(&state, &target, key, DrainOptions::default()).expect("pass");
+        assert!(
+            matches!(&result, CoordinatorDeliveryResult::Pending(detail) if detail == waiting),
+            "{result:?}"
+        );
+        assert_eq!(*target.drains.lock().expect("drain lock"), 1);
+        let record = state.read_request(key).expect("request");
+        assert_eq!(record.phase, RequestPhase::Pending);
+        assert_eq!(record.delivery_error.as_deref(), Some(waiting));
+        assert_eq!(record.blocked, Some(span));
+        // The same refusal while the loop runs on is the pass's outcome, and is recorded.
+        *target.drain_error.lock().expect("drain error lock") = Some(refused.to_owned());
+        *target.stopping.lock().expect("stopping lock") = false;
+        deliver_request_with(&state, &target, key, DrainOptions::default()).expect("pass");
+        let record = state.read_request(key).expect("request");
+        assert_eq!(record.phase, RequestPhase::Pending);
+        assert_eq!(record.delivery_error.as_deref(), Some(refused));
         fs::remove_dir_all(root).expect("cleanup");
     }
 
