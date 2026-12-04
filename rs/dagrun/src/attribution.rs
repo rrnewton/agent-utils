@@ -250,6 +250,7 @@ pub struct RunEvidence {
 pub(crate) enum JournalValue {
     Text(String),
     Boolean(bool),
+    Null,
 }
 
 /// Return a `step_end` verdict, refusing absent or non-boolean values.
@@ -348,6 +349,9 @@ impl RunEvidence {
                 }
                 JournalValue::Boolean(value) => {
                     line.push_str(&format!(",\"{}\":{}", jesc(k), value));
+                }
+                JournalValue::Null => {
+                    line.push_str(&format!(",\"{}\":null", jesc(k)));
                 }
             }
         }

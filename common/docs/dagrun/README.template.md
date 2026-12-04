@@ -172,6 +172,15 @@ live set and elapsed time for each; the longest-running is labelled only as the
 `DAGRUN_LOG_DIR` to retain the incrementally flushed per-step log
 and `journal.jsonl` even if an outer supervisor later kills the runner.
 
+Journal `step_start` records carry host load at launch (`load1_start`,
+`load5_start`); `step_end` records carry it at exit (`load1_end`,
+`load5_end`) plus `load1_min`/`load1_max` and a `load1_hist` sample
+histogram over the step's samples (start, monitor ticks and end).
+Values are two-decimal strings, or null when the loadavg source is
+unreadable; the fields are additive and older readers ignore them.
+Gate ledger medians built from these histograms are weighted by
+step samples, not by wall time.
+
 For third-party runners, the pre-signal `/proc` snapshot reports CPU-burning
 and wall-stalled processes as distinct signatures. It binds a process to a
 test only when argv supplies a direct test identifier. A one-process-per-test

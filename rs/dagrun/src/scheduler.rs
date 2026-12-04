@@ -38,7 +38,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::ambient::{capture_ambient_snapshot, PsiReading};
+use crate::ambient::{
+    capture_ambient_snapshot, try_read_loadavg_from, PsiReading, PROC_LOADAVG_PATH,
+};
 use crate::attribution::{
     bind_process_tests, capture_max_bytes, capture_truncation_notice, default_log_dir,
     mint_step_nonce, process_snapshot, recognize, Culprit, JournalValue, RunEvidence, StepStream,
@@ -378,6 +380,80 @@ fn cpu_journal_fields(cpu_stats: Option<&BTreeMap<String, i64>>) -> Vec<(&'stati
             .map(|value| (journal_key, value.to_string()))
     })
     .collect()
+}
+
+/// Journal fields for one loadavg sample: `load1_<suffix>` / `load5_<suffix>`.
+///
+/// A present sample is rendered with two decimals (the kernel's own
+/// precision); an unavailable sample is recorded as null, never as zero
+/// and never by failing the step.
+fn load_journal_fields(
+    suffix: &'static str,
+    sample: Option<(f64, f64, f64)>,
+) -> Vec<(&'static str, JournalValue)> {
+    let (key1, key5) = match suffix {
+        "start" => ("load1_start", "load5_start"),
+        _ => ("load1_end", "load5_end"),
+    };
+    match sample {
+        None => vec![(key1, JournalValue::Null), (key5, JournalValue::Null)],
+        Some((load1, load5, _)) => vec![
+            (key1, JournalValue::Text(format!("{load1:.2}"))),
+            (key5, JournalValue::Text(format!("{load5:.2}"))),
+        ],
+    }
+}
+
+/// Highest integer load1 bucket in a step histogram; samples above it
+/// share the top bucket. Keeps the journal field bounded however long a
+/// step runs.
+const LOAD_HIST_MAX_BUCKET: i64 = 4096;
+
+/// Journal `load1_hist`: `bucket:count` pairs (integer load1 buckets).
+///
+/// A fixed-width histogram of the step's samples, merged by the gate
+/// ledger into a true-enough run median (exact to one bucket) without
+/// recording every sample.
+fn load_hist_field(samples: &[f64]) -> (&'static str, JournalValue) {
+    if samples.is_empty() {
+        return ("load1_hist", JournalValue::Null);
+    }
+    let mut counts: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    for value in samples {
+        let bucket = (*value as i64).clamp(0, LOAD_HIST_MAX_BUCKET);
+        *counts.entry(bucket).or_insert(0) += 1;
+    }
+    let csv = counts
+        .iter()
+        .map(|(bucket, count)| format!("{bucket}:{count}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    ("load1_hist", JournalValue::Text(csv))
+}
+
+/// Whether the per-step monitor thread runs.
+///
+/// Always: it enforces the CPU budget when one is live and samples host
+/// load on the same tick (#2747), matching the Python runner. Kept as a
+/// named decision so a step with no box and no budget is provably sampled.
+fn should_spawn_monitor(_boxed: bool, _cpu_budget: i64) -> bool {
+    true
+}
+
+/// Journal `load1_min` / `load1_max` over a step's samples (null when none).
+fn load_minmax_fields(samples: &[f64]) -> Vec<(&'static str, JournalValue)> {
+    if samples.is_empty() {
+        return vec![
+            ("load1_min", JournalValue::Null),
+            ("load1_max", JournalValue::Null),
+        ];
+    }
+    let min = samples.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    vec![
+        ("load1_min", JournalValue::Text(format!("{min:.2}"))),
+        ("load1_max", JournalValue::Text(format!("{max:.2}"))),
+    ]
 }
 
 /// Consumed user+system CPU-seconds from a step's cgroup `cpu.stat`, or `None` when the counter
@@ -1709,6 +1785,8 @@ struct Runner {
     resource_coordinator: Option<ResourceCoordinator>,
     /// Opt-in interval for exact cgroup CPU/thread samples.
     profile_timeseries_interval: Option<Duration>,
+    /// Loadavg source for the journal's per-step host-load fields (#2747).
+    loadavg_path: PathBuf,
     /// Per-run artifact-ready signal directory, when any step publishes.
     ///
     /// Created at run start and removed at run end; signals are per-run
@@ -1844,6 +1922,7 @@ impl Runner {
             evidence: RunEvidence::open(default_log_dir()).map(Arc::new),
             resource_coordinator,
             profile_timeseries_interval,
+            loadavg_path: PathBuf::from(PROC_LOADAVG_PATH),
             artifact_dir,
             artifact_dependents,
             shared: Arc::new(Mutex::new(Shared {
@@ -2454,6 +2533,7 @@ impl Runner {
                 let cpu_timeout_multiplier = self.cpu_timeout_multiplier;
                 let cpu_timeout_platform = self.cpu_timeout_platform.clone();
                 let profile_timeseries_interval = self.profile_timeseries_interval;
+                let loadavg_path = self.loadavg_path.clone();
                 let recovery = SupervisorRecovery {
                     step: step.clone(),
                     shared: Arc::clone(&shared),
@@ -2498,6 +2578,7 @@ impl Runner {
                                 cpu_timeout_multiplier,
                                 cpu_timeout_platform,
                                 profile_timeseries_interval,
+                                loadavg_path,
                                 run_origin: wall_start,
                                 resource_reservation,
                                 artifact_ready_dir,
@@ -3452,6 +3533,8 @@ struct StepCtx {
     cpu_timeout_platform: String,
     /// Sampling interval for opt-in exact cgroup CPU/thread traces.
     profile_timeseries_interval: Option<Duration>,
+    /// Loadavg source for the journal's per-step host-load fields (#2747).
+    loadavg_path: PathBuf,
     /// Monotonic origin every profiled step measures its start/finish offset from, so two rows of
     /// one run can be tested for OVERLAP. Monotonic, not wall clock: a clock step mid-run must not
     /// make one step appear to precede another.
@@ -3732,6 +3815,7 @@ fn run_step(ctx: StepCtx) {
         cpu_timeout_multiplier,
         cpu_timeout_platform,
         profile_timeseries_interval,
+        loadavg_path,
         run_origin,
         resource_reservation,
         artifact_ready_dir,
@@ -3996,17 +4080,23 @@ fn run_step(ctx: StepCtx) {
     // ONE stream object shared by stdout and stderr, so the tracker sees the step's output in a
     // single order and a harness that reports progress on stderr is attributed just as well.
     let sink = Arc::new(StepStream::new(&tag, evidence.clone()));
+    // Host load for this step (#2747): start/end readings plus min/max over
+    // the monitor's samples. Read in-process from the loadavg source; no
+    // extra process is spawned for it.
+    let load_start = try_read_loadavg_from(&loadavg_path);
+    let load1_samples: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(
+        load_start.map(|sample| sample.0).into_iter().collect(),
+    ));
     if let Some(e) = &evidence {
-        e.record(
-            "step_start",
-            &[
-                ("step", tag.clone()),
-                ("pid", pid.to_string()),
-                ("priority", step.priority.to_string()),
-                ("timeout_s", wall_budget.to_string()),
-                ("cmd", run_cmd.clone()),
-            ],
-        );
+        let mut fields: Vec<(&str, JournalValue)> = vec![
+            ("step", JournalValue::Text(tag.clone())),
+            ("pid", JournalValue::Text(pid.to_string())),
+            ("priority", JournalValue::Text(step.priority.to_string())),
+            ("timeout_s", JournalValue::Text(wall_budget.to_string())),
+            ("cmd", JournalValue::Text(run_cmd.clone())),
+        ];
+        fields.extend(load_journal_fields("start", load_start));
+        e.record_values("step_start", &fields);
     }
 
     // ONE RING FOR THE STEP, not one per stream, and the distinction is the whole ceiling.
@@ -4126,7 +4216,9 @@ fn run_step(ctx: StepCtx) {
     let step_exited = Arc::new(AtomicBool::new(false));
     let cpu_exceeded = Arc::new(AtomicBool::new(false));
     let termination_culprit = Arc::new(Mutex::new(None::<Culprit>));
-    let monitor: Option<thread::JoinHandle<()>> = if boxed || cpu_budget > 0 {
+    // Spawned per should_spawn_monitor: it enforces the CPU budget when
+    // one is live and samples host load on the same tick (#2747).
+    let monitor: Option<thread::JoinHandle<()>> = if should_spawn_monitor(boxed, cpu_budget) {
         let peak = Arc::clone(&thread_peak);
         let mmem = Arc::clone(&sampled_memory);
         let mexited = Arc::clone(&step_exited);
@@ -4142,6 +4234,8 @@ fn run_step(ctx: StepCtx) {
         let mstart = start;
         let mlane = lane;
         let mtrace = timeseries.clone();
+        let mload_path = loadavg_path.clone();
+        let mload_samples = Arc::clone(&load1_samples);
         let trace_interval = profile_timeseries_interval;
         let trace_inner_jobs = resolve_effective_inner_jobs(profile_inner_jobs);
         Some(thread::spawn(move || {
@@ -4178,6 +4272,12 @@ fn run_step(ctx: StepCtx) {
                     }
                     if monitor_due {
                         next_monitor = advance_deadline(next_monitor, MONITOR_INTERVAL, now);
+                        // Same tick, in-process file read: no extra process (#2747).
+                        if let Some(sample) = try_read_loadavg_from(&mload_path) {
+                            if let Ok(mut samples) = mload_samples.lock() {
+                                samples.push(sample.0);
+                            }
+                        }
                     }
                     let (stats, threads) = if trace_due {
                         mtrace.as_ref().map_or((None, None), |capture| {
@@ -5029,6 +5129,21 @@ fn run_step(ctx: StepCtx) {
                 JournalValue::Text(kind.value().into()),
             ));
         }
+        let load_end = try_read_loadavg_from(&loadavg_path);
+        if let Some(sample) = load_end {
+            if let Ok(mut samples) = load1_samples.lock() {
+                samples.push(sample.0);
+            }
+        }
+        fields.extend(load_journal_fields("end", load_end));
+        let load_snapshot: Vec<f64> = load1_samples
+            .lock()
+            .map(|samples| samples.clone())
+            .unwrap_or_default();
+        fields.extend(load_minmax_fields(&load_snapshot));
+        // Bounded histogram, so the gate ledger can compute a true run
+        // median without recording every sample (#2747).
+        fields.push(load_hist_field(&load_snapshot));
         e.record_values("step_end", &fields);
     }
 }
@@ -9864,6 +9979,82 @@ int main(void) {
                 "the unlabelled elapsed_s must not come back:\n{record}"
             );
         }
+    }
+
+    #[test]
+    fn load_journal_fields_render_or_null() {
+        // Compared through the rendered journal: JournalValue is a wire
+        // type, so its rendered form is the contract.
+        let dir = std::env::temp_dir().join(format!("dagrun-load-fields-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let evidence = RunEvidence::open(Some(dir.clone())).unwrap();
+        evidence.record_values(
+            "step_start",
+            &load_journal_fields("start", Some((300.0, 250.5, 1.0))),
+        );
+        evidence.record_values("step_end", &load_minmax_fields(&[300.0, 240.0]));
+        evidence.record_values("step_end", &[load_hist_field(&[100.0, 200.0, 300.0])]);
+        evidence.record_values("step_start", &load_journal_fields("start", None));
+        evidence.record_values("step_end", &load_minmax_fields(&[]));
+        let journal = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
+        assert!(journal.contains(r#""load1_start":"300.00""#), "{journal}");
+        assert!(journal.contains(r#""load5_start":"250.50""#), "{journal}");
+        assert!(
+            journal.contains(r#""load1_hist":"100:1,200:1,300:1""#),
+            "{journal}"
+        );
+        assert!(journal.contains(r#""load1_min":"240.00""#), "{journal}");
+        assert!(journal.contains(r#""load1_start":null"#), "{journal}");
+        assert!(journal.contains(r#""load1_min":null"#), "{journal}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitor_spawns_even_without_box_or_budget() {
+        // The load sampler rides the monitor: an uncontained step with no
+        // CPU budget must still be sampled (#2747 S1).
+        assert!(should_spawn_monitor(false, 0));
+        assert!(should_spawn_monitor(true, 0));
+        assert!(should_spawn_monitor(false, 30));
+    }
+
+    fn run_one_step_journal(name: &str, loadavg: Option<&str>) -> String {
+        let dir =
+            std::env::temp_dir().join(format!("dagrun-load-journal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("loadavg");
+        if let Some(text) = loadavg {
+            std::fs::write(&fake, text).unwrap();
+        }
+        let cfg = DagConfig {
+            steps: vec![step("g", "quick", "true", &[], 0.0, &[])],
+            ..Default::default()
+        };
+        let mut runner = Runner::new(&cfg, 1, 1, false, 0, None, None, None, None, None, None);
+        runner.loadavg_path = fake;
+        let logs = dir.join("logs");
+        runner.evidence = Some(Arc::new(RunEvidence::open(Some(logs.clone())).unwrap()));
+        let (ok, _wall) = runner.run();
+        assert!(ok, "step must pass regardless of the load source");
+        let journal = std::fs::read_to_string(logs.join("journal.jsonl")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        journal
+    }
+
+    #[test]
+    fn step_journal_records_fake_load_and_missing_source_as_null() {
+        let journal = run_one_step_journal("fake", Some("300.00 250.00 200.00 3/123 456\n"));
+        assert!(journal.contains(r#""load1_start":"300.00""#), "{journal}");
+        assert!(journal.contains(r#""load1_end":"300.00""#), "{journal}");
+        assert!(journal.contains(r#""load1_min":"300.00""#), "{journal}");
+        assert!(journal.contains(r#""load1_max":"300.00""#), "{journal}");
+        assert!(journal.contains(r#""load1_hist":"300:"#), "{journal}");
+        let journal = run_one_step_journal("missing", None);
+        assert!(journal.contains(r#""load1_start":null"#), "{journal}");
+        assert!(journal.contains(r#""load1_end":null"#), "{journal}");
+        assert!(journal.contains(r#""load1_min":null"#), "{journal}");
+        assert!(journal.contains(r#""load1_hist":null"#), "{journal}");
     }
 
     /// The terminal step record must carry what the step actually consumed.

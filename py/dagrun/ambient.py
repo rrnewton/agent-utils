@@ -8,6 +8,7 @@ host state.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -19,10 +20,13 @@ __all__ = [
     "AmbientSnapshot",
     "AmbientBucket",
     "PROC_STAT_PATH",
+    "PROC_LOADAVG_PATH",
     "PROC_CPU_PRESSURE_PATH",
     "PROC_MEMORY_PRESSURE_PATH",
     "PROC_IO_PRESSURE_PATH",
     "read_loadavg",
+    "parse_loadavg",
+    "try_read_loadavg",
     "host_busy_jiffies",
     "read_pressure",
     "count_external_build_processes",
@@ -33,6 +37,7 @@ __all__ = [
 
 # Canonical /proc locations, named so callers/tests can point at fixtures.
 PROC_STAT_PATH: Final = Path("/proc/stat")
+PROC_LOADAVG_PATH: Final = Path("/proc/loadavg")
 PROC_CPU_PRESSURE_PATH: Final = Path("/proc/pressure/cpu")
 PROC_MEMORY_PRESSURE_PATH: Final = Path("/proc/pressure/memory")
 PROC_IO_PRESSURE_PATH: Final = Path("/proc/pressure/io")
@@ -93,6 +98,36 @@ def read_loadavg() -> tuple[float, float, float]:
     """
     load1, load5, load15 = os.getloadavg()
     return load1, load5, load15
+
+
+def parse_loadavg(text: str) -> tuple[float, float, float] | None:
+    """Parse ``/proc/loadavg`` text into (load1, load5, load15), or ``None``.
+
+    Only the first three whitespace-separated fields are load averages; a
+    missing, non-numeric or non-finite field makes the whole reading
+    unavailable rather than a fabricated zero.
+    """
+    parts = text.split()
+    if len(parts) < 3:
+        return None
+    try:
+        values = float(parts[0]), float(parts[1]), float(parts[2])
+    except ValueError:
+        return None
+    return values if all(math.isfinite(value) for value in values) else None
+
+
+def try_read_loadavg(path: Path = PROC_LOADAVG_PATH) -> tuple[float, float, float] | None:
+    """Read and parse ``path`` (default ``/proc/loadavg``), or ``None``.
+
+    This is the journal's load source: it reads a file in-process (no extra
+    process), never raises, and returns ``None`` for a missing, unreadable
+    or malformed source so callers record null instead of failing.
+    """
+    try:
+        return parse_loadavg(path.read_bytes().decode("utf-8", errors="replace"))
+    except OSError:
+        return None
 
 
 def host_busy_jiffies(stat_path: Path = PROC_STAT_PATH) -> int | None:

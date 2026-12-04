@@ -50,6 +50,19 @@ variable), printed at admission, and recorded as the ledger row's
 log_path. Retention is bounded: the newest $GATE_LOG_KEEP (default
 20) directories stay, older ones are pruned when a gate finishes.
 
+Host load (#2747 gate-journal-load1-per-step): the runner records
+host load1/load5 in its journal at each step's start and end
+(`load1_start`/`load5_start`, `load1_end`/`load5_end`, plus the
+step's `load1_min`/`load1_max` and its `load1_hist` sample histogram
+over its samples; journal values are two-decimal strings, null when the
+loadavg source is unreadable). The ledger row summarizes the
+samples as numeric `load1_min`, `load1_median`, `load1_max` and
+`hot_whole_run` (true only when every sample is at or above 237,
+75% of 316 threads; null when no sample was recorded). The median
+is weighted by step samples, not by wall time. The summary
+covers step lifetimes only; preflight and gaps between steps are
+unsampled. The fields are additive; older readers ignore them.
+
 Red-step evidence (#2409 gate-red-step-logs-kept): when a gate or
 rerun has failed or NO_RESULT steps, it copies those steps' logs and
 their journal lines (test boundaries included) to
@@ -441,6 +454,10 @@ LEGACY_FALLBACK_UNTIL = "2026-12-11"
 #: full-gate pass rate with it, so finished runs also append here, outside /tmp.
 #: Override with $GATE_LEDGER or --ledger.
 DEFAULT_LEDGER = Path("~/.local/state/agent-utils/gate-ledger.jsonl")
+
+#: Host load1 at or above this for every sample of a run is a hot run
+#: (#2747): 75% of 316 hardware threads, rounded to a whole load point.
+HOT_LOAD1_THRESHOLD = 237.0
 
 _FAILED_STEP = re.compile(r"\[([^\]]+)\] ✗ FAIL")
 _PASSED_STEP = re.compile(r"\[([^\]]+)\] ✓ PASS")
@@ -5002,6 +5019,86 @@ def _stop_group(proc: subprocess.Popen[str], grace: float) -> str:
     return f"SIGKILLed after {grace:.0f}s"
 
 
+def _load_summary(log_dir: Path | None) -> dict[str, object]:
+    """Per-gate host-load summary from the run journal (#2747).
+
+    ``load1_min``/``load1_max`` are the exact extremes of every step's
+    samples (from their start/end/min/max fields). ``load1_median`` is
+    the median of the merged per-step ``load1_hist`` histograms
+    (integer load1 buckets), so it is exact to one bucket and weighted
+    by step samples, not by step count and not by wall time: parallel
+    steps each contribute their own samples. It is null for journals
+    written before histograms. ``hot_whole_run`` is true only when every
+    sample is at or above :data:`HOT_LOAD1_THRESHOLD`, false when some
+    sample is below it, and null when there is no usable sample
+    (unknown). The summary covers step lifetimes only; preflight and
+    gaps between steps are unsampled. A load problem never changes
+    the gate's own result. Journal values are two-decimal strings;
+    ledger values are numbers.
+    """
+    exact: list[float] = []
+    hist: dict[int, int] = {}
+
+    def _add(value: object) -> None:
+        if isinstance(value, (str, int, float)):
+            try:
+                number = float(value)
+            except ValueError:
+                return
+            if math.isfinite(number):
+                exact.append(number)
+
+    if log_dir is not None:
+        try:
+            with open(log_dir / "journal.jsonl", encoding="utf-8", errors="replace") as journal:
+                for line in journal:
+                    if '"load1_' not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    csv = event.get("load1_hist")
+                    if isinstance(csv, str) and csv:
+                        for part in csv.split(","):
+                            bucket_text, _, count_text = part.partition(":")
+                            try:
+                                bucket, count = int(bucket_text), int(count_text)
+                            except ValueError:
+                                continue
+                            if 0 <= bucket <= 4096 and count > 0:
+                                hist[bucket] = hist.get(bucket, 0) + count
+                    for key in ("load1_start", "load1_end", "load1_min", "load1_max"):
+                        _add(event.get(key))
+        except OSError:
+            exact, hist = [], {}
+    if not exact and not hist:
+        return {"load1_min": None, "load1_median": None, "load1_max": None,
+                "hot_whole_run": None}
+    median: float | None = None
+    if hist:
+        total = sum(hist.values())
+        rank = (total + 1) // 2
+        seen = 0
+        for bucket in sorted(hist):
+            seen += hist[bucket]
+            if seen >= rank:
+                median = float(bucket)
+                break
+        if exact and median is not None:
+            # Buckets floor their samples, so the bucket median can sit
+            # just outside the exact extremes; keep it inside them.
+            median = min(max(median, min(exact)), max(exact))
+    return {
+        "load1_min": round(min(exact), 2) if exact else None,
+        "load1_median": median,
+        "load1_max": round(max(exact), 2) if exact else None,
+        "hot_whole_run": (min(exact) >= HOT_LOAD1_THRESHOLD) if exact else None,
+    }
+
+
 def _record_ledger(
     args: argparse.Namespace,
     command: list[str],
@@ -5114,6 +5211,9 @@ def _record_ledger(
             "host_bytes_before": (pruned or {}).get("host_bytes_before"),
             "host_bytes_after": (pruned or {}).get("host_bytes_after"),
             "trim_exit": (pruned or {}).get("trim_exit"),
+            # #2747: host load over the run, from the journal (nulls
+            # when the runner recorded no usable sample).
+            **_load_summary(Path(log_path) if log_path else None),
         }
         path = ledger_path(getattr(args, "ledger", None))
         path.parent.mkdir(parents=True, exist_ok=True)

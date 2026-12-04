@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 /// `/proc/stat`.
 pub const PROC_STAT_PATH: &str = "/proc/stat";
+/// `/proc/loadavg`.
+pub const PROC_LOADAVG_PATH: &str = "/proc/loadavg";
 /// `/proc/pressure/cpu`.
 pub const PROC_CPU_PRESSURE_PATH: &str = "/proc/pressure/cpu";
 /// `/proc/pressure/memory`.
@@ -95,9 +97,33 @@ fn clk_tck() -> i64 {
     DEFAULT_CLK_TCK
 }
 
+/// Parse `/proc/loadavg` text into (load1, load5, load15), or `None`.
+///
+/// Only the first three whitespace-separated fields are load averages; a
+/// missing or non-numeric field makes the whole reading unavailable rather
+/// than a fabricated zero.
+pub fn parse_loadavg(text: &str) -> Option<(f64, f64, f64)> {
+    let mut parts = text.split_whitespace();
+    let values = (
+        parts.next()?.parse::<f64>().ok()?,
+        parts.next()?.parse::<f64>().ok()?,
+        parts.next()?.parse::<f64>().ok()?,
+    );
+    (values.0.is_finite() && values.1.is_finite() && values.2.is_finite()).then_some(values)
+}
+
+/// Read and parse `path` (the journal's load source), or `None`.
+///
+/// Reads a file in-process (no extra process), never panics, and returns
+/// `None` for a missing, unreadable or malformed source so callers record
+/// null instead of failing.
+pub fn try_read_loadavg_from(path: &Path) -> Option<(f64, f64, f64)> {
+    parse_loadavg(&fs::read_to_string(path).ok()?)
+}
+
 /// 1/5/15-minute load averages from `/proc/loadavg` (Linux `os.getloadavg` analogue).
 pub fn read_loadavg() -> (f64, f64, f64) {
-    if let Ok(text) = fs::read_to_string("/proc/loadavg") {
+    if let Ok(text) = fs::read_to_string(PROC_LOADAVG_PATH) {
         let mut parts = text.split_whitespace();
         let l1 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
         let l5 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
@@ -281,6 +307,30 @@ mod tests {
         assert_eq!(ambient_bucket(0.4, &snap(4.9, 2)), AmbientBucket::Quiet);
         // moderate: in between
         assert_eq!(ambient_bucket(1.0, &snap(10.0, 3)), AmbientBucket::Moderate);
+    }
+
+    #[test]
+    fn loadavg_parse_and_missing_source() {
+        assert_eq!(
+            parse_loadavg("300.00 250.50 200.25 3/123 456\n"),
+            Some((300.0, 250.5, 200.25))
+        );
+        assert_eq!(parse_loadavg("1.0 2.0\n"), None);
+        assert_eq!(parse_loadavg("hot host load\n"), None);
+        assert_eq!(parse_loadavg("nan inf 1.0 1/2 3\n"), None);
+        assert_eq!(
+            try_read_loadavg_from(Path::new("/no-such-dir-2747/loadavg")),
+            None
+        );
+        // Non-UTF-8 content is unavailable, never a panic. (This edition
+        // reads the file directly; the Python edition decodes with
+        // replacement and then fails parsing - same None result.)
+        let dir = std::env::temp_dir().join(format!("dagrun-loadavg-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("loadavg");
+        std::fs::write(&fake, b"\xff\xfe 1.0 2.0 3.0\n").unwrap();
+        assert_eq!(try_read_loadavg_from(&fake), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -18,12 +18,15 @@ import traceback
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
+from pathlib import Path
 from typing import overload
 
 from dagrun.ambient import (
+    PROC_LOADAVG_PATH,
     AmbientSnapshot,
     PsiReading,
     capture_ambient_snapshot,
+    try_read_loadavg,
 )
 from dagrun.attribution import (
     CAPTURE_TRUNCATION_NOTICE,
@@ -301,6 +304,67 @@ def _cpu_journal_fields(stats: Mapping[str, int] | None) -> list[tuple[str, str]
         for source, journal_key in _CPU_JOURNAL_COUNTERS
         if source in stats
     ]
+
+
+def _load_journal_fields(
+    suffix: str, sample: tuple[float, float, float] | None
+) -> list[tuple[str, object]]:
+    """Journal fields for one loadavg sample: ``load1_<suffix>`` / ``load5_<suffix>``.
+
+    A present sample is rendered with two decimals (the kernel's own
+    precision); an unavailable sample is recorded as null, never as zero
+    and never by failing the step.
+    """
+    if sample is None:
+        return [(f"load1_{suffix}", None), (f"load5_{suffix}", None)]
+    return [(f"load1_{suffix}", f"{sample[0]:.2f}"), (f"load5_{suffix}", f"{sample[1]:.2f}")]
+
+
+def _load_minmax_fields(samples: Sequence[float]) -> list[tuple[str, object]]:
+    """Journal ``load1_min`` / ``load1_max`` over a step's samples (null when none)."""
+    if not samples:
+        return [("load1_min", None), ("load1_max", None)]
+    return [("load1_min", f"{min(samples):.2f}"), ("load1_max", f"{max(samples):.2f}")]
+
+
+#: Highest integer load1 bucket in a step histogram; samples above it share
+#: the top bucket. Keeps the journal field bounded however long a step runs.
+LOAD_HIST_MAX_BUCKET = 4096
+
+
+class _LoadTracker:
+    """Thread-safe load1 samples for one step (start, monitor ticks, end)."""
+
+    def __init__(self, start: tuple[float, float, float] | None) -> None:
+        self._lock = threading.Lock()
+        self._samples: list[float] = [start[0]] if start is not None else []
+
+    def note(self, sample: tuple[float, float, float] | None) -> None:
+        """Record one sample's load1; an unavailable sample records nothing."""
+        if sample is not None:
+            with self._lock:
+                self._samples.append(sample[0])
+
+    def snapshot(self) -> list[float]:
+        """A copy of the samples recorded so far, in order."""
+        with self._lock:
+            return list(self._samples)
+
+
+def _load_hist_field(samples: Sequence[float]) -> tuple[str, object]:
+    """Journal ``load1_hist``: ``bucket:count`` pairs (integer load1 buckets).
+
+    A fixed-width histogram of the step's samples, merged by the gate
+    ledger into a true-enough run median (exact to one bucket) without
+    recording every sample.
+    """
+    if not samples:
+        return ("load1_hist", None)
+    counts: dict[int, int] = {}
+    for value in samples:
+        bucket = min(max(int(value), 0), LOAD_HIST_MAX_BUCKET)
+        counts[bucket] = counts.get(bucket, 0) + 1
+    return ("load1_hist", ",".join(f"{bucket}:{counts[bucket]}" for bucket in sorted(counts)))
 
 
 def _cpu_seconds_from_stats(stats: Mapping[str, int]) -> float | None:
@@ -764,6 +828,7 @@ class Runner:
         run_timeout_s: int | None = None,
         profile_timeseries_interval_s: float | None = None,
         runtime_skips: Mapping[str, str] | None = None,
+        loadavg_path: Path = PROC_LOADAVG_PATH,
     ) -> None: ...
 
     @overload
@@ -781,6 +846,7 @@ class Runner:
         run_timeout_s: int | None = None,
         profile_timeseries_interval_s: float | None = None,
         runtime_skips: Mapping[str, str] | None = None,
+        loadavg_path: Path = PROC_LOADAVG_PATH,
     ) -> None: ...
 
     @overload
@@ -798,6 +864,7 @@ class Runner:
         run_timeout_s: int | None = None,
         profile_timeseries_interval_s: float | None = None,
         runtime_skips: Mapping[str, str] | None = None,
+        loadavg_path: Path = PROC_LOADAVG_PATH,
     ) -> None: ...
 
     def __init__(
@@ -814,7 +881,9 @@ class Runner:
         run_timeout_s: int | None = None,
         profile_timeseries_interval_s: float | None = None,
         runtime_skips: Mapping[str, str] | None = None,
+        loadavg_path: Path = PROC_LOADAVG_PATH,
     ) -> None:
+        self.loadavg_path = loadavg_path
         if profile_timeseries_interval_s is not None and not (
             MIN_PROFILE_TIMESERIES_INTERVAL_S
             <= profile_timeseries_interval_s
@@ -950,6 +1019,14 @@ class Runner:
             self.artifact_dir = tempfile.mkdtemp(prefix="dagrun-artifacts-")
 
     # -- gating helpers (mirror validate.py Runner._deps_ok / _deps_known / _res_free) --
+
+    def _load_sample(self) -> tuple[float, float, float] | None:
+        """One loadavg reading from this runner's source, or ``None``.
+
+        Never raises: an unavailable source is journal evidence (null),
+        not a step failure.
+        """
+        return try_read_loadavg(self.loadavg_path)
 
     def _deps_ok(self, step: Step) -> bool:
         """True when EVERY dep has a done, successful outcome."""
@@ -1897,6 +1974,15 @@ class Runner:
             reap(proc, self.cgroups, step.tag, nonce=nonce)
 
         sink = StepStream(step.tag, self.evidence)
+        # Host load for this step (#2747): start/end readings plus min/max
+        # over the monitor's samples. Read in-process from the loadavg
+        # source; no extra process is spawned for it.
+        load_start = self._load_sample()
+        load_tracker = _LoadTracker(load_start)
+
+        def _note_load1(sample: tuple[float, float, float] | None) -> None:
+            load_tracker.note(sample)
+
         if self.evidence is not None:
             # The journal's step_start sequence is the dispatch order; each
             # record also carries the step's priority (#860).
@@ -1908,6 +1994,7 @@ class Runner:
                     ("priority", str(step.priority)),
                     ("timeout_s", str(wall_budget)),
                     ("cmd", run_cmd),
+                    *_load_journal_fields("start", load_start),
                 ],
             )
         captured = _BoundedCapture(capture_max_bytes())
@@ -2130,6 +2217,8 @@ class Runner:
                     continue
                 skipped_guards = int((now - next_guard_deadline) // _MONITOR_INTERVAL_S) + 1
                 next_guard_deadline += skipped_guards * _MONITOR_INTERVAL_S
+                # Same 1 Hz loop, in-process file read: no extra process (#2747).
+                _note_load1(self._load_sample())
                 count = self.cgroups.thread_count(step.tag)
                 if count is not None:
                     thread_peak = count if thread_peak is None else max(thread_peak, count)
@@ -2600,7 +2689,7 @@ class Runner:
 
         if self.evidence is not None:
             counts = sink.counts()
-            fields = [
+            fields: list[tuple[str, object]] = [
                 ("step", step.tag),
                 ("ok", outcome.ok),
                 ("aborted", str(outcome.aborted).lower()),
@@ -2619,6 +2708,14 @@ class Runner:
             if wall_budget > 0:
                 fields.append(("wall_limit_s", str(wall_budget)))
             fields.extend(_cpu_journal_fields(cpu_stats))
+            load_end = self._load_sample()
+            _note_load1(load_end)
+            load_snapshot = load_tracker.snapshot()
+            fields.extend(_load_journal_fields("end", load_end))
+            fields.extend(_load_minmax_fields(load_snapshot))
+            # Bounded histogram, so the gate ledger can compute a true
+            # run median without recording every sample (#2747).
+            fields.append(_load_hist_field(load_snapshot))
             # WHY this step ended as it did. Without it the record says a step was not ok, or was
             # cancelled, and never what happened -- so a cancelled step could be COUNTED and never
             # NAMED, and an unknown nobody can name is an unknown nobody can drive down. Empty on
