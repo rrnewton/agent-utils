@@ -174,12 +174,10 @@ fn stop_refuses_a_live_runner_and_archives_a_dead_one() {
     assert_eq!(retired.status.code(), Some(0), "{retired:?}");
     let receipt: Value = serde_json::from_slice(&retired.stdout).unwrap();
     let archive = registry.registry().join(format!("archive/worker-{TOKEN}"));
-    let printed_archive = registry
-        .registry()
-        .join(format!(
-            "archive/worker-{}",
-            agentctl::subagents::token_marker(TOKEN)
-        ));
+    let printed_archive = registry.registry().join(format!(
+        "archive/worker-{}",
+        agentctl::subagents::token_marker(TOKEN)
+    ));
     assert_eq!(receipt["archive"], json!(printed_archive));
     assert_eq!(receipt["turn_runner_dead"], true);
     assert_eq!(

@@ -3940,8 +3940,10 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
         match value {
             Value::Object(map) => {
                 for (key, item) in map {
-                    if matches!(key.as_str(), "token" | "previous_token" | "designated_token")
-                        && parent != "takeover"
+                    if matches!(
+                        key.as_str(),
+                        "token" | "previous_token" | "designated_token"
+                    ) && parent != "takeover"
                     {
                         if let Some(token) = item.as_str() {
                             tokens.push(token.to_owned());
@@ -3985,11 +3987,9 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                         .find(|c: char| c == '/' || c == '"' || c.is_whitespace())
                         .unwrap_or(after.len());
                     let candidate = &after[..token_len];
-                    let archive_context = rest[..at].ends_with("/archive/")
-                        || rest[..at].ends_with("archive/");
-                    if archive_context
-                        && !candidate.is_empty()
-                        && !candidate.starts_with("sha256:")
+                    let archive_context =
+                        rest[..at].ends_with("/archive/") || rest[..at].ends_with("archive/");
+                    if archive_context && !candidate.is_empty() && !candidate.starts_with("sha256:")
                     {
                         rebuilt.push_str(&rest[..at + prefix.len()]);
                         rebuilt.push_str(&crate::subagents::token_marker(candidate));
@@ -4014,8 +4014,10 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                     .map(str::to_owned)
                     .or(name);
                 for (key, item) in map.iter_mut() {
-                    if matches!(key.as_str(), "token" | "previous_token" | "designated_token")
-                        && parent != "takeover"
+                    if matches!(
+                        key.as_str(),
+                        "token" | "previous_token" | "designated_token"
+                    ) && parent != "takeover"
                     {
                         if let Some(token) = item.as_str() {
                             *item = Value::String(crate::subagents::token_marker(token));
@@ -4026,8 +4028,7 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                         if let Some(items) = item.as_array_mut() {
                             for entry in items {
                                 if let Some(token) = entry.as_str() {
-                                    *entry =
-                                        Value::String(crate::subagents::token_marker(token));
+                                    *entry = Value::String(crate::subagents::token_marker(token));
                                 }
                             }
                             continue;
@@ -4041,17 +4042,18 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                     walk(item, parent, name.clone(), tokens);
                 }
             }
-            Value::String(text) => {
-                // Identifier fields are keyed by name, never by value shape:
-                // a message or session ID stays exact even if it resembles
-                // a token.
+            // Identifier fields are keyed by name, never by value shape:
+            // a message or session ID stays exact even if it resembles
+            // a token.
+            Value::String(text)
                 if !matches!(
                     parent,
                     "message_id" | "session" | "session_id" | "request_id" | "goal_message_id"
-                ) {
-                    *text = scrub_string(text, tokens, name.as_deref());
-                }
+                ) =>
+            {
+                *text = scrub_string(text, tokens, name.as_deref());
             }
+            Value::String(_) => {}
             _ => {}
         }
     }
@@ -9207,9 +9209,9 @@ mod tests {
             "message_id": "1700000000000000000-4242",
         });
         redact_token_value_tree(&mut parsed);
-        assert!(
-            !serde_json::to_string(&parsed).contains("1700000000000000001-4242")
-        );
+        assert!(!serde_json::to_string(&parsed)
+            .unwrap()
+            .contains("1700000000000000001-4242"));
         assert_eq!(
             parsed["token"],
             json!(crate::subagents::token_marker("1700000000000000000-4242"))
@@ -9228,7 +9230,10 @@ mod tests {
             .unwrap()
             .contains(&crate::subagents::token_marker("1700000000000000000-4242")));
         // The takeover nonce is not a record token: its holder compares it raw.
-        assert_eq!(parsed["headless"]["takeover"]["token"], json!("takeover-nonce-1"));
+        assert_eq!(
+            parsed["headless"]["takeover"]["token"],
+            json!("takeover-nonce-1")
+        );
     }
 
     #[test]
@@ -9253,7 +9258,12 @@ mod tests {
         ] {
             assert!(!shown.contains(raw), "{raw} leaked: {shown}");
         }
-        assert_eq!(rows[1]["former_tokens"][0], json!(crate::subagents::token_marker("0123456789abcdef0123456789abcde0")));
+        assert_eq!(
+            rows[1]["former_tokens"][0],
+            json!(crate::subagents::token_marker(
+                "0123456789abcdef0123456789abcde0"
+            ))
+        );
     }
 
     #[test]

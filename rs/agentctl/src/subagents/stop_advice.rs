@@ -87,18 +87,14 @@ impl RecoveryAction {
             | Self::RetireDeadNative { record_sha256, .. } => Some(record_sha256.as_str()),
             _ => None,
         };
-        if options
-            .expected_token
+        if options.expected_token.as_deref().is_some_and(|expected| {
+            !self
+                .token()
+                .is_some_and(|token| super::token_matches(expected, token))
+        }) || options
+            .expected_record_sha256
             .as_deref()
-            .is_some_and(|expected| {
-                !self
-                    .token()
-                    .is_some_and(|token| super::token_matches(expected, token))
-            })
-            || options
-                .expected_record_sha256
-                .as_deref()
-                .is_some_and(|expected| digest != Some(expected))
+            .is_some_and(|expected| digest != Some(expected))
         {
             Self::Doctor
         } else {

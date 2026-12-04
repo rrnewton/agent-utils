@@ -7422,15 +7422,12 @@ pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
 
 /// How a token value may be shown: its marker, or itself when already a marker.
 pub(crate) fn token_display(value: &str) -> String {
-    if value
-        .strip_prefix("sha256:")
-        .is_some_and(|marker| {
-            marker.len() == 12
-                && marker
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-    {
+    if value.strip_prefix("sha256:").is_some_and(|marker| {
+        marker.len() == 12
+            && marker
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
         value.to_owned()
     } else {
         token_marker(value)
