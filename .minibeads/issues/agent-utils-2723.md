@@ -33,3 +33,35 @@ Summaries authenticate with the client identity file set in `summaries.llm.clien
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Owner priority. Unstaffed.
 
 Staffed 2026-12-03 with mu-summhealth.
+
+Correction, 2026-12-04 (liaison 1682 and 1693; the Description and Design above are
+superseded where they conflict): the path premise is out of date. Since 2026-12-02
+3:46 PM ET the summariser deliberately points at an agent certificate (the
+owner-approved stopgap), and that is what makes summaries work; the 12-02 403 came
+from the gateway's agent-identity enforcement requiring agent attributes on the
+user certificate. A rule that calls an agent-certificate path blocked would flag
+the working setup, so no status is ever keyed on a configured path, link target
+or certificate location. The corrected acceptance is keyed on OBSERVED outcomes:
+
+- Summaries: a gateway 403 whose body or reason names the agent-identity
+  enforcement makes healthz and the banner say `summaries blocked: the AI
+  gateway requires an agent identity for this request`. Other 403, 401 and 5xx
+  failures get their own plain categorised reasons, never the raw gateway body.
+  A success clears the block. Fixtures hold recorded response shapes only: no
+  host, user or token. A flip in either direction logs once, under the
+  `summarizer_health` target the deploy watch already greps; no new timer.
+- Posting identity: the account the provider already reports (its `identity()`
+  answer, learned at startup) is compared with the owner's configured accounts.
+  When it is not the owner, the page health banner (the same banner #2720 makes
+  dismissible) and a Settings line near the agent link say `Posting as
+  <username>, not you` (the banner adds `; messages you send now go out under
+  that account`), and healthz and diagnostics name the username AND its id.
+  When it is the owner there is no banner and Settings says `Posting as you`.
+  A flip logs once; the banner appears or clears on the next client-config
+  refresh, with no new timer.
+- Banner shape (liaison 1706): the open banner shows ONE short line
+  (`Summaries may be incomplete`, or `Posting as <username>, not you`); the
+  full detail — the gateway's plain reason, and ids where the surface carries
+  them — sits behind a tap or disclosure in the same banner (R5: status as a
+  short line, detail one tap away). The six-line server prose the #2720 design
+  review found is not shown in the open banner.
