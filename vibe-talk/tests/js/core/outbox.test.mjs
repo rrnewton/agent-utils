@@ -1163,3 +1163,181 @@ test("`#2644`: a handed-over row the server forgets stays the page's own, as may
   assert.equal(restored.state, "unconfirmed", "a forgotten hand-over did not stay may-have-posted");
   assert.ok(!calls.includes("also held"), "the forgotten send was re-posted on its own");
 });
+
+test("`#2644` MUST 1: an unconfirmed settle arms nothing — the reader decides", async () => {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const flush = async () => { for (let i = 0; i < 30; i += 1) await Promise.resolve(); };
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (_path, options) => ({ parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] }),
+    batch: async (posts) => ({ accepted: posts.map((post) => post.idempotency_key) }),
+    token: () => "tok", identity: () => "me", online: () => true,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "first", marksRead: null });
+  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "behind it", marksRead: null });
+  void dispatch.queue({ channel: "c", threadId: "t2", replyTo: null, text: "also held", marksRead: null });
+  await flush();
+  const entry = [...store.values()].find((held) => held.text === "also held");
+  assert.equal(entry.phase, "handed", "the row was not handed over");
+  dispatch.noteSendSettled(entry.id, {
+    state: "unconfirmed", posted: 0, parts: [],
+    detail: "the provider could not confirm it",
+  });
+  assert.equal(entry.state, "unconfirmed", "an unconfirmed settle did not read unconfirmed");
+  assert.equal(entry.mayHavePosted, true, "an unconfirmed settle did not say it may have posted");
+  assert.equal(dispatch.retryOf(entry.id), undefined, "an unconfirmed settle was armed to go again on its own");
+});
+
+test("`#2644` MUST 3: a batch the server refuses (5xx) falls back to one at a time, and a handed row the server forgot ends unconfirmed", async () => {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const flush = async () => { for (let i = 0; i < 40; i += 1) await Promise.resolve(); };
+  const makeStore = () => {
+    const saved = new Map();
+    const storage = {
+      getItem: (key) => saved.get(key) ?? null,
+      setItem: (key, value) => saved.set(key, value),
+      removeItem: (key) => saved.delete(key),
+    };
+    return createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  };
+  const deps = (store, over) => ({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (_path, options) => ({ parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] }),
+    token: () => "tok", identity: () => "me", online: () => true,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+    ...over,
+  });
+
+  // The batch route answers a server error: one at a time, as before.
+  const refusedCalls = [];
+  const refusedStore = makeStore();
+  const refused = createOutboxDispatch(deps(refusedStore, {
+    api: async (_path, options) => {
+      refusedCalls.push(options.body.text);
+      return { parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] };
+    },
+    batch: async () => { throw Object.assign(new Error("HTTP 503"), { status: 503 }); },
+  }));
+  void refused.queue({ channel: "c", threadId: "t1", replyTo: null, text: "one", marksRead: null });
+  void refused.queue({ channel: "c", threadId: "t1", replyTo: null, text: "two", marksRead: null });
+  void refused.queue({ channel: "c", threadId: "t2", replyTo: null, text: "three", marksRead: null });
+  await flush();
+  assert.deepStrictEqual([...refusedCalls].sort(), ["one", "three", "two"],
+    "a refused batch did not fall back to one at a time");
+
+  // Handed, and every outcome ask answers that the server does not know the post:
+  // after the ask budget the row ends unconfirmed, never Sending for ever. The
+  // clock is driven by hand, so the budget is counted in asks.
+  const timers = [];
+  const clock = {
+    setTimeout: (run, ms) => { const timer = { run, ms, cleared: false }; timers.push(timer); return timer; },
+    clearTimeout: (timer) => { if (timer) timer.cleared = true; },
+  };
+  const forgottenStore = makeStore();
+  let asks = 0;
+  const forgotten = createOutboxDispatch(deps(forgottenStore, {
+    clock,
+    api: async (path) => {
+      if (String(path).includes("/outcome")) { asks += 1; throw Object.assign(new Error("HTTP 404"), { status: 404 }); }
+      return { parts: [] };
+    },
+    batch: async (posts) => ({ accepted: posts.map((post) => post.idempotency_key) }),
+  }));
+  void forgotten.queue({ channel: "c", threadId: "t1", replyTo: null, text: "first", marksRead: null });
+  void forgotten.queue({ channel: "c", threadId: "t1", replyTo: null, text: "behind it", marksRead: null });
+  void forgotten.queue({ channel: "c", threadId: "t2", replyTo: null, text: "forgotten", marksRead: null });
+  await flush();
+  const entry = [...forgottenStore.values()].find((held) => held.text === "forgotten");
+  assert.equal(entry.phase, "handed", "the row was not handed over");
+  for (let step = 0; step < 40 && entry.state === "sending"; step += 1) {
+    for (const timer of timers.splice(0)) if (!timer.cleared) timer.run();
+    await flush();
+  }
+  assert.equal(entry.state, "unconfirmed", "a handed row the server forgot stayed Sending");
+  assert.ok(asks >= 10, `the ask budget was not spent in asks (${asks})`);
+});
+
+test("`#2644` MUST 4: dismissing a handed row cancels it on the server, and a posted settle held behind a failed head applies when the head goes", async () => {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const flush = async () => { for (let i = 0; i < 40; i += 1) await Promise.resolve(); };
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const cancelled = [];
+  const appended = [];
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (_path, options) => ({ parts: [{ id: `${options.body.text}-1`, content: options.body.text, channel_id: "c", author_id: "me" }] }),
+    batch: async (posts) => ({ accepted: posts.map((post) => post.idempotency_key) }),
+    cancelBatch: async (keys) => { cancelled.push(...keys); },
+    token: () => "tok", identity: () => "me", online: () => true,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {},
+    appendPart: (part) => appended.push(part.content),
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  const request = (text, threadId) => ({ channel: "c", threadId, replyTo: null, text, marksRead: null });
+  void dispatch.queue(request("head", "t1"));
+  void dispatch.queue(request("behind", "t1"));
+  void dispatch.queue(request("other", "t2"));
+  await flush();
+  const [head, behind] = [...store.values()];
+  assert.equal(head.phase, "handed");
+  // The head fails for good; the behind post has already landed on the server.
+  dispatch.noteSendSettled(head.id, { state: "failed", posted: 0, parts: [], detail: "refused" });
+  dispatch.noteSendSettled(behind.id, {
+    state: "posted", posted: 1,
+    parts: [{ id: "behind-1", content: "behind", channel_id: "c", author_id: "me" }],
+  });
+  await flush();
+  assert.notEqual(behind.state, "sent", "a posted settle applied past a failed head");
+  // Dismiss the head: the server is told, and the held settle applies at once.
+  assert.equal(dispatch.drop(head.id), true, "the head was not dropped");
+  assert.deepStrictEqual(cancelled, [head.id], "dismissing a handed row did not cancel it on the server");
+  await flush();
+  assert.equal(behind.state, "sent", "the held settle did not apply when the head went");
+  assert.deepStrictEqual(appended, ["behind"], "the held post was not drawn when it settled");
+});
