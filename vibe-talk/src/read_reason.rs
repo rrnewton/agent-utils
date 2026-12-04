@@ -57,6 +57,22 @@ use serde::Serialize;
 tokio::task_local! {
     static CURRENT: ReadReason;
     static HURRIED: bool;
+    static ONE_TRY: bool;
+}
+
+/// Run `work` with every read it makes sent once and given up at the provider's first rate
+/// limit, instead of waiting the limit out and sending again. Unlike [`hurry`] it says nothing
+/// about the message cache, and a read is still sent while the provider is limiting other reads:
+/// only how long it waits changes. For a caller that makes its own single wait, as adding a
+/// channel does (`#2797 vibe-talk-channel-add-state`); read by the Slack client ([`one_try`]).
+pub async fn try_once<F: Future>(work: F) -> F::Output {
+    ONE_TRY.scope(true, work).await
+}
+
+/// Whether the read being made is sent once, giving up at the first rate limit ([`try_once`]).
+#[must_use]
+pub fn one_try() -> bool {
+    ONE_TRY.try_with(|once| *once).unwrap_or(false)
 }
 
 /// Run `work` with every read it makes giving up at a provider's first rate limit when `hurried`,

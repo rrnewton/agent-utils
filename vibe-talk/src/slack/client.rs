@@ -408,12 +408,16 @@ impl HttpSlackClient {
         params: &[(&str, String)],
     ) -> Result<Value, ChatError> {
         use crate::read_reason::ReadReason;
-        let patience =
-            if ReadReason::current() == ReadReason::Backfill || crate::read_reason::hurried() {
-                Patience::BestEffort
-            } else {
-                Patience::Budgeted
-            };
+        // `#2797 vibe-talk-channel-add-state`: a read sent once (`try_once`) waits for nothing
+        // either, without being paused as a hurried read is while Slack is limiting.
+        let patience = if ReadReason::current() == ReadReason::Backfill
+            || crate::read_reason::hurried()
+            || crate::read_reason::one_try()
+        {
+            Patience::BestEffort
+        } else {
+            Patience::Budgeted
+        };
         self.call_with(method, params, patience).await
     }
 

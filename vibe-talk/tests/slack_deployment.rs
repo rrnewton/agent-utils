@@ -191,6 +191,191 @@ async fn a_pasted_slack_link_adds_a_channel_through_the_slack_provider() {
     assert!(page.to_string().contains("elsewhere"));
 }
 
+/// Add `OTHER` through the real add route: the status, the `Retry-After` header and the body.
+async fn add_other(state: &AppState) -> (StatusCode, Option<String>, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/channels")
+        .header("authorization", format!("Bearer {WRITE_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"source": OTHER, "label": "other"}).to_string(),
+        ))
+        .expect("request");
+    let response = vibe_talk::http::router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (
+        status,
+        retry_after,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Whether the server's channel list holds `OTHER`.
+async fn other_listed(state: &AppState) -> bool {
+    let (_, listed) = call(state, "GET", "/api/v1/channels", None).await;
+    listed["channels"]
+        .as_array()
+        .is_some_and(|channels| channels.iter().any(|channel| channel["id"] == OTHER))
+}
+
+#[tokio::test]
+async fn an_add_whose_check_slack_limits_briefly_waits_as_asked_once_and_adds_the_channel() {
+    // `#2797 vibe-talk-channel-add-state`. The owner's add was refused twice in 1.4-1.7 s: the
+    // check reads at the startup probe's priority, which gives up at the first 429 however short.
+    // A person is waiting, so a short limit is waited out once, for as long as Slack asked, and the
+    // channel checked again. Slack asks 1 s here: a shorter wait would meet the client's own hold on
+    // the method and the add would be refused, so this also proves the wait is the one asked for.
+    // On the real clock (a loopback HTTP fake cannot run on tokio's paused clock: its auto-advance
+    // fires the client's request timeouts while a socket read is pending); the only time assertion
+    // is a lower bound, which load can only lengthen.
+    let mut fixture = fixture();
+    fixture.rate_limit_once = Some(("conversations.history".to_owned(), 1));
+    let fake = Fake::start(fixture, 20).await;
+    let state = deployment(&fake).await;
+    let started = std::time::Instant::now();
+    let (status, _, body) = add_other(&state).await;
+    let took = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["channel"]["id"], OTHER);
+    assert!(
+        took >= std::time::Duration::from_secs(1),
+        "the add did not wait as long as Slack asked: {took:?}"
+    );
+    assert_eq!(
+        fake.calls("conversations.history"),
+        2,
+        "not one wait and one more check"
+    );
+    assert!(
+        other_listed(&state).await,
+        "the added channel is not on the list"
+    );
+}
+
+#[tokio::test]
+async fn an_add_whose_check_slack_limits_again_after_the_wait_answers_503_with_the_wait() {
+    // `#2797`. One wait per add, never a loop: limited again, the add answers at once, saying it
+    // was not added and how long Slack asked to be left alone, and keeps nothing.
+    let mut fixture = fixture();
+    fixture
+        .rate_limit_many
+        .insert("conversations.history".to_owned(), (0, 2));
+    let fake = Fake::start(fixture, 20).await;
+    let state = deployment(&fake).await;
+    let (status, retry_after, body) = add_other(&state).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "channel_check_rate_limited");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("Slack is limiting")),
+        "{body}"
+    );
+    assert_eq!(
+        retry_after.as_deref(),
+        Some("1"),
+        "no Retry-After for the page's retry"
+    );
+    assert_eq!(fake.calls("conversations.history"), 2, "the add looped");
+    assert!(!other_listed(&state).await, "a refused add is on the list");
+}
+
+#[tokio::test]
+async fn an_add_whose_lookup_slack_limits_makes_one_wait_and_no_client_retries() {
+    // `#2797`. The registration lookup (`conversations.info`) used to wait and send again inside
+    // the Slack client, up to five times, before the add answered; on the add path it is one try,
+    // and its limit takes the add's one wait like the check's does. Limited throughout: two
+    // lookups (one, the wait, one more), no check, and a 503 saying it was not added.
+    let mut fixture = fixture();
+    fixture
+        .rate_limit_many
+        .insert("conversations.info".to_owned(), (0, 6));
+    let fake = Fake::start(fixture, 20).await;
+    let state = deployment(&fake).await;
+    let (status, retry_after, body) = add_other(&state).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "channel_check_rate_limited");
+    assert_eq!(retry_after.as_deref(), Some("1"));
+    assert_eq!(
+        fake.calls("conversations.info"),
+        2,
+        "the lookup was sent again inside the client"
+    );
+    assert_eq!(fake.calls("conversations.history"), 0);
+    assert!(!other_listed(&state).await, "a refused add is on the list");
+}
+
+#[tokio::test]
+async fn a_thread_link_added_while_slack_limits_other_reads_still_sends_its_lookup_and_is_added() {
+    // `#2797` (delta review 2). The lookup is sent once (`try_once`), never paused: a thread
+    // link's lookup reads the thread (`conversations.replies`), and a read paused while Slack is
+    // limiting any method would refuse the add without ever asking Slack, for as long as polls
+    // keep being limited. Here a page read is limited first, so the client is "limiting".
+    let mut state = fixture();
+    let mut list = state.history.remove(OTHER).expect("other");
+    let root = list
+        .iter_mut()
+        .find(|message| message["ts"] == json!(ts(30, 0)))
+        .expect("the root");
+    thread(
+        &mut state,
+        OTHER,
+        root,
+        &[(ts(40, 0), "a reply in the thread".to_owned())],
+    );
+    state.history.insert(OTHER.to_owned(), list);
+    state.rate_limit_once = Some(("conversations.history".to_owned(), 0));
+    let fake = Fake::start(state, 20).await;
+    let state = deployment(&fake).await;
+    let (status, page) = call(
+        &state,
+        "GET",
+        &format!("/api/v1/channels/{TEAM}/page"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        fake.calls("conversations.history"),
+        2,
+        "the page read was not limited first"
+    );
+
+    let root_ts = ts(30, 0);
+    let link = format!(
+        "https://acme.slack.com/archives/{OTHER}/p{}",
+        root_ts.replace('.', "")
+    );
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/api/v1/channels",
+        Some(json!({"source": link, "label": "thread"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["channel"]["id"], format!("{OTHER}~{root_ts}"));
+    assert!(
+        fake.calls("conversations.replies") >= 1,
+        "the thread lookup was never sent"
+    );
+}
+
 #[tokio::test]
 async fn clearing_unread_in_slack_is_offered_only_when_the_deployment_turns_it_on() {
     // `#258 slack-clear-unread`.

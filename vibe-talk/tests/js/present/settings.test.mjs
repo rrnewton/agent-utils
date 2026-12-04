@@ -129,6 +129,57 @@ test("`#19 channel-browser`, `#371 channel-search-hash`: what the channel browse
   assert.equal(directoryLabel(` ${"é".repeat(CHANNEL_LABEL_MAX + 5)}`).length, CHANNEL_LABEL_MAX - 1, "cut by characters, then trimmed");
 });
 
+test("`#2797 vibe-talk-channel-add-state`: a failed add says it was not added, in any code, and when it retries by itself", () => {
+  const { addFailureWords, addRetryDelay, addRetryWords, addRetryStatus, addConflictClaimsListed, addConflictUnlistedWords,
+    ADD_RETRY_TICK_MS } = SETTINGS;
+  assert.equal(typeof addFailureWords, "function", "no wording for a failed add");
+  const name = "Release Train";
+  // The service limited the check: busy, not added, try again.
+  assert.equal(addFailureWords({ status: 503, code: "channel_check_rate_limited", detail: "x" }, name, "slack"),
+    '"Release Train" was not added: Slack is busy right now, so it could not be checked. Try again in a moment.');
+  // The server's own reason, as a sentence; a moment that can pass ends with Try again, a refusal does not.
+  assert.equal(addFailureWords({ status: 502, code: "channel_unreadable", detail: "check that the account was invited" }, name, "slack"),
+    '"Release Train" was not added. Check that the account was invited. Try again.');
+  assert.equal(addFailureWords({ status: 403, code: "forbidden", detail: "this token may only read." }, name, "slack"),
+    '"Release Train" was not added. This token may only read.');
+  // No answer came back whole: the server may have finished it, so "may not", and check the list.
+  assert.equal(addFailureWords({ network: true, message: "Could not reach vibe-talk while saving your change." }, name, "slack"),
+    '"Release Train" may not have been added: vibe-talk could not be reached. Check the channel list, or try again.');
+  assert.equal(addFailureWords({ gatewayStatus: 504, message: "vibe-talk returned non-JSON (HTTP 504)" }, name, "slack"),
+    '"Release Train" may not have been added: the answer did not come back whole (HTTP 504). Check the channel list, or try again.');
+  assert.equal(addFailureWords({ timedOut: true, message: "vibe-talk did not answer within 30 seconds." }, name, "slack"),
+    '"Release Train" may not have been added: vibe-talk did not answer in time. Check the channel list, or try again.');
+  assert.deepStrictEqual([{ network: true }, { gatewayStatus: 502 }, { timedOut: true }, { status: 502, code: "x" }, { status: 503 }]
+    .map((failure) => SETTINGS.addOutcomeUnknown(failure)), [true, true, true, false, false]);
+  assert.equal(SETTINGS.addConflictUnconfirmedWords(name),
+    '"Release Train" could not be confirmed: the server says it is already a channel here, but the list could not be read again to show it. Reload the list to check.');
+  // Codes this page has never seen, as a page left open across an upgrade meets them: still not added.
+  assert.equal(addFailureWords({ status: 500, code: "brand_new_code", message: "HTTP 500 brand_new_code: the shard moved" }, name, "slack"),
+    '"Release Train" was not added. The shard moved. Try again.');
+  for (const status of [400, 404, 409, 410, 418, 422, 429, 500, 502, 503, 504]) {
+    const said = addFailureWords({ status, code: "a_code_from_the_future", detail: "", message: `HTTP ${status} a_code_from_the_future: (no detail)` }, name, "slack");
+    assert.match(said, /^"Release Train" was not added\./, `HTTP ${status}`);
+  }
+  assert.equal(addConflictUnlistedWords(name),
+    '"Release Train" was not added. The server refused it as a duplicate, but no channel for it is in your list.');
+  // One retry by itself, only for a limited check, and only within a minute; whole seconds.
+  assert.equal(addRetryDelay({ status: 503, code: "channel_check_rate_limited", retryAfterMs: 12000 }), 12000);
+  assert.equal(addRetryDelay({ status: 503, code: "channel_check_rate_limited", retryAfterMs: 1200 }), 2000);
+  assert.equal(addRetryDelay({ status: 503, code: "channel_check_rate_limited", retryAfterMs: 300 }), 1000);
+  assert.equal(addRetryDelay({ status: 503, code: "channel_check_rate_limited" }), 5000);
+  assert.equal(addRetryDelay({ status: 503, code: "channel_check_rate_limited", retryAfterMs: 600000 }), null, "a ten-minute wait was retried by itself");
+  assert.equal(addRetryDelay({ status: 503, code: "a_code_from_the_future", retryAfterMs: 2000 }), null);
+  assert.equal(addRetryDelay({ status: 502, code: "channel_unreadable" }), null);
+  assert.equal(addRetryWords(name, "slack", 12), '"Release Train" was not added yet: Slack is busy. Retrying in 12 s.');
+  assert.equal(addRetryStatus(3), "Retrying in 3 s");
+  assert.equal(ADD_RETRY_TICK_MS, 1000);
+  // Only the codes that say "already a channel here" are worth reading the list again for.
+  assert.equal(addConflictClaimsListed({ status: 409, code: "channel_already_present" }), true);
+  assert.equal(addConflictClaimsListed({ status: 409, code: "channel_is_configured" }), true);
+  assert.equal(addConflictClaimsListed({ status: 409, code: "provider_namespace_shared" }), false);
+  assert.equal(addConflictClaimsListed({ status: 502, code: "channel_already_present" }), false);
+});
+
 test("`#348 settings-dynamic-lists`, `#351 settings-polish`: what Recently dismissed says about each send", () => {
   const { dismissedSendMeta, dismissedRowLabel, dismissedListWords, dismissedRestoreLabel, DISMISSED_LABEL_CHARS } = SETTINGS;
   const label = (id) => `#${id}`;

@@ -34,6 +34,8 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     detail: String,
+    /// How long the caller is asked to wait before trying again, sent as `Retry-After`.
+    retry_after: Option<std::time::Duration>,
 }
 
 impl ApiError {
@@ -42,7 +44,15 @@ impl ApiError {
             status,
             code,
             detail: detail.into(),
+            retry_after: None,
         }
+    }
+
+    /// The same error, asking the caller to wait `wait` before trying again: a `Retry-After`
+    /// header in whole seconds, rounded up, and never zero.
+    pub(crate) fn with_retry_after(mut self, wait: std::time::Duration) -> Self {
+        self.retry_after = Some(wait);
+        self
     }
 
     /// A request this server understood and will not carry out as written.
@@ -82,6 +92,13 @@ impl IntoResponse for ApiError {
             .into_response();
         if let Some(cause) = cause {
             response.extensions_mut().insert(cause);
+        }
+        if let Some(wait) = self.retry_after {
+            let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                axum::http::HeaderValue::from(seconds.max(1)),
+            );
         }
         response
     }
@@ -10715,6 +10732,43 @@ pub async fn add_channel(
     _scope: WriteScope,
     Json(request): Json<AddChannelRequest>,
 ) -> Result<Response, ApiError> {
+    // `#2797 vibe-talk-channel-add-state`. A person is waiting on this answer from here on. When
+    // the service rate-limits the check briefly, the first attempt is rolled back and its lock
+    // released, the add waits as the service asked, and the whole add runs once more from the top
+    // under the lock: so nothing that takes the lock waits on this wait, and the second attempt
+    // answers from the list as it is then, whatever another add or removal did meanwhile.
+    let started = tokio::time::Instant::now();
+    match add_channel_once(&state, &request, Some(started)).await? {
+        AddAttempt::Answered(response) => Ok(response),
+        AddAttempt::WaitThenAgain(wait, _) => {
+            tokio::time::sleep(wait).await;
+            match add_channel_once(&state, &request, None).await? {
+                AddAttempt::Answered(response) => Ok(response),
+                // Not offered a wait, the second attempt never asks for one; were it to, its own
+                // refusal is the answer.
+                AddAttempt::WaitThenAgain(_, refusal) => Err(refusal),
+            }
+        }
+    }
+}
+
+/// What one attempt at adding a channel came to. `#2797 vibe-talk-channel-add-state`.
+enum AddAttempt {
+    /// The answer to send.
+    Answered(Response),
+    /// The check was rate-limited briefly and everything this attempt did was undone: wait this
+    /// long, then add again. With the refusal this attempt would have answered.
+    WaitThenAgain(std::time::Duration, ApiError),
+}
+
+/// One attempt at [`add_channel`], whole: registration, the check, the store, under the
+/// lifecycle lock. `waiting_since` is when the person began waiting, when this attempt may still
+/// ask for the one wait; `None` on the attempt after it.
+async fn add_channel_once(
+    state: &AppState,
+    request: &AddChannelRequest,
+    waiting_since: Option<tokio::time::Instant>,
+) -> Result<AddAttempt, ApiError> {
     let label = request.label.trim();
     if label.is_empty() {
         return Err(ApiError::new(
@@ -10733,7 +10787,7 @@ pub async fn add_channel(
             state
                 .providers
                 .entry(key)
-                .ok_or_else(|| unknown_provider(&state))?,
+                .ok_or_else(|| unknown_provider(state))?,
         ),
     };
     let managed = match named {
@@ -10793,9 +10847,11 @@ pub async fn add_channel(
         // A configured channel the owner hid is not "already a channel" to him: the directory
         // offers it as one he can add, and adding it shows it again. Nothing is registered
         // upstream for it, because the file, not this route, is what owns it.
-        if let Some(configured) = hidden_configured(&state, bare) {
-            unhide_configured_channel(&state, &configured.id).await?;
-            return Ok(channel_list_answer(&state, configured).await);
+        if let Some(configured) = hidden_configured(state, bare) {
+            unhide_configured_channel(state, &configured.id).await?;
+            return Ok(AddAttempt::Answered(
+                channel_list_answer(state, configured).await,
+            ));
         }
         let source_is_static = state
             .config
@@ -10805,7 +10861,7 @@ pub async fn add_channel(
         let source_is_direct = state.added_channels.read().ok().is_some_and(|added| {
             added
                 .iter()
-                .any(|channel| channel.channel.as_str() == bare && added_directly(&state, channel))
+                .any(|channel| channel.channel.as_str() == bare && added_directly(state, channel))
         });
         if source_is_static || source_is_direct {
             let (code, detail) = if source_is_static {
@@ -10829,14 +10885,34 @@ pub async fn add_channel(
                 |entry| Some(entry.key.as_str()),
             );
             if let Some(key) = registrar {
-                refuse_shared_namespace(&state, key)?;
+                refuse_shared_namespace(state, key)?;
             }
         }
         let qualified = match named {
             Some(entry) if written.is_none() => format!("{}:{bare}", entry.key),
             _ => source.to_owned(),
         };
-        Some(state.chat.register_channel(&qualified, label).await?)
+        // `#2797 vibe-talk-channel-add-state`. The lookup is one try too (`try_once`): a client
+        // gives up at its first rate limit instead of waiting and sending again on its own, so the
+        // add's one wait below is the only one it makes. It is still SENT while the service is
+        // limiting other reads (a hurried read would be paused unsent then, and a thread link,
+        // whose lookup reads the thread, could never be added). Nothing is registered yet, so a
+        // limit here has nothing to undo.
+        match crate::read_reason::try_once(state.chat.register_channel(&qualified, label)).await {
+            Ok(registered) => Some(registered),
+            Err(error) => {
+                let Some(asked) = error.retry_after() else {
+                    return Err(ApiError::from(error));
+                };
+                let refusal = channel_check_rate_limited(service, Some(asked));
+                if let Some(wait) =
+                    waiting_since.and_then(|since| add_check_wait(since.elapsed(), Some(asked)))
+                {
+                    return Ok(AddAttempt::WaitThenAgain(wait, refusal));
+                }
+                return Err(refusal);
+            }
+        }
     } else {
         if request.source.present {
             return Err(ApiError::new(
@@ -10899,7 +10975,7 @@ pub async fn add_channel(
             ),
         ));
     }
-    if let Some(configured) = hidden_configured(&state, id) {
+    if let Some(configured) = hidden_configured(state, id) {
         // The same as a hidden source above: a direct id, or a link that resolved to one. The
         // file's label and write policy stand, not the ones in this request, because the file is
         // what owns the channel. A registration the bridge just answered is left alone for the
@@ -10911,8 +10987,10 @@ pub async fn add_channel(
         } else {
             Some(state.channel_registration_lock.lock().await)
         };
-        unhide_configured_channel(&state, &configured.id).await?;
-        return Ok(channel_list_answer(&state, configured).await);
+        unhide_configured_channel(state, &configured.id).await?;
+        return Ok(AddAttempt::Answered(
+            channel_list_answer(state, configured).await,
+        ));
     }
     if state
         .config
@@ -10949,7 +11027,7 @@ pub async fn add_channel(
                 ),
             ));
         };
-        refuse_shared_namespace(&state, key)?;
+        refuse_shared_namespace(state, key)?;
     }
     let existing = state.added_channels.read().ok().and_then(|added| {
         added
@@ -11005,24 +11083,30 @@ pub async fn add_channel(
         }
     }
     // The same read the startup check makes, against the one channel being added.
-    let report =
-        crate::probe::probe_channels(state.chat.as_ref(), std::slice::from_ref(&candidate)).await;
-    let Some(outcome) = report.outcomes.first() else {
-        rollback_registration(&state, rollback_if_failed).await;
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "channel_unprobed",
-            "the channel could not be checked",
-        ));
-    };
-    if !matches!(outcome.diagnosis, crate::probe::Diagnosis::Readable { .. }) {
-        rollback_registration(&state, rollback_if_failed).await;
+    let (diagnosis, asked) =
+        crate::probe::probe_channel_with_wait(state.chat.as_ref(), &candidate).await;
+    if diagnosis == crate::probe::Diagnosis::RateLimited {
+        // `#2797 vibe-talk-channel-add-state`. A rate limit proves nothing about the channel, and
+        // the startup check's remedy for it is advice for an operator. The check is a one-try read
+        // (the startup probe's priority), so a limit ends it at once, however short. Undone either
+        // way; a short limit, on the first attempt, is waited out once by [`add_channel`] with
+        // this attempt's lock released; a longer one is answered at once with its wait, and the
+        // page asks again then.
+        rollback_registration(state, rollback_if_failed).await;
+        let refusal = channel_check_rate_limited(service, asked);
+        if let Some(wait) = waiting_since.and_then(|since| add_check_wait(since.elapsed(), asked)) {
+            return Ok(AddAttempt::WaitThenAgain(wait, refusal));
+        }
+        return Err(refusal);
+    }
+    if !matches!(diagnosis, crate::probe::Diagnosis::Readable { .. }) {
+        rollback_registration(state, rollback_if_failed).await;
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "channel_unreadable",
             // The PROBE'S own remedy, not a sentence written here. One explanation of "the bot
             // cannot see this channel", used by the startup check and by this route alike.
-            outcome.diagnosis.remedy_for(service),
+            diagnosis.remedy_for(service),
         ));
     }
 
@@ -11041,7 +11125,7 @@ pub async fn add_channel(
         )
         .await
     {
-        rollback_registration(&state, rollback_if_failed).await;
+        rollback_registration(state, rollback_if_failed).await;
         return Err(error.into());
     }
     // The store first, then the live list. Written the other way round, a store that refused would
@@ -11065,7 +11149,46 @@ pub async fn add_channel(
     }
     state.refresh_routes();
     tracing::info!(channel = %candidate.id, writable = candidate.writable, managed, provider = provider_key.as_deref().unwrap_or_default(), "channel added or reconciled in the app");
-    Ok(channel_list_answer(&state, candidate).await)
+    Ok(AddAttempt::Answered(
+        channel_list_answer(state, candidate).await,
+    ))
+}
+
+/// How long a person adding a channel is kept waiting, in all, before the add answers.
+/// `#2797 vibe-talk-channel-add-state`.
+const ADD_CHECK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+/// What is kept back from [`ADD_CHECK_PATIENCE`] for the check after the wait, and the answer.
+const ADD_CHECK_ANSWER_MARGIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// The shortest wait before checking again: a client holds a rate-limited method briefly even
+/// when the service asked for no wait at all.
+const ADD_CHECK_MIN_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The one wait an add makes before checking a rate-limited channel again, `elapsed` into the
+/// add: as long as the service `asked` (at least [`ADD_CHECK_MIN_WAIT`]), and only when that, the
+/// second check and the answer still fit in [`ADD_CHECK_PATIENCE`]. `None`: answer at once.
+fn add_check_wait(
+    elapsed: std::time::Duration,
+    asked: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    let wait = asked.map_or(ADD_CHECK_MIN_WAIT, |asked| asked.max(ADD_CHECK_MIN_WAIT));
+    (elapsed + wait + ADD_CHECK_ANSWER_MARGIN <= ADD_CHECK_PATIENCE).then_some(wait)
+}
+
+/// The refusal of an add whose check the chat service rate-limited: 503, with the wait the service
+/// asked for as `Retry-After` when it named one. `#2797 vibe-talk-channel-add-state`.
+fn channel_check_rate_limited(service: &str, wait: Option<std::time::Duration>) -> ApiError {
+    let error = ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "channel_check_rate_limited",
+        format!(
+            "{service} is limiting how fast this app can read right now, so the channel could not \
+             be checked. It was not added; try again in a moment."
+        ),
+    );
+    match wait {
+        Some(wait) => error.with_retry_after(wait),
+        None => error,
+    }
 }
 
 async fn rollback_registration(
@@ -11731,6 +11854,34 @@ pub async fn prepare_document_speech(
         }],
         expires_in_seconds: crate::speech_tickets::TICKET_TTL.as_secs(),
     }))
+}
+
+#[cfg(test)]
+mod add_check_wait_tests {
+    use super::{add_check_wait, ADD_CHECK_MIN_WAIT};
+    use std::time::Duration;
+
+    #[test]
+    fn an_add_waits_once_only_for_a_limit_that_fits_the_persons_wait() {
+        // `#2797 vibe-talk-channel-add-state`.
+        let secs = Duration::from_secs;
+        assert_eq!(add_check_wait(secs(0), Some(secs(3))), Some(secs(3)));
+        assert_eq!(
+            add_check_wait(secs(0), Some(Duration::ZERO)),
+            Some(ADD_CHECK_MIN_WAIT)
+        );
+        assert_eq!(add_check_wait(secs(0), None), Some(ADD_CHECK_MIN_WAIT));
+        // 30 s in all, 5 of them kept for the second check and the answer.
+        assert_eq!(add_check_wait(secs(0), Some(secs(25))), Some(secs(25)));
+        assert_eq!(add_check_wait(secs(0), Some(secs(26))), None);
+        assert_eq!(add_check_wait(secs(20), Some(secs(5))), Some(secs(5)));
+        assert_eq!(
+            add_check_wait(secs(20), Some(secs(6))),
+            None,
+            "the time already spent counts"
+        );
+        assert_eq!(add_check_wait(secs(0), Some(secs(600))), None);
+    }
 }
 
 #[cfg(test)]

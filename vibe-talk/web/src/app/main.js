@@ -8827,6 +8827,8 @@ const channelDirectoryBox = mountChannelDirectory({
   pointSettingsAt: (id) => channelSettings.pointSettingsAt(id),
   renderChannelBox: () => channelSettings.renderChannelBox(),
   channelName: (channel) => channelName(channel),
+  // `#2797 vibe-talk-channel-add-state`: Settings up, and its browse panel open.
+  listShown: () => !el("screen-settings").hidden && !el("browse-channel-fields").hidden,
   now: () => Date.now(),
   setTimeout: (run, ms) => setTimeout(run, ms),
   clearTimeout: (timer) => clearTimeout(timer),

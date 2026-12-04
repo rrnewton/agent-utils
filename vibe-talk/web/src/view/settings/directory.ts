@@ -8,8 +8,17 @@
 // web/src/present/settings's; the channel list it adds to, and the box around it, are the page's.
 
 import {
+  ADD_RETRY_TICK_MS,
   DIRECTORY_SEARCH_DELAY_MS,
   DIRECTORY_TICK_MS,
+  addConflictClaimsListed,
+  addConflictUnconfirmedWords,
+  addConflictUnlistedWords,
+  addFailureWords,
+  addOutcomeUnknown,
+  addRetryDelay,
+  addRetryStatus,
+  addRetryWords,
   directoryAskingWords,
   directoryEntryTracked,
   directoryFailureIsFinal,
@@ -19,7 +28,18 @@ import {
   directorySummary,
   directoryWaitWords,
 } from "../../present/settings/index.ts";
-import type { DirectoryEntry, DirectoryFailure } from "../../present/settings/index.ts";
+import type { AddFailure, DirectoryEntry, DirectoryFailure } from "../../present/settings/index.ts";
+
+/** An add waiting for its one retry: when it goes, and the timers that send it and count it down. */
+interface AddRetry {
+  readonly entry: DirectoryEntry;
+  readonly failure: AddFailure;
+  readonly at: number;
+  /** The service the add was made for, which the retry names again whatever Settings shows by then. */
+  readonly provider: string | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  ticker: ReturnType<typeof setTimeout> | null;
+}
 
 /** A page of the directory as the server answers it; anything else reads as no entries. */
 type DirectoryPage = { readonly entries?: unknown; readonly next_cursor?: unknown; readonly truncated?: unknown } | null;
@@ -51,6 +71,11 @@ export interface ChannelDirectoryDependencies {
   renderChannelBox(): void;
   /** What the page calls a channel (`channelName`). */
   channelName(channel: unknown): string;
+  /**
+   * Whether the reader can see this list: Settings is the screen up and the browse panel is open.
+   * `#2797 vibe-talk-channel-add-state`: an add's retry goes only while it is, never unseen.
+   */
+  listShown(): boolean;
   /** The page's clock and timers. */
   now(): number;
   setTimeout(run: () => void, ms: number): ReturnType<typeof setTimeout>;
@@ -95,6 +120,8 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     query: string; entries: DirectoryEntry[]; nextCursor: string | null; truncated: boolean; loading: boolean;
     failed: boolean; generation: number; searchTimer: ReturnType<typeof setTimeout> | null;
     ticker: ReturnType<typeof setTimeout> | null; adding: Set<string>;
+    refused: Map<string, AddFailure>; retrying: Map<string, AddRetry>; addedHere: Set<string>; unsure: Set<string>;
+    resets: number; leaves: number;
   } = {
     query: "",
     entries: [],
@@ -107,6 +134,23 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     /** `#371 channel-search-hash`. The timer that says how long the read on its way has taken. */
     ticker: null,
     adding: new Set(),
+    /**
+     * `#2797 vibe-talk-channel-add-state`. By source: the adds the server refused, each with its
+     * refusal, whose rows offer Try again; the adds waiting for their one retry; and the channels
+     * added in this page, whose rows say "Added" rather than "Already added".
+     */
+    refused: new Map(),
+    retrying: new Map(),
+    addedHere: new Set(),
+    /** `#2797`. Refused adds whose outcome the list could not confirm: their rows say "Not confirmed". */
+    unsure: new Set(),
+    /**
+     * `#2797`. How many times the list was emptied for another service (`reset`), and how many times
+     * the reader left it (`giveUp`): an add's answer that arrives after either is not drawn as if
+     * the reader were still looking at the list it was made from.
+     */
+    resets: 0,
+    leaves: 0,
   };
 
   const tracked = (entry: DirectoryEntry): boolean => directoryEntryTracked(entry, deps.known);
@@ -117,7 +161,37 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     channelDirectory.ticker = null;
   }
 
-  /** Every string is text; nothing from the bridge is ever parsed as markup. */
+  /** A short status beside a row's control: what the add is doing, or what it came to. */
+  function rowStatus(text: string, refused = false): HTMLElement {
+    const status = document.createElement("span");
+    status.className = refused ? "directory-tracked directory-refused" : "directory-tracked";
+    status.textContent = text;
+    return status;
+  }
+
+  /** A row's one button. */
+  function rowButton(text: string, label: string, run: () => Promise<void>, disabled = false): HTMLButtonElement {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = text;
+    button.disabled = disabled;
+    button.setAttribute("aria-label", label);
+    button.addEventListener("click", deps.guard(run));
+    return button;
+  }
+
+  /** Whole seconds until an add's retry goes. */
+  const secondsLeft = (retry: AddRetry): number => Math.max(1, Math.ceil((retry.at - deps.now()) / 1000));
+
+  /**
+   * Every string is text; nothing from the bridge is ever parsed as markup.
+   *
+   * `#2797 vibe-talk-channel-add-state`. A row says what its add is doing, from the server's answers
+   * alone: Add; Adding…; Retrying in N s with Cancel while a rate-limited add waits for its one retry;
+   * Not added with Try again once the server refused it; Added for a channel added in this page; and
+   * Already added for one that was on the list before.
+   */
   function render(): void {
     const rows = channelDirectory.entries.map((entry) => {
       const row = document.createElement("li");
@@ -125,21 +199,21 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       name.className = "directory-name";
       name.textContent = entry.name;
       row.append(name);
+      const retry = channelDirectory.retrying.get(entry.source);
       if (tracked(entry)) {
-        const already = document.createElement("span");
-        already.className = "directory-tracked";
-        already.textContent = "Already added";
-        row.append(already);
+        row.append(rowStatus(channelDirectory.addedHere.has(entry.source) ? "Added" : "Already added"));
+      } else if (retry) {
+        row.append(
+          rowStatus(addRetryStatus(secondsLeft(retry))),
+          rowButton("Cancel", `Stop adding ${entry.name}`, async () => cancelRetry(entry)),
+        );
+      } else if (channelDirectory.adding.has(entry.source)) {
+        row.append(rowButton("Adding…", `Add ${entry.name}`, () => addEntry(entry), true));
+      } else if (channelDirectory.refused.has(entry.source)) {
+        const status = channelDirectory.unsure.has(entry.source) ? "Not confirmed" : "Not added";
+        row.append(rowStatus(status, true), rowButton("Try again", `Try adding ${entry.name} again`, () => addEntry(entry)));
       } else {
-        const add = document.createElement("button");
-        add.type = "button";
-        add.className = "secondary";
-        const adding = channelDirectory.adding.has(entry.source);
-        add.textContent = adding ? "Adding…" : "Add";
-        add.disabled = adding;
-        add.setAttribute("aria-label", `Add ${entry.name}`);
-        add.addEventListener("click", deps.guard(() => addEntry(entry)));
-        row.append(add);
+        row.append(rowButton("Add", `Add ${entry.name}`, () => addEntry(entry)));
       }
       return row;
     });
@@ -211,9 +285,122 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     said.textContent = directorySummary(channelDirectory, deps.serviceName());
   }
 
-  /** Add one browsed channel through the ordinary add route, and mark it added. */
-  async function addEntry(entry: DirectoryEntry): Promise<void> {
+  /** Stop an add's retry timers, and forget that it was waiting. */
+  function dropRetry(source: string): void {
+    const retry = channelDirectory.retrying.get(source);
+    if (!retry) return;
+    if (retry.timer !== null) deps.clearTimeout(retry.timer);
+    if (retry.ticker !== null) deps.clearTimeout(retry.ticker);
+    channelDirectory.retrying.delete(source);
+  }
+
+  /**
+   * `#2797 vibe-talk-channel-add-state`. Wait as the server asked, saying how long is left, then add
+   * once more. One retry, as a send makes (`#2614 vibe-talk-send-auto-retry`): if it is refused too,
+   * the row offers Try again.
+   */
+  function scheduleRetry(entry: DirectoryEntry, failure: AddFailure, delay: number, provider: string | null): void {
+    const said = deps.lookup("channel-directory-state");
+    const retry: AddRetry = { entry, failure, at: deps.now() + delay, provider, timer: null, ticker: null };
+    channelDirectory.retrying.set(entry.source, retry);
+    const tell = (): void => {
+      said.textContent = addRetryWords(entry.name, deps.serviceName(), secondsLeft(retry));
+    };
+    const tick = (): void => {
+      retry.ticker = null;
+      if (channelDirectory.retrying.get(entry.source) !== retry) return;
+      // Left unseen (Settings closed), the retry stops: it never goes where nobody can Cancel it.
+      if (!deps.listShown()) return cancelRetry(entry);
+      render();
+      tell();
+      retry.ticker = deps.setTimeout(tick, ADD_RETRY_TICK_MS);
+    };
+    retry.timer = deps.setTimeout(() => {
+      retry.timer = null;
+      if (channelDirectory.retrying.get(entry.source) !== retry) return;
+      if (!deps.listShown()) return cancelRetry(entry);
+      dropRetry(entry.source);
+      void deps.guard(() => addEntry(entry, true, retry.provider))();
+    }, delay);
+    retry.ticker = deps.setTimeout(tick, ADD_RETRY_TICK_MS);
+    render();
+    tell();
+  }
+
+  /** The reader stopped an add's retry: it stays not added, with Try again. */
+  function cancelRetry(entry: DirectoryEntry): void {
+    const retry = channelDirectory.retrying.get(entry.source);
+    if (!retry) return;
+    dropRetry(entry.source);
+    refuse(entry, retry.failure);
+  }
+
+  /**
+   * Mark an add refused, and say so: not added (or, `unsure`, not confirmed either way), why
+   * (`words`, else the refusal's), and Try again on its row.
+   */
+  function refuse(entry: DirectoryEntry, failure: AddFailure, words: string | null = null, unsure = false): void {
+    channelDirectory.refused.set(entry.source, failure);
+    if (unsure) channelDirectory.unsure.add(entry.source);
+    else channelDirectory.unsure.delete(entry.source);
+    render();
+    deps.lookup("channel-directory-state").textContent = words ?? addFailureWords(failure, entry.name, deps.serviceName());
+  }
+
+  /**
+   * An add whose outcome the page cannot take from the answer is settled from the server's own list:
+   * a 409 that says the source is already a channel here, and a failure that never brought an answer
+   * back whole (the server may still have finished it). The channel list and this search are read
+   * again; the row and the line then say what the picker shows. Already added (or Added, after a lost
+   * answer) only when the picker has the channel; not added, or "could not be confirmed" when the
+   * list could not be read again, otherwise, and never a claim the picker cannot show.
+   */
+  async function settleFromServer(entry: DirectoryEntry, failure: AddFailure): Promise<void> {
+    const resets = channelDirectory.resets;
+    let listRead = true;
+    try {
+      deps.adoptChannelList(await deps.request("/api/v1/channels"));
+    } catch (_error) {
+      listRead = false;
+    }
+    await load(false);
+    if (resets !== channelDirectory.resets) return;
+    const fresh = channelDirectory.entries.find((one) => one.source === entry.source);
+    const said = deps.lookup("channel-directory-state");
+    if (fresh && fresh.channel_id && deps.known(String(fresh.channel_id))) {
+      channelDirectory.refused.delete(entry.source);
+      const lost = addOutcomeUnknown(failure);
+      if (lost) channelDirectory.addedHere.add(entry.source);
+      render();
+      said.textContent = lost
+        ? `Added. "${entry.name}" is now in the channel picker.`
+        : `"${entry.name}" is already in your channel list.`;
+      return;
+    }
+    // Not in the picker: the picker is the truth the row shows, whatever the directory's own flag
+    // says, so the row and the line cannot disagree.
+    if (fresh) {
+      fresh.tracked = false;
+      fresh.channel_id = null;
+    }
+    const confirmed = listRead && !channelDirectory.failed;
+    if (addOutcomeUnknown(failure)) return refuse(fresh || entry, failure, null, true);
+    if (!confirmed) return refuse(fresh || entry, failure, addConflictUnconfirmedWords(entry.name), true);
+    refuse(fresh || entry, failure, addConflictUnlistedWords(entry.name));
+  }
+
+  /**
+   * Add one browsed channel through the ordinary add route, and take the server's answer as the list.
+   * `retried` is the one retry a rate-limited add makes by itself; `provider` the service it is for,
+   * taken when the reader pressed Add.
+   */
+  async function addEntry(entry: DirectoryEntry, retried = false, provider: string | null = deps.provider()): Promise<void> {
     if (tracked(entry) || channelDirectory.adding.has(entry.source)) return;
+    dropRetry(entry.source);
+    channelDirectory.refused.delete(entry.source);
+    channelDirectory.unsure.delete(entry.source);
+    const resets = channelDirectory.resets;
+    const leaves = channelDirectory.leaves;
     const said = deps.lookup("channel-directory-state");
     const label = directoryLabel(entry.name);
     channelDirectory.adding.add(entry.source);
@@ -223,7 +410,6 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     try {
       const body: Record<string, unknown> = { source: entry.source, label };
       // `#355 provider-grouped-channels`. Added to the service it was listed for.
-      const provider = deps.provider();
       if (provider !== null) body.provider = provider;
       payload = await deps.request("/api/v1/channels", {
         method: "POST",
@@ -231,17 +417,44 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       }) as AddedChannel;
     } catch (error) {
       channelDirectory.adding.delete(entry.source);
-      // A conflict means the source is already a channel here, which is the tracked state.
-      if ((error as DirectoryFailure).status === 409) entry.tracked = true;
-      render();
-      said.textContent =
-        (error as DirectoryFailure).status === 409 ? `"${entry.name}" is already in the channel list.` : (error as DirectoryFailure).message as string;
+      // `#2797 vibe-talk-channel-add-state`. A refusal never marks the entry added: only an answer
+      // carrying the list does, or the list read again. The list emptied for another service while
+      // this was on its way: nothing of it is drawn there. The reader left the list: no retry, and
+      // nothing read again for a list nobody is looking at.
+      if (resets !== channelDirectory.resets) return render();
+      const failure = error as AddFailure;
+      const looking = leaves === channelDirectory.leaves && deps.listShown();
+      const delay = retried || !looking ? null : addRetryDelay(failure);
+      if (delay !== null) {
+        scheduleRetry(entry, failure, delay, provider);
+      } else if (looking && (addConflictClaimsListed(failure) || addOutcomeUnknown(failure))) {
+        await settleFromServer(entry, failure);
+      } else {
+        refuse(entry, failure);
+      }
       return;
     }
     channelDirectory.adding.delete(entry.source);
+    // The server's list is the truth whoever is looking; the rest is this list's, if it still is.
     deps.adoptChannelList(payload);
+    if (resets !== channelDirectory.resets) return render();
+    channelDirectory.addedHere.add(entry.source);
     entry.tracked = true;
     entry.channel_id = payload.channel && payload.channel.id ? String(payload.channel.id) : null;
+    // A search while the add was on its way (or waiting for its retry) drew new rows for the same
+    // source: they are this channel too.
+    for (const shown of channelDirectory.entries) {
+      if (shown !== entry && shown.source === entry.source) {
+        shown.tracked = true;
+        shown.channel_id = entry.channel_id;
+      }
+    }
+    if (leaves !== channelDirectory.leaves || !deps.listShown()) {
+      // Left meanwhile: the row says Added when the list is opened again; Settings is not moved.
+      render();
+      said.textContent = `Added. "${deps.channelName(payload.channel || { label })}" is now in the channel picker.`;
+      return;
+    }
     if (entry.channel_id) deps.pointSettingsAt(entry.channel_id);
     // The box onto the channel just added, as the add form does: with one chat service `pointSettingsAt`
     // only sets the picker, which fires nothing, and who is who names its channel (`#402
@@ -288,10 +501,17 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     render,
     reset() {
       channelDirectory.generation += 1;
+      channelDirectory.resets += 1;
       if (channelDirectory.searchTimer !== null) {
         deps.clearTimeout(channelDirectory.searchTimer);
         channelDirectory.searchTimer = null;
       }
+      // `#2797 vibe-talk-channel-add-state`. The adds were the other service's: a retry still
+      // waiting is stopped, not sent into a list nobody is looking at.
+      for (const source of [...channelDirectory.retrying.keys()]) dropRetry(source);
+      channelDirectory.refused.clear();
+      channelDirectory.unsure.clear();
+      channelDirectory.addedHere.clear();
       channelDirectory.query = "";
       channelDirectory.entries = [];
       channelDirectory.nextCursor = null;
@@ -303,6 +523,11 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       render();
     },
     giveUp() {
+      // `#2797 vibe-talk-channel-add-state`. The reader left the list: a retry still waiting stops,
+      // and stays not added with Try again, rather than going unseen where Cancel cannot be reached;
+      // an add still on its way arms none.
+      channelDirectory.leaves += 1;
+      for (const retry of [...channelDirectory.retrying.values()]) cancelRetry(retry.entry);
       if (!channelDirectory.loading) return;
       stopTicker();
       channelDirectory.generation += 1;
@@ -316,6 +541,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
         if (String(entry.channel_id || "") === String(id)) {
           entry.tracked = false;
           entry.channel_id = null;
+          channelDirectory.addedHere.delete(entry.source);
         }
       }
     },

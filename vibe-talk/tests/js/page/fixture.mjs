@@ -2307,6 +2307,27 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     labelsHold: null,
     /** Make adding answer 409, the way the server does for a source it already reads. */
     addChannelConflict: false,
+    /**
+     * `#2797 vibe-talk-channel-add-state`. With `addChannelConflict`: the source really is on the
+     * server's list (another window added it), so the 409 puts it there before answering.
+     */
+    addChannelConflictListed: false,
+    /**
+     * `#2797`. Failures the next adds answer with, one each, as `{status, error, detail, retryAfter?}`;
+     * `retryAfter` is sent as the `Retry-After` header.
+     */
+    addChannelFailures: [],
+    /** `#2797`. How many times the page read the channel list (`GET /api/v1/channels`). */
+    channelListReads: 0,
+    /** `#2797`. While set, a promise every add waits for before it answers: an add still on its way. */
+    addChannelHold: null,
+    /**
+     * `#2797`. Make the next add's answer never arrive (the connection drops): "unlisted" with the
+     * server having added nothing, "listed" with the server having finished the add first.
+     */
+    addChannelLost: null,
+    /** `#2797`. Make the next channel-list read (`GET /api/v1/channels`) fail with this HTTP status. */
+    channelListFailure: null,
     /** Whether the provider can move its own read cursor. Default false, like production. */
     upstreamReadMarkSupported: false,
     /**
@@ -3748,11 +3769,44 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           truncated: false,
         });
       }
+      if (String(path) === "/api/v1/channels" && (!options || !options.method || options.method === "GET")) {
+        page.channelListReads += 1;
+        if (page.channelListFailure) {
+          const status = page.channelListFailure;
+          page.channelListFailure = null;
+          return json(status, { error: "chat_error", detail: "the list could not be read" });
+        }
+        return json(200, { channels: page.channels });
+      }
       if (String(path) === "/api/v1/channels" && (options && options.method) === "POST") {
         const asked = JSON.parse(options.body || "{}");
         page.addChannelCalls.push(asked);
+        if (page.addChannelHold) await page.addChannelHold;
+        if (page.addChannelLost) {
+          const lost = page.addChannelLost;
+          page.addChannelLost = null;
+          if (lost === "listed") {
+            const id = page.channelRegistrationSupported ? page.registeredChannelId : String(asked.id);
+            const listed = { id, label: String(asked.label), writable: false, added: true };
+            page.channels = [...page.channels, listed];
+            for (const entry of page.directory) if (entry.source === asked.source) entry.channel_id = listed.id;
+          }
+          throw new TypeError("Failed to fetch");
+        }
         if (page.addChannelConflict) {
-          return json(409, { error: "channel_exists", detail: "that source is already a channel" });
+          if (page.addChannelConflictListed) {
+            // Added elsewhere meanwhile: on the server's list, and marked in its directory.
+            const listed = { id: page.registeredChannelId, label: String(asked.label), writable: false, added: true };
+            if (!page.channels.some((c) => String(c.id) === listed.id)) page.channels = [...page.channels, listed];
+            for (const entry of page.directory) if (entry.source === asked.source) entry.channel_id = listed.id;
+          }
+          return json(409, { error: "channel_already_present", detail: "that channel is already in the list" });
+        }
+        const failure = page.addChannelFailures.shift();
+        if (failure) {
+          const answer = json(failure.status, { error: failure.error, detail: failure.detail });
+          const retryAfter = failure.retryAfter;
+          return { ...answer, headers: { get: (name) => (String(name).toLowerCase() === "retry-after" && retryAfter !== undefined ? String(retryAfter) : null) } };
         }
         if (page.addChannelError) {
           return json(502, { error: "channel_unreadable", detail: page.addChannelError });
@@ -5517,6 +5571,15 @@ const TUNING_BANDS = {
   DIRECTORY_TICK_MS: [500, 2000,
     "how often a slow directory read says how long it has taken: more often redraws the line for " +
     "nothing a reader can see, less often makes a count of seconds skip (#371 channel-search-hash)"],
+  ADD_RETRY_TICK_MS: [500, 2000,
+    "how often a channel add waiting for its retry counts down: more often redraws the row for nothing " +
+    "a reader can see, less often makes the count of seconds skip (#2797 vibe-talk-channel-add-state)"],
+  ADD_RETRY_DEFAULT_MS: [1000, 15000,
+    "the wait before an add's one retry when the busy service named none: shorter asks again into " +
+    "the same limit, longer leaves the reader watching a count for a service that cleared long ago (#2797)"],
+  ADD_RETRY_MAX_MS: [30000, 120000,
+    "the longest wait an add retries after by itself: shorter makes a reader tap Try again for an " +
+    "ordinary limit, longer keeps a countdown on screen for minutes (#2797)"],
   DIRECTORY_SLOW_MS: [2000, 10000,
     "when a directory read is slow enough to say why: sooner explains an ordinary wait, later leaves " +
     "a reader of a slow service staring at a count with no reason (#371 channel-search-hash)"],

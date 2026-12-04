@@ -713,6 +713,19 @@ async fn probe_round(
     (ProbeReport { outcomes, aborted }, asked)
 }
 
+/// Probe one channel, with how long the provider asked to be left alone when the answer was a
+/// rate limit and it named a time.
+///
+/// For a caller that answers someone waiting on this one channel, such as the route that adds a
+/// channel: a rate limit there is told to the caller with the wait, so it can ask again then,
+/// instead of reading as a channel that cannot be read.
+pub async fn probe_channel_with_wait(
+    chat: &dyn ChatClient,
+    channel: &ChannelInfo,
+) -> (Diagnosis, Option<Duration>) {
+    probe_one(chat, channel, None).await
+}
+
 /// Read one channel's newest message and classify the answer, with how long the provider asked
 /// to be left alone when the answer was a rate limit and it named a time.
 async fn probe_one(

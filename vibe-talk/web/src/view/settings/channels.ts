@@ -5,7 +5,8 @@
 import type { ChannelInfo } from "../../contract/index.ts";
 import type { ChannelDirectory as Directory } from "../../core/channels/index.ts";
 import type { ElementById } from "../dom/index.ts";
-import { addChannelForm, allChannelsFacts, emptyServiceWords, serviceFacts, STRAY_SERVICE_FACTS, writeSourceWords } from "../../present/settings/index.ts";
+import { addChannelForm, addFailureWords, addOutcomeUnknown, allChannelsFacts, emptyServiceWords, serviceFacts, STRAY_SERVICE_FACTS, writeSourceWords } from "../../present/settings/index.ts";
+import type { AddFailure } from "../../present/settings/index.ts";
 import type { ChannelDirectory } from "./directory.ts";
 import type { SettingsFolds } from "./folds.ts";
 import type { IdentityList } from "./identities.ts";
@@ -312,6 +313,9 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       : { id, label, writable: el("new-channel-writable").checked };
     // `#355 provider-grouped-channels`. With several services, the one Settings is showing.
     if (settingsServiceDescription()) body.provider = settingsService;
+    // `#2797`. Whether the picker had the channel before Add, so a lost answer read again is not
+    // taken for this add's success.
+    const listedBefore = !byLink && deps.directory.known(id) !== null;
     try {
       payload = await deps.request("/api/v1/channels", {
         method: "POST",
@@ -320,8 +324,28 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     } catch (caught) {
       // THE SERVER'S OWN SENTENCE, not a rewrite of it. It is the one that knows whether this was a
       // typo, a channel the bot was never added to, or a token that has stopped working, and it says
-      // which — a second explanation written here could only be vaguer.
-      said.textContent = (caught as { message: string }).message;
+      // which — a second explanation written here could only be vaguer. `#2797
+      // vibe-talk-channel-add-state`: led by what the reader most needs to know, that the channel was
+      // NOT added, and without the status line's code; the form keeps what was typed, so Add tries again.
+      const failure = caught as AddFailure;
+      // An answer that never came back whole may hide an add the server finished: the list is read
+      // again, so the pickers show what is there, and a channel that is says so.
+      if (addOutcomeUnknown(failure)) {
+        try {
+          deps.adoptChannelList(await deps.request("/api/v1/channels", { method: "GET" }));
+        } catch (_error) {
+          // Still unreachable: the words below already say to check the list.
+        }
+        const there = !byLink && !listedBefore ? deps.directory.known(id) : null;
+        if (there) {
+          pointSettingsAt(String(there.id));
+          renderChannelBox();
+          showChannelPanel(null);
+          said.textContent = `Added. "${deps.channelName(there)}" is now in the channel picker.`;
+          return;
+        }
+      }
+      said.textContent = addFailureWords(failure, label, settingsServiceName());
       return;
     }
     // Redrawn from the answer rather than from a re-read: the server hands back the whole list

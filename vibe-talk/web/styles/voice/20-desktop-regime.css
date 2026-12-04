@@ -2231,6 +2231,12 @@ li.discord-message[data-root-continuation] .thread-replies {
   color: var(--muted);
 }
 
+/* `#2797 vibe-talk-channel-add-state`. An add the server refused says so on its row, in the warning
+   colour, beside its Try again: the line under the search says why. */
+.channel-directory .directory-refused {
+  color: var(--warn);
+}
+
 .channel-directory button {
   flex: 0 0 auto;
   min-height: 2.75rem;

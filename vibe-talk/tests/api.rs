@@ -4414,6 +4414,173 @@ async fn a_new_upstream_registration_is_rolled_back_when_its_probe_fails() {
     assert!(store.added_channels().await.expect("not stored").is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_add_check_is_a_503_with_the_wait_and_adds_nothing() {
+    // `#2797 vibe-talk-channel-add-state`. The owner's add was refused twice because the service
+    // limited the read that checks the new channel, and the refusal read as "unreadable" with the
+    // startup check's advice for an operator. A rate limit says nothing about the channel: it is a
+    // 503 saying it was not added, with the wait the service asked for, so the page can ask again.
+    let (harness, store, _ids) = todo_harness();
+    let managed = ChannelId("3333333333333333996".to_owned());
+    harness
+        .discord
+        .enable_channel_registration(&managed, true, false);
+    harness
+        .discord
+        .rate_limit_next(1, std::time::Duration::from_secs(600), false);
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/channels")
+        .header("authorization", format!("Bearer {WRITE_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"source": "opaque-provider-reference", "label": "busy room"})
+                .to_string(),
+        ))
+        .expect("request");
+    // On the paused clock, any wait the add took would move it on by that wait.
+    let sent = tokio::time::Instant::now();
+    let response = harness
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let took = sent.elapsed();
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).expect("an error body");
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "channel_check_rate_limited");
+    let detail = body["detail"].as_str().expect("a detail");
+    assert!(detail.contains("It was not added"), "{detail}");
+    assert!(
+        !detail.contains("VIBE_TALK_"),
+        "the startup check's operator advice reached the person adding a channel: {detail}"
+    );
+    assert_eq!(
+        retry_after.as_deref(),
+        Some("600"),
+        "the service's wait was not passed on"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "a wait too long for the person was taken anyway: {took:?}"
+    );
+    assert_eq!(harness.discord.unregistration_calls(), vec![managed]);
+    assert!(store.added_channels().await.expect("not stored").is_empty());
+}
+
+/// `POST /api/v1/channels` for `source` through `router`, as a task of its own can send it.
+async fn post_add(
+    router: axum::Router,
+    source: &'static str,
+    label: &'static str,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/channels")
+        .header("authorization", format!("Bearer {WRITE_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"source": source, "label": label}).to_string(),
+        ))
+        .expect("request");
+    let response = router.oneshot(request).await.expect("router responds");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_add_waiting_out_a_rate_limit_holds_no_lock_and_a_second_add_sees_one_outcome() {
+    // `#2797 vibe-talk-channel-add-state` (the liaison's condition): the add's one wait for a
+    // briefly rate-limited check must not hold the channel-lifecycle lock that Show again and
+    // other adds take, and the attempt after the wait answers from the list as it is then.
+    //
+    // Deterministic on the paused clock, nothing slept: four 429s asking 1 s each. The check's own
+    // client waits out three (t = 0..3 s) and gives up on the fourth, so the add waits 1 s more
+    // (t = 3..4 s) and then adds again. At t = 3.5 s it is inside that wait.
+    let (harness, store, _ids) = todo_harness();
+    let managed = ChannelId("3333333333333333995".to_owned());
+    harness
+        .discord
+        .enable_channel_registration(&managed, false, false);
+    harness
+        .discord
+        .rate_limit_next(4, std::time::Duration::from_secs(1), false);
+    let started = tokio::time::Instant::now();
+    let first = tokio::spawn(post_add(
+        harness.router.clone(),
+        "opaque-provider-reference",
+        "first",
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+
+    // Show again takes the lock: it answers at once, while the add is still waiting.
+    let (status, body) = call(
+        &harness,
+        "DELETE",
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/hidden"),
+        Some(WRITE_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        started.elapsed(),
+        std::time::Duration::from_millis(3500),
+        "Show again waited for the add's wait"
+    );
+    assert!(
+        !first.is_finished(),
+        "the add was not waiting when Show again ran"
+    );
+
+    // A second add of the same channel, meanwhile: one channel, one row, both told it is there.
+    let second = tokio::spawn(post_add(
+        harness.router.clone(),
+        "opaque-provider-reference",
+        "second",
+    ));
+    let (first_status, first_body) = first.await.expect("first add");
+    let (second_status, second_body) = second.await.expect("second add");
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    assert_eq!(second_status, StatusCode::OK, "{second_body}");
+    assert_eq!(first_body["channel"]["id"], managed.as_str());
+    assert_eq!(second_body["channel"]["id"], managed.as_str());
+    let rows = store.added_channels().await.expect("rows");
+    assert_eq!(
+        rows.iter().filter(|row| row.channel == managed).count(),
+        1,
+        "the channel was registered twice: {rows:?}"
+    );
+    assert!(
+        harness.discord.unregistration_calls().is_empty(),
+        "a channel now on the list was unregistered"
+    );
+}
+
 #[tokio::test]
 async fn concurrent_managed_adds_are_serial_and_reconcile_one_row() {
     let (harness, store, _ids) = todo_harness();

@@ -29,11 +29,20 @@ export {
 } from "./upstream.ts";
 export type { UpstreamClearAllHeld, UpstreamClearPress } from "./upstream.ts";
 export {
+  ADD_RETRY_TICK_MS,
   CHANNEL_LABEL_MAX,
   DIRECTORY_PAGE_SIZE,
   DIRECTORY_SEARCH_DELAY_MS,
   DIRECTORY_SLOW_MS,
   DIRECTORY_TICK_MS,
+  addConflictClaimsListed,
+  addConflictUnconfirmedWords,
+  addConflictUnlistedWords,
+  addFailureWords,
+  addOutcomeUnknown,
+  addRetryDelay,
+  addRetryStatus,
+  addRetryWords,
   directoryAskingWords,
   directoryEntryTracked,
   directoryFailureIsFinal,
@@ -43,7 +52,7 @@ export {
   directorySummary,
   directoryWaitWords,
 } from "./directory.ts";
-export type { DirectoryEntry, DirectoryFailure } from "./directory.ts";
+export type { AddFailure, DirectoryEntry, DirectoryFailure } from "./directory.ts";
 export { DISMISSED_LABEL_CHARS, dismissedListWords, dismissedRestoreLabel, dismissedRowLabel, dismissedSendMeta } from "./dismissed.ts";
 export type { DismissedEntry } from "./dismissed.ts";
 export { SERVER_CACHE_ASK, SERVER_CACHE_SENDING, serverCacheKeepsWords, serverCacheUnconfirmed, serverHoldsWholeHistory } from "./cache.ts";

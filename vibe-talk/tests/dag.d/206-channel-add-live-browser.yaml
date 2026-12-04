@@ -1,0 +1,23 @@
+steps:
+  # `#2797 vibe-talk-channel-add-state`: Settings > Browse adds channels through
+  # the real router against a fake Slack Web API (the provider side only): a
+  # held lookup reads "Adding…", an add lands in the bar's picker at once from
+  # its own answer, a short rate limit is waited out once by the server, a
+  # longer one is retried once by the page (on Playwright's page clock) and,
+  # refused again, reads "Not added" with Try again. Condition waits only; the
+  # one wait on time is a lower bound after the fake's last 429 (owner rule 346).
+  - group: check
+    job: channel-add-live-browser
+    desc: Browse adds a channel through the real router with a fake Slack Web API, from Adding… to Added in the picker at once, a short rate limit waited out by the server, a longer one retried once by the page, and Not added with Try again past that, in current Chromium at 412x915 dark and 1280x800 light (#2797)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/channel_add_live_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 45
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824
