@@ -1567,8 +1567,7 @@ fn resign_snapshot(path: &Path) {
         .as_object_mut()
         .expect("snapshot object")
         .insert("sha256".to_owned(), Value::String(digest));
-    fs::write(path, serde_json::to_vec(&value).expect("encode snapshot"))
-        .expect("write snapshot");
+    fs::write(path, serde_json::to_vec(&value).expect("encode snapshot")).expect("write snapshot");
 }
 
 #[test]
