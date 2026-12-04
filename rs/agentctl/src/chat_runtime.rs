@@ -27715,11 +27715,29 @@ pub(crate) mod tests {
             deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
         assert!(matches!(result, CoordinatorDeliveryResult::Uncertain(_)));
         assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        // An old-format reader (the merge-base build, which knows nothing
+        // of moved_note) is safe on this record too: strip the new key
+        // from its file, and the settled-uncertain record is still never
+        // submitted as a verbatim `/goal` command, because no build types
+        // an uncertain request again.
+        let path = root.join("requests").join(format!("{key}.json"));
+        let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        document.as_object_mut().unwrap().remove("moved_note");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(
+            crate::goal_command::argument(&state.read_request(&key).unwrap().message.text)
+                .is_some(),
+            "the old reader would still parse the text as a goal command"
+        );
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(matches!(result, CoordinatorDeliveryResult::Uncertain(_)));
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        assert!(delivery.submitted_prompts.lock().unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
 
-    #[test]
     #[test]
     fn moved_raw_request_is_wrapped_for_the_coordinator_never_typed_verbatim() {
         // Same wrapping for a raw request: its bare text must not be
@@ -27997,7 +28015,6 @@ pub(crate) mod tests {
         fs::remove_dir_all(registry).unwrap();
     }
 
-    #[test]
     #[test]
     fn bang_end_in_an_unbound_thread_answers_without_binding() {
         let root = temporary("bang-end-unbound");
