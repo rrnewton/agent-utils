@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-04T01:23:00-05:00
+updated_at: 2026-12-04T03:05:00-05:00
 ---
 
 # Description
@@ -41,3 +41,9 @@ Evidence, every run in its own user scope through the disk-floor wrapper, temp f
 - The ignored (#2065) `frozen_disposition_historical_schema2_matches_python`, run by hand once on the new code (`cargo test -p wrkslotsd --lib -- --ignored --exact validation_recovery::tests::frozen_disposition_historical_schema2_matches_python`), passed: 1 passed, 4.17 s, load1 about 170.
 - So the change is correct by construction (no per-call file can be shared between threads), and the gate red it addresses is not reproduced. It is a race fix, not a shown fix of that red.
 - This issue stays open until a gate shows the whole wrkslotsd lib suite passing (the third acceptance criterion).
+
+2026-12-04 (cl-flaketriage): the fix landed as 074c27a60 (code) and 03af31546 (Notes), gated on cc42db9f6, ticket 1796369524611577492-ded21c4c: pass, 67 steps, nothing failed or incomplete. That gate ran the wrkslotsd lib suite in two steps (`rust.wrkslots.test`, `repository.check.wrkslots-debug-test`). `concurrent_oracle_calls_never_share_a_driver_file` and `targets_match_python` were ok in both, and nothing failed. Three of the suite's tests are `#[ignore]`d (#2065 hot-host-census-tests) and did not run:
+- `validation_exclusion::tests::exclusion_begin_restore_and_fence_rollback_match_python`
+- `validation_recovery::tests::checkout_facts_match_python`
+- `validation_recovery::tests::frozen_disposition_historical_schema2_matches_python` (run by hand once before the gate: passed)
+So the whole wrkslotsd lib suite has not yet passed in a gate. This issue stays open until a gate runs it with these three included, or #2065 settles them.
