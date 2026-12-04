@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T20:13:00-05:00
+updated_at: 2026-12-04T01:23:00-05:00
 ---
 
 # Description
@@ -31,3 +31,13 @@ updated_at: 2026-12-03T20:13:00-05:00
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Staffed with cl-flaketriage.
+
+2026-12-04 (cl-flaketriage): the fix is a test-only change. `driver_file()` writes one Python driver per oracle call (process id plus the module's counter), and each call removes its own. A JSON parse failure now prints the child's stdout and stderr. The `#[ignore]`d (#2065) `frozen_disposition_historical_schema2_matches_python` also ran its negative case on the first call's driver after removing it; that case now writes its own. A new test, `concurrent_oracle_calls_never_share_a_driver_file`, shows 16 concurrent calls get distinct, whole files.
+
+Evidence, every run in its own user scope through the disk-floor wrapper, temp files under a scratch directory:
+- New code: the module's tests (`cargo test -p wrkslotsd --lib validation_recovery -- --test-threads 32`) passed 5 of 5 at a 25% CPU quota (load1 136 to 208). Clippy (release, all targets, warnings denied) and `cargo fmt --check` are clean.
+- A scratch test, never committed, made oracle calls on one fixture. With all 8 calls at once: old code 3 of 3 green, new code 10 of 10. With 8 threads x 10 staggered calls at load1 about 225: old code 3 of 3 green, new code 3 of 3.
+- The old code was never made red locally. Simultaneous calls all open the shared file before any removal. Staggered calls did not hit the window either.
+- The ignored (#2065) `frozen_disposition_historical_schema2_matches_python`, run by hand once on the new code (`cargo test -p wrkslotsd --lib -- --ignored --exact validation_recovery::tests::frozen_disposition_historical_schema2_matches_python`), passed: 1 passed, 4.17 s, load1 about 170.
+- So the change is correct by construction (no per-call file can be shared between threads), and the gate red it addresses is not reproduced. It is a race fix, not a shown fix of that red.
+- This issue stays open until a gate shows the whole wrkslotsd lib suite passing (the third acceptance criterion).
