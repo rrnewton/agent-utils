@@ -6677,6 +6677,7 @@ async fn drain_one(
     post: crate::send_outbox::OutboxPost,
     last_try: bool,
 ) -> DrainStep {
+    tracing::warn!(key = %post.key, dest = ?post.destination(), seq = post.seq, last_try, "PROBE drain_one");
     let channel = crate::model::ChannelId(post.channel.clone());
     let (result, _) = post_settled(
         &state,
@@ -6694,6 +6695,27 @@ async fn drain_one(
     .await;
     let (settled_state, posted, parts, unsent, detail, retryable) = match &result {
         Ok((_, _, parts)) => ("posted", parts.len(), parts.clone(), None, None, false),
+        // Nothing landed and the failure was a moment: not a partial at all — the
+        // destination is held, as a plain moment's failure holds it, or the post
+        // behind this one would drain past it and land first.
+        Err(OpError::PartiallyPosted {
+            posted: 0,
+            retryable: true,
+            cause,
+            ..
+        }) => {
+            if !last_try {
+                return DrainStep::Held;
+            }
+            (
+                "failed",
+                0,
+                Vec::new(),
+                None,
+                Some(cause.clone()),
+                true,
+            )
+        }
         Err(OpError::PartiallyPosted {
             posted,
             unsent,
