@@ -3087,7 +3087,6 @@ print(json.dumps({
 
     #[test]
     fn claude_backend_receives_each_callers_own_schema() {
-        use std::os::unix::fs::PermissionsExt as _;
         for (schema, expected) in [
             (output_schema(None), "summaries"),
             (crate::naming::output_schema(None), "names"),
@@ -3095,9 +3094,11 @@ print(json.dumps({
             let temp = TempDir::new("wrkviz-schema-test-").unwrap();
             let script = temp.path.join("fake-claude");
             std::fs::write(&script, FAKE_CLAUDE).unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Started through its interpreter, never executed itself (#2792): a fork on another
+            // test thread can still hold the new file open for writing, and its exec would fail
+            // with ETXTBSY.
             let result = run_claude_json(
-                &[script.display().to_string()],
+                &["python3".to_owned(), script.display().to_string()],
                 "prompt",
                 &schema,
                 "model",
