@@ -3504,6 +3504,33 @@ fn deliver_raw_unverified(
     ))
 }
 
+/// A post was quarantined but its alarm could not be written (#2566 review round 18): the
+/// receiving team is told by a notice instead, so a quarantined post never sits unannounced.
+fn tell_quarantine_without_alarm(
+    state: &Path,
+    team: &str,
+    peer_sender: &str,
+    quarantine_id: &str,
+    error: &str,
+) {
+    let notice = json!({
+        "event": "unparseable-quarantined-notice", "team": team, "id": quarantine_id,
+        "sender": peer_sender,
+        "reason": format!("a post from confirmed relay sender {peer_sender} was quarantined, not delivered, and its alarm could not be written ({error}); see agent-teams relay quarantine list, then retry or dismiss {quarantine_id}"),
+        "at": format_rfc3339_ms(now_unix_ms()),
+    });
+    log_event(
+        state,
+        &json!({"event": "unparseable-alarm-not-written", "sender_id": peer_sender, "id": quarantine_id, "error": error}),
+    );
+    parts::write_notice_file(
+        state,
+        team,
+        &format!("{quarantine_id}-quarantined.json"),
+        &notice,
+    );
+}
+
 /// Record an unparseable post from a CONFIRMED sender: quarantine it and
 /// open an alarm of kind `unparseable` for the receiving team — never a
 /// stranger alarm, since the sender is confirmed and the usual cause is
@@ -3592,9 +3619,12 @@ fn record_unparseable_confirmed(
         // leave the caller keeping the text too (#2566 review round 17).
         let mut doc = load_json_list(&alarms_path(state), "alarms");
         let Some(list) = doc.get_mut("alarms").and_then(Value::as_array_mut) else {
-            log_event(
+            tell_quarantine_without_alarm(
                 state,
-                &json!({"event": "unparseable-alarm-not-written", "sender_id": peer_sender, "id": id, "error": "alarms is not a list"}),
+                &declaration.team,
+                peer_sender,
+                &id,
+                "alarms is not a list",
             );
             break 'alarm;
         };
@@ -3640,9 +3670,12 @@ fn record_unparseable_confirmed(
             alarm_index = Some(list.len() - 1);
         }
         if let Err(error) = write_json_atomic(&alarms_path(state), &doc) {
-            log_event(
+            tell_quarantine_without_alarm(
                 state,
-                &json!({"event": "unparseable-alarm-not-written", "sender_id": peer_sender, "id": id, "error": error.to_string()}),
+                &declaration.team,
+                peer_sender,
+                &id,
+                &error.to_string(),
             );
             alarm_index = None;
         }

@@ -590,7 +590,13 @@ fn deliver_orphans(
         let why = orphan["why"]
             .as_str()
             .map(str::to_string)
-            .unwrap_or_else(|| format!("orphan body part {index} of {id}, {why_prefix}"));
+            .unwrap_or_else(|| {
+                if why_prefix.is_empty() {
+                    format!("orphan body part {index} of {id}")
+                } else {
+                    format!("orphan body part {index} of {id}, {why_prefix}")
+                }
+            });
         orphan["why"] = json!(why);
         let attempt = unverified_part(
             state,
@@ -1022,7 +1028,7 @@ impl Tell {
 /// Write one notice file into the team's `notices/` (rename into place, no backup copy), unless
 /// that name is already there or in `notices-told/`; logs the notice only when it writes it.
 /// Returns whether the notice now exists in either place.
-fn write_notice_file(state: &Path, team: &str, name: &str, notice: &Value) -> bool {
+pub(super) fn write_notice_file(state: &Path, team: &str, name: &str, notice: &Value) -> bool {
     if !crate::model::valid_team_name(team) {
         // No receiving team is known (an orphan on a route no team
         // serves): the log is the only place to tell.
@@ -4326,5 +4332,51 @@ mod round14_tests {
         let quarantined = super::super::quarantined_posts(&state).len();
         let held = load_assembly(&state, id).is_some();
         assert_eq!((quarantined, held), (1, false), "two keepers or none");
+    }
+
+    #[test]
+    fn a_quarantine_whose_alarm_fails_tells_the_team() {
+        // SHOULD 1 (round 18): the orphan is quarantined but the alarm
+        // cannot be written; the receiving team gets a notice instead of
+        // a log line only.
+        let (state, _id, _doc) = fixture_with(Opts {
+            deliverer: "refused",
+            relay_channel: true,
+            ..Opts::default()
+        });
+        let id = "tm-sim-0000000000000b0b";
+        orphan_record(&state, id, 25 * HOUR);
+        std::fs::create_dir_all(state.join("relay/alarms.json")).unwrap();
+        deliver_due_assemblies(&state, "host-a");
+        assert_eq!(super::super::quarantined_posts(&state).len(), 1);
+        let told = notices_with(&state, "tools", "quarantined");
+        assert_eq!(
+            told.len(),
+            1,
+            "{:?}",
+            names_in(&state.join("teams.d/tools/notices"))
+        );
+    }
+
+    #[test]
+    fn a_part_whose_unverified_delivery_errors_is_quarantined() {
+        // SHOULD 3 (round 18): a part post that fails its check on arrival
+        // is delivered UNVERIFIED; when that errors before any hand-over
+        // (no deliverer), the text is quarantined, never dropped.
+        let (state, _id, _doc) = fixture_with(Opts {
+            deliverer: "broken",
+            relay_channel: true,
+            ..Opts::default()
+        });
+        let part = json!({"schema": BODY_PART_SCHEMA, "id": ID, "index": 2, "of": 2,
+                          "text": "a forged part two"});
+        let out = chunk_part_in(&state, "host-a", "relay-x", "UBOT", "C1", "post", &part)
+            .expect("kept, not an error");
+        assert_eq!(out.outcome, NOT_RECORDED, "{}", out.detail);
+        let kept: Vec<String> = super::super::quarantined_posts(&state)
+            .iter()
+            .filter_map(|post| post["post"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(kept, vec!["a forged part two".to_string()]);
     }
 }
