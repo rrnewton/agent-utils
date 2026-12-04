@@ -229,7 +229,154 @@ pub(crate) struct ReplayGuard<'a> {
 
 /// Validate and replay one `EVENTS.<machine>` directory without changing it.
 pub fn replay(events_dir: &Path) -> Result<ReplaySummary, ObserverError> {
+    if let Some(summary) = snapshot_summary(events_dir) {
+        return Ok(summary);
+    }
     replay_stream(events_dir, None, |_| Ok(())).map(|replayed| replayed.summary)
+}
+
+const SNAPSHOT_SCHEMA: u64 = 1;
+const SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The summary a verified Python-written snapshot serves, if it covers
+/// the whole log (#2705).
+///
+/// The snapshot (`SNAPSHOT.<machine>.json` beside the log, never inside
+/// it) is advisory in both editions: its self-hash, machine, the
+/// per-file identity sweep and the tip digest are verified here, and
+/// any defect falls back to the full replay above. Two deliberate
+/// limits. Only a snapshot at the tip serves: the Rust pending
+/// operations carry the digest of the event that opened them, which
+/// the snapshot does not store, so a tail fold cannot be reconstructed
+/// exactly and is replayed in full instead. And the snapshot's config
+/// digest is not checked: this replay is path-independent by design
+/// (configuration-coupled path checks remain with Python), so a fold
+/// frozen under another configuration cannot smuggle a
+/// configuration-dependent judgment into this summary. The streamed
+/// replay and its per-event consumers never resume.
+fn snapshot_summary(events_dir: &Path) -> Option<ReplaySummary> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let machine = machine_from_directory(events_dir).ok()?;
+    let total = event_count(events_dir).ok()?;
+    let path = events_dir
+        .parent()?
+        .join(format!("SNAPSHOT.{machine}.json"));
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > SNAPSHOT_MAX_BYTES
+    {
+        return None;
+    }
+    let raw: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    let object = raw.as_object()?;
+    let recorded = object.get("sha256")?.as_str()?;
+    let mut payload = object.clone();
+    payload.remove("sha256");
+    if canonical_sha256(&Value::Object(payload)).ok()? != recorded {
+        return None;
+    }
+    if object.get("schema")?.as_u64()? != SNAPSHOT_SCHEMA
+        || object.get("machine")?.as_str()? != machine
+    {
+        return None;
+    }
+    let count = object.get("count")?.as_u64()?;
+    let tip = object.get("tip")?.as_str()?;
+    if count == 0 || count != total {
+        return None;
+    }
+    let identities = object.get("identities")?.as_array()?;
+    if identities.len() as u64 != count {
+        return None;
+    }
+    for (index, identity) in identities.iter().enumerate() {
+        let parts = identity.as_array()?;
+        if parts.len() != 5 {
+            return None;
+        }
+        let expected: Vec<u64> = parts
+            .iter()
+            .map(|part| part.as_u64())
+            .collect::<Option<_>>()?;
+        let sequence = index as u64 + 1;
+        let file = events_dir.join(format!("{sequence:020}.json"));
+        let status = fs::symlink_metadata(&file).ok()?;
+        if status.file_type().is_symlink() || !status.is_file() {
+            return None;
+        }
+        let mtime_ns = status
+            .mtime()
+            .checked_mul(1_000_000_000)?
+            .checked_add(status.mtime_nsec())?;
+        let ctime_ns = status
+            .ctime()
+            .checked_mul(1_000_000_000)?
+            .checked_add(status.ctime_nsec())?;
+        let actual = [
+            status.dev(),
+            status.ino(),
+            status.len(),
+            mtime_ns as u64,
+            ctime_ns as u64,
+        ];
+        if actual.as_slice() != expected.as_slice() {
+            return None;
+        }
+    }
+    let tip_path = events_dir.join(format!("{count:020}.json"));
+    let mut contents = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&tip_path)
+        .ok()?
+        .take(MAX_EVENT_BYTES + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    if contents.len() as u64 > MAX_EVENT_BYTES {
+        return None;
+    }
+    let tip_value: Value = serde_json::from_slice(&contents).ok()?;
+    let tip_object = tip_value.as_object()?;
+    if tip_object.get("sha256")?.as_str()? != tip
+        || tip_object.get("sequence")?.as_u64()? != count
+        || tip_object.get("machine")?.as_str()? != machine
+    {
+        return None;
+    }
+    let mut core = tip_object.clone();
+    core.remove("sha256");
+    if canonical_sha256(&Value::Object(core)).ok()? != tip {
+        return None;
+    }
+    let fold = object.get("fold")?.as_object()?;
+    let active_revision = fold.get("active_revision")?.as_u64()?;
+    let archive_revision = fold.get("archive_revision")?.as_u64()?;
+    let active_records = fold.get("active_records")?.as_array()?;
+    if active_records.iter().any(|entry| {
+        !entry
+            .as_array()
+            .is_some_and(|pair| pair.len() == 2 && pair[0].is_string() && pair[1].is_object())
+    }) {
+        return None;
+    }
+    let archive_records = fold.get("archive_records")?.as_array()?;
+    if archive_records.iter().any(|entry| !entry.is_object()) {
+        return None;
+    }
+    let active_count = active_records.len() as u64;
+    let archive_count = archive_records.len() as u64;
+    Some(ReplaySummary {
+        machine,
+        replay_count: count,
+        tip_sha256: tip.to_owned(),
+        active_revision,
+        active_count,
+        archive_revision,
+        archive_count,
+    })
 }
 
 pub(crate) fn replay_stream(

@@ -805,12 +805,12 @@ def test_classify_create_journals_reuses_the_verified_chain_and_still_stats_ever
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Later loads return the chain the first load verified, after an lstat of every file.
+    """Later loads return the chain the first load verified, after statting every file.
 
     The first load checks each file's identity before and after parsing it;
-    every later load checks each file once.  Checking fewer files would let an
-    earlier event rewritten between two loads go unnoticed until the next
-    command.
+    every later load stats each file once in a single directory scan.
+    Checking fewer files would let an earlier event rewritten between two
+    loads go unnoticed until the next command.
     """
 
     project, _repository, _remote = make_project(tmp_path)
@@ -820,7 +820,9 @@ def test_classify_create_journals_reuses_the_verified_chain_and_still_stats_ever
     loaded: list[tuple[dict[str, object], ...]] = []
     load = cli._load_events
     identity = cli._event_file_identity
+    scanned_identities = cli._scandir_identities
     identity_checks = 0
+    scanned_identity_checks = 0
 
     def recorded_load(
         config: cli.Config, machine: str | None = None
@@ -834,8 +836,17 @@ def test_classify_create_journals_reuses_the_verified_chain_and_still_stats_ever
         identity_checks += 1
         return identity(path)
 
+    def counted_scanned_identities(
+        directory: Path,
+    ) -> dict[str, tuple[int, int, int, int, int] | None]:
+        nonlocal scanned_identity_checks
+        result = scanned_identities(directory)
+        scanned_identity_checks += len(result)
+        return result
+
     monkeypatch.setattr(cli, "_load_events", recorded_load)
     monkeypatch.setattr(cli, "_event_file_identity", counted_identity)
+    monkeypatch.setattr(cli, "_scandir_identities", counted_scanned_identities)
 
     assert cli.main(_classify_argv(project)) == 0
 
@@ -845,7 +856,7 @@ def test_classify_create_journals_reuses_the_verified_chain_and_still_stats_ever
     assert len(loaded) >= 6
     assert all(result == cold for result in loaded)
     assert all(result is loaded[0] for result in loaded)
-    assert identity_checks == (len(loaded) + 1) * len(events)
+    assert identity_checks + scanned_identity_checks == (len(loaded) + 1) * len(events)
 
 
 def test_an_append_inside_a_command_loads_exactly_what_a_cold_load_loads(

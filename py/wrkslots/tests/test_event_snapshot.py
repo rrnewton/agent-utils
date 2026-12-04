@@ -141,9 +141,16 @@ def test_snapshot_after_tail_truncation_falls_back(
     assert "wrkslots: event snapshot unusable" in capsys.readouterr().err
 
 
-def test_no_snapshot_while_an_operation_is_pending(
+def test_snapshot_written_while_an_operation_is_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A pending operation no longer blocks the freeze (#2705).
+
+    The pending map is a pure function of the verified prefix, so the
+    snapshot freezes it with the fold; the snapshot answer, pending
+    included, is the full-replay answer.
+    """
+
     monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
     _project, config = _project_with_events(tmp_path)
     writer = cli._event_writer(config, "testhost")
@@ -156,7 +163,19 @@ def test_no_snapshot_while_an_operation_is_pending(
         },
     )
     _locked_fold(config)
-    assert not _snapshot_path(config).exists()
+    assert _snapshot_path(config).exists()
+    with cli._event_memo_scope():
+        assert cli._load_event_snapshot(config, config.machine) is not None
+        served, _total = cli._resumable_event_fold(
+            config, config.machine, cli._PENDING_FOLD
+        )
+        states = cli._states_from_events(config, config.machine)
+    assert states == _cold_fold(config)
+    with cli._event_memo_scope():
+        cold, _total = cli._resumable_event_fold(
+            config, config.machine, cli._PENDING_FOLD
+        )
+    assert served == cold and served
 
 
 def test_oversize_snapshot_falls_back(
@@ -170,10 +189,16 @@ def test_oversize_snapshot_falls_back(
     assert "wrkslots: event snapshot unusable" in capsys.readouterr().err
 
 
-def test_no_snapshot_while_a_foreign_journal_is_pending(
+def test_snapshot_written_while_a_foreign_journal_is_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A tolerated foreign journal file is still a pending journal (#2570)."""
+    """An outstanding journal file no longer blocks the freeze (#2705).
+
+    Journal files are discovered by globbing the control directory on
+    every command; the snapshot encodes none of them, so freezing the
+    fold cannot hide one — the journal is still outstanding afterwards
+    and the snapshot answer is the full-replay answer.
+    """
 
     monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
     _project, config = _project_with_events(tmp_path)
@@ -184,9 +209,15 @@ def test_no_snapshot_while_a_foreign_journal_is_pending(
         "machine": "testhost",
         "generation": 1,
     }
-    cli._atomic_write_json(cli._journal_path(config), journal)
+    journal_path = cli._journal_path(config)
+    cli._atomic_write_json(journal_path, journal)
     _locked_fold(config)
-    assert not _snapshot_path(config).exists()
+    assert _snapshot_path(config).exists()
+    assert journal_path in cli._outstanding_journals(config)
+    with cli._event_memo_scope():
+        states = cli._states_from_events(config, config.machine)
+    assert states == _cold_fold(config)
+    assert journal_path in cli._outstanding_journals(config)
 
 
 def test_snapshot_then_absent_validate_recovery_never_serves_the_old_fold(
@@ -374,15 +405,17 @@ def test_snapshot_round_trips_holds_pending_and_releases(
     assert served["pending-operations"] == cold["pending-operations"]
 
 
-def test_snapshot_not_written_when_a_companion_fold_is_behind(
+def test_snapshot_written_when_a_companion_fold_is_behind(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A snapshot with a missing companion would serve it as empty.
+    """Behind companions are folded from the verified events (#2705).
 
     In one command: read pending (the streamed pass folds every
-    companion), append, then read only pending again - holds and
-    releases still end at the old tip. A list-form state read under the
-    lock must then not freeze a snapshot at the new tip.
+    companion), append, then read only pending again — holds and
+    releases still end at the old tip. A list-form state read under
+    the lock now folds the missing companions from the events it just
+    verified instead of leaving the snapshot unwritten, and every
+    companion served from the snapshot equals its cold fold.
     """
 
     monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
@@ -402,7 +435,20 @@ def test_snapshot_not_written_when_a_companion_fold_is_behind(
         memo.chain_limit = None
         with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
             cli._states_from_events(config, config.machine)
-    assert not _snapshot_path(config).exists()
+    assert _snapshot_path(config).exists()
+    served: dict[str, object] = {}
+    with cli._event_memo_scope():
+        assert cli._load_event_snapshot(config, config.machine) is not None
+        for spec in cli._COMPANION_FOLDS:
+            state, _total = cli._resumable_event_fold(config, config.machine, spec)
+            served[str(spec.name)] = state
+    _snapshot_path(config).unlink()
+    cold: dict[str, object] = {}
+    with cli._event_memo_scope():
+        for spec in cli._COMPANION_FOLDS:
+            state, _total = cli._resumable_event_fold(config, config.machine, spec)
+            cold[str(spec.name)] = state
+    assert served == cold
 
 
 def test_snapshot_from_another_image_config_is_never_served(
@@ -448,3 +494,30 @@ def test_snapshot_written_when_every_companion_is_current(
     _project, config = _project_with_events(tmp_path, count=6)
     _locked_fold(config)
     assert _snapshot_path(config).exists()
+
+
+def test_snapshot_written_by_a_mutation_read_with_a_young_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mutation's list-form read freezes a just-appended log (#2705).
+
+    No clock is shifted: every event is younger than the memo's
+    stability window, so no file is memo-kept and no verified chain is
+    retained. The write uses the identities bracketed around this
+    load's own parse-and-hash verification instead, and the snapshot
+    answer is the full-replay answer.
+    """
+
+    monkeypatch.setattr(cli, "_SNAPSHOT_MIN_TAIL", 0)
+    _project, config = _project_with_events(tmp_path, count=6)
+    with cli._event_memo_scope():
+        with cli._locked(cli._active_path(config), exclusive=True, wait_seconds=0):
+            result = cli._states_from_events(config, config.machine)
+    assert _snapshot_path(config).exists()
+    parses = _count_parses(monkeypatch)
+    with cli._event_memo_scope():
+        cli._bound_event_retention()
+        served = cli._states_from_events(config, config.machine)
+    assert served == result
+    assert parses == [], f"snapshot-served read parsed {parses}, want none"
+    assert result == _cold_fold(config)

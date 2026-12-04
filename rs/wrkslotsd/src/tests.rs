@@ -1421,6 +1421,177 @@ fn valid_current_event_shapes_replay_to_state_summary() {
     assert_eq!(summary.archive_count, 2);
 }
 
+/// Write a Python-format snapshot for the log in `events` (#2705), with
+/// the fold fields the test names, and return its path.
+fn write_test_snapshot(events: &Path, active_revision: u64, archive_revision: u64) -> PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let names = {
+        let mut names: Vec<String> = fs::read_dir(events)
+            .expect("list events")
+            .map(|entry| {
+                entry
+                    .expect("event entry")
+                    .file_name()
+                    .into_string()
+                    .expect("event name")
+            })
+            .filter(|name| name.ends_with(".json"))
+            .collect();
+        names.sort();
+        names
+    };
+    let identities: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            let status = fs::symlink_metadata(events.join(name)).expect("event metadata");
+            json!([
+                status.dev(),
+                status.ino(),
+                status.len(),
+                status.mtime() * 1_000_000_000 + status.mtime_nsec(),
+                status.ctime() * 1_000_000_000 + status.ctime_nsec(),
+            ])
+        })
+        .collect();
+    let tip_path = events.join(names.last().expect("last event"));
+    let tip_value: Value =
+        serde_json::from_slice(&fs::read(&tip_path).expect("read tip")).expect("parse tip");
+    let record = active_record("slot-a", 1);
+    let mut payload = json!({
+        "schema": 1,
+        "machine": "node-a",
+        "config": "0".repeat(64),
+        "count": names.len(),
+        "tip": tip_value["sha256"],
+        "identities": identities,
+        "fold": {
+            "active_revision": active_revision,
+            "active_records": [["slot-a", record]],
+            "active_agents": {"agent-slot-a": "slot-a"},
+            "archive_revision": archive_revision,
+            "archive_records": [],
+            "archive_ids": [],
+            "archived_slots": [],
+            "absent_validate_recoveries": [],
+            "absent_agent_recoveries": [],
+            "quarantined_records": [],
+            "path_checks": [],
+            "companions": {
+                "pending-operations": [],
+                "holds": [],
+                "owner-release-events": [],
+            },
+        },
+    });
+    let digest = canonical_sha256(&payload).expect("snapshot digest");
+    payload
+        .as_object_mut()
+        .expect("snapshot object")
+        .insert("sha256".to_owned(), Value::String(digest));
+    let path = events
+        .parent()
+        .expect("control directory")
+        .join("SNAPSHOT.node-a.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&payload).expect("encode snapshot"),
+    )
+    .expect("write snapshot");
+    path
+}
+
+#[test]
+fn snapshot_at_the_tip_serves_the_summary() {
+    let scratch = Scratch::new();
+    let events = scratch.events();
+    one_event_log(&events);
+    // The full-replay summary has active_revision 3; the snapshot claims
+    // 99, so equality with 99 proves the snapshot was served, and the
+    // archive counters still match the fold the snapshot carries.
+    write_test_snapshot(&events, 99, 7);
+    let summary = replay(&events).expect("snapshot-served replay");
+    assert_eq!(summary.active_revision, 99);
+    assert_eq!(summary.archive_revision, 7);
+    assert_eq!(summary.replay_count, 1);
+    assert_eq!(summary.active_count, 1);
+}
+
+#[test]
+fn snapshot_behind_the_tip_falls_back_to_a_full_replay() {
+    let scratch = Scratch::new();
+    let events = scratch.events();
+    let first = one_event_log(&events);
+    write_test_snapshot(&events, 99, 7);
+    append_event(
+        &events,
+        2,
+        &first,
+        "slot-held",
+        json!({"slot": "slot-a", "generation": 1, "reason": "held"}),
+    );
+    let summary = replay(&events).expect("full replay");
+    assert_eq!(summary.replay_count, 2);
+    assert_eq!(summary.active_revision, 3);
+}
+
+#[test]
+fn corrupt_or_touched_snapshot_falls_back_to_a_full_replay() {
+    let scratch = Scratch::new();
+    let events = scratch.events();
+    one_event_log(&events);
+    let path = write_test_snapshot(&events, 99, 7);
+    rewrite_json(&path, |value| {
+        value["fold"]["active_revision"] = json!(100);
+    });
+    let summary = replay(&events).expect("full replay after corruption");
+    assert_eq!(summary.active_revision, 3);
+    // Same bytes, new timestamps: the identity sweep refuses the prefix.
+    write_test_snapshot(&events, 99, 7);
+    let first = events.join("00000000000000000001.json");
+    let bytes = fs::read(&first).expect("read first event");
+    fs::write(&first, bytes).expect("rewrite first event");
+    let summary = replay(&events).expect("full replay after touch");
+    assert_eq!(summary.active_revision, 3);
+}
+
+#[test]
+fn python_written_snapshot_serves_the_rust_summary() {
+    let scratch = Scratch::new();
+    let events = scratch.events();
+    one_event_log(&events);
+    let expected = replay(&events).expect("full replay");
+    let output = python_event_oracle(
+        &events,
+        r#"
+w._SNAPSHOT_MIN_TAIL = 0
+events = w._load_events(config, 'node-a')
+directory = w._event_directory(config)
+names = w._event_file_names(directory)
+identities = [w._event_file_identity(directory / name) for name in names]
+fold = w._ReplayFold()
+w._fold_events_into(config, 'node-a', events, fold)
+w._write_event_snapshot(config, 'node-a', len(events), events[-1]['sha256'], fold, identities, None, events)
+print('written')
+"#,
+    );
+    assert!(
+        output.status.success(),
+        "Python snapshot writer failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        events
+            .parent()
+            .expect("control")
+            .join("SNAPSHOT.node-a.json")
+            .exists(),
+        "Python wrote no snapshot"
+    );
+    let summary = replay(&events).expect("snapshot-served replay");
+    assert_eq!(summary, expected);
+}
+
 #[test]
 fn chain_digest_sequence_and_filename_corruption_are_each_rejected() {
     let chain_scratch = Scratch::new();

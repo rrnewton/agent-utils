@@ -12556,6 +12556,17 @@ class _EventMemo:
         tuple[str, int, str],
         tuple[tuple[str, ...], tuple[_EventFileIdentity | None, ...]],
     ] = dataclasses.field(default_factory=dict)
+    #: Per-file identities bracketed around the parse that verified them
+    #: (#2705): keyed like ``files``, holding the lstat identity a file had
+    #: both before and after its contents were parsed and hash-verified in
+    #: this scope, or None when the file moved during the read. Unlike the
+    #: memo-kept identities these need no stability window: the bytes were
+    #: read fresh between the two stats, so an unchanged identity names
+    #: exactly the verified bytes. A snapshot write may use them; memo
+    #: reuse still requires the settled window.
+    bracketed: dict[tuple[str, str], _EventFileIdentity | None] = dataclasses.field(
+        default_factory=dict
+    )
     #: Machines whose unusable snapshot already warned in this command.
     snapshot_warnings: set[str] = dataclasses.field(default_factory=set)
     #: Derived states of _resumable_event_fold at a verified tip (#2468):
@@ -12655,6 +12666,7 @@ def _verify_event_paths(
             trusted.append(None)
         return tuple(events), tuple(trusted)
     memo = _ACTIVE_EVENT_MEMO[-1].files
+    bracketed = _ACTIVE_EVENT_MEMO[-1].bracketed
     observed_ns = _event_memo_clock_ns()
     for expected_sequence, path in enumerate(paths, start=1):
         key = (str(path), machine)
@@ -12668,12 +12680,20 @@ def _verify_event_paths(
         ):
             raw = cached[3]
             kept = identity
+            # The kept entry entered the memo only once settled, under
+            # this same identity, so the identity still names its bytes.
+            bracketed[key] = identity
         else:
             raw = _event_from_path(path, machine, expected_sequence, previous)
+            bracketed[key] = (
+                identity
+                if identity is not None and _event_file_identity(path) == identity
+                else None
+            )
             if (
                 identity is not None
                 and identity[4] + _EVENT_MEMO_STABLE_NS <= observed_ns
-                and _event_file_identity(path) == identity
+                and bracketed[key] == identity
             ):
                 memo_scope = _ACTIVE_EVENT_MEMO[-1]
                 if len(memo) >= _EVENT_MEMO_ENTRIES_LIMIT or (
@@ -12705,6 +12725,44 @@ def _forget_event_chain(directory: Path, machine: str) -> None:
             k for k in memo.trusted_prefixes if k[0] == str(directory)
         ]:
             del memo.trusted_prefixes[prefix_key]
+        for bracketed_key in [
+            k for k in memo.bracketed if k[0].startswith(prefix)
+        ]:
+            del memo.bracketed[bracketed_key]
+
+
+def _scandir_identities(directory: Path) -> dict[str, _EventFileIdentity | None]:
+    """Every entry's file identity from one directory scan (#2705).
+
+    The same identity :func:`_event_file_identity` computes per path,
+    without a path join and lstat per file: at 103k files the per-path
+    sweep costs about 1.1 s and the scan about 0.3 s. Entries that are
+    not regular files map to None, as a per-path identity would.
+    """
+
+    identities: dict[str, _EventFileIdentity | None] = {}
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    status = entry.stat(follow_symlinks=False)
+                except OSError:
+                    identities[entry.name] = None
+                    continue
+                identities[entry.name] = (
+                    (
+                        status.st_dev,
+                        status.st_ino,
+                        status.st_size,
+                        status.st_mtime_ns,
+                        status.st_ctime_ns,
+                    )
+                    if stat.S_ISREG(status.st_mode)
+                    else None
+                )
+    except OSError:
+        return {}
+    return identities
 
 
 def _load_events(config: Config, machine: str | None = None) -> tuple[dict[str, object], ...]:
@@ -12717,9 +12775,9 @@ def _load_events(config: Config, machine: str | None = None) -> tuple[dict[str, 
     key = (str(directory), selected)
     chain = chains.get(key)
     if chain is not None:
-        prefix = os.path.join(directory, "")
+        scanned = _scandir_identities(directory)
         if chain.names == names and all(
-            _event_file_identity(prefix + name) == identity
+            scanned.get(name) == identity
             for name, identity in zip(names, chain.identities)
         ):
             return chain.events
@@ -13145,20 +13203,25 @@ def _maybe_write_event_snapshot(
     fold: _ReplayFold,
     identities: Sequence[_EventFileIdentity | None],
     companions: Mapping[str, object] | None = None,
+    events: Sequence[Mapping[str, object]] | None = None,
 ) -> None:
-    """Freeze a just-verified fold for the next process (#2567).
+    """Freeze a just-verified fold for the next process (#2567, #2705).
 
-    Writers holding the registry lock only, never while an operation
-    journal is pending (a half-recovered fold must not be frozen), and
-    only once the tail past the last snapshot is worth a rewrite.
-    Advisory: any failure leaves the old snapshot or none.
+    Writers holding the registry lock only, and only once the tail past
+    the last snapshot is worth a rewrite. The fold being frozen always
+    covers a completely verified prefix, pending operations included:
+    the pending map is a pure function of that prefix, and journal
+    files on disk are discovered fresh by every reader, so neither a
+    pending operation nor an outstanding journal file makes a complete
+    fold unsafe to freeze. Advisory: any failure leaves the old
+    snapshot or none.
     """
 
     if machine != config.machine or not _holds_registry_lock(config.control):
         return
     try:
         _write_event_snapshot(
-            config, machine, count, tip, fold, identities, companions
+            config, machine, count, tip, fold, identities, companions, events
         )
     except (OSError, Refusal, StateError, TypeError, ValueError):
         return
@@ -13172,24 +13235,41 @@ def _write_event_snapshot(
     fold: _ReplayFold,
     identities: Sequence[_EventFileIdentity | None],
     companions: Mapping[str, object] | None = None,
+    events: Sequence[Mapping[str, object]] | None = None,
 ) -> None:
     if any(identity is None for identity in identities) or len(identities) != count:
         return
     states = dict(companions) if companions is not None else {}
-    if companions is None and _ACTIVE_EVENT_MEMO:
-        # Never fold just to write: take only what this command already
-        # folded to exactly this tip, or leave the snapshot unwritten.
-        folds = _ACTIVE_EVENT_MEMO[-1].folds
-        for spec in _COMPANION_FOLDS:
-            cached = folds.get((config, machine, spec.name))
-            if cached is not None and cached[:2] == (count, tip):
-                states[str(spec.name)] = spec.copy(cached[2])
     if any(spec.name not in states for spec in _COMPANION_FOLDS):
-        return
-    pending = states["pending-operations"]
-    if isinstance(pending, Mapping) and pending:
-        return
-    if _outstanding_journals(config, {machine}):
+        if events is None:
+            # Take only what this command already folded to exactly this
+            # tip, or leave the snapshot unwritten.
+            if not _ACTIVE_EVENT_MEMO:
+                return
+            folds = _ACTIVE_EVENT_MEMO[-1].folds
+            for spec in _COMPANION_FOLDS:
+                if str(spec.name) in states:
+                    continue
+                cached = folds.get((config, machine, spec.name))
+                if cached is not None and cached[:2] == (count, tip):
+                    states[str(spec.name)] = spec.copy(cached[2])
+        else:
+            # Fold the missing companions from the same verified events
+            # the registry fold just consumed (#2705): in memory, in log
+            # order, through the same step code, so the frozen companion
+            # is the full-replay companion. A companion whose step
+            # refuses an event is never frozen incomplete.
+            for spec in _COMPANION_FOLDS:
+                if str(spec.name) in states:
+                    continue
+                state = spec.initial()
+                try:
+                    for event in events:
+                        spec.step(config, machine, state, event)
+                except Exception:  # noqa: BLE001 -- its own read reports it
+                    return
+                states[str(spec.name)] = state
+    if any(spec.name not in states for spec in _COMPANION_FOLDS):
         return
     path = _snapshot_path(config, machine)
     verified = _load_event_snapshot(config, machine, remember=False)
@@ -14085,6 +14165,25 @@ def _memoize_verified_event(
     memo_scope.file_bytes += identity[2]
 
 
+def _prefix_identities_match(
+    directory: Path,
+    names: Sequence[str],
+    count: int,
+    identities: Sequence[_EventFileIdentity | None],
+) -> bool:
+    """Whether the first ``count`` files still carry ``identities`` (#2705).
+
+    One directory scan instead of one lstat per file; the check itself
+    is unchanged — every prefix file must still carry the identity it
+    was verified with, so a mid-prefix rewrite still falls back.
+    """
+
+    scanned = _scandir_identities(directory)
+    return all(
+        scanned.get(names[index]) == identities[index] for index in range(count)
+    )
+
+
 def _stream_prefix_trusted(
     directory: Path,
     names: Sequence[str],
@@ -14112,10 +14211,7 @@ def _stream_prefix_trusted(
         0 < count <= len(names)
         and len(identities) == count
         and all(identity is not None for identity in identities)
-        and all(
-            _memoized_event_file_identity(directory / names[index]) == identities[index]
-            for index in range(count)
-        )
+        and _prefix_identities_match(directory, names, count, identities)
     ):
         return False
     if not (0 < count <= len(names)) or len(identities) != count:
@@ -14537,19 +14633,33 @@ def _states_from_events(
     if memoize:
         _remember_replay(memo_key, events, fold)
         directory = _event_directory(config, machine)
-        chain = (
-            _ACTIVE_EVENT_MEMO[-1].chains.get((str(directory), machine))
-            if _ACTIVE_EVENT_MEMO
-            else None
-        )
+        memo = _ACTIVE_EVENT_MEMO[-1] if _ACTIVE_EVENT_MEMO else None
+        chain = memo.chains.get((str(directory), machine)) if memo else None
+        identities: tuple[_EventFileIdentity | None, ...] | None = None
         if chain is not None and len(chain.identities) == len(events):
+            identities = chain.identities
+        elif memo is not None:
+            # Identities bracketed around this load's own verification
+            # (#2705): usable even for files too young for the memo,
+            # because the bytes were parsed and hashed between the two
+            # stats that produced each identity.
+            names = _event_file_names(directory)
+            if len(names) == len(events):
+                bracketed = tuple(
+                    memo.bracketed.get((str(directory / name), machine))
+                    for name in names
+                )
+                if all(item is not None for item in bracketed):
+                    identities = bracketed
+        if identities is not None:
             _maybe_write_event_snapshot(
                 config,
                 machine,
                 len(events),
                 _as_str(events[-1]["sha256"], "append-only event.sha256"),
                 fold,
-                chain.identities,
+                identities,
+                events=events,
             )
     return _states_from_fold(machine, fold)
 
