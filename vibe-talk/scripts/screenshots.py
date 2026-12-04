@@ -2673,6 +2673,178 @@ def _act_summary_failed(driver: Driver) -> None:
     driver.settle(300)
 
 
+def _server_summarizer_warning(driver: Driver) -> str:
+    """The `summarizer_warning` the server's next client-config answer carries, read directly.
+
+    The health banner is the page's answer to that answer, so a scene that needs the banner
+    waits on the answer itself rather than guessing how many failed asks turn the server loud.
+    """
+    request = Request(f"{driver.base_url}/api/v1/client-config", method="GET")
+    request.add_header("Authorization", f"Bearer {driver.token}")
+    try:
+        with urlopen(request, timeout=10) as response:  # noqa: S310 - loopback
+            config = json.loads(response.read().decode("utf-8", "replace"))
+    except (HTTPError, URLError, ValueError):
+        return ""
+    warning = config.get("summarizer_warning")
+    return warning.strip() if isinstance(warning, str) else ""
+
+
+def _server_summaries_on(driver: Driver) -> bool:
+    """Whether the server currently holds summaries on, read directly (see `_keep_summaries_setting`)."""
+    request = Request(f"{driver.base_url}/api/v1/client-settings", method="GET")
+    request.add_header("Authorization", f"Bearer {driver.token}")
+    try:
+        with urlopen(request, timeout=10) as response:  # noqa: S310 - loopback
+            held = json.loads(response.read().decode("utf-8", "replace"))
+    except (HTTPError, URLError, ValueError):
+        return False
+    entries = held.get("settings") if isinstance(held, dict) else None
+    if not isinstance(entries, list):
+        return False
+    return any(
+        isinstance(entry, dict)
+        and entry.get("key") == "vibe-talk.voice.summarize-collapsed"
+        and entry.get("value") == "1"
+        for entry in entries
+    )
+
+
+def _clear_banner_dismissal(driver: Driver, state: str) -> None:
+    """Forget any kept banner dismissal ON THE SERVER, as a page's settings write would.
+
+    The dismissal is a synced owner setting (`#2720`): a scene that needs the banner up
+    starts from none kept, on the server the page will sync from — a dismissal a previous
+    scene left there would quite correctly greet this one with the marker instead.
+    """
+    body = json.dumps({"set": [{"key": "vibe-talk.voice.summarizer-banner-dismissed",
+                                "value": None, "updated_ms": 0}]}).encode()
+    request = Request(f"{driver.base_url}/api/v1/client-settings", data=body, method="PUT")
+    request.add_header("Authorization", f"Bearer {driver.token}")
+    request.add_header("Content-Type", "application/json")
+    try:
+        with urlopen(request, timeout=10):  # noqa: S310 - loopback
+            return
+    except HTTPError as error:
+        if error.code == 503:
+            return
+        raise Unreachable(state, "the kept banner dismissal can be forgotten on the server",
+                          f"PUT /api/v1/client-settings answered HTTP {error.code}") from error
+    except URLError as error:
+        raise Unreachable(state, "the kept banner dismissal can be forgotten on the server",
+                          f"could not reach {driver.base_url} ({error})") from error
+
+
+def _act_summaries_banner_up(driver: Driver, state: str) -> None:
+    """Walk the page to the standing summaries health banner (`#1564`, `#2720`).
+
+    The model stub is failing every answer, summaries are turned on over the seeded
+    channel's long rows, and their asks fail until the server turns loud (three failed
+    asks in a row). The banner is read off a fresh load, which is
+    the page's own moment for hearing it: sign-in's client-config answer. Asking the server
+    for its warning between batches keeps the wait on the fact, not on a guessed count.
+    """
+    _forget_cached_summaries(driver, state)
+    _model_fail(True)
+    _act_open_channel(driver)
+    # Only now — the previous page is gone, so its sync timer cannot re-land the dismissal
+    # behind this clear — forget it on the server, and load once more from the cleared state.
+    _clear_banner_dismissal(driver, state)
+    _act_open_channel(driver)
+    # Summaries on ON THE SERVER, written only now that the fresh page has settled: the
+    # purge above emptied the server's settings too, so the page's first sync re-seeds
+    # the server from its own replica — summaries off, as the dismissed scene's `after`
+    # left it — and a server write made before that seed lands is overwritten by it.
+    # Written after, it stands; verified by reading the server back, because the chip
+    # cycle below asks at toggle time and the server refuses an ask while it holds the
+    # setting off (a refused ask marks no row failed, so the scene would wait on
+    # failures that were never allowed to happen).
+    _keep_summaries_setting(driver, state, True)
+    driver.settle(1000)
+    for _poll in range(20):
+        if _server_summaries_on(driver):
+            break
+        driver.settle(500)
+    if not _server_summaries_on(driver):
+        raise Unreachable(
+            state,
+            "the server holds summaries on before the chip cycle asks",
+            "client-settings still holds summarize-collapsed off after the scene's write",
+        )
+    _press_summaries(driver, False)
+    driver.settle(500)
+    # Any failed row proves the asks are failing; the photograph is the banner, not the
+    # row, so no probe identity is pinned here — a redraw replaces rows and would take
+    # a tagged id with it, leaving the wait on an element that no longer exists.
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    for _batch in range(3):
+        _press_summaries(driver, True)
+        try:
+            driver.page.wait_for_function(
+                "() => document.querySelector('#discord-log > li[data-summary-failed=\"true\"]') !== null",
+                timeout=20_000,
+            )
+        except PlaywrightTimeoutError:
+            if _batch == 2:
+                raise
+        for _poll in range(10):
+            if _server_summarizer_warning(driver):
+                break
+            driver.settle(500)
+        if _server_summarizer_warning(driver):
+            break
+        _press_summaries(driver, False)
+        driver.settle(1000)
+    if not _server_summarizer_warning(driver):
+        raise Unreachable(
+            state,
+            "the server turns loud after its summariser's asks fail",
+            "client-config still carries no summarizer_warning after three batches of failed asks",
+        )
+    driver.load(with_token=True)
+    driver.page.wait_for_function(
+        "() => window.__visible('summarizer-health-banner')", timeout=15_000
+    )
+    driver.settle(300)
+
+
+def _summaries_banner_after(driver: Driver) -> None:
+    """`after` for a banner scene: the stub answers again and summaries go back off."""
+    _model_fail(False)
+    _summaries_off_after(driver)
+
+
+def _act_summaries_banner_open(driver: Driver) -> None:
+    _act_summaries_banner_up(driver, "157-summaries-banner-open")
+
+
+def _act_summaries_banner_dismissed(driver: Driver) -> None:
+    _act_summaries_banner_up(driver, "158-summaries-banner-dismissed")
+    driver.click("summarizer-health-dismiss")
+    driver.page.wait_for_function(
+        "() => !window.__visible('summarizer-health-banner')"
+        " && window.__visible('summarizer-health-marker')",
+        timeout=5_000,
+    )
+    driver.settle(300)
+
+
+def _act_summaries_banner_reopened(driver: Driver) -> None:
+    _act_summaries_banner_up(driver, "159-summaries-banner-reopened")
+    driver.click("summarizer-health-dismiss")
+    driver.page.wait_for_function(
+        "() => window.__visible('summarizer-health-marker')", timeout=5_000
+    )
+    driver.click("summarizer-health-marker")
+    driver.page.wait_for_function(
+        "() => window.__visible('summarizer-health-banner')"
+        " && !window.__visible('summarizer-health-marker')",
+        timeout=5_000,
+    )
+    driver.settle(300)
+
+
 #: `#2324`: the server search's line no longer says it is still searching (nor that it failed).
 SERVER_SEARCH_SETTLED_JS = (
     "!/^(Searching the server|The server could not be searched)/.test(window.__text('server-line') || '')"
@@ -8012,6 +8184,26 @@ def _model_cite(on: bool) -> None:
         raise RuntimeError(f"the model stub did not turn citing {'on' if on else 'off'}: {answer}")
 
 
+def _model_fail(on: bool) -> None:
+    """Turn the loopback model stub's failing on or off (`#2720`).
+
+    With it on, every answer is a 500, so the server's own summariser records real
+    failures and turns its health loud — the state the summaries banner photographs.
+    """
+    origin = os.environ.get("VIBE_TALK_SHOTS_MODEL_STUB", "").rstrip("/")
+    if not origin:
+        raise RuntimeError(
+            "no model stub origin: run.sh --screenshots exports VIBE_TALK_SHOTS_MODEL_STUB for the "
+            "#2720 banner scenes, whose server summarises through the stub"
+        )
+    request = Request(origin + "/control/fail", data=json.dumps({"on": on}).encode(),
+                      headers={"Content-Type": "application/json"}, method="POST")
+    with urlopen(request, timeout=10) as response:  # noqa: S310 - loopback stub only
+        answer = json.loads(response.read())
+    if answer.get("failing") is not on:
+        raise RuntimeError(f"the model stub did not turn failing {'on' if on else 'off'}: {answer}")
+
+
 def _strike_record(driver: Driver, mid: str) -> dict[str, object]:
     return cast(dict[str, object], driver.page.evaluate(STRIKE_CITE_JS, mid))
 
@@ -12942,6 +13134,44 @@ SCENES: tuple[Scene, ...] = (
         ),
     ),
     Scene(
+        name="157-summaries-banner-open",
+        profiles=MATRIX_PROFILES,
+        what="#2720: the summaries health banner stands, naming the model in use, with its x",
+        act=_act_summaries_banner_open,
+        after=_summaries_banner_after,
+        expect=(
+            ("the health banner is up", "window.__visible('summarizer-health-banner')"),
+            (
+                "it says summaries may be incomplete",
+                "(window.__text('summarizer-health-detail') || '').includes('Summaries may be incomplete')",
+            ),
+            ("its x is on screen", "window.__visible('summarizer-health-dismiss')"),
+            ("no marker stands beside an open banner", "!window.__visible('summarizer-health-marker')"),
+        ),
+    ),
+    Scene(
+        name="158-summaries-banner-dismissed",
+        profiles=MATRIX_PROFILES,
+        what="#2720: the banner dismissed by its x; the small marker stands in its slot",
+        act=_act_summaries_banner_dismissed,
+        after=_summaries_banner_after,
+        expect=(
+            ("the banner is down", "!window.__visible('summarizer-health-banner')"),
+            ("the marker stands in its place", "window.__visible('summarizer-health-marker')"),
+        ),
+    ),
+    Scene(
+        name="159-summaries-banner-reopened",
+        profiles=MATRIX_PROFILES,
+        what="#2720: one tap on the marker brings the banner back",
+        act=_act_summaries_banner_reopened,
+        after=_summaries_banner_after,
+        expect=(
+            ("the banner is back", "window.__visible('summarizer-health-banner')"),
+            ("the marker gave way to it", "!window.__visible('summarizer-health-marker')"),
+        ),
+    ),
+    Scene(
         name=SUMMARY_FAILED_STATE,
         what="summary mode when the summariser fails: the row says so quietly and keeps the message",
         act=_act_summary_failed,
@@ -13001,6 +13231,7 @@ SCENES: tuple[Scene, ...] = (
             ),
         ),
     ),
+
 )
 
 
@@ -13220,7 +13451,7 @@ def run_captures(
     discuss_scenes = [s for s in scenes if s.name.startswith(("73-", "74-", "75-", "76-", "78-", "84-", "85-", "89-", "90-", "91-", "92-", "93-", "94-", "95-", "96-", "97-", "98-", "99-", "100-", "101-", "102-", "103-",
                                                                         "107-", "108-", "109-", "110-", "111-", "112-", "113-", "114-", "115-", "116-", "117-",
                                                                         "120-", "121-", "123-", "124-", "125-", "126-", "127-", "128-", "129-", "130-", "131-", "138-",
-                                                                        "140-", "141-", "142-", "143-", "144-", "145-", "146-", "154-", "156-", "157-", "158-"))]
+                                                                        "140-", "141-", "142-", "143-", "144-", "145-", "146-", "154-", "156-", "157-", "158-", "159-"))]
     discuss_only = bool(wanted) and len(wanted) == len(discuss_scenes)
     if discuss_scenes and not seed_discuss_cache(60 if discuss_only else 10):
         if discuss_only:

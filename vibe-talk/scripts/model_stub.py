@@ -62,6 +62,10 @@ ANSWER = (
 # `#2265`: whether answers cite window lines now (`/control/cite`).
 CITING = {"on": False}
 
+# `#2720`: whether every answer fails now (`/control/fail`), so a scene can turn the
+# server's summariser health loud and photograph the banner it raises.
+FAILING = {"on": False}
+
 # One window line as the server builds it (`build_context`): read state,
 # the optional owner mark, then `[m:<full id> | <time> | <speaker>]`.
 WINDOW_LINE = re.compile(r"\[(UNREAD|READ)\](?: \[OWNER\])? \[m:([^\s|\]]+) \|")
@@ -103,6 +107,15 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "stub": "model"})
 
     def do_POST(self) -> None:  # noqa: N802 - the handler's own name
+        if self.path.rstrip("/") == "/control/fail":
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                wanted = json.loads(self.rfile.read(length) or b"{}")
+            except ValueError:
+                wanted = {}
+            FAILING["on"] = isinstance(wanted, dict) and wanted.get("on") is True
+            self._json(200, {"ok": True, "failing": FAILING["on"]})
+            return
         if self.path.rstrip("/") == "/control/cite":
             length = int(self.headers.get("Content-Length") or 0)
             try:
@@ -114,6 +127,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.rstrip("/") not in ("/v1/messages", ""):
             self._json(404, {"error": "not_found", "detail": "the model stub serves /v1/messages"})
+            return
+        if FAILING["on"]:
+            self._json(500, {"error": "stub_failing", "detail": "the model stub is failing on purpose"})
             return
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
