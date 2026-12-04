@@ -10,7 +10,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-04T00:14:00-05:00
-updated_at: 2026-12-04T14:05:00-05:00
+updated_at: 2026-12-04T14:09:00-05:00
 ---
 
 # Description
@@ -88,3 +88,12 @@ A/B of the two `chat_service` tests that were red in the earlier module run. Eac
 Attribution:
 - A (#2563): main showed the same red without this change, alone under a 25% quota, with the same signature as the fold tip's module red. The harness printed "the WALL guard (240s) stopped the loop before `done`" with about 0.6 s of loop-thread CPU, the loop thread asleep on a futex, then 0 replies captured against 1. The red predates this change.
 - B (#803): no red in 14 runs on either tree in this step (12 alone, 2 in the module runs). Its attribution rests only on the signature of the one red in the earlier module run: the 360 s WALL guard (12 x the test's 30 s limit), the loop thread running with 62 s of CPU, then 0 reminders typed against 1, which is #803's "expected one reminder typed, got 0". It has not been seen red on main.
+
+Is #803's test on this change's path? (a read-only trace; lines in `rs/agentctl/src` as of this change's tip): no.
+- The test drives the reply reminders. They wrap `CancellableDelivery` in `TypingWatch` (`chat_service/reply_reminders.rs:782`, `:1099`).
+- They call `settle_reminder` and `deliver_reminder`, which use only `screen` through `guard_typing` (`chat_runtime/reply_reminders.rs:587`), `submit_once` (`:591`), `message_state` (`:600`, `:627`, `:643`) and `withdraw` (`:639`). All of these are unchanged.
+- `CoordinatorDelivery::cancelled()` is new, so it is called only from lines this change added. Those are the guards in `deliver_request_with` (`chat_runtime.rs:18554`, `:18637`, `:18681`, `:18689`) and the forwarders (`chat_service.rs:4749`, `:4948`, `chat_service/repoint.rs:123`).
+- The test's request is delivered once in its setup (`chat_service.rs:25100`, through `:15746`) by a pass that succeeds. That pass runs only the new clone of the phase and error (`chat_runtime.rs:18526`) and returns Delivered at `:18641`-`:18648`, never reaching a guard or the put-back.
+- During the loop the request is already delivered. `deliver_request_with` gets no work for it, and would return at `:18538` if it did.
+
+#803 is therefore attributed as is.
