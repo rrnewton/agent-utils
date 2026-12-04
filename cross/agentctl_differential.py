@@ -26,7 +26,7 @@ from pathlib import Path
 from herdr_agent_differential import (
     FIXTURE_HERDR, REPO_ROOT, Harness, Outcome, PairCase, Report, _normalize as _normalize_outcome,
     _fixture_identity, _signal_cleaned_tempdir,
-    _option_values, _queue_snapshot, _revive_interop, _state, _submitted,
+    _option_values, _printed_token, _queue_snapshot, _revive_interop, _state, _submitted,
     SENDER_HEADER,
     _stop_recovery_arguments,
     guarded_path, init_case_repository, with_case_git, without_ambient_executables,
@@ -2749,7 +2749,7 @@ def _dead_adopted_retirement(harness: Harness, report: Report) -> None:
         outcome.returncode == 75 and "recorded pane shell generation changed" in outcome.stderr
         and arguments is not None and "--retire-dead-adoption" in arguments
         and "--recover-legacy-adoption" not in arguments
-        and _option_values(arguments, "--expected-token") == [token]
+        and _option_values(arguments, "--expected-token") == [_printed_token(token)]
         and _option_values(arguments, "--expected-record-sha256") == [digest]
         for outcome, arguments, token, digest in zip(refused, actions, tokens, digests, strict=True)
     ), f"restart refused without exact dead-adoption advice: {refused!r}")
@@ -2759,7 +2759,7 @@ def _dead_adopted_retirement(harness: Harness, report: Report) -> None:
     report.require("primary/dead-adopted/offline-advice", all(
         outcome.returncode == 69 and (arguments := _stop_recovery_arguments(outcome)) is not None
         and "--retire-dead-adoption" in arguments
-        and _option_values(arguments, "--expected-token") == [token]
+        and _option_values(arguments, "--expected-token") == [_printed_token(token)]
         and _option_values(arguments, "--expected-record-sha256") == [digest]
         for outcome, token, digest in zip(offline_refused, tokens, digests, strict=True)
     ), f"offline failure lost previously captured authority: {offline_refused!r}")
@@ -2914,7 +2914,7 @@ def _managed_dead_recovery(harness: Harness, report: Report) -> None:
         and all(
             _option_values(arguments or (), "--registry") == ["<ROOT>/registry"]
             and _option_values(arguments or (), "--herdr-bin") == ["<ROOT>/fake-herdr"]
-            and _option_values(arguments or (), "--expected-token") == [token]
+            and _option_values(arguments or (), "--expected-token") == [_printed_token(token)]
             for arguments, token in zip(recovery_arguments, tokens, strict=True)
         ),
         f"recovery command lost its trusted token or selected globals: {refused!r}",
@@ -3119,7 +3119,7 @@ def _stop_recovery_quoted_globals(harness: Harness, report: Report) -> None:
             arguments is not None
             and _option_values(arguments, "--registry") == [f"<ROOT>/{registry}"]
             and _option_values(arguments, "--herdr-bin") == [f"<ROOT>/{executable}"]
-            and _option_values(arguments, "--expected-token") == [token]
+            and _option_values(arguments, "--expected-token") == [_printed_token(token)]
             for arguments, token in zip(commands, tokens, strict=True)
         ),
         f"quoted recovery advice changed a literal value: {refused!r}",

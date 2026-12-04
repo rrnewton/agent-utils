@@ -1093,6 +1093,11 @@ def _inside_case(root: Path, value: str) -> bool:
     return all(os.path.commonpath((reading, real_root)) == real_root for reading in readings)
 
 
+def _printed_token(token: str) -> str:
+    """The marker printed output carries for a record token (#2743)."""
+    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+
+
 def _option_values(tokens: Sequence[str], option: str) -> list[str]:
     """Every value given to a long option, in its spaced and in its `=` form."""
     return [
