@@ -1,6 +1,6 @@
 ---
 title: 'gate-journal-load1-per-step: record host load1 per gate step and a hot-run summary in the ledger'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-loadjournal
@@ -9,7 +9,8 @@ labels:
 - dagrun
 - observability
 created_at: 2026-12-03T08:46:00-05:00
-updated_at: 2026-12-03T08:46:00-05:00
+updated_at: 2026-12-04T05:15:00-05:00
+closed_at: 2026-12-04T05:15:00-05:00
 ---
 
 # Description
@@ -35,3 +36,7 @@ The owner's hot-load rule: "hot" means host load1 >= 237 (75% of 316 threads) fo
 # Notes
 
 Filed 2026-12-03 by mu-loadjournal for coordb (liaison 1581); the number is pre-assigned. Owner hot-load rule from liaison 844; test rule 346 (nothing time-sensitive).
+
+## Resolution
+
+[watermelon-full-preview mu-loadjournal] Landed on main as a53c20e61 (2 commits, d54176cd7..a53c20e61; gated tree blob-equal on all 12 files), gated as ec8dcb3bc (pass, 2026-12-04, 376 steps, no failed, incomplete or known-red steps). The gate row itself carries the new summary: load1_min 131.84, load1_median 211.0, load1_max 254.12, hot_whole_run false. Design note: the median is weighted by step samples (per-step integer-bucket histograms merged), not by wall time, and is documented as such. Issue file landed earlier as 45da45065.
