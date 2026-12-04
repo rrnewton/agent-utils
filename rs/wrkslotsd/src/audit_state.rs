@@ -1628,13 +1628,16 @@ struct NestedGitRun {
     stderr: Vec<u8>,
 }
 
-/// The program `nested_git_run` starts: Git, unless a test on this thread named a stand-in (#2754).
-fn nested_git_program() -> std::ffi::OsString {
+/// The program `nested_git_run` starts, with the arguments that go before Git's own: Git and
+/// none, unless a test on this thread named a stand-in (#2754). A stand-in is an interpreter and
+/// its script, so the test never executes a file it has just written (#2792: a fork on another
+/// test thread can still hold that file open for writing, and the exec fails with ETXTBSY).
+fn nested_git_program() -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
     #[cfg(test)]
     if let Some(program) = nested_git_seams::PROGRAM.with(|program| program.borrow().clone()) {
         return program;
     }
-    std::ffi::OsString::from("git")
+    (std::ffi::OsString::from("git"), Vec::new())
 }
 
 /// This process's CPU as `nested_git_run` counts it: the real reading, unless a test on this
@@ -1666,9 +1669,10 @@ mod nested_git_seams {
     use std::cell::{Cell, RefCell};
 
     type LiveReading = Box<dyn FnMut(u32) -> Option<f64>>;
+    type Program = (std::ffi::OsString, Vec<std::ffi::OsString>);
 
     thread_local! {
-        pub(super) static PROGRAM: RefCell<Option<std::ffi::OsString>> = const { RefCell::new(None) };
+        pub(super) static PROGRAM: RefCell<Option<Program>> = const { RefCell::new(None) };
         pub(super) static OWN_CPU: Cell<Option<f64>> = const { Cell::new(None) };
         pub(super) static LIVE_CPU: RefCell<Option<LiveReading>> = const { RefCell::new(None) };
     }
@@ -1699,7 +1703,9 @@ fn nested_git_run(
             args_text.join(" ")
         )));
     }
-    let mut command = std::process::Command::new(nested_git_program());
+    let (program, leading) = nested_git_program();
+    let mut command = std::process::Command::new(program);
+    command.args(leading);
     command.args([
         "--no-pager",
         "--no-replace-objects",
@@ -2536,8 +2542,9 @@ mod nested_git_tests {
 
     impl Seams {
         fn install(program: &Path, live: impl FnMut(u32) -> Option<f64> + 'static) -> Self {
-            nested_git_seams::PROGRAM
-                .with(|slot| *slot.borrow_mut() = Some(program.as_os_str().to_owned()));
+            nested_git_seams::PROGRAM.with(|slot| {
+                *slot.borrow_mut() = Some(stand_in_command(program));
+            });
             nested_git_seams::OWN_CPU.with(|slot| slot.set(Some(0.0)));
             nested_git_seams::LIVE_CPU.with(|slot| *slot.borrow_mut() = Some(Box::new(live)));
             Seams
@@ -2552,12 +2559,57 @@ mod nested_git_tests {
         }
     }
 
+    /// A stand-in for Git: a shell script, run through `/bin/sh` and never executed itself
+    /// (#2792), so a fork on another test thread that still holds it open for writing cannot
+    /// make the start fail with ETXTBSY.
     fn stand_in_git(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("git");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&path, format!("{body}\n")).unwrap();
         path
+    }
+
+    /// How a written script is started: its interpreter, then the script (#2792).
+    fn stand_in_command(script: &Path) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
+        (
+            std::ffi::OsString::from("/bin/sh"),
+            vec![script.as_os_str().to_owned()],
+        )
+    }
+
+    /// #2792: the race that made a written stand-in fail with "Text file busy", forced
+    /// deterministically. A fork on another test thread keeps the descriptor it inherited, so the
+    /// fresh script stays open for writing until that child's own exec. Here a child holds the
+    /// script open for writing the same way (as its standard output), with no raw descriptors
+    /// and no sleeps: it waits on a pipe and ends when the pipe closes. While it holds the script,
+    /// executing the script itself fails with ETXTBSY, and starting it through its interpreter
+    /// does not.
+    #[test]
+    fn a_stand_in_started_through_its_interpreter_survives_a_writer_holding_it_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp("etxtbsy-race");
+        let script = dir.join("stand-in");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&script)
+            .unwrap();
+        let mut holder = std::process::Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+        let direct = std::process::Command::new(&script).status();
+        let (program, leading) = stand_in_command(&script);
+        let interpreted = std::process::Command::new(program).args(leading).status();
+        drop(holder.stdin.take());
+        holder.wait().unwrap();
+        let error = direct.expect_err("executing the held script itself fails");
+        assert_eq!(error.raw_os_error(), Some(libc::ETXTBSY), "{error}");
+        let interpreted = interpreted.expect("the interpreter starts the held script");
+        assert!(interpreted.success(), "{interpreted:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn run_stand_in(dir: &Path) -> Result<NestedGitRun, String> {
