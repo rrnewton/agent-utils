@@ -260,21 +260,31 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
                            timeout=browser_waits.HANG_BACKSTOP_MS)
     check(page.evaluate("() => !document.getElementById('summarizer-health-banner').hidden"),
           f"{name}: the summaries banner was not shown")
+    # `#2003`: the Read press starts the first meaningful visible message. The
+    # list opens on the newest, so scroll to its top first: the first message
+    # is then the one started, on phone and desktop alike. A tap on a row
+    # already being read would abort it, so the tap is only the fallback
+    # where no read started, and the restart where it already ended.
+    page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = 0; }")
     page.click("#read-aloud")
     viewport = page.viewport_size
-    # `#2003`: the Read press itself starts the first message on screen where it
-    # can; a tap on that same row then would abort it. Only tap where no read
-    # has started (the phone path), never as a second tap on a started one.
+    tap_first = (lambda: page.tap(f'#discord-log > li[data-id="{IDS[0]}"] .body')) if (
+        viewport is not None and viewport["width"] < 600) else (
+        lambda: page.click(f'#discord-log > li[data-id="{IDS[0]}"] .body'))
     try:
-        page.wait_for_selector('#discord-log > li[data-reading="true"]', timeout=3000)
+        page.wait_for_selector(f'#discord-log > li[data-reading="true"][data-id="{IDS[0]}"]', timeout=3000)
     except Exception:
-        if viewport is not None and viewport["width"] < 600:
-            page.tap(f'#discord-log > li[data-id="{IDS[0]}"] .body')
-        else:
-            page.click(f'#discord-log > li[data-id="{IDS[0]}"] .body')
-        page.wait_for_selector('#discord-log > li[data-reading="true"]', timeout=browser_waits.HANG_BACKSTOP_MS)
+        tap_first()
+        page.wait_for_selector(f'#discord-log > li[data-reading="true"][data-id="{IDS[0]}"]',
+                               timeout=browser_waits.HANG_BACKSTOP_MS)
     page.click("#read-autoplay")
     check(page.get_attribute("#read-autoplay", "aria-pressed") == "true", "autoplay did not turn on")
+    # The first read may already have ended before autoplay was turned on:
+    # start it again, so its natural end is the one autoplay advances from.
+    if not page.query_selector(f'#discord-log > li[data-reading="true"][data-id="{IDS[0]}"]'):
+        tap_first()
+        page.wait_for_selector(f'#discord-log > li[data-reading="true"][data-id="{IDS[0]}"]',
+                               timeout=browser_waits.HANG_BACKSTOP_MS)
     # A SHORT message advanced by autoplay also lands top-aligned, never centred
     # (the liaison's spec: EVERY advance). Its tone sounds long enough to measure.
     browser_waits.wait_until(
