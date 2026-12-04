@@ -1105,15 +1105,19 @@ test("`#2644`: a handed-over row the server forgets stays the page's own, as may
     scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
     columnReplies: new Map(), quietly: (run) => run(),
   });
-  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "held", marksRead: null });
+  // A backlog behind a send already on its way: the waiting ones go over at once.
+  // The api never answers, so the first send stays on its way while they queue.
+  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "first", marksRead: null });
+  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "behind it", marksRead: null });
+  void dispatch.queue({ channel: "c", threadId: "t2", replyTo: null, text: "also held", marksRead: null });
   await flush();
-  const [entry] = [...store.values()];
+  const entry = [...store.values()].find((held) => held.text === "also held");
   assert.equal(entry.phase, "handed", "the row was not handed over");
   // The page closes mid-drain and the server forgets the post (a restart, a rollback):
   // what the device saved reads back as a send that may have posted, never as sent, and
   // nothing re-posts it without the reader (#2614's unknown-outcome rule).
   const held = store.saved();
-  const restored = outgoingFromSaved(held[0], 100000);
+  const restored = outgoingFromSaved(held.find((saved) => saved.text === "also held"), 100000);
   assert.equal(restored.state, "unconfirmed", "a forgotten hand-over did not stay may-have-posted");
-  assert.deepStrictEqual(calls, [], "the forgotten send was re-posted on its own");
+  assert.ok(!calls.includes("also held"), "the forgotten send was re-posted on its own");
 });
