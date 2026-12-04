@@ -1885,10 +1885,11 @@ agentctl-tabs-scheduled-hygiene). `agentctl tabs` lists every managed tab
 with its owner, foreground process, idle time and verdict; `--dry-run`
 names what a pass would do and takes no action. A dry run judges every
 grace as elapsed, so a grace-driven close is a preview, never an apply
-verdict: its row reads `preview: would close after grace`, states
-`grace_assumed` (with `grace_remaining_seconds` when a recorded clock
-makes it known), and the close appears in `preview_after_grace`, not in
-`would_do`. `--apply` runs one
+verdict: its row reads `preview: would close pane <id> after grace`
+(a pane row) or `preview: would close after grace` (an orphan tab),
+states `grace_assumed` (with `grace_remaining_seconds` when a recorded
+clock makes it known), and the close appears in `preview_after_grace`,
+not in `would_do`. `--apply` runs one
 pass now: canonical order (liaison first, then the designated
 coordinator and coordinator/coordinator-hands roles, then lanes), label
 sync, and bare-shell closes — a close only for an unclaimed pane the

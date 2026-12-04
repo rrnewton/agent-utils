@@ -5886,8 +5886,7 @@ fn drop_gained_orphans(
     order_tabs
         .into_iter()
         .filter(|(_, tab)| {
-            census_live.contains(tab)
-                || fresh_live.is_some_and(|live| !live.contains(tab))
+            census_live.contains(tab) || fresh_live.is_some_and(|live| !live.contains(tab))
         })
         .collect()
 }
@@ -6002,8 +6001,15 @@ pub fn tabs_listing<A: ManagedApi + ?Sized>(
     // #2741: the closes above rest on the assumed grace, so they are
     // previews, never apply verdicts.
     let (known_bare, known_tabs) = recorded_grace_clocks(registry, host);
-    let (rows, would_do, preview) =
-        crate::tabs::shape_preview(rows, actions, grace, &known_bare, &known_tabs, host.now());
+    let (rows, would_do, preview) = crate::tabs::shape_preview(
+        rows,
+        actions,
+        &agent_facts,
+        grace,
+        &known_bare,
+        &known_tabs,
+        host.now(),
+    );
     Ok(json!({
         "grace_assumed_elapsed": true,
         "census_truncated": census_truncated,
@@ -7221,8 +7227,9 @@ mod tests {
         let census_live: std::collections::BTreeSet<String> =
             ["w1:t1".to_owned()].into_iter().collect();
         // t9 gained a pane since the census: dropped. t8 still empty: kept.
-        let fresh: std::collections::BTreeSet<String> =
-            ["w1:t1".to_owned(), "w1:t9".to_owned()].into_iter().collect();
+        let fresh: std::collections::BTreeSet<String> = ["w1:t1".to_owned(), "w1:t9".to_owned()]
+            .into_iter()
+            .collect();
         let kept = drop_gained_orphans(order.clone(), &census_live, Some(&fresh));
         assert_eq!(
             kept,

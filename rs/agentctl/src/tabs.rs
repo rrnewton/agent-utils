@@ -250,6 +250,7 @@ fn clock_knowledge(since: Option<f64>, grace_seconds: f64, now: f64) -> Option<f
 pub fn shape_preview(
     rows: Vec<TabRow>,
     actions: Vec<TabAction>,
+    agents: &[AgentFacts],
     grace_seconds: f64,
     bare_since: &BTreeMap<String, f64>,
     tab_since: &BTreeMap<String, f64>,
@@ -292,13 +293,23 @@ pub fn shape_preview(
             _ => None,
         })
         .collect();
-    // The live claimed seat of each surviving tab, from the rows that
-    // name an owner: a shaped pane row names its pane and its tab's
-    // seat (liaison 1694), never the seat itself as would-close.
+    // The live claimed seat of each surviving tab: a row counts only
+    // when its owner record's own pane is the pane it describes (a
+    // viewer-claimed pane is that agent's viewer, not its seat). A
+    // shaped pane row names its pane and its tab's seat (liaison
+    // 1694/1722), never the seat itself as would-close.
     let live_seat_by_tab: BTreeMap<String, String> = rows
         .iter()
         .filter(|row| !closed_tabs.contains(row.tab_id.as_str()))
-        .filter_map(|row| Some((row.tab_id.clone(), row.owner.clone()?)))
+        .filter_map(|row| {
+            let owner = row.owner.as_ref()?;
+            agents
+                .iter()
+                .find(|agent| {
+                    &agent.name == owner && agent.pane_id.as_deref() == row.pane_id.as_deref()
+                })
+                .map(|_| (row.tab_id.clone(), owner.clone()))
+        })
         .collect();
     let shaped = rows
         .into_iter()
@@ -1145,7 +1156,7 @@ mod tests {
         let known_bare = BTreeMap::from([("w1:p4".to_owned(), now - 10.0)]);
         let known_tabs = BTreeMap::from([("w1:t9".to_owned(), now - 10.0)]);
         let (shaped, would_do, preview) =
-            shape_preview(rows, actions, 600.0, &known_bare, &known_tabs, now);
+            shape_preview(rows, actions, &agents, 600.0, &known_bare, &known_tabs, now);
         assert!(preview
             .iter()
             .any(|a| matches!(a, TabAction::ClosePane { pane_id, .. } if pane_id == "w1:p4")));
@@ -1177,10 +1188,11 @@ mod tests {
                 row.row.verdict
             );
         }
-        // Liaison 1694: no row naming a live agent reads as would-close.
+        // Liaison 1694 as replaced by 1722: the check is by owner -
+        // no row owned by a live agent reads as would-close.
         assert!(shaped
             .iter()
-            .filter(|r| r.row.label == "agent-a" || r.row.owner.as_deref() == Some("agent-a"))
+            .filter(|r| r.row.owner.as_deref() == Some("agent-a"))
             .all(|r| !r.row.verdict.contains("would close")));
         let kept = shaped.iter().find(|r| r.row.tab_id == "w1:t1").unwrap();
         assert!(!kept.grace_assumed);
@@ -1218,7 +1230,7 @@ mod tests {
         // grace-assumed, and keeps its own idle time.
         let panes = vec![
             pane("w1:p1", "w1:t1", "w1", "agent-a", false, false),
-            pane("w1:p2", "w1:t1", "w1", "scratch", true, false),
+            pane("w1:p2", "w1:t1", "w1", "agent-a", true, false),
         ];
         let agents = vec![agent("agent-a", Some("w1:p1"))];
         let order = vec![("w1".to_owned(), "w1:t1".to_owned())];
@@ -1237,8 +1249,15 @@ mod tests {
             .any(|a| matches!(a, TabAction::ClosePane { pane_id, .. } if pane_id == "w1:p2")));
         let now = 10_000.0;
         let known_bare = BTreeMap::from([("w1:p2".to_owned(), now - 10.0)]);
-        let (shaped, would_do, preview) =
-            shape_preview(rows, actions, 600.0, &known_bare, &BTreeMap::new(), now);
+        let (shaped, would_do, preview) = shape_preview(
+            rows,
+            actions,
+            &agents,
+            600.0,
+            &known_bare,
+            &BTreeMap::new(),
+            now,
+        );
         assert!(would_do.is_empty(), "{would_do:?}");
         assert_eq!(preview.len(), 1);
         let seat = shaped
@@ -1259,15 +1278,15 @@ mod tests {
         // carries it; `label` stays the tab's label), and the verdict
         // says the tab keeps the live seat (liaison 1694).
         assert_eq!(split.row.pane_id.as_deref(), Some("w1:p2"));
-        assert_eq!(split.row.label, "scratch");
+        assert_eq!(split.row.label, "agent-a");
         assert_eq!(
             split.row.verdict,
             "preview: would close pane w1:p2 after grace \
-             (bare idle shell; 590s of grace remaining); the tab keeps agent-a's live seat"
+             (duplicate idle shell; 590s of grace remaining); the tab keeps agent-a's live seat"
         );
         assert!(shaped
             .iter()
-            .filter(|r| r.row.label == "agent-a" || r.row.owner.as_deref() == Some("agent-a"))
+            .filter(|r| r.row.owner.as_deref() == Some("agent-a"))
             .all(|r| !r.row.verdict.contains("would close")));
     }
 
@@ -1309,11 +1328,18 @@ mod tests {
                 why: "close (bare idle shell)".into(),
             },
         ];
-        let (shaped, would_do, _preview) =
-            shape_preview(rows, actions, 600.0, &BTreeMap::new(), &BTreeMap::new(), 10_000.0);
-        assert!(would_do.iter().any(
-            |a| matches!(a, TabAction::CloseTab { tab_id, .. } if tab_id == "w1:t5")
-        ));
+        let (shaped, would_do, _preview) = shape_preview(
+            rows,
+            actions,
+            &[],
+            600.0,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            10_000.0,
+        );
+        assert!(would_do
+            .iter()
+            .any(|a| matches!(a, TabAction::CloseTab { tab_id, .. } if tab_id == "w1:t5")));
         let split = shaped
             .iter()
             .find(|r| r.row.pane_id.as_deref() == Some("w1:p6"))
@@ -1355,6 +1381,7 @@ mod tests {
         let (shaped, would_do, preview) = shape_preview(
             rows,
             actions,
+            &[],
             600.0,
             &BTreeMap::new(),
             &BTreeMap::new(),
