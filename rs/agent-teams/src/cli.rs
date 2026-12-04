@@ -114,6 +114,12 @@ the poster's sender ID and can post into a channel)
                                        Print owner steps and config snippets.
                                        Creates no channel; writes nothing.
   relay status [--json]                Relay routes, channels, candidates.
+  relay possibly [dismiss ID]          List late message parts that may have
+                                       been delivered (kept, never retyped).
+                                       dismiss ID prints their kept texts and
+                                       records them as dismissed; exit 2 when
+                                       ID holds none, or a relay sweep is
+                                       working on ID (run it again).
   relay announce --route R [--team T] [--sender-id ID] [--repo-url URL]
       [--print]                        Post (or print) this team's announce.
   relay teams [--repo ID | --repo-url URL] [--json]
@@ -3153,6 +3159,10 @@ fn quarantine_summary(globals: &Globals) -> Value {
         .into_iter()
         .map(|(id, parts)| json!({"id": id, "possibly_parts": parts}))
         .collect();
+    let unsettled: Vec<Value> = crate::relay::unsettled_parts_summary(&globals.state)
+        .into_iter()
+        .map(|(id, parts)| json!({"id": id, "unsettled_parts": parts}))
+        .collect();
     json!({
         "posts": posts,
         "delivered_with_body_hash_warning": warned,
@@ -3160,6 +3170,8 @@ fn quarantine_summary(globals: &Globals) -> Value {
         "body_part_assemblies": assemblies,
         "body_part_assembly_bytes": assembly_bytes,
         "possibly_delivered_parts": possibly,
+        "unsettled_parts": unsettled,
+        "parked_assemblies": crate::relay::parked_assembly_count(&globals.state),
     })
 }
 
@@ -3270,6 +3282,23 @@ fn cmd_relay_status(globals: &Globals, args: &[String]) -> Result<i32, DataError
             row["possibly_parts"]
         );
     }
+    for row in quarantine["unsettled_parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        println!(
+            "late parts handed over with no recorded outcome, kept until the deliverer can be asked: {} part(s) {}",
+            crate::envelope::escape_field(row["id"].as_str().unwrap_or("?")),
+            row["unsettled_parts"]
+        );
+    }
+    let parked = quarantine["parked_assemblies"].as_u64().unwrap_or(0);
+    if parked > 0 {
+        println!(
+            "messages sent in parts parked with their kept texts (relay/parked-parts, never retried): {parked}"
+        );
+    }
     println!("note: candidates are never admitted until confirmed (relay confirm).");
     Ok(0)
 }
@@ -3283,21 +3312,48 @@ fn cmd_relay_possibly(globals: &Globals, args: &[String]) -> Result<i32, DataErr
         let id = positional
             .get(2)
             .ok_or_else(|| err("usage", "relay possibly dismiss needs an ID"))?;
-        return match crate::relay::dismiss_possibly(&globals.state, id) {
-            Some(texts) => {
+        return match crate::relay::dismiss_possibly(&globals.state, id)? {
+            crate::relay::DismissOutcome::Dismissed(texts) => {
+                // Each kept text as its own block (#2566 review round
+                // 13): lines that could pass for a header are indented
+                // and controls shown as escapes, and the block says so.
                 for (index, text) in &texts {
-                    println!("part {index}: {}", crate::envelope::escape_field(text));
+                    let (shown, escape) = crate::envelope::escape_body_lines(text);
+                    let note = if escape.is_clean() {
+                        String::new()
+                    } else {
+                        format!(
+                            "; {} line(s) indented by two spaces, {} control character(s) shown as escapes",
+                            escape.lines, escape.controls
+                        )
+                    };
+                    println!("--- part {index}: {} bytes{note} ---", text.len());
+                    print!("{shown}");
+                    if !shown.ends_with('\n') {
+                        println!();
+                    }
+                    println!("--- end of part {index} ---");
                 }
                 println!(
-                    "resolved {}: {} possibly part(s) cleared; the kept texts are above",
+                    "resolved {}: {} possibly part(s) recorded as dismissed (never retyped); the kept texts are above",
                     crate::envelope::escape_field(id),
                     texts.len()
                 );
                 Ok(0)
             }
-            None => Err(err(
+            crate::relay::DismissOutcome::NoneHeld => Err(err(
                 "unknown",
-                format!("no possibly-delivered parts held for {id}"),
+                format!(
+                    "no possibly-delivered parts held for {}",
+                    crate::envelope::escape_field(id)
+                ),
+            )),
+            crate::relay::DismissOutcome::Busy => Err(err(
+                "busy",
+                format!(
+                    "a relay sweep is working on {} right now; nothing was changed, run the command again",
+                    crate::envelope::escape_field(id)
+                ),
             )),
         };
     }

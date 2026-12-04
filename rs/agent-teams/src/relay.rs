@@ -16,8 +16,9 @@
 mod parts;
 pub use parts::{
     assembly_summary, chunked_posts, deliver_due_assemblies, dismiss_possibly,
-    possibly_parts_summary, refused_parts_summary, render_part_post, split_body, BODY_PART_FENCE,
-    BODY_PART_SCHEMA, MAX_CHUNKED_BODY_BYTES,
+    parked_assembly_count, possibly_parts_summary, refused_parts_summary, render_part_post,
+    split_body, unsettled_parts_summary, DismissOutcome, BODY_PART_FENCE, BODY_PART_SCHEMA,
+    MAX_CHUNKED_BODY_BYTES,
 };
 
 use crate::deliver::deliverer_for;
@@ -2831,6 +2832,71 @@ pub fn ban_sender(state: &Path, sender_id: &str) -> DataResult<()> {
 const UNPARSEABLE_DELIVERED_FILE: &str = "unparseable-delivered.json";
 const UNPARSEABLE_DELIVERED_SCHEMA: &str = "agent-teams-unparseable-delivered/v1";
 const MAX_UNPARSEABLE_DELIVERED: usize = 1024;
+/// Entries younger than this are never pruned below the hard cap (#2566 review): a rescan
+/// re-offering a recent post must still find its record.
+const UNPARSEABLE_DELIVERED_KEEP_MS: i64 = 30 * 86_400_000;
+/// The record's hard cap, whatever the entries' age.
+const MAX_UNPARSEABLE_DELIVERED_HARD: usize = 16 * 1024;
+
+/// What an unverified delivery does when it cannot hand the post over.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum OnRefusal {
+    /// Quarantine the post (it has no other keeper).
+    Quarantine,
+    /// Report NOT_RECORDED only: the caller keeps the text and retries it.
+    Report,
+}
+
+/// Prune the unparseable-delivered record (#2566 review): beyond
+/// MAX_UNPARSEABLE_DELIVERED entries only those older than
+/// UNPARSEABLE_DELIVERED_KEEP_MS go, oldest first, and beyond
+/// MAX_UNPARSEABLE_DELIVERED_HARD the oldest go whatever their age.
+fn prune_unparseable_delivered(posts: &mut Vec<Value>, now_ms: i64) {
+    let mut excess = posts.len().saturating_sub(MAX_UNPARSEABLE_DELIVERED);
+    if excess > 0 {
+        posts.retain(|post| {
+            if excess == 0 {
+                return true;
+            }
+            let at = post
+                .get("at")
+                .and_then(Value::as_str)
+                .and_then(crate::timeutil::parse_rfc3339_ms)
+                .unwrap_or(0);
+            if now_ms - at >= UNPARSEABLE_DELIVERED_KEEP_MS {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if posts.len() > MAX_UNPARSEABLE_DELIVERED_HARD {
+        let over = posts.len() - MAX_UNPARSEABLE_DELIVERED_HARD;
+        posts.drain(0..over);
+    }
+}
+
+/// Whether `key` from `peer_sender` is in the unparseable-delivered record:
+/// `Some(possibly_submitted)` when it is, `None` when it is not.
+pub(super) fn unverified_record(state: &Path, key: &str, peer_sender: &str) -> Option<bool> {
+    std::fs::read_to_string(state.join("relay").join(UNPARSEABLE_DELIVERED_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|doc| {
+            doc.get("schema").and_then(Value::as_str) == Some(UNPARSEABLE_DELIVERED_SCHEMA)
+        })
+        .and_then(|doc| doc.get("posts").and_then(Value::as_array).cloned())
+        .and_then(|posts| {
+            posts
+                .iter()
+                .find(|post| {
+                    post.get("key").and_then(Value::as_str) == Some(key)
+                        && post.get("peer_sender").and_then(Value::as_str) == Some(peer_sender)
+                })
+                .map(|post| post.get("possibly_submitted").and_then(Value::as_bool) == Some(true))
+        })
+}
 /// Most bytes of an unparseable post's text delivered; the rest is cut with a note.
 const MAX_UNPARSEABLE_DELIVERED_BYTES: usize = 32 * 1024;
 
@@ -2991,10 +3057,7 @@ fn deliver_unparseable_confirmed(
             "local_team": declaration.team, "at": format_rfc3339_ms(now_unix_ms()),
         }));
         prune_raw_posts(state);
-        if posts.len() > MAX_UNPARSEABLE_DELIVERED {
-            let excess = posts.len() - MAX_UNPARSEABLE_DELIVERED;
-            posts.drain(0..excess);
-        }
+        prune_unparseable_delivered(posts, now_unix_ms());
     }
     write_json_atomic(&path, &doc)?;
     log_event(
@@ -3159,8 +3222,10 @@ fn raw_escaped_note(escape: crate::envelope::BodyEscape) -> String {
 /// Deliver a post's text on its own as UNVERIFIED (#2420 R12, lead-014): the tag names only
 /// the relay bot that posted it, the first line carries `warning: UNVERIFIED: <why>; reconfirm
 /// before acting`, and there is no proof line, so a post anyone could put in the channel never
-/// inherits an envelope's proof. Once per `key` and poster (`relay/unparseable-delivered.json`);
-/// quarantined as before when no local team serves the route or the hand-over fails.
+/// inherits an envelope's proof. Once per `key` and poster (`relay/unparseable-delivered.json`).
+/// When no local team serves the route or the hand-over fails, `on_refusal` decides: the post is
+/// quarantined as before, or (for text another record already keeps, such as a message's late
+/// parts) the refusal is only reported, so the text has one keeper and one retry path.
 #[allow(clippy::too_many_arguments)]
 fn deliver_raw_unverified(
     state: &Path,
@@ -3171,6 +3236,7 @@ fn deliver_raw_unverified(
     key: &str,
     why: &str,
     raw: &str,
+    on_refusal: OnRefusal,
 ) -> DataResult<RelayInResult> {
     let path = state.join("relay").join(UNPARSEABLE_DELIVERED_FILE);
     let read_delivered = || -> Value {
@@ -3199,6 +3265,15 @@ fn deliver_raw_unverified(
         ));
     }
     let quarantine = |detail: String| -> DataResult<RelayInResult> {
+        if on_refusal == OnRefusal::Report {
+            // The caller keeps the text and retries it (#2566 review
+            // round 14): no quarantine entry, so no manual retry can
+            // type it a second time and no alarm is left behind.
+            return Ok(result(
+                NOT_RECORDED,
+                format!("{detail}; not quarantined, its keeper retries it"),
+            ));
+        }
         let qid = record_unparseable_confirmed(state, route, peer_sender, channel, raw, &detail)?;
         Ok(result(
             NOT_RECORDED,
@@ -3266,10 +3341,7 @@ fn deliver_raw_unverified(
                 "local_team": declaration.team, "at": format_rfc3339_ms(now_unix_ms()),
                 "unverified": why, "possibly_submitted": true,
             }));
-            if posts.len() > MAX_UNPARSEABLE_DELIVERED {
-                let excess = posts.len() - MAX_UNPARSEABLE_DELIVERED;
-                posts.drain(0..excess);
-            }
+            prune_unparseable_delivered(posts, now_unix_ms());
         }
         write_json_atomic(&path, &doc)?;
         drop(_lock);
@@ -3290,10 +3362,7 @@ fn deliver_raw_unverified(
             "local_team": declaration.team, "at": format_rfc3339_ms(now_unix_ms()),
             "unverified": why,
         }));
-        if posts.len() > MAX_UNPARSEABLE_DELIVERED {
-            let excess = posts.len() - MAX_UNPARSEABLE_DELIVERED;
-            posts.drain(0..excess);
-        }
+        prune_unparseable_delivered(posts, now_unix_ms());
     }
     write_json_atomic(&path, &doc)?;
     log_event(
@@ -4458,7 +4527,10 @@ pub fn retry_quarantine(
                     | "ignored-unparseable-receipt"
             );
         if consumed {
-            remove_quarantined(state, &id, &peer_sender)?;
+            // Its alarm closes with it (#2566 review round 14): a post
+            // delivered by a retry leaves no "quarantined, not
+            // delivered" alarm behind.
+            settle_quarantined(state, &id, &peer_sender, "retried-and-consumed")?;
         }
         log_event(
             state,
@@ -4484,10 +4556,22 @@ pub fn drop_quarantined(state: &Path, id: &str) -> DataResult<bool> {
     let Some(peer_sender) = peer_sender else {
         return Ok(false);
     };
-    let removed = remove_quarantined(state, id, &peer_sender)?;
+    settle_quarantined(state, id, &peer_sender, "dropped-by-owner")
+}
+
+/// Remove one quarantined post (by quarantine ID and poster) and close the unparseable or
+/// integrity alarm that named it, logging `outcome`. Every path that takes a post out of the
+/// quarantine (an owner's dismiss, a retry that delivered it, an assembly settling an older
+/// build's entry) goes through here: otherwise raise_due_alarms re-raises "quarantined, not
+/// delivered" every interval forever. Returns whether an entry was removed.
+pub(super) fn settle_quarantined(
+    state: &Path,
+    id: &str,
+    peer_sender: &str,
+    outcome: &str,
+) -> DataResult<bool> {
+    let removed = remove_quarantined(state, id, peer_sender)?;
     if removed {
-        // Dismissing closes the unparseable alarm that named this post:
-        // otherwise raise_due_alarms re-raises it every interval forever.
         let _lock = lock_store(state)?;
         let mut doc = load_json_list(&alarms_path(state), "alarms");
         if let Some(list) = doc.get_mut("alarms").and_then(Value::as_array_mut) {
@@ -4531,7 +4615,7 @@ pub fn drop_quarantined(state: &Path, id: &str) -> DataResult<bool> {
         write_json_atomic(&alarms_path(state), &doc)?;
         log_event(
             state,
-            &json!({"event": "relay-quarantine", "outcome": "dropped-by-owner", "id": id, "peer_sender": peer_sender}),
+            &json!({"event": "relay-quarantine", "outcome": outcome, "id": id, "peer_sender": peer_sender}),
         );
     }
     Ok(removed)

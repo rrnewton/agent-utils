@@ -696,7 +696,12 @@ fn accept_checked_with(
         let alt = resolve_local_id(ctx.state, team, &raw_id);
         if alt != id {
             if let Some(fenced) = read_entry(ctx.state, team, &alt) {
-                // A peer-recorded fence bars only its own sender (#2566 review).
+                // The raw-ID fence (#2566 review) refuses a copy that
+                // claims another host than the fence's peer host (both
+                // hosts named), and a copy from the fence's own sender
+                // namespace and host (or a fence recording neither); a
+                // different sender's copy from the fence's host is not
+                // barred by it.
                 let fence_matches =
                     fenced
                         .get("sender")
@@ -747,11 +752,13 @@ fn accept_checked_with(
             }
         }
     }
-    // Host-bound on both branches (#2566 review): a fence bars a
-    // message only from the host that recorded it, whatever the ID
-    // kind, and is never deleted by another host's delivery attempt.
-    // The receiver keeps no copy of a refused message; the sender is
-    // told in the refusal detail, which names both hosts (escaped).
+    // A fence under this ID bars every later copy (#2566 review): one
+    // claiming another host than the fence's peer host is refused here
+    // with both hosts named (escaped); one from the fence's own host,
+    // or under a fence that recorded no host, is refused by the
+    // existing-entry check below (state fenced: `refused`, or
+    // `conflict` when its body differs). Neither path writes or removes
+    // the fence, and the receiver keeps no copy of a refused message.
     if let Some(existing) = read_entry(ctx.state, team, &id) {
         if entry_state(&existing) == "fenced" {
             let host_matches = existing

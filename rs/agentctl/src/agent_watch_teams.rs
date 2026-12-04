@@ -18,13 +18,17 @@ const TEAM_NOTICE_LINES: usize = 20;
 
 /// The agent-teams notice events that are alarms, not refusals (#2420 relay-never-lossy): a
 /// message delivered more than 30 days late as unverified, a runaway sender paced, a message
-/// still undelivered a day past its `not_after`.
-const TEAM_ALARM_EVENTS: [&str; 5] = [
+/// still undelivered a day past its `not_after`, and a message sent in parts whose late parts
+/// may have been delivered, were refused before typing, have no recorded outcome yet, or were
+/// parked with their text in a file (#2566).
+const TEAM_ALARM_EVENTS: [&str; 7] = [
     "replay-unproven-notice",
     "rate-paced-notice",
     "overdue-notice",
     "possibly-parts-notice",
     "late-parts-refused-notice",
+    "late-parts-unsettled-notice",
+    "parts-parked-notice",
 ];
 
 /// One team notice: its file and its contents, borrowed from the pass's list.
@@ -197,7 +201,7 @@ pub(super) fn report_team_notices(
         }
         if !alarms.is_empty() {
             paragraphs.push(format!(
-                "agent-teams raised {} alarm(s). Nothing was dropped: each message was delivered with a warning on its first line, is kept for reconciliation, or is kept and retried:\n{}",
+                "agent-teams raised {} alarm(s). Nothing was dropped: each message was delivered with a warning on its first line, is kept for reconciliation, is kept and retried, or was parked with its text in a file the notice names:\n{}",
                 alarms.len(),
                 lines_of(&alarms)
             ));

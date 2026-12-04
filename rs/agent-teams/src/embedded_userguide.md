@@ -495,6 +495,25 @@ through the ledger as usual.
   under the key `<id>-rest-<k>`: `· warning: late parts 3-4 of 4 of <id>;
   all 4 parts now verified; the whole body matches its signed hash;
   reconfirm before acting`.
+- **Late parts the receiver cannot hand over yet** are kept in the record and
+  never dropped. A late-parts hand-over refused before typing (the
+  deliverer refuses, or the team or its deliverer is missing) is retried
+  with backoff, 1 minute doubling to 32; from the third refusal on, the
+  receiving team gets a `late-parts-refused-notice`. Late parts whose first
+  delivery was not accepted go UNVERIFIED, and when that hand-over is
+  refused the record keeps them for the same retry (they are not
+  quarantined). A hand-over whose outcome cannot be proven makes those
+  parts *possibly delivered*: never retyped, a `possibly-parts-notice` to
+  the team, listed by `agent-teams relay possibly`; `agent-teams relay
+  possibly dismiss ID` prints their kept texts and records them as
+  dismissed. Parts handed toward the deliverer whose outcome is not
+  recorded stay *unsettled* until the deliverer can say whether it has them
+  (`late-parts-unsettled-notice` after a day idle). Each notice names each
+  part once. A message still holding any such part 7 days after its first
+  post is **parked**: its record, part texts included, moves to
+  `relay/parked-parts/` (mode 0600), the team gets a `parts-parked-notice`
+  naming the file, and nothing retries it. `relay status` lists refused,
+  possibly-delivered and unsettled parts and the parked count.
 - A part post is never rendered as if it were an envelope: before assembly
   it is held, and when delivered at all it is UNVERIFIED, under its own key
   (`unverified-...`), with no proof line and no reply command.
@@ -509,10 +528,12 @@ through the ledger as usual.
   acting`.
 - **Bounds:** assembly state is bounded at 16 assemblies per posting bot and
   8 MiB in total. A bot that reaches a bound has ITS OWN oldest assembly
-  delivered at once as a partial, its first line naming the bound. Another
-  bot's assembly never makes way. Records are dropped a day after their last
-  activity. `relay status` shows `body_part_assemblies` and
-  `body_part_assembly_bytes`.
+  delivered at once as a partial, its first line naming the bound; one
+  already delivered as a partial is parked instead (see above), since its
+  record holds its texts until every part is settled. Another bot's
+  assembly never makes way. Records holding nothing more to deliver are
+  dropped a day after their last activity. `relay status` shows
+  `body_part_assemblies` and `body_part_assembly_bytes`.
 - **Older receivers:** a receiver built before this change, but with the
   body-hash warning (#2420 part A), verifies `sig2`, finds part 1 differing
   from the whole-body hash, and delivers part 1 with a body-hash warning. A
