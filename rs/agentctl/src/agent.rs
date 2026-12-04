@@ -1531,7 +1531,10 @@ const MAX_LOST_PASTE_PASSES: u64 = 3;
 /// (its record carries `stranded_at` and an [`crate::submission::INPUT_STALLED_KIND`] refusal),
 /// with that refusal; `None` when there is none (#1085 muse-send-staged-unsubmitted). A paste
 /// reported lost no longer holds the queue.
-fn input_stalled_by(directories: &QueueDirectories, identifier: &str) -> Option<(String, String)> {
+pub(crate) fn input_stalled_by(
+    directories: &QueueDirectories,
+    identifier: &str,
+) -> Option<(String, String)> {
     pending_in_queue_order(directories)
         .ok()?
         .into_iter()
@@ -5010,10 +5013,20 @@ pub(crate) enum PendingReason {
     Other,
 }
 
+/// The wording a lock wait uses when another operation holds the lock (written
+/// by the sender that reports it, classified by [`classify_pending`]): shared,
+/// never copied, so the two cannot drift apart (#2683 delta review 3).
+pub(crate) const LOCKED_BY_ANOTHER_OPERATION: &str =
+    "stayed locked by another operation until the";
+/// The wording a drain uses when it yields its agent's lock to a priority
+/// waiter (written by the drain, classified by [`classify_pending`]).
+pub(crate) const YIELDING_TO_A_PRIORITY_WAITER: &str =
+    "yielding the agent lock to a priority waiter";
+
 pub(crate) fn classify_pending(detail: &str) -> PendingReason {
     if detail.contains(LOCK_BOUND_HELD)
-        || detail.contains("stayed locked by another operation")
-        || detail.contains("yielding the agent lock")
+        || detail.contains(LOCKED_BY_ANOTHER_OPERATION)
+        || detail.contains(YIELDING_TO_A_PRIORITY_WAITER)
     {
         PendingReason::LockWait
     } else if detail.contains(NOT_READY) {
@@ -12278,15 +12291,26 @@ mod tests {
         // lock waits (including a drain yielding to a priority waiter) and
         // everything else must not fire Escape.
         assert_eq!(
-            classify_pending("pane w1:p1 did not become idle/done within 10s; last status=working"),
+            classify_pending(&format!(
+                "pane w1:p1 {NOT_READY} 10s; last status=working"
+            )),
             PendingReason::NotReady
         );
         assert_eq!(
-            classify_pending("a lock of queue /q stayed held for the drain's 5s lock bound"),
+            classify_pending(&format!(
+                "a lock of queue /q {LOCK_BOUND_HELD} 5s lock bound"
+            )),
             PendingReason::LockWait
         );
         assert_eq!(
-            classify_pending("yielding the agent lock to a priority waiter"),
+            classify_pending(&format!(
+                "agent \"w\" {} 484.8s send deadline",
+                LOCKED_BY_ANOTHER_OPERATION
+            )),
+            PendingReason::LockWait
+        );
+        assert_eq!(
+            classify_pending(YIELDING_TO_A_PRIORITY_WAITER),
             PendingReason::LockWait
         );
         assert_eq!(

@@ -8589,8 +8589,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .unwrap_or_default();
                     AgentError::Pending(agent::UndeliveredMessage {
                         message: format!(
-                            "agent {agent_name:?} stayed locked by another operation until the \
-                             {:.1}s send deadline; {consequence}{holder}: {error}",
+                            "agent {agent_name:?} {} {:.1}s send deadline; \
+                             {consequence}{holder}: {error}",
+                            agent::LOCKED_BY_ANOTHER_OPERATION,
                             deadline.as_secs_f64()
                         ),
                         message_id: message_id.unwrap_or_default().to_owned(),
@@ -16263,27 +16264,6 @@ its drain would also type, so it was not queued",
     /// for at most 30 s, Escape is pressed only while the same kind of read still shows a running
     /// turn with that hash and no dialog, and a turn Escape did not stop is reported, not an
     /// error, since a key was pressed.
-    /// Whether `queue` holds a prompt other than `except` whose paste the pane
-    /// has not drawn (its document is stranded with an input-stalled error):
-    /// keys pressed now would land behind that paste (#2683 SHOULD 7).
-    fn queue_has_stalled_paste(queue: &Path, except: &str) -> bool {
-        [queue.join("inbox"), queue.join(agent_queue::queue::INBOX_V2)]
-            .into_iter()
-            .filter_map(|inbox| std::fs::read_dir(inbox).ok())
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
-            .filter_map(|entry| agent::read_private_json(&entry.path()).ok())
-            .any(|document| {
-                document.get("id").and_then(serde_json::Value::as_str) != Some(except)
-                    && document.contains_key("stranded_at")
-                    && document
-                        .get("delivery_error")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(crate::submission::is_input_stalled)
-            })
-    }
-
     fn interrupt_with(
         &self,
         agent_name: &str,
@@ -16421,10 +16401,13 @@ its drain would also type, so it was not queued",
         };
         let runtime = agent::SystemRuntime::default();
         let guarded = client.guarded(&runtime)?;
+        // Both settle waits honour the caller's remaining time when bounded
+        // (an urgent send's deadline), never the full settle (#2683 SHOULD 5).
+        let settle = bound.map_or(INTERRUPT_SETTLE, |bound| bound.min(INTERRUPT_SETTLE));
         guarded.send_keys(&pane, "Escape")?;
         // The turn has stopped once its running row is gone, or once its queue has emptied (a
         // harness that submits queued input itself starts the next turn at once).
-        let deadline = Instant::now() + INTERRUPT_SETTLE;
+        let deadline = Instant::now() + settle;
         let mut screen = self.turn_screen(&record)?;
         loop {
             let now = crate::turn_state::read_screen(&screen);
@@ -16434,11 +16417,21 @@ its drain would also type, so it was not queued",
             if Instant::now() >= deadline {
                 let detail = format!(
                     "Escape did not stop {agent_name:?}'s turn within {} s; nothing was submitted",
-                    INTERRUPT_SETTLE.as_secs()
+                    settle.as_secs()
                 );
                 if watched.is_some() {
                     return Ok(json!({
                         "interrupted": true,
+                        "submitted": false,
+                        "detail": format!("pressed Escape, but {detail}"),
+                    }));
+                }
+                // The bounded (urgent) path reports the press honestly
+                // instead of an error that reads as no key at all.
+                if bound.is_some() {
+                    return Ok(json!({
+                        "interrupted": false,
+                        "pressed": true,
                         "submitted": false,
                         "detail": format!("pressed Escape, but {detail}"),
                     }));
@@ -16452,7 +16445,7 @@ its drain would also type, so it was not queued",
         let mut submitted = false;
         if draft.is_some() {
             guarded.send_keys(&pane, "Enter")?;
-            let deadline = Instant::now() + INTERRUPT_SETTLE;
+            let deadline = Instant::now() + settle;
             loop {
                 screen = self.turn_screen(&record)?;
                 if crate::turn_state::composer_draft(&screen).is_none()
@@ -16481,7 +16474,7 @@ its drain would also type, so it was not queued",
             ),
             (Some(_), false) => format!(
                 "interrupted the turn{turn}; Enter did not submit the input box within {} s, so the draft is still there",
-                INTERRUPT_SETTLE.as_secs()
+                settle.as_secs()
             ),
             (None, true) => format!("interrupted the turn{turn}; the harness submitted its queued input itself"),
             (None, false) => format!("interrupted the turn{turn}; nothing was left to submit"),
@@ -16495,6 +16488,15 @@ its drain would also type, so it was not queued",
             "running_after": after.running,
             "detail": detail,
         }))
+    }
+
+    /// Whether `queue` holds a prompt other than `except` whose paste the pane
+    /// has not drawn: the drain's own stalled-paste check, reused so the two
+    /// cannot drift (#2683 delta review 3). Keys pressed now would land
+    /// behind that paste.
+    fn queue_has_stalled_paste(queue: &Path, except: &str) -> bool {
+        let directories = agent_queue::queue::QueueDirectories::new(queue);
+        agent::input_stalled_by(&directories, except).is_some()
     }
 
     /// Deliver a prompt now (`agentctl send --urgent`, #570 agent-progress-monitoring): send it
@@ -16594,6 +16596,94 @@ its drain would also type, so it was not queued",
         Ok(value)
     }
 
+    /// The one judge of an urgent prompt's queue state, used at every exit of
+    /// the urgent path (#2683 delta review 3, owner rule 396): `None` only
+    /// when the prompt is still in the inbox, so the caller may call it
+    /// pending. Anything that left the inbox is judged as the send outcome
+    /// judge (`agent::send_outcome`) judges it: delivered, quarantined as
+    /// possibly submitted (never "safe to send again"), set aside, or a
+    /// delivery error when it disappeared — so a prompt a watcher delivered
+    /// in a gap is never typed twice.
+    fn judge_urgent_exit(
+        &self,
+        queue: &Path,
+        identifier: &str,
+        interrupted: bool,
+        detail: &str,
+    ) -> Option<Result<Value>> {
+        let state = agent::message_state(queue, identifier).ok().flatten();
+        match state {
+            Some(agent::QueueMessageState::Pending) => None,
+            Some(agent::QueueMessageState::Processed) => Some(Ok(json!({
+                "outcome": "delivered",
+                "message_id": identifier,
+                "delivered": [identifier],
+                "quarantined": [],
+                "pending": [],
+                "cancelled": [],
+                "blocked": null,
+                "urgent": {
+                    "interrupted": interrupted,
+                    "detail": format!("{detail}; the prompt was delivered"),
+                },
+            }))),
+            Some(agent::QueueMessageState::Failed) => Some(Err(
+                AgentError::PossiblySubmitted(agent::UndeliveredMessage {
+                    message: format!(
+                        "urgent interrupted={interrupted}: {detail}; the prompt is \
+                         quarantined in failed/ as possibly delivered — do NOT \
+                         resend it (a resend dedupes on its request id)"
+                    ),
+                    message_id: identifier.to_owned(),
+                    artifact: queue.join("failed").join(format!("{identifier}.json")),
+                }),
+            )),
+            Some(agent::QueueMessageState::Inflight) => Some(Err(
+                AgentError::PossiblySubmitted(agent::UndeliveredMessage {
+                    message: format!(
+                        "urgent interrupted={interrupted}: {detail}; the prompt is \
+                         still crossing the injection barrier in inflight/ and may \
+                         have been delivered — do NOT resend it (a resend dedupes \
+                         on its request id)"
+                    ),
+                    message_id: identifier.to_owned(),
+                    artifact: queue.join("inflight").join(format!("{identifier}.json")),
+                }),
+            )),
+            Some(agent::QueueMessageState::Cancelled) => {
+                let reason = agent::read_private_json(
+                    &queue
+                        .join(agent_queue::queue::CANCELLED)
+                        .join(format!("{identifier}.json")),
+                )
+                .ok()
+                .map(|document| {
+                    format!(
+                        "{}: {}",
+                        document
+                            .get("cancel_reason")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("cancelled"),
+                        document
+                            .get("cancel_detail")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                    )
+                })
+                .unwrap_or_else(|| "cancelled".to_owned());
+                Some(Err(AgentError::delivery(format!(
+                    "urgent interrupted={interrupted}: {detail}; message {identifier} \
+                     was set aside untyped ({reason}); it is retained under \
+                     {}/cancelled",
+                    queue.display()
+                ))))
+            }
+            None => Some(Err(AgentError::delivery(format!(
+                "message {identifier} disappeared without a durable terminal artifact"
+            )))),
+        }
+    }
+
     /// An urgent prompt its pane never took (#2683): interrupt the running turn,
     /// then type the prompt into the freed composer. Undelivered stays
     /// `Err(Pending)` (exit 75, as `--deadline` documents), its message naming
@@ -16619,9 +16709,15 @@ its drain would also type, so it was not queued",
             return Err(AgentError::Pending(pending.clone()));
         }
         let queue = self.queue(agent_name)?;
-        let queued = agent::message_state(&queue, &identifier).ok().flatten();
-        if queued != Some(agent::QueueMessageState::Pending) {
-            return Err(AgentError::Pending(pending.clone()));
+        // Anything that already left the inbox is judged by the one judge:
+        // only a prompt still in the inbox may proceed as pending.
+        if let Some(judged) = self.judge_urgent_exit(
+            &queue,
+            &identifier,
+            false,
+            "the urgent prompt left the inbox before the interrupt",
+        ) {
+            return judged;
         }
         let artifact = [
             queue.join("inbox"),
@@ -16647,7 +16743,20 @@ its drain would also type, so it was not queued",
         // classified reason (only a busy/not-ready pane qualifies), and the
         // screen (a blocking question is a person's, not Escape's).
         let reason = pending.message.as_str();
-        let document = agent::read_private_json(&artifact).unwrap_or_default();
+        // Fail closed: a queue document that cannot be read proves nothing
+        // about the paste, so no key is pressed on its behalf.
+        let document = match agent::read_private_json(&artifact) {
+            Ok(document) => document,
+            Err(error) => {
+                return Err(still_pending(
+                    false,
+                    format!(
+                        "the urgent prompt's queue document could not be read \
+                         ({error}); not interrupting on unproven state"
+                    ),
+                ));
+            }
+        };
         if document.contains_key("stranded_at") {
             return Err(still_pending(
                 false,
@@ -16697,6 +16806,19 @@ its drain would also type, so it was not queued",
                 ));
             }
         }
+        // The interrupt also needs a minimum typing budget after it: with
+        // only enough time to press Escape, the turn would die and nothing
+        // would be typed.
+        if remaining <= Duration::from_secs(2) {
+            return Err(still_pending(
+                false,
+                format!(
+                    "not enough time left in the send deadline to interrupt \
+                     and still type; nothing was pressed; the prompt was not \
+                     typed ({reason})"
+                ),
+            ));
+        }
         // A running turn must be visible before Escape is even considered;
         // the interrupt re-reads the screen under its own lock and refuses
         // again there if none is running then.
@@ -16738,6 +16860,13 @@ its drain would also type, so it was not queued",
             .unwrap_or("interrupted the turn")
             .to_owned();
         if !interrupted {
+            // The prompt may have left the inbox while the interrupt waited
+            // (a watcher delivered it in the gap): the one judge decides.
+            if let Some(judged) =
+                self.judge_urgent_exit(&queue, &identifier, false, &detail)
+            {
+                return judged;
+            }
             return Err(still_pending(
                 false,
                 format!("the prompt was not typed ({reason}); {detail}"),
@@ -16768,16 +16897,6 @@ its drain would also type, so it was not queued",
         // does (#2683 delta MUST A): whatever may have typed must never be
         // reported "safe to send again", or a resend types it twice.
         let state = agent::message_state(&queue, &identifier).ok().flatten();
-        let possibly = |detail: String| {
-            AgentError::PossiblySubmitted(agent::UndeliveredMessage {
-                message: format!(
-                    "urgent interrupted=true: {detail}; the prompt may have been \
-                     delivered — do NOT resend it (a resend dedupes on its request id)"
-                ),
-                message_id: identifier.clone(),
-                artifact: queue.join("failed").join(format!("{identifier}.json")),
-            })
-        };
         match retried {
             Ok(result) if result.outcome == agent::QueueOutcome::Delivered
                 || state == Some(agent::QueueMessageState::Processed) =>
@@ -16789,27 +16908,13 @@ its drain would also type, so it was not queued",
                 });
                 Ok(value)
             }
-            Ok(result) => match state {
-                Some(agent::QueueMessageState::Failed)
-                | Some(agent::QueueMessageState::Inflight) => Err(possibly(format!(
-                    "{detail}; the retry typed the prompt and its outcome is \
-                     quarantined: {}",
-                    result
-                        .blocked
-                        .as_deref()
-                        .unwrap_or("confirmation did not complete")
-                ))),
-                Some(agent::QueueMessageState::Cancelled) => Err(AgentError::Pending(
-                    agent::UndeliveredMessage {
-                        message: format!(
-                            "urgent interrupted=true: {detail}; the prompt was set \
-                             aside untyped while the retry ran"
-                        ),
-                        message_id: identifier.clone(),
-                        artifact: artifact.clone(),
-                    },
-                )),
-                _ => Err(still_pending(
+            Ok(result) => {
+                if let Some(judged) =
+                    self.judge_urgent_exit(&queue, &identifier, true, &detail)
+                {
+                    return judged;
+                }
+                Err(still_pending(
                     true,
                     format!(
                         "{detail}; the urgent prompt still was not delivered: {}",
@@ -16818,26 +16923,25 @@ its drain would also type, so it was not queued",
                             .as_deref()
                             .unwrap_or("the pane did not take it")
                     ),
-                )),
-            },
+                ))
+            }
             Err(AgentError::PossiblySubmitted(error)) => {
                 Err(AgentError::PossiblySubmitted(error))
             }
-            Err(AgentError::Pending(next)) => match state {
-                Some(agent::QueueMessageState::Failed)
-                | Some(agent::QueueMessageState::Inflight) => Err(possibly(format!(
-                    "{detail}; the retry typed the prompt and its outcome is \
-                     quarantined: {}",
-                    next.message
-                ))),
-                _ => Err(still_pending(
+            Err(AgentError::Pending(next)) => {
+                if let Some(judged) =
+                    self.judge_urgent_exit(&queue, &identifier, true, &detail)
+                {
+                    return judged;
+                }
+                Err(still_pending(
                     true,
                     format!(
                         "{detail}; the urgent prompt still was not delivered: {}",
                         next.message
                     ),
-                )),
-            },
+                ))
+            }
             Err(error) => Err(error),
         }
     }
@@ -17522,9 +17626,9 @@ its drain would also type, so it was not queued",
                 let mut result = result;
                 result.blocked = Some(match result.blocked {
                     Some(blocked) => {
-                        format!("{blocked}; yielding the agent lock to a priority waiter")
+                        format!("{blocked}; {}", agent::YIELDING_TO_A_PRIORITY_WAITER)
                     }
-                    None => "yielding the agent lock to a priority waiter".to_owned(),
+                    None => agent::YIELDING_TO_A_PRIORITY_WAITER.to_owned(),
                 });
                 result.outcome = agent::QueueOutcome::Pending;
                 return Ok(result);
@@ -17710,9 +17814,9 @@ its drain would also type, so it was not queued",
             if self.priority_waiter(agent_name) {
                 merged.blocked = Some(match merged.blocked {
                     Some(blocked) => {
-                        format!("{blocked}; yielding the agent lock to a priority waiter")
+                        format!("{blocked}; {}", agent::YIELDING_TO_A_PRIORITY_WAITER)
                     }
-                    None => "yielding the agent lock to a priority waiter".to_owned(),
+                    None => agent::YIELDING_TO_A_PRIORITY_WAITER.to_owned(),
                 });
                 merged.outcome = agent::QueueOutcome::Pending;
                 return Ok(merged);
@@ -21086,6 +21190,7 @@ pub(crate) mod tests {
                     literal_pastes: Mutex::new(Vec::new()),
                     muse_editor: Mutex::new(None),
                     on_paste: Mutex::new(None),
+                    on_read: Mutex::new(None),
                     herdr_names: Mutex::new(BTreeMap::new()),
                     expect_supported: AtomicBool::new(false),
                     scrollback: Mutex::new(BTreeMap::new()),
@@ -21676,6 +21781,9 @@ pub(crate) mod tests {
         /// its lock is released: what a test sees of the queue at the moment a paste lands.
         #[allow(clippy::type_complexity)]
         pub(crate) on_paste: Mutex<Option<Box<dyn Fn(&str) + Send>>>,
+        /// Called on every pane read, when set: a test moves queue files at
+        /// the exact read its scenario needs (#2683 delta review 3).
+        pub(crate) on_read: Mutex<Option<Box<dyn Fn() + Send>>>,
         /// Herdr agent names mapped to their panes.
         herdr_names: Mutex<BTreeMap<String, String>>,
         /// Whether the server advertises `input-expect`.
@@ -22184,6 +22292,9 @@ pub(crate) mod tests {
                 while !gate.released {
                     gate = released.wait(gate).unwrap();
                 }
+            }
+            if let Some(hook) = self.on_read.lock().unwrap().as_ref() {
+                hook();
             }
             self.read_sources.lock().unwrap().push(source.to_owned());
             self.read_instants.lock().unwrap().push(Instant::now());

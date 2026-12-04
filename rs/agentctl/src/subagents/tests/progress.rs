@@ -552,10 +552,12 @@ fn an_urgent_send_with_no_time_left_presses_no_escape() {
         .unwrap_err();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
     assert_eq!(error.exit_code(), 75);
-    assert!(
-        error.to_string().contains("no time left")
-            || error.to_string().contains("nothing was queued"),
-        "{error}"
+    assert!(error.to_string().contains("no time left"), "{error}");
+    let queue = manager.queue("worker").unwrap();
+    assert_eq!(
+        agent::message_state(&queue, "urgent-notime").unwrap(),
+        Some(agent::QueueMessageState::Pending),
+        "the prompt must have queued and stayed pending"
     );
     assert!(
         !fixture
@@ -566,6 +568,121 @@ fn an_urgent_send_with_no_time_left_presses_no_escape() {
             .iter()
             .any(|(_, key)| key == "Escape"),
         "Escape was pressed with no time to type"
+    );
+}
+
+/// Move `id`'s inbox file to `dest` on the first pane read after its failed
+/// delivery attempt wrote `delivery_error`: a watcher drain landing in the
+/// gap between the urgent send's first probe and its interrupt (#2683 d3).
+fn move_on_delivery_error(fixture: &Fixture, queue: &Path, dest: &str, id: &str) {
+    let inbox = queue.join("inbox").join(format!("{id}.json"));
+    let target = queue.join(dest).join(format!("{id}.json"));
+    let done = Arc::new(AtomicBool::new(false));
+    let moved = done.clone();
+    *fixture.client.on_read.lock().unwrap() = Some(Box::new(move || {
+        if moved.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(text) = fs::read_to_string(&inbox) else {
+            return;
+        };
+        if text.contains("delivery_error") {
+            let _ = fs::create_dir_all(target.parent().expect("target parent"));
+            if fs::rename(&inbox, &target).is_ok() {
+                moved.store(true, Ordering::SeqCst);
+            }
+        }
+    }));
+}
+
+#[test]
+fn an_urgent_prompt_a_watcher_delivered_in_the_gap_is_delivered_not_pending() {
+    // #2683 delta review 3 MUST: the watcher delivers the urgent prompt after
+    // the first probe left it pending, before the interrupt. The exit judges
+    // the state: Ok delivered, no Escape, never "safe to send again".
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-gap-processed-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    let queue = manager.queue("worker").unwrap();
+    move_on_delivery_error(&fixture, &queue, "processed", "urgent-gap");
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let result = manager
+        .send_urgent(
+            "worker",
+            "urgent: delivered by the watcher",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(30)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-gap"),
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(result["outcome"], "delivered", "{result}");
+    assert_eq!(result["delivered"], json!(["urgent-gap"]), "{result}");
+    assert_eq!(result["urgent"]["interrupted"], false, "{result}");
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape was pressed for a delivered prompt"
+    );
+}
+
+#[test]
+fn an_urgent_prompt_a_watcher_quarantined_in_the_gap_is_possibly_submitted() {
+    // #2683 delta review 3 MUST, the failed/ twin: quarantined in the gap is
+    // PossiblySubmitted, never exit-75 "safe to send again".
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-gap-failed-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    let queue = manager.queue("worker").unwrap();
+    move_on_delivery_error(&fixture, &queue, "failed", "urgent-gap-f");
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: quarantined by the watcher",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(30)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-gap-f"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentError::PossiblySubmitted(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("do NOT resend"), "{error}");
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape was pressed for a quarantined prompt"
     );
 }
 
