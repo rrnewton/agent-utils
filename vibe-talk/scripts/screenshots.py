@@ -2748,7 +2748,10 @@ def _act_summaries_banner_up(driver: Driver, state: str) -> None:
     _model_fail(True)
     _act_open_channel(driver)
     # Only now — the previous page is gone, so its sync timer cannot re-land the dismissal
-    # behind this clear — forget it on the server, and load once more from the cleared state.
+    # behind this clear — forget it on the server AND in this browser's replica (a load does
+    # not clear a synced key, and the sync's first read would seed the server back from a
+    # replica still holding it), then load once more from the cleared state on both sides.
+    driver.js("localStorage.removeItem('vibe-talk.voice.summarizer-banner-dismissed')")
     _clear_banner_dismissal(driver, state)
     _act_open_channel(driver)
     # Summaries on ON THE SERVER, written only now that the fresh page has settled: the
