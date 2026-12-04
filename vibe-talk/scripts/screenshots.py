@@ -3555,6 +3555,40 @@ REPLY_SURFACE_THREAD = "spaces/A/threads/nightly-check"
 REPLY_SURFACE_ROOT = "8800000000000000202"
 _reply_surface_channel: dict[str, object] = {}
 _reply_surface_jump: dict[str, bool] = {"on": False}
+# `#2655`, liaison 1665: state 82 presses the jump chip once, when the page's own condition for a landing jump
+# holds. The only retry is a press Playwright could not deliver, at most this many times, each one logged.
+_REPLY_SURFACE_JUMP_DELIVERY_RETRIES = 3
+_REPLY_SURFACE_ROOT_ROW = f"#discord-log > li[data-id=\"{REPLY_SURFACE_ROOT}\"]"
+# The press, in one evaluate: 'not-ready' (no click) unless the root carries the mark and the chip is up; otherwise
+# the click, then what it did, read synchronously: the root selected, the chip hidden, the selected row, and the
+# row selected before the press.
+_REPLY_SURFACE_JUMP_PRESS_JS = (
+    f"() => {{ const r = document.querySelector('{_REPLY_SURFACE_ROOT_ROW}'); "
+    "const c = document.getElementById('jump-unread'); "
+    "const pick = () => { const sel = document.querySelector('#discord-log > li[data-selected=\"true\"]'); "
+    "return sel ? sel.getAttribute('data-id') : null; }; const before = pick(); "
+    "if (!r || !r.hasAttribute('data-unread-replies') || !c || c.hidden) return { outcome: 'not-ready', before }; "
+    "c.click(); "
+    "return { outcome: 'pressed', before, selected: r.getAttribute('data-selected') === 'true', "
+    "chipHidden: !c.isConnected || c.hidden, selectedId: pick() }; }"
+)
+# What a failed press leaves, for the red: the root's attributes, the chip, the selection and the last reads.
+_REPLY_SURFACE_JUMP_STATE_JS = (
+    f"() => {{ const r = document.querySelector('{_REPLY_SURFACE_ROOT_ROW}'); "
+    "const c = document.getElementById('jump-unread'); const reads = window.__channelReadsOpen; "
+    "const sel = document.querySelector('#discord-log > li[data-selected=\"true\"]'); "
+    "return JSON.stringify({ root: r ? Object.fromEntries([...r.attributes].map((a) => [a.name, a.value])) : null, "
+    "chip: c ? { hidden: c.hidden, label: c.getAttribute('aria-label') } : null, "
+    "selected: sel ? sel.getAttribute('data-id') : null, "
+    "reads: reads ? { open: reads.open, last: reads.log.slice(-6) } : null }); }"
+)
+# The page's condition for the press to land on the root: the root marked unread for navigation
+# (`data-unread-replies`, which `rowIsRead` reads), and the chip up.
+_REPLY_SURFACE_JUMP_READY_JS = (
+    f"() => {{ const r = document.querySelector('{_REPLY_SURFACE_ROOT_ROW}'); "
+    "const c = document.getElementById('jump-unread'); "
+    "return !!r && r.hasAttribute('data-unread-replies') && !!c && !c.hidden; }"
+)
 
 
 def _reply_surface_messages(channel_id: str) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -3687,6 +3721,14 @@ def _act_reply_surface(driver: Driver) -> None:
     driver.settle(300)
 
 
+def _reply_surface_jump_state(page: "Page") -> str:
+    """The page's state for a failed state-82 press (`#2655`): best effort, a page that is gone says so."""
+    try:
+        return "page state: " + str(page.evaluate(_REPLY_SURFACE_JUMP_STATE_JS))
+    except Exception as error:  # noqa: BLE001 - the red's own message must survive a dead page
+        return f"page state unavailable ({str(error).splitlines()[0]})"
+
+
 def _act_reply_surface_jump(driver: Driver) -> None:
     """`#1906`: scrolled to the foot of Main, the jump-to-unread chip lands on the
     owner's root whose thread holds the new replies."""
@@ -3713,15 +3755,95 @@ def _act_reply_surface_jump(driver: Driver) -> None:
             "() => { const c = document.getElementById('jump-unread'); return c && !c.hidden; }",
             timeout=15_000,
         )
-        page.evaluate("() => document.getElementById('jump-unread').click()")
-        driver.settle(600)
-        page.wait_for_function(
-            f"() => {{ const r = document.querySelector('#discord-log > li[data-id=\"{REPLY_SURFACE_ROOT}\"]'); "
-            "if (!r) return false; const box = r.getBoundingClientRect(); "
-            "const a = document.getElementById('scroll-area').getBoundingClientRect(); "
-            "return r.getAttribute('data-selected') === 'true' && box.bottom > a.top && box.top < a.bottom; }",
-            timeout=15_000,
+        # `#2655`/`#2535`, liaison 1665: the owner presses the chip once, so the walk does too. The press re-measures
+        # where the newest unread is (`jumpToUnread`); the owner's root counts as unread only once the page has
+        # drawn `data-unread-replies` on it (read by `rowIsRead`), while the chip's answer is held between render
+        # passes, keyed on the rows' read state, so a chip that disagrees with a fresh measure needs a missed render
+        # pass or a layout change. So: press once, when the page's own condition for a landing jump holds (the root
+        # marked, the chip up, the channel reads landed), and name what the press did if the root is not selected.
+        # The only retry: Playwright reports the press itself was not delivered. Every wait is a condition under the
+        # walk's patience; no sleep after the press.
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        waits = _browser_waits()
+
+        def ready() -> None:
+            waits.wait_channel_reads_settled(page, "82-agent-replies-jump: the channel's reads to land before the press")
+            page.wait_for_function(_REPLY_SURFACE_JUMP_READY_JS, timeout=15_000)
+
+        # The ready check, the press and what it did are ONE evaluate (review of #2655), so a busy host cannot move
+        # the page between them: 'not-ready' means no click was made, and the outcome is read synchronously after
+        # the click (`jumpToUnread` selects or re-renders the chip within it).
+        delivery_retries = not_ready = 0
+        result: object = None
+        while True:
+            ready()
+            try:
+                result = page.evaluate(_REPLY_SURFACE_JUMP_PRESS_JS)
+            except PlaywrightError as error:  # the press never reached the page
+                first = str(error).splitlines()[0]
+                gone = "closed" in first or "destroyed" in first
+                if gone or delivery_retries >= _REPLY_SURFACE_JUMP_DELIVERY_RETRIES:
+                    print(f"    82-agent-replies-jump: presses 0 delivered, delivery retries {delivery_retries}", flush=True)
+                    raise AssertionError(
+                        f"82-agent-replies-jump: the press could not be delivered after {delivery_retries} retries"
+                        f"{' (the page went away)' if gone else ''}: {first}"
+                    ) from None
+                delivery_retries += 1
+                print(
+                    f"    82-agent-replies-jump: press delivery failed ({first}); "
+                    f"retry {delivery_retries} of {_REPLY_SURFACE_JUMP_DELIVERY_RETRIES}",
+                    flush=True,
+                )
+                continue
+            if isinstance(result, dict) and result.get("outcome") == "not-ready":
+                not_ready += 1
+                if not_ready > _REPLY_SURFACE_JUMP_DELIVERY_RETRIES:
+                    print(f"    82-agent-replies-jump: presses 0 delivered, not ready at the press {not_ready} times", flush=True)
+                    raise AssertionError(
+                        f"82-agent-replies-jump: the page stopped being ready at the press {not_ready} times; "
+                        f"{_reply_surface_jump_state(page)}"
+                    )
+                continue
+            break
+        print(
+            f"    82-agent-replies-jump: presses 1, delivery retries {delivery_retries}, not ready at the press {not_ready}",
+            flush=True,
         )
+        press = result if isinstance(result, dict) else {}
+        before = press.get("before")
+        already = f" ({before} was already selected before the press)" if before else ""
+        if before == REPLY_SURFACE_ROOT:
+            raise AssertionError(
+                "82-agent-replies-jump: the root was already selected before the press, so the press proves nothing "
+                f"(press 1 of 1); {_reply_surface_jump_state(page)}"
+            )
+        if press.get("selected") is not True:
+            selected_id = press.get("selectedId")
+            if selected_id and selected_id != before:
+                what = f"the selection went to {selected_id}"
+            elif press.get("chipHidden") is True and not selected_id:
+                what = "the chip hid with nothing selected"
+            else:
+                what = "no change at all, the chip still up and nothing new selected"
+            raise AssertionError(
+                f"82-agent-replies-jump: jump press ignored while ready (press 1 of 1): {what}{already}; "
+                f"{_reply_surface_jump_state(page)}"
+            )
+        try:
+            page.wait_for_function(
+                f"() => {{ const r = document.querySelector('{_REPLY_SURFACE_ROOT_ROW}'); "
+                "if (!r) return false; const box = r.getBoundingClientRect(); "
+                "const a = document.getElementById('scroll-area').getBoundingClientRect(); "
+                "return r.getAttribute('data-selected') === 'true' && box.bottom > a.top && box.top < a.bottom; }",
+                timeout=15_000,
+            )
+        except PlaywrightTimeoutError:
+            raise AssertionError(
+                "82-agent-replies-jump: the jump press changed the page but did not land the root in view "
+                f"(press 1 of 1); {_reply_surface_jump_state(page)}"
+            ) from None
         driver.settle(300)
     finally:
         _reply_surface_jump["on"] = False
