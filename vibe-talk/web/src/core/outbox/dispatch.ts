@@ -687,6 +687,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   /** Start every queued message that has nothing to wait for any more, in the order written. */
   function pumpOutgoing(): void {
     handOffQueued();
+    // Whether what waits is a backlog (two or more placed, keyed sends), which the
+    // hand-over takes, or a lone send, which starts below as it always has.
+    const batchBacklog = [...outbox.values()].filter((entry) =>
+      entry.state === "sending" && entry.phase === "queued" && !needsPlacing(entry) &&
+      IDEMPOTENCY_KEY.test(entry.id) && entry.remaining).length >= 2;
     // Starting one can finish it at once — signed out, offline — and that asks for a pump of its own, which
     // makes this one go round again (`outgoingPump`).
     outgoingPump.pump(() => {
@@ -695,7 +700,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
             entry.phase !== "queued" || outgoingJobs.has(entry.id) || outgoingBlocker(entry)) continue;
         // The server takes the whole backlog at once where it has the batch route
         // (`#2644`): a placed, keyed entry waits for the hand-over, not for its own POST.
-        if (deps.batch && !batchUnsupported && !needsPlacing(entry) && IDEMPOTENCY_KEY.test(entry.id)) continue;
+        // A lone fresh send is no backlog and starts here, as it always has.
+        if (deps.batch && !batchUnsupported && !needsPlacing(entry) && IDEMPOTENCY_KEY.test(entry.id) &&
+            (batchBacklog || !entry.fresh)) continue;
         startOutgoing(entry);
       }
     });
