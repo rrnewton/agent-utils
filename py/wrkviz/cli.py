@@ -9,7 +9,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 from importlib.resources import files
 from pathlib import Path
 
@@ -98,6 +98,7 @@ from wrkviz.snapshot_store import (
 )
 from wrkviz.summarize import SummaryError
 from wrkviz.token_usage import TokenUsage, resolve_service_tier
+from wrkviz.usage_query import archive_usage, format_usage, parse_by
 from wrkviz.transcript_export import TranscriptExportReport
 from wrkviz.window import DateWindow, parse_date_window
 
@@ -1250,6 +1251,26 @@ def _parser() -> argparse.ArgumentParser:
         help="rollup kind to count; repeat as needed",
     )
     query_stats.set_defaults(handler="query_stats")
+    query_usage = query_sub.add_parser(
+        "usage",
+        help="sum per-turn model token counters; counts and coverage only",
+        description=(
+            "sum stored per-turn token counters by team, model and day; prints only "
+            "counts and coverage (sessions read, turns without usage fields, named "
+            "gaps) and never transcript content; read-only and zero-model"
+        ),
+    )
+    query_usage.add_argument(
+        "--team", action="append", default=[], help="team slug; repeat as needed"
+    )
+    query_usage.add_argument(
+        "--by",
+        default="team,model",
+        help="comma-joined grouping fields from team,model,day (default: %(default)s)",
+    )
+    query_usage.add_argument("--since", help="first day to include, YYYY-MM-DD (inclusive)")
+    query_usage.add_argument("--until", help="first day to exclude, YYYY-MM-DD (exclusive)")
+    query_usage.set_defaults(handler="query_usage")
 
     responsiveness = sub.add_parser(
         "responsiveness",
@@ -2230,6 +2251,34 @@ def _run_query(ns: argparse.Namespace, handler: str) -> int:
             end="",
         )
         return 0
+    elif handler == "query_usage":
+        def _day(value: object, flag: str) -> date | None:
+            if value is None:
+                return None
+            text = str(value)
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text) is None:
+                raise ValueError(f"{flag} must be a YYYY-MM-DD date")
+            try:
+                return date.fromisoformat(text)
+            except ValueError:
+                raise ValueError(f"{flag} must be a YYYY-MM-DD date") from None
+
+        raw_teams: object = ns.team
+        teams = (
+            tuple(raw_teams)
+            if isinstance(raw_teams, list)
+            and all(isinstance(item, str) for item in raw_teams)
+            else ()
+        )
+        report = archive_usage(
+            output,
+            teams=teams,
+            by=parse_by(str(ns.by)),
+            since=_day(ns.since, "--since"),
+            until=_day(ns.until, "--until"),
+        )
+        print(format_usage(report, str(ns.format)), end="")
+        return 0
     else:
         raise ValueError(f"unsupported query handler {handler!r}")
     print(format_query(command, items, str(ns.format)), end="")
@@ -2521,6 +2570,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "query_prompts",
         "query_messages",
         "query_stats",
+        "query_usage",
     }:
         try:
             return _run_query(ns, str(handler))

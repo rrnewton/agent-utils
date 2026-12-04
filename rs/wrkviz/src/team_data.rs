@@ -147,6 +147,42 @@ pub struct Event {
     pub classification_version: Option<String>,
 }
 
+/// One turn's token counters, normalized as in `py/wrkviz/model.py` `TurnUsage`:
+/// `input_tokens` is uncached input only, reasoning stays inside `output_tokens`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnUsage {
+    /// Uncached input tokens.
+    pub input_tokens: i64,
+    /// Output tokens (reasoning included).
+    pub output_tokens: i64,
+    /// Cache-read tokens.
+    pub cache_read_tokens: i64,
+    /// Cache-creation tokens.
+    pub cache_creation_tokens: i64,
+}
+
+impl TurnUsage {
+    /// All tokens processed: the four stored fields summed.
+    pub fn total_tokens(&self) -> i64 {
+        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_creation_tokens
+    }
+
+    /// Input plus output, excluding cache traffic.
+    pub fn uncached_tokens(&self) -> i64 {
+        self.input_tokens + self.output_tokens
+    }
+
+    /// Add two usages.
+    pub fn add(&self, other: &TurnUsage) -> TurnUsage {
+        TurnUsage {
+            input_tokens: self.input_tokens + other.input_tokens,
+            output_tokens: self.output_tokens + other.output_tokens,
+            cache_read_tokens: self.cache_read_tokens + other.cache_read_tokens,
+            cache_creation_tokens: self.cache_creation_tokens + other.cache_creation_tokens,
+        }
+    }
+}
+
 /// One turn record.
 #[derive(Clone, Debug, Default)]
 pub struct Turn {
@@ -166,6 +202,10 @@ pub struct Turn {
     pub error: Option<String>,
     /// Last agent message.
     pub last_agent_message: Option<String>,
+    /// Model id, when the source carried one.
+    pub model: Option<String>,
+    /// Token counters, when the source carried them (`None` is the named gap).
+    pub usage: Option<TurnUsage>,
 }
 
 /// A tool payload reference.
@@ -333,6 +373,8 @@ pub struct TeamData {
     pub window_start_ms: Option<i64>,
     /// Window end ms.
     pub window_end_ms: Option<i64>,
+    /// Whether the ingest that wrote this team ran turn-usage extraction (#2684).
+    pub usage_counters_recorded: bool,
 }
 
 fn opt_str(value: &Option<String>) -> Value {
@@ -399,7 +441,45 @@ pub fn turn_to_json(turn: &Turn) -> Value {
         "last_agent_message".into(),
         opt_str(&turn.last_agent_message),
     );
+    // Emitted only when the source carried them, mirroring the Python edition: an
+    // archive written before turn usage existed stays byte-identical until re-ingest.
+    if let Some(model) = &turn.model {
+        out.insert("model".into(), Value::String(model.clone()));
+    }
+    if let Some(usage) = &turn.usage {
+        let mut counters = serde_json::Map::new();
+        counters.insert("input_tokens".into(), usage.input_tokens.into());
+        counters.insert("output_tokens".into(), usage.output_tokens.into());
+        counters.insert("cache_read_tokens".into(), usage.cache_read_tokens.into());
+        counters.insert(
+            "cache_creation_tokens".into(),
+            usage.cache_creation_tokens.into(),
+        );
+        out.insert("usage".into(), Value::Object(counters));
+    }
     Value::Object(out)
+}
+
+fn turn_usage(value: Option<&Value>) -> Result<Option<TurnUsage>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let item = as_object(value, "turn.usage")?;
+    Ok(Some(TurnUsage {
+        input_tokens: int_of(item.get("input_tokens"), "turn.usage.input_tokens")?,
+        output_tokens: int_of(item.get("output_tokens"), "turn.usage.output_tokens")?,
+        cache_read_tokens: int_of(
+            item.get("cache_read_tokens"),
+            "turn.usage.cache_read_tokens",
+        )?,
+        cache_creation_tokens: int_of(
+            item.get("cache_creation_tokens"),
+            "turn.usage.cache_creation_tokens",
+        )?,
+    }))
 }
 
 /// An event as JSON.
@@ -576,6 +656,9 @@ pub fn team_to_json(team: &TeamData) -> Value {
             Value::Array(team.task_notes.iter().map(task_note_to_json).collect()),
         );
     }
+    if team.usage_counters_recorded {
+        out.insert("usage_counters_recorded".into(), Value::Bool(true));
+    }
     Value::Object(out)
 }
 
@@ -636,6 +719,8 @@ pub fn team_from_json(value: &Value) -> Result<TeamData, String> {
                 item.get("last_agent_message"),
                 "turn.last_agent_message",
             )?,
+            model: opt_string(item.get("model"), "turn.model")?,
+            usage: turn_usage(item.get("usage"))?,
         });
     }
     let mut tool_calls = Vec::new();
@@ -745,6 +830,10 @@ pub fn team_from_json(value: &Value) -> Result<TeamData, String> {
         task_notes,
         window_start_ms: opt_int(root.get("window_start_ms"), "team.window_start_ms")?,
         window_end_ms: opt_int(root.get("window_end_ms"), "team.window_end_ms")?,
+        usage_counters_recorded: matches!(
+            root.get("usage_counters_recorded"),
+            Some(Value::Bool(true))
+        ),
     })
 }
 

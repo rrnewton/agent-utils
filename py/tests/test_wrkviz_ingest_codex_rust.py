@@ -93,10 +93,111 @@ def _root_records() -> list[dict[str, object]]:
             "content": [
                 {"type": "input_text", "text": "Message Type: MESSAGE\nPayload:\n"},
                 {"type": "encrypted_content", "encrypted_content": "gAAAA-mid"}]}),
+        _record(1016, "turn_context", {
+            "turn_id": "root-turn", "model": "fixture-codex-a"}),
+        _record(1017, "event_msg", {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": 100, "cached_input_tokens": 40,
+                    "cache_write_input_tokens": 10, "output_tokens": 25,
+                    "reasoning_output_tokens": 5, "total_tokens": 125},
+                "total_token_usage": {
+                    "input_tokens": 100, "cached_input_tokens": 40,
+                    "cache_write_input_tokens": 10, "output_tokens": 25,
+                    "reasoning_output_tokens": 5, "total_tokens": 125}}}),
+        # Rate-limit-only repeat: same cumulative total, must not double-count.
+        _record(1018, "event_msg", {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": 100, "cached_input_tokens": 40,
+                    "cache_write_input_tokens": 10, "output_tokens": 25,
+                    "reasoning_output_tokens": 5, "total_tokens": 125},
+                "total_token_usage": {
+                    "input_tokens": 100, "cached_input_tokens": 40,
+                    "cache_write_input_tokens": 10, "output_tokens": 25,
+                    "reasoning_output_tokens": 5, "total_tokens": 125}}}),
+        _record(1019, "event_msg", {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": 50, "cached_input_tokens": 10,
+                    "cache_write_input_tokens": 0, "output_tokens": 5,
+                    "reasoning_output_tokens": 1, "total_tokens": 55},
+                "total_token_usage": {
+                    "input_tokens": 150, "cached_input_tokens": 50,
+                    "cache_write_input_tokens": 10, "output_tokens": 30,
+                    "reasoning_output_tokens": 6, "total_tokens": 180}}}),
         _record(1050, "event_msg", {
             "type": "task_complete", "turn_id": "root-turn",
             "started_at": 1010, "completed_at": 1050,
             "time_to_first_token_ms": 12, "last_agent_message": "Root done"}),
+        # Second turn: cumulative totals 1200, 1750, 1750 (repeat, skipped),
+        # restart 125, replay 1200 (counted again). Ingest refuses a second
+        # rollout for the root, so restarts are exercised in-file in both
+        # editions. The empty model must read as absent, never "".
+        _record(1060, "event_msg", {
+            "type": "task_started", "turn_id": "root-turn-2", "started_at": 1060}),
+        _record(1061, "turn_context", {"turn_id": "root-turn-2", "model": ""}),
+        _record(1062, "event_msg", {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": 1000, "cached_input_tokens": 300,
+                    "cache_write_input_tokens": 100, "output_tokens": 200,
+                    "reasoning_output_tokens": 0, "total_tokens": 1200},
+                "total_token_usage": {
+                    "input_tokens": 1000, "cached_input_tokens": 300,
+                    "cache_write_input_tokens": 100, "output_tokens": 200,
+                    "reasoning_output_tokens": 0, "total_tokens": 1200}}}),
+        _record(1063, "event_msg", {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": 500, "cached_input_tokens": 100,
+                    "cache_write_input_tokens": 0, "output_tokens": 50,
+                    "reasoning_output_tokens": 0, "total_tokens": 550},
+                "total_token_usage": {
+                    "input_tokens": 1500, "cached_input_tokens": 400,
+                    "cache_write_input_tokens": 100, "output_tokens": 250,
+                    "reasoning_output_tokens": 0, "total_tokens": 1750}}}),
+        _record(1064, "event_msg", {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": 500, "cached_input_tokens": 100,
+                    "cache_write_input_tokens": 0, "output_tokens": 50,
+                    "reasoning_output_tokens": 0, "total_tokens": 550},
+                "total_token_usage": {
+                    "input_tokens": 1500, "cached_input_tokens": 400,
+                    "cache_write_input_tokens": 100, "output_tokens": 250,
+                    "reasoning_output_tokens": 0, "total_tokens": 1750}}}),
+        _record(1065, "event_msg", {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": 100, "cached_input_tokens": 40,
+                    "cache_write_input_tokens": 10, "output_tokens": 25,
+                    "reasoning_output_tokens": 0, "total_tokens": 125},
+                "total_token_usage": {
+                    "input_tokens": 100, "cached_input_tokens": 40,
+                    "cache_write_input_tokens": 10, "output_tokens": 25,
+                    "reasoning_output_tokens": 0, "total_tokens": 125}}}),
+        _record(1066, "event_msg", {
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": 1000, "cached_input_tokens": 300,
+                    "cache_write_input_tokens": 100, "output_tokens": 200,
+                    "reasoning_output_tokens": 0, "total_tokens": 1200},
+                "total_token_usage": {
+                    "input_tokens": 1000, "cached_input_tokens": 300,
+                    "cache_write_input_tokens": 100, "output_tokens": 200,
+                    "reasoning_output_tokens": 0, "total_tokens": 1200}}}),
+        _record(1070, "event_msg", {
+            "type": "task_complete", "turn_id": "root-turn-2",
+            "started_at": 1060, "completed_at": 1070}),
     ]
 
 
@@ -151,6 +252,20 @@ def _sessions(root: Path, *, continuation: bool = False) -> Path:
                 "started_at": 2010}),
             _record(2011, "event_msg", {
                 "type": "user_message", "message": "Continue please"}),
+            # Continued thread: cumulative totals restart from small numbers.
+            _record(2012, "turn_context", {
+                "turn_id": "next-turn", "model": "fixture-codex-b"}),
+            _record(2013, "event_msg", {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {
+                        "input_tokens": 80, "cached_input_tokens": 20,
+                        "cache_write_input_tokens": 0, "output_tokens": 10,
+                        "reasoning_output_tokens": 2, "total_tokens": 90},
+                    "total_token_usage": {
+                        "input_tokens": 80, "cached_input_tokens": 20,
+                        "cache_write_input_tokens": 0, "output_tokens": 10,
+                        "reasoning_output_tokens": 2, "total_tokens": 90}}}),
             _record(2050, "event_msg", {
                 "type": "task_complete", "turn_id": "next-turn",
                 "started_at": 2010, "completed_at": 2050}),

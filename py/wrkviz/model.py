@@ -78,6 +78,75 @@ class Agent:
 
 
 @dataclass(frozen=True)
+class TurnUsage:
+    """One turn's token counters, normalized so the four fields compare across providers.
+
+    ``input_tokens`` is the uncached input only: providers whose native input counter
+    includes cache reads (and, for Codex, cache writes) have those parts subtracted at
+    ingest, so ``input_tokens + cache_read_tokens + cache_creation_tokens`` is the total
+    input processed and no token is counted twice. Reasoning tokens stay inside
+    ``output_tokens`` (every source reports them as a subset of output); they are not a
+    fifth field. A turn whose source carried no counters has ``usage is None`` on the
+    turn -- a named gap in reports, never a zero-filled object.
+
+    A turn's counters are the sum of all its model calls, attributed to the last model
+    seen in the turn: a mid-turn model change (a fallback, a sidechain on another
+    model) is not split out. That keeps one usage object per turn; per-model splits
+    inside a turn would need a segment list the stored shape deliberately avoids.
+    """
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_creation_tokens: int
+
+    def __post_init__(self) -> None:
+        if min(
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_read_tokens,
+            self.cache_creation_tokens,
+        ) < 0:
+            raise ValueError("token counts must be non-negative")
+
+    @property
+    def total_tokens(self) -> int:
+        """All tokens processed: the four stored fields summed."""
+
+        return (
+            self.input_tokens
+            + self.output_tokens
+            + self.cache_read_tokens
+            + self.cache_creation_tokens
+        )
+
+    @property
+    def uncached_tokens(self) -> int:
+        """Input plus output, excluding cache traffic."""
+
+        return self.input_tokens + self.output_tokens
+
+    def __add__(self, other: TurnUsage) -> TurnUsage:
+        return TurnUsage(
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
+            cache_creation_tokens=self.cache_creation_tokens
+            + other.cache_creation_tokens,
+        )
+
+    def to_json_obj(self) -> JsonObject:
+        """Return the counters as a JSON-serializable object."""
+
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_creation_tokens": self.cache_creation_tokens,
+        }
+
+
+@dataclass(frozen=True)
 class Turn:
     """A model turn, including its authoritative lifecycle boundary."""
 
@@ -89,11 +158,13 @@ class Turn:
     first_token_ms: int | None
     error: str | None
     last_agent_message: str | None
+    model: str | None = None
+    usage: TurnUsage | None = None
 
     def to_json_obj(self) -> JsonObject:
         """Return the turn as a JSON-serializable object."""
 
-        return {
+        result: JsonObject = {
             "turn_id": self.turn_id,
             "thread_id": self.thread_id,
             "started_at_ms": self.started_at_ms,
@@ -103,6 +174,15 @@ class Turn:
             "error": self.error,
             "last_agent_message": self.last_agent_message,
         }
+        # Emitted only when the source carried them, for the same reason
+        # `ToolCall.input_payload` is: an archive written before turn usage existed stays
+        # byte-identical until its next ingest, and a missing key reads back as the gap
+        # (no model, no counters) rather than as zeros.
+        if self.model is not None:
+            result["model"] = self.model
+        if self.usage is not None:
+            result["usage"] = self.usage.to_json_obj()
+        return result
 
 
 @dataclass(frozen=True)
@@ -383,6 +463,11 @@ class TeamData:
     task_notes: tuple[TaskNote, ...] = ()
     window_start_ms: int | None = None
     window_end_ms: int | None = None
+    #: True when the ingest that wrote this team ran turn-usage extraction (the
+    #: Codex/Claude/Muse readers since #2684). Archives written before that have no
+    #: stamp, so their counter-less turns are the `pre-usage-archive` gap, while a
+    #: stamped team whose source carried no counters is a source gap instead.
+    usage_counters_recorded: bool = False
 
     def to_json_obj(self) -> JsonObject:
         """Return the complete team snapshot as a JSON-serializable object."""
@@ -412,6 +497,8 @@ class TeamData:
         # `pipeline._write_ingested_team`.
         if self.task_notes:
             result["task_notes"] = [item.to_json_obj() for item in self.task_notes]
+        if self.usage_counters_recorded:
+            result["usage_counters_recorded"] = True
         return result
 
 
@@ -445,6 +532,7 @@ __all__ = [
     "TeamData",
     "ToolCall",
     "Turn",
+    "TurnUsage",
     "source_digest",
     "task_note_key",
 ]

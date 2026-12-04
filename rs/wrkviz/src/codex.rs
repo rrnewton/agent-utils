@@ -20,7 +20,7 @@ use crate::compressed::{
 use crate::history::SourceCopy;
 use crate::json::{as_object, py_repr_str};
 use crate::snapshot_copy::fill_snapshot;
-use crate::team_data::{Agent, Edge, Event, SourceSnapshot, TeamData, ToolCall, Turn};
+use crate::team_data::{Agent, Edge, Event, SourceSnapshot, TeamData, ToolCall, Turn, TurnUsage};
 
 const CLASSIFICATION_VERSION: &str = "authorship-v1";
 
@@ -1750,6 +1750,9 @@ pub fn load_codex_team(
         ));
     }
     let mut turns: BTreeMap<(String, String), TurnBuilder> = BTreeMap::new();
+    let mut turn_models: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut turn_usages: BTreeMap<(String, String), TurnUsage> = BTreeMap::new();
+    let mut session_totals: BTreeMap<String, i64> = BTreeMap::new();
     let mut tools: BTreeMap<String, ToolBuilder> = BTreeMap::new();
     let mut events: BTreeMap<(String, String), Event> = BTreeMap::new();
     let mut activities: Vec<Activity> = Vec::new();
@@ -1768,6 +1771,59 @@ pub fn load_codex_team(
             if top_type == Some("turn_context") {
                 if let Some(raw) = str_of(payload.get("turn_id")) {
                     current_turn = Some(scoped_id(&lineage_root_id, root_thread_id, &raw));
+                }
+                if let (Some(turn_id), Some(model)) = (
+                    current_turn.clone(),
+                    str_of(payload.get("model")).filter(|text| !text.is_empty()),
+                ) {
+                    turn_models.insert((thread_id.clone(), turn_id), model);
+                }
+                continue;
+            }
+            if top_type == Some("event_msg") && payload_type == Some("token_count") {
+                // A turn's usage is the SUM of its model calls, as in
+                // `py/wrkviz/codex.py`: one row per call, `last_token_usage` covers
+                // that call; rows whose cumulative total is unchanged are
+                // rate-limit-only repeats and are skipped.
+                let info = payload.get("info").and_then(Value::as_object);
+                let last = info
+                    .and_then(|held| held.get("last_token_usage"))
+                    .and_then(Value::as_object);
+                if let (Some(turn_id), Some(last)) = (current_turn.clone(), last) {
+                    let total = info
+                        .and_then(|held| held.get("total_token_usage"))
+                        .and_then(Value::as_object)
+                        .and_then(|held| int_of(held.get("total_tokens")));
+                    if let Some(total) = total {
+                        if session_totals.get(&thread_id) == Some(&total) {
+                            continue;
+                        }
+                        session_totals.insert(thread_id.clone(), total);
+                    }
+                    let cached = int_of(last.get("cached_input_tokens")).unwrap_or(0);
+                    let written = int_of(last.get("cache_write_input_tokens")).unwrap_or(0);
+                    if let (Some(raw_input), Some(raw_output)) = (
+                        int_of(last.get("input_tokens")),
+                        int_of(last.get("output_tokens")),
+                    ) {
+                        if [raw_input, raw_output, cached, written]
+                            .iter()
+                            .all(|value| *value >= 0)
+                        {
+                            let step = TurnUsage {
+                                input_tokens: (raw_input - cached - written).max(0),
+                                output_tokens: raw_output,
+                                cache_read_tokens: cached,
+                                cache_creation_tokens: written,
+                            };
+                            let key = (thread_id.clone(), turn_id);
+                            let summed = match turn_usages.get(&key) {
+                                Some(held) => held.add(&step),
+                                None => step,
+                            };
+                            turn_usages.insert(key, summed);
+                        }
+                    }
                 }
                 continue;
             }
@@ -2138,15 +2194,22 @@ pub fn load_codex_team(
     }
     let mut turn_values: Vec<Turn> = turns
         .into_values()
-        .map(|item| Turn {
-            turn_id: item.turn_id,
-            thread_id: item.thread_id,
-            started_at_ms: item.started_at_ms,
-            ended_at_ms: item.ended_at_ms,
-            status: item.status,
-            first_token_ms: item.first_token_ms,
-            error: item.error,
-            last_agent_message: item.last_agent_message,
+        .map(|item| {
+            let key = (item.thread_id.clone(), item.turn_id.clone());
+            let model = turn_models.get(&key).cloned();
+            let usage = turn_usages.get(&key).copied();
+            Turn {
+                turn_id: item.turn_id,
+                thread_id: item.thread_id,
+                started_at_ms: item.started_at_ms,
+                ended_at_ms: item.ended_at_ms,
+                status: item.status,
+                first_token_ms: item.first_token_ms,
+                error: item.error,
+                model,
+                usage,
+                last_agent_message: item.last_agent_message,
+            }
         })
         .collect();
     turn_values.sort_by(|a, b| {
@@ -2431,6 +2494,7 @@ pub fn load_codex_team(
         task_notes: Vec::new(),
         window_start_ms: None,
         window_end_ms: None,
+        usage_counters_recorded: true,
     })
 }
 

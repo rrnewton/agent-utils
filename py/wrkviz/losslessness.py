@@ -123,6 +123,7 @@ Verification = Literal[
     "model-id",  # the identifier this row names is one the model holds
     "corpus-id",  # ... or one a canonical row elsewhere in the vendor corpus carries
     "parent-thread",  # the session whose history this row replays is an agent in the model
+    "turn-usage",  # a turn of this thread in the model holds token counters
 ]
 
 _RETAINED: frozenset[str] = frozenset({"record", "payload", "state", "duplicate", "redacted"})
@@ -479,12 +480,17 @@ _CODEX_RULES: tuple[VendorRule, ...] = (
         name="token-count",
         top_type="event_msg",
         payload_type="token_count",
-        disposition="dropped",
-        verification="none",
+        disposition="partial",
+        verification="turn-usage",
         reason=(
-            "per-turn context and token usage, plus rate-limit state. 817,440 rows -- more than "
-            "any other single shape -- and nothing in the model holds any of it. This is the "
-            "archive's whole record of what each agent's context cost"
+            "per-turn token usage, plus rate-limit state. The per-turn counters "
+            "(`info.last_token_usage`, normalized at ingest) now land on the current turn's "
+            "`usage`, and the turn's model comes from its `turn_context` row; the cumulative "
+            "`total_token_usage` is deliberately not stored, since summing it would "
+            "double-count. The rate-limit state in the same row is still not held, which is "
+            "why this is `partial` rather than `record`. The check is per-thread because the "
+            "row itself carries no turn id: it proves a turn of this thread holds counters, "
+            "not that this row's counters are the ones held"
         ),
     ),
     VendorRule(
@@ -827,6 +833,8 @@ class _ArchiveIndex:
     input_payload_by_call: Mapping[str, str | None]
     output_payload_by_call: Mapping[str, str | None]
     resolved: Mapping[str, str]
+    #: Threads with at least one turn holding token counters (see the token-count rule).
+    turn_usage_threads: frozenset[str] = frozenset()
 
 
 def _build_index(archive: Path, team: TeamData) -> _ArchiveIndex:
@@ -861,6 +869,9 @@ def _build_index(archive: Path, team: TeamData) -> _ArchiveIndex:
         input_payload_by_call=inputs,
         output_payload_by_call=outputs,
         resolved=resolved,
+        turn_usage_threads=frozenset(
+            turn.thread_id for turn in team.turns if turn.usage is not None
+        ),
     )
 
 
@@ -970,6 +981,10 @@ def _verify(
 ) -> str | None:
     if rule.verification == "none":
         return None
+    if rule.verification == "turn-usage":
+        if context.thread_id in index.turn_usage_threads:
+            return None
+        return "no turn of this thread in raw/team.json holds token counters"
     if rule.verification == "line":
         if (context.thread_id, line) in index.lines:
             return None

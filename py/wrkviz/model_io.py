@@ -14,6 +14,7 @@ from wrkviz.model import (
     TeamData,
     ToolCall,
     Turn,
+    TurnUsage,
 )
 
 
@@ -153,6 +154,24 @@ def task_note_from_json_obj(value: object, where: str) -> TaskNote:
     )
 
 
+def _turn_usage(value: object) -> TurnUsage | None:
+    """Load one turn's counters; a missing key is the gap, not zeros."""
+
+    if value is None:
+        return None
+    obj = _object(value, "turn.usage")
+    return TurnUsage(
+        input_tokens=_integer(obj.get("input_tokens"), "turn.usage.input_tokens"),
+        output_tokens=_integer(obj.get("output_tokens"), "turn.usage.output_tokens"),
+        cache_read_tokens=_integer(
+            obj.get("cache_read_tokens"), "turn.usage.cache_read_tokens"
+        ),
+        cache_creation_tokens=_integer(
+            obj.get("cache_creation_tokens"), "turn.usage.cache_creation_tokens"
+        ),
+    )
+
+
 def team_from_json_obj(value: object) -> TeamData:
     """Reconstruct :class:`TeamData` written by ``TeamData.to_json_obj``."""
 
@@ -211,6 +230,8 @@ def team_from_json_obj(value: object) -> TeamData:
             last_agent_message=_optional_string(
                 item.get("last_agent_message"), "turn.last_agent_message"
             ),
+            model=_optional_string(item.get("model"), "turn.model"),
+            usage=_turn_usage(item.get("usage")),
         )
         for item in _items(root, "turns")
     )
@@ -327,6 +348,7 @@ def team_from_json_obj(value: object) -> TeamData:
             root.get("window_start_ms"), "team.window_start_ms"
         ),
         window_end_ms=_optional_integer(root.get("window_end_ms"), "team.window_end_ms"),
+        usage_counters_recorded=root.get("usage_counters_recorded") is True,
     )
 
 

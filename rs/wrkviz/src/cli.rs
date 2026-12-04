@@ -296,12 +296,12 @@ const INSPECT_USAGE: &str = "usage: wrkviz inspect [-h] --output OUTPUT";
 
 /// The Python edition's query help, verbatim.
 pub const QUERY_HELP: &str = r#"usage: wrkviz query [-h] --output OUTPUT [--format {json,jsonl,markdown,text}]
-                    {list,show,search,prompts,messages,stats} ...
+                    {list,show,search,prompts,messages,stats,usage} ...
 
 navigate a built timeline without starting the website
 
 positional arguments:
-  {list,show,search,prompts,messages,stats}
+  {list,show,search,prompts,messages,stats,usage}
     list                list concise records and stable references
     show                resolve one stable reference
     search              search prompts, responses, full transcript text, and
@@ -311,6 +311,8 @@ positional arguments:
     messages            list prompts and their mechanically associated
                         responses
     stats               count prompt, response, and generated-summary text
+    usage               sum per-turn model token counters; counts and coverage
+                        only
 
 options:
   -h, --help            show this help message and exit
@@ -483,8 +485,26 @@ options:
 
 const QUERY_SEARCH_USAGE: &str = "usage: wrkviz query search [-h]\n                           [--in {owner-prompts,agent-responses,all-transcript}]\n                           [--scope {summaries,transcripts,all}]\n                           [--match {smart,phrase,literal}]\n                           [--sort {relevance,newest,oldest}]\n                           [--prompt-author {any,owner,agent,unclassified}]\n                           [--linkage {any,linked,unlinked}]\n                           [--role {user,assistant,agent,system,external,goal,tool,event}]\n                           [--case-sensitive] [--offset OFFSET]\n                           [--limit LIMIT] [--team TEAM]\n                           [--start-time START_TIME] [--end-time END_TIME]\n                           [--kind {hourly,daily,weekly,monthly,quarterly}]\n                           [--agent AGENT]\n                           text";
 
-const QUERY_USAGE: &str = "usage: wrkviz query [-h] --output OUTPUT [--format {json,jsonl,markdown,text}]\n                    {list,show,search,prompts,messages,stats} ...";
+const QUERY_USAGE: &str = "usage: wrkviz query [-h] --output OUTPUT [--format {json,jsonl,markdown,text}]\n                    {list,show,search,prompts,messages,stats,usage} ...";
 const QUERY_STATS_USAGE: &str = "usage: wrkviz query stats [-h] [--team TEAM] [--start-time START_TIME]\n                          [--end-time END_TIME]\n                          [--kind {hourly,daily,weekly,monthly,quarterly}]";
+const QUERY_USAGE_USAGE: &str = "usage: wrkviz query usage [-h] [--team TEAM] [--by BY] [--since SINCE]\n                          [--until UNTIL]";
+
+/// The Python edition's query-usage help, verbatim.
+pub const QUERY_USAGE_HELP: &str = r#"usage: wrkviz query usage [-h] [--team TEAM] [--by BY] [--since SINCE]
+                          [--until UNTIL]
+
+sum stored per-turn token counters by team, model and day; prints only counts
+and coverage (sessions read, turns without usage fields, named gaps) and never
+transcript content; read-only and zero-model
+
+options:
+  -h, --help     show this help message and exit
+  --team TEAM    team slug; repeat as needed
+  --by BY        comma-joined grouping fields from team,model,day (default:
+                 team,model)
+  --since SINCE  first day to include, YYYY-MM-DD (inclusive)
+  --until UNTIL  first day to exclude, YYYY-MM-DD (exclusive)
+"#;
 const QUERY_SHOW_USAGE: &str = "usage: wrkviz query show [-h] [--transcript] reference";
 const QUERY_LIST_USAGE: &str = "usage: wrkviz query list [-h] [--team TEAM] [--start-time START_TIME]\n                         [--end-time END_TIME]\n                         [--kind {hourly,daily,weekly,monthly,quarterly}]\n                         [--agent AGENT]\n                         {teams,agents,phases,rollups}";
 
@@ -3646,7 +3666,7 @@ fn run_query(args: &[String]) -> u8 {
                     return 0;
                 }
                 Some("list") | Some("stats") | Some("prompts") | Some("messages")
-                | Some("search") => {
+                | Some("search") | Some("usage") => {
                     // These parsers validate their options in
                     // order; a `--help` after an invalid choice
                     // must not win over that error.
@@ -3691,14 +3711,16 @@ fn run_query(args: &[String]) -> u8 {
                             &format!("unrecognized arguments: {arg}"),
                         );
                     }
-                    if !["list", "show", "search", "prompts", "messages", "stats"]
-                        .contains(&arg.as_str())
+                    if ![
+                        "list", "show", "search", "prompts", "messages", "stats", "usage",
+                    ]
+                    .contains(&arg.as_str())
                     {
                         return argparse_error(
                             QUERY_USAGE,
                             "wrkviz query",
                             &format!(
-                                "argument query_action: invalid choice: '{arg}' (choose from list, show, search, prompts, messages, stats)"
+                                "argument query_action: invalid choice: '{arg}' (choose from list, show, search, prompts, messages, stats, usage)"
                             ),
                         );
                     }
@@ -3740,6 +3762,9 @@ fn run_query(args: &[String]) -> u8 {
     if action.as_deref() == Some("list") && output.is_none() {
         return run_query_list("", &format, &rest, true);
     }
+    if action.as_deref() == Some("usage") && output.is_none() {
+        return run_query_usage("", &format, &rest, true);
+    }
     if action.as_deref() == Some("search") && output.is_none() {
         return run_query_search("", &format, &rest, true);
     }
@@ -3772,6 +3797,7 @@ fn run_query(args: &[String]) -> u8 {
         Some("list") => run_query_list(&output, &format, &rest, false),
         Some("show") => run_query_show(&output, &format, &rest, false),
         Some("stats") => run_query_stats(&output, &format, &rest, false),
+        Some("usage") => run_query_usage(&output, &format, &rest, false),
         Some(action @ ("prompts" | "messages")) => {
             run_query_transcript(action, &output, &format, &rest, false)
         }
@@ -4661,6 +4687,152 @@ fn run_query_stats(output: &str, format: &str, args: &[String], output_missing: 
     let root = cli_path(output);
     match crate::query::archive_stats(&root, &filters) {
         Ok(stats) => match crate::query::format_stats(&stats, format) {
+            Ok(text) => {
+                print!("{text}");
+                0
+            }
+            Err(error) => {
+                eprintln!("wrkviz: {error}");
+                2
+            }
+        },
+        Err(error) => {
+            eprintln!("wrkviz: {error}");
+            2
+        }
+    }
+}
+
+fn run_query_usage(output: &str, format: &str, args: &[String], output_missing: bool) -> u8 {
+    let mut teams: Vec<String> = Vec::new();
+    let mut by = "team,model".to_string();
+    let mut since: Option<String> = None;
+    let mut until: Option<String> = None;
+    let mut extras: Vec<String> = Vec::new();
+    let mut after_separator = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if after_separator {
+            extras.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_separator = true;
+            extras.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        {
+            let (head, explicit) = match arg.split_once('=') {
+                Some((head, value)) => (head, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            let long_help = head.len() > 1 && head.starts_with("--") && "--help".starts_with(head);
+            let short_help = !head.starts_with("--")
+                && head.len() > 1
+                && head.starts_with('-')
+                && head[1..].starts_with('h');
+            if long_help || short_help {
+                if let Some(value) = explicit {
+                    return argparse_error(
+                        QUERY_USAGE_USAGE,
+                        "wrkviz query usage",
+                        &format!("argument -h/--help: ignored explicit argument '{value}'"),
+                    );
+                }
+                print!("{QUERY_USAGE_HELP}");
+                return 0;
+            }
+        }
+        let mut handled = true;
+        for (name, target) in [("--team", 0), ("--by", 1), ("--since", 2), ("--until", 3)] {
+            match named_value(args, &mut index, name) {
+                Ok(Some(value)) => {
+                    match target {
+                        0 => teams.push(value),
+                        1 => by = value,
+                        2 => since = Some(value),
+                        _ => until = Some(value),
+                    }
+                    break;
+                }
+                Ok(None) => {}
+                Err((_, message)) => {
+                    return argparse_error(QUERY_USAGE_USAGE, "wrkviz query usage", &message)
+                }
+            }
+        }
+        if !is_option_token(arg, &["--team", "--by", "--since", "--until"]) {
+            handled = false;
+        }
+        if !handled {
+            extras.push(arg.clone());
+        }
+        index += 1;
+    }
+    if extras.iter().any(|arg| arg != "--") {
+        eprintln!(
+            "usage: wrkviz [-h] [--version] [--userguide]\n              {{quickstart,ingest-project,ingest,ingest-claude,ingest-claude-history,ingest-muse,ingest-orc,summarize,summarize-project,build,extract-transcripts,export,refresh,github-metadata,refresh-claude,refresh-orc,serve,inspect,gc,migrate-build-state,migrate-snapshots,audit-glossary,audit-losslessness,query,responsiveness,discover-agents}}\n              ...\nwrkviz: error: unrecognized arguments: {}",
+            extras.join(" ")
+        );
+        return 2;
+    }
+    if output_missing {
+        return argparse_error(
+            QUERY_USAGE,
+            "wrkviz query",
+            "the following arguments are required: --output",
+        );
+    }
+    let parse_day = |value: &Option<String>, flag: &str| -> Result<Option<chrono::NaiveDate>, u8> {
+        // Exactly YYYY-MM-DD (length 10, ASCII digits and dashes), matching the
+        // Python edition's strict spelling; chrono alone accepts short fields.
+        let strict = |text: &str| -> bool {
+            text.len() == 10
+                && text.as_bytes().iter().enumerate().all(|(index, byte)| {
+                    if index == 4 || index == 7 {
+                        *byte == b'-'
+                    } else {
+                        byte.is_ascii_digit()
+                    }
+                })
+        };
+        match value {
+            None => Ok(None),
+            Some(text) if strict(text) && !text.starts_with("0000-") => {
+                chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                    .map(Some)
+                    .map_err(|_| {
+                        eprintln!("wrkviz: {flag} must be a YYYY-MM-DD date");
+                        2
+                    })
+            }
+            Some(_) => {
+                eprintln!("wrkviz: {flag} must be a YYYY-MM-DD date");
+                Err(2)
+            }
+        }
+    };
+    let since_day = match parse_day(&since, "--since") {
+        Ok(day) => day,
+        Err(code) => return code,
+    };
+    let until_day = match parse_day(&until, "--until") {
+        Ok(day) => day,
+        Err(code) => return code,
+    };
+    let by_fields = match crate::usage_query::parse_by(&by) {
+        Ok(fields) => fields,
+        Err(error) => {
+            eprintln!("wrkviz: {error}");
+            return 2;
+        }
+    };
+    let root = cli_path(output);
+    match crate::usage_query::archive_usage(&root, &teams, &by_fields, since_day, until_day) {
+        Ok(report) => match crate::usage_query::format_usage(&report, format) {
             Ok(text) => {
                 print!("{text}");
                 0

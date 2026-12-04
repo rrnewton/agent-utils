@@ -24,6 +24,7 @@ from wrkviz.model import (
     TeamData,
     ToolCall,
     Turn,
+    TurnUsage,
 )
 from wrkviz.snapshot_copy import write_snapshot_if_changed
 
@@ -633,9 +634,96 @@ def _drop_fork_prefixes(
     return {thread_id: result[thread_id] for thread_id in records_by_thread}
 
 
+def _usage_point(record: _Record) -> tuple[int, str | None, TurnUsage] | None:
+    """``(at_ms, model, usage)`` for one assistant record, or ``None`` without counters.
+
+    Claude writes ``message.usage`` with cache reads and cache creation already separate
+    from ``input_tokens``, so the four counters store as they come. A message split over
+    several lines repeats its id and usage; the caller de-duplicates by message id.
+    """
+
+    if _optional_string(record.value.get("type")) != "assistant":
+        return None
+    message = record.value.get("message")
+    if not isinstance(message, dict):
+        return None
+    usage = message.get("usage")
+    if not isinstance(usage, dict):
+        return None
+
+    def counter(key: str) -> int | None:
+        value = usage.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    input_tokens = counter("input_tokens")
+    output_tokens = counter("output_tokens")
+    if input_tokens is None or output_tokens is None:
+        return None
+    if min(input_tokens, output_tokens) < 0:
+        return None
+    model = _optional_string(message.get("model")) or None
+    if model == "<synthetic>":
+        return None
+    cache_read = counter("cache_read_input_tokens") or 0
+    cache_creation = counter("cache_creation_input_tokens") or 0
+    if min(cache_read, cache_creation) < 0:
+        return None
+    return (
+        _record_time(record),
+        model,
+        TurnUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read,
+            cache_creation_tokens=cache_creation,
+        ),
+    )
+
+
+def _assistant_usage_points(
+    records: Sequence[_Record],
+) -> list[tuple[int, str | None, TurnUsage]]:
+    """One usage point per assistant message, taken from its most final copy.
+
+    De-duplication keeps the first copy of a record and treats a later copy that only
+    adds streaming fields (stop reason, usage) as the same record, so the surviving copy
+    can be a partial stream without counters. Scanning every copy and preferring the one
+    carrying a stop reason keeps the final accounting instead.
+    """
+
+    best: dict[str, tuple[tuple[int, str | None, TurnUsage], bool]] = {}
+    order: list[str] = []
+    for record in records:
+        point = _usage_point(record)
+        if point is None:
+            continue
+        message = record.value.get("message")
+        message_id = (
+            (_optional_string(message.get("id")) or None)
+            if isinstance(message, dict)
+            else None
+        )
+        key = message_id or _optional_string(record.value.get("uuid")) or str(record.line)
+        has_stop = isinstance(message, dict) and message.get("stop_reason") is not None
+        previous = best.get(key)
+        if previous is None:
+            order.append(key)
+            best[key] = (point, has_stop)
+        elif has_stop or not previous[1]:
+            # Prefer a stop-reason copy; with none anywhere, the last copy wins.
+            best[key] = (point, has_stop or previous[1])
+    return [best[key][0] for key in order]
+
+
 def _extract(
     records: Sequence[_Record],
-) -> tuple[list[Event], list[_ToolBuilder], dict[str, tuple[int, str, str | None]], list[int]]:
+) -> tuple[
+    list[Event],
+    list[_ToolBuilder],
+    dict[str, tuple[int, str, str | None]],
+    list[int],
+    list[tuple[int, str | None, TurnUsage]],
+]:
     events: list[Event] = []
     tools: list[_ToolBuilder] = []
     results: dict[str, tuple[int, str, str | None]] = {}
@@ -820,7 +908,7 @@ def _extract(
                     )
                 )
             # Thinking blocks are deliberately excluded from the durable transcript.
-    return events, tools, results, assistant_times
+    return events, tools, results, assistant_times, _assistant_usage_points(records)
 
 
 def _turns_for_thread(
@@ -828,6 +916,7 @@ def _turns_for_thread(
     events: Sequence[Event],
     tools: Sequence[_ToolBuilder],
     assistant_times: Sequence[int],
+    usage_points: Sequence[tuple[int, str | None, TurnUsage]] = (),
 ) -> tuple[Turn, ...]:
     prompts = sorted(
         (
@@ -879,6 +968,15 @@ def _turns_for_thread(
             (event for event in reversed(responses) if event.phase == "final_answer"),
             None,
         )
+        window_usage = [
+            point
+            for point in usage_points
+            if prompt.timestamp_ms <= point[0] <= upper
+        ]
+        usage_total: TurnUsage | None = None
+        for _, _, point_usage in window_usage:
+            usage_total = point_usage if usage_total is None else usage_total + point_usage
+        models = [point_model for _, point_model, _ in window_usage if point_model]
         turns.append(
             Turn(
                 turn_id=prompt.event_id,
@@ -889,6 +987,8 @@ def _turns_for_thread(
                 first_token_ms=first_token,
                 error=None,
                 last_agent_message=(responses[-1].text if responses else None),
+                model=models[-1] if models else None,
+                usage=usage_total,
             )
         )
     return tuple(turns)
@@ -976,11 +1076,13 @@ def load_claude_team(
     tool_builders: list[_ToolBuilder] = []
     results_by_call: dict[str, list[tuple[str, tuple[int, str, str | None]]]] = {}
     assistant_by_thread: dict[str, list[int]] = {}
+    usage_by_thread: dict[str, list[tuple[int, str | None, TurnUsage]]] = {}
     for thread_id, thread_records in records_by_thread.items():
-        events, tools, results, assistant_times = _extract(thread_records)
+        events, tools, results, assistant_times, usage_points = _extract(thread_records)
         all_events.extend(events)
         tool_builders.extend(tools)
         assistant_by_thread[thread_id] = assistant_times
+        usage_by_thread[thread_id] = usage_points
         for call_id, extracted_result in results.items():
             results_by_call.setdefault(call_id, []).append((thread_id, extracted_result))
     if len({tool.call_id for tool in tool_builders}) != len(tool_builders):
@@ -1009,6 +1111,7 @@ def load_claude_team(
             [event for event in all_events if event.thread_id == thread_id],
             [tool for tool in tool_builders if tool.thread_id == thread_id],
             assistant_by_thread.get(thread_id, ()),
+            usage_by_thread.get(thread_id, ()),
         )
     all_events = [
         replace(
@@ -1381,6 +1484,7 @@ def load_claude_team(
         events=filtered_events,
         tool_calls=filtered_tools,
         edges=tuple(sorted(edges, key=lambda edge: (edge.timestamp_ms, edge.edge_id))),
+        usage_counters_recorded=True,
     )
 
 

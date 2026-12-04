@@ -123,5 +123,7 @@ pub mod token_usage;
 pub mod transcript_export;
 /// Archive file IO (replace-if-changed writes, JSONL).
 pub mod transcript_io;
+/// Counts-only model token usage.
+pub mod usage_query;
 /// Calendar-date and exact-time windows.
 pub mod window;

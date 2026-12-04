@@ -32,6 +32,7 @@ from wrkviz.model import (
     TeamData,
     ToolCall,
     Turn,
+    TurnUsage,
 )
 from wrkviz.snapshot_copy import fill_snapshot
 
@@ -1536,6 +1537,9 @@ def load_codex_team(
         )
 
     turns: dict[tuple[str, str], _TurnBuilder] = {}
+    turn_models: dict[tuple[str, str], str] = {}
+    turn_usages: dict[tuple[str, str], TurnUsage] = {}
+    session_totals: dict[str, int] = {}
     tools: dict[str, _ToolBuilder] = {}
     events: dict[tuple[str, str], Event] = {}
     activities: list[_Activity] = []
@@ -1558,6 +1562,52 @@ def load_codex_team(
                     if raw_turn_id is not None
                     else current_turn
                 )
+                model = _string(payload.get("model")) or None
+                if current_turn is not None and model is not None:
+                    turn_models[(thread_id, current_turn)] = model
+                continue
+
+            if top_type == "event_msg" and payload_type == "token_count":
+                # A turn's usage is the SUM of its model calls: Codex writes one
+                # token_count row per call, and `last_token_usage` covers that call
+                # only. Rows whose cumulative `total_token_usage` is unchanged from
+                # the previous row of the same session are rate-limit-only repeats
+                # and are skipped; when the cumulative total restarts (a resumed
+                # session), counting simply continues. Codex's native input includes
+                # cached input and cache writes (cached + write <= input in every
+                # real row), so both come out of the stored input.
+                info = payload.get("info")
+                last = info.get("last_token_usage") if isinstance(info, dict) else None
+                if current_turn is not None and isinstance(last, dict):
+                    raw_input = _integer(last.get("input_tokens"))
+                    raw_output = _integer(last.get("output_tokens"))
+                    cached = _integer(last.get("cached_input_tokens")) or 0
+                    written = _integer(last.get("cache_write_input_tokens")) or 0
+                    total_obj = info.get("total_token_usage") if isinstance(info, dict) else None
+                    total = (
+                        _integer(total_obj.get("total_tokens"))
+                        if isinstance(total_obj, dict)
+                        else None
+                    )
+                    if total is not None:
+                        previous_total = session_totals.get(thread_id)
+                        if previous_total == total:
+                            continue
+                        session_totals[thread_id] = total
+                    if (
+                        raw_input is not None
+                        and raw_output is not None
+                        and min(raw_input, raw_output, cached, written) >= 0
+                    ):
+                        step = TurnUsage(
+                            input_tokens=max(0, raw_input - cached - written),
+                            output_tokens=raw_output,
+                            cache_read_tokens=cached,
+                            cache_creation_tokens=written,
+                        )
+                        key = (thread_id, current_turn)
+                        held = turn_usages.get(key)
+                        turn_usages[key] = step if held is None else held + step
                 continue
 
             if top_type == "event_msg" and payload_type == "task_started":
@@ -1845,6 +1895,8 @@ def load_codex_team(
                     item.first_token_ms,
                     item.error,
                     item.last_agent_message,
+                    model=turn_models.get((item.thread_id, item.turn_id)),
+                    usage=turn_usages.get((item.thread_id, item.turn_id)),
                 )
                 for item in turns.values()
             ),
@@ -2045,6 +2097,7 @@ def load_codex_team(
                 key=lambda item: (item.timestamp_ms, item.kind, item.edge_id),
             )
         ),
+        usage_counters_recorded=True,
     )
 
 

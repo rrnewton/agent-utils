@@ -594,13 +594,47 @@ def test_the_declared_inventory_is_what_still_blocks_deleting_the_snapshots(
 
     archive = _ingest(
         tmp_path,
-        extra=_line(
-            1_004,
-            "event_msg",
-            {
-                "type": "token_count",
-                "info": {"total_token_usage": {"total_tokens": 14_090}},
-            },
+        extra=b"".join(
+            (
+                _line(
+                    1_004,
+                    "event_msg",
+                    {"type": "task_started", "turn_id": "usage-turn", "started_at": 1_004},
+                ),
+                _line(
+                    1_005,
+                    "turn_context",
+                    {"turn_id": "usage-turn", "model": "fixture-model"},
+                ),
+                _line(
+                    1_006,
+                    "event_msg",
+                    {
+                        "type": "token_count",
+                        "info": {
+                            "last_token_usage": {
+                                "input_tokens": 100,
+                                "cached_input_tokens": 40,
+                                "cache_write_input_tokens": 10,
+                                "output_tokens": 25,
+                                "reasoning_output_tokens": 5,
+                                "total_tokens": 125,
+                            },
+                            "total_token_usage": {"total_tokens": 14_090},
+                        },
+                    },
+                ),
+                _line(
+                    1_007,
+                    "event_msg",
+                    {
+                        "type": "task_complete",
+                        "turn_id": "usage-turn",
+                        "started_at": 1_004,
+                        "completed_at": 1_007,
+                    },
+                ),
+            )
         ),
     )
 
@@ -608,11 +642,16 @@ def test_the_declared_inventory_is_what_still_blocks_deleting_the_snapshots(
 
     assert report.sound
     assert not report.lossless
-    assert report.absent_rows == 1
+    # Since #2684 the per-turn counters land on Turn.usage, so the row is partly held:
+    # the rate-limit state in the same row is still not held, which keeps it `partial`
+    # (and still blocking snapshot deletion), never `dropped` and never a silent zero.
+    assert report.absent_rows == 0
+    assert report.partial_rows == 1
     (tally,) = [item for item in report.tallies if item.name == "token-count"]
-    assert tally.disposition == "dropped"
+    assert tally.disposition == "partial"
     assert tally.blocks_deletion
-    assert tally.vendor_bytes == report.absent_bytes
+    assert tally.unverified == 0
+    assert tally.vendor_bytes == report.partial_bytes
 
 
 def test_the_cwd_redaction_is_declared_rather_than_counted_as_a_loss(tmp_path: Path) -> None:

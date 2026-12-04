@@ -5637,6 +5637,8 @@ pub fn legacy_content_records(
             first_token_ms: None,
             error: None,
             last_agent_message: bounds.2,
+            model: None,
+            usage: None,
         })
         .collect();
     Ok((events, tools, turns))
@@ -6043,6 +6045,8 @@ pub fn modern_content_records(
                 first_token_ms: None,
                 error: error_text,
                 last_agent_message,
+                model: None,
+                usage: None,
             });
         }
     }
@@ -6117,6 +6121,10 @@ pub fn content_records(
                         .last_agent_message
                         .clone()
                         .or(prior.last_agent_message.clone()),
+                    // Mirrors Python's `replace(prior, ...)`: fields the merge does
+                    // not name (model, usage) stay the prior turn's.
+                    model: prior.model.clone(),
+                    usage: prior.usage,
                 };
             }
         }
@@ -9048,6 +9056,8 @@ pub fn task_records(
                 first_token_ms: None,
                 error: None,
                 last_agent_message: None,
+                model: None,
+                usage: None,
             });
             continue;
         }
@@ -9151,6 +9161,8 @@ pub fn task_records(
             first_token_ms: None,
             error: None,
             last_agent_message: Some(text),
+            model: None,
+            usage: None,
         });
     }
     Ok((
@@ -10364,5 +10376,6 @@ pub fn load_orc_team(
         task_notes: sorted_notes,
         window_start_ms: None,
         window_end_ms: None,
+        usage_counters_recorded: false,
     })
 }

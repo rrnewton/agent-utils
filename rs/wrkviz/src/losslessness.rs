@@ -45,6 +45,7 @@ enum Verification {
     ModelId,
     CorpusId,
     ParentThread,
+    TurnUsage,
 }
 
 /// One declared account of what happens to a class of vendor rows.
@@ -420,11 +421,16 @@ const CODEX_RULES: &[VendorRule] = &[
             "token-count",
             "event_msg",
             Some("token_count"),
-            "dropped",
-            Verification::None,
-            "per-turn context and token usage, plus rate-limit state. 817,440 rows -- more than \
-             any other single shape -- and nothing in the model holds any of it. This is the \
-             archive's whole record of what each agent's context cost",
+            "partial",
+            Verification::TurnUsage,
+            "per-turn token usage, plus rate-limit state. The per-turn counters \
+             (`info.last_token_usage`, normalized at ingest) now land on the current turn's \
+             `usage`, and the turn's model comes from its `turn_context` row; the cumulative \
+             `total_token_usage` is deliberately not stored, since summing it would \
+             double-count. The rate-limit state in the same row is still not held, which is \
+             why this is `partial` rather than `record`. The check is per-thread because the \
+             row itself carries no turn id: it proves a turn of this thread holds counters, \
+             not that this row's counters are the ones held",
         )
     },
     VendorRule {
@@ -867,6 +873,7 @@ struct ArchiveIndex {
     input_payload_by_call: HashMap<String, Option<String>>,
     output_payload_by_call: HashMap<String, Option<String>>,
     resolved: HashMap<String, String>,
+    turn_usage_threads: HashSet<String>,
 }
 
 fn build_index(archive: &Path, team: &TeamData) -> Result<ArchiveIndex, String> {
@@ -933,6 +940,12 @@ fn build_index(archive: &Path, team: &TeamData) -> Result<ArchiveIndex, String> 
         input_payload_by_call: inputs,
         output_payload_by_call: outputs,
         resolved: resolved.into_iter().collect(),
+        turn_usage_threads: team
+            .turns
+            .iter()
+            .filter(|turn| turn.usage.is_some())
+            .map(|turn| turn.thread_id.clone())
+            .collect(),
     })
 }
 
@@ -1055,6 +1068,15 @@ fn verify(
 ) -> Verdict {
     match item.verification {
         Verification::None => Verdict::Ok,
+        Verification::TurnUsage => {
+            if index.turn_usage_threads.contains(&context.thread_id) {
+                Verdict::Ok
+            } else {
+                Verdict::Fail(
+                    "no turn of this thread in raw/team.json holds token counters".to_string(),
+                )
+            }
+        }
         Verification::Line => {
             if index.lines.contains(&(context.thread_id.clone(), line)) {
                 Verdict::Ok

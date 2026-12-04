@@ -510,6 +510,8 @@ pub fn load_claude_history_team(
             first_token_ms: None,
             error: None,
             last_agent_message: None,
+            model: None,
+            usage: None,
         });
     }
     let mut agents: Vec<Agent> = Vec::new();
@@ -572,6 +574,7 @@ pub fn load_claude_history_team(
         task_notes: Vec::new(),
         window_start_ms: None,
         window_end_ms: None,
+        usage_counters_recorded: false,
     };
     Ok((team, selection))
 }

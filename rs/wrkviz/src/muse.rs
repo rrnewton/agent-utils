@@ -15,7 +15,7 @@ use sha2::Digest as _;
 use crate::compressed::{read_source_bytes, resolve_source, source_exists};
 use crate::json::{dump_compact, py_repr_str};
 use crate::snapshot_copy::write_snapshot_if_changed;
-use crate::team_data::{Agent, Edge, Event, SourceSnapshot, TeamData, ToolCall, Turn};
+use crate::team_data::{Agent, Edge, Event, SourceSnapshot, TeamData, ToolCall, Turn, TurnUsage};
 
 const SESSION_LOG: &str = "session.jsonl";
 const CLASSIFICATION_VERSION: &str = "authorship-v1";
@@ -488,6 +488,8 @@ struct ThreadState {
     first_token: BTreeMap<String, i64>,
     last_message: BTreeMap<String, String>,
     activity: Vec<i64>,
+    models: BTreeMap<String, String>,
+    usages: BTreeMap<String, TurnUsage>,
 }
 
 #[derive(Default)]
@@ -891,6 +893,54 @@ pub fn load_muse_team(
                         }
                     }
                 }
+                Some("model_completed") => {
+                    if let Some(run_id) = &run_id {
+                        // Normalized as in `py/wrkviz/muse.py`: native input includes
+                        // cache reads and writes; the duplicate cached counter (equal
+                        // to cache read) is not stored.
+                        let raw = optional_mapping(event.get("usage"));
+                        // A usage object without input/output counters is a gap.
+                        let present = |key: &str| raw.get(key).and_then(Value::as_i64).is_some();
+                        if !raw.is_empty() && present("input_tokens") && present("output_tokens") {
+                            let count = |key: &str| -> i64 {
+                                raw.get(key).and_then(Value::as_i64).unwrap_or(0)
+                            };
+                            let cache_read = count("cache_read_tokens");
+                            let cache_write = count("cache_write_tokens");
+                            // Malformed (negative) counters are not stored.
+                            let malformed = [
+                                count("input_tokens"),
+                                count("output_tokens"),
+                                cache_read,
+                                cache_write,
+                            ]
+                            .iter()
+                            .any(|value| *value < 0);
+                            if !malformed {
+                                let step = TurnUsage {
+                                    input_tokens: (count("input_tokens")
+                                        - cache_read
+                                        - cache_write)
+                                        .max(0),
+                                    output_tokens: count("output_tokens"),
+                                    cache_read_tokens: cache_read,
+                                    cache_creation_tokens: cache_write,
+                                };
+                                let thread = &mut threads[thread_index];
+                                let summed = match thread.usages.get(run_id) {
+                                    Some(held) => held.add(&step),
+                                    None => step,
+                                };
+                                thread.usages.insert(run_id.clone(), summed);
+                            }
+                        }
+                        if let Some(model) =
+                            opt_str(event.get("model")).or_else(|| opt_str(event.get("model_id")))
+                        {
+                            threads[thread_index].models.insert(run_id.clone(), model);
+                        }
+                    }
+                }
                 Some("terminal") => {
                     if let Some(run_id) = &run_id {
                         let status = opt_str(event.get("terminal"))
@@ -977,6 +1027,8 @@ pub fn load_muse_team(
                 first_token_ms: thread.first_token.get(run_id).copied(),
                 error: None,
                 last_agent_message: thread.last_message.get(run_id).cloned(),
+                model: thread.models.get(run_id).cloned(),
+                usage: thread.usages.get(run_id).copied(),
             });
         }
     }
@@ -1175,6 +1227,7 @@ pub fn load_muse_team(
         task_notes: Vec::new(),
         window_start_ms: None,
         window_end_ms: None,
+        usage_counters_recorded: true,
     })
 }
 

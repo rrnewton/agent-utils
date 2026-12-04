@@ -88,6 +88,19 @@ def _root_records() -> list[dict[str, object]]:
         _rec(1009, "runtime.session", _run_event("run-1", {
             "kind": "inbox_item_drained",
             "delivery_snapshot": {"body": "Background task finished"}})),
+        # Two model steps in one run, the second on another model: counters sum
+        # (input carries cache read+write; cached duplicates read) and the turn
+        # takes the last model.
+        _rec(1009.5, "runtime.session", _run_event("run-1", {
+            "kind": "model_completed", "model": "fixture-muse-a",
+            "usage": {"input_tokens": 500, "output_tokens": 80,
+                      "cache_read_tokens": 200, "cache_write_tokens": 50,
+                      "cached_tokens": 200, "reasoning_tokens": 30}})),
+        _rec(1009.6, "runtime.session", _run_event("run-1", {
+            "kind": "model_completed", "model_id": "fixture-muse-b",
+            "usage": {"input_tokens": 100, "output_tokens": 20,
+                      "cache_read_tokens": 0, "cache_write_tokens": 0,
+                      "cached_tokens": 0, "reasoning_tokens": 0}})),
         _rec(1010, "runtime.session", _run_event("run-1", {
             "kind": "terminal", "terminal": "completed",
             "time_to_first_token_ms": 250})),

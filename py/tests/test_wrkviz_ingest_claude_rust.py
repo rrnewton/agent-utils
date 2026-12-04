@@ -73,7 +73,39 @@ def _assistant(
 def _root_records() -> list[dict[str, object]]:
     return [
         _user("u1", 1000, "Build the thing", origin={"kind": "human"}),
+        # One streamed message in two parts (same message id): the partial copy's
+        # small usage must lose to the final copy's, not sum with it or collapse
+        # into another message's point.
+        _assistant("u2a", 1009, [{"type": "text", "text": "Working on it"}],
+                   message_extra={
+                       "id": "msg-a", "model": "fixture-claude-a",
+                       "usage": {"input_tokens": 1, "output_tokens": 1,
+                                 "cache_read_input_tokens": 0,
+                                 "cache_creation_input_tokens": 0}}),
+        _assistant("u2b", 1010, [{"type": "text", "text": "Working on it"}],
+                   message_extra={
+                       "id": "msg-a", "model": "fixture-claude-a",
+                       "stop_reason": "end_turn",
+                       "usage": {"input_tokens": 100, "output_tokens": 40,
+                                 "cache_read_input_tokens": 900,
+                                 "cache_creation_input_tokens": 10}}),
         _assistant("u2", 1010, [{"type": "text", "text": "Working on it"}]),
+        # Two messages with an EMPTY message id: each must key on its own record
+        # uuid, never collapse into one shared point.
+        _assistant("u2c", 1012, [{"type": "text", "text": "Empty id one"}],
+                   message_extra={
+                       "id": "", "model": "fixture-claude-a",
+                       "stop_reason": "end_turn",
+                       "usage": {"input_tokens": 7, "output_tokens": 3,
+                                 "cache_read_input_tokens": 0,
+                                 "cache_creation_input_tokens": 0}}),
+        _assistant("u2d", 1014, [{"type": "text", "text": "Empty id two"}],
+                   message_extra={
+                       "id": "", "model": "fixture-claude-a",
+                       "stop_reason": "end_turn",
+                       "usage": {"input_tokens": 11, "output_tokens": 5,
+                                 "cache_read_input_tokens": 0,
+                                 "cache_creation_input_tokens": 0}}),
         _assistant("u3", 1020, [{
             "type": "tool_use", "id": "call-spawn", "name": "Agent",
             "input": {"description": "Review widget",
@@ -87,8 +119,29 @@ def _root_records() -> list[dict[str, object]]:
         _user("u6", 1050, [{
             "type": "tool_result", "tool_use_id": "call-msg",
             "content": "sent"}]),
+        # A later message on another model in the same turn window: counters sum
+        # into the turn and the turn takes the last model (documented in TurnUsage).
         _assistant("u7", 1060, [{"type": "text", "text": "Root done"}],
-                   message_extra={"stop_reason": "end_turn"}),
+                   message_extra={
+                       "id": "msg-b", "model": "fixture-claude-b",
+                       "stop_reason": "end_turn",
+                       "usage": {"input_tokens": 50, "output_tokens": 20,
+                                 "cache_read_input_tokens": 300,
+                                 "cache_creation_input_tokens": 0}}),
+        # Two copies of one message, neither with a stop reason: the last copy's
+        # counters win (never the first copy's, never a sum of both).
+        _assistant("u8a", 1061, [{"type": "text", "text": "Root done"}],
+                   message_extra={
+                       "id": "msg-c", "model": "fixture-claude-b",
+                       "usage": {"input_tokens": 1, "output_tokens": 1,
+                                 "cache_read_input_tokens": 0,
+                                 "cache_creation_input_tokens": 0}}),
+        _assistant("u8b", 1062, [{"type": "text", "text": "Root done"}],
+                   message_extra={
+                       "id": "msg-c", "model": "fixture-claude-b",
+                       "usage": {"input_tokens": 40, "output_tokens": 9,
+                                 "cache_read_input_tokens": 5,
+                                 "cache_creation_input_tokens": 2}}),
         {"type": "attachment", "uuid": "u8", "sessionId": ROOT,
          "timestamp": _iso(900),
          "attachment": {"type": "queued_command", "prompt": "Queued thought",

@@ -36,7 +36,7 @@ from pathlib import Path, PurePosixPath
 import re
 
 from wrkviz.compressed_sources import read_source_bytes, resolve_source, source_exists
-from wrkviz.model import Agent, Edge, Event, SourceSnapshot, TeamData, ToolCall, Turn
+from wrkviz.model import Agent, Edge, Event, SourceSnapshot, TeamData, ToolCall, Turn, TurnUsage
 from wrkviz.snapshot_copy import write_snapshot_if_changed
 
 _SESSION_LOG = "session.jsonl"
@@ -321,6 +321,8 @@ class _Thread:
     first_token: dict[str, int]
     last_message: dict[str, str]
     activity: list[int]
+    models: dict[str, str]
+    usages: dict[str, TurnUsage]
 
 
 def _user_text(payload: Mapping[str, object]) -> str:
@@ -369,7 +371,7 @@ def load_muse_team(
         data = _complete_jsonl(path.read_bytes())
         thread_id = root_id if relative == _SESSION_LOG else path.parent.name
         _validate_id(thread_id, relative)
-        thread = _Thread(thread_id, relative, [], {}, {}, {}, {}, [])
+        thread = _Thread(thread_id, relative, [], {}, {}, {}, {}, [], {}, {})
         threads[thread_id] = thread
         metadata = path.stat()
         snapshots.append(
@@ -499,6 +501,47 @@ def load_muse_team(
                     output = _string(_mapping(result).get("text"))
                     if output is not None:
                         tool_calls[call_id]["output"] = output
+            elif kind == "model_completed" and run_id is not None:
+                # One run can complete several model steps; their counters sum into the
+                # turn. Muse's native input includes cache reads and cache writes
+                # (input >= read + write in every real row), so both come out of the
+                # stored input. `cached_tokens` duplicates cache_read and is not stored.
+                raw_usage = _mapping(event.get("usage"))
+
+                def _count(key: str) -> int:
+                    value = raw_usage.get(key)
+                    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+                def _present(key: str) -> bool:
+                    value = raw_usage.get(key)
+                    return isinstance(value, int) and not isinstance(value, bool)
+
+                # A usage object without input/output counters is a gap, not zeros;
+                # a negative counter is malformed and likewise not stored.
+                counters = (
+                    _count("input_tokens"),
+                    _count("output_tokens"),
+                    _count("cache_read_tokens"),
+                    _count("cache_write_tokens"),
+                )
+                if (
+                    raw_usage
+                    and _present("input_tokens")
+                    and _present("output_tokens")
+                    and min(counters) >= 0
+                ):
+                    raw_input, out_tokens, cache_read, cache_write = counters
+                    step = TurnUsage(
+                        input_tokens=max(0, raw_input - cache_read - cache_write),
+                        output_tokens=out_tokens,
+                        cache_read_tokens=cache_read,
+                        cache_creation_tokens=cache_write,
+                    )
+                    previous = thread.usages.get(run_id)
+                    thread.usages[run_id] = step if previous is None else previous + step
+                model = _string(event.get("model")) or _string(event.get("model_id"))
+                if model is not None:
+                    thread.models[run_id] = model
             elif kind == "terminal" and run_id is not None:
                 thread.turn_status[run_id] = _string(event.get("terminal")) or "completed"
                 first = event.get("time_to_first_token_ms")
@@ -541,6 +584,8 @@ def load_muse_team(
                     first_token_ms=thread.first_token.get(run_id),
                     error=None,
                     last_agent_message=thread.last_message.get(run_id),
+                    model=thread.models.get(run_id),
+                    usage=thread.usages.get(run_id),
                 )
             )
     calls: list[ToolCall] = []
@@ -637,6 +682,7 @@ def load_muse_team(
             key=lambda call: (call.started_at_ms, call.call_id),
         )),
         edges=tuple(sorted(edges, key=lambda edge: (edge.timestamp_ms, edge.edge_id))),
+        usage_counters_recorded=True,
     )
 
 

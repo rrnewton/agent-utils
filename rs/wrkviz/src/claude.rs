@@ -18,7 +18,7 @@ use crate::compressed::{
 use crate::history::SourceCopy;
 use crate::json::{dump_compact, py_repr_str};
 use crate::snapshot_copy::write_snapshot_if_changed;
-use crate::team_data::{Agent, Edge, Event, SourceSnapshot, TeamData, ToolCall, Turn};
+use crate::team_data::{Agent, Edge, Event, SourceSnapshot, TeamData, ToolCall, Turn, TurnUsage};
 
 const CLASSIFICATION_VERSION: &str = "authorship-v1";
 const SCHEDULED_INPUT_PREFIXES: [&str; 3] = [
@@ -797,12 +797,81 @@ fn message_of(record: &CRecord) -> Result<&Map<String, Value>, String> {
         })
 }
 
+/// One assistant message's `(at_ms, model, usage)`, as in the Python edition.
+type UsagePoint = (i64, Option<String>, TurnUsage);
+
+fn nonempty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.is_empty())
+}
+
+fn usage_point(record: &CRecord) -> Option<UsagePoint> {
+    if opt_str(record.value.get("type")).as_deref() != Some("assistant") {
+        return None;
+    }
+    let message = record.value.get("message")?.as_object()?;
+    let usage = message.get("usage")?.as_object()?;
+    let counter = |key: &str| usage.get(key).and_then(Value::as_i64);
+    let input_tokens = counter("input_tokens")?;
+    let output_tokens = counter("output_tokens")?;
+    let cache_read = counter("cache_read_input_tokens").unwrap_or(0);
+    let cache_creation = counter("cache_creation_input_tokens").unwrap_or(0);
+    if [input_tokens, output_tokens, cache_read, cache_creation]
+        .iter()
+        .any(|value| *value < 0)
+    {
+        return None;
+    }
+    let model = nonempty(opt_str(message.get("model")));
+    if model.as_deref() == Some("<synthetic>") {
+        return None;
+    }
+    Some((
+        record_time(record).ok()?,
+        model,
+        TurnUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: cache_read,
+            cache_creation_tokens: cache_creation,
+        },
+    ))
+}
+
+fn assistant_usage_points(records: &[CRecord]) -> Vec<UsagePoint> {
+    // One point per message id, preferring the copy carrying a stop reason (the final
+    // stream accounting), exactly as `py/wrkviz/claude.py` `_assistant_usage_points`.
+    let mut best: Vec<(String, bool, UsagePoint)> = Vec::new();
+    for record in records {
+        let Some(point) = usage_point(record) else {
+            continue;
+        };
+        let message = record.value.get("message").and_then(Value::as_object);
+        let key = message
+            .and_then(|held| nonempty(opt_str(held.get("id"))))
+            .or_else(|| nonempty(opt_str(record.value.get("uuid"))))
+            .unwrap_or_else(|| record.line.to_string());
+        let has_stop =
+            message.is_some_and(|held| held.get("stop_reason").is_some_and(|v| !v.is_null()));
+        match best.iter_mut().find(|(held, _, _)| *held == key) {
+            None => best.push((key, has_stop, point)),
+            Some((_, held_stop, held_point)) => {
+                if has_stop || !*held_stop {
+                    *held_point = point;
+                    *held_stop = *held_stop || has_stop;
+                }
+            }
+        }
+    }
+    best.into_iter().map(|(_, _, point)| point).collect()
+}
+
 /// What one thread's records extract to.
 type Extracted = (
     Vec<Event>,
     Vec<ToolBuilder>,
     BTreeMap<String, ToolResult>,
     Vec<i64>,
+    Vec<UsagePoint>,
 );
 
 fn extract(records: &[CRecord]) -> Result<Extracted, String> {
@@ -994,7 +1063,13 @@ fn extract(records: &[CRecord]) -> Result<Extracted, String> {
             }
         }
     }
-    Ok((events, tools, results, assistant_times))
+    Ok((
+        events,
+        tools,
+        results,
+        assistant_times,
+        assistant_usage_points(records),
+    ))
 }
 
 fn turns_for_thread(
@@ -1002,6 +1077,7 @@ fn turns_for_thread(
     events: &[Event],
     tools: &[ToolBuilder],
     assistant_times: &[i64],
+    usage_points: &[UsagePoint],
 ) -> Vec<Turn> {
     let mut prompts: Vec<&Event> = events
         .iter()
@@ -1050,6 +1126,19 @@ fn turns_for_thread(
             .iter()
             .rev()
             .find(|event| event.phase.as_deref() == Some("final_answer"));
+        let mut usage_total: Option<TurnUsage> = None;
+        let mut model: Option<String> = None;
+        for (at_ms, point_model, point_usage) in usage_points {
+            if prompt.timestamp_ms <= *at_ms && *at_ms <= upper {
+                usage_total = Some(match usage_total {
+                    None => *point_usage,
+                    Some(held) => held.add(point_usage),
+                });
+                if point_model.is_some() {
+                    model = point_model.clone();
+                }
+            }
+        }
         turns.push(Turn {
             turn_id: prompt.event_id.clone(),
             thread_id: thread_id.to_string(),
@@ -1064,6 +1153,8 @@ fn turns_for_thread(
             first_token_ms: first_token,
             error: None,
             last_agent_message: responses.last().and_then(|event| event.text.clone()),
+            model,
+            usage: usage_total,
         });
     }
     turns
@@ -1210,13 +1301,15 @@ pub fn load_claude_team(
     let mut tool_builders: Vec<ToolBuilder> = Vec::new();
     let mut results_by_call: Vec<(String, Vec<(String, ToolResult)>)> = Vec::new();
     let mut assistant_by_thread: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut usage_by_thread: BTreeMap<String, Vec<UsagePoint>> = BTreeMap::new();
     let mut last_extract_empty = (true, true);
     for (thread_id, thread_records) in &records_by_thread {
-        let (events, tools, results, assistant_times) = extract(thread_records)?;
+        let (events, tools, results, assistant_times, usage_points) = extract(thread_records)?;
         last_extract_empty = (events.is_empty(), tools.is_empty());
         all_events.extend(events);
         tool_builders.extend(tools);
         assistant_by_thread.insert(thread_id.clone(), assistant_times);
+        usage_by_thread.insert(thread_id.clone(), usage_points);
         for (call_id, extracted) in results {
             match results_by_call
                 .iter_mut()
@@ -1283,6 +1376,10 @@ pub fn load_claude_team(
             &thread_events,
             &owned_tools,
             assistant_by_thread
+                .get(thread_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            usage_by_thread
                 .get(thread_id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
@@ -1750,6 +1847,7 @@ pub fn load_claude_team(
         task_notes: Vec::new(),
         window_start_ms: None,
         window_end_ms: None,
+        usage_counters_recorded: true,
     })
 }
 
