@@ -6574,18 +6574,14 @@ pub fn wake_outbox_drain(state: AppState) {
 /// each post, as it always has; this only paces the next whole-post attempt.
 const OUTBOX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Post everything the durable outbox holds: per destination in the order filed, one
-/// post at a time, while different destinations run in parallel (`#2644`). Each settle is
-/// filed off the outbox and published on the live stream at the moment it lands. A head
-/// that fails for a moment stays queued and holds only its own destination; after
-/// [`OUTBOX_TRIES_PER_RUN`] tries in one run it is published as failed (still filed),
-/// and the page's own retry schedule hands it over again.
 /// How many times one run of the drainer tries a post whose failure was a moment
 /// before it tells the page the post failed (and the page's own schedule takes it from
 /// there): the provider's own rate-limit waits run inside each try, so three tries is
 /// already a held minute, not a blink.
 const OUTBOX_TRIES_PER_RUN: u32 = 3;
 
+/// Post everything the durable outbox holds, per destination in the order filed,
+/// while different destinations run in parallel (`#2644`).
 pub async fn drain_outbox(state: &AppState) {
     // One run's tries per key: a head that keeps failing for a moment is told to the
     // page as failed after [`OUTBOX_TRIES_PER_RUN`], still filed here, so the page's
