@@ -17164,6 +17164,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 let mut settled: Option<Settled> = None;
                 let mut checked_a_queue = false;
                 let mut young_blocked = false;
+                let mut young_queue: Option<String> = None;
                 // A lineage record created after this delivery started may
                 // not have carried its predecessor's queue yet (a revive
                 // publishes the record before it carries the queue), so an
@@ -17237,6 +17238,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                         Ok(None | Some(QueueMessageState::Cancelled)) => {
                             if young.contains(&queue_name) {
                                 young_blocked = true;
+                                young_queue = Some(queue_name.clone());
                             } else {
                                 checked_a_queue = true;
                             }
@@ -17261,6 +17263,17 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 settled.unwrap_or_else(|| {
                     if checked_a_queue {
                         Settled::Moved
+                    } else if let Some(young_queue) = young_queue {
+                        // Settle on the young lineage queue itself, so
+                        // the aged resolution reads where the prompt
+                        // went; the report waits for that read.
+                        Settled::Uncertain(
+                            format!(
+                                "its agent was just revived as {young_queue} and its queue is still being carried, so its prompt is not typed again here"
+                            ),
+                            Some(young_queue),
+                            false,
+                        )
                     } else {
                         Settled::Uncertain(
                             format!(
@@ -17289,10 +17302,14 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             let settled = match settled {
                 Settled::Moved if new_target.is_none() && verbatim_kind.is_some() => {
                     Settled::Uncertain(
-                        format!(
-                            "{} bound for {old_name} was not moved to the coordinator, where any bridge would type it verbatim; it is reported in its thread instead",
-                            verbatim_kind.unwrap_or_default()
-                        ),
+                        match verbatim_kind {
+                            Some("a `/goal` request") => format!(
+                                "this `/goal` request was not typed into the coordinator, where it would run as a command, and will not be typed again. Please send it again in this thread if you still want it taken there"
+                            ),
+                            _ => format!(
+                                "this approval answer was written for {old_name} and was not offered to the coordinator, whose approval IDs are its own. It has not been applied anywhere; please send it again if it still needs an answer"
+                            ),
+                        },
                         None,
                         true,
                     )
@@ -17428,6 +17445,42 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         let _ = self.close_replies(key);
         self.note_uncertain_reported(key, detail)?;
         Ok(())
+    }
+
+    /// Point one delivery-uncertain request at its renamed agent under
+    /// the state lock (#2744): re-reads it and changes nothing unless it
+    /// is still uncertain for the same (target, token), so a request
+    /// another path just delivered is never put back to uncertain.
+    fn follow_uncertain_target(
+        &self,
+        key: &str,
+        expected_target: &str,
+        expected_token: Option<&str>,
+        new_name: &str,
+        new_token: &str,
+    ) -> Result<bool> {
+        let state_lock =
+            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
+        let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+        let mut record = match self.read_request(key) {
+            Ok(record) => record,
+            Err(ChatRuntimeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if record.phase != RequestPhase::DeliveryUncertain
+            || record.target_agent.as_deref() != Some(expected_target)
+            || record.target_token.as_deref() != expected_token
+        {
+            return Ok(false);
+        }
+        let detail = record.delivery_error.clone();
+        record.target_agent = Some(new_name.to_owned());
+        record.target_token = Some(new_token.to_owned());
+        self.set_delivery_phase_locked(record, RequestPhase::DeliveryUncertain, detail.as_deref())?;
+        Ok(true)
     }
 
     /// Rewrite one waiting request's bound target and phase under the state
@@ -19204,14 +19257,6 @@ fn bound_target_gone(state: &BridgeState, record: &RequestRecord) -> bool {
     bang::resolve_binding(&probe, &snapshot.agents) == bang::BindingResolution::Dead
 }
 
-/// Why a bound request must not be typed yet, or `None` when its bound
-/// agent is verified as the agent it was bound to (#2744). Delivery goes
-/// by name, so between a binding reconcile and this delivery an unrelated
-/// agent could have taken the name: verify the bound (name, token), and
-/// leave any mismatch for the reconcile pass instead of typing into the
-/// wrong agent. Without a registry to read (a state opened without one)
-/// nothing can be verified here and delivery proceeds as it did, guarded
-/// by the reconcile passes.
 /// The new name of a bound request's renamed agent, with its token, when
 /// its (name, token) now resolves as a same-generation follow (#2744):
 /// an already-uncertain request then re-reads that queue, never the old.
@@ -19525,13 +19570,13 @@ fn resolve_uncertain_delivery(
     // A bound agent renamed since this delivery became uncertain: point
     // the record at its new name and re-read that queue, never the old.
     if let Some((new_name, new_token)) = bound_target_follow(state, record) {
-        if let Ok(mut renamed) = state.read_request(key) {
-            renamed.target_agent = Some(new_name.clone());
-            renamed.target_token = Some(new_token);
-            let mut checkpoint = state.read_checkpoint()?;
-            state.write_request_accounted(&renamed, &mut checkpoint)?;
-            state.persist_checkpoint(&mut checkpoint)?;
-        }
+        let _ = state.follow_uncertain_target(
+            key,
+            record.target_agent.as_deref().unwrap_or_default(),
+            record.target_token.as_deref(),
+            &new_name,
+            &new_token,
+        )?;
     }
     let current;
     let record = match state.read_request(key) {
@@ -27840,6 +27885,72 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn raw_goal_without_suffix_settles_uncertain_and_keeps_its_raw_text() {
+        // A raw-marked "/goal X" whose text carries no marker suffix:
+        // it too must never reach the coordinator verbatim, and its raw
+        // text stays on the undecided record.
+        let (state, key, root, registry) = bound_started_fixture("bindfollow-branch-raw-goal");
+        let path = root.join("requests").join(format!("{key}.json"));
+        let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        document["raw_text"] = json!("/goal ship it");
+        document["message"]["text"] = json!("/goal ship it");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let delivery = {
+            let mut delivery = LineageDelivery {
+                withdraw_works: true,
+                ..LineageDelivery::default()
+            };
+            delivery.known.insert("coordinator".to_owned());
+            delivery.known.insert("successor".to_owned());
+            delivery
+        };
+        let outcome = state
+            .reconcile_thread_bindings(&successor_snapshot(), &delivery, true)
+            .unwrap();
+        assert_eq!(outcome.uncertain, vec![key.clone()]);
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.raw_text.as_deref(), Some("/goal ship it"));
+        assert_eq!(record.phase, RequestPhase::DeliveryUncertain);
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn uncertain_request_follows_a_rename_and_reads_the_new_queue() {
+        // An already-uncertain request whose agent renamed: resolution
+        // re-points it and reads the NEW queue, never the old name.
+        let (state, key, root, registry) =
+            bound_started_fixture("bindfollow-branch-follow-uncertain");
+        state
+            .put_delivery_phase(&key, RequestPhase::DeliveryUncertain, Some("stuck"))
+            .unwrap();
+        let mut aged = state.read_request(&key).unwrap();
+        aged.admitted_at_millis = aged.admitted_at_millis.saturating_sub(31 * 60 * 1_000);
+        aged.delivery_started_at_millis = Some(aged.admitted_at_millis);
+        let mut checkpoint = state.read_checkpoint().unwrap();
+        state
+            .write_request_accounted(&aged, &mut checkpoint)
+            .unwrap();
+        state.persist_checkpoint(&mut checkpoint).unwrap();
+        // The registry now carries the same generation as "renamed".
+        fs::rename(
+            registry.join("agents").join("worker"),
+            registry.join("agents").join("renamed"),
+        )
+        .unwrap();
+        let delivery = LineageDelivery::with_queue("renamed", QueueMessageState::Processed);
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert_eq!(result, CoordinatorDeliveryResult::Delivered);
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.target_agent.as_deref(), Some("renamed"));
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
     fn moved_raw_request_is_wrapped_for_the_coordinator_never_typed_verbatim() {
         // Same wrapping for a raw request: its bare text must not be
         // typed verbatim into the coordinator after its binding ends.
@@ -28079,6 +28190,20 @@ pub(crate) mod tests {
         assert_eq!(record.phase, RequestPhase::DeliveryUncertain);
         assert!(delivery.approval_calls.lock().unwrap().is_empty());
         assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        // Delivering the moved key offers no approval either, in this
+        // build or with moved_note stripped, as an old reader sees it.
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(matches!(result, CoordinatorDeliveryResult::Uncertain(_)));
+        let path = root.join("requests").join(format!("{key}.json"));
+        let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        document.as_object_mut().unwrap().remove("moved_note");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(matches!(result, CoordinatorDeliveryResult::Uncertain(_)));
+        assert!(delivery.approval_calls.lock().unwrap().is_empty());
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
         // A live moved record delivered to the coordinator skips the
         // approval offer as well (the new-reader guard).
         let follow = state
@@ -28185,6 +28310,18 @@ pub(crate) mod tests {
             "{reply:?}"
         );
         assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        // No "now goes to the coordinator" notice for an uncertain
+        // outcome: its own report is the only owner-visible word.
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        assert!(
+            transport
+                .submissions
+                .iter()
+                .all(|post| !post.2.contains("now goes to the coordinator")),
+            "{:?}",
+            transport.submissions
+        );
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
@@ -28215,6 +28352,12 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(outcome.uncertain, vec![key.clone()]);
         assert!(outcome.moved.is_empty());
+        // Settled on the young queue itself, and not reported yet: the
+        // carry may still type it, and the aged resolution will read
+        // that queue before telling the owner anything.
+        let record = state.read_request(&key).unwrap();
+        assert_eq!(record.target_agent.as_deref(), Some("successor"));
+        assert!(state.read_reply(&key, 1).is_err());
         assert!(delivery.submitted_agents.lock().unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
