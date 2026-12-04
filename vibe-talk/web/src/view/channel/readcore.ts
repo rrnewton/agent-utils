@@ -50,7 +50,7 @@ import { childByClass } from "../dom/index.ts";
 import { neighbourStayed, rowNeighbours } from "./cardplace.ts";
 import { answeredThread } from "../../core/channels/index.ts";
 import { gapCountFrom } from "../../core/channels/index.ts";
-import { READ_RUN_PEEL_SIZE, isNoise, joinsGroup, readRunText } from "../../present/rows/index.ts";
+import { READ_RUN_PEEL_SIZE, foldedRunText, isNoise, joinsGroup } from "../../present/rows/index.ts";
 import type { CancelSignal, ClockPort } from "../../ports/index.ts";
 
 /** The view on screen in the column being worked on (`selection()`). */
@@ -296,7 +296,7 @@ export interface TimelineViewDependencies {
   openThreadRootId(): string | null;
   isOpenThreadRoot(row: Element, rootId: string | null): boolean;
   readRunWords(row: Element): string;
-  placeInReadRun(row: Element, role: string, count: number, pinned?: number): void;
+  placeInReadRun(row: Element, role: string, count: number, pinned?: number, unread?: number): void;
   isPinnedId(id: unknown): boolean;
   runDaysOf(row: Element): string;
   renderReplyLinks(): void;
@@ -323,7 +323,7 @@ export interface TimelineViewDependencies {
   noiseRenderCount(): void;
   foldedOneIds(key: string): Set<string>;
   foldedOnes: Map<string, Set<string>>;
-  readRuns: { plan(rows: unknown, key: string, joins: unknown, idsFor?: unknown, forcedIds?: Set<string>, isPinned?: (id: string) => boolean): Map<Element, { role: string; count: number; pinned: number }>; open(key: string, ids: string[]): void; peel(key: string, ids: string[]): void };
+  readRuns: { plan(rows: unknown, key: string, joins: unknown, idsFor?: unknown, forcedIds?: Set<string>, isPinned?: (id: string) => boolean, unreadOf?: (row: Element) => number): Map<Element, { role: string; count: number; pinned: number; unread: number }>; open(key: string, ids: string[]): void; peel(key: string, ids: string[]): void };
   /** Fold every revealed row back to its head line: a message out of a fold starts collapsed. */
   collapseRevealed(rows: readonly Element[]): void;
   setReadMode(mode: string): void;
@@ -418,7 +418,7 @@ export interface TimelineView {
   appendChannelRow(arriving: Message, live?: boolean, folded?: boolean): void;
   appendToColumns(arriving: Message, live?: boolean, replayed?: boolean): Message;
   applyReadRuns(): void;
-  readRunPlan(rows: unknown, key: string, joins: unknown, idsFor?: unknown, forcedIds?: Set<string>): Map<Element, { role: string; count: number; pinned: number }>;
+  readRunPlan(rows: unknown, key: string, joins: unknown, idsFor?: unknown, forcedIds?: Set<string>): Map<Element, { role: string; count: number; pinned: number; unread: number }>;
   readRunRows(row: Element): Element[];
   openReadRun(row: Element): void;
   openPinnedRun(row: Element): void;
@@ -2918,8 +2918,11 @@ function appendToColumns(arriving: Message, live = false, replayed = false): Mes
  * of what the gesture means.
  */
 
-function readRunPlan(rows: unknown, key: string, joins: unknown, idsFor: unknown = idsOf, forcedIds: Set<string> = new Set<string>()): Map<Element, { role: string; count: number; pinned: number }> {
-  return readRuns.plan(rows, key, joins, idsFor, forcedIds, (id: string) => deps.isPinnedId(id));
+function readRunPlan(rows: unknown, key: string, joins: unknown, idsFor: unknown = idsOf, forcedIds: Set<string> = new Set<string>()): Map<Element, { role: string; count: number; pinned: number; unread: number }> {
+  // `#2691`: a run's unread count from its rows' real read state, so a Shift+O fold of unread
+  // rows says "M unread" and never calls them read.
+  return readRuns.plan(rows, key, joins, idsFor, forcedIds, (id: string) => deps.isPinnedId(id),
+    (row: Element) => (rowIsRead(row) ? 0 : idsOf(row).length));
 }
 
 /**
@@ -2959,17 +2962,17 @@ function applyReadRuns(): void {
     ((readModes.mode() === "fold" && rowIsRead(row)) || idsOf(row).some((id) => forced.has(id))),
     idsOf, forced) : new Map();
   listState().runRows = placed.size;
-  const want = (row: Element) => placed.get(row) || { role: null, count: 0, pinned: 0 };
+  const want = (row: Element) => placed.get(row) || { role: null, count: 0, pinned: 0, unread: 0 };
   const changed = rows.some((row: Element) => {
-    const { role, count, pinned } = want(row);
+    const { role, count, pinned, unread } = want(row);
     return (row.getAttribute("data-read-run") || null) !== role ||
-      (role === "head" && readRunWords(row) !== readRunText(count, runDaysOf(row), pinned));
+      (role === "head" && readRunWords(row) !== foldedRunText(count, unread, runDaysOf(row), pinned));
   });
   if (!changed) return;
   const apply = () => {
     for (const row of rows) {
-      const { role, count, pinned } = want(row);
-      placeInReadRun(row, role, count, pinned);
+      const { role, count, pinned, unread } = want(row);
+      placeInReadRun(row, role, count, pinned, unread);
     }
   };
   // Only where the list is the one on screen: anywhere else there is no reader in it to hold.

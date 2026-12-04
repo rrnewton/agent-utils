@@ -1622,15 +1622,13 @@ li.discord-message[data-root-continuation] .thread-replies {
 }
 
 /* ...and every other card's edge and unread count grey, while the highlighted one shows: a card the
-   filters hide greys nothing. `#440 thread-card-pack-toggle`: and, by the same rule, a read thread's card
-   under Unpack unread, packed while the unread ones stand unpacked, and in no other state. */
-.side-cards[data-lit] > .side-card-row:not([data-highlighted]),
-.side-cards[data-unpack="unread"] > .side-card-row[data-thread-read] {
+   filters hide greys nothing. (The grey edge a read card wore under the old Unpack unread went
+   with that state, `#2691`.) */
+.side-cards[data-lit] > .side-card-row:not([data-highlighted]) {
   border-left-color: var(--thread-grey);
 }
 
-.side-cards[data-lit] > .side-card-row:not([data-highlighted]) .side-card-unread,
-.side-cards[data-unpack="unread"] > .side-card-row[data-thread-read] .side-card-unread {
+.side-cards[data-lit] > .side-card-row:not([data-highlighted]) .side-card-unread {
   color: var(--muted);
 }
 
@@ -1640,7 +1638,7 @@ li.discord-message[data-root-continuation] .thread-replies {
    cards into runs and Hide read leaves them out before this is seen; under Show read this is
    what says the thread wants nothing. The desaturation drains the edge's colour with the rest
    of the card, as it drains a read row's speaker tint; the grey-edge RULE above, which recolours
-   the edge itself, stays Unpack unread's alone. The card heading an open thread is never
+   the edge itself, stays the lit cards' alone. The card heading an open thread is never
    marked read, so it never recedes. */
 .side-card-row[data-thread-read] {
   --row-opacity: 0.42;

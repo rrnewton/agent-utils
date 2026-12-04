@@ -64,21 +64,25 @@ const reactionKey = (reaction: ReactionFace): string =>
 const reactionText = (tally: ReactionFace): string => (tally.custom ? `:${tally.emoji}:` : tally.emoji);
 
 /**
- * What a collapsed run's line says: how many, and the days it brings (`#250 date-separators`), held
- * together as a gap's line is (`lineWords`) so a narrow line breaks only between the two.
+ * What every folded run's line says (`#2691 vibe-talk-thread-list-pack-unpack-last-k`): how many
+ * messages it folds, and how many of them are unread where any are — counted from the folded
+ * rows' real read state, never assumed, so a hand-folded run of unread rows (Shift+O) says so
+ * and never calls them read. The days it brings (`#250 date-separators`) are held together as a
+ * gap's line is (`lineWords`) so a narrow line breaks only between the two. The one wording for
+ * the thread-list card runs, the Fold read runs and the manual folds alike.
  */
-const readRunText = (count: number, days = "", pinned = 0): string => lineWords(
-  `… ${count} read message${count === 1 ? "" : "s"}${pinned > 0 ? `, ${pinned} pinned` : ""}`, days);
+const foldedRunText = (count: number, unread = 0, days = "", pinned = 0): string => lineWords(
+  `… ${count} folded message${count === 1 ? "" : "s"}${unread > 0 ? `, ${unread} unread` : ""}${pinned > 0 ? `, ${pinned} pinned` : ""}`, days);
 
 /** Words held together with no-break spaces, as `lineWords` holds each side of its dot. */
 const heldWords = (words: string): string => words.replace(/ /g, "\u00a0").replace(/–/g, "–\u2060");
 
 /**
- * The main line's share of a pinned run's sentence (`#1854`): "… N read messages," — the pinned
+ * The main line's share of a pinned run's sentence (`#1854`): "… N folded messages," — the pinned
  * words themselves are the separate target beside it, so the line ends at the comma they follow.
  */
-const readRunHeadText = (count: number): string =>
-  heldWords(`… ${count} read message${count === 1 ? "" : "s"},`);
+const foldedRunHeadText = (count: number, unread = 0): string =>
+  heldWords(`… ${count} folded message${count === 1 ? "" : "s"}${unread > 0 ? `, ${unread} unread` : ""},`);
 
 /** The tail after the pinned target (`#1854`): the days and closing ellipsis, or the ellipsis alone. */
 const readRunTailText = (days = ""): string => (days ? `\u00b7\u00a0${heldWords(days)}\u00a0…` : "…");
@@ -123,14 +127,6 @@ function cardGapWords(messages: number, threads: number, exact: boolean, onlyCar
   return lineWords(`… ${counted}`, "");
 }
 
-/** What the line of a run over the cards says: how many read threads, and read messages of Main's. */
-function cardRunText(threads: number, messages: number): string {
-  const parts: string[] = [];
-  if (threads > 0) parts.push(`${threads} read thread${threads === 1 ? "" : "s"}`);
-  if (messages > 0) parts.push(`${messages} read message${messages === 1 ? "" : "s"}`);
-  return `… ${parts.join(" and ")}`;
-}
-
 export {
   ELIDED_MIN_CHARS,
   ELIDED_MIN_WORDS,
@@ -138,17 +134,16 @@ export {
   UNDO_NAME_CHARS,
   cardGapWords,
   cardMaxLinesWords,
-  cardRunText,
   collapsedLinesWords,
   elisionLabel,
+  foldedRunHeadText,
+  foldedRunText,
   gapWords,
   lineLabel,
   lineWords,
   reactionKey,
   reactionText,
-  readRunHeadText,
   readRunTailText,
-  readRunText,
   undoLabel,
   undoName,
 };

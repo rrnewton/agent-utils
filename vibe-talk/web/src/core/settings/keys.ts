@@ -41,6 +41,9 @@ export const SYNCED_SETTING_KEYS: readonly string[] = [
   // generates no message summary while it is off.
   "vibe-talk.voice.summarize-collapsed",
   "vibe-talk.voice.threads-unpacked",
+  // `#2691 vibe-talk-thread-list-pack-unpack-last-k`. Unpacked's scope and the reader's K.
+  "vibe-talk.voice.threads-unpack-scope",
+  "vibe-talk.voice.threads-unpack-last-k",
   "vibe-talk.voice.thread-card-states",
   "vibe-talk.voice.threads-main",
   "vibe-talk.voice.thread-order",

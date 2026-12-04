@@ -1,6 +1,7 @@
 // Folding a message from the keyboard (`#295 shift-e-read-collapse`, `#480 fold-one-message-key`, `#280
 // scroll-stability`; `#624 voice-page-modularity`, moved from the legacy script into view/shell for the plan's
-// step 17): Shift+O folds the selected message away into a line of read messages and steps above it, and Shift+E's
+// step 17): Shift+O folds the selected message away into the one fold line (`#2691`: it counts the
+// folded rows' real read state, so unread rows it folds say "M unread", never "read") and steps above it, and Shift+E's
 // fold keeps what the reader is looking at where it was. Marking read and Done, the folds and runs, and drawing
 // the lists are the page's.
 

@@ -1494,8 +1494,7 @@ test("`#612 view-stability`: a thread unpacked and being read, its replies filli
     await showDiscord(page, messages);
     await press(page, page.el("scroll-area"), "3", { ctrlKey: true });
     assert.equal(page.el("screen-main").getAttribute("data-columns"), "list", "the premise is the Threads view");
-    // Unpack all (`#440`: Pack all, Unpack unread, Unpack all).
-    await page.el("side-unpack").click();
+    // Unpacked (`#2691`: one Packed/Unpacked toggle).
     await page.el("side-unpack").click();
     await page.settle();
     const block = page.el("side-cards").children.filter((li) => li.getAttribute("data-unpack-thread") === "spaces/A/threads/t3");
@@ -1711,7 +1710,7 @@ test("`#432 read-mode-unify`: Fold read by h draws the run lines the button draw
     return runLines(page, "discord-log");
   };
   const byKey = await lines("key");
-  assert.ok(byKey.length > 0 && byKey[0].replace(/\s+/g, " ").startsWith("… 3 read messages"), `h drew no run line: ${byKey}`);
+  assert.ok(byKey.length > 0 && byKey[0].replace(/\s+/g, " ").startsWith("… 3 folded messages"), `h drew no run line: ${byKey}`);
   assert.deepStrictEqual(byKey, await lines("button"), "h and the button draw different lines");
 });
 
@@ -1720,7 +1719,7 @@ test("`#432 read-mode-unify`: under Fold read each run of read threads over the 
   const { page } = await wholeReadColumns(6, [0, 1, 2, 4, 5]);
   await readModeTo(page, "Fold read");
   const card = (i) => cardRow(page, `spaces/A/threads/t${i}`);
-  assert.deepStrictEqual(runLines(page, "side-cards"), ["… 3 read threads"], "the run of read threads is not one line saying three");
+  assert.deepStrictEqual(runLines(page, "side-cards"), ["… 3 folded messages …"], "the run of read threads is not one line saying three");
   assert.equal(card(0).getAttribute("data-read-run"), "head");
   assert.ok(card(1).hidden && card(2).hidden, "the run's other cards are drawn");
   assert.ok(!card(3).hidden && !card(4).hidden && !card(5).hidden, "a card outside the run is hidden");
@@ -1732,14 +1731,13 @@ test("`#432 read-mode-unify`: under Fold read each run of read threads over the 
   assert.deepStrictEqual(runLines(page, "side-cards"), [], "the tap did not open the run");
   assert.ok([0, 1, 2].every((i) => !card(i).hidden), "the opened run's cards are not all drawn");
   await page.el("side-unpack").click();
-  await page.el("side-unpack").click();
   await page.settle();
   assert.deepStrictEqual(runLines(page, "side-cards"), [], "a redraw folded the opened run again");
   // Another read mode and back folds it again (as a list of messages does).
   await readModeTo(page, "Show read");
   assert.deepStrictEqual(runLines(page, "side-cards"), [], "Show read drew a run line");
   await readModeTo(page, "Fold read");
-  assert.deepStrictEqual(runLines(page, "side-cards"), ["… 3 read threads"]);
+  assert.deepStrictEqual(runLines(page, "side-cards"), ["… 3 folded messages …"]);
   // One unread reply in t1 makes it unread, and the run of three is broken.
   const unreadReply = await manyThreadColumns(6, (p) => {
     for (const i of [0, 1, 2, 4, 5]) p.dealtWith.add(String(300 + 2 * i));
@@ -1752,7 +1750,7 @@ test("`#432 read-mode-unify`: under Fold read each run of read threads over the 
 test("`#432 read-mode-unify`: the search opens the runs of read threads while it chooses cards, as it opens runs of messages, and they fold again when it closes", async () => {
   const { page } = await wholeReadColumns(6, [0, 1, 2, 4, 5]);
   await readModeTo(page, "Fold read");
-  assert.deepStrictEqual(runLines(page, "side-cards"), ["… 3 read threads"], "the premise is a folded run");
+  assert.deepStrictEqual(runLines(page, "side-cards"), ["… 3 folded messages …"], "the premise is a folded run");
   await page.el("search-toggle").click();
   await page.el("search-field").setValue("thread 1");
   await page.settle();
@@ -1761,20 +1759,19 @@ test("`#432 read-mode-unify`: the search opens the runs of read threads while it
   await page.el("search-field").setValue("");
   await page.el("search-toggle").click();
   await page.settle();
-  assert.deepStrictEqual(runLines(page, "side-cards"), ["… 3 read threads"], "the run did not fold again once the search closed");
+  assert.deepStrictEqual(runLines(page, "side-cards"), ["… 3 folded messages …"], "the run did not fold again once the search closed");
 });
 
 test("`#432 read-mode-unify`: unpacked, a folded run of read threads takes their unpacked rows behind its line, and Enter on the line opens it", async () => {
   const { page } = await wholeReadColumns(4, [0, 1, 2]);
   await press(page, page.el("scroll-area"), "3", { ctrlKey: true });
   assert.equal(page.el("screen-main").getAttribute("data-columns"), "list", "the premise is the Threads view");
-  // Unpack all (`#440`: Pack all, Unpack unread, Unpack all), so the read threads are unpacked too.
-  await page.el("side-unpack").click();
+  // Unpacked (`#2691`), so the read threads are unpacked too.
   await page.el("side-unpack").click();
   await page.settle();
   await readModeTo(page, "Fold read");
   const blockOf = (i) => page.el("side-cards").children.filter((li) => li.getAttribute("data-unpack-thread") === `spaces/A/threads/t${i}`);
-  assert.deepStrictEqual(runLines(page, "side-cards").filter((words) => words.includes("thread")), ["… 3 read threads"]);
+  assert.deepStrictEqual(runLines(page, "side-cards").filter((words) => words.includes("folded")), ["… 3 folded messages …"]);
   assert.ok([0, 1, 2].every((i) => blockOf(i).every((li) => li.hidden)), "a folded thread's unpacked rows are drawn");
   assert.ok(blockOf(3).some((li) => !li.hidden), "the unread thread's rows are hidden");
   const head = cardRow(page, "spaces/A/threads/t0");
@@ -1799,7 +1796,7 @@ test("`#432 read-mode-unify`: with Main channel on, a run takes the read main-ch
   assert.deepStrictEqual(cardsListed(page), ["main:200", "card:spaces/A/threads/one & two", "card:spaces/A/threads/another", "main:210"],
     "the premise: Main's 200, both cards, then 210");
   await readModeTo(page, "Fold read");
-  assert.deepStrictEqual(runLines(page, "side-cards"), ["… 2 read threads and 1 read message"],
+  assert.deepStrictEqual(runLines(page, "side-cards"), ["… 3 folded messages …"],
     "the run of Main's read message and two read threads does not say both");
 });
 

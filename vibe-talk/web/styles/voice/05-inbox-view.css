@@ -1139,15 +1139,6 @@
   content: none;
 }
 
-/* Where its card's edge goes grey, the triangle goes with it: a read card under Unpack unread, by
-   the rule at the cards below (`#440 thread-card-pack-toggle`). The block's first row stands
-   straight after its card, so the rule reaches the triangle through that card. (The highlighted
-   card's greying never meets a triangle: a card is highlighted only where cards do not cycle to
-   unpacked, and unpacked only where nothing is highlighted.) */
-#side-cards[data-unpack="unread"] > .side-card-row[data-thread-read] + li[data-unpack-thread] .unpack-pack {
-  color: var(--thread-grey);
-}
-
 #side-log .reply-ungather:active,
 #side-cards .reply-ungather:active,
 #discord-log .reply-ungather:active,

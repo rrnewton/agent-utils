@@ -21,6 +21,8 @@ interface RunPlace {
   role: string;
   count: number;
   pinned: number;
+  /** Of the run's messages, how many are unread, from the rows' real read state (`#2691`); the head's count. */
+  unread: number;
 }
 
 /** The runs of read messages, and the ones the reader opened (`createReadRuns`). */
@@ -56,7 +58,7 @@ interface ReadRuns {
    * it themselves — and the last row may join for one, where a read run never takes it.
    */
   plan<Row>(rows: readonly Row[], key: string, joins: (row: Row) => boolean, idsFor: (row: Row) => string[],
-    forcedIds?: ReadonlySet<string>, isPinned?: (id: string) => boolean): Map<Row, RunPlace>;
+    forcedIds?: ReadonlySet<string>, isPinned?: (id: string) => boolean, unreadOf?: (row: Row) => number): Map<Row, RunPlace>;
 }
 
 /** The read runs' owner, with no run opened. */
@@ -97,7 +99,8 @@ function createReadRuns(): ReadRuns {
       peeledReadRuns.clear();
     },
     plan<Row>(rows: readonly Row[], key: string, joins: (row: Row) => boolean, idsFor: (row: Row) => string[],
-      forcedIds: ReadonlySet<string> = new Set<string>(), isPinned: (id: string) => boolean = () => false): Map<Row, RunPlace> {
+      forcedIds: ReadonlySet<string> = new Set<string>(), isPinned: (id: string) => boolean = () => false,
+      unreadOf: (row: Row) => number = () => 0): Map<Row, RunPlace> {
       const opened = openedReadRuns.get(key) || new Set<string>();
       const peeled = peeledReadRuns.get(key) || new Set<string>();
       const placed = new Map<Row, RunPlace>();
@@ -105,7 +108,8 @@ function createReadRuns(): ReadRuns {
       const place = (part: Row[]): void => {
         const ids = part.flatMap(idsFor);
         const pinned = ids.filter((id) => isPinned(id)).length;
-        part.forEach((row, index) => placed.set(row, { role: index === 0 ? "head" : "member", count: ids.length, pinned }));
+        const unread = part.reduce((sum, row) => sum + unreadOf(row), 0);
+        part.forEach((row, index) => placed.set(row, { role: index === 0 ? "head" : "member", count: ids.length, pinned, unread }));
       };
       const close = (): void => {
         const ids = run.flatMap(idsFor);

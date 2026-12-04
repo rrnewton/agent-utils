@@ -6,7 +6,7 @@
 
 import type { Message } from "../../contract/index.ts";
 import type { UnpackChoice } from "../../core/channels/index.ts";
-import { CARD_STATES, UNPACK_MODE_NAMES, UNPACK_MODE_SAID } from "../../present/rows/index.ts";
+import { CARD_STATES, UNPACK_MODE_NAMES, UNPACK_MODE_SAID, UNPACK_SCOPE_NAMES } from "../../present/rows/index.ts";
 import type { CardBinding } from "../../present/rows/index.ts";
 import { rowShown } from "./rows.ts";
 import { childByClass, nodeWithin, setAttributeIfChanged, setTextIfChanged } from "../dom/index.ts";
@@ -25,6 +25,10 @@ export interface PackControlsDependencies {
     choose(channel: string, id: string, state: string): void;
     nextMode(): string;
     choiceOf(channel: string, id: string): string;
+    scope(): string;
+    setScope(scope: string): void;
+    lastK(): number;
+    setLastK(k: number): void;
   };
   cardView(choice: CardChoice): { mode: string; cut: { head: number } | null; body(): Node | null };
   cardsCycle(): boolean;
@@ -63,6 +67,9 @@ export interface PackControlsDependencies {
 export interface PackControls {
   renderUnpackToggle(): void;
   setUnpackMode(mode: string): void;
+  renderUnpackScope(): void;
+  setUnpackScope(scope: string): void;
+  setUnpackLastK(k: number): void;
   setCardState(id: string, state: string): void;
   cycleCardState(choice: CardChoice, row: Element | null): void;
   packThread(id: string): void;
@@ -144,10 +151,11 @@ export function createPackControls(deps: PackControlsDependencies): PackControls
 // be to pack read threads and unpack any with non-zero unread child messages ... ONLY in this middle state
 // I would also like to render as grey the colorful left sidebar of the READ cards".
 //
-//   * UNPACK, THREE WAYS: Pack all, Unpack unread (a thread with any unread message unpacked, a read one
-//     packed, by `threadIsRead`), Unpack all; the chip says which, and a press or u goes on to the next.
-//     Kept on the server for every device (`#457 settings-server-side`). Only in Unpack unread is a read card's colour strip grey, by the very rule that
-//     greys the other cards while one is highlighted (web/voice.css).
+//   * UNPACK, ONE TOGGLE AND ITS SCOPE (`#2691`, replacing the three ways): Packed or Unpacked; the
+//     chip says which, and a press or u goes to the other. While Unpacked, its own controls say how
+//     much stands open: All, or Last K (K the reader's number, 3 until they say otherwise), the older
+//     messages folded behind the one fold line in each block. Kept on the server for every device
+//     (`#457 settings-server-side`), the scope and K beside the state.
 //   * EACH THREAD, THREE WAYS, in the Threads view only: a click on its card, or Enter or o on it, goes
 //     collapsed (three lines) -> whole, nothing unpacked -> whole with its messages unpacked -> collapsed.
 //     A summarized card (`#405`), written to fit, skips the middle state: whole and three lines are the
@@ -156,7 +164,7 @@ export function createPackControls(deps: PackControlsDependencies): PackControls
 //     thread of the channel back to it. Kept on the server with Unpack (`THREAD_CARD_STATES_KEY`, `#457 settings-server-side`).
 //   * PACKED IN PLACE: the up triangle in the first unpacked row's gutter, where All's bridge has its X, or
 //     ^ on a thread's card or row, packs it, its card held where it is on the screen; a thread read under
-//     Unpack unread packs where it is too (`keepingCardPlace`), its card staying in the list.
+//     Packing packs where it is too (`keepingCardPlace`), its card staying in the list.
 
 // Unpack's state and each thread's own choice of its card, and how both are kept, are
 // web/src/present/rows' (`createCardPacking`: UNPACK_MODES, UNPACK_MODE_NAMES, UNPACK_MODE_SAID,
@@ -195,7 +203,10 @@ function cardState(choice: CardChoice, read: boolean): string {
   if (!cardsCycle()) return "collapsed";
   const own = cardPacking.choiceOf(String(selectedChannelId()), choice.id);
   if (own) return own;
-  return cardPacking.mode() === "all" || (cardPacking.mode() === "unread" && !read) ? "unpacked" : "collapsed";
+  // `#2691`: Unpacked unpacks every thread; how much of it stands open is the scope's,
+  // which the block itself applies (`placeUnpackRuns`). `read` no longer chooses.
+  void read;
+  return cardPacking.mode() === "unpacked" ? "unpacked" : "collapsed";
 }
 
 /**
@@ -209,12 +220,60 @@ function renderUnpackToggle() {
   const offered = columns.side.mode === "list" && layoutShown.threadList();
   if (button.hidden === offered) button.hidden = !offered;
   const unpackMode = cardPacking.mode();
-  const pressed = unpackMode === "all" ? "true" : unpackMode === "unread" ? "mixed" : "false";
+  const pressed = unpackMode === "unpacked" ? "true" : "false";
   if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
   setTextIfChanged(button, UNPACK_MODE_NAMES[unpackMode] as string);
   const next = UNPACK_MODE_NAMES[cardPacking.nextMode()];
   const title = `${UNPACK_MODE_NAMES[unpackMode]}. Press for ${(next as string).toLowerCase()}`;
   if (button.title !== title) button.title = title;
+  renderUnpackScope();
+}
+
+/**
+ * Unpacked's own controls (`#2691`): All, or Last K with the reader's K in its field.
+ * Offered only while Unpacked is, over the Threads view's cards as the toggle is; changing
+ * them keeps every thread's own choice and the reader's place, as the toggle does.
+ */
+function renderUnpackScope() {
+  const box = leftEl("side-unpack-scope");
+  const offered = columns.side.mode === "list" && layoutShown.threadList() && cardPacking.mode() === "unpacked";
+  if (box.hidden === offered) box.hidden = !offered;
+  if (!offered) return;
+  const scope = cardPacking.scope();
+  for (const [id, name] of [["side-unpack-all", "all"], ["side-unpack-lastk", "lastk"]] as const) {
+    const button = leftEl(id);
+    const pressed = scope === name ? "true" : "false";
+    if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
+    setTextIfChanged(button, UNPACK_SCOPE_NAMES[name] as string);
+  }
+  const field = leftEl("side-unpack-k") as HTMLInputElement;
+  const k = String(cardPacking.lastK());
+  if (document.activeElement !== field && field.value !== k) field.value = k;
+}
+
+/** The reader chose how much of each thread stands open: kept, the cards drawn again in place. */
+function setUnpackScope(scope: string): void {
+  cardPacking.setScope(scope);
+  renderUnpackScope();
+  redrawKeepingPlace();
+}
+
+/** The reader's K: kept, the cards drawn again in place; no K, nothing changes. */
+function setUnpackLastK(k: number): void {
+  const before = cardPacking.lastK();
+  cardPacking.setLastK(k);
+  if (cardPacking.lastK() === before) { renderUnpackScope(); return; }
+  renderUnpackScope();
+  redrawKeepingPlace();
+}
+
+/** The cards drawn again with the reader's place kept, as `setUnpackMode` keeps it. */
+function redrawKeepingPlace(): void {
+  cardsDrawn.forget();
+  if (!sideColumnUp()) return;
+  const still = stillCardOnScreen();
+  if (still !== null) keepingCardStill(still, renderSideColumn);
+  else keepingCardPlace(renderSideColumn);
 }
 
 /**
@@ -225,13 +284,7 @@ function renderUnpackToggle() {
 function setUnpackMode(mode: string): void {
   cardPacking.setMode(mode, String(selectedChannelId()));
   renderUnpackToggle();
-  cardsDrawn.forget();
-  if (!sideColumnUp()) return;
-  // `#459 pack-keeps-card-still`. The card the reader is plainly on held still, as one packed by itself is;
-  // with none, their place kept as for any change to the cards.
-  const still = stillCardOnScreen();
-  if (still !== null) keepingCardStill(still, renderSideColumn);
-  else keepingCardPlace(renderSideColumn);
+  redrawKeepingPlace();
 }
 
 /**
@@ -499,7 +552,7 @@ function countSideCard(row: HTMLElement, { choice, age, replies, unread, read, s
  */
 
   return {
-    renderUnpackToggle, setUnpackMode, setCardState, cycleCardState, packThread,
+    renderUnpackToggle, setUnpackMode, renderUnpackScope, setUnpackScope, setUnpackLastK, setCardState, cycleCardState, packThread,
     packFromKeyboard, unpackFromKeyboard, cardRow, sideCard, countSideCard, cardState, packButton,
     dispose() { disposed = true; },
   };

@@ -41,6 +41,10 @@ export interface SideControlsDependencies {
   searchReplies(): unknown;
   /** `#404`, `#419`, `#426`: Unpack, Main channel and the order, each the next in turn. */
   nextUnpack(): unknown;
+  /** `#2691`: Unpacked's scope — All, or Last K with the reader's K from its field. */
+  unpackAll(): unknown;
+  unpackLastK(): unknown;
+  unpackLastKField(field: HTMLInputElement): unknown;
   toggleMainRows(): unknown;
   nextOrder(): unknown;
 }
@@ -95,6 +99,10 @@ export function mountSideControls(deps: SideControlsDependencies): SideControls 
   listen(leftEl("side-search-replies"), "click", () => deps.searchReplies());
   // `#404 threads-unpack-all`. Every thread's messages under its card, in the Threads view.
   listen(leftEl("side-unpack"), "click", () => deps.nextUnpack());
+  // `#2691`: how much of each thread stands open while Unpacked, and the reader's K.
+  listen(leftEl("side-unpack-all"), "click", () => deps.unpackAll());
+  listen(leftEl("side-unpack-lastk"), "click", () => deps.unpackLastK());
+  listen(leftEl("side-unpack-k"), "change", () => deps.unpackLastKField(leftEl("side-unpack-k") as HTMLInputElement));
   listen(leftEl("side-main"), "click", () => deps.toggleMainRows());
   // `#426 threads-sort-toggle`. The cards' order, in the Threads view.
   listen(leftEl("side-order"), "click", () => deps.nextOrder());

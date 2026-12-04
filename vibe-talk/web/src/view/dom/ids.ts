@@ -767,6 +767,10 @@ export interface ElementById {
   "side-title": HTMLSpanElement;
   "side-tools": HTMLDivElement;
   "side-unpack": HTMLButtonElement;
+  "side-unpack-all": HTMLButtonElement;
+  "side-unpack-k": HTMLInputElement;
+  "side-unpack-lastk": HTMLButtonElement;
+  "side-unpack-scope": HTMLSpanElement;
   "signin-form": HTMLFormElement;
   "signin-server-url": HTMLElement;
   "single-keys": HTMLInputElement;

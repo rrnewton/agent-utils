@@ -688,7 +688,7 @@ for (const mode of ["Show read", "Fold read"]) {
     assert.equal(foldButton(answer()).getAttribute("aria-expanded"), "true");
     assert.equal(answer().getBoundingClientRect().top, top, "the read behind the held rows moved the landed message");
     if (mode === "Fold read") {
-      assert.equal(readRunLineOf(rowWithId(page, runId(1))).textContent, "… 12 read messages …",
+      assert.equal(readRunLineOf(rowWithId(page, runId(1))).textContent, "… 12 folded messages …",
         "the read messages the read brought above the landing were not collapsed");
     }
   });
@@ -783,7 +783,7 @@ function entryLayout(page) {
 // root, and the rule that keeps the root above the first unread when both fit could not apply when
 // the held rows landed. It applies when the read behind them brings the root: the thread ends as one
 // entered with every row of it held. The owner's words for Fold read: "show the thread root then
-// '… 45 read messages …' then the expanded next message".
+// '… 45 folded messages …' then the expanded next message".
 for (const [mode, read, tail, held] of [
   ["Fold read", 12, RUN_TAIL, 5],
   ["Show read", 2, [...RUN_TAIL, ["agent", true], ["own", true]], 7],
@@ -817,7 +817,7 @@ for (const [mode, read, tail, held] of [
     const covered = await enter(SCRIPT, false);
     assert.equal(covered.rootAtHead, true, "the premise: entered with every row held, the thread opens on its root");
     assert.ok(covered.answer > covered.root, "the premise: the answer is under the root");
-    assert.equal(covered.line, mode === "Fold read" ? "… 12 read messages …" : null);
+    assert.equal(covered.line, mode === "Fold read" ? "… 12 folded messages …" : null);
     assert.deepStrictEqual(await enter(SCRIPT, true), covered,
       "the read behind the held rows left the root off screen above the answer");
     // ...and the same when a live message overtakes that read, which then lands as a page folded into
@@ -942,7 +942,7 @@ test("...and a root the landing put at the head stays there when the reader open
     const answer = () => rowWithId(page, runId(500));
     assert.ok(atTheHead(page, root()), `the thread did not open on its root, at ${root().getBoundingClientRect().top}px; this proves nothing`);
     const line = readRunLineOf(rowWithId(page, runId(1)));
-    assert.equal(line && line.textContent, "… 12 read messages …", "no line for the read run; this proves nothing");
+    assert.equal(line && line.textContent, "… 12 folded messages …", "no line for the read run; this proves nothing");
     const top = root().getBoundingClientRect().top;
     await line.click();
     await page.settle();
@@ -1111,7 +1111,7 @@ test("Fold read: a switch from All to Main keeps the reader's message by the lin
     assert.equal(rowWithId(page, "306").getBoundingClientRect().top, 0, "the fixture could not put 306 at the top");
     await pickThread(page, "main");
     const line = rowWithId(page, "304");
-    assert.equal(readRunLineOf(line) && readRunLineOf(line).textContent, "… 3 read messages …",
+    assert.equal(readRunLineOf(line) && readRunLineOf(line).textContent, "… 3 folded messages …",
       "Main did not collapse 304, 306 and 308; this proves nothing");
     assert.equal(rowWithId(page, "306").getAttribute("data-read-run"), "member");
     return line.getBoundingClientRect().top;
@@ -1222,18 +1222,18 @@ test("`#480 fold-one-message-key`: Shift+O folds one message away, marks it read
   // One unread reply folded away on its own, in Show read: a line of one, the selection above it.
   await shiftO(row(501));
   assert.equal(row(501).getAttribute("data-read-run"), "head", "one folded message drew no line");
-  assert.equal(readRunLineOf(row(501)).textContent, "… 1 read message …");
+  assert.equal(readRunLineOf(row(501)).textContent, "… 1 folded message …");
   assert.equal(row(501).getAttribute("data-archived"), "true", "folding a message away did not mark it read");
   assert.equal(selectedId(page), runId(500), "the selection did not step to the message above");
   // Again and again from where the selection landed: adjacent folds merge into one counted line.
   await shiftO(focused(page));
   assert.equal(row(500).getAttribute("data-read-run"), "head");
   assert.equal(row(501).getAttribute("data-read-run"), "member", "adjacent folded messages did not merge");
-  assert.equal(readRunLineOf(row(500)).textContent, "… 2 read messages …");
+  assert.equal(readRunLineOf(row(500)).textContent, "… 2 folded messages …");
   assert.equal(selectedId(page), runId(2));
   await shiftO(focused(page));
   await shiftO(focused(page));
-  assert.equal(readRunLineOf(row(1)).textContent, "… 4 read messages …", "the run did not grow to the root");
+  assert.equal(readRunLineOf(row(1)).textContent, "… 4 folded messages …", "the run did not grow to the root");
   assert.equal(selectedId(page), runId(0), "the selection did not arrive on the root");
   // The root stays, and the key says so rather than folding the thread's first message.
   await shiftO(focused(page));
@@ -1271,7 +1271,7 @@ test("Fold read: a thread opens on its root, one line for the read run, and the 
   assert.equal(rows[1].getAttribute("data-read-run"), "head");
   const line = readRunLineOf(rows[1]);
   assert.ok(line, "the run has no line");
-  assert.equal(line.textContent, "… 12 read messages …");
+  assert.equal(line.textContent, "… 12 folded messages …");
   assert.equal(line.hidden, false);
   // It goes when it opens the run, so it never says it is open: an `aria-expanded` would stay "false".
   assert.equal(line.hasAttribute("aria-expanded"), false, "the line claims a state it never has");
@@ -1400,7 +1400,7 @@ test("Fold read collapses runs of two rows or more, split by unread messages, ne
   assert.equal(role("8800000000000000002"), null, "a single read message was collapsed");
   // The combined row and the read one after it: two rows, three messages.
   assert.equal(role("8800000000000000004"), "head");
-  assert.equal(readRunLineOf(rowWithId(page, "8800000000000000004")).textContent, "… 3 read messages …",
+  assert.equal(readRunLineOf(rowWithId(page, "8800000000000000004")).textContent, "… 3 folded messages …",
     "the line counted rows, not the messages in them");
   assert.equal(role("8800000000000000006"), "member");
   assert.equal(role("8800000000000000003"), null, "an unread message was collapsed");
@@ -1445,14 +1445,14 @@ test("Fold read: a fold with a pin names it, and tapping the pin count shows onl
   const tailOf = (li) => li.children.find((node) => node.className === "read-run-tail");
   const separatorWords = (li) => [readRunLineOf(li), pinsButton(li), tailOf(li)]
     .filter((node) => node && !node.hidden).map((node) => node.textContent.replace(/\u00a0/g, " ")).join(" ");
-  assert.match(separatorWords(head()), /^… 6 read messages, 1 pinned( · .+)? …$/);
-  assert.equal(readRunLineOf(head()).textContent.replace(/\u00a0/g, " "), "… 6 read messages,",
+  assert.match(separatorWords(head()), /^… 6 folded messages, 1 pinned( · .+)? …$/);
+  assert.equal(readRunLineOf(head()).textContent.replace(/\u00a0/g, " "), "… 6 folded messages,",
     "the main line does not end where the pinned target begins");
   const button = pinsButton(head());
   assert.ok(button && !button.hidden, "the pinned count is not a separate target");
   assert.equal(button.textContent, "1 pinned", "the pinned words are not the target itself");
   assert.equal(button.getAttribute("aria-label"), "Show 1 pinned message in this folded run");
-  assert.equal(readRunLineOf(head()).getAttribute("aria-label"), "Show 6 read messages");
+  assert.equal(readRunLineOf(head()).getAttribute("aria-label"), "Show 6 folded messages");
   assert.ok(tailOf(head()) && !tailOf(head()).hidden, "the separator tail after the pinned target is missing");
   // Tapping the pinned count reveals only the pinned row, splitting the fold.
   await button.click();
@@ -1460,8 +1460,8 @@ test("Fold read: a fold with a pin names it, and tapping the pin count shows onl
   const visible = page.el("discord-log").children.filter((li) => !li.hidden);
   assert.deepStrictEqual(visible.map((li) => li.getAttribute("data-id")), [ids[0], ids[2], ids[3], ids[6]],
     "the pinned split did not leave separators before and after the pinned row");
-  assert.match(readRunLineOf(rowWithId(page, ids[0])).textContent.replace(/\u00a0/g, " "), /^… 2 read messages( · .+)? …$/);
-  assert.match(readRunLineOf(rowWithId(page, ids[3])).textContent.replace(/\u00a0/g, " "), /^… 3 read messages( · .+)? …$/);
+  assert.match(readRunLineOf(rowWithId(page, ids[0])).textContent.replace(/\u00a0/g, " "), /^… 2 folded messages( · .+)? …$/);
+  assert.match(readRunLineOf(rowWithId(page, ids[3])).textContent.replace(/\u00a0/g, " "), /^… 3 folded messages( · .+)? …$/);
   // A pin added elsewhere inside a still-folded segment updates its count in
   // place, on the same row elements (no rebuild).
   const segmentHead = rowWithId(page, ids[3]);
@@ -1470,7 +1470,7 @@ test("Fold read: a fold with a pin names it, and tapping the pin count shows onl
   page.pinsRevision = 2;
   await pollOnce(page);
   await page.settle();
-  assert.match(separatorWords(segmentHead), /^… 3 read messages, 1 pinned( · .+)? …$/,
+  assert.match(separatorWords(segmentHead), /^… 3 folded messages, 1 pinned( · .+)? …$/,
     "an external pin did not update the folded segment's count");
   assert.ok([...page.el("discord-log").children].every((li, atIndex) => li === rowsBefore[atIndex]),
     "a pin change rebuilt the rows instead of updating the line in place");
@@ -1488,8 +1488,8 @@ test("Fold read: a message marked Done joins the runs around it, and the reader 
   await showDiscord(page, messages);
   await chooseReadMode(page, "Fold read");
   const head = (id) => readRunLineOf(rowWithId(page, id));
-  assert.equal(head(messages[1].id).textContent, "… 2 read messages …");
-  assert.equal(head(messages[4].id).textContent, "… 2 read messages …");
+  assert.equal(head(messages[1].id).textContent, "… 2 folded messages …");
+  assert.equal(head(messages[4].id).textContent, "… 2 folded messages …");
   // The reader is on the sixth message, at the top of the screen, below both runs.
   const area = page.el("scroll-area");
   const reading = () => rowWithId(page, messages[6].id);
@@ -1497,13 +1497,13 @@ test("Fold read: a message marked Done joins the runs around it, and the reader 
   assert.equal(reading().getBoundingClientRect().top, 0, "the fixture cannot put the reader there");
   await doneButton(rowWithId(page, messages[3].id)).click();
   await page.settle();
-  assert.equal(head(messages[1].id).textContent, "… 5 read messages …", "the runs did not join round it");
+  assert.equal(head(messages[1].id).textContent, "… 5 folded messages …", "the runs did not join round it");
   assert.equal(rowWithId(page, messages[3].id).hidden, true, "the message dealt with is still drawn");
   assert.equal(reading().getBoundingClientRect().top, 0, "joining the runs moved the reader");
   // Put back, it splits them again, where the reader is.
   await doneButton(rowWithId(page, messages[3].id)).click();
   await page.settle();
-  assert.equal(head(messages[1].id).textContent, "… 2 read messages …", "the run did not split round it");
+  assert.equal(head(messages[1].id).textContent, "… 2 folded messages …", "the run did not split round it");
   assert.equal(reading().getBoundingClientRect().top, 0, "splitting the run moved the reader");
 });
 
@@ -1544,14 +1544,14 @@ test("...and a read that finds a message read elsewhere grows the run, without m
   // Dealt with on another device; the poll reads the channel again.
   page.dealtWith.add(messages[3].id);
   await reReadChannel(page);
-  assert.equal(readRunLineOf(rowWithId(page, messages[1].id)).textContent, "… 5 read messages …",
+  assert.equal(readRunLineOf(rowWithId(page, messages[1].id)).textContent, "… 5 folded messages …",
     "a read did not grow the run");
   assert.equal(reading().getBoundingClientRect().top, 0, "a read that grew a run moved the reader");
   // ...and one put back elsewhere shrinks it.
   page.dealtWith.delete(messages[2].id);
   await reReadChannel(page);
   assert.equal(rowWithId(page, messages[1].id).hasAttribute("data-read-run"), false, "a run of one stayed collapsed");
-  assert.equal(readRunLineOf(rowWithId(page, messages[3].id)).textContent, "… 3 read messages …");
+  assert.equal(readRunLineOf(rowWithId(page, messages[3].id)).textContent, "… 3 folded messages …");
   assert.equal(reading().getBoundingClientRect().top, 0, "a read that shrank a run moved the reader");
 });
 
@@ -1646,7 +1646,7 @@ test("...and the message the reader is on, marked Done, is held where it was by 
     await doneButton(rowWithId(page, messages[3].id)).click();
     await page.settle();
     const line = rowWithId(page, messages[1].id);
-    assert.equal(readRunLineOf(line).textContent, "… 5 read messages …", `threaded ${threaded}: the runs did not join`);
+    assert.equal(readRunLineOf(line).textContent, "… 5 folded messages …", `threaded ${threaded}: the runs did not join`);
     assert.equal(line.getBoundingClientRect().top, 0,
       `threaded ${threaded}: the line that took the reader's message is not where the message was`);
     assert.ok(rowWithId(page, messages[6].id).getBoundingClientRect().top < below,
@@ -1684,7 +1684,7 @@ test("Fold read and gathered replies: a reply below a run's line is not drawn as
   await gathered.settle();
   assert.deepStrictEqual(shownIds(gathered), GATHERED);
   await chooseReadMode(gathered, "Fold read");
-  assert.equal(runCountWords(readRunLineOf(rowWithId(gathered, "597"))), "… 3 read messages …",
+  assert.equal(runCountWords(readRunLineOf(rowWithId(gathered, "597"))), "… 3 folded messages …",
     "the read messages outside the stack were not collapsed");
   for (const id of ["602", "603"]) {
     assert.equal(rowWithId(gathered, id).hasAttribute("data-read-run"), false, `gathered reply ${id} was collapsed`);
@@ -1748,7 +1748,7 @@ test("HIDE READ keeps a root whose thread holds unread replies, drawn as read; C
   await chooseReadMode(page, "Fold read");
   // Read, all of them, but 02 and 07 are kept: only 05 and 10 run together, and 01 is a run of one.
   assert.equal(rowWithId(page, inboxId(5)).getAttribute("data-read-run"), "head");
-  assert.equal(readRunLineOf(rowWithId(page, inboxId(5))).textContent, "… 2 read messages …");
+  assert.equal(readRunLineOf(rowWithId(page, inboxId(5))).textContent, "… 2 folded messages …");
   for (const n of [1, 2, 7]) {
     assert.equal(rowWithId(page, inboxId(n)).hasAttribute("data-read-run"), false, `${inboxId(n)} was collapsed`);
   }
@@ -1923,7 +1923,7 @@ test("FROM THE COUNT, the thread opens on its first unread reply, unfolded, in e
       // The root at the head, the read run one line under it, and the answer below in view.
       const root = rowWithId(page, runId(0));
       assert.ok(atTheHead(page, root), `${mode}: the root is at ${root.getBoundingClientRect().top}px, not the head`);
-      assert.equal(readRunLineOf(rowWithId(page, runId(1))).textContent, "… 12 read messages …");
+      assert.equal(readRunLineOf(rowWithId(page, runId(1))).textContent, "… 12 folded messages …");
       const top = answer.getBoundingClientRect().top;
       assert.ok(top > root.getBoundingClientRect().top && top < page.el("scroll-area").clientHeight,
         `${mode}: the first unread reply is at ${top}px, out of view`);

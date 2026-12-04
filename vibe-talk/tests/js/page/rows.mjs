@@ -5250,7 +5250,7 @@ test("`#250 date-separators`: a collapsed run's line says the days it brings, an
   await showDiscord(page, dayChannel());
   await chooseReadMode(page, "Fold read");
   assert.equal(rowWithId(page, "2").getAttribute("data-read-run"), "head", "the fixture collapsed no run");
-  assert.equal(lineText(readRunLineOf(rowWithId(page, "2"))), "… 3 read messages · Oct 4 – 6 …",
+  assert.equal(lineText(readRunLineOf(rowWithId(page, "2"))), "… 3 folded messages · Oct 4 – 6 …",
     "the run's line does not say the days it covers");
   assert.deepStrictEqual(linesOf(page), [
     ["1", "day", "Oct 3, Sat", null], ["5", "day", "Yesterday, Oct 11, Sun", null], ["6", "day", "Today, Oct 12, Mon", null],
@@ -5259,7 +5259,7 @@ test("`#250 date-separators`: a collapsed run's line says the days it brings, an
   page.dealtWith.delete("4");
   await reReadChannel(page);
   await page.settle();
-  assert.equal(lineText(readRunLineOf(rowWithId(page, "2"))), "… 2 read messages · Oct 4, Sun …");
+  assert.equal(lineText(readRunLineOf(rowWithId(page, "2"))), "… 2 folded messages · Oct 4, Sun …");
   assert.deepStrictEqual(linesOf(page).map(([id]) => id), ["1", "4", "5", "6"]);
 });
 

@@ -6,7 +6,7 @@
 
 import type { Message } from "../../contract/index.ts";
 import type { ChannelStore, ReplyTally } from "../../core/channels/index.ts";
-import { renderedHtmlOf, rawTextOf } from "../../present/rows/index.ts";
+import { READ_RUN_PEEL_SIZE, renderedHtmlOf, rawTextOf } from "../../present/rows/index.ts";
 import type { UnpackChoice, UnpackFilter } from "../../core/channels/index.ts";
 import type { TimelineSelection } from "./readcore.ts";
 
@@ -20,8 +20,10 @@ export interface UnpackBlockDependencies {
   glom(messages: readonly Message[]): Message[][];
   dressChannelRow(row: HTMLElement, facts: unknown): void;
   answeredBy(rows: unknown, viewing: unknown): unknown;
-  readRunPlan(rows: unknown, key: string, joins: unknown, idsFor?: unknown, forcedIds?: Set<string>): Map<Element, { role: string; count: number }>;
-  placeInReadRun(row: Element, role: string, count: number): void;
+  readRunPlan(rows: unknown, key: string, joins: unknown, idsFor?: unknown, forcedIds?: Set<string>): Map<Element, { role: string; count: number; unread?: number }>;
+  placeInReadRun(row: Element, role: string, count: number, pinned?: number, unread?: number, peelMin?: number): void;
+  /** Unpacked's scope and K (`#2691`): "all", or "lastk" with the reader's K. */
+  unpackScope(): { scope: string; lastK: number };
   foldedOneIds(key: string): Set<string>;
   unpackFilter: UnpackFilter;
   unpackHeldMessages(canon: unknown, choice: UnpackChoice, current: boolean): Message[];
@@ -116,13 +118,32 @@ function unpackNeedsRead(choice: UnpackChoice, held: readonly Message[]): boolea
 function placeUnpackRuns(choice: UnpackChoice, rows: HTMLElement[]): void {
   const key = viewKey("thread", choice.id);
   const forced = foldedOneIds(key);
-  const placed = (readModes.mode() === "fold" || forced.size > 0) && !readRunsSuspended()
+  // `#2691`: under Last K the block's older messages fold behind the one fold line at its
+  // head: every held message past the newest K, the root under its card never among them.
+  // They fold as a forced run, so the shared line and its First 5 / Last 5 peels (kept in
+  // the same run store) reveal them five at a time without opening the whole thread.
+  const { scope, lastK } = deps.unpackScope();
+  const tail = new Set<string>();
+  if (scope === "lastk") {
+    let kept = 0;
+    for (const row of [...rows].reverse()) {
+      if (row.hasAttribute("data-root-child")) continue;
+      const ids = idsOf(row);
+      if (kept >= lastK) for (const id of ids) tail.add(id);
+      else kept += ids.length;
+    }
+  }
+  const folded = new Set<string>([...forced, ...tail]);
+  const placed = (readModes.mode() === "fold" || folded.size > 0) && !readRunsSuspended()
     ? readRunPlan(rows, key, (row: Element) => !row.hasAttribute("data-root-child") &&
-      ((readModes.mode() === "fold" && rowIsRead(row)) || idsOf(row).some((id) => forced.has(id))), idsOf, forced)
+      ((readModes.mode() === "fold" && rowIsRead(row)) || idsOf(row).some((id) => folded.has(id))), idsOf, folded)
     : new Map();
   for (const row of rows) {
-    const { role, count } = placed.get(row) || { role: null, count: 0 };
-    placeInReadRun(row, role, count);
+    const { role, count, unread } = placed.get(row) || { role: null, count: 0, unread: 0 };
+    // A Last K fold offers its peels whenever one peel leaves something folded: reading
+    // further back five at a time is the control's whole point (`#2691`), where a read
+    // run's peels wait for ten.
+    placeInReadRun(row, role, count, 0, unread, tail.size > 0 ? READ_RUN_PEEL_SIZE + 1 : undefined);
   }
 }
 
@@ -149,10 +170,11 @@ function redrawUnpackBlock(choice: UnpackChoice, drawn: HTMLElement[], tally: Re
 /** What one block would draw, as a signature, so a pass that changes nothing rebuilds nothing. */
 
 function unpackSignature(choice: UnpackChoice & { count?: number; root?: Message | null }, held: readonly Message[]): string {
+  const scopeNow = deps.unpackScope();
   const opened = readRuns.opened(viewKey("thread", choice.id));
   const cover = channelStore.current().views.get(viewKey("thread", choice.id));
   const view = cardView(choice);
-  return JSON.stringify([choice.id, readModes.mode(), readRunsSuspended(), hideEmptySwitch.on(), combineSwitch.on(),
+  return JSON.stringify([choice.id, scopeNow.scope, scopeNow.lastK, readModes.mode(), readRunsSuspended(), hideEmptySwitch.on(), combineSwitch.on(),
     view.mode, view.cut ? view.cut.head : 0, view.cut && choice.root ? renderedHtmlOf(choice.root as Message) || rawTextOf(choice.root as Message) : "",
     held.map(messageLook), hidingRead() ? unpackReadSignature(held, channelStore.current().dismissed, unpackFilter) : "",
     opened ? [...opened].sort() : [], unpackReadQueue.state(choice.id) || "", readAloudOwner().nowPlaying ? (readAloudOwner().nowPlaying as { id: unknown }).id : "", readAloudOwner().pendingRead,

@@ -2294,16 +2294,15 @@ test("`#421 chip-states`: every toggle chip is pressed by one rule, from aria-pr
   assert.doesNotMatch(HTML_CODE, />Main<span class="chip-more"> messages|id="side-unpack"[^>]*>Unpack all</, "an old name is still on a chip");
   const { page } = await mainMessagesPage();
   const keys = page.el("keyboard-keys").text();
-  // Unpack's own names since `#440 thread-card-pack-toggle`: the states it goes round.
-  assert.ok(keys.includes("Main channel") && keys.includes("Unpack unread"), "the ? help does not use the new names");
-  assert.ok(!keys.includes("Main messages:") && !keys.includes("Unpack all:"), "the ? help still uses an old name");
-  // Each toggle says its state in aria-pressed, round and back, which is all the rule reads; Unpack, three
-  // ways since `#440 thread-card-pack-toggle`, says its middle state as "mixed", as the read mode's button does.
+  // Unpack's own names since `#2691`: one Packed/Unpacked toggle, its scope in plain words.
+  assert.ok(keys.includes("Main channel") && keys.includes("Packed or Unpacked"), "the ? help does not use the new names");
+  assert.ok(!keys.includes("Main messages:") && !keys.includes("Unpack unread"), "the ? help still uses an old name");
+  // Each toggle says its state in aria-pressed, round and back, which is all the rule reads.
   for (const id of HEADING_TOGGLES) {
     const chip = page.el(id);
     assert.equal(chip.hidden, false, `#${id} is not offered over the Threads view's cards`);
     assert.equal(chip.getAttribute("aria-pressed"), "false");
-    for (const pressed of id === "side-unpack" ? ["mixed", "true", "false"] : ["true", "false"]) {
+    for (const pressed of ["true", "false"]) {
       await chip.click();
       await page.settle();
       assert.equal(chip.getAttribute("aria-pressed"), pressed, `#${id} pressed does not say ${pressed}`);
@@ -2855,7 +2854,7 @@ test("`#440 thread-card-pack-toggle`: a click or Enter on a card goes collapsed,
   }
 });
 
-test("`#440 thread-card-pack-toggle`: Unpack goes Pack all, Unpack unread, Unpack all; Unpack unread unpacks the threads with an unread message and greys the read cards' edge, in that state alone", async () => {
+test("`#2691 vibe-talk-thread-list-pack-unpack-last-k`: Unpack is one Packed/Unpacked toggle; Unpacked unpacks every thread, read or unread, and no state greys a read card's edge", async () => {
   // The summarized thread read whole (703 too), the raw one with an unread reply.
   const { page } = await unpackPage(null, ["703"]);
   const chip = page.el("side-unpack");
@@ -2863,8 +2862,7 @@ test("`#440 thread-card-pack-toggle`: Unpack goes Pack all, Unpack unread, Unpac
   assert.equal(cardRow(page, SUM).hasAttribute("data-thread-read"), true, "the premise: the summarized thread read whole");
   assert.equal(cardRow(page, RAW).hasAttribute("data-thread-read"), false, "the premise: the raw thread unread");
   const steps = [
-    ["Unpack unread", "mixed", "unread", { [SUM]: false, [RAW]: true }],
-    ["Unpack all", "true", "all", { [SUM]: true, [RAW]: true }],
+    ["Unpack msgs", "true", "unpacked", { [SUM]: true, [RAW]: true }],
     ["Pack all", "false", "packed", { [SUM]: false, [RAW]: false }],
   ];
   for (const [name, pressed, mode, unpacked] of steps) {
@@ -2877,21 +2875,75 @@ test("`#440 thread-card-pack-toggle`: Unpack goes Pack all, Unpack unread, Unpac
       `${name} unpacked the wrong threads`);
     assert.equal(list.getAttribute("data-unpack"), mode, "the cards do not say Unpack's state for the stylesheet");
   }
-  // The grey edge: the highlight's own dim rule, for a read card under Unpack unread and in no other state.
-  const dim = cssRules(CSS_UNCONDITIONAL, '.side-cards[data-unpack="unread"] > .side-card-row[data-thread-read]').join("\n");
-  assert.match(dim, /border-left-color:\s*var\(--thread-grey\)/, "a read card under Unpack unread is not greyed");
-  assert.ok(cssRules(CSS_UNCONDITIONAL, ".side-cards[data-lit] > .side-card-row:not([data-highlighted])")
-    .some((block) => block === cssRules(CSS_UNCONDITIONAL, '.side-cards[data-unpack="unread"] > .side-card-row[data-thread-read]')[0]),
-    "the grey edge is not the highlight's own dim rule");
-  for (const mode of ["packed", "all"]) {
-    assert.equal(cssRules(CSS_CODE, `.side-cards[data-unpack="${mode}"] > .side-card-row[data-thread-read]`).length, 0, `${mode} greys read cards`);
-  }
-  // Two columns' cards say no state, so no read card greys there.
+  // The grey edge went with Unpack unread (`#2691`): no state of the toggle greys a read card.
+  assert.equal(cssRules(CSS_CODE, '.side-cards[data-unpack] > .side-card-row[data-thread-read]').length, 0,
+    "a state of the toggle greys read cards");
+  assert.doesNotMatch(CSS_CODE, /data-unpack="unread"/, "the dropped state's rule is still in the stylesheet");
+  // Two columns' cards say no state.
   await press(page, page.el("side-scroll"), "u");
-  assert.equal(list.getAttribute("data-unpack"), "unread");
+  assert.equal(list.getAttribute("data-unpack"), "unpacked");
   page.wideDesk = true;
   await press(page, page.el("side-scroll"), "4", { ctrlKey: true });
   assert.equal(list.getAttribute("data-unpack"), "", "two columns' cards say Unpack's state");
+});
+
+test("`#2691 vibe-talk-thread-list-pack-unpack-last-k`: Last K stands the newest K open and folds the rest behind the shared line; First 5 peels five more open, and the fold line counts unread honestly", async () => {
+  // One thread of a root and twelve replies: 900 read, 901-908 unread, 909-911 read, 912 unread.
+  const thread = { id: "spaces/A/threads/long", root_message_id: "900", is_root: true, reply_count: 12, reply_count_exact: true };
+  const messages = [message({ id: "900", content: "long root", thread }),
+    ...Array.from({ length: 12 }, (_, at) => message({ id: String(901 + at), content: `reply ${901 + at}`, thread: { ...thread, is_root: false } }))];
+  const page = newPage(new Map([[UNPACK_STORAGE, "unpacked"]]));
+  page.threadingSupported = true;
+  page.threads = [{ id: thread.id, root: messages[0], title: "Thread", reply_count: 12, reply_count_exact: true, updated_at: messages[12].timestamp }];
+  page.messages = messages;
+  forwardTimeline(page);
+  for (const id of ["900", "909", "910", "911"]) page.dealtWith.add(id);
+  await signIn(page);
+  await showDiscord(page, messages);
+  await pickThread(page, "threads");
+  await page.settle();
+  const rows = () => unpackRows(page, thread.id);
+  const shown = () => rows().filter((row) => row.getAttribute("data-read-run") !== "member" && !row.hidden);
+  // Unpacked at All: the whole thread stands open, no fold line.
+  assert.equal(rows().length, 12, "Unpack All did not draw the whole thread");
+  assert.equal(rows().some((row) => row.getAttribute("data-read-run") === "head"), false, "Unpack All folded part of the thread");
+  // Last K, the default 3: the scope controls are offered, K kept at 3, only the newest
+  // three replies (910, 911, 912) stand open; the nine older replies fold behind one line
+  // saying how many are folded and how many of them are unread (901-908).
+  await page.el("side-unpack-lastk").click();
+  await page.settle();
+  assert.equal(page.el("side-unpack-scope").hidden, false, "the scope controls are not offered while Unpacked");
+  assert.equal(page.el("side-unpack-k").value, "3", "the K field does not start at the default 3");
+  assert.equal(page.storage.get("vibe-talk.voice.threads-unpack-scope"), "lastk", "the scope was not kept");
+  const lineOf = (row) => row.descendants().find((node) => node.className === "read-run");
+  const head = rows().find((row) => row.getAttribute("data-read-run") === "head");
+  assert.ok(head, "Last K folded nothing");
+  assert.match(lineOf(head).textContent, /9 folded messages, 8 unread/, "the fold line does not count the folded replies and their unread");
+  assert.deepStrictEqual(shown().map((row) => row.getAttribute("data-id")), ["901", "910", "911", "912"],
+    "Last 3 did not stand the fold line and the newest three replies open");
+  // A K of 5 in the field, kept: the newest five stand open, seven fold, all of them unread.
+  const field = page.el("side-unpack-k");
+  field.value = "5";
+  await field.dispatch("change");
+  await page.settle();
+  assert.equal(page.storage.get("vibe-talk.voice.threads-unpack-last-k"), "5", "the reader's K was not kept");
+  const headK = rows().find((row) => row.getAttribute("data-read-run") === "head");
+  assert.match(lineOf(headK).textContent, /7 folded messages, 7 unread/, "a K of 5 did not refold the thread at five");
+  // First 5 peels five older replies open (901-905); two stay folded, both unread.
+  const peel = headK.children.find((node) => String(node.className).split(/\s+/).includes("read-run-peels"));
+  assert.ok(peel, "the fold line holds no peels");
+  await peel.children.find((node) => node.getAttribute("data-peel") === "first").click();
+  await page.settle();
+  const headAfter = rows().find((row) => row.getAttribute("data-read-run") === "head");
+  assert.match(lineOf(headAfter).textContent, /2 folded messages, 2 unread/, "peeling First 5 did not leave two folded, both unread");
+  // Back to All, then Packed: everything stands open, then nothing does.
+  await page.el("side-unpack-all").click();
+  await page.settle();
+  assert.equal(rows().some((row) => row.getAttribute("data-read-run") === "head"), false, "All left part of the thread folded");
+  await page.el("side-unpack").click();
+  await page.settle();
+  assert.equal(rows().length, 0, "Packed left the thread's messages under its card");
+  assert.equal(page.el("side-unpack-scope").hidden, true, "the scope controls are offered while Packed");
 });
 
 test("`#483 thread-card-read-style`: a fully read thread's card recedes by the read rows' amounts, an unread one does not, and being on the card brings it back", async () => {
@@ -2935,10 +2987,10 @@ test("`#483 thread-card-read-style`: a Threads list card says its thread is read
     "the unread thread's Threads list card says it is read");
 });
 
-test("`#440 thread-card-pack-toggle`: a thread's own choice outranks Unpack until Unpack is pressed again; choices and Unpack are kept on the device, and an old on means Unpack all", async () => {
+test("`#440 thread-card-pack-toggle`: a thread's own choice outranks Unpack until Unpack is pressed again; choices and Unpack are kept on the device, and an old on means Unpacked", async () => {
   const storage = new Map([[UNPACK_STORAGE, "on"]]);
   const { page } = await unpackPage(storage);
-  assert.equal(page.el("side-unpack").text(), "Unpack all", "an older page's on is not Unpack all");
+  assert.equal(page.el("side-unpack").text(), "Unpack msgs", "an older page's on is not Unpacked");
   assert.deepStrictEqual([cardSays(page, SUM)[1], cardSays(page, RAW)[1]], [true, true]);
   // The raw thread packed by its own click (unpacked -> collapsed), the summarized one left to Unpack.
   await cardOf(page, RAW).click();
@@ -2957,17 +3009,16 @@ test("`#440 thread-card-pack-toggle`: a thread's own choice outranks Unpack unti
   await pickThread(again, "threads");
   await again.settle();
   assert.deepStrictEqual([cardSays(again, SUM)[1], cardSays(again, RAW)[1]], [true, false], "a reload lost the thread's choice");
-  // Unpack pressed: every thread back to it (Pack all), and round to Unpack all, the raw one unpacked again.
+  // Unpack pressed: every thread back to it (Pack all), and once more to Unpacked, the raw one unpacked again.
   await again.el("side-unpack").click();
   await again.settle();
   assert.deepStrictEqual([cardSays(again, SUM)[1], cardSays(again, RAW)[1]], [false, false]);
-  await again.el("side-unpack").click();
   await again.el("side-unpack").click();
   await again.settle();
   assert.deepStrictEqual([cardSays(again, SUM)[1], cardSays(again, RAW)[1]], [true, true], "Unpack did not take the thread back from its choice");
 });
 
-test("`#440 thread-card-pack-toggle`: the triangle in the first unpacked row's gutter, and ^, pack the thread with its card where it was; a thread read under Unpack unread packs in place and stays", async () => {
+test("`#440 thread-card-pack-toggle`: the triangle in the first unpacked row's gutter, and ^, pack the thread with its card where it was; a thread read while Unpacked stays unpacked and in the list", async () => {
   const { page } = await unpackPage(new Map([[UNPACK_STORAGE, "all"]]));
   const first = unpackRows(page, RAW)[0];
   const pack = first.children.find((node) => String(node.className).split(/\s+/).includes("unpack-pack"));
@@ -2991,8 +3042,6 @@ test("`#440 thread-card-pack-toggle`: the triangle in the first unpacked row's g
     "the triangle does not stand up against the message above it");
   assert.match(cssBlock("#side-cards .reply-ungather.unpack-pack"), /color:\s*hsl\(var\(--thread-hue, 210\) var\(--thread-sat, 55%\) var\(--thread-light, 50%\)\);/,
     "the triangle is not in its thread's colour");
-  assert.match(cssBlock('#side-cards[data-unpack="unread"] > .side-card-row[data-thread-read] + li[data-unpack-thread] .unpack-pack'),
-    /color:\s*var\(--thread-grey\);/, "under Unpack unread a read thread's triangle does not follow its grey edge");
   assert.match(cssRules(CSS_CODE, "#side-cards .reply-ungather.unpack-pack:focus-visible").join("\n"), /outline:\s*2px solid currentColor;/,
     "the triangle's keyboard ring is not its own colour");
   assert.match(CSS_CODE, /@media \(hover: hover\) and \(pointer: fine\) \{[\s\S]*?:root:not\(\[data-input="keys"\]\) #side-cards \.reply-ungather\.unpack-pack:hover \{\s*background: color-mix\(in srgb, currentColor 18%, transparent\);/,
@@ -3010,8 +3059,12 @@ test("`#440 thread-card-pack-toggle`: the triangle in the first unpacked row's g
   await press(page, unpackRows(page, SUM)[0], "^");
   assert.deepStrictEqual(cardSays(page, SUM), ["collapsed", false], "^ did not pack the thread of the row it was on");
   assert.ok(page.el("keyboard-keys").text().includes("pack the thread"), "the ? help does not list ^");
-  // Unpack unread: the raw thread, unread, unpacked; read on the server, it packs and its card stays.
+  // A kept "unread" is Unpacked at Last K now (`#2691`): the raw thread, unread, unpacked;
+  // read on the server, it stays unpacked and its card stays — no state packs a thread for
+  // becoming read any more.
   const reading = await unpackPage(new Map([[UNPACK_STORAGE, "unread"]]));
+  await reading.page.el("side-unpack-all").click();
+  await reading.page.settle();
   assert.deepStrictEqual(cardSays(reading.page, RAW), ["unpacked", true], "the premise: the unread raw thread unpacked");
   // The reader marks its unread reply Done, as e does on any row.
   const fresh = unpackRows(reading.page, RAW).find((row) => String(row.getAttribute("data-ids")).split(" ").includes("707"));
@@ -3019,9 +3072,9 @@ test("`#440 thread-card-pack-toggle`: the triangle in the first unpacked row's g
   await press(reading.page, fresh, "e");
   await reading.page.settle();
   const card = cardRow(reading.page, RAW);
-  assert.deepStrictEqual(cardSays(reading.page, RAW), ["collapsed", false], "a thread read under Unpack unread stayed unpacked");
-  assert.equal(card.hidden, false, "a thread read under Unpack unread went from the list");
-  assert.equal(card.hasAttribute("data-thread-read"), true, "the read thread's card does not say so, so it is not greyed");
+  assert.deepStrictEqual(cardSays(reading.page, RAW), ["unpacked", true], "a thread read while Unpacked was packed for it");
+  assert.equal(card.hidden, false, "a thread read while Unpacked went from the list");
+  assert.equal(card.hasAttribute("data-thread-read"), true, "the read thread's card does not say so");
 });
 
 test("`#501 thread-bridge-gutter`: on a phone the bridge hugs the left edge, and a tap on the bridge glides back to the thread's card, still unpacked; reduced motion is at once, and in All the bridge goes back to the message the replies hang from", async () => {
@@ -3516,7 +3569,7 @@ test("`#404 threads-unpack-all` x `#221 read-modes`: Fold read folds runs onto t
     // `#407 unpack-row-parity`: the run line every list draws, on the run's first row.
     const runs = unpackRows(page, threadId).filter((li) => li.getAttribute("data-read-run") === "head");
     assert.equal(runs.length, 1, `${threadId}: its two read replies are not one run line`);
-    assert.match(runs[0].descendants().find((n) => n.className === "read-run").textContent, /2 read messages/,
+    assert.match(runs[0].descendants().find((n) => n.className === "read-run").textContent, /2 folded messages/,
       "the run line does not say what it holds");
     assert.ok(runs[0].descendants().some((n) => n.className === "reply-bridge"), "the run line hangs off no bridge");
   }

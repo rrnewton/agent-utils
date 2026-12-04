@@ -6,7 +6,7 @@
 // (`noteLinkedSelection`) is the links owner's own act, called as it was. Words, order and
 // timing are as they were in the script.
 
-import { cardRunText } from "../../present/rows/index.ts";
+import { foldedRunText } from "../../present/rows/index.ts";
 import { setClassWord, setTextIfChanged } from "../dom/index.ts";
 import { cardRunIds } from "./cards.ts";
 import { createColumnLinks } from "./columnlinks.ts";
@@ -277,9 +277,13 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
     const say = (): void => {
       if (!run) return;
       const line = deps.readRunLine(run.row);
-      const words = cardRunText(run.threads, run.messages);
+      // The one fold wording (`#2691`): each folded card counts as the one folded unit it
+      // stands for here, each Main row by its messages; only read items join a card run, so
+      // none of what it folds is unread and the count carries no "unread" clause.
+      const words = foldedRunText(run.threads + run.messages, 0);
       if (line.textContent !== words) line.textContent = words;
       line.setAttribute("title", `Show ${words.replace(/^… /, "these ")}`);
+      line.setAttribute("aria-label", `Show ${run.threads + run.messages} folded messages`);
       deps.placeReadRunPeel(run.row, run.threads + run.messages);
     };
     for (const row of rows) {

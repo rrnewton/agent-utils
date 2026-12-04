@@ -4,7 +4,7 @@
 // and the rows a redraw replaced. The runs themselves are readcore's; the modes are
 // present/rows'.
 
-import { READ_RUN_PEEL_MIN, READ_RUN_PEEL_SIZE, readRunHeadText, readRunTailText, readRunText } from "../../present/rows/index.ts";
+import { READ_RUN_PEEL_MIN, READ_RUN_PEEL_SIZE, foldedRunHeadText, foldedRunText, readRunTailText } from "../../present/rows/index.ts";
 import { idsOf, rowMessages } from "./rows.ts";
 
 /** Which edge of a folded run a peel reveals: its oldest (`first`) or newest (`last`) messages. */
@@ -49,9 +49,9 @@ export interface ReadRunLines {
   readRunWords(row: Element): string;
   runDaysOf(row: Element): string;
   readRunCount(row: Element): number;
-  placeInReadRun(row: Element, role: string | null, count: number, pinned?: number): void;
+  placeInReadRun(row: Element, role: string | null, count: number, pinned?: number, unread?: number, peelMin?: number): void;
   /** Show or hide `row`'s peel buttons for a still-folded count of `count` (the cards' own wording). */
-  placeReadRunPeel(row: Element, count: number): void;
+  placeReadRunPeel(row: Element, count: number, peelMin?: number): void;
   isOpenThreadRoot(row: Element, rootId: string): boolean;
   openThreadRootId(): string | null;
   foldedOneIds(key: string): Set<string>;
@@ -169,8 +169,8 @@ export function createReadRunLines(deps: ReadRunLinesDependencies): ReadRunLines
       ? `Show first ${READ_RUN_PEEL_SIZE} messages of this folded run`
       : `Show last ${READ_RUN_PEEL_SIZE} messages of this folded run`);
     button.setAttribute("title", edge === "first"
-      ? `Show the first ${READ_RUN_PEEL_SIZE} of these read messages`
-      : `Show the last ${READ_RUN_PEEL_SIZE} of these read messages`);
+      ? `Show the first ${READ_RUN_PEEL_SIZE} of these folded messages`
+      : `Show the last ${READ_RUN_PEEL_SIZE} of these folded messages`);
     button.addEventListener("click", deps.inThisColumn((event: Event) => {
       if (event) event.stopPropagation();
       const focused = document.activeElement === button && button.matches(":focus-visible");
@@ -206,9 +206,9 @@ export function createReadRunLines(deps: ReadRunLinesDependencies): ReadRunLines
     return box;
   }
 
-  function placeReadRunPeel(row: Element, count: number): void {
+  function placeReadRunPeel(row: Element, count: number, peelMin: number = READ_RUN_PEEL_MIN): void {
     const held = row as RunRow;
-    const show = count >= READ_RUN_PEEL_MIN && row.getAttribute("data-read-run") === "head";
+    const show = count >= peelMin && row.getAttribute("data-read-run") === "head";
     if (!show) {
       if (held.readRunPeels && !held.readRunPeels.hidden) held.readRunPeels.hidden = true;
       return;
@@ -228,7 +228,7 @@ export function createReadRunLines(deps: ReadRunLinesDependencies): ReadRunLines
   const readRunCount = (row: Element): number =>
     deps.readRunRows(row).reduce((sum, one) => sum + idsOf(one).length, 0);
 
-  function placeInReadRun(row: Element, role: string | null, count: number, pinned = 0): void {
+  function placeInReadRun(row: Element, role: string | null, count: number, pinned = 0, unread = 0, peelMin: number = READ_RUN_PEEL_MIN): void {
     const held = row as RunRow;
     if (role === null) {
       if (row.hasAttribute("data-read-run")) row.removeAttribute("data-read-run");
@@ -249,13 +249,13 @@ export function createReadRunLines(deps: ReadRunLinesDependencies): ReadRunLines
     }
     const line = readRunLine(row);
     const days = runDaysOf(row);
-    const words = readRunText(count, days, pinned) as string;
+    const words = foldedRunText(count, unread, days, pinned) as string;
     held.readRunFull = words;
     // `#1854`: with pins, the pinned words are the target itself, inline in the sentence.
-    const lineWords = pinned > 0 ? readRunHeadText(count) as string : words;
+    const lineWords = pinned > 0 ? foldedRunHeadText(count, unread) as string : words;
     if (line.textContent !== lineWords) line.textContent = lineWords;
-    line.setAttribute("title", `Show ${count === 1 ? "this read message" : `these ${count} read messages`}`);
-    line.setAttribute("aria-label", `Show ${count} read message${count === 1 ? "" : "s"}`);
+    line.setAttribute("title", `Show ${count === 1 ? "this folded message" : `these ${count} folded messages`}`);
+    line.setAttribute("aria-label", `Show ${count} folded message${count === 1 ? "" : "s"}${unread > 0 ? `, ${unread} unread` : ""}`);
     line.hidden = false;
     const pins = ensurePinsButton(row as HTMLElement);
     const tail = ensureTail(row as HTMLElement);
@@ -272,7 +272,7 @@ export function createReadRunLines(deps: ReadRunLinesDependencies): ReadRunLines
       if (!pins.hidden) pins.hidden = true;
       if (!tail.hidden) tail.hidden = true;
     }
-    placeReadRunPeel(row, count);
+    placeReadRunPeel(row, count, peelMin);
   }
 
   function liveCardRow(row: Element): HTMLElement | null {

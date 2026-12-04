@@ -40,6 +40,8 @@ export interface SettingsSyncViewDependencies {
     readonly LINK_KINDS_KEY: string;
     readonly LINK_RAW_KEY: string;
     readonly THREADS_UNPACKED_KEY: string;
+    readonly THREADS_UNPACK_SCOPE_KEY: string;
+    readonly THREADS_UNPACK_LAST_K_KEY: string;
     readonly THREAD_CARD_STATES_KEY: string;
     readonly DOC_STATES_KEY: string;
     readonly THREADS_MAIN_KEY: string;
@@ -182,6 +184,8 @@ export function mountSettingsSyncView(deps: SettingsSyncViewDependencies) {
           deps.linkRaw();
           break;
         case deps.keys.THREADS_UNPACKED_KEY:
+        case deps.keys.THREADS_UNPACK_SCOPE_KEY:
+        case deps.keys.THREADS_UNPACK_LAST_K_KEY:
           // Not `setUnpackMode`: that is the reader's press, which also gives every thread of the
           // channel back to Unpack — a remote change of the default must not throw away the
           // per-thread choices that sync beside it.

@@ -105,6 +105,9 @@ pub const SYNCED_KEYS: &[&str] = &[
     "vibe-talk.voice.summarize-collapsed",
     // Threads view: pack/unpack, each thread's own choice, main rows, order, card fold.
     "vibe-talk.voice.threads-unpacked",
+    // Unpacked's scope and the reader's K (`#2691 vibe-talk-thread-list-pack-unpack-last-k`).
+    "vibe-talk.voice.threads-unpack-scope",
+    "vibe-talk.voice.threads-unpack-last-k",
     "vibe-talk.voice.thread-card-states",
     "vibe-talk.voice.threads-main",
     "vibe-talk.voice.thread-order",

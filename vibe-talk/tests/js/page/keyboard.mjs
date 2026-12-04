@@ -1302,7 +1302,7 @@ test("Shift+E UNDER COLLAPSE READ joins the message to the read run round it, th
   await pressHere(page, "E", { shiftKey: true });
   await page.settle();
   assert.deepStrictEqual(page.dismissCalls, [{ messages: [messages[3].id] }], "Shift+E marked more than its message");
-  assert.equal(readRunLineOf(rowWithId(page, messages[1].id)).textContent, "… 5 read messages …",
+  assert.equal(readRunLineOf(rowWithId(page, messages[1].id)).textContent, "… 5 folded messages …",
     "the runs did not join round the message Shift+E marked");
   assert.equal(rowWithId(page, messages[3].id).hidden, true, "the message is still drawn outside the run");
   assert.equal(selectedId(page), messages[1].id, "the selection is not on the run's line");
@@ -5139,7 +5139,7 @@ test("`#532 shift-o-latency`: four Shift+O and four e in an unpacked Threads vie
   assert.ok(rows().every((li, at) => li === drawn[at]), "Shift+O drew its own thread's rows again");
   assert.deepStrictEqual(rows().map((li) => li.getAttribute("data-read-run")), [null, "head", "member", "member", "member"],
     "four presses did not fold the four last replies into one line");
-  assert.equal(readRunLineOf(rows()[1]).textContent, "… 4 read messages …");
+  assert.equal(readRunLineOf(rows()[1]).textContent, "… 4 folded messages …");
   assert.equal(selectedId(page), "9532111", "the selection did not step above the folds");
   assert.deepStrictEqual(page.dismissCalls.map((call) => call.messages),
     [["9532115"], ["9532114"], ["9532113"], ["9532112"]], "each fold did not mark its message read");
@@ -5246,7 +5246,7 @@ test("`#407 unpack-row-parity`: Fold read draws a block's run as every list draw
   assert.equal(unpackedRow(page, "706").getAttribute("data-read-run"), "member");
   assert.equal(unpackedRow(page, "706").hidden, true, "the run's second row shows");
   assert.ok(!block.some((li) => li.hasClass("unpack-read-run")), "a second kind of run line is still drawn");
-  assert.match(head.descendants().find((n) => n.className === "read-run").textContent, /2 read messages/);
+  assert.match(head.descendants().find((n) => n.className === "read-run").textContent, /2 folded messages/);
   // The summarized root stays out of every run, as an open thread's root does.
   assert.equal(unpackedRow(page, "700").getAttribute("data-read-run"), null, "the summarized root joined a run");
   // Selected and opened by its key, as a run in Main is.

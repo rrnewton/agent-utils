@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 
 import { CHANNEL, CSS, RETRY_FIRST_MS, SEND_UNDO_MS, SLOW_SEND, THREADS_MAIN_STORAGE,
-  UNPACK_STORAGE, cssBlock, cssRules, delayedReply, deliver, dismissedItems, errorResponse,
+  UNPACK_STORAGE, cardOf, cssBlock, cssRules, delayedReply, deliver, dismissedItems, errorResponse,
   forwardTimeline, freshMessagePage, heldRow, inPlaceRows, json, jumpSaysArrived, keyedChannel, message, mouseOnto,
   newPage, openReplyOn, outgoingActions, outgoingDismiss, outgoingEdit, outgoingRetry, outgoingRows,
   outgoingSpinner, parityData, parityPage, passTime, pickThread, posted, postedWhere, pressHere,
@@ -624,10 +624,10 @@ test("`#277 send-order`: a send put back goes where it was written and holds wha
 
 const SENT_RECEIPT_MS = sourceConstant("SENT_RECEIPT_MS");
 
-/** The Threads view as the owner had it: Main channel among the cards, threads with unread replies unpacked. */
+/** The Threads view as the owner had it: Main channel among the cards, every thread unpacked. */
 async function ownersCards(storage = new Map()) {
   const data = parityData({ long: false });
-  const page = newPage(new Map([[UNPACK_STORAGE, "unread"], [THREADS_MAIN_STORAGE, "on"], ...storage]));
+  const page = newPage(new Map([[UNPACK_STORAGE, "unpacked"], [THREADS_MAIN_STORAGE, "on"], ...storage]));
   page.threadingSupported = true;
   page.threads = data.threads;
   page.messages = data.messages;
@@ -664,6 +664,10 @@ const receiptsSaying = (page, text) => [...outgoingRows(page), ...inPlaceRows(pa
 test("a sent-receipt timer firing before its deadline rechecks the same deadline", async () => {
   const { page, data, server } = await ownersCards();
   const posted = await replyFromCards(page, server, data, "703", "receipt with an early timer", "7989");
+  // `#2691`: the thread stays unpacked and the reply stands in its block, where no receipt
+  // is drawn beside it (`#491`). Pack it by its own card, so the receipt is the only saying.
+  await cardOf(page, "spaces/A/threads/sum").click();
+  await page.settle();
   const confirmed = page.clock();
   page.setClock(confirmed + SENT_RECEIPT_MS - 1);
   page.expireTimers(SENT_RECEIPT_MS);
@@ -677,16 +681,16 @@ test("a sent-receipt timer firing before its deadline rechecks the same deadline
 
 test("`#500 sent-receipts-pile-up`: thread replies sent from the cards say Sent for a while, then go; none is saved, and a reload draws none while the replies stay", async () => {
   const { page, data, server } = await ownersCards();
-  // The first reply: its thread is read now, and packs, so the reply is drawn nowhere in the view.
+  // The first reply: its thread is read now, so the reply is drawn nowhere in the view.
   const first = await replyFromCards(page, server, data, "703", "first answer from the cards", "7990");
-  // The second, from a thread unpacked again for it, which packs again after.
-  await page.el("side-unpack").click(); // Unpack unread -> Unpack all
-  await page.settle();
+  // The second, from the same thread, still unpacked: no state packs a thread for
+  // becoming read any more (`#2691`).
   const second = await replyFromCards(page, server, data, "707", "second answer from the cards", "7991");
-  await page.el("side-unpack").click(); // Unpack all -> Pack all
-  await page.el("side-unpack").click(); // Pack all -> Unpack unread
+  // Packed, so neither reply stands in a block and each receipt is the only saying (`#2691`:
+  // while a reply stands drawn in its thread, no receipt is drawn beside it, `#491`).
+  await page.el("side-unpack").click(); // Unpacked -> Pack all
   await page.settle();
-  // Said, for the reader, with the thread it went into: the owner's cards, as they first stood.
+  // Said, for the reader, with the thread it went into.
   assert.deepEqual(receiptsSaying(page, first.content), ["sent"], "the first reply said nothing of being sent");
   assert.deepEqual(receiptsSaying(page, second.content), ["sent"], "the second reply said nothing of being sent");
   const shown = outgoingRows(page).find((li) => li.text().includes(first.content));

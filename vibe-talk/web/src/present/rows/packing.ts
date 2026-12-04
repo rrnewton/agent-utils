@@ -1,29 +1,49 @@
 // Each thread packed or unpacked from its card, and Unpack's state over them all (`#404
 // threads-unpack-all`, `#440 thread-card-pack-toggle`, `#457 settings-server-side`; `#624
 // voice-page-modularity`, moved from the legacy script into present/rows). The one owner of both
-// choices and of how they are kept: Unpack three ways (Pack all, Unpack unread, Unpack all), and each
+// choices and of how they are kept: one Packed/Unpacked toggle (`#2691
+// vibe-talk-thread-list-pack-unpack-last-k`, replacing the three-way cycle), how much of each
+// thread Unpacked stands open (its scope: all of it, or the last K messages), and each
 // thread's own choice of its card, which outranks Unpack for that thread until Unpack is pressed
 // again. Which cards are on screen, and drawing them, are the page's.
 
 import type { StoragePort } from "../../ports/index.ts";
 
-/** Unpack's states, in the order a press goes round them. */
-const UNPACK_MODES: readonly string[] = Object.freeze(["packed", "unread", "all"]);
+/** Unpack's states, in the order a press goes round them: packed, or unpacked. */
+const UNPACK_MODES: readonly string[] = Object.freeze(["packed", "unpacked"]);
 
 /** What the Unpack chip says in each state: the state it is in, as the read mode's button does. */
-const UNPACK_MODE_NAMES: Readonly<Record<string, string>> = Object.freeze({ packed: "Pack all", unread: "Unpack unread", all: "Unpack all" });
+const UNPACK_MODE_NAMES: Readonly<Record<string, string>> = Object.freeze({ packed: "Pack all", unpacked: "Unpack msgs" });
 
 /** What u says on the status line as it moves the chip to each state. */
 const UNPACK_MODE_SAID: Readonly<Record<string, string>> = Object.freeze({
-  packed: "Threads packed away.", unread: "The unread threads unpacked, the read ones packed.",
-  all: "Every thread unpacked under its card.",
+  packed: "Threads packed away.", unpacked: "Every thread unpacked under its card.",
 });
+
+/**
+ * How much of a thread Unpacked stands open, in the order the scope control goes round them.
+ * One entry per scope, so a dropped scope (the old "unread") comes back by adding its entry
+ * here and its name below, and nothing else (`#2691`).
+ */
+const UNPACK_SCOPES: readonly string[] = Object.freeze(["all", "lastk"]);
+
+/** What the scope control says for each scope. */
+const UNPACK_SCOPE_NAMES: Readonly<Record<string, string>> = Object.freeze({ all: "All", lastk: "Last" });
+
+/** How many of a thread's messages Unpack Last K stands open until the reader says otherwise. */
+const UNPACK_LAST_K_DEFAULT = 3;
 
 /** A thread's card, three ways, in the order a press goes round them. */
 const CARD_STATES: readonly string[] = Object.freeze(["collapsed", "expanded", "unpacked"]);
 
 /** Unpack's state on the device, kept on the server for every device. */
 const THREADS_UNPACKED_KEY = "vibe-talk.voice.threads-unpacked";
+
+/** Unpacked's scope on the device, kept beside Unpack's state the same way. */
+const THREADS_UNPACK_SCOPE_KEY = "vibe-talk.voice.threads-unpack-scope";
+
+/** The reader's K for Unpack Last K, kept beside the scope the same way. */
+const THREADS_UNPACK_LAST_K_KEY = "vibe-talk.voice.threads-unpack-last-k";
 
 /** The device's choice of each thread's card, by channel and thread: what outranks Unpack for it. */
 const THREAD_CARD_STATES_KEY = "vibe-talk.voice.thread-card-states";
@@ -47,6 +67,14 @@ export interface CardPacking {
    * choices let go. Anything not one of `UNPACK_MODES` is Pack all.
    */
   setMode(mode: string, channel: string): void;
+  /** Unpacked's scope: one of `UNPACK_SCOPES`. */
+  scope(): string;
+  /** The reader's choice of scope, kept; the threads' own choices are untouched. */
+  setScope(scope: string): void;
+  /** The reader's K for Unpack Last K: a whole number of at least 1. */
+  lastK(): number;
+  /** The reader's K, kept; a value that is not a whole number of at least 1 changes nothing. */
+  setLastK(k: number): void;
   /** Thread `id` of `channel`'s own choice of its card, or undefined where Unpack decides it. */
   choiceOf(channel: string, id: string): string | undefined;
   /** Thread `id` of `channel` drawn `state` by its own choice, the most recent kept last. */
@@ -64,14 +92,45 @@ const choiceKey = (channel: string, id: string): string => `${channel}\n${id}`;
 
 /** The pack choices, read from the device's storage now. */
 export function createCardPacking(deps: CardPackingDependencies): CardPacking {
-  /** Unpack's state as kept; an older page's "on" means Unpack all. */
+  /**
+   * Unpack's state as kept. An older page's "on" or "all" means unpacked, and its "unread"
+   * means unpacked too: what it stood open for is carried by the scope, which a kept
+   * "unread" sets to Last K below where no scope is kept (`#2691`).
+   */
   const storedMode = (): string => {
     try {
       const kept = deps.storage().getItem(THREADS_UNPACKED_KEY);
-      if (kept === "on") return "all";
+      if (kept === "on" || kept === "all" || kept === "unread") return "unpacked";
       return UNPACK_MODES.includes(String(kept)) ? String(kept) : "packed";
     } catch (_error) {
       return "packed";
+    }
+  };
+  /** Unpacked's scope as kept; a kept "unread" with no scope kept is Last K (`#2691`). */
+  const storedScope = (): string => {
+    try {
+      const kept = deps.storage().getItem(THREADS_UNPACK_SCOPE_KEY);
+      if (UNPACK_SCOPES.includes(String(kept))) return String(kept);
+      return deps.storage().getItem(THREADS_UNPACKED_KEY) === "unread" ? "lastk" : "all";
+    } catch (_error) {
+      return "all";
+    }
+  };
+  /** The reader's K as kept, or the default where none is. */
+  const storedLastK = (): number => {
+    try {
+      const kept = Number(deps.storage().getItem(THREADS_UNPACK_LAST_K_KEY));
+      return Number.isInteger(kept) && kept >= 1 ? kept : UNPACK_LAST_K_DEFAULT;
+    } catch (_error) {
+      return UNPACK_LAST_K_DEFAULT;
+    }
+  };
+  /** Keep one of the reader's choices; a browser that refuses storage loses nothing this session. */
+  const keep = (key: string, value: string): void => {
+    try {
+      deps.storage().setItem(key, value);
+    } catch (_error) {
+      // A browser that refuses storage still honours the choice for this session.
     }
   };
   /** The threads' choices as kept, or none where they cannot be read. */
@@ -92,6 +151,8 @@ export function createCardPacking(deps: CardPackingDependencies): CardPacking {
     return states;
   };
   let mode = storedMode();
+  let scope = storedScope();
+  let lastK = storedLastK();
   /** `channel\nthread` -> "collapsed", "expanded" or "unpacked", the most recent last. */
   const choices = storedChoices();
   /** Keep the threads' choices, the most recent `THREAD_CARD_STATES_KEPT`. */
@@ -107,16 +168,23 @@ export function createCardPacking(deps: CardPackingDependencies): CardPacking {
     nextMode: () => UNPACK_MODES[(UNPACK_MODES.indexOf(mode) + 1) % UNPACK_MODES.length] as string,
     setMode(next, channel) {
       mode = UNPACK_MODES.includes(next) ? next : "packed";
-      try {
-        deps.storage().setItem(THREADS_UNPACKED_KEY, mode);
-      } catch (_error) {
-        // A browser that refuses storage still honours the choice for this session.
-      }
+      keep(THREADS_UNPACKED_KEY, mode);
       const prefix = `${channel}\n`;
       for (const key of [...choices.keys()]) {
         if (key.startsWith(prefix)) choices.delete(key);
       }
       keepChoices();
+    },
+    scope: () => scope,
+    setScope(next) {
+      scope = UNPACK_SCOPES.includes(next) ? next : "all";
+      keep(THREADS_UNPACK_SCOPE_KEY, scope);
+    },
+    lastK: () => lastK,
+    setLastK(k) {
+      if (!Number.isInteger(k) || k < 1) return;
+      lastK = k;
+      keep(THREADS_UNPACK_LAST_K_KEY, String(k));
     },
     choiceOf: (channel, id) => choices.get(choiceKey(channel, id)),
     choose(channel, id, state) {
@@ -128,6 +196,8 @@ export function createCardPacking(deps: CardPackingDependencies): CardPacking {
     unpackedIn: (channel) => [...choices].some(([key, state]) => state === "unpacked" && key.startsWith(`${channel}\n`)),
     reloadMode() {
       mode = storedMode();
+      scope = storedScope();
+      lastK = storedLastK();
     },
     reloadChoices() {
       const held = storedChoices();
@@ -138,4 +208,4 @@ export function createCardPacking(deps: CardPackingDependencies): CardPacking {
 }
 
 // What the page and the tests use of it.
-export { CARD_STATES, THREADS_UNPACKED_KEY, THREAD_CARD_STATES_KEPT, THREAD_CARD_STATES_KEY, UNPACK_MODES, UNPACK_MODE_NAMES, UNPACK_MODE_SAID };
+export { CARD_STATES, THREADS_UNPACKED_KEY, THREADS_UNPACK_LAST_K_KEY, THREADS_UNPACK_SCOPE_KEY, THREAD_CARD_STATES_KEPT, THREAD_CARD_STATES_KEY, UNPACK_LAST_K_DEFAULT, UNPACK_MODES, UNPACK_MODE_NAMES, UNPACK_MODE_SAID, UNPACK_SCOPES, UNPACK_SCOPE_NAMES };

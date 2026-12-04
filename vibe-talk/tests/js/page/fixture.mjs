@@ -631,7 +631,8 @@ const FIXTURE_TREE = {
   "thread-heading": ["thread-card"],
   "thread-card": ["thread-card-text", "thread-card-age", "thread-card-count", "thread-back"],
   // `#298 thread-card-header`. Over a thread the heading is the thread's card, with the X in it.
-  "side-heading": ["side-title", "side-unpack", "side-main", "side-order", "side-thread-card"],
+  "side-heading": ["side-title", "side-unpack", "side-unpack-scope", "side-main", "side-order", "side-thread-card"],
+  "side-unpack-scope": ["side-unpack-all", "side-unpack-lastk", "side-unpack-k"],
   "side-thread-card": ["side-thread-card-text", "side-thread-card-age", "side-thread-card-count", "side-close"],
   // `#338 column-overscroll`. Last, the room past the foot: no height, and so nothing in the layout, until the
   // page gives it one, which a test draws with `drawOverscroll`.
@@ -5610,6 +5611,11 @@ const TUNING_BANDS = {
   // ...and its accessible name carries the start of the draft's words: enough to know the draft by
   // ear, short enough that a screen reader does not read a whole message for one row.
   LABEL_WORDS_MAX: [40, 300, "characters of a draft's words a Drafts list row's accessible name carries"],
+  // `#2691 vibe-talk-thread-list-pack-unpack-last-k`. Messages of a thread that Unpack Last K
+  // stands open until the reader gives another K: at least one (a K of none is Packed, which
+  // the toggle already says), few enough that several threads' latest replies share one phone
+  // screen — the uselessness this default exists to end.
+  UNPACK_LAST_K_DEFAULT: [1, 50, "messages standing open per thread under Unpack Last K, before the reader gives a K"],
   // `#1840 vibe-talk-draft-sync-across-devices`. Typing idle before a draft syncs:
   // long enough that a pause to think is one write, short enough that picking
   // up another device a moment later finds the words there.
@@ -9505,7 +9511,7 @@ const boxesOf = (li) => li.children.find((node) => node.className === "body").ch
 //
 // The owner, 2026-10-08: entering a thread to read the agent's answer landed on it folded. "I would
 // like the heuristic to instead be to expand the first unread message when jumping into the thread
-// ... show the thread root then ' ... 45 read messages ... ' then the expanded next message I want
+// ... show the thread root then ' ... 45 folded messages ... ' then the expanded next message I want
 // to read ... cycle between 3 modes - Show Read, Collapse Read, and Hide Read."
 
 const RUN_THREAD = "spaces/A/threads/canary";
@@ -10289,7 +10295,7 @@ function nodeWithinFixture(root, node) {
 }
 
 // The owner, of the same search: "as we filter out all the other messages I would like to use the same
-// idiom as the "4 read messages" collapsed indicators. We should show gaps and say "N unmatched
+// idiom as the "4 folded messages" collapsed indicators. We should show gaps and say "N unmatched
 // messages"." A line in each gap a filter choosing rows leaves, counting messages as a run does.
 
 /**

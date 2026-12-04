@@ -465,8 +465,8 @@ export function createSideCards(deps: SideCardsDependencies): SideCards {
     } else {
       deps.filterSideCards();
     }
-    // `#440 thread-card-pack-toggle`. Unpack's state over the Threads view's cards, where the stylesheet greys
-    // a read card under Unpack unread; nothing over two columns' cards.
+    // `#440 thread-card-pack-toggle`. Unpack's state over the Threads view's cards, said for the
+    // stylesheet; nothing over two columns' cards.
     const mode = deps.cardsCycle() ? deps.cardPackingMode() : "";
     if ((list.getAttribute("data-unpack") || "") !== mode) list.setAttribute("data-unpack", mode);
     // Above the cards, so the reader's place is kept as it comes or goes.

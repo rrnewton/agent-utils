@@ -97,7 +97,7 @@ import {KEYBOARD_SEND_PARTS,
   wireNewlineKey,} from "../view/composer/index.ts";
 import {briefAge, fullLocalAt, stamp} from "../present/time/index.ts";
 import {doneReadWords, failureWords, localReadWords, messagesWords, reachBackWords, reachClause, readableCause, refusalSentence, refusalWords, searchMomentWords, serviceReadWords} from "../present/notices/index.ts";
-import {LINK_KINDS_KEY, READ_MODE_KEY, READ_MODE_SAID, THREADS_UNPACKED_KEY, THREAD_CARD_STATES_KEY, THREAD_ORDERS, THREAD_ORDER_KEY, THREAD_ORDER_NAMES, cardGapWords, combinedContent, countOf, createCardPacking, createLinkKinds, createReadMode, editedDrawn, gapWords, inThreadOrder, isNoise, mainRunsAmong, messageLook, quoteBlock, rawTextOf, reactionsDrawn, renderedHtmlOf, savedReadMode, undoLabel, undoName, upstreamUrlOf} from "../present/rows/index.ts";
+import {LINK_KINDS_KEY, READ_MODE_KEY, READ_MODE_SAID, THREADS_UNPACKED_KEY, THREADS_UNPACK_LAST_K_KEY, THREADS_UNPACK_SCOPE_KEY, THREAD_CARD_STATES_KEY, THREAD_ORDERS, THREAD_ORDER_KEY, THREAD_ORDER_NAMES, cardGapWords, combinedContent, countOf, createCardPacking, createLinkKinds, createReadMode, editedDrawn, gapWords, inThreadOrder, isNoise, mainRunsAmong, messageLook, quoteBlock, rawTextOf, reactionsDrawn, renderedHtmlOf, savedReadMode, undoLabel, undoName, upstreamUrlOf} from "../present/rows/index.ts";
 import {PULL_WAIT_MS, REPLY_LANDING_GAP_PX, anchorOfRow, authorPasses, createCardFlight, createCardPlaces, createColumnSplitter, createColumnReplies, createColumnWork, createColumnStateAccess, createColumns, createElementLookup, createFootRooms, createLayoutShown, createJumpAnchor, createTargetLanding, expandLandedRow, createLinkedMark, createPackSlides, screenMotionMs, createPullToRefresh, createQuoting, createReadingColumn, createReplyArrows, createSentRead, createReplyGathering, createReplySession, createChannelViews, createChannelScope, createChannelLoading, createDayTap, createMessageDetails, createNoiseActs, createRichHeaders, createStartsRead, createFilterPlace, createFreshRead, createHeldDone, createReadState, createPendingSends, createPendingReplies, createOlderPages, createOpeningView, createPlacing, createReplyCounts, createDoneAct, createLiveState, createSideCards, createThreadEntry, createTwoColumns, createRowDrawing, createRowGestures, createScrollKeeping, createAnchorDebug, createUnderLists, createUnpackWatch, FOLLOW_REST_PX, fillCardText, freshenDayTitle, freshComposerState, freshEntryState, freshDoneState, freshLoadState, freshOlderPages, freshPinsView, freshScrollPlace, freshScrollTools, freshSelection, freshTimelineRows, freshFilterState, freshGatherState, freshListState, freshReplyArrows, fromGatheredThread, idsOf, markCardLayout, messageTop, mountChannelViewControls, mountColumnSplitterControls, mountTextSelection, createLabelsFilter, mountFilterChips, mountKeptSends, mountListControls, mountListGestures, mountListKeepers, mountListWatch, mountReadingJumps, mountReplyBox, mountSideControls, mountSideListControls, notNoiseButtonOf, quoteLabelFits, renderedText, rowIn, rowMessages, rowShown, rowTimeTabStop, sameCardPlace, shownRowFor, createChannelHead,
   createDraftsList,
   createSearchOpenControl,
@@ -3448,7 +3448,7 @@ const searchRows = createSearchRows({
   searchKey: () => searchKey(),
   viewKey: () => viewKey(),
   runDaysOf: (row) => runDaysOf(row),
-  placeInReadRun: (row, role, count, pinned) => placeInReadRun(row, role, count, pinned),
+  placeInReadRun: (row, role, count, pinned, unread) => placeInReadRun(row, role, count, pinned, unread),
   readRunCount: (row) => readRunCount(row),
   changing: () => filterChanges.changing(),
   currentFilterHold,
@@ -7438,7 +7438,7 @@ const cardRuns = createCardRuns({
   rowIsRead: (row) => rowIsRead(row),
   readRunPlan: (items, key, isRead, ids) => /** @type {any} */ (readRunPlan(/** @type {any} */ (items), key, /** @type {any} */ (isRead), /** @type {any} */ (ids))),
   readRunLine: (row) => readRunLine(row),
-  placeInReadRun: (row, role, count, pinned) => placeInReadRun(row, /** @type {any} */ (role), count, pinned),
+  placeInReadRun: (row, role, count, pinned, unread) => placeInReadRun(row, /** @type {any} */ (role), count, pinned, unread),
   placeReadRunPeel: (row, count) => placeReadRunPeel(row, count),
   keepingCardPlace: (change) => keepingCardPlace(change),
   makeColumnLinksDeps: () => ({
@@ -7510,10 +7510,10 @@ const { columnLinks, cardRunKey, filterSideCards, sideListState, refilterSideCar
 // be to pack read threads and unpack any with non-zero unread child messages ... ONLY in this middle state
 // I would also like to render as grey the colorful left sidebar of the READ cards".
 //
-//   * UNPACK, THREE WAYS: Pack all, Unpack unread (a thread with any unread message unpacked, a read one
-//     packed, by `threadIsRead`), Unpack all; the chip says which, and a press or u goes on to the next.
-//     Kept on the server for every device (`#457 settings-server-side`). Only in Unpack unread is a read card's colour strip grey, by the very rule that
-//     greys the other cards while one is highlighted (web/voice.css).
+//   * UNPACK, ONE TOGGLE AND ITS SCOPE (`#2691`, replacing the three ways): Packed or Unpacked; the
+//     chip says which, and a press or u goes to the other. While Unpacked, All stands every message
+//     open, or Last K only the last K, the rest folded behind the one fold line in each block.
+//     Kept on the server for every device (`#457 settings-server-side`), the scope and K beside it.
 //   * EACH THREAD, THREE WAYS, in the Threads view only: a click on its card, or Enter or o on it, goes
 //     collapsed (three lines) -> whole, nothing unpacked -> whole with its messages unpacked -> collapsed.
 //     A summarized card (`#405`), written to fit, skips the middle state: whole and three lines are the
@@ -7522,7 +7522,7 @@ const { columnLinks, cardRunKey, filterSideCards, sideListState, refilterSideCar
 //     thread of the channel back to it. Kept on the server with Unpack (`THREAD_CARD_STATES_KEY`, `#457 settings-server-side`).
 //   * PACKED IN PLACE: the up triangle in the first unpacked row's gutter, where All's bridge has its X, or
 //     ^ on a thread's card or row, packs it, its card held where it is on the screen; a thread read under
-//     Unpack unread packs where it is too (`keepingCardPlace`), its card staying in the list.
+//     Packing packs where it is too (`keepingCardPlace`), its card staying in the list.
 
 // Unpack's state and each thread's own choice of its card, and how both are kept, are
 // web/src/present/rows' (`createCardPacking`: UNPACK_MODES, UNPACK_MODE_NAMES, UNPACK_MODE_SAID,
@@ -8253,6 +8253,7 @@ const unpackBlockOwner = createUnpackBlock({
   hidingRead, readRunsOpened: (key) => readRuns.opened(key),
   readAloudNow: () => { const owner = readAloudOwner(); return { id: owner.nowPlaying ? owner.nowPlaying.id : null, pending: owner.pendingRead }; },
   unpackReadQueue, unpackWatch: (row, id) => unpackWatch.watch(row, id),
+  unpackScope: () => ({ scope: cardPacking.scope(), lastK: cardPacking.lastK() }),
   threadHue, bridgePiece,
   packButton: (id) => packControls.packButton(id),
 });
@@ -8275,7 +8276,7 @@ const packControls = createPackControls({
   markReadingCard: (row) => readAloudOwner().markReadingCard(row),
   linkedMarkDrawOn: (row) => linkedMark.drawOn(row), searchable, threadName, keyContext,
 });
-const { renderUnpackToggle, setUnpackMode, setCardState, cycleCardState, packThread, packFromKeyboard, unpackFromKeyboard, cardRow, sideCard, countSideCard, cardState, packButton } = packControls;
+const { renderUnpackToggle, setUnpackMode, renderUnpackScope, setUnpackScope, setUnpackLastK, setCardState, cycleCardState, packThread, packFromKeyboard, unpackFromKeyboard, cardRow, sideCard, countSideCard, cardState, packButton } = packControls;
 /**
  * Remember the newest read requested while another channel read is in flight.
  *
@@ -9272,6 +9273,8 @@ const settingsSyncGlue = createSettingsSyncGlue({
       get LINK_KINDS_KEY() { return LINK_KINDS_KEY; },
       get LINK_RAW_KEY() { return LINK_RAW_KEY; },
       get THREADS_UNPACKED_KEY() { return THREADS_UNPACKED_KEY; },
+      get THREADS_UNPACK_SCOPE_KEY() { return THREADS_UNPACK_SCOPE_KEY; },
+      get THREADS_UNPACK_LAST_K_KEY() { return THREADS_UNPACK_LAST_K_KEY; },
       get THREAD_CARD_STATES_KEY() { return THREAD_CARD_STATES_KEY; },
       get DOC_STATES_KEY() { return DOC_STATES_KEY; },
       get THREADS_MAIN_KEY() { return THREADS_MAIN_KEY; },
@@ -10133,6 +10136,9 @@ application.track(mountSideControls({
   loadOlderThreads: () => guardQuietly(loadOlderThreads)(),
   searchReplies: () => guardQuietly(repliesControlPressed)(),
   nextUnpack: () => setUnpackMode(cardPacking.nextMode()),
+  unpackAll: () => setUnpackScope("all"),
+  unpackLastK: () => setUnpackScope("lastk"),
+  unpackLastKField: (field) => setUnpackLastK(Number(field.value)),
   toggleMainRows: () => setMainRowsShown(!mainRowsChoice.on()),
   nextOrder: () => setThreadOrder(nextThreadOrder()),
 }));

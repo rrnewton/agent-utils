@@ -11,24 +11,28 @@ import { moduleForTests } from "../../../web/build.mjs";
 const ROWS = await moduleForTests("src/present/rows/index.ts");
 
 test("`#624 voice-page-modularity`: what a fold hides, and the lines for gaps and runs, from the module alone", () => {
-  const { elisionLabel, gapWords, readRunText, readRunHeadText, readRunTailText, cardGapWords, cardRunText, lineLabel } = ROWS;
+  const { elisionLabel, gapWords, foldedRunText, foldedRunHeadText, readRunTailText, cardGapWords, lineLabel } = ROWS;
   assert.deepStrictEqual([elisionLabel({ words: 9, chars: 54 }), elisionLabel({ words: 243, chars: 1400 }),
     elisionLabel({ words: 1, chars: 400 })], ["", "(~240 more words)", "(~400 more characters)"]);
   assert.equal(gapWords(1), "… 1 unmatched message …");
   // Each side of the dot held together by no-break spaces, and a word joiner after the range's dash.
-  assert.equal(readRunText(12, "Oct 3 – 5"),
-    "…\u00a012\u00a0read\u00a0messages\u00a0· Oct\u00a03\u00a0–\u2060\u00a05\u00a0…");
-  assert.equal(lineLabel(readRunText(12, "Oct 3 – 5")), "12 read messages · Oct 3 – 5");
+  assert.equal(foldedRunText(12, 0, "Oct 3 – 5"),
+    "…\u00a012\u00a0folded\u00a0messages\u00a0· Oct\u00a03\u00a0–\u2060\u00a05\u00a0…");
+  assert.equal(lineLabel(foldedRunText(12, 0, "Oct 3 – 5")), "12 folded messages · Oct 3 – 5");
   assert.equal(cardGapWords(3, 2, false, true), "… at least 3 unmatched messages in 2 threads …");
-  assert.equal(cardRunText(1, 2), "… 1 read thread and 2 read messages");
+  // `#2691`: the one fold wording — how many folded, how many of them unread where any are,
+  // and no "unread" clause at none. It never calls folded messages read.
+  assert.equal(foldedRunText(20, 5), "… 20 folded messages, 5 unread …");
+  assert.equal(foldedRunText(5), "… 5 folded messages …");
+  assert.equal(foldedRunText(1, 1), "… 1 folded message, 1 unread …");
   // #1850: a run holding pins names them; without pins the words are unchanged.
-  assert.equal(readRunText(5), "… 5 read messages …");
-  assert.equal(readRunText(5, "", 1), "… 5 read messages, 1 pinned …");
-  assert.equal(readRunText(5, "", 2), "… 5 read messages, 2 pinned …");
-  assert.equal(lineLabel(readRunText(5, "", 2)), "5 read messages, 2 pinned");
+  assert.equal(foldedRunText(5, 0, "", 1), "… 5 folded messages, 1 pinned …");
+  assert.equal(foldedRunText(5, 0, "", 2), "… 5 folded messages, 2 pinned …");
+  assert.equal(lineLabel(foldedRunText(5, 0, "", 2)), "5 folded messages, 2 pinned");
   // #1854: the pinned words are the target itself, so the sentence splits around them.
-  assert.equal(readRunHeadText(5), "…\u00a05\u00a0read\u00a0messages,");
-  assert.equal(readRunHeadText(1), "…\u00a01\u00a0read\u00a0message,");
+  assert.equal(foldedRunHeadText(5), "…\u00a05\u00a0folded\u00a0messages,");
+  assert.equal(foldedRunHeadText(1), "…\u00a01\u00a0folded\u00a0message,");
+  assert.equal(foldedRunHeadText(5, 2), "…\u00a05\u00a0folded\u00a0messages,\u00a02\u00a0unread,");
   assert.equal(readRunTailText(), "…");
   assert.equal(readRunTailText("Jan 5, Mon"), "\u00b7\u00a0Jan\u00a05,\u00a0Mon\u00a0…");
 });
@@ -117,6 +121,26 @@ test("`#624 voice-page-modularity`: runs of read messages, and the ones the read
   runs.open("k", ["a"]);
   runs.clear();
   assert.equal(runs.opened("k"), undefined);
+});
+
+test("`#2691`: a hand-folded run of unread rows counts them unread, from the module alone", () => {
+  const { createReadRuns, foldedRunText } = ROWS;
+  const runs = createReadRuns();
+  // u1..u3 unread and unarchived, folded by hand (Shift+O); r1 read. Each row is its own id.
+  const rows = ["u1", "u2", "u3", "r1"];
+  const read = new Set(["r1"]);
+  const forced = new Set(["u1", "u2", "u3"]);
+  const placed = runs.plan(rows, "manual", (row) => read.has(row) || forced.has(row), (row) => [row], forced,
+    () => false, (row) => (read.has(row) ? 0 : 1));
+  const head = placed.get("u1");
+  assert.equal(head.role, "head");
+  assert.equal(head.count, 3);
+  // The bug this fixes: the line called these "3 read messages". It must say "3 unread",
+  // and a run of read rows carries no unread clause at all.
+  assert.equal(foldedRunText(head.count, head.unread), "… 3 folded messages, 3 unread …");
+  const readPlaced = runs.plan(["r1", "r2", "tail"], "readrun", () => true, (row) => [row], new Set(),
+    () => false, () => 0);
+  assert.equal(foldedRunText(readPlaced.get("r1").count, readPlaced.get("r1").unread), "… 2 folded messages …");
 });
 
 test("fold incremental expansion: peeling 5 from either edge shrinks the run and drops the peel at under 10", () => {
@@ -425,16 +449,36 @@ test("`#2502 search-unmatched-count-spans-cards`: while a filter chooses rows, a
 });
 
 test("`#624 voice-page-modularity`: Unpack's state and each thread's own choice, kept and read back, from the module alone", () => {
-  const { createCardPacking, THREADS_UNPACKED_KEY, THREAD_CARD_STATES_KEY, THREAD_CARD_STATES_KEPT } = ROWS;
+  const { createCardPacking, THREADS_UNPACKED_KEY, THREADS_UNPACK_SCOPE_KEY, THREADS_UNPACK_LAST_K_KEY, THREAD_CARD_STATES_KEY, THREAD_CARD_STATES_KEPT, UNPACK_LAST_K_DEFAULT } = ROWS;
   const kept = new Map();
   const storage = { getItem: (key) => (kept.has(key) ? kept.get(key) : null), setItem: (key, value) => kept.set(key, String(value)), removeItem: (key) => kept.delete(key) };
-  // An older page's "on" is Unpack all; nothing kept, or nonsense, is Pack all.
+  // An older page's "on" is Unpacked; nothing kept, or nonsense, is Pack all (`#2691`).
   kept.set(THREADS_UNPACKED_KEY, "on");
-  assert.equal(createCardPacking({ storage: () => storage }).mode(), "all");
+  assert.equal(createCardPacking({ storage: () => storage }).mode(), "unpacked");
   kept.set(THREADS_UNPACKED_KEY, "sideways");
   const packing = createCardPacking({ storage: () => storage });
   assert.equal(packing.mode(), "packed");
-  assert.equal(packing.nextMode(), "unread");
+  assert.equal(packing.nextMode(), "unpacked");
+  // The scope and K (`#2691`): All and the default K until the reader says otherwise, kept
+  // beside the state; no K, or a K under 1, changes nothing.
+  assert.equal(packing.scope(), "all");
+  assert.equal(packing.lastK(), UNPACK_LAST_K_DEFAULT);
+  assert.equal(UNPACK_LAST_K_DEFAULT, 3);
+  packing.setScope("lastk");
+  packing.setLastK(7);
+  assert.equal(kept.get(THREADS_UNPACK_SCOPE_KEY), "lastk");
+  assert.equal(kept.get(THREADS_UNPACK_LAST_K_KEY), "7");
+  packing.setLastK(0);
+  assert.equal(packing.lastK(), 7, "a K under 1 was kept");
+  packing.setScope("sideways");
+  assert.equal(packing.scope(), "all", "a scope that is none of them was kept");
+  // A kept "unread" from the three-way page is Unpacked at Last K: nothing it stood open
+  // for is lost, and "unread" can come back as one more scope entry.
+  kept.set(THREADS_UNPACKED_KEY, "unread");
+  kept.delete(THREADS_UNPACK_SCOPE_KEY);
+  const migrated = createCardPacking({ storage: () => storage });
+  assert.equal(migrated.mode(), "unpacked");
+  assert.equal(migrated.scope(), "lastk");
   // A thread's own choice, per channel, kept with the most recent last.
   packing.choose("C1", "T1", "unpacked");
   packing.choose("C2", "T9", "expanded");
@@ -443,16 +487,20 @@ test("`#624 voice-page-modularity`: Unpack's state and each thread's own choice,
   assert.equal(packing.unpackedIn("C2"), false);
   assert.deepStrictEqual(JSON.parse(kept.get(THREAD_CARD_STATES_KEY)), [["C1\nT1", "unpacked"], ["C2\nT9", "expanded"]]);
   // Unpack pressed gives every thread of that channel back to it, and no other channel's.
-  packing.setMode("all", "C1");
-  assert.equal(kept.get(THREADS_UNPACKED_KEY), "all");
+  packing.setMode("unpacked", "C1");
+  assert.equal(kept.get(THREADS_UNPACKED_KEY), "unpacked");
   assert.equal(packing.choiceOf("C1", "T1"), undefined);
   assert.equal(packing.choiceOf("C2", "T9"), "expanded");
   // A change from another device read again.
   kept.set(THREAD_CARD_STATES_KEY, JSON.stringify([["C3\nT3", "collapsed"], ["C3\nT4", "bogus"]]));
-  kept.set(THREADS_UNPACKED_KEY, "unread");
+  kept.set(THREADS_UNPACKED_KEY, "unpacked");
+  kept.set(THREADS_UNPACK_SCOPE_KEY, "lastk");
+  kept.set(THREADS_UNPACK_LAST_K_KEY, "9");
   packing.reloadChoices();
   packing.reloadMode();
-  assert.equal(packing.mode(), "unread");
+  assert.equal(packing.mode(), "unpacked");
+  assert.equal(packing.scope(), "lastk");
+  assert.equal(packing.lastK(), 9);
   assert.equal(packing.choiceOf("C3", "T3"), "collapsed");
   assert.equal(packing.choiceOf("C3", "T4"), undefined, "a state that is none of the three was kept");
   assert.equal(packing.choiceOf("C2", "T9"), undefined, "a choice not read back survived the reload");

@@ -3457,17 +3457,13 @@ test("`#404 threads-unpack-all`: Unpack is a chip in the cards' heading, Pack al
   assert.equal(toggle.getAttribute("aria-keyshortcuts"), "U", "the toggle does not name its key");
   assert.deepStrictEqual(unpackRows(page, "spaces/A/threads/sum"), [], "off, messages are already unpacked");
   assert.ok(page.el("keyboard-keys").text().includes("Unpack"), "the ? help does not list the key");
-  // `#440 thread-card-pack-toggle`: three states, Pack all, Unpack unread, Unpack all; u and a press go round.
+  // `#2691`: one Packed/Unpacked toggle; u and a press go between the two.
   await page.documentEvent("keydown", { key: "u" });
   await page.settle();
-  assert.equal(toggle.getAttribute("aria-pressed"), "mixed", "u did not go to Unpack unread");
-  assert.equal(toggle.text(), "Unpack unread");
-  assert.equal(page.storage.get(UNPACK_STORAGE), "unread", "the choice was not kept on the device");
-  await page.documentEvent("keydown", { key: "u" });
-  await page.settle();
-  assert.equal(toggle.getAttribute("aria-pressed"), "true", "u did not go to Unpack all");
-  assert.equal(toggle.text(), "Unpack all");
-  assert.ok(unpackRows(page, "spaces/A/threads/sum").length > 0, "Unpack all left a thread packed");
+  assert.equal(toggle.getAttribute("aria-pressed"), "true", "u did not go to Unpacked");
+  assert.equal(toggle.text(), "Unpack msgs");
+  assert.equal(page.storage.get(UNPACK_STORAGE), "unpacked", "the choice was not kept on the device");
+  assert.ok(unpackRows(page, "spaces/A/threads/sum").length > 0, "Unpacked left a thread packed");
   await toggle.click();
   await page.settle();
   assert.equal(toggle.text(), "Pack all");

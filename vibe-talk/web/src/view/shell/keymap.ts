@@ -611,9 +611,9 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     // `#404 threads-unpack-all`. u was free; it acts only over the Threads view's cards, as its chip does.
     {
       group: KEYS_VIEW, chords: [{ key: "u" }],
-      does: "In the Thread list, Unpack, in turn: Pack all, Unpack unread (the threads with an unread message " +
-        "unpacked under their cards, the read ones packed and greyed), Unpack all. It gives every thread back to " +
-        "it. The read modes apply inside each thread",
+      does: "In the Thread list, Packed or Unpacked: every thread's messages under its card, or packed away. " +
+        "While Unpacked, All stands every message open, or Last K only the last K, the rest folded behind its " +
+        "line. It gives every thread back to it. The read modes apply inside each thread",
       controls: ["side-unpack"],
       run: () => unpackFromKeyboard(),
     },

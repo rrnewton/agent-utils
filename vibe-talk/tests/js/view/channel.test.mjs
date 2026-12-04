@@ -2220,6 +2220,9 @@ test("`#624 voice-page-modularity`: the thread's back gesture commits only a lon
     loadOlderThreads: () => log.push("older threads"),
     searchReplies: () => log.push("replies"),
     nextUnpack: () => log.push("unpack"),
+    unpackAll: () => log.push("unpack all"),
+    unpackLastK: () => log.push("unpack lastk"),
+    unpackLastKField: () => log.push("unpack k"),
     toggleMainRows: () => log.push("main"),
     nextOrder: () => log.push("order"),
   });
@@ -2227,6 +2230,7 @@ test("`#624 voice-page-modularity`: the thread's back gesture commits only a lon
     "listen column-toggle click", "listen side-close click", "listen left thread-card click", "listen left side-thread-card click",
     "listen left thread-card animationend", "listen left side-thread-card animationend", "listen left pane-discord animationend",
     "listen left side-pane animationend", "listen side-more-threads click", "listen left side-search-replies click", "listen left side-unpack click",
+    "listen left side-unpack-all click", "listen left side-unpack-lastk click", "listen left side-unpack-k change",
     "listen left side-main click", "listen left side-order click"], "a listener was added out of the page's order");
   log.length = 0;
   const swipe = (down, up) => { fire("scroll-area", "pointerdown", down); fire("scroll-area", "pointerup", up); };
