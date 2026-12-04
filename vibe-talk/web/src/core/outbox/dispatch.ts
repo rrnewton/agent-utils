@@ -698,16 +698,14 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         if (other === entry) break;
         if (other.channel !== entry.channel || other.state === "sent" || !other.remaining) continue;
         if (outgoingDestination(other.channel, other.threadId || null) !== destination) continue;
-        if (other.phase === "handed" || other.phase === "handing") {
-          entry.settledHeld = settled;
-          deps.clock.setTimeout(() => {
-            const held = entry.settledHeld;
-            if (!held) return;
-            entry.settledHeld = undefined;
-            if (outbox.get(entry.id) === entry) noteSendSettled(entry.id, held);
-          }, OUTGOING_PROGRESS_MS);
-          return;
-        }
+        entry.settledHeld = settled;
+        deps.clock.setTimeout(() => {
+          const held = entry.settledHeld;
+          if (!held) return;
+          entry.settledHeld = undefined;
+          if (outbox.get(entry.id) === entry) noteSendSettled(entry.id, held);
+        }, OUTGOING_PROGRESS_MS);
+        return;
       }
       // The post's own answer settles the row through the one success path every send
       // takes (`dispatchOutgoingMessage`, asked without posting): the event says it
@@ -766,6 +764,26 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
 
   /** Start every queued message that has nothing to wait for any more, in the order written. */
   function pumpOutgoing(): void {
+    // Held posted settles first, in the order written: one whose destination has
+    // cleared goes through its own settle now that the send before it has settled.
+    for (const entry of [...outbox.values()]) {
+      const held = entry.settledHeld;
+      if (!held || outbox.get(entry.id) !== entry) continue;
+      const destination = outgoingDestination(entry.channel, entry.threadId || null);
+      let blocked = false;
+      for (const other of outbox.values()) {
+        if (other === entry) break;
+        if (other.channel !== entry.channel || other.state === "sent" || !other.remaining) continue;
+        if (outgoingDestination(other.channel, other.threadId || null) === destination) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) {
+        entry.settledHeld = undefined;
+        noteSendSettled(entry.id, held);
+      }
+    }
     handOffQueued();
     // Whether what waits is a backlog (two or more placed, keyed sends), which the
     // hand-over takes, or a lone send, which starts below as it always has.
