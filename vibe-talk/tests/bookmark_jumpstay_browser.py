@@ -57,7 +57,7 @@ class BookmarkApi(ThreadedIslandApi):
             "anchor": {"message_id": target_id, "place": "above", "timestamp": str(target["timestamp"])},
         }
 
-    def timeline(self, query):  # type: ignore[override]
+    def timeline(self, query: dict[str, list[str]]) -> dict[str, object]:
         answer = super().timeline(query)
         answer["bookmark"] = dict(self.bookmark)
         return answer
@@ -82,7 +82,7 @@ class ShortBookmarkApi(ThreadedIslandApi):
             "anchor": {"message_id": target_id, "place": "above", "timestamp": str(target["timestamp"])},
         }
 
-    def timeline(self, query):  # type: ignore[override]
+    def timeline(self, query: dict[str, list[str]]) -> dict[str, object]:
         # A newest window of 15, not a page of 50: the drawn list (two islands, a seam,
         # this window) is then short enough that the bookmark landing clamps at its foot.
         if query.get("around") is None and query.get("before") is None and query.get("view", ["flat"])[0] != "thread":
@@ -113,7 +113,7 @@ GROW_JS = """(tid) => { const rows = [...document.querySelectorAll('#discord-log
   above.append(d); }"""
 
 
-def per_frame_worst(tops: list) -> float:
+def per_frame_worst(tops: list[float | None]) -> float:
     present = [top for top in tops if top is not None]
     check(len(present) == len(tops), "the bookmark target left the list while loads landed")
     return max((abs(b - a) for a, b in zip(present, present[1:])), default=0.0)
@@ -250,7 +250,7 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: i
             frames(page, 10)
             grown = page.evaluate(GROW_DISARM_JS)
             present = [top for top in grown if top is not None]
-            check(present, f"{label}: the grow probe sampled nothing")
+            check(len(present) > 0, f"{label}: the grow probe sampled nothing")
             worst_grow = max((abs(top - baseline) for top in present), default=0.0)
             check(worst_grow <= 0.5, f"{label}: a row settling 120 px taller above the target moved it {worst_grow:.1f} px (baseline {baseline:.1f}, painted {present})")
             notes.append(f"row settling above: target's painted top moved at most {worst_grow:.2f} px of the 120 px that landed above it")
