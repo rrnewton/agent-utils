@@ -341,21 +341,23 @@ fn a_watcher_drain_yields_its_agents_lock_to_an_urgent_waiter() {
     fixture.use_pane("watcher-yield-2683");
     let manager = start(&fixture, "codex");
     show(&fixture, "working", "$ sleep 3600\nsome shell output\n");
+    // A backdrop prompt keeps the watcher's drain in its re-take loop: with an
+    // empty queue it would (rightly) finish at the first probe.
+    agent::enqueue(
+        &manager.queue("worker").unwrap(),
+        "backdrop while busy",
+        Some("watch-backdrop"),
+    )
+    .unwrap();
     fixture.client.keys_sent.lock().unwrap().clear();
+    // The handover: behind a held lock the urgent send is visible as a
+    // priority waiter, and at the release it — not an ordinary re-take — goes
+    // first. (The record a real ranked wait registers is transient, so the
+    // second half holds one registered record steady, as a sender stuck
+    // behind a long in-probe hold shows it.)
+    let queue = manager.queue("worker").unwrap();
     std::thread::scope(|scope| {
-        let watcher = scope.spawn(|| {
-            manager.drain(
-                "worker",
-                DrainOptions {
-                    ready_timeout: Duration::from_secs(60),
-                    working_timeout: Duration::from_millis(50),
-                    deadline: Some(Duration::from_secs(60)),
-                    deliver_while_working: true,
-                    ..DrainOptions::default()
-                },
-            )
-        });
-        std::thread::sleep(Duration::from_millis(200));
+        let holder = manager.lock("worker").expect("first lock is free");
         let urgent = scope.spawn(|| {
             manager.send_urgent(
                 "worker",
@@ -370,24 +372,58 @@ fn a_watcher_drain_yields_its_agents_lock_to_an_urgent_waiter() {
                 Duration::ZERO,
             )
         });
-        let drained = watcher.join().unwrap().unwrap();
-        assert!(
-            drained
-                .blocked
-                .as_deref()
-                .unwrap_or_default()
-                .contains("yielding the agent lock to a priority waiter"),
-            "{drained:?}"
-        );
+        let registry = fixture.root.join("registry");
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let report = loop {
+            let report = crate::lock_wait::contention(&registry, "worker");
+            if report["waiters"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty())
+            {
+                break report;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "the urgent send never registered as a waiter"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(report["waiters"][0]["priority"], true, "{report}");
+        drop(holder);
         let urgent = urgent.join().unwrap().unwrap();
         assert_eq!(urgent["outcome"], "pending", "{urgent}");
         assert!(urgent.get("urgent").is_some(), "{urgent}");
     });
-    let queue = manager.queue("worker").unwrap();
     assert_eq!(
         agent::message_state(&queue, "urgent-yield").unwrap(),
         Some(agent::QueueMessageState::Pending)
     );
+    // The yield: with that priority waiter still waiting, the watcher's drain
+    // stops at its first release instead of re-taking the lock for its next probe.
+    let waiting = crate::lock_wait::register(&fixture.root.join("registry"), "worker", true)
+        .expect("waiter record");
+    let drained = manager
+        .drain(
+            "worker",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(60),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(60)),
+                deliver_while_working: true,
+                ..DrainOptions::default()
+            },
+        )
+        .unwrap();
+    drop(waiting);
+    assert!(
+        drained
+            .blocked
+            .as_deref()
+            .unwrap_or_default()
+            .contains("yielding the agent lock to a priority waiter"),
+        "{drained:?}"
+    );
+    assert!(drained.delivered.is_empty(), "{drained:?}");
     assert!(
         fixture
             .client
