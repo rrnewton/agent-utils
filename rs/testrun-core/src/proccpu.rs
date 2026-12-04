@@ -1473,6 +1473,10 @@ mod tests {
         assert_eq!(subtree_cpu_seconds_in(100, tmp.path()), None);
     }
 
+    /// How long a native test waits for its fixture to reach a state before it calls the run
+    /// hung: a stop for a hang, never a measure of speed (owner rule 346, #2765).
+    const NATIVE_HANG_TIMEOUT: Duration = Duration::from_secs(120);
+
     struct Native {
         child: std::process::Child,
         output: std::io::BufReader<std::process::ChildStdout>,
@@ -1585,14 +1589,20 @@ mod tests {
         let mut child = Native::start("leader");
         assert_eq!(child.line(), "worker");
         let reader = ProcessGroupCpu::new(child.child.id()).unwrap();
-        let wait_until = Instant::now() + Duration::from_secs(5);
+        // The leader thread's own exit has no event to wait on (its pidfd polls readable only
+        // once the whole group has exited), so poll its state until it shows Z. The timeout
+        // only stops a hung run; a hot host just waits longer (owner rule 346, #2765).
+        let hung = Instant::now() + NATIVE_HANG_TIMEOUT;
         loop {
             let current =
                 stat(&read_record(&reader.owner.pair.file, Deadline::scan()).unwrap()).unwrap();
             if current.state == 'Z' {
                 break;
             }
-            assert!(Instant::now() < wait_until);
+            assert!(
+                Instant::now() < hung,
+                "the exited leader did not show Z within {NATIVE_HANG_TIMEOUT:?}"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(reader.owner.pair.valid(Deadline::scan()).unwrap());
