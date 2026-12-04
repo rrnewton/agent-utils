@@ -5837,15 +5837,47 @@ fn census_pane_facts<A: ManagedApi + ?Sized>(
     (facts, truncated)
 }
 
+/// The recorded standalone grace clocks a listing may trust (#2741):
+/// the same freshness rule `tabs_apply` applies — the state belongs to
+/// this boot and was checked within [`TAB_HYGIENE_CLOCK_MAX_AGE`].
+/// Anything else (another boot, stale, unreadable) proves nothing, so
+/// both clocks read as unknown. As in apply, a state with no recorded
+/// boot id read by a host that cannot read its own boot id matches
+/// (neither side names a boot), and only then.
+fn recorded_grace_clocks(
+    registry: &Path,
+    host: &dyn Host,
+) -> (BTreeMap<String, f64>, BTreeMap<String, f64>) {
+    let now = host.now();
+    let boot_id = host.boot_id().ok();
+    read_report(&registry.join(TAB_HYGIENE_STATE_FILE))
+        .filter(|state| {
+            state["boot_id"].as_str() == boot_id.as_deref()
+                && state["checked_at"]
+                    .as_f64()
+                    .is_some_and(|at| now - at <= TAB_HYGIENE_CLOCK_MAX_AGE && at <= now)
+        })
+        .map(|state| {
+            (
+                serde_json::from_value(state["bare_shell_since"].clone()).unwrap_or_default(),
+                serde_json::from_value(state["orphan_tab_since"].clone()).unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default()
+}
+
 /// The `agentctl tabs` listing (#1793): every tab of every managed
 /// workspace with its owner record, foreground process, idle time, and
-/// verdict. Read-only; with `dry_run` it also names the actions a hygiene
-/// pass would take (grace judged from now, so an idle shell shows its grace
-/// verdict rather than a close).
+/// verdict. Read-only. The listing keeps no idle clock of its own, so it
+/// plans with every grace assumed elapsed and then shapes those closes
+/// into previews (#2741, [`crate::tabs::shape_preview`]); the recorded
+/// standalone clocks, when this boot's and fresh, say how much grace is
+/// really left.
 pub fn tabs_listing<A: ManagedApi + ?Sized>(
     client: &A,
     registry: &Path,
     config: &RestoreConfig,
+    host: &dyn Host,
     socket: Option<&Path>,
 ) -> Result<Value> {
     let manager = crate::subagents::ManagedAgents::new(client, registry)
@@ -5881,7 +5913,7 @@ pub fn tabs_listing<A: ManagedApi + ?Sized>(
         .collect();
     let (pane_facts, census_truncated) =
         census_pane_facts(client, &panes, &labels_by_tab, &agent_facts);
-    let order_tabs: Vec<(String, String)> = workspaces
+    let mut order_tabs: Vec<(String, String)> = workspaces
         .iter()
         .filter_map(|workspace| {
             socket
@@ -5894,12 +5926,33 @@ pub fn tabs_listing<A: ManagedApi + ?Sized>(
         })
         .flatten()
         .collect();
-    // The listing keeps no idle clock of its own, so it previews every
-    // unclaimed idle shell as though its grace had already elapsed: the
-    // verdicts and `would_do` name what a watch pass closes once each such
-    // shell has stayed idle for `bare_shell_grace_seconds`. Without this an
-    // empty clock and a hard-coded composer made `--dry-run` unable to name
-    // any close at all.
+    // The census above can take a minute or more, so a seat launched
+    // mid-listing is in no census pane yet would read as an orphan
+    // (#2741 review): re-read the panes and drop orphan candidates
+    // whose tab gained a pane, mirroring apply's close-time re-check
+    // ([`orphan_still_empty`]). A failed re-read drops every orphan
+    // candidate (fail-closed, as there).
+    {
+        let census_live: std::collections::BTreeSet<&str> =
+            pane_facts.iter().map(|fact| fact.tab_id.as_str()).collect();
+        match client.panes() {
+            Ok(panes_now) => {
+                let live_now: std::collections::BTreeSet<&str> =
+                    panes_now.iter().map(|pane| pane.tab_id.as_str()).collect();
+                order_tabs.retain(|(_, tab)| {
+                    census_live.contains(tab.as_str()) || !live_now.contains(tab.as_str())
+                });
+            }
+            Err(_) => {
+                order_tabs.retain(|(_, tab)| census_live.contains(tab.as_str()));
+            }
+        }
+    }
+    // Plan as though every grace had elapsed, so the planner names the
+    // closes a pass takes once each idle shell or orphan has stayed
+    // past `bare_shell_grace_seconds`; shaping below turns exactly
+    // those closes into previews. Without this an empty clock made
+    // `--dry-run` unable to name any close at all.
     let grace = config.bare_shell_grace_seconds as f64;
     let assumed_since: BTreeMap<String, f64> = pane_facts
         .iter()
@@ -5925,17 +5978,26 @@ pub fn tabs_listing<A: ManagedApi + ?Sized>(
         grace,
         workspaces.first().copied(),
     );
+    // #2741: the closes above rest on the assumed grace, so they are
+    // previews, never apply verdicts.
+    let (known_bare, known_tabs) = recorded_grace_clocks(registry, host);
+    let (rows, would_do, preview) =
+        crate::tabs::shape_preview(rows, actions, grace, &known_bare, &known_tabs, host.now());
     Ok(json!({
         "grace_assumed_elapsed": true,
         "census_truncated": census_truncated,
         "bare_shell_grace_seconds": config.bare_shell_grace_seconds,
-        "tabs": rows.iter().map(|row| json!({
-            "workspace_id": row.workspace_id, "tab_id": row.tab_id,
-            "label": row.label, "owner": row.owner,
-            "foreground": row.foreground, "idle_seconds": row.idle_seconds,
-            "verdict": row.verdict,
+        "tabs": rows.iter().map(|preview_row| json!({
+            "workspace_id": preview_row.row.workspace_id, "tab_id": preview_row.row.tab_id,
+            "pane_id": preview_row.row.pane_id,
+            "label": preview_row.row.label, "owner": preview_row.row.owner,
+            "foreground": preview_row.row.foreground, "idle_seconds": preview_row.row.idle_seconds,
+            "verdict": preview_row.row.verdict,
+            "grace_assumed": preview_row.grace_assumed,
+            "grace_remaining_seconds": preview_row.grace_remaining_seconds,
         })).collect::<Vec<_>>(),
-        "would_do": actions.iter().map(|action| format!("{action:?}")).collect::<Vec<_>>(),
+        "would_do": would_do.iter().map(|action| format!("{action:?}")).collect::<Vec<_>>(),
+        "preview_after_grace": preview.iter().map(|action| format!("{action:?}")).collect::<Vec<_>>(),
     }))
 }
 
@@ -6402,7 +6464,7 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                 if !config.close_bare_shells {
                     continue;
                 }
-                if why == "orphan tab, no live pane" {
+                if why == crate::tabs::ORPHAN_TAB_WHY {
                     let still_empty = client
                         .panes()
                         .is_ok_and(|panes_now| orphan_still_empty(&panes_now, &tab_id));
@@ -7032,6 +7094,101 @@ mod tests {
         let applied = tabs_apply(&fake, &registry, &config, &SystemHost, None).unwrap();
         assert_eq!(applied["applied"], false);
         drop(lock);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    struct ListingHost {
+        now: f64,
+        boot: String,
+    }
+    impl Host for ListingHost {
+        fn boot_id(&self) -> Result<String> {
+            Ok(self.boot.clone())
+        }
+        fn boot_time(&self) -> Option<u64> {
+            Some(0)
+        }
+        fn now(&self) -> f64 {
+            self.now
+        }
+        fn sleep(&self, _duration: Duration) {}
+        fn run(&self, _argv: &[String], _cwd: Option<&Path>, _t: Duration) -> CommandOutcome {
+            CommandOutcome {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_listing_trusts_only_this_boots_fresh_recorded_clocks() {
+        // #2741: the preview's grace remaining comes from the recorded
+        // standalone clocks only when they are this boot's and fresh —
+        // the same rule apply uses. Another boot's clocks (Herdr
+        // restores the same pane ids after a reboot) or a stale check
+        // prove nothing, so the remaining grace reads as unknown.
+        let directory = std::env::temp_dir().join(format!(
+            "agentctl-listing-clocks-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = directory.join("registry");
+        fs::create_dir_all(&registry).unwrap();
+        let host = ListingHost {
+            now: 10_000.0,
+            boot: "boot-a".to_owned(),
+        };
+        let write_state = |boot: &str, checked_at: f64| {
+            write_report(
+                &registry.join(TAB_HYGIENE_STATE_FILE),
+                &json!({
+                    "schema": "agentctl-tab-hygiene/v1",
+                    "checked_at": checked_at,
+                    "boot_id": boot,
+                    "bare_shell_since": {"w1:p9": 9_990.0},
+                    "orphan_tab_since": {"w1:t9": 9_900.0},
+                    "closed_bare_shells": [],
+                }),
+            )
+            .unwrap();
+        };
+        write_state("boot-a", 9_990.0);
+        let (bare, tabs) = recorded_grace_clocks(&registry, &host);
+        assert_eq!(bare.get("w1:p9"), Some(&9_990.0));
+        assert_eq!(tabs.get("w1:t9"), Some(&9_900.0));
+        write_state("some-earlier-boot", 9_990.0);
+        let (bare, tabs) = recorded_grace_clocks(&registry, &host);
+        assert!(bare.is_empty() && tabs.is_empty(), "{bare:?} {tabs:?}");
+        write_state("boot-a", 0.0);
+        let (bare, tabs) = recorded_grace_clocks(&registry, &host);
+        assert!(bare.is_empty() && tabs.is_empty(), "{bare:?} {tabs:?}");
+        // The listing itself carries the preview keys, empty without panes.
+        let fake = CensusFake::new(Vec::new());
+        let config = RestoreConfig::load(&registry).unwrap();
+        let listing = tabs_listing(&fake, &registry, &config, &host, None).unwrap();
+        assert_eq!(listing["grace_assumed_elapsed"], true);
+        assert_eq!(listing["tabs"], json!([]));
+        assert_eq!(listing["would_do"], json!([]));
+        assert_eq!(listing["preview_after_grace"], json!([]));
+        // A recorded clock flows into a row's idle time (#2741 review):
+        // this boot's fresh state names w1:p9 first seen 10 s ago, so
+        // the row reports 10 idle seconds, not the assumed grace.
+        write_state("boot-a", 9_990.0);
+        let fake = CensusFake::new(vec![crate::client::Pane {
+            pane_id: "w1:p9".to_owned(),
+            tab_id: "w1:t1".to_owned(),
+            workspace_id: "w1".to_owned(),
+        }]);
+        let listing = tabs_listing(&fake, &registry, &config, &host, None).unwrap();
+        let row = &listing["tabs"][0];
+        assert_eq!(row["pane_id"], "w1:p9");
+        assert_eq!(row["idle_seconds"], 10.0);
+        assert_eq!(row["grace_assumed"], false);
+        assert_eq!(row["grace_remaining_seconds"], Value::Null);
         fs::remove_dir_all(&directory).unwrap();
     }
 

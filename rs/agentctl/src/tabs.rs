@@ -137,6 +137,10 @@ pub fn viewer_pane_is_view(pane: &PaneFacts, agent: &str) -> bool {
         && words.next() == Some(agent)
 }
 
+/// Why an orphan tab closes: its tab holds no live pane. Shared by the
+/// planner, the preview shaping, and the apply close-time re-check.
+pub const ORPHAN_TAB_WHY: &str = "orphan tab, no live pane";
+
 /// One row of an `agentctl tabs` listing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabRow {
@@ -144,6 +148,10 @@ pub struct TabRow {
     pub workspace_id: String,
     /// Herdr tab identifier.
     pub tab_id: String,
+    /// The pane this row describes, when it describes one (an orphan
+    /// tab's row describes none). Rows are per pane: two panes in one
+    /// tab are two rows.
+    pub pane_id: Option<String>,
     /// The tab's current label.
     pub label: String,
     /// The registered agent owning the tab, when one does.
@@ -194,6 +202,161 @@ pub enum TabAction {
         /// The agent whose record is corrected.
         agent: String,
     },
+}
+
+/// Whether an action closes only because a grace period elapsed
+/// (#2741): every `ClosePane` (a bare shell idle past its grace), and an
+/// orphan `CloseTab` (a tab with no live pane, first seen past its
+/// grace). A stale-tail-viewer `CloseTab` is not grace-driven: it closes
+/// on sight in apply and stays an apply verdict in a preview.
+#[must_use]
+pub fn is_grace_close(action: &TabAction) -> bool {
+    match action {
+        TabAction::ClosePane { .. } => true,
+        TabAction::CloseTab { why, .. } => why == ORPHAN_TAB_WHY,
+        _ => false,
+    }
+}
+
+/// One listing row after preview shaping (#2741): the planner's row plus
+/// whether its close rests on an assumed grace, and the grace remaining
+/// when a recorded first-seen clock makes it known.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewRow {
+    /// The planner's row, with a preview verdict when shaped.
+    pub row: TabRow,
+    /// The row's close assumes the grace period has elapsed.
+    pub grace_assumed: bool,
+    /// Seconds of grace left from the recorded clock, when known.
+    pub grace_remaining_seconds: Option<f64>,
+}
+
+/// What a recorded first-seen clock proves at `now`: the grace
+/// remaining (clamped to the grace) and the real idle seconds. No
+/// recorded clock proves neither.
+fn clock_knowledge(since: Option<f64>, grace_seconds: f64, now: f64) -> (Option<f64>, Option<f64>) {
+    match since {
+        Some(since) => (
+            Some((grace_seconds - (now - since)).clamp(0.0, grace_seconds)),
+            Some(now - since),
+        ),
+        None => (None, None),
+    }
+}
+
+/// Shape a listing that assumed every grace had elapsed (#2741) into an
+/// honest preview: grace closes leave the apply list for a separate
+/// preview list, their rows read `preview: would close after grace`, and
+/// each shaped row states `grace_assumed`. `bare_since`/`tab_since` are
+/// the recorded first-seen clocks and `now` the listing time, all
+/// injected so tests use fake clocks; a close with no recorded clock
+/// reports its remaining grace as unknown rather than inventing one.
+/// Apply never calls this: it plans with its real clocks and executes
+/// the planner's actions unchanged.
+#[must_use]
+pub fn shape_preview(
+    rows: Vec<TabRow>,
+    actions: Vec<TabAction>,
+    grace_seconds: f64,
+    bare_since: &BTreeMap<String, f64>,
+    tab_since: &BTreeMap<String, f64>,
+    now: f64,
+) -> (Vec<PreviewRow>, Vec<TabAction>, Vec<TabAction>) {
+    // Keyed per pane (an orphan tab's row, which names no pane, by its
+    // tab): (grace remaining, real idle seconds), each known only when
+    // the recorded first-seen clock names that pane or tab. Keying by
+    // tab alone would reshape every row of a shared tab — including a
+    // live claimed seat's `keep` row — into a would-close preview.
+    let mut preview_by_pane: BTreeMap<String, (Option<f64>, Option<f64>)> = BTreeMap::new();
+    let mut preview_orphan_by_tab: BTreeMap<String, (Option<f64>, Option<f64>)> = BTreeMap::new();
+    for action in actions.iter().filter(|action| is_grace_close(action)) {
+        match action {
+            TabAction::ClosePane { pane_id, .. } => {
+                preview_by_pane.insert(
+                    pane_id.clone(),
+                    clock_knowledge(bare_since.get(pane_id).copied(), grace_seconds, now),
+                );
+            }
+            TabAction::CloseTab { tab_id, .. } => {
+                preview_orphan_by_tab.insert(
+                    tab_id.clone(),
+                    clock_knowledge(tab_since.get(tab_id).copied(), grace_seconds, now),
+                );
+            }
+            _ => unreachable!("filtered by is_grace_close"),
+        }
+    }
+    // The live claimed seat of each tab, from the rows that name an
+    // owner: no row naming one may read as would-close (#2741, liaison
+    // 1694), so a shaped pane row names its pane and its tab's seat.
+    let live_seat_by_tab: BTreeMap<String, String> = rows
+        .iter()
+        .filter_map(|row| Some((row.tab_id.clone(), row.owner.clone()?)))
+        .collect();
+    let shaped = rows
+        .into_iter()
+        .map(|mut row| {
+            // Every row's idle time comes from the recorded clocks, or
+            // is unknown: the assumed plan's idle (the full grace) is
+            // not a fact about any pane.
+            row.idle_seconds = match row.pane_id.as_deref() {
+                Some(pane_id) => bare_since.get(pane_id).map(|since| now - since),
+                None => tab_since.get(&row.tab_id).map(|since| now - since),
+            };
+            // Only the closing pane's own row (or the orphan tab's own
+            // row) is reshaped, and only when its verdict is a close: a
+            // claimed seat sharing the tab keeps its `keep` verdict and
+            // never reads as would-close.
+            let knowledge = if !row.verdict.starts_with("close (") {
+                None
+            } else if let Some(pane_id) = row.pane_id.as_deref() {
+                preview_by_pane.get(pane_id).copied()
+            } else {
+                preview_orphan_by_tab.get(&row.tab_id).copied()
+            };
+            let Some((remaining, _idle)) = knowledge else {
+                return PreviewRow {
+                    row,
+                    grace_assumed: false,
+                    grace_remaining_seconds: None,
+                };
+            };
+            let reason = row
+                .verdict
+                .strip_prefix("close (")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .unwrap_or(&row.verdict)
+                .to_owned();
+            let mut parts = vec![reason];
+            if let Some(pane_id) = row.pane_id.clone() {
+                if let Some(seat) = live_seat_by_tab.get(&row.tab_id) {
+                    parts.push(format!("the tab keeps {seat}'s live seat"));
+                }
+                if let Some(remaining) = remaining {
+                    parts.push(format!("{}s of grace remaining", remaining.ceil() as u64));
+                }
+                // The row names the pane, never the tab's agent.
+                row.label = pane_id.clone();
+                row.verdict = format!(
+                    "preview: would close pane {pane_id} after grace ({})",
+                    parts.join("; ")
+                );
+            } else {
+                if let Some(remaining) = remaining {
+                    parts.push(format!("{}s of grace remaining", remaining.ceil() as u64));
+                }
+                row.verdict = format!("preview: would close after grace ({})", parts.join("; "));
+            }
+            PreviewRow {
+                row,
+                grace_assumed: true,
+                grace_remaining_seconds: remaining,
+            }
+        })
+        .collect();
+    let (preview, would_do): (Vec<TabAction>, Vec<TabAction>) =
+        actions.into_iter().partition(is_grace_close);
+    (shaped, would_do, preview)
 }
 
 /// Whether a screen's last nonblank line proves an empty composer: it is a
@@ -338,6 +501,7 @@ pub fn plan(
         rows.push(TabRow {
             workspace_id: pane.workspace_id.clone(),
             tab_id: pane.tab_id.clone(),
+            pane_id: Some(pane.pane_id.clone()),
             label: pane.label.clone().unwrap_or_default(),
             owner: owner.map(|agent| agent.name.clone()),
             foreground: pane.foreground.clone(),
@@ -367,20 +531,22 @@ pub fn plan(
                 rows.push(TabRow {
                     workspace_id,
                     tab_id: tab.to_owned(),
+                    pane_id: None,
                     label: String::new(),
                     owner: by_viewer.get(tab).map(|agent| agent.name.clone()),
                     foreground: String::new(),
                     idle_seconds: tab_since.get(tab).map(|since| now - since),
-                    verdict: "close (orphan tab, no live pane)".to_owned(),
+                    verdict: format!("close ({ORPHAN_TAB_WHY})"),
                 });
                 actions.push(TabAction::CloseTab {
                     tab_id: tab.to_owned(),
-                    why: "orphan tab, no live pane".to_owned(),
+                    why: ORPHAN_TAB_WHY.to_owned(),
                 });
             } else {
                 rows.push(TabRow {
                     workspace_id,
                     tab_id: tab.to_owned(),
+                    pane_id: None,
                     label: String::new(),
                     owner: by_viewer.get(tab).map(|agent| agent.name.clone()),
                     foreground: String::new(),
@@ -913,6 +1079,221 @@ mod tests {
             tab_id: "w1:t1".into(),
             to: "agent-a".into()
         }));
+    }
+
+    #[test]
+    fn a_dry_run_preview_keeps_a_seat_still_in_grace_out_of_would_do() {
+        // #2741: the listing plans with every grace assumed elapsed
+        // (first-seen 0, now = grace), so the planner names a bare-shell
+        // close and an orphan close; apply with real clocks keeps both
+        // (first seen 10 s ago of a 600 s grace). Shaping must move the
+        // assumed closes out of the apply list, label them previews with
+        // the grace remaining, and state grace_assumed per row, while a
+        // stale-tail close (not grace-driven) stays an apply verdict.
+        let panes = vec![
+            pane("w1:p1", "w1:t1", "w1", "agent-a", false, false),
+            pane("w1:p4", "w1:t4", "w1", "scratch", true, false),
+        ];
+        let mut headless = agent("coord", None);
+        headless.headless = true;
+        headless.viewer_tab_id = Some("w1:t5".into());
+        headless.viewer_is_tail = true;
+        let viewer_pane = pane("w1:p5", "w1:t5", "w1", "coord", false, false);
+        let panes = [panes, vec![viewer_pane]].concat();
+        let agents = vec![agent("agent-a", Some("w1:p1")), headless];
+        let order: Vec<(String, String)> = [
+            ("w1".to_owned(), "w1:t1".to_owned()),
+            ("w1".to_owned(), "w1:t4".to_owned()),
+            ("w1".to_owned(), "w1:t5".to_owned()),
+            ("w1".to_owned(), "w1:t9".to_owned()),
+        ]
+        .into();
+        // The listing's assumed clocks: every grace judged elapsed.
+        let (rows, actions) = plan(
+            &panes,
+            &order,
+            &agents,
+            &BTreeMap::from([("w1:p4".to_owned(), 0.0)]),
+            &BTreeMap::from([("w1:t9".to_owned(), 0.0)]),
+            600.0,
+            600.0,
+            Some("w1"),
+        );
+        // Apply's planner output is unchanged: the closes are really there.
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, TabAction::ClosePane { pane_id, .. } if pane_id == "w1:p4")));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            TabAction::CloseTab { tab_id, why }
+                if tab_id == "w1:t9" && why == "orphan tab, no live pane"
+        )));
+        // Recorded clocks at listing time: both first seen 10 s ago.
+        let now = 10_000.0;
+        let known_bare = BTreeMap::from([("w1:p4".to_owned(), now - 10.0)]);
+        let known_tabs = BTreeMap::from([("w1:t9".to_owned(), now - 10.0)]);
+        let (shaped, would_do, preview) =
+            shape_preview(rows, actions, 600.0, &known_bare, &known_tabs, now);
+        assert!(preview
+            .iter()
+            .any(|a| matches!(a, TabAction::ClosePane { pane_id, .. } if pane_id == "w1:p4")));
+        assert!(preview
+            .iter()
+            .any(|a| matches!(a, TabAction::CloseTab { tab_id, .. } if tab_id == "w1:t9")));
+        assert!(
+            !would_do
+                .iter()
+                .any(|a| matches!(a, TabAction::ClosePane { .. })
+                    || matches!(a, TabAction::CloseTab { tab_id, .. } if tab_id == "w1:t9")),
+            "assumed closes must stay out of would_do: {would_do:?}"
+        );
+        assert!(
+            would_do.iter().any(|a| matches!(
+                a,
+                TabAction::CloseTab { tab_id, why }
+                    if tab_id == "w1:t5" && why.starts_with("stale tail viewer")
+            )),
+            "stale-tail close is not grace-assumed: {would_do:?}"
+        );
+        for tab in ["w1:t4", "w1:t9"] {
+            let row = shaped.iter().find(|r| r.row.tab_id == tab).unwrap();
+            assert!(row.grace_assumed, "{tab}: {row:?}");
+            assert_eq!(row.grace_remaining_seconds, Some(590.0), "{tab}");
+            assert!(
+                row.row.verdict.starts_with("preview: would close"),
+                "{tab}: {}",
+                row.row.verdict
+            );
+        }
+        // Liaison 1694: no row naming a live agent reads as would-close.
+        assert!(shaped
+            .iter()
+            .filter(|r| r.row.label == "agent-a" || r.row.owner.as_deref() == Some("agent-a"))
+            .all(|r| !r.row.verdict.contains("would close")));
+        let kept = shaped.iter().find(|r| r.row.tab_id == "w1:t1").unwrap();
+        assert!(!kept.grace_assumed);
+        assert_eq!(kept.grace_remaining_seconds, None);
+        // Apply with the recorded clocks still keeps both seats.
+        let (_, apply_actions) = plan(
+            &panes,
+            &order,
+            &agents,
+            &known_bare,
+            &known_tabs,
+            now,
+            600.0,
+            Some("w1"),
+        );
+        assert!(
+            !apply_actions
+                .iter()
+                .any(|a| matches!(a, TabAction::ClosePane { pane_id, .. } if pane_id == "w1:p4")),
+            "within grace, apply closes nothing: {apply_actions:?}"
+        );
+        assert!(
+            !apply_actions
+                .iter()
+                .any(|a| matches!(a, TabAction::CloseTab { tab_id, .. } if tab_id == "w1:t9")),
+            "within grace, apply closes nothing: {apply_actions:?}"
+        );
+    }
+
+    #[test]
+    fn a_live_seat_sharing_a_tab_with_an_idle_split_never_reads_would_close() {
+        // #2741 review MUST: rows are per pane. A claimed live seat and
+        // an unclaimed idle split share tab w1:t1; only the split's own
+        // row becomes a preview — the seat's row keeps `keep`, is not
+        // grace-assumed, and keeps its own idle time.
+        let panes = vec![
+            pane("w1:p1", "w1:t1", "w1", "agent-a", false, false),
+            pane("w1:p2", "w1:t1", "w1", "scratch", true, false),
+        ];
+        let agents = vec![agent("agent-a", Some("w1:p1"))];
+        let order = vec![("w1".to_owned(), "w1:t1".to_owned())];
+        let (rows, actions) = plan(
+            &panes,
+            &order,
+            &agents,
+            &BTreeMap::from([("w1:p2".to_owned(), 0.0)]),
+            &BTreeMap::new(),
+            600.0,
+            600.0,
+            None,
+        );
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, TabAction::ClosePane { pane_id, .. } if pane_id == "w1:p2")));
+        let now = 10_000.0;
+        let known_bare = BTreeMap::from([("w1:p2".to_owned(), now - 10.0)]);
+        let (shaped, would_do, preview) =
+            shape_preview(rows, actions, 600.0, &known_bare, &BTreeMap::new(), now);
+        assert!(would_do.is_empty(), "{would_do:?}");
+        assert_eq!(preview.len(), 1);
+        let seat = shaped
+            .iter()
+            .find(|r| r.row.pane_id.as_deref() == Some("w1:p1"))
+            .unwrap();
+        assert_eq!(seat.row.verdict, "keep");
+        assert!(!seat.grace_assumed);
+        assert_eq!(seat.grace_remaining_seconds, None);
+        let split = shaped
+            .iter()
+            .find(|r| r.row.pane_id.as_deref() == Some("w1:p2"))
+            .unwrap();
+        assert!(split.grace_assumed);
+        assert_eq!(split.grace_remaining_seconds, Some(590.0));
+        assert_eq!(split.row.idle_seconds, Some(10.0));
+        // The split's row names the pane, not the tab's agent, and says
+        // the tab keeps the live seat (liaison 1694).
+        assert_eq!(split.row.label, "w1:p2");
+        assert_eq!(
+            split.row.verdict,
+            "preview: would close pane w1:p2 after grace \
+             (bare idle shell; the tab keeps agent-a's live seat; 590s of grace remaining)"
+        );
+        assert!(shaped
+            .iter()
+            .filter(|r| r.row.label == "agent-a" || r.row.owner.as_deref() == Some("agent-a"))
+            .all(|r| !r.row.verdict.contains("would close")));
+    }
+
+    #[test]
+    fn a_preview_without_a_recorded_clock_reports_unknown_remaining() {
+        // #2741: no recorded first-seen clock -> the close is still a
+        // preview out of would_do, but its remaining grace is unknown,
+        // never invented as elapsed or as a full grace.
+        let rows = vec![TabRow {
+            workspace_id: "w1".into(),
+            tab_id: "w1:t9".into(),
+            pane_id: None,
+            label: String::new(),
+            owner: None,
+            foreground: String::new(),
+            idle_seconds: Some(600.0),
+            verdict: format!("close ({ORPHAN_TAB_WHY})"),
+        }];
+        let actions = vec![TabAction::CloseTab {
+            tab_id: "w1:t9".into(),
+            why: ORPHAN_TAB_WHY.into(),
+        }];
+        let (shaped, would_do, preview) = shape_preview(
+            rows,
+            actions,
+            600.0,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            10_000.0,
+        );
+        assert!(would_do.is_empty(), "{would_do:?}");
+        assert_eq!(preview.len(), 1);
+        assert!(shaped[0].grace_assumed);
+        assert_eq!(shaped[0].grace_remaining_seconds, None);
+        // The assumed idle time (the full grace) is not a fact either.
+        assert_eq!(shaped[0].row.idle_seconds, None);
+        assert_eq!(
+            shaped[0].row.verdict,
+            "preview: would close after grace (orphan tab, no live pane)"
+        );
     }
 
     #[test]

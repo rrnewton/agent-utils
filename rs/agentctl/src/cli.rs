@@ -5399,11 +5399,17 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 write_json(&applied).map_err(Failure::Output)?;
                 return Ok(0);
             }
-            let mut listing =
-                crate::restore::tabs_listing(&client, &args.registry, &config, socket.as_deref())?;
+            let mut listing = crate::restore::tabs_listing(
+                &client,
+                &args.registry,
+                &config,
+                &crate::restore::SystemHost,
+                socket.as_deref(),
+            )?;
             listing["dry_run"] = json!(value.dry_run);
             if !value.dry_run {
                 listing["would_do"] = json!([]);
+                listing["preview_after_grace"] = json!([]);
             }
             write_json(&listing).map_err(Failure::Output)?;
             return Ok(0);
