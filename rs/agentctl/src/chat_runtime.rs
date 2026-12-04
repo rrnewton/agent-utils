@@ -19616,12 +19616,10 @@ fn resolve_uncertain_delivery(
             // no queue that will ever answer: report it, as an aged
             // uncertain delivery with a readable queue is reported.
             if bound_target_gone(state, record) {
-                let detail = format!(
-                    "its bound agent is gone, so no queue can settle its delivery. It may \
-                     not have been seen by the agent, and the bridge will not type it again. \
-                     Please send the request again if it still needs an answer."
-                );
-                let _ = &original;
+                let detail = "its bound agent is gone, so no queue can settle its delivery. \
+                    It may not have been seen by the agent, and the bridge will not type it \
+                    again. Please send the request again if it still needs an answer."
+                    .to_owned();
                 if record.raw_text.is_some() {
                     state.set_delivery_phase(key, RequestPhase::Delivered, None)?;
                     finish_raw_delivery(state, record);
