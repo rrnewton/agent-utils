@@ -188,8 +188,11 @@ the consumer lead's OK.
   rewritten tail each make the snapshot fall back to a full replay,
   never a wrong fold.
 - Cross-edition differential: a snapshot written by the Python edition
-  resumes in Rust and vice versa with byte-identical results, and a
-  snapshot with a mismatched config digest falls back in both.
+  resumes in Rust with byte-identical results, and a snapshot with a
+  mismatched config digest falls back in both. (Amended 2026-12-04,
+  liaison 1725: Python writes, Rust resumes — the directions that
+  exist in production. A Rust snapshot writer is follow-up #2781,
+  tied to the wrkslotsd writer cutover.)
 - A pinned older reader (the loader before this change) reads a
   registry that carries a snapshot exactly as it does today: the
   snapshot file is never looked at and no event is reinterpreted.
@@ -244,3 +247,20 @@ carries `EVENT-INDEX.<machine>.json` but no `SNAPSHOT.<machine>.json`.
 Related: #1123, #1361, #1124 (journal reader extension slot; the
 exact-key flag-day lesson), #2039 (scoped-status index), #2567
 (snapshot), #2468 (resumable folds), #1931 (streamed folds).
+
+Amendment (2026-12-04, liaison 1725, after the cold review of the
+Stage 1 implementation): the cross-edition acceptance above now
+reads Python writes, Rust resumes, instead of both directions. The
+reason is that every wrkslotsd writer command is still fixture-only
+until the wrkslotsd writer cutover, so Python is the only production
+snapshot writer and a Rust writer would have no production caller; it
+also needs the config digest ported (the Rust `Cfg` does not carry
+`worktrees_image` / `worktrees_image_state`) and pending journal
+objects the Rust replay state does not retain. The Rust writer is
+follow-up #2781 wrkslotsd-event-snapshot-rust-writer, tied to that
+cutover. After-Stage-1 measurement, synthetic fixture only (the
+consumer log was not copied again): a writer-built log of 20,001
+events replays cold in 1.317 s and snapshot-served in 0.164 s with 0
+event parses and byte-equal state; its snapshot is 2,100,859 bytes.
+The full-size synthetic snapshot size and CPU-time read go in this
+section from the step-36 run.
