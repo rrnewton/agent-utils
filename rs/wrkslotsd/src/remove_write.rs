@@ -4886,9 +4886,10 @@ fn read_directory(path: &Path) -> std::io::Result<Vec<(String, PathBuf, bool)>> 
         let entry_path = entry.path();
         let is_dir = match entry.file_type() {
             Ok(kind) => kind.is_dir(),
-            Err(_) => std::fs::symlink_metadata(&entry_path)
-                .map(|metadata| metadata.is_dir())
-                .unwrap_or(false),
+            // An entry whose type cannot be read is a listing
+            // failure of its directory, never a silent non-directory
+            // (#2757); a vanished entry is skipped by the caller.
+            Err(error) => return Err(error),
         };
         names.push((
             entry.file_name().to_string_lossy().into_owned(),
@@ -4910,6 +4911,7 @@ fn errno_text(error: Option<i32>) -> String {
     error
         .map(|number| {
             let name = match number {
+                1 => " EPERM",
                 5 => " EIO",
                 13 => " EACCES",
                 107 => " ENOTCONN",
@@ -4932,6 +4934,15 @@ fn dead_mount_refusal(point: &Path, slot: &str, error: Option<i32>) -> String {
 
 /// The refusal for one crossed mount the scan did not walk (#2718).
 fn mount_refusal(mount: &Path, slot: &str, declared: bool, error: Option<i32>) -> String {
+    if !declared && error.is_some() {
+        // Filed by a failed lstat or listing, not by crossing a
+        // mount boundary: say so (#2757, Python parity).
+        return format!(
+            "directory {} inside target slot {slot} could not be listed or inspected{}; its contents cannot be proven disposable and nothing was deleted; restore access to the named directory, then rerun the removal",
+            mount.display(),
+            errno_text(error)
+        );
+    }
     if declared {
         format!(
             "declared checkout {} inside target slot {slot} could not be inspected{}; its contents cannot be proven disposable and nothing was deleted; restore access to the named checkout, then rerun the removal",
@@ -5078,6 +5089,7 @@ fn scan_undeclared_nested_linked(
                             Err(error) if device_failure_is_dead(&error) => {
                                 dead.push((path, error.raw_os_error()))
                             }
+                            Err(error) => mounts.push((path, error.raw_os_error())),
                             _ => mounts.push((path, None)),
                         },
                     }
@@ -5090,7 +5102,17 @@ fn scan_undeclared_nested_linked(
         let marker = directory.join(".git");
         let metadata = match std::fs::symlink_metadata(&marker) {
             Ok(metadata) => metadata,
-            Err(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // A .git marker that cannot even be stated can hide a
+            // nested worktree: file its directory (#2757).
+            Err(error) if device_failure_is_dead(&error) => {
+                dead.push((directory.clone(), error.raw_os_error()));
+                continue;
+            }
+            Err(error) => {
+                mounts.push((directory.clone(), error.raw_os_error()));
+                continue;
+            }
         };
         if metadata.is_dir() {
             continue;

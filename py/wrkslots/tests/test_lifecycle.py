@@ -42990,14 +42990,22 @@ def test_scan_listing_failure_refuses_fail_closed(
 
     def dead_scandir(path: object) -> object:
         if Path(path) == failing:  # type: ignore[arg-type]
-            raise OSError(error_number, os.strerror(error_number))
+            # Real scandir errors always carry the failing filename;
+            # without it the scan's no-filename fallback would file
+            # the slot root instead of this directory.
+            raise OSError(
+                error_number,
+                os.strerror(error_number),
+                os.fspath(path),  # type: ignore[arg-type]
+            )
         return real_scandir(path)  # type: ignore[arg-type]
 
     monkeypatch.setattr(os, "scandir", dead_scandir)
-    with pytest.raises(wrkslots.StateError, match=expected):
+    with pytest.raises(wrkslots.StateError, match=expected) as caught:
         wrkslots._assert_no_cross_repository_target_registrations(
             config, states, record, refuse_undeclared_nested_linked=True
         )
+    assert re.escape(str(failing)) in str(caught.value)
     assert tree.is_dir()
 
 

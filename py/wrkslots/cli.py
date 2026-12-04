@@ -19883,7 +19883,11 @@ def _undeclared_nested_linked_worktree(
         marker = directory / ".git"
         try:
             mode = os.lstat(marker).st_mode
-        except OSError:
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                # A .git marker that cannot even be stated can hide
+                # a nested worktree: file its directory (#2757).
+                note_unstatable(directory, exc)
             return
         if stat.S_ISDIR(mode):
             return
@@ -19962,27 +19966,27 @@ def _undeclared_nested_linked_worktree(
             # name, as the Rust scan does.
             note_unstatable(target_slot, exc)
             root_unstatable = True
-    def _note_walk_error(exc: OSError) -> None:
-        # A directory that cannot even be listed (its scandir fails)
-        # is judged exactly like one whose lstat fails (#2757),
-        # INCLUDING the slot root itself: its lstat may have succeeded
-        # a moment earlier (the daemon died in between, or the root
-        # lists for nobody). Only a root whose lstat already failed
-        # is filed twice, and the caller names the first entry.
-        if exc.errno == errno.ENOENT:
+
+    def file_listing_failure(directory: Path, exc: OSError) -> None:
+        # A directory that cannot be listed is filed exactly like
+        # one whose lstat fails (#2757), INCLUDING the slot root
+        # itself: its lstat may have succeeded a moment earlier (the
+        # daemon died in between, or the root lists for nobody). Only
+        # a root whose lstat already failed is not filed twice. A
+        # directory that vanished outright needs no filing (the
+        # post-fence process-use census judges what is actually
+        # there); a live FUSE answering ENOENT for a directory that
+        # still exists is filed, not skipped.
+        if directory.absolute() == target_slot.absolute() and root_unstatable:
             return
-        if not exc.filename:
-            note_unstatable(target_slot, exc)
+        if exc.errno == errno.ENOENT and not os.path.lexists(directory):
             return
-        failed = Path(exc.filename)
-        if failed.absolute() == target_slot.absolute() and root_unstatable:
-            return
-        note_unstatable(failed, exc)
+        note_unstatable(directory, exc)
 
     visited = 0
-    for dirpath, dirnames, _filenames in os.walk(
-        target_slot, onerror=_note_walk_error
-    ):
+    pending: list[Path] = [target_slot]
+    while pending:
+        base = pending.pop()
         visited += 1
         if visited % 256 == 0:
             _interrupt_for_test("during-undeclared-nested-linked-scan")
@@ -20002,42 +20006,46 @@ def _undeclared_nested_linked_worktree(
                     file=sys.stderr,
                     flush=True,
                 )
-        base = Path(dirpath)
+        classify(base)
+        if root_unstatable and base.absolute() == target_slot.absolute():
+            continue
         # Crossing is judged against the parent directory's device,
         # so descending a declared Git mount does not make every
         # directory inside it look like a mount of its own.
-        parent_device: int | None = None
-        parent_unstatable = False
-        if not root_unstatable:
-            try:
-                parent_device = device_stat(base).st_dev
-            except OSError as exc:
-                if exc.errno == errno.ENOENT:
-                    parent_device = None
-                else:
-                    # A directory that cannot be re-stated cannot be
-                    # proven disposable: file it and descend no
-                    # further (#2757 SHOULD 5).
-                    note_unstatable(base, exc)
-                    parent_unstatable = True
-        if parent_unstatable:
-            dirnames[:] = []
-            classify(base)
-            continue
-        kept: list[str] = []
-        for name in sorted(dirnames):
-            if name == ".git":
+        try:
+            parent_device: int | None = device_stat(base).st_dev
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                parent_device = None
+            else:
+                # A directory that cannot be re-stated cannot be
+                # proven disposable: file it and descend no further.
+                note_unstatable(base, exc)
                 continue
-            child = base / name
+        try:
+            entries = list(os.scandir(base))
+        except OSError as exc:
+            file_listing_failure(base, exc)
+            continue
+        for entry in sorted(entries, key=lambda item: item.name):
+            if entry.name == ".git":
+                continue
+            child = base / entry.name
+            try:
+                is_directory = entry.is_dir(follow_symlinks=False)
+            except OSError as exc:
+                # An entry whose type cannot be read is filed, never
+                # silently treated as a non-directory (#2757).
+                note_unstatable(child, exc)
+                continue
+            if not is_directory:
+                continue
             if parent_device is not None:
                 try:
                     child_device = device_stat(child).st_dev
                 except OSError as exc:
                     if exc.errno == errno.ENOENT:
-                        kept.append(name)
                         continue
-                    # An unstatable directory cannot be proven
-                    # disposable: fail closed, classified by errno.
                     note_unstatable(child, exc)
                     continue
                 if child_device != parent_device:
@@ -20049,13 +20057,11 @@ def _undeclared_nested_linked_worktree(
                     if absolute in expected_common_by_path:
                         # Own Git checkout on its own mount: walked
                         # exactly as on main (#2718 MUST 2).
-                        kept.append(name)
+                        pending.append(child)
                         continue
                     mounts.append(absolute)
                     continue
-            kept.append(name)
-        dirnames[:] = kept
-        classify(base)
+            pending.append(child)
     if candidates:
         return sorted(candidates, key=lambda item: str(item[0]))[0]
     if undeclared_mounts is None:
