@@ -72,6 +72,9 @@ export interface DispatchEntry {
   showTimes: boolean;
   detail: string;
   retriesUsed?: number;
+  /** Just queued by the composer and never attempted: a lone fresh send goes one at
+   * a time as it always has; the batch is for a backlog (`#2644`). */
+  fresh?: boolean;
   /** When automatic retrying of this send began (`#2614`); cleared when it is sent or retried by hand. */
   retryingSince?: number;
   /** The outcome check could not say whether this send posted (`#2614`): it waits for a person. */
@@ -114,6 +117,8 @@ export interface SendSettled {
   parts: OutgoingPart[];
   unsent?: string | null;
   detail?: string | null;
+  /** The failure was a moment: the server still holds the post, and it may go again. */
+  retryable?: boolean;
 }
 
 /** A send failure as dispatch branches on it. */
@@ -319,6 +324,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // `#621 send-double-check`: two-phase durations from the Send tap, and tick states.
       sendStartedAt: now(), serverMs: null, upstreamMs: null,
       serverTick: false, upstreamTick: false, tickFailed: false, showTimes: false,
+      fresh: true,
     };
     outbox.add(entry);
     if (column) columnReplies.set(id, column);
@@ -523,10 +529,16 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     // against a reply whose destination is not yet known. One whose blocker is itself
     // marked for this same hand-over goes with it, in the order written: the marks of
     // one coalesced turn accumulate in `handingTurn` until the request goes.
+    // A lone fresh send is not a backlog: it goes one at a time, as it always has, and
+    // starts in the composer's own turn. Two or more waiting, or anything that has
+    // been attempted before, is a backlog and goes at once.
+    const eligible = [...outbox.values()].filter((entry) =>
+      entry.state === "sending" && entry.phase === "queued" && !needsPlacing(entry) &&
+      IDEMPOTENCY_KEY.test(entry.id) && entry.remaining);
+    if (!eligible.length) return;
+    if (eligible.length < 2 && eligible.every((entry) => entry.fresh)) return;
     let marked = false;
-    for (const entry of outbox.values()) {
-      if (entry.state !== "sending" || entry.phase !== "queued" || needsPlacing(entry) ||
-          !IDEMPOTENCY_KEY.test(entry.id) || !entry.remaining) continue;
+    for (const entry of eligible) {
       const blocker = outgoingBlocker(entry);
       if (blocker && !handingTurn.has(blocker.id) && blocker.phase !== "handing") continue;
       entry.phase = "handing";
@@ -656,6 +668,14 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       entry.detail = deps.redact(settled.detail
         ? deps.readableCause(settled.detail, deps.serviceOf(entry.channel))
         : "This message was not sent.");
+      // A moment, not an answer (`#2644` with `#2614`): the server still holds the
+      // post under this key, so handing it over again on the page's own schedule
+      // cannot post it twice — the row says it failed and when it goes again, never
+      // that it is still Sending.
+      if (settled.retryable) {
+        const armed = planOutgoingRetry(entry, now(), "not-posted");
+        if (armed) entry.retryingSince = entry.retryingSince || now();
+      }
     }
     settleOutgoing(id);
     persistOutgoingMessages();
@@ -683,6 +703,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
 
   /** One attempt for a message whose turn it is: placing a reply, or the POST. */
   function startOutgoing(entry: DispatchEntry): void {
+    entry.fresh = false;
     // Under the credential it was queued under: a send made by one person is not made by another.
     const credential = outgoingQueuedUnder.has(entry.id) ? outgoingQueuedUnder.get(entry.id)! : currentCredential();
     const job: DispatchJob = { credential, stopped: false, cancel: null, attemptOver: false };

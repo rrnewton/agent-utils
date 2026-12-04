@@ -4177,6 +4177,18 @@ taking the file back too. **Take a copy of `storage.path` before an upgrade.** R
 is the simplest way back to an older build. The other way is to undo the newest steps by hand, with
 the server stopped, newest first; each step's note below says how.
 
+**Step 27 (`#2644 vibe-talk-send-backlog-server-drain`)** only adds the `send_outbox`
+table, one JSON row per idempotency key holding a post the page handed over in a batch
+and the server has not settled yet, so with the server stopped it can be undone in
+place; posts still queued in it are then the page's again, which holds each one pending
+until its settle arrives and decides by its own rules:
+
+```sh
+sqlite3 /path/to/vibe-talk.sqlite3 'DROP TABLE send_outbox; PRAGMA user_version = 26;'
+```
+
+Run that only on a file at version 27, and only when the build being returned to predates the step.
+
 **Step 25 (`discuss-transcript-persist`)** only adds the `discuss_records` table, one JSON
 row per channel/thread holding the saved Discuss record, so with the server stopped it can
 be undone in place; reopening Discuss then asks the model afresh:

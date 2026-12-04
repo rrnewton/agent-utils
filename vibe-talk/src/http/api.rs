@@ -8008,6 +8008,8 @@ pub const PURGED: &[&str] = &[
     "reply_pointers",
     // `discuss-transcript-persist`.
     "discuss_records",
+    // `#2644 vibe-talk-send-backlog-server-drain`.
+    "send_outbox",
     // `#1608 agent-transcripts-timeline`.
     "thread_class",
     // `#1840 vibe-talk-draft-sync-across-devices`.

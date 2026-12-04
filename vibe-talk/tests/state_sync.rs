@@ -661,6 +661,10 @@ fn zero_cases() -> Vec<(&'static str, String)> {
         ("/api/v1/glossary/terms", "/api/v1/glossary/terms".into()),
         ("/api/v1/channels/{channel_id}/drafts", path(ch, "/drafts")),
         (
+            "/api/v1/reply/outbox/count",
+            "/api/v1/reply/outbox/count".into(),
+        ),
+        (
             "/api/v1/post-proposals",
             "/api/v1/post-proposals?wait=0&sent_after=0".into(),
         ),
@@ -1671,6 +1675,14 @@ fn classification() -> Vec<Entry> {
                 step: "JUSTIFY",
             },
         ),
+        // `#2644 vibe-talk-send-backlog-server-drain`. The batch hand-over needs the WRITE
+        // credential, as `reply` does: it speaks in the owner's name. It awaits no upstream
+        // before answering — each post is filed durably and the drainer is enqueued.
+        e("POST", "/api/v1/reply/batch", Class::Local),
+        // The outbox count needs the READ credential: it names no words, only how many
+        // handed-over posts the server still owns, which a rollback checks first. It
+        // begins no upstream call at all: this server's store answers it.
+        e("GET", "/api/v1/reply/outbox/count", Class::Zero),
         e(
             "POST",
             "/api/v1/channels/{channel_id}/ask",

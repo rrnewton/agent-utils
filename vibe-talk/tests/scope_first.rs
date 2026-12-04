@@ -381,6 +381,16 @@ fn inventory() -> Vec<Route> {
             Write,
             Json(r#"{"text":"hi","idempotency_key":"k"}"#),
         ),
+        // `#2644 vibe-talk-send-backlog-server-drain`: the batch hand-over speaks in the
+        // owner's name, so the write credential, as `reply`; the outbox count names no
+        // words, only a number a rollback checks, so the read credential.
+        route(
+            "POST",
+            "/api/v1/reply/batch",
+            Write,
+            Json(r#"{"posts":[]}"#),
+        ),
+        route("GET", "/api/v1/reply/outbox/count", Read, Nothing),
         route(
             "POST",
             "/api/v1/channels/{channel_id}/ask",

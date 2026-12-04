@@ -947,6 +947,7 @@ fn samples() -> Value {
                 parts: Vec::new(),
                 unsent: None,
                 detail: None,
+                retryable: false,
             }),
             to(&LiveSendSettledEvent {
                 key: "outgoing-m1-2-b".into(),
@@ -956,6 +957,7 @@ fn samples() -> Value {
                 parts: Vec::new(),
                 unsent: None,
                 detail: Some("the provider refused the post".into()),
+                retryable: false,
             }),
         ],
         "MessageLabelsResponse": [

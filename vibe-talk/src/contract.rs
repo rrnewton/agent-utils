@@ -1799,6 +1799,11 @@ pub struct LiveSendSettledEvent {
     /// Why a failed post failed. Absent for a post that landed whole.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// A failed post whose failure was a moment, not an answer: the server still holds
+    /// it queued, and the page may hand it over again on its own schedule. Absent in
+    /// events published before the field existed, which name permanent failures.
+    #[serde(default)]
+    pub retryable: bool,
 }
 
 /// `GET /api/v1/channels/{channel_id}/message-labels` (`#2279`): every message of the channel
