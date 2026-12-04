@@ -748,8 +748,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // A moment, not an answer (`#2644` with `#2614`): the server still holds the
       // post under this key, so handing it over again on the page's own schedule
       // cannot post it twice — the row says it failed and when it goes again, never
-      // that it is still Sending.
+      // that it is still Sending. As with a post whose own answer was a moment's
+      // failure, it reads unconfirmed: it may have posted, and only its thread waits.
       if (settled.retryable) {
+        entry.state = "unconfirmed";
+        entry.mayHavePosted = true;
         const armed = planOutgoingRetry(entry, now(), "not-posted");
         if (armed) entry.retryingSince = entry.retryingSince || now();
       }

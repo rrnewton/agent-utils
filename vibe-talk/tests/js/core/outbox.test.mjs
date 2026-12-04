@@ -1114,7 +1114,7 @@ test("`#2644`: a handed post the drainer could not post says it failed and goes 
     state: "failed", posted: 0, parts: [], retryable: true,
     detail: "the provider returned HTTP 502",
   });
-  assert.equal(entry.state, "failed", "a drained post that failed still said Sending");
+  assert.equal(entry.state, "unconfirmed", "a drained post that failed still said Sending");
   assert.ok(dispatch.retryOf(entry.id), "the failed hand-over was not armed to go again on its own");
 });
 

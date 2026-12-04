@@ -6507,9 +6507,16 @@ pub async fn accept_outbox(
     }
     let mut keys = Vec::with_capacity(posts.len() + settled_keys.len());
     for post in &mut posts {
-        let slot = next_seq.entry(post.destination()).or_default();
-        post.seq = *slot;
-        *slot += 1;
+        // Already filed and still queued — a retry handing it over again: it keeps
+        // the place it was filed with, or a later post to its destination would be
+        // drained first and the order the page kept would be lost here.
+        if let Some(held) = filed.iter().find(|held| held.key == post.key && held.owned()) {
+            post.seq = held.seq;
+        } else {
+            let slot = next_seq.entry(post.destination()).or_default();
+            post.seq = *slot;
+            *slot += 1;
+        }
         post.state = crate::send_outbox::OutboxState::Queued;
         file_outbox_post(state, post).await;
         keys.push(post.key.clone());
