@@ -42881,6 +42881,441 @@ def test_validate_remove_refuses_an_unstatable_declared_checkout(
     assert slot_path.is_dir()
 
 
+def test_scan_undeclared_enotconn_refuses_as_dead_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2757: an undeclared directory failing ENOTCONN is a dead mount.
+
+    ENOTCONN is a dead-mount errno, so the refusal takes the
+    dead-mount wording, not the undeclared-mounted-tree one.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    blocked = tree / "blocked"
+    blocked.mkdir()
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    real_lstat = os.lstat
+
+    def dead_lstat(path: object) -> os.stat_result:
+        if Path(path) == blocked:  # type: ignore[arg-type]
+            raise OSError(errno.ENOTCONN, "transport endpoint is not connected")
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", dead_lstat)
+    with pytest.raises(wrkslots.StateError, match="dead FUSE entry") as caught:
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    assert str(caught.value) == (
+        f"dead FUSE entry at {blocked}, owning slot slot01 (errno 107 ENOTCONN)"
+    )
+    assert blocked.is_dir()
+
+
+def test_scan_declared_eacces_refuses_as_uninspectable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2757: a declared checkout failing EACCES could not be inspected.
+
+    EACCES is not a dead-mount errno, so the refusal takes the
+    declared-checkout wording, not the dead-mount one.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    made = create(project, slot_type="validate", branch=None)
+    assert made.returncode == 0, made.stderr
+    tree = checkout(project, slot_type="validate")
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    real_lstat = os.lstat
+
+    def refused_lstat(path: object) -> os.stat_result:
+        if Path(path) == tree:  # type: ignore[arg-type]
+            raise OSError(errno.EACCES, "permission denied")
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", refused_lstat)
+    with pytest.raises(wrkslots.StateError, match="could not be inspected") as caught:
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    assert str(caught.value).startswith(
+        f"declared checkout {tree} inside target slot slot01 could not be "
+        "inspected (errno 13 EACCES);"
+    )
+    assert tree.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("where", "error_number", "expected"),
+    (
+        ("inner", errno.ENOTCONN, "dead FUSE entry"),
+        ("inner", errno.EACCES, "could not be listed or inspected"),
+        ("root", errno.ENOTCONN, "dead FUSE entry"),
+        ("root", errno.EACCES, "could not be listed or inspected"),
+    ),
+)
+def test_scan_listing_failure_refuses_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+    error_number: int,
+    expected: str,
+) -> None:
+    """#2757 MUST: a directory that cannot be LISTED refuses, root included.
+
+    The base walked with os.walk, which skips a directory it cannot
+    list; the slot root's listing is filed too.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    blocked = tree / "blocked"
+    blocked.mkdir()
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    slot_root = wrkslots._slot_directory(config, "slot01", record.slot_type)
+    failing = blocked if where == "inner" else slot_root
+    real_scandir = os.scandir
+
+    def dead_scandir(path: str | Path) -> object:
+        if Path(path) == failing:
+            # Real scandir errors always carry the failing filename;
+            # without it the scan's no-filename fallback would file
+            # the slot root instead of this directory.
+            raise OSError(
+                error_number,
+                os.strerror(error_number),
+                os.fspath(path),
+            )
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", dead_scandir)
+    with pytest.raises(wrkslots.StateError, match=expected) as caught:
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    named = f"(errno {error_number} {errno.errorcode[error_number]})"
+    if error_number == errno.ENOTCONN:
+        assert str(caught.value) == (
+            f"dead FUSE entry at {failing.absolute()}, owning slot slot01 {named}"
+        )
+    else:
+        assert str(caught.value).startswith(
+            f"directory {failing.absolute()} inside target slot slot01 could "
+            f"not be listed or inspected {named};"
+        )
+    assert tree.is_dir()
+
+
+def test_scan_dead_git_marker_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2757 MUST 4: a .git marker that cannot be stated files its directory."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    blocked = tree / "blocked"
+    blocked.mkdir()
+    (blocked / ".git").write_text("gitdir: /elsewhere/worktrees/x\n", encoding="utf-8")
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    marker = blocked / ".git"
+    real_lstat = os.lstat
+
+    def dead_lstat(path: object) -> os.stat_result:
+        if Path(path) == marker:  # type: ignore[arg-type]
+            raise OSError(errno.ENOTCONN, "transport endpoint is not connected")
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", dead_lstat)
+    with pytest.raises(wrkslots.StateError, match="dead FUSE entry") as caught:
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    # The marker's directory is filed, not the marker itself.
+    assert str(caught.value) == (
+        f"dead FUSE entry at {blocked}, owning slot slot01 (errno 107 ENOTCONN)"
+    )
+    assert blocked.is_dir()
+
+
+def test_scan_unreadable_entry_type_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2757 MUST 3: an entry whose type cannot be read is filed, not skipped."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    real_scandir = os.scandir
+
+    class UnreadableEntry:
+        name = "blocked"
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            raise OSError(errno.ENOTCONN, "transport endpoint is not connected")
+
+    def fake_scandir(path: str | Path) -> object:
+        if Path(path) == tree:
+            return contextlib.nullcontext(iter([UnreadableEntry()]))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+    with pytest.raises(wrkslots.StateError, match="dead FUSE entry") as caught:
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    assert str(caught.value) == (
+        f"dead FUSE entry at {tree / 'blocked'}, owning slot slot01 "
+        "(errno 107 ENOTCONN)"
+    )
+    assert tree.is_dir()
+
+
+@pytest.mark.parametrize("where", ("root", "inner"))
+def test_scan_vanished_entry_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """#2757 (liaison 1695, 1739): an entry removed mid-scan refuses.
+
+    Where a listing carries no entry type, os.DirEntry reads it with
+    lstat and answers False from is_dir, is_file and is_symlink when
+    the entry is gone by then (it catches FileNotFoundError; it never
+    raises it). The fake entry answers exactly that, and its path
+    really does not exist; the directory's real entries are listed
+    beside it. Red when the scan trusts those three answers alone.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    inner = tree / "inner"
+    inner.mkdir()
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    slot_root = wrkslots._slot_directory(config, "slot01", record.slot_type)
+    parent = slot_root if where == "root" else inner
+    assert not os.path.lexists(parent / "gone")
+    real_scandir = os.scandir
+
+    class VanishedEntry:
+        """os.DirEntry of an untyped entry removed before its lstat."""
+
+        name = "gone"
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return False
+
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
+            return False
+
+        def is_symlink(self) -> bool:
+            return False
+
+    def fake_scandir(path: str | Path) -> object:
+        if Path(path) == parent:
+            with real_scandir(path) as iterator:
+                listed: list[object] = list(iterator)
+            return contextlib.nullcontext(iter([*listed, VanishedEntry()]))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+    with pytest.raises(
+        wrkslots.StateError, match="could not be listed or inspected"
+    ) as caught:
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    assert f"{parent / 'gone'} " in str(caught.value)
+    assert "(errno 2 ENOENT)" in str(caught.value)
+    assert tree.is_dir()
+
+
+def test_scan_missing_root_refuses(tmp_path: Path) -> None:
+    """#2757 (liaison 1720): a slot root gone at scan start refuses.
+
+    It can be a vanished mount; both editions refuse, never pass.
+    """
+
+    missing = tmp_path / "missing-slot"
+    mounts: list[Path] = []
+    errors: dict[Path, int | None] = {}
+    found = wrkslots._undeclared_nested_linked_worktree(
+        missing, {}, frozenset(), {}, undeclared_mounts=mounts, error_numbers=errors
+    )
+    assert found is None
+    assert mounts == [missing]
+    assert errors == {missing: errno.ENOENT}
+
+
+def test_scan_missing_slot_directory_names_absent_row_recovery(
+    tmp_path: Path,
+) -> None:
+    """#2757 (review r6 SHOULD 4): a slot directory missing at scan start.
+
+    The removal refuses with ENOENT (it may be a mount that vanished),
+    and its remedy names the absent-row recovery commands for a slot
+    directory that is really gone.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    slot_root = wrkslots._slot_directory(
+        config, "slot01", record.slot_type
+    ).absolute()
+    shutil.rmtree(slot_root)
+    with pytest.raises(wrkslots.StateError) as caught:
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    assert str(caught.value) == (
+        f"slot directory {slot_root} of target slot slot01 is missing "
+        "(errno 2 ENOENT); its contents cannot be proven disposable and "
+        "nothing was deleted"
+    )
+    remedy = caught.value.remedy
+    assert remedy is not None
+    assert "'wrkslots recover-absent-agent-row' (an agent slot)" in remedy
+    assert "'wrkslots recover-absent-validate-rows' (a validation slot)" in remedy
+
+
+def test_scan_child_stat_vanish_refuses(tmp_path: Path) -> None:
+    """#2757 MUST 1: a child removed between listing and stat refuses.
+
+    The real tree lists ``gone``; the device seam removes it, then
+    runs the real lstat, which raises ENOENT. The sibling's linked
+    worktree is still found. Red on a skip of ENOENT at that stat.
+    """
+
+    slot = tmp_path / "slot"
+    gone = slot / "gone"
+    gone.mkdir(parents=True)
+    worktree = slot / "sibling" / "wt"
+    worktree.mkdir(parents=True)
+    admin = tmp_path / "outside" / ".git" / "worktrees" / "linked"
+    admin.mkdir(parents=True)
+    (worktree / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    removed: list[Path] = []
+
+    def vanishing_stat(path: Path) -> os.stat_result:
+        if Path(path) == gone and not removed:
+            gone.rmdir()
+            removed.append(gone)
+        return os.lstat(path)
+
+    mounts: list[Path] = []
+    errors: dict[Path, int | None] = {}
+    found = wrkslots._undeclared_nested_linked_worktree(
+        slot,
+        {},
+        frozenset(),
+        {},
+        stat_fn=vanishing_stat,
+        undeclared_mounts=mounts,
+        error_numbers=errors,
+    )
+    assert removed == [gone]
+    assert found is not None
+    assert found[0] == worktree.absolute()
+    assert mounts == [gone.absolute()]
+    assert errors == {gone.absolute(): errno.ENOENT}
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="mode bits do not refuse the effective uid 0"
+)
+def test_scan_unlistable_directory_files_through_real_scandir(
+    tmp_path: Path,
+) -> None:
+    """#2757 MUST 2: a real EACCES from the real lister files the directory.
+
+    Mode 0o100 keeps ``blocked`` searchable but unreadable: scandir
+    fails EACCES while the lstat of its ``.git`` marker gets ENOENT,
+    so only the listing failure can file it. Skipped when the
+    effective uid is 0.
+    """
+
+    slot = tmp_path / "slot"
+    blocked = slot / "blocked"
+    blocked.mkdir(parents=True)
+    blocked.chmod(0o100)
+    try:
+        mounts: list[Path] = []
+        errors: dict[Path, int | None] = {}
+        found = wrkslots._undeclared_nested_linked_worktree(
+            slot,
+            {},
+            frozenset(),
+            {},
+            undeclared_mounts=mounts,
+            error_numbers=errors,
+        )
+    finally:
+        blocked.chmod(0o755)
+    assert found is None
+    assert mounts == [blocked.absolute()]
+    assert errors == {blocked.absolute(): errno.EACCES}
+
+
+def test_scan_errno_name_tables_match() -> None:
+    """#2757 SHOULD 1: the two errno-name copies are identical.
+
+    Each edition keeps its own literal table; this test parses the
+    match arms of the Rust ``errno_text`` and keeps the two copies
+    identical.
+    """
+
+    root = Path(wrkslots.__file__).resolve().parents[2]
+    rust = (root / "rs" / "wrkslotsd" / "src" / "remove_write.rs").read_text(
+        encoding="utf-8"
+    )
+    start = rust.index("fn errno_text(")
+    body = rust[start : rust.index("\n}\n", start)]
+    arms = {
+        int(number): name
+        for number, name in re.findall(r'(\d+) => " ([A-Z]+)"', body)
+    }
+    assert arms == wrkslots._SCAN_ERRNO_NAMES
+
+
 @pytest.mark.parametrize(
     ("interrupt", "sealed"),
     (

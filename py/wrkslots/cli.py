@@ -1260,6 +1260,22 @@ _SCAN_SECONDS_HELP = (
     "at most 3600 seconds; the bound is a hang backstop and expiring "
     "it deletes nothing)"
 )
+#: The errno names a scan refusal prints (#2757). The Rust edition keeps
+#: an identical copy; test_scan_errno_name_tables_match keeps them in step.
+_SCAN_ERRNO_NAMES: dict[int, str] = {
+    1: "EPERM",
+    2: "ENOENT",
+    5: "EIO",
+    13: "EACCES",
+    19: "ENODEV",
+    20: "ENOTDIR",
+    30: "EROFS",
+    36: "ENAMETOOLONG",
+    40: "ELOOP",
+    107: "ENOTCONN",
+    112: "EHOSTDOWN",
+    116: "ESTALE",
+}
 #: The ``--scan-seconds`` choice of the command in flight, if any.
 _UNDECLARED_SCAN_SECONDS: contextvars.ContextVar[float | None] = (
     contextvars.ContextVar("wrkslots_undeclared_scan_seconds", default=None)
@@ -19964,6 +19980,7 @@ def _undeclared_nested_linked_worktree(
     stat_fn: Callable[[Path], os.stat_result] | None = None,
     undeclared_mounts: list[Path] | None = None,
     dead_mounts: list[Path] | None = None,
+    error_numbers: dict[Path, int | None] | None = None,
 ) -> tuple[Path, Path, Path] | None:
     """First undeclared linked worktree inside ``target_slot`` (#2309).
 
@@ -19988,8 +20005,12 @@ def _undeclared_nested_linked_worktree(
     lstat, no descent): a declared *Git* checkout on its own mount is
     walked exactly as on main, because agent teardown deletes through
     it and an undeclared linked worktree inside it must still refuse.
-    Every other mount root — and any directory whose lstat fails with
-    anything but ENOENT — is appended to ``undeclared_mounts`` so the
+    Every other mount root — and every directory or entry the scan
+    cannot list or inspect (a failed listing, entry type read or
+    child device lstat; a directory's own lstat or its ``.git``
+    marker lstat failing other than ENOENT; a vanished entry
+    included, and a directory whose listing fails ENOENT twice) — is
+    appended to ``undeclared_mounts`` (or the dead list) so the
     caller refuses it fail-closed by name.  Accepted residual: a
     linked worktree of a repository declared by no record, hidden deep
     inside a *declared Eden* mount, is seen by neither this probe nor
@@ -20000,7 +20021,10 @@ def _undeclared_nested_linked_worktree(
     one blocked syscall (an lstat into a hung FUSE daemon), which is
     no worse than main, where the walk had no bound at all.
     ``stat_fn`` is the device seam (``os.lstat`` when not given),
-    resolved at call time.
+    resolved at call time. The scan runs before the removal's path
+    fence, so a rename racing it can move a subtree out of the
+    scanned shape; that subtree is then judged by the deletion-time
+    nested-repository checks, not here.
     """
 
     candidates: list[tuple[Path, Path, Path]] = []
@@ -20015,16 +20039,23 @@ def _undeclared_nested_linked_worktree(
         # by errno alone here: _is_dead_mount_failure additionally
         # requires a mountinfo entry, which a just-died daemon may no
         # longer have.)
+        absolute = path.absolute()
+        if error_numbers is not None:
+            error_numbers[absolute] = exc.errno
         if exc.errno in _DEAD_MOUNT_ERRNOS:
-            dead.append(path.absolute())
+            dead.append(absolute)
         else:
-            mounts.append(path.absolute())
+            mounts.append(absolute)
 
     def classify(directory: Path, *, probe: bool = False) -> None:
         marker = directory / ".git"
         try:
             mode = os.lstat(marker).st_mode
-        except OSError:
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                # A .git marker that cannot even be stated can hide
+                # a nested worktree: file its directory (#2757).
+                note_unstatable(directory, exc)
             return
         if stat.S_ISDIR(mode):
             return
@@ -20103,8 +20134,21 @@ def _undeclared_nested_linked_worktree(
             # name, as the Rust scan does.
             note_unstatable(target_slot, exc)
             root_unstatable = True
+
+    def file_listing_failure(directory: Path, exc: OSError) -> None:
+        # A directory that cannot be listed is filed exactly like
+        # one whose lstat fails (#2757), INCLUDING the slot root
+        # itself: its lstat may have succeeded a moment earlier (the
+        # daemon died in between, or the root lists for nobody). The
+        # walk loop skips listing a root whose lstat already failed,
+        # so this never files it twice. ENOENT never reaches here:
+        # the caller rescans once and files that outcome itself.
+        note_unstatable(directory, exc)
+
     visited = 0
-    for dirpath, dirnames, _filenames in os.walk(target_slot):
+    pending: list[Path] = [target_slot]
+    while pending:
+        base = pending.pop()
         visited += 1
         if visited % 256 == 0:
             _interrupt_for_test("during-undeclared-nested-linked-scan")
@@ -20124,30 +20168,76 @@ def _undeclared_nested_linked_worktree(
                     file=sys.stderr,
                     flush=True,
                 )
-        base = Path(dirpath)
+        classify(base)
+        if root_unstatable and base.absolute() == target_slot.absolute():
+            continue
         # Crossing is judged against the parent directory's device,
         # so descending a declared Git mount does not make every
         # directory inside it look like a mount of its own.
-        parent_device: int | None = None
-        if not root_unstatable:
-            try:
-                parent_device = device_stat(base).st_dev
-            except OSError:
+        try:
+            parent_device: int | None = device_stat(base).st_dev
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
                 parent_device = None
-        kept: list[str] = []
-        for name in sorted(dirnames):
-            if name == ".git":
+            else:
+                # A directory that cannot be re-stated cannot be
+                # proven disposable: file it and descend no further.
+                note_unstatable(base, exc)
                 continue
-            child = base / name
+        entries: list[os.DirEntry[str]] | None = None
+
+        def list_entries() -> list[os.DirEntry[str]]:
+            with os.scandir(base) as iterator:
+                return list(iterator)
+
+        try:
+            entries = list_entries()
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                # A directory removed mid-scan: rescan it once, and
+                # refuse if it is still inconsistent (#2757, liaison
+                # 1695). It is never silently dropped.
+                try:
+                    entries = list_entries()
+                except OSError as retry_exc:
+                    note_unstatable(base, retry_exc)
+            else:
+                file_listing_failure(base, exc)
+        if entries is None:
+            continue
+        for entry in sorted(entries, key=lambda item: item.name):
+            if entry.name == ".git":
+                continue
+            child = base / entry.name
+            try:
+                is_directory = entry.is_dir(follow_symlinks=False)
+                if not (
+                    is_directory
+                    or entry.is_file(follow_symlinks=False)
+                    or entry.is_symlink()
+                ):
+                    # Neither a directory, a file nor a link by its
+                    # listed type. Where the listing carries no type,
+                    # os.DirEntry reads it with lstat and answers False
+                    # to all three when the entry is gone by then (it
+                    # catches FileNotFoundError), so lstat it here: a
+                    # vanished entry raises and is filed below; a fifo,
+                    # socket or device node is not a directory (#2757).
+                    is_directory = stat.S_ISDIR(os.lstat(child).st_mode)
+            except OSError as exc:
+                # An entry whose type cannot be read is filed, never
+                # silently treated as a non-directory; so is one
+                # removed mid-scan (#2757, liaison 1695).
+                note_unstatable(child, exc)
+                continue
+            if not is_directory:
+                continue
             if parent_device is not None:
                 try:
                     child_device = device_stat(child).st_dev
                 except OSError as exc:
-                    if exc.errno == errno.ENOENT:
-                        kept.append(name)
-                        continue
-                    # An unstatable directory cannot be proven
-                    # disposable: fail closed, classified by errno.
+                    # Even a vanished child refuses: it may have
+                    # been a worktree a moment ago (#2757, 1695).
                     note_unstatable(child, exc)
                     continue
                 if child_device != parent_device:
@@ -20159,13 +20249,11 @@ def _undeclared_nested_linked_worktree(
                     if absolute in expected_common_by_path:
                         # Own Git checkout on its own mount: walked
                         # exactly as on main (#2718 MUST 2).
-                        kept.append(name)
+                        pending.append(child)
                         continue
                     mounts.append(absolute)
                     continue
-            kept.append(name)
-        dirnames[:] = kept
-        classify(base)
+            pending.append(child)
     if candidates:
         return sorted(candidates, key=lambda item: str(item[0]))[0]
     if undeclared_mounts is None:
@@ -20266,6 +20354,14 @@ def _assert_no_cross_repository_target_registrations(
             )
         mounts: list[Path] = []
         dead: list[Path] = []
+        error_numbers: dict[Path, int | None] = {}
+
+        def errno_suffix(path: Path) -> str:
+            number = error_numbers.get(path)
+            if number is None:
+                return ""
+            name = _SCAN_ERRNO_NAMES.get(number)
+            return f" (errno {number} {name})" if name else f" (errno {number})"
         # #2718: without an agent-batch item deadline the scan installs
         # its own #2219 budget (a hang backstop, fail-closed), so no
         # remove path walks unbounded.
@@ -20297,6 +20393,7 @@ def _assert_no_cross_repository_target_registrations(
                 eden_paths=eden_paths,
                 undeclared_mounts=mounts,
                 dead_mounts=dead,
+                error_numbers=error_numbers,
             )
         finally:
             if scan_token is not None:
@@ -20317,20 +20414,38 @@ def _assert_no_cross_repository_target_registrations(
         if dead:
             point = sorted(dead, key=str)[0]
             raise _target_storage_refusal(
-                _dead_mount_detail(point, record.slot),
+                _dead_mount_detail(point, record.slot) + errno_suffix(point),
                 _dead_mount_remedy(point),
                 record,
                 before_any_change=before_any_change,
             )
         if mounts:
             mount = sorted(mounts, key=str)[0]
+            if mount == target_slot and error_numbers.get(mount) == errno.ENOENT:
+                # The slot directory itself is missing: it may be a mount
+                # that vanished, so the removal refuses; a directory that
+                # is really gone has its row archived by the absent-row
+                # recovery commands, not by a scan (#2757, liaison 1720).
+                raise _target_storage_refusal(
+                    f"slot directory {mount} of target slot {record.slot} "
+                    f"is missing{errno_suffix(mount)}; its contents cannot "
+                    "be proven disposable and nothing was deleted",
+                    "if it is a mount that vanished, restore it, then rerun "
+                    "the removal; if the slot directory is really gone, "
+                    "archive the slot's row with 'wrkslots "
+                    "recover-absent-agent-row' (an agent slot) or 'wrkslots "
+                    "recover-absent-validate-rows' (a validation slot)",
+                    record,
+                    before_any_change=before_any_change,
+                )
             if mount in declared_paths or mount in expected_common_by_path:
                 # A declared checkout that could not be inspected
                 # (access refused, say) is neither a dead FUSE entry
                 # nor an undeclared tree (#2718 round 2).
                 raise _target_storage_refusal(
                     f"declared checkout {mount} inside target slot "
-                    f"{record.slot} could not be inspected; its "
+                    f"{record.slot} could not be inspected"
+                    f"{errno_suffix(mount)}; its "
                     "contents cannot be proven disposable and nothing "
                     "was deleted",
                     "restore access to the named checkout, then rerun "
@@ -20338,9 +20453,23 @@ def _assert_no_cross_repository_target_registrations(
                     record,
                     before_any_change=before_any_change,
                 )
+            if error_numbers.get(mount) is not None:
+                # Filed by a failed lstat or listing, not by crossing
+                # a mount boundary: say so (#2757 NIT).
+                raise _target_storage_refusal(
+                    f"directory {mount} inside target slot {record.slot} "
+                    f"could not be listed or inspected{errno_suffix(mount)}; "
+                    "its contents cannot be proven disposable and nothing "
+                    "was deleted",
+                    "restore access to the named directory, then rerun "
+                    "the removal",
+                    record,
+                    before_any_change=before_any_change,
+                )
             raise _target_storage_refusal(
                 f"mounted tree {mount} inside target slot {record.slot} "
-                "is declared by no record; its contents were not walked "
+                f"is declared by no record{errno_suffix(mount)}; its "
+                "contents were not walked "
                 "and cannot be proven disposable",
                 "declare the worktree with 'wrkslots adopt-checkout SLOT "
                 "--repo <name>=<path> --coordinator-pid PID "

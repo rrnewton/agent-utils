@@ -4865,70 +4865,235 @@ fn directory_device(path: &Path) -> Option<u64> {
 /// 600 default is ~49x that (the >=10x rule), in both editions.
 const UNDECLARED_SCAN_CPU_SECONDS: f64 = 600.0;
 
-/// Scan for an undeclared nested linked worktree without descending
-/// across a mount boundary (#2718, mirroring the Python scan).
-///
-/// Returns the first candidate `(path, repository, common)`, every
-/// undeclared mount root crossed, every dead-mount point found, and
-/// a budget refusal when the CPU backstop (or its wall hang
-/// backstop) is spent. Only the slot's own
-/// *Eden* checkouts may be pruned at a mount boundary (their root
-/// `.git` file is still probed, no descent): a declared *Git*
-/// checkout on its own mount is walked exactly as before, because
-/// teardown deletes through it. Any other crossed mount — and any
-/// directory whose device cannot be read (other than one that
-/// vanished) — is reported so the caller refuses it fail-closed by
-/// name. Accepted residual, as in Python: a linked worktree of a
-/// repository declared by no record, hidden deep inside a *declared
-/// Eden* mount, is not seen. Neither backstop can interrupt one
-/// blocked syscall (an lstat into a hung FUSE daemon), which is no
-/// worse than before, when the walk had no bound at all.
-/// What one nested scan found (#2718).
+/// What one nested scan found (#2718). Mount and dead entries
+/// carry the errno that filed them, when there is one.
 struct NestedScanOutcome {
     found: Option<(PathBuf, PathBuf, PathBuf)>,
-    mounts: Vec<PathBuf>,
-    dead: Vec<PathBuf>,
+    mounts: Vec<(PathBuf, Option<i32>)>,
+    dead: Vec<(PathBuf, Option<i32>)>,
     budget_refusal: Option<String>,
 }
 
+/// Whether one listed entry is a directory for the scan.
+///
+/// A type that cannot be read counts as a directory, never silently
+/// as a non-directory. The caller then reads the entry's device: a
+/// failing read files it with its errno (ENOENT for one that
+/// vanished). After a read that succeeds it is judged like any
+/// directory: on another device it is a crossed mount; otherwise it
+/// is listed (through the link, for a symlink), and whatever then
+/// cannot be listed, a regular file for one (ENOTDIR), is filed by
+/// that listing.
+fn entry_is_dir(kind: std::io::Result<std::fs::FileType>) -> bool {
+    match kind {
+        Ok(kind) => kind.is_dir(),
+        Err(_) => true,
+    }
+}
+
+/// List one directory for the scan: (name, path, is_dir), sorted.
+///
+/// An entry whose type cannot be read is pushed as a directory (see
+/// [`entry_is_dir`]), never silently as a non-directory.
+fn read_directory(path: &Path) -> std::io::Result<Vec<(String, PathBuf, bool)>> {
+    read_directory_with(path, &open_directory, &std::fs::DirEntry::file_type)
+}
+
+/// Open one directory for listing: the lister's production open.
+fn open_directory(path: &Path) -> std::io::Result<std::fs::ReadDir> {
+    std::fs::read_dir(path)
+}
+
+/// The body of [`read_directory`], with its open and its entry-type
+/// read passed in, so tests can inject errors that no healthy local
+/// filesystem gives (#2757).
+fn read_directory_with(
+    path: &Path,
+    open: &dyn Fn(&Path) -> std::io::Result<std::fs::ReadDir>,
+    kind_of: &dyn Fn(&std::fs::DirEntry) -> std::io::Result<std::fs::FileType>,
+) -> std::io::Result<Vec<(String, PathBuf, bool)>> {
+    let entries = open(path)?;
+    let mut names: Vec<(String, PathBuf, bool)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let entry_path = entry.path();
+        let is_dir = entry_is_dir(kind_of(&entry));
+        names.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry_path,
+            is_dir,
+        ));
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The scan's directory lister seam (#2757).
+type DirectoryLister = dyn Fn(&Path) -> std::io::Result<Vec<(String, PathBuf, bool)>>;
+
+/// Whether a device-read failure is a dead-mount errno (#2757).
+fn device_failure_is_dead(error: &std::io::Error) -> bool {
+    crate::storage_state::is_dead_mount_errno(error.raw_os_error())
+}
+
+/// The errno suffix of a scan refusal text, when there is one.
+fn errno_text(error: Option<i32>) -> String {
+    error
+        .map(|number| {
+            let name = match number {
+                1 => " EPERM",
+                2 => " ENOENT",
+                5 => " EIO",
+                13 => " EACCES",
+                19 => " ENODEV",
+                20 => " ENOTDIR",
+                30 => " EROFS",
+                36 => " ENAMETOOLONG",
+                40 => " ELOOP",
+                107 => " ENOTCONN",
+                112 => " EHOSTDOWN",
+                116 => " ESTALE",
+                _ => "",
+            };
+            format!(" (errno {number}{name})")
+        })
+        .unwrap_or_default()
+}
+
+/// The dead-mount refusal for one scan dead point (#2718, #2757).
+fn dead_mount_refusal(point: &Path, slot: &str, error: Option<i32>) -> String {
+    format!(
+        "dead FUSE entry at {}, owning slot {slot}{}; unmount the dead FUSE entry at {} from this mount namespace (or restart the sandbox that holds the slave copy), then rerun; the entry belongs to its owning slot's lifecycle, so no other slot's command repairs or removes it",
+        point.display(),
+        errno_text(error),
+        point.display()
+    )
+}
+
+/// The refusal for a slot directory missing when the scan starts
+/// (#2757): it may be a mount that vanished, so the removal refuses;
+/// a directory that is really gone has its row archived by the
+/// absent-row recovery commands, not by a scan.
+fn missing_slot_refusal(slot_dir: &Path, slot: &str) -> String {
+    format!(
+        "slot directory {} of target slot {slot} is missing{}; its contents cannot be proven disposable and nothing was deleted; if it is a mount that vanished, restore it, then rerun the removal; if the slot directory is really gone, archive the slot's row with 'wrkslots recover-absent-agent-row' (an agent slot) or 'wrkslots recover-absent-validate-rows' (a validation slot)",
+        slot_dir.display(),
+        errno_text(Some(2))
+    )
+}
+
+/// The refusal for the first filed mount: the missing-slot text for
+/// the slot directory itself failing ENOENT, else [`mount_refusal`].
+fn filed_mount_refusal(
+    mount: &Path,
+    error: Option<i32>,
+    slot_dir: &Path,
+    slot: &str,
+    declared: bool,
+) -> String {
+    if mount == slot_dir && error == Some(2) {
+        return missing_slot_refusal(mount, slot);
+    }
+    mount_refusal(mount, slot, declared, error)
+}
+
+/// The refusal for one crossed mount the scan did not walk (#2718).
+fn mount_refusal(mount: &Path, slot: &str, declared: bool, error: Option<i32>) -> String {
+    if !declared && error.is_some() {
+        // Filed by a failed lstat or listing, not by crossing a
+        // mount boundary: say so (#2757, Python parity).
+        return format!(
+            "directory {} inside target slot {slot} could not be listed or inspected{}; its contents cannot be proven disposable and nothing was deleted; restore access to the named directory, then rerun the removal",
+            mount.display(),
+            errno_text(error)
+        );
+    }
+    if declared {
+        format!(
+            "declared checkout {} inside target slot {slot} could not be inspected{}; its contents cannot be proven disposable and nothing was deleted; restore access to the named checkout, then rerun the removal",
+            mount.display(),
+            errno_text(error)
+        )
+    } else {
+        format!(
+            "mounted tree {} inside target slot {slot} is declared by no record{}; its contents were not walked and cannot be proven disposable; declare the worktree with 'wrkslots adopt-checkout SLOT --repo <name>=<path> --coordinator-pid PID --expected-generation N' or move it out of the slot with 'git worktree move' before retrying removal; if the mounted tree is not a worktree, delete the mounted tree or move it out of the slot before retrying removal",
+            mount.display(),
+            errno_text(error)
+        )
+    }
+}
+
+/// Scan for an undeclared nested linked worktree without descending
+/// across a mount boundary (#2718, mirroring the Python scan).
+///
+/// Returns, in a `NestedScanOutcome`, the first candidate
+/// `(path, repository, common)`, every undeclared mount root
+/// crossed, every dead-mount point found, and a budget refusal when
+/// the CPU backstop (or its wall hang backstop) is spent. Only the
+/// slot's own *Eden* checkouts may be pruned at a mount boundary
+/// (their root `.git` file is still probed, no descent): a declared
+/// *Git* checkout on its own mount is walked exactly as before,
+/// because teardown deletes through it. Any other crossed mount —
+/// and any directory or entry the scan cannot list or inspect (a
+/// failed listing, device read, or `.git` marker lstat other than
+/// ENOENT; a vanished entry included, a slot root already missing,
+/// and a directory whose listing fails ENOENT twice) — is reported
+/// so the caller refuses it fail-closed by name. Accepted residual,
+/// as in Python: a linked worktree of a repository declared by no
+/// record, hidden deep inside a *declared Eden* mount, is not seen.
+/// Neither backstop can interrupt one blocked syscall (an lstat into
+/// a hung FUSE daemon), which is no worse than before, when the walk
+/// had no bound at all.
+#[allow(clippy::too_many_arguments)]
 fn scan_undeclared_nested_linked(
     slot_dir: &Path,
     declared: &BTreeSet<PathBuf>,
     eden: &BTreeSet<PathBuf>,
     device_of: &dyn Fn(&Path) -> Option<u64>,
+    list_of: &DirectoryLister,
     cpu_budget: f64,
 ) -> NestedScanOutcome {
     let cpu_started = crate::audit_state::process_cpu_seconds();
     let wall_started = std::time::Instant::now();
     let mut candidates: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     let mut unreadable: Vec<PathBuf> = Vec::new();
-    let mut mounts: Vec<PathBuf> = Vec::new();
-    let mut dead: Vec<PathBuf> = Vec::new();
+    let mut mounts: Vec<(PathBuf, Option<i32>)> = Vec::new();
+    let mut dead: Vec<(PathBuf, Option<i32>)> = Vec::new();
     // (directory, its device, its parent's device)
     let mut pending: Vec<(PathBuf, Option<u64>, Option<u64>)> =
         vec![(slot_dir.to_path_buf(), device_of(slot_dir), None)];
     if device_of(slot_dir).is_none() {
         match std::fs::symlink_metadata(slot_dir) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A slot root that is simply gone can be a vanished
+                // mount: refuse, never pass (#2757, liaison 1720).
                 return NestedScanOutcome {
                     found: None,
-                    mounts,
+                    mounts: vec![(slot_dir.to_path_buf(), error.raw_os_error())],
                     dead,
                     budget_refusal: None,
                 };
             }
-            Err(error) if matches!(error.raw_os_error(), Some(107) | Some(5)) => {
+            Err(error) if device_failure_is_dead(&error) => {
                 return NestedScanOutcome {
                     found: None,
                     mounts,
-                    dead: vec![slot_dir.to_path_buf()],
+                    dead: vec![(slot_dir.to_path_buf(), error.raw_os_error())],
                     budget_refusal: None,
                 };
+            }
+            Err(error) => {
+                return NestedScanOutcome {
+                    found: None,
+                    mounts: vec![(slot_dir.to_path_buf(), error.raw_os_error())],
+                    dead,
+                    budget_refusal: None,
+                }
             }
             _ => {
                 return NestedScanOutcome {
                     found: None,
-                    mounts: vec![slot_dir.to_path_buf()],
+                    mounts: vec![(slot_dir.to_path_buf(), None)],
                     dead,
                     budget_refusal: None,
                 }
@@ -4974,50 +5139,75 @@ fn scan_undeclared_nested_linked(
             (Some(parent), Some(device)) if parent != device
         );
         if crossed && !eden.contains(&directory) && !declared.contains(&directory) {
-            mounts.push(directory);
+            mounts.push((directory, None));
             continue;
         }
         let probe_only = crossed && eden.contains(&directory);
         if !probe_only {
-            let entries = match std::fs::read_dir(&directory) {
-                Ok(entries) => entries,
-                Err(_) => continue,
+            // A directory that cannot be listed is filed, never
+            // skipped (#2757 MUST), a vanished one included.
+            let names = match list_of(&directory) {
+                Ok(names) => names,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // A directory removed mid-scan: rescan it once;
+                    // a still-failing rescan files it (#2757, 1695).
+                    match list_of(&directory) {
+                        Ok(names) => names,
+                        Err(error) if device_failure_is_dead(&error) => {
+                            dead.push((directory.clone(), error.raw_os_error()));
+                            continue;
+                        }
+                        Err(error) => {
+                            mounts.push((directory.clone(), error.raw_os_error()));
+                            continue;
+                        }
+                    }
+                }
+                Err(error) if device_failure_is_dead(&error) => {
+                    dead.push((directory.clone(), error.raw_os_error()));
+                    continue;
+                }
+                Err(error) => {
+                    mounts.push((directory.clone(), error.raw_os_error()));
+                    continue;
+                }
             };
-            let mut names: Vec<(String, PathBuf, bool)> = Vec::new();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-                names.push((
-                    entry.file_name().to_string_lossy().into_owned(),
-                    path,
-                    is_dir,
-                ));
-            }
-            names.sort();
             for (name, path, is_dir) in names {
                 if is_dir && name != ".git" {
                     match device_of(&path) {
                         Some(device) => pending.push((path, Some(device), dir_device)),
                         None => match std::fs::symlink_metadata(&path) {
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(error) if matches!(error.raw_os_error(), Some(107) | Some(5)) => {
-                                dead.push(path)
+                            // Even a vanished entry refuses: it may
+                            // have been a worktree a moment ago.
+                            Err(error) if device_failure_is_dead(&error) => {
+                                dead.push((path, error.raw_os_error()))
                             }
-                            _ => mounts.push(path),
+                            Err(error) => mounts.push((path, error.raw_os_error())),
+                            _ => mounts.push((path, None)),
                         },
                     }
                 }
-            }
-            if declared.contains(&directory) {
-                continue;
             }
         }
         let marker = directory.join(".git");
         let metadata = match std::fs::symlink_metadata(&marker) {
             Ok(metadata) => metadata,
-            Err(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // A .git marker that cannot even be stated can hide a
+            // nested worktree: file its directory (#2757).
+            Err(error) if device_failure_is_dead(&error) => {
+                dead.push((directory.clone(), error.raw_os_error()));
+                continue;
+            }
+            Err(error) => {
+                mounts.push((directory.clone(), error.raw_os_error()));
+                continue;
+            }
         };
         if metadata.is_dir() {
+            continue;
+        }
+        if declared.contains(&directory) && !probe_only {
             continue;
         }
         let gitdir = std::fs::read_to_string(&marker).ok().and_then(|text| {
@@ -5115,6 +5305,7 @@ fn refuse_undeclared_nested_linked_worktree(
         &declared,
         &eden,
         &directory_device,
+        &read_directory,
         UNDECLARED_SCAN_CPU_SECONDS,
     );
     let NestedScanOutcome {
@@ -5134,25 +5325,19 @@ fn refuse_undeclared_nested_linked_worktree(
             path.display()
         ));
     }
-    if let Some(point) = dead.iter().min() {
-        return Err(format!(
-            "dead FUSE entry at {}, owning slot {slot}; unmount the dead FUSE entry at {} from this mount namespace (or restart the sandbox that holds the slave copy), then rerun; the entry belongs to its owning slot's lifecycle, so no other slot's command repairs or removes it",
-            point.display(),
-            point.display()
-        ));
+    if let Some((point, error)) = dead.iter().min() {
+        return Err(dead_mount_refusal(point, slot, *error));
     }
-    if let Some(mount) = mounts.iter().min() {
-        if declared.contains(mount) || eden.contains(mount) {
-            // A declared checkout that could not be inspected is
-            // neither a dead FUSE entry nor an undeclared tree.
-            return Err(format!(
-                "declared checkout {} inside target slot {slot} could not be inspected; its contents cannot be proven disposable and nothing was deleted; restore access to the named checkout, then rerun the removal",
-                mount.display()
-            ));
-        }
-        return Err(format!(
-            "mounted tree {} inside target slot {slot} is declared by no record; its contents were not walked and cannot be proven disposable; declare the worktree with 'wrkslots adopt-checkout SLOT --repo <name>=<path> --coordinator-pid PID --expected-generation N' or move it out of the slot with 'git worktree move' before retrying removal; if the mounted tree is not a worktree, delete the mounted tree or move it out of the slot before retrying removal",
-            mount.display()
+    if let Some((mount, error)) = mounts.iter().min() {
+        // A declared checkout that could not be inspected is neither
+        // a dead FUSE entry nor an undeclared tree.
+        let is_declared = declared.contains(mount) || eden.contains(mount);
+        return Err(filed_mount_refusal(
+            mount,
+            *error,
+            &slot_dir,
+            slot,
+            is_declared,
         ));
     }
     Ok(())
@@ -7052,10 +7237,11 @@ mod nested_scan_tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &fake_device,
+            &super::read_directory,
             600.0,
         );
         assert!(found.is_none());
-        assert_eq!(mounts, vec![mount.clone()]);
+        assert_eq!(mounts, vec![(mount.clone(), None)]);
         assert!(refusal.is_none());
         // Declared Git mount: walked as before, so the nested
         // worktree inside it still refuses (#2718 MUST 2).
@@ -7065,7 +7251,14 @@ mod nested_scan_tests {
             mounts,
             budget_refusal: refusal,
             ..
-        } = scan_undeclared_nested_linked(&slot, &declared, &BTreeSet::new(), &fake_device, 600.0);
+        } = scan_undeclared_nested_linked(
+            &slot,
+            &declared,
+            &BTreeSet::new(),
+            &fake_device,
+            &super::read_directory,
+            600.0,
+        );
         assert_eq!(found.map(|item| item.0), Some(inner));
         assert!(mounts.is_empty());
         assert!(refusal.is_none());
@@ -7078,7 +7271,14 @@ mod nested_scan_tests {
             mounts,
             budget_refusal: refusal,
             ..
-        } = scan_undeclared_nested_linked(&slot, &declared, &eden, &fake_device, 600.0);
+        } = scan_undeclared_nested_linked(
+            &slot,
+            &declared,
+            &eden,
+            &fake_device,
+            &super::read_directory,
+            600.0,
+        );
         assert_eq!(found.map(|item| item.0), Some(mount.clone()));
         assert!(mounts.is_empty());
         assert!(refusal.is_none());
@@ -7100,6 +7300,7 @@ mod nested_scan_tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &one_device,
+            &super::read_directory,
             0.0,
         );
         let refusal = refusal.expect("a spent budget must refuse");
@@ -7115,9 +7316,353 @@ mod nested_scan_tests {
                 Some(1)
             }
         };
-        let NestedScanOutcome { mounts, .. } =
-            scan_undeclared_nested_linked(&slot, &BTreeSet::new(), &BTreeSet::new(), &flaky, 600.0);
-        assert_eq!(mounts, vec![slot.join("d000")]);
+        let NestedScanOutcome { mounts, .. } = scan_undeclared_nested_linked(
+            &slot,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &flaky,
+            &super::read_directory,
+            600.0,
+        );
+        assert_eq!(mounts, vec![(slot.join("d000"), None)]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn dead_errno_classification_and_refusal_texts() {
+        // #2757: errno 107/5 classify as dead; the refusal texts name
+        // the branch (and the errno), as the Python edition does.
+        use super::{dead_mount_refusal, device_failure_is_dead, mount_refusal};
+        assert!(device_failure_is_dead(&std::io::Error::from_raw_os_error(
+            107
+        )));
+        assert!(device_failure_is_dead(&std::io::Error::from_raw_os_error(
+            5
+        )));
+        assert!(!device_failure_is_dead(&std::io::Error::from_raw_os_error(
+            13
+        )));
+        let path = Path::new("/slot/checkout");
+        let dead = dead_mount_refusal(path, "slot01", Some(107));
+        assert!(
+            dead.contains(
+                "dead FUSE entry at /slot/checkout, owning slot slot01 (errno 107 ENOTCONN);"
+            ),
+            "{dead}"
+        );
+        let declared = mount_refusal(path, "slot01", true, Some(13));
+        assert!(
+            declared.contains("could not be inspected (errno 13 EACCES)"),
+            "{declared}"
+        );
+        let undeclared = mount_refusal(path, "slot01", false, None);
+        assert!(undeclared.contains("declared by no record"), "{undeclared}");
+    }
+
+    #[test]
+    fn missing_slot_directory_names_absent_row_recovery() {
+        // #2757 (review r6 SHOULD 4): the slot directory itself failing
+        // ENOENT names the absent-row recovery commands; any other
+        // filed path, or another errno on the slot directory, keeps
+        // the restore-access text.
+        use super::filed_mount_refusal;
+        let slot_dir = Path::new("/slots/slot01");
+        let missing = filed_mount_refusal(slot_dir, Some(2), slot_dir, "slot01", false);
+        assert!(
+            missing.starts_with(
+                "slot directory /slots/slot01 of target slot slot01 is missing (errno 2 ENOENT);"
+            ),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("'wrkslots recover-absent-agent-row' (an agent slot)"),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("'wrkslots recover-absent-validate-rows' (a validation slot)"),
+            "{missing}"
+        );
+        let inner = filed_mount_refusal(&slot_dir.join("gone"), Some(2), slot_dir, "slot01", false);
+        assert!(
+            inner.contains("could not be listed or inspected (errno 2 ENOENT)"),
+            "{inner}"
+        );
+        let refused = filed_mount_refusal(slot_dir, Some(13), slot_dir, "slot01", false);
+        assert!(
+            refused.contains("could not be listed or inspected (errno 13 EACCES)"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn scan_listing_failures_file_fail_closed() {
+        // #2757 MUST: a directory that cannot be LISTED is filed, root
+        // included. The errors enter at the open seam of the production
+        // lister body (read_directory_with), so its own error path is
+        // under test; no healthy local filesystem gives ENOTCONN. The
+        // base dropped read_dir errors silently (`Err(_) => continue`).
+        let (base, slot, _mount, _admin) = fixture("listing");
+        let blocked = slot.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        for (failing, errno) in [
+            (blocked.clone(), 107),
+            (blocked.clone(), 13),
+            (slot.clone(), 107),
+        ] {
+            let refused = failing.clone();
+            let list_of = move |path: &Path| -> std::io::Result<Vec<(String, PathBuf, bool)>> {
+                super::read_directory_with(
+                    path,
+                    &|opened: &Path| {
+                        if opened == refused {
+                            Err(std::io::Error::from_raw_os_error(errno))
+                        } else {
+                            std::fs::read_dir(opened)
+                        }
+                    },
+                    &std::fs::DirEntry::file_type,
+                )
+            };
+            let outcome = scan_undeclared_nested_linked(
+                &slot,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &super::directory_device,
+                &list_of,
+                600.0,
+            );
+            let filed = vec![(failing.clone(), Some(errno))];
+            if errno == 107 {
+                assert_eq!(outcome.dead, filed);
+                assert!(outcome.mounts.is_empty(), "{:?}", outcome.mounts);
+            } else {
+                assert_eq!(outcome.mounts, filed);
+                assert!(outcome.dead.is_empty(), "{:?}", outcome.dead);
+            }
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn running_as_root() -> bool {
+        rustix::process::geteuid().is_root()
+    }
+
+    /// Restores a directory's mode even when the test panics.
+    struct ModeGuard(PathBuf);
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn scan_dead_git_marker_refuses() {
+        // #2757 MUST 4: the marker branch itself. Mode 0o400 keeps
+        // the directory listable, so only the .git lstat can fail.
+        // Skipped when the effective uid is 0, where mode bits do not
+        // refuse.
+        use std::os::unix::fs::PermissionsExt as _;
+        if running_as_root() {
+            eprintln!("skipped: the effective uid is 0, where mode bits do not refuse");
+            return;
+        }
+        let (base, slot, _mount, _admin) = fixture("marker");
+        let blocked = slot.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join(".git"), "gitdir: /elsewhere/worktrees/x\n").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let _guard = ModeGuard(blocked.clone());
+        let one_device = |_path: &Path| -> Option<u64> { Some(1) };
+        let outcome = scan_undeclared_nested_linked(
+            &slot,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &one_device,
+            &super::read_directory,
+            600.0,
+        );
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(outcome.mounts, vec![(blocked.clone(), Some(13))]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scan_declared_marker_failure_refuses() {
+        // #2757 MUST 1: a declared checkout reaches the marker
+        // judgement; an unstatable .git refuses there too. Skipped when
+        // the effective uid is 0, where mode bits do not refuse.
+        use std::os::unix::fs::PermissionsExt as _;
+        if running_as_root() {
+            eprintln!("skipped: the effective uid is 0, where mode bits do not refuse");
+            return;
+        }
+        let (base, slot, _mount, _admin) = fixture("declmarker");
+        let repo = slot.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".git"), "gitdir: /elsewhere/worktrees/x\n").unwrap();
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let _guard = ModeGuard(repo.clone());
+        let declared: BTreeSet<PathBuf> = [repo.clone()].into_iter().collect();
+        let one_device = |_path: &Path| -> Option<u64> { Some(1) };
+        let outcome = scan_undeclared_nested_linked(
+            &slot,
+            &declared,
+            &BTreeSet::new(),
+            &one_device,
+            &super::read_directory,
+            600.0,
+        );
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(outcome.mounts, vec![(repo.clone(), Some(13))]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn entry_is_dir_counts_unreadable_type_as_directory() {
+        use super::entry_is_dir;
+        assert!(entry_is_dir(Err(std::io::Error::from_raw_os_error(13))));
+        let dir = std::env::temp_dir();
+        assert!(entry_is_dir(std::fs::metadata(&dir).map(|m| m.file_type())));
+        let file = std::env::current_exe().unwrap();
+        assert!(!entry_is_dir(
+            std::fs::metadata(&file).map(|m| m.file_type())
+        ));
+    }
+
+    #[test]
+    fn scan_vanished_entry_refuses_and_siblings_still_scan() {
+        // #2757 (1695) + r3 MUST 3: the production lister lists `gone`,
+        // which is then really removed before its device is read (the
+        // race this guards). It refuses with ENOENT, and its sibling
+        // subtree is still scanned: the linked worktree in it is found.
+        let (base, slot, mount, admin) = fixture("vanish");
+        std::fs::remove_dir_all(&mount).unwrap();
+        let worktree = slot.join("sibling").join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        let gone = slot.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        let slot_root = slot.clone();
+        let removed = gone.clone();
+        let list_of = move |path: &Path| -> std::io::Result<Vec<(String, PathBuf, bool)>> {
+            let names = super::read_directory(path)?;
+            if path == slot_root {
+                std::fs::remove_dir(&removed)?;
+            }
+            Ok(names)
+        };
+        let outcome = scan_undeclared_nested_linked(
+            &slot,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &super::directory_device,
+            &list_of,
+            600.0,
+        );
+        assert!(!gone.exists());
+        assert_eq!(outcome.mounts, vec![(gone.clone(), Some(2))]);
+        assert!(outcome.dead.is_empty(), "{:?}", outcome.dead);
+        assert_eq!(outcome.found.map(|item| item.0), Some(worktree));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scan_vanished_entry_type_through_real_lister() {
+        // #2757 MUST 2: where a listing carries no entry type, the
+        // lister reads it with lstat, and an entry removed in between
+        // gives ENOENT there. The type seam of the production lister
+        // body really removes `gone`, then returns that ENOENT. The
+        // entry counts as a directory, its device read finds it gone,
+        // and it refuses; a lister that took the type error for a
+        // non-directory would drop it silently.
+        let (base, slot, _mount, _admin) = fixture("entrytype");
+        let gone = slot.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        let vanishing = gone.clone();
+        let list_of = move |path: &Path| -> std::io::Result<Vec<(String, PathBuf, bool)>> {
+            super::read_directory_with(
+                path,
+                &super::open_directory,
+                &|entry: &std::fs::DirEntry| {
+                    if entry.path() == vanishing {
+                        std::fs::remove_dir(&vanishing)?;
+                        return Err(std::io::Error::from_raw_os_error(2));
+                    }
+                    entry.file_type()
+                },
+            )
+        };
+        let outcome = scan_undeclared_nested_linked(
+            &slot,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &super::directory_device,
+            &list_of,
+            600.0,
+        );
+        assert!(!gone.exists());
+        assert_eq!(outcome.mounts, vec![(gone.clone(), Some(2))]);
+        assert!(outcome.dead.is_empty(), "{:?}", outcome.dead);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scan_missing_root_refuses() {
+        // #2757 (liaison 1720): a slot root gone at scan start can
+        // be a vanished mount; both editions refuse, never pass.
+        let base = std::env::temp_dir().join(format!(
+            "wrkslots-nested-scan-missing-{}",
+            std::process::id()
+        ));
+        let slot = base.join("slot");
+        let outcome = scan_undeclared_nested_linked(
+            &slot,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &super::directory_device,
+            &super::read_directory,
+            600.0,
+        );
+        assert_eq!(outcome.mounts, vec![(slot.clone(), Some(2))]);
+        assert!(outcome.found.is_none());
+    }
+
+    #[test]
+    fn scan_unlistable_directory_files_through_real_lister() {
+        // #2757 MUST 2: a real EACCES from read_dir, through the
+        // production lister, files the directory; it is never
+        // swallowed into an empty listing. Mode 0o100 keeps it
+        // searchable but unreadable: read_dir fails EACCES while the
+        // lstat of its .git marker gets ENOENT, so only the listing
+        // failure can file it. Skipped when the effective uid is 0,
+        // where mode bits do not refuse.
+        use std::os::unix::fs::PermissionsExt as _;
+        if running_as_root() {
+            eprintln!("skipped: the effective uid is 0, where mode bits do not refuse");
+            return;
+        }
+        let (base, slot, _mount, _admin) = fixture("unlistable");
+        let blocked = slot.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let guard = ModeGuard(blocked.clone());
+        let outcome = scan_undeclared_nested_linked(
+            &slot,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &super::directory_device,
+            &super::read_directory,
+            600.0,
+        );
+        // Restore the mode first: remove_dir_all cannot list it.
+        drop(guard);
+        assert_eq!(outcome.mounts, vec![(blocked.clone(), Some(13))]);
+        assert!(outcome.dead.is_empty(), "{:?}", outcome.dead);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
