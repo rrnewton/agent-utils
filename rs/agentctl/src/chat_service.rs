@@ -6839,6 +6839,9 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(
     delivery: &dyn chat_runtime::CoordinatorDelivery,
     scan_orphans: bool,
 ) {
+    // A held bound delivery forces one orphan scan on the next pass,
+    // even in a loop that otherwise skips them (#2744).
+    let scan_orphans = scan_orphans || state.take_binding_scan_forced();
     // A pass with no active binding and no orphan scan has nothing to
     // reconcile: skip the registry read and the request scan entirely.
     if !scan_orphans
@@ -8196,6 +8199,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
             return Ok(());
         }
         health.tick(state);
+        end_dead_bindings(state, manager, &queue_reader, false);
         approvals.relay(state, outbound(control.transport));
         if Instant::now() >= next_capture {
             next_capture = Instant::now() + HEADLESS_CAPTURE_INTERVAL;
@@ -23154,6 +23158,68 @@ printf '%s\n' "$request" >> "$1" || exit 4
         assert!(unbind_thread(&root, "spaces/example/threads/one").is_err());
         assert!(unbind_thread(&root, "spaces/example/threads/none").is_err());
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn headless_loop_reconciles_a_binding_whose_agent_stops_mid_loop() {
+        // #2744 MUST C: a headless coordinator's loop reconciles bindings
+        // while it runs, not only once before the loop.
+        let fixture = crate::subagents::tests::Fixture::new();
+        for agent in ["worker", "bound-agent"] {
+            fixture
+                .manager()
+                .start_headless(
+                    agent,
+                    &fixture.root,
+                    crate::subagents::HeadlessStart {
+                        harness: "claude".to_owned(),
+                        arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                        ..crate::subagents::HeadlessStart::default()
+                    },
+                )
+                .expect("register a headless agent");
+        }
+        let (_, state) = worker_bridge_state(&fixture, true);
+        let state = state.with_command_only_replies(true);
+        let directory = fixture.manager().agent_directory("bound-agent");
+        let record: Value =
+            serde_json::from_slice(&fs::read(directory.join("agent.json")).expect("bound record"))
+                .expect("bound record JSON");
+        let token = record["token"].as_str().expect("bound token").to_owned();
+        state
+            .save_thread_bindings(&[chat_runtime::bang::ThreadBinding {
+                channel_id: "spaces/example".to_owned(),
+                thread_id: "spaces/example/threads/bound".to_owned(),
+                agent_name: "bound-agent".to_owned(),
+                agent_token: token,
+                root_message_id: "spaces/example/messages/bound".to_owned(),
+                opened_at_millis: 0,
+                state: "active".to_owned(),
+                ended_reason: None,
+                parent_notice_id: "chat-bind-bound".to_owned(),
+                parent_notified: true,
+            }])
+            .expect("save binding");
+        let flipped = std::sync::atomic::AtomicBool::new(false);
+        let loop_state = state.clone();
+        run_headless_loop(&fixture, &state, DrainOptions::default(), move |_, _| {
+            if !flipped.swap(true, AtomicOrdering::SeqCst) {
+                // The bound agent stops after the loop has started:
+                // its record, which the startup reconcile read as
+                // running, now says stopped.
+                let path = directory.join("agent.json");
+                let mut record: Value =
+                    serde_json::from_slice(&fs::read(&path).expect("bound record"))
+                        .expect("bound record JSON");
+                record["lifecycle"] = json!("stopped");
+                fs::write(&path, record.to_string()).expect("stop bound agent");
+                return false;
+            }
+            loop_state
+                .thread_bindings()
+                .is_ok_and(|bindings| bindings[0].state == "ended")
+        });
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
     }
 
     #[test]

@@ -6727,6 +6727,10 @@ pub struct BridgeState {
     // from the request and alias records, so a crash leaves it stale until the next
     // rewrite, and no reader treats it as authority.
     short_refs_pending: Arc<AtomicBool>,
+    // Process-local (#2744): a bound delivery was held for reconcile, so
+    // the next service pass must scan orphan bound requests even when it
+    // would otherwise skip that scan.
+    binding_scan_forced: Arc<AtomicBool>,
     // The coordinator's transcript, read for the clean text of its replies; also process-local.
     transcript_replies: Option<Arc<std::sync::Mutex<Box<dyn TranscriptReplies>>>>,
     // Where that transcript reader last found the text, shared with it; also process-local.
@@ -6906,6 +6910,7 @@ impl BridgeState {
             receipt_when_started: false,
             typed_retirements: Arc::default(),
             short_refs_pending: Arc::default(),
+            binding_scan_forced: Arc::default(),
             transcript_replies: None,
             reply_source: None,
             screen_held: Arc::default(),
@@ -7027,6 +7032,7 @@ impl BridgeState {
             receipt_when_started: false,
             typed_retirements: Arc::default(),
             short_refs_pending: Arc::default(),
+            binding_scan_forced: Arc::default(),
             transcript_replies: None,
             reply_source: None,
             screen_held: Arc::default(),
@@ -16872,6 +16878,13 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         Ok(refreshed)
     }
 
+    /// Take the process-local force flag a held bound delivery set, so a
+    /// service pass scans orphan bound requests once more (#2744).
+    pub(crate) fn take_binding_scan_forced(&self) -> bool {
+        self.binding_scan_forced
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Reconcile every active binding with the registry, and every waiting
     /// bound request with its binding, in one pass (#2744): follow a
     /// same-generation rename (updating the stored name, with one notice in
@@ -17135,7 +17148,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             enum Settled {
                 Moved,
                 Typed,
-                Uncertain(String),
+                Uncertain(String, Option<String>),
             }
             let settled = if record.delivery_started_at_millis.is_none() {
                 // Never submitted anywhere: the prompt exists only as this
@@ -17144,6 +17157,24 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             } else {
                 let mut settled: Option<Settled> = None;
                 let mut checked_a_queue = false;
+                // A lineage record created after this delivery started may
+                // not have carried its predecessor's queue yet (a revive
+                // publishes the record before it carries the queue), so an
+                // empty answer from it proves nothing (#2744).
+                let started = record.delivery_started_at_millis.unwrap_or(0);
+                let young: Vec<&String> = lineage
+                    .iter()
+                    .filter(|name| {
+                        snapshot
+                            .agents
+                            .iter()
+                            .find(|agent| &agent.name == *name)
+                            .and_then(|agent| agent.created_at)
+                            .is_some_and(|created| {
+                                created * 1000.0 >= started as f64 && started > 0
+                            })
+                    })
+                    .collect();
                 for queue_name in &lineage {
                     let observed = delivery.message_state(queue_name, &message_id);
                     match observed {
@@ -17152,9 +17183,12 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                             break;
                         }
                         Ok(Some(QueueMessageState::Inflight | QueueMessageState::Failed)) => {
-                            settled = Some(Settled::Uncertain(format!(
-                                "{queue_name}'s queue may already have typed its prompt, so it is not typed again"
-                            )));
+                            settled = Some(Settled::Uncertain(
+                                format!(
+                                    "{queue_name}'s queue may already have typed its prompt, so it is not typed again"
+                                ),
+                                Some(queue_name.clone()),
+                            ));
                             break;
                         }
                         Ok(Some(QueueMessageState::Pending)) => {
@@ -17183,7 +17217,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                                                         format!("unreadable: {error}")
                                                     }
                                                 }
-                                            )));
+                                            ), Some(queue_name.clone())));
                                         }
                                     }
                                     if settled.is_some() {
@@ -17193,7 +17227,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                             }
                         }
                         Ok(None | Some(QueueMessageState::Cancelled)) => {
-                            checked_a_queue = true;
+                            if !young.contains(&queue_name) {
+                                checked_a_queue = true;
+                            }
                         }
                         Err(_) if !present(queue_name) => {
                             // No record by that name: its queue cannot be
@@ -17201,9 +17237,12 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                             // the ones that could hold the prompt.
                         }
                         Err(error) => {
-                            settled = Some(Settled::Uncertain(format!(
-                                "{queue_name}'s queue could not be read ({error}), so its prompt is not typed again"
-                            )));
+                            settled = Some(Settled::Uncertain(
+                                format!(
+                                    "{queue_name}'s queue could not be read ({error}), so its prompt is not typed again"
+                                ),
+                                Some(queue_name.clone()),
+                            ));
                             break;
                         }
                     }
@@ -17212,21 +17251,54 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     if checked_a_queue {
                         Settled::Moved
                     } else {
-                        Settled::Uncertain(format!(
-                            "no queue of {old_name} or its lineage could be checked, so its prompt is not typed again"
-                        ))
+                        Settled::Uncertain(
+                            format!(
+                                "no queue of {old_name} or its lineage could be checked, so its prompt is not typed again"
+                            ),
+                            None,
+                        )
                     }
                 })
             };
-            // On a follow, typed and uncertain requests point at the new
-            // name too, so later settlement and receipts read its queue.
-            let keep_target: Option<&str> = match new_target {
-                Some(next) => Some(next),
-                None => record.target_agent.as_deref(),
+            // A `/goal` request that would move to the coordinator settles
+            // uncertain instead: an older bridge keys verbatim goal typing
+            // only on the message text, which a saved record cannot safely
+            // rewrite, so no bridge may type it there as a command. The
+            // report below tells the owner at once; nothing is dropped.
+            let settled = match settled {
+                Settled::Moved
+                    if new_target.is_none()
+                        && record.raw_text.is_none()
+                        && crate::goal_command::argument(&record.message.text).is_some() =>
+                {
+                    Settled::Uncertain(
+                        format!(
+                            "a `/goal` request bound for {old_name} was not moved to the coordinator, where any bridge would type it as a command; it is reported in its thread instead"
+                        ),
+                        None,
+                    )
+                }
+                other => other,
             };
-            let keep_token: Option<&str> = match new_target {
-                Some(_) => new_token,
-                None => record.target_token.as_deref(),
+            // Typed and uncertain requests point at the queue that must
+            // settle them: the followed agent, else the lineage queue that
+            // answered, else the old name.
+            let (keep_target, keep_token): (Option<&str>, Option<&str>) = match &settled {
+                Settled::Uncertain(_, Some(queue)) => (
+                    Some(queue.as_str()),
+                    snapshot
+                        .agents
+                        .iter()
+                        .find(|agent| &agent.name == queue)
+                        .map(|agent| agent.token.as_str()),
+                ),
+                _ => match new_target {
+                    Some(next) => (Some(next), new_token),
+                    None => (
+                        record.target_agent.as_deref(),
+                        record.target_token.as_deref(),
+                    ),
+                },
             };
             let changed = match &settled {
                 Settled::Moved => {
@@ -17238,9 +17310,6 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                             format!("moved from {old_name} to the coordinator: its binding ended")
                         }
                     };
-                    // A raw or `/goal` request moved to the coordinator is
-                    // wrapped as an ordinary request, never typed verbatim
-                    // as a command in the coordinator's composer (#2744).
                     let wrap_note = if new_target.is_none()
                         && (record.raw_text.is_some()
                             || crate::goal_command::argument(&record.message.text).is_some())
@@ -17269,23 +17338,70 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                         None,
                     )?
                 }
-                Settled::Uncertain(detail) => self.retarget_waiting_request(
-                    &record,
-                    keep_target,
-                    keep_token,
-                    RequestPhase::DeliveryUncertain,
-                    Some(detail),
-                    None,
-                )?,
+                Settled::Uncertain(detail, answered) => {
+                    let wrap_note = if new_target.is_none()
+                        && (record.raw_text.is_some()
+                            || crate::goal_command::argument(&record.message.text).is_some())
+                    {
+                        Some(format!("was for {old_name}; binding ended/replaced"))
+                    } else {
+                        None
+                    };
+                    let changed = self.retarget_waiting_request(
+                        &record,
+                        keep_target,
+                        keep_token,
+                        RequestPhase::DeliveryUncertain,
+                        Some(detail),
+                        wrap_note.as_deref(),
+                    )?;
+                    // With no queue left to settle it, the owner is told
+                    // at once in the thread, not after an age bound.
+                    if changed && new_target.is_none() && answered.is_none() {
+                        self.report_uncertain_at_once(&record.key, old_name, detail)?;
+                    }
+                    changed
+                }
             };
             if changed {
                 match settled {
                     Settled::Moved => outcome.moved.push(key),
                     Settled::Typed => outcome.delivered_to_previous.push(key),
-                    Settled::Uncertain(_) => outcome.uncertain.push(key),
+                    Settled::Uncertain(..) => outcome.uncertain.push(key),
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Report a delivery-uncertain request in its thread at once (#2744):
+    /// its agent and lineage are gone, so no later queue read can settle
+    /// it and the usual age-bound report would never be reached. The
+    /// report is stored as the request's reply, as the aged report is.
+    fn report_uncertain_at_once(&self, key: &str, agent_name: &str, detail: &str) -> Result<()> {
+        let record = self.read_request(key)?;
+        if record.uncertain_reported_at_millis.is_some() {
+            return Ok(());
+        }
+        let body = format!(
+            "{UNCERTAIN_REPORT_PREFIX} {agent_name}: {detail}. It may not have been seen by \
+             the agent, and the bridge will not type it again. Please send the request again \
+             if it still needs an answer."
+        );
+        let identifier = format!(
+            "{}_{}",
+            record.reply_nonce,
+            record.next_reply_ordinal.max(1)
+        );
+        if let Err(error) = self.submit_reply(key, &identifier, &body) {
+            crate::chat_service::service_log(format_args!(
+                "agentctl: request {key} is delivery-uncertain with no queue to settle it, \
+                 but its report to the channel was not stored: {error}"
+            ));
+            return Ok(());
+        }
+        let _ = self.close_replies(key);
+        self.note_uncertain_reported(key, detail)?;
         Ok(())
     }
 
@@ -19039,17 +19155,42 @@ const REQUEST_STAGES: [&str; 6] = [
 /// pass instead of typing into the wrong agent. Without a registry to
 /// read (a state opened without one) nothing can be verified here and
 /// delivery proceeds as it did, guarded by the reconcile passes.
+/// Whether a bound request's target is proved gone by a complete
+/// registry read (#2744), for resolving its uncertain delivery.
+fn bound_target_gone(state: &BridgeState, record: &RequestRecord) -> bool {
+    let Some(target) = record.target_agent.as_ref() else {
+        return false;
+    };
+    let Some(registry) = state.latency_registry.as_deref() else {
+        return false;
+    };
+    let Ok(snapshot) = bang::snapshot_checked(registry) else {
+        return false;
+    };
+    let probe = bang::ThreadBinding {
+        channel_id: record.message.channel_id.clone(),
+        thread_id: record.message.thread_id.clone(),
+        agent_name: target.clone(),
+        agent_token: record.target_token.clone().unwrap_or_default(),
+        root_message_id: record.message.message_id.clone(),
+        opened_at_millis: 0,
+        state: "active".to_owned(),
+        ended_reason: None,
+        parent_notice_id: String::new(),
+        parent_notified: true,
+    };
+    bang::resolve_binding(&probe, &snapshot.agents) == bang::BindingResolution::Dead
+}
+
 fn bound_delivery_hold(state: &BridgeState, record: &RequestRecord) -> Option<String> {
     let target = record.target_agent.as_ref()?;
     let registry = state.latency_registry.as_deref()?;
-    let snapshot = match bang::snapshot_checked(registry) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            return Some(format!(
-                "bound agent {target} could not be verified ({error}); waiting for its binding to be reconciled"
-            ));
-        }
-    };
+    // Verify from the bound agent's own record and the records carrying
+    // its token, tolerantly: an unrelated unreadable record must not hold
+    // every bound delivery. The tolerant read can only ever hold a
+    // delivery here, never end a binding (that decision uses the checked
+    // read in the reconcile pass).
+    let snapshot = bang::snapshot(registry);
     let probe = bang::ThreadBinding {
         channel_id: record.message.channel_id.clone(),
         thread_id: record.message.thread_id.clone(),
@@ -19097,6 +19238,9 @@ pub(crate) fn deliver_request_with(
         RequestPhase::Delivered | RequestPhase::DeliveryUncertain
     ) {
         if let Some(detail) = bound_delivery_hold(state, &record) {
+            state
+                .binding_scan_forced
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             if record.phase == RequestPhase::Submitting {
                 state.set_delivery_phase(key, RequestPhase::Pending, Some(&detail))?;
             }
@@ -19382,9 +19526,26 @@ fn resolve_uncertain_delivery(
             state.note_uncertain_reported(key, &detail)?;
             Ok(CoordinatorDeliveryResult::Uncertain(detail))
         }
-        Err(error) => Ok(CoordinatorDeliveryResult::Uncertain(format!(
-            "{original}; the coordinator queue could not be read to resolve it: {error}"
-        ))),
+        Err(error) => {
+            // A bound target proved gone by a complete registry read has
+            // no queue that will ever answer: report it, as an aged
+            // uncertain delivery with a readable queue is reported.
+            if bound_target_gone(state, record) {
+                let detail = format!(
+                    "{original}; its bound agent {agent_name} is gone, so the bridge reported                      the request in the channel and does not type it again"
+                );
+                if record.raw_text.is_some() {
+                    state.set_delivery_phase(key, RequestPhase::Delivered, None)?;
+                    finish_raw_delivery(state, record);
+                    return Ok(CoordinatorDeliveryResult::Delivered);
+                }
+                state.report_uncertain_at_once(key, agent_name, &detail)?;
+                return Ok(CoordinatorDeliveryResult::Uncertain(detail));
+            }
+            Ok(CoordinatorDeliveryResult::Uncertain(format!(
+                "{original}; the coordinator queue could not be read to resolve it: {error}"
+            )))
+        }
     }
 }
 
@@ -19490,6 +19651,12 @@ fn offer_approval_answer(
     agent_name: &str,
     record: &RequestRecord,
 ) {
+    // A moved request was written for another agent: approval IDs are
+    // per-agent, so its `approve aN` must never answer this target's
+    // approval prompt (#2744).
+    if record.moved_note.is_some() {
+        return;
+    }
     let message = &record.message;
     if crate::headless::approval::parse_reply(&message.text).is_none_or(|reply| reply.id.is_none())
     {
@@ -27426,6 +27593,9 @@ pub(crate) mod tests {
             assert!(outcome.moved.is_empty(), "{label}");
             let record = state.read_request(&key).unwrap();
             assert_eq!(record.phase, RequestPhase::DeliveryUncertain, "{label}");
+            // It points at the queue that answered, so later resolution
+            // re-reads that queue, never the gone name.
+            assert_eq!(record.target_agent.as_deref(), Some("successor"), "{label}");
             // No target ever submits it: neither the coordinator nor the
             // successor may type a prompt that may already have been typed.
             let result =
@@ -27498,10 +27668,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn moved_goal_request_is_wrapped_for_the_coordinator_never_typed_verbatim() {
-        // #2744 SHOULD 6: a `/goal` request bound for a dead agent must
-        // reach the coordinator as an ordinary wrapped request with the
-        // moved note, not as a verbatim `/goal` command in its composer.
+    fn moved_goal_request_is_settled_uncertain_and_reported_never_typed() {
+        // #2744: a `/goal` request bound for a dead agent is not moved to
+        // the coordinator, where any bridge build would type it verbatim
+        // as a command (older builds key that only on the message text).
+        // It settles uncertain and is reported in its thread at once.
         let registry = bang_registry("bindfollow-wrap-goal-registry");
         let root = temporary("bindfollow-wrap-goal");
         let state = BridgeState::initialize(&root, config())
@@ -27524,34 +27695,31 @@ pub(crate) mod tests {
         let outcome = state
             .reconcile_thread_bindings(&successor_snapshot(), &delivery, true)
             .unwrap();
-        assert_eq!(outcome.moved, vec![key.clone()]);
+        assert_eq!(outcome.uncertain, vec![key.clone()]);
+        assert!(outcome.moved.is_empty());
         let record = state.read_request(&key).unwrap();
         assert_eq!(
             record.moved_note.as_deref(),
             Some("was for worker; binding ended/replaced")
         );
-        assert_eq!(record.target_agent, None);
-        assert_eq!(
-            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap(),
-            CoordinatorDeliveryResult::Delivered
-        );
-        assert_eq!(
-            *delivery.submitted_agents.lock().unwrap(),
-            ["coordinator".to_owned()]
-        );
-        let prompts = delivery.submitted_prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 1);
-        assert_ne!(prompts[0].trim(), "/goal ship the fix");
+        assert_eq!(record.phase, RequestPhase::DeliveryUncertain);
+        // Reported in its thread at once, and never submitted anywhere.
+        let reply = state.read_reply(&key, 1).unwrap();
         assert!(
-            prompts[0].contains("was for worker; binding ended/replaced"),
-            "{prompts:?}"
+            reply
+                .body
+                .contains("could not confirm that this request reached"),
+            "{reply:?}"
         );
-        assert!(prompts[0].contains("/goal ship the fix"), "{prompts:?}");
-        drop(prompts);
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(matches!(result, CoordinatorDeliveryResult::Uncertain(_)));
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
 
+    #[test]
     #[test]
     fn moved_raw_request_is_wrapped_for_the_coordinator_never_typed_verbatim() {
         // Same wrapping for a raw request: its bare text must not be
@@ -27738,9 +27906,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn waiting_request_left_by_an_ended_binding_is_recovered_to_the_coordinator() {
+    fn waiting_request_left_by_an_ended_binding_is_uncertain_and_reported() {
         // A request a faulty build left targeted at a gone agent, its
-        // binding already ended: one pass moves it with a thread notice.
+        // binding already ended: no lineage queue can settle it, so one
+        // pass makes it uncertain and reports it in its thread at once.
         let registry = bang_registry("bindfollow-orphan-registry");
         let root = temporary("bindfollow-orphan");
         let state = BridgeState::initialize(&root, config())
@@ -27769,24 +27938,66 @@ pub(crate) mod tests {
             .unwrap();
         let snapshot =
             reconcile_snapshot(vec![reconcile_agent("coordinator", "t-c", "running", &[])]);
-        let delivery = FakeDelivery::default();
+        // The production shape: the gone name's queue lookup errors.
+        let delivery = {
+            let mut delivery = LineageDelivery {
+                withdraw_works: true,
+                ..LineageDelivery::default()
+            };
+            delivery.known.insert("coordinator".to_owned());
+            delivery
+        };
         let outcome = state
             .reconcile_thread_bindings(&snapshot, &delivery, true)
             .unwrap();
-        assert_eq!(outcome.moved, vec![key.clone()]);
+        assert_eq!(outcome.uncertain, vec![key.clone()]);
+        assert!(outcome.moved.is_empty());
         let record = state.read_request(&key).unwrap();
-        assert_eq!(record.target_agent, None);
-        assert_eq!(record.phase, RequestPhase::Pending, "{record:?}");
-        let mut transport = FakeReplyTransport::default();
-        state.send_pending_bang_posts(&mut transport).unwrap();
-        assert!(transport.submissions.iter().any(|post| {
-            post.2
-                == "Binding to worker ended: the agent is gone. This message now goes to the coordinator."
-        }), "{:?}", transport.submissions);
+        assert_eq!(record.phase, RequestPhase::DeliveryUncertain, "{record:?}");
+        let reply = state.read_reply(&key, 1).unwrap();
+        assert!(
+            reply
+                .body
+                .contains("could not confirm that this request reached"),
+            "{reply:?}"
+        );
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
 
+    #[test]
+    fn young_lineage_record_with_an_empty_queue_proves_nothing() {
+        // The revive window: the lineage record was created after this
+        // delivery started and its queue is still empty because the carry
+        // has not run. Moving on that empty answer could type it twice.
+        let (state, key, root, registry) = bound_started_fixture("bindfollow-branch-young");
+        let mut successor = reconcile_agent("successor", "t-new", "running", &["t-w"]);
+        successor.created_at = Some(4_102_444_800.0);
+        let snapshot = reconcile_snapshot(vec![
+            reconcile_agent("coordinator", "t-c", "running", &[]),
+            successor,
+        ]);
+        let delivery = {
+            let mut delivery = LineageDelivery {
+                withdraw_works: true,
+                ..LineageDelivery::default()
+            };
+            delivery.known.insert("coordinator".to_owned());
+            delivery.known.insert("successor".to_owned());
+            delivery
+        };
+        let outcome = state
+            .reconcile_thread_bindings(&snapshot, &delivery, true)
+            .unwrap();
+        assert_eq!(outcome.uncertain, vec![key.clone()]);
+        assert!(outcome.moved.is_empty());
+        assert!(delivery.submitted_agents.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
     #[test]
     fn bang_end_in_an_unbound_thread_answers_without_binding() {
         let root = temporary("bang-end-unbound");
