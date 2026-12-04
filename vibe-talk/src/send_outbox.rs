@@ -44,6 +44,21 @@ pub enum OutboxState {
     Partial,
     /// Settled without posting: a permanent refusal, answered to the page as it stands.
     Failed,
+    /// The post may have landed and no read could confirm it: the reader's to decide,
+    /// never the drainer's to post again (`#2644` MUST 1).
+    Unconfirmed,
+}
+
+/// What cancelling one held post came to (`#2644` MUST 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelAnswer {
+    /// Still queued, now dropped: it will never be posted.
+    Cancelled,
+    /// Already on its way: its settle, read back, is what decides.
+    InFlight,
+    /// Not held: settled already, or never handed over.
+    NotHeld,
 }
 
 /// One post handed over in a batch, as filed. The fingerprint fields are the ones a post

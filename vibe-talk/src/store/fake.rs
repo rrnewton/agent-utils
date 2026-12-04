@@ -675,6 +675,20 @@ impl StateStore for FakeStore {
         Ok(())
     }
 
+    async fn keep_outbox_posts(
+        &self,
+        posts: &[(String, String, i64)],
+    ) -> Result<(), StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        for (key, record, at_ms) in posts {
+            state
+                .outbox_posts
+                .insert(key.clone(), (record.clone(), *at_ms));
+        }
+        Ok(())
+    }
+
     async fn kept_outbox_posts(&self) -> Result<Vec<(String, i64)>, StoreError> {
         let mut state = self.lock();
         armed(&mut state)?;

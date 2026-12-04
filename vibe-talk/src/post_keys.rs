@@ -594,6 +594,14 @@ impl PostKeys {
         }
     }
 
+    /// Whether a post under `key` is being posted now, in this process.
+    #[must_use]
+    pub fn any_in_flight(&self, key: &str) -> bool {
+        self.lock()
+            .get(key)
+            .is_some_and(|slot| matches!(slot.state, State::InFlight { .. }))
+    }
+
     /// Take back what the store kept (`#471 replication-c5-post-keys`): each post settled within
     /// [`KEEP`] before `now_ms`, oldest first, so a key filed twice keeps its later answer. A key
     /// already remembered or in flight here is left as it is: what this process knows is newer.

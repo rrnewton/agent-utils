@@ -2130,6 +2130,28 @@ impl StateStore for SqliteStore {
         .await
     }
 
+    async fn keep_outbox_posts(
+        &self,
+        posts: &[(String, String, i64)],
+    ) -> Result<(), StoreError> {
+        let posts: Vec<(String, String, i64)> = posts.to_vec();
+        self.with_connection(move |connection| {
+            let transaction = connection.transaction().map_err(backend)?;
+            for (key, record, at_ms) in &posts {
+                transaction
+                    .execute(
+                        "INSERT INTO send_outbox (key, record, at_ms) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(key) DO UPDATE SET record = excluded.record,
+                            at_ms = excluded.at_ms",
+                        rusqlite::params![key, record, at_ms],
+                    )
+                    .map_err(backend)?;
+            }
+            transaction.commit().map_err(backend)
+        })
+        .await
+    }
+
     async fn kept_outbox_posts(&self) -> Result<Vec<(String, i64)>, StoreError> {
         self.with_connection(move |connection| {
             let mut statement = connection

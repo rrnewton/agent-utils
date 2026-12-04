@@ -393,6 +393,12 @@ fn inventory() -> Vec<Route> {
         route("GET", "/api/v1/reply/outbox/count", Read, Nothing),
         route(
             "POST",
+            "/api/v1/reply/outbox/cancel",
+            Write,
+            Json(r#"{"keys":["k"]}"#),
+        ),
+        route(
+            "POST",
             "/api/v1/channels/{channel_id}/ask",
             Write,
             Json(r#"{"question":"why?"}"#),

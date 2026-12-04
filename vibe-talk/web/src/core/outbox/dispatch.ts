@@ -22,6 +22,12 @@ const OUTGOING_TIMEOUT_MS = 60000;
 const OUTGOING_OUTCOME_MS = 120000;
 const OUTGOING_OUTCOME_WAIT_S = 20;
 const OUTGOING_PROGRESS_MS = 2000;
+// `#2644` MUST 3. How many outcome asks a handed row makes while every answer is
+// that the server does not know the post (a purge, a rollback, a store that forgot
+// it) before the row ends as unconfirmed for the reader: asks, not wall clock, so a
+// slow server is asked as often as a fast one. Fifteen asks at the progress cadence
+// is half a minute of asking, far past any drain of a post already filed.
+const HANDED_UNKNOWN_ASKS = 15;
 
 /** What a composer or reply box asks the outbox to send: the legacy request shape, unchanged. */
 export interface OutgoingRequest {
@@ -174,6 +180,13 @@ export interface OutboxDispatchDependencies {
    * one attempt at a time, as before.
    */
   batch?(posts: OutgoingBatchPost[]): Promise<{ accepted: string[] } | null>;
+  /**
+   * Take back posts the server still holds (`#2644` MUST 4): a Dismissed or Edited
+   * send's keys. Fire-and-forget from the page: the server drops what is still
+   * queued, and names what was already on its way. Absent where the page has no
+   * transport for it (unit fixtures), when a dropped row is simply the page's own.
+   */
+  cancelBatch?(keys: string[]): Promise<unknown>;
   token(): string;
   identity(): unknown;
   online(): boolean;
@@ -230,7 +243,8 @@ export interface OutboxDispatch {
   noteSendSettled(id: string, settled: SendSettled): void;
   cancelRetry(id: string): void;
   hold(entry: DispatchEntry, hold: { at: number; offline: boolean; unsent: boolean }): void;
-  drop(id: string): void;
+  /** Take an entry out; false when it stays, converted to an outcome ask. */
+  drop(id: string): boolean;
   resumeRetries(): void;
   stop(): void;
   pump(): void;
@@ -652,6 +666,20 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    * `noteSendSettled` the event drives.
    */
   function watchHanded(entry: DispatchEntry, job: DispatchJob): void {
+    let unknownAsks = 0;
+    const unknown = () => {
+      unknownAsks += 1;
+      if (unknownAsks < HANDED_UNKNOWN_ASKS) {
+        if (!job.stopped && !job.attemptOver) deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
+        return;
+      }
+      // The server does not know this post — purged, rolled back, or never filed:
+      // it ends as unconfirmed for the reader, never as Sending for ever.
+      noteSendSettled(entry.id, {
+        state: "unconfirmed", posted: 0, parts: [],
+        detail: "The server no longer holds this post, so whether it was posted cannot be confirmed.",
+      });
+    };
     const tick = () => {
       if (job.stopped || job.attemptOver || outbox.get(entry.id) !== entry || entry.phase !== "handed") return;
       outgoingOutcome(entry, handedBody(entry), 0, null).then((answer) => {
@@ -676,9 +704,13 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           noteSendSettled(entry.id, { state: "posted", posted: 1, parts: [] });
           return;
         }
+        if (!answer) {
+          unknown();
+          return;
+        }
         deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
       }, () => {
-        if (!job.stopped && !job.attemptOver) deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
+        unknown();
       });
     };
     deps.clock.setTimeout(tick, OUTGOING_PROGRESS_MS);
@@ -732,7 +764,17 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     entry.phase = "";
     entry.progress = null;
     entry.confirming = false;
-    if (settled.state === "partial") {
+    if (settled.state === "unconfirmed") {
+      // It may have landed and no read could confirm it (`#2644` MUST 1): the
+      // reader's to decide, with Retry or Dismiss — never an automatic re-post.
+      entry.state = "unconfirmed";
+      entry.mayHavePosted = true;
+      entry.outcomeUnknown = true;
+      entry.tickFailed = true;
+      entry.detail = deps.redact(settled.detail
+        ? deps.readableCause(settled.detail, deps.serviceOf(entry.channel))
+        : "Its delivery could not be confirmed. Check the channel, then Retry or Dismiss.");
+    } else if (settled.state === "partial") {
       entry.postedCount += Math.max(0, settled.posted || 0);
       entry.remaining = typeof settled.unsent === "string" ? settled.unsent : "";
       entry.state = "unconfirmed";
@@ -1502,7 +1544,26 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    * Take an entry out of the outbox, durably, in every column — and let the next message to its
    * destination go, which was waiting behind it (`#277 send-order`).
    */
-  function dropOutgoing(id: string): void {
+  function dropOutgoing(id: string): boolean {
+    const entry = outbox.get(id);
+    // Already on its way from this page (`#2644` MUST 4 (g)): the row does not
+    // disappear while its text may still post. It reads as checking, and the
+    // outcome ask — or the settle event — shows what became of it.
+    if (entry && entry.state === "sending" && entry.phase === "posting" && outgoingJobs.has(id)) {
+      entry.state = "unconfirmed";
+      entry.mayHavePosted = true;
+      entry.detail = "Already sending — checking what became of it.";
+      persistOutgoingMessages();
+      renderOutgoingEverywhere();
+      return false;
+    }
+    // Held by the server: tell it before the row goes, so the dismissed or edited
+    // words are never posted by a later batch or a restart.
+    if (entry && (entry.phase === "handed" || entry.phase === "handing" || entry.handedHere)) {
+      if (deps.cancelBatch) {
+        deps.cancelBatch([id]).then(() => {}, () => {});
+      }
+    }
     cancelOutgoingRetry(id);
     outbox.remove(id);
     outgoingObservations.delete(id);
@@ -1510,6 +1571,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     persistOutgoingMessages();
     pumpOutgoing();
     renderOutgoingEverywhere();
+    return true;
   }
 
   return {

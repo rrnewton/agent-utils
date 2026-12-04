@@ -392,6 +392,7 @@ fn routes(state: AppState) -> Router {
         .route("/api/v1/channels/{channel_id}/resolve", post(api::resolve))
         .route("/api/v1/channels/{channel_id}/reply", post(api::reply))
         .route("/api/v1/reply/batch", post(api::reply_batch))
+        .route("/api/v1/reply/outbox/cancel", post(api::reply_outbox_cancel))
         .route("/api/v1/reply/outbox/count", get(api::reply_outbox_count))
         .route(
             "/api/v1/channels/{channel_id}/reply/outcome",

@@ -1683,6 +1683,9 @@ fn classification() -> Vec<Entry> {
         // handed-over posts the server still owns, which a rollback checks first. It
         // begins no upstream call at all: this server's store answers it.
         e("GET", "/api/v1/reply/outbox/count", Class::Zero),
+        // The cancel takes back words not yet posted in the owner's name, so the
+        // WRITE credential, as the batch; it awaits no upstream — a store drop.
+        e("POST", "/api/v1/reply/outbox/cancel", Class::Local),
         e(
             "POST",
             "/api/v1/channels/{channel_id}/ask",

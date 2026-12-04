@@ -6478,7 +6478,10 @@ pub async fn accept_outbox(
     state: &AppState,
     mut posts: Vec<crate::send_outbox::OutboxPost>,
 ) -> Result<Vec<String>, OpError> {
-    let filed = filed_outbox(state).await;
+    // Filed whole or refused whole: a store that cannot read or file the batch
+    // answers an error, and the page keeps its words. Never `accepted` for a post
+    // that was not filed (`#2644` MUST 3).
+    let filed = filed_outbox_try(state).await?;
     let mut settled_keys: Vec<String> = Vec::new();
     for post in &posts {
         let info = allowed(state, &post.channel).await?;
@@ -6489,8 +6492,10 @@ pub async fn accept_outbox(
         if let Some(thread) = &post.thread {
             validate_thread_id(thread)?;
         }
-        // A key already settled is the send log's to answer; filing it again could only
-        // post it twice, which rule (e) of the rollback rules forbids.
+        // A key already held for the reader (failed, partial or unconfirmed) stays
+        // exactly as it stands: the server holds it, the reader deals with it, and
+        // handing it over again changes nothing. (What a settled post's repeat is
+        // answered by is the send log, through the claim in the post path itself.)
         if filed
             .iter()
             .any(|held| held.key == post.key && !held.owned())
@@ -6518,13 +6523,79 @@ pub async fn accept_outbox(
             *slot += 1;
         }
         post.state = crate::send_outbox::OutboxState::Queued;
-        file_outbox_post(state, post).await;
         keys.push(post.key.clone());
     }
+    let mut records: Vec<(String, String, i64)> = Vec::with_capacity(posts.len());
+    for post in &posts {
+        let record = serde_json::to_string(post)
+            .map_err(|error| OpError::Store(crate::store::StoreError::Backend(error.to_string())))?;
+        records.push((post.key.clone(), record, crate::store::now_ms()));
+    }
+    state.store.keep_outbox_posts(&records).await?;
     // Already settled before this batch: taken, and answered by the send log.
     keys.extend(settled_keys);
     wake_outbox_drain(state.clone());
     Ok(keys)
+}
+
+/// The filed outbox, with its read error as an error: a caller about to file or
+/// cancel must not guess at an empty outbox (`#2644` MUST 3).
+async fn filed_outbox_try(
+    state: &AppState,
+) -> Result<Vec<crate::send_outbox::OutboxPost>, OpError> {
+    let kept = state.store.kept_outbox_posts().await?;
+    let mut posts = Vec::with_capacity(kept.len());
+    for (record, _) in kept {
+        match serde_json::from_str(&record) {
+            Ok(post) => posts.push(post),
+            Err(error) => {
+                tracing::warn!(%error, "a durable outbox record did not read; skipped");
+            }
+        }
+    }
+    Ok(posts)
+}
+
+/// Cancel posts the server still holds, by key (`#2644` MUST 4): each still-queued
+/// record is dropped under the drainer's own lock, so a cancel and a drain never
+/// interleave on the same key. Answers, per key in request order, whether it was
+/// cancelled, was already in flight (its settle is the reconcile's to read), or was
+/// not held at all.
+///
+/// # Errors
+///
+/// As the store's, on a read or write failure: nothing is answered cancelled that
+/// was not dropped.
+pub async fn cancel_outbox(
+    state: &AppState,
+    keys: &[String],
+) -> Result<Vec<crate::send_outbox::CancelAnswer>, OpError> {
+    let _drain = OUTBOX_DRAIN.lock().await;
+    let filed = filed_outbox_try(state).await?;
+    let mut answers = Vec::with_capacity(keys.len());
+    for key in keys {
+        let held = filed.iter().find(|post| &post.key == key);
+        match held {
+            Some(post) if post.owned() => {
+                state.store.drop_outbox_post(key).await?;
+                answers.push(crate::send_outbox::CancelAnswer::Cancelled);
+            }
+            Some(_) => answers.push(crate::send_outbox::CancelAnswer::InFlight),
+            None => {
+                // No record: in flight under its claim, settled, or never held. The
+                // send log's word decides: a post in flight is the reconcile's.
+                let in_flight = state
+                    .post_keys
+                    .any_in_flight(key);
+                answers.push(if in_flight {
+                    crate::send_outbox::CancelAnswer::InFlight
+                } else {
+                    crate::send_outbox::CancelAnswer::NotHeld
+                });
+            }
+        }
+    }
+    Ok(answers)
 }
 
 /// Every post the durable outbox holds, read back from its filed records. A record that
@@ -6547,25 +6618,6 @@ async fn filed_outbox(state: &AppState) -> Vec<crate::send_outbox::OutboxPost> {
         }
     }
     posts
-}
-
-/// File `post` as it stands. A write failure is logged, not hidden: the post stays the
-/// page's, which still holds it pending, and a later batch files it again.
-async fn file_outbox_post(state: &AppState, post: &crate::send_outbox::OutboxPost) {
-    match serde_json::to_string(post) {
-        Ok(record) => {
-            if let Err(error) = state
-                .store
-                .keep_outbox_post(&post.key, &record, crate::store::now_ms())
-                .await
-            {
-                tracing::warn!(key = %post.key, %error, "a queued post was not filed in the durable outbox");
-            }
-        }
-        Err(error) => {
-            tracing::warn!(key = %post.key, %error, "a queued post did not file");
-        }
-    }
 }
 
 /// Start the drainer if it is not running: at startup, and whenever a batch lands.
@@ -6600,14 +6652,21 @@ pub async fn drain_outbox(state: &AppState) {
             (String, Option<String>),
             Vec<crate::send_outbox::OutboxPost>,
         > = std::collections::HashMap::new();
-        for post in filed
-            .into_iter()
-            .filter(crate::send_outbox::OutboxPost::owned)
-        {
+        for post in filed {
             destinations
                 .entry(post.destination())
                 .or_default()
                 .push(post);
+        }
+        // Strict order (`#2644` MUST 2): a destination whose head is held for the
+        // reader — failed, partial or unconfirmed — is skipped whole: nothing
+        // behind it drains until the reader deals with it (a cancel drops it).
+        destinations.retain(|_, queue| {
+            queue.sort_by_key(|post| post.seq);
+            queue.first().is_some_and(crate::send_outbox::OutboxPost::owned)
+        });
+        for queue in destinations.values_mut() {
+            queue.retain(crate::send_outbox::OutboxPost::owned);
         }
         if destinations.is_empty() {
             return;
@@ -6678,6 +6737,7 @@ async fn drain_one(
     last_try: bool,
 ) -> DrainStep {
     let channel = crate::model::ChannelId(post.channel.clone());
+    let began_ms = crate::store::now_ms();
     let (result, _) = post_settled(
         &state,
         Post {
@@ -6692,11 +6752,90 @@ async fn drain_one(
         None,
     )
     .await;
-    let (settled_state, posted, parts, unsent, detail, retryable) = match &result {
+    // Whether a repeat of this post's key is recognised by the provider itself: the
+    // key is carried on every keyed post (`post_parts` sends it), and the carrier
+    // says whether the provider turns a repeat into the first post. Only with that
+    // proof may a moment's failure be retried blind; without it (the Slack bridge:
+    // assumed none) a failure that may have delivered is reconciled, never re-posted
+    // (`#2644` MUST 1, liaison principle 1).
+    let carrier = state.chat.op_key_carrier(&channel);
+    let dedupe_proof = carrier.carried && carrier.dedupes != crate::chat::OpKeyDedupe::Never;
+    let uncertain_failure = match &result {
+        Err(OpError::PartiallyPosted {
+            posted: 0,
+            uncertain: true,
+            ..
+        }) => true,
+        Err(OpError::Chat(cause)) => cause.may_have_delivered(),
+        _ => false,
+    };
+    if uncertain_failure && !dedupe_proof {
+        // Read the destination back, by the post's key where reads carry it, else by
+        // its words under the one-candidate rule (`match_uncertain_part`): found, the
+        // post landed; not found or not provably one, it is the reader's to decide.
+        let found = match allowed(&state, &post.channel).await {
+            Ok(info) => {
+                let parent = post.reply_to.as_ref().map(|id| crate::model::MessageId(id.clone()));
+                find_uncertain_part(
+                    &state,
+                    &info,
+                    post.thread.as_deref(),
+                    parent.as_ref(),
+                    &post.text,
+                    Some(&post.key),
+                    began_ms,
+                )
+                .await
+            }
+            Err(_) => None,
+        };
+        return match found {
+            Some(message) => {
+                // File what it landed as with the send log, so an outcome ask for the
+                // key answers with this post, and drop the held record.
+                if let Ok(info) = allowed(&state, &post.channel).await {
+                    let mut fingerprint = crate::post_keys::Fingerprint::new(
+                        &post.key,
+                        info.id.as_str(),
+                        post.thread.as_deref(),
+                        post.reply_to.as_deref(),
+                        &post.text,
+                    );
+                    if post.top_level {
+                        fingerprint = fingerprint.top_level();
+                    }
+                    if post.raw {
+                        fingerprint = fingerprint.raw();
+                    }
+                    let kept = crate::post_keys::Kept {
+                        fingerprint,
+                        outcome: crate::post_keys::Outcome::Posted {
+                            channel: info,
+                            first: message.clone(),
+                            parts: vec![message.clone()],
+                        },
+                        at_ms: crate::store::now_ms(),
+                    };
+                    keep_post_key(&state, &kept).await;
+                }
+                settle_drain(&state, &post, "posted", 1, vec![message], None, None, false, true).await;
+                DrainStep::Settled
+            }
+            None => {
+                // No failure record is filed for the key: an outcome ask answers
+                // that the server does not know the post, which is the truth — it
+                // is held for the reader here, and only the settle event (or a
+                // cancel) moves it.
+                let detail = result.err().map(|error| error.to_string()).unwrap_or_default();
+                settle_drain(&state, &post, "unconfirmed", 0, Vec::new(), None, Some(detail), false, false).await;
+                DrainStep::Held
+            }
+        };
+    }
+    let (settled_state, posted_count, parts, unsent, detail, retryable) = match &result {
         Ok((_, _, parts)) => ("posted", parts.len(), parts.clone(), None, None, false),
-        // Nothing landed and the failure was a moment: not a partial at all — the
-        // destination is held, as a plain moment's failure holds it, or the post
-        // behind this one would drain past it and land first.
+        // Nothing landed and the failure was a moment, certainly not posted (or the
+        // provider dedupes the key): held for this run's tries, then told as failed.
         Err(OpError::PartiallyPosted {
             posted: 0,
             retryable: true,
@@ -6715,6 +6854,20 @@ async fn drain_one(
                 true,
             )
         }
+        // Nothing landed and the provider certainly refused it: a failure, never a
+        // partial — the page must not read it as may-have-posted.
+        Err(OpError::PartiallyPosted {
+            posted: 0,
+            cause,
+            ..
+        }) => (
+            "failed",
+            0,
+            Vec::new(),
+            None,
+            Some(cause.clone()),
+            false,
+        ),
         Err(OpError::PartiallyPosted {
             posted,
             unsent,
@@ -6750,30 +6903,78 @@ async fn drain_one(
             false,
         ),
     };
-    // A retryable failure stays filed: the server still owns the post, and the page's
-    // retry hands it over again under the same key rather than posting it itself.
-    if !retryable {
+    let posted = settled_state == "posted";
+    settle_drain(
+        &state,
+        &post,
+        settled_state,
+        posted_count,
+        parts,
+        unsent,
+        detail,
+        retryable,
+        posted,
+    )
+    .await;
+    if posted {
+        DrainStep::Settled
+    } else {
+        DrainStep::Held
+    }
+}
+
+/// Settle one drained post (`#2644`): publish what became of it on the live stream,
+/// and file its record as it now stands — dropped when it posted (its outcome lives
+/// in the send log), still filed in a reader-held state when it did not, so the
+/// reader's Dismiss or Edit (a cancel) is what takes it away, and nothing behind it
+/// drains past it meanwhile.
+#[allow(clippy::too_many_arguments)]
+async fn settle_drain(
+    state: &AppState,
+    post: &crate::send_outbox::OutboxPost,
+    settled_state: &str,
+    posted: usize,
+    parts: Vec<Message>,
+    unsent: Option<String>,
+    detail: Option<String>,
+    retryable: bool,
+    drop_record: bool,
+) {
+    if drop_record {
         if let Err(error) = state.store.drop_outbox_post(&post.key).await {
             tracing::warn!(key = %post.key, %error, "a settled post stayed in the durable outbox");
         }
+    } else if !retryable {
+        // Reader-held: failed, partial or unconfirmed. A retryable failure keeps its
+        // Queued record instead — the page hands it over again on its own schedule.
+        let held_state = match settled_state {
+            "partial" => crate::send_outbox::OutboxState::Partial,
+            "unconfirmed" => crate::send_outbox::OutboxState::Unconfirmed,
+            _ => crate::send_outbox::OutboxState::Failed,
+        };
+        let mut held = post.clone();
+        held.state = held_state;
+        held.detail = detail.clone().unwrap_or_default();
+        if let Ok(record) = serde_json::to_string(&held) {
+            if let Err(error) = state
+                .store
+                .keep_outbox_post(&held.key, &record, crate::store::now_ms())
+                .await
+            {
+                tracing::warn!(key = %held.key, %error, "a held post was not filed back");
+            }
+        }
     }
-    state
-        .live
-        .publish_send_settled(crate::contract::LiveSendSettledEvent {
-            key: post.key.clone(),
-            channel_id: channel,
-            state: settled_state.to_owned(),
-            posted,
-            parts,
-            unsent,
-            detail,
-            retryable,
-        });
-    if retryable {
-        DrainStep::Held
-    } else {
-        DrainStep::Settled
-    }
+    state.live.publish_send_settled(crate::contract::LiveSendSettledEvent {
+        key: post.key.clone(),
+        channel_id: crate::model::ChannelId(post.channel.clone()),
+        state: settled_state.to_owned(),
+        posted,
+        parts,
+        unsent,
+        detail,
+        retryable,
+    });
 }
 
 /// [`reply`] for a send the post gate keeps in its send memory (`#270 voice-transcript-markers`):

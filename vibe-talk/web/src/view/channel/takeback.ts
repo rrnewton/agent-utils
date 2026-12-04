@@ -48,7 +48,8 @@ export interface SendTakeBackDependencies<Column = unknown> {
     has(id: string): boolean;
     putBackInOrder(entry: TakeBackEntry): void;
   };
-  drop(id: string): void;
+  /** Take a send out of the outbox; false when it stays, already sending. */
+  drop(id: string): boolean;
   editable(entry: TakeBackEntry): boolean;
   waitingItsTurn(entry: TakeBackEntry): boolean;
   retryOf(id: string): { at: number; offline: boolean; unsent: boolean; identity: unknown } | undefined;
@@ -227,22 +228,31 @@ export function createSendTakeBack<Column = unknown>(deps: SendTakeBackDependenc
   /** Dismiss: out of the outbox, into the recently dismissed, with Undo offered for a while. */
   function dismissOutgoingMessage(id: string): void {
     const entry = deps.outbox.get(id);
-    if (!entry || (entry.state === "sending" && !deps.waitingItsTurn(entry))) return;
+    // A sending row can be dismissed only while it waits its turn, or while the
+    // server holds it (`#2644` MUST 4: the drop cancels it there); one on its way
+    // from this page converts to checking, inside the drop.
+    if (!entry || (entry.state === "sending" && !deps.waitingItsTurn(entry) &&
+        entry.phase !== "handed" && entry.phase !== "handing" && entry.phase !== "posting")) return;
     // `#277 send-order`. One taken back while it waited its turn was not sent this time: kept as that,
     // never as a send that was on its way when the page closed — and, where an earlier try of it may
     // have landed, as unconfirmed rather than as never sent.
     const copy: TakeBackEntry = entry.state !== "sending" ? { ...entry, phase: "" }
-      : entry.mayHavePosted
+      : (entry.mayHavePosted || entry.phase === "handed" || entry.phase === "handing")
         ? { ...entry, state: "unconfirmed", phase: "",
           detail: "Dismissed while it waited its turn to go again, after a try whose delivery was not confirmed." }
         : { ...entry, state: "failed", phase: "", detail: "Dismissed while it waited its turn, so it was not sent." };
+    if (!deps.drop(id)) {
+      // Already sending (`#2644` MUST 4 (g)): the row stays and reads as checking;
+      // nothing is dismissed while its text may still post.
+      deps.setStatus("Already sending — checking what became of it.");
+      return;
+    }
     const kept = deps.dismissed.add(copy);
     // A send waiting to go again on its own, for Undo to set waiting again. Never saved, as the wait
     // itself is not: Put back after a reload, or from Settings later, leaves it to Retry.
     const waiting = deps.retryOf(id);
     const hold: DismissalHold | null = waiting ? { at: waiting.at, offline: waiting.offline, unsent: waiting.unsent,
       identity: waiting.identity, retriesUsed: entry.retriesUsed || 0 } : null;
-    deps.drop(id);
     deps.undo.offer({ id, hold, at: deps.nextUndoAt() });
     renderSendUndo();
     deps.dismissedView.render();

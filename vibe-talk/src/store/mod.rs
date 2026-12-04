@@ -2238,6 +2238,19 @@ pub trait StateStore: Send + Sync {
     async fn keep_outbox_post(&self, key: &str, record: &str, at_ms: i64)
         -> Result<(), StoreError>;
 
+    /// File every durable-outbox post of one batch, all or none: a batch the server
+    /// answers `accepted` for is filed whole, or the answer is an error and nothing is
+    /// filed. `#2644`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on
+    /// a write failure, with nothing from the batch filed.
+    async fn keep_outbox_posts(
+        &self,
+        posts: &[(String, String, i64)],
+    ) -> Result<(), StoreError>;
+
     /// Every durable-outbox post on file, as `(record, at_ms)`, oldest first. `#2644`.
     ///
     /// # Errors

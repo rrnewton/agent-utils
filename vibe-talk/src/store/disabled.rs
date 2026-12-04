@@ -113,6 +113,10 @@ impl StateStore for DisabledStore {
         refuse()
     }
 
+    async fn keep_outbox_posts(&self, _: &[(String, String, i64)]) -> Result<(), StoreError> {
+        refuse()
+    }
+
     async fn kept_outbox_posts(&self) -> Result<Vec<(String, i64)>, StoreError> {
         refuse()
     }

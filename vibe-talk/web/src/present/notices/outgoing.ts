@@ -44,7 +44,9 @@ export interface OutgoingRetryHold {
 
 export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: OutgoingStatusEntry | null, retry: OutgoingRetryHold | undefined, blockerRetry: OutgoingRetryHold | undefined, blockerRemoved: boolean, now: number, blockerEditable: boolean, canRetry: boolean, blockerSnippet: string, service = "The chat service"): string {
   if (entry.state === "sending") {
-    if (entry.phase === "queued") {
+    // Queued, or handed over and held behind an earlier send to the same place
+    // (`#2644` MUST 2): waiting, and it says on what — never a bare Sending.
+    if (entry.phase === "queued" || ((entry.phase === "handed" || entry.phase === "handing") && blocker)) {
       const ahead = blocker;
       return ahead ? `Waiting to send… ${waitingBehindWords(ahead, blockerRetry, blockerRemoved, now, blockerEditable, blockerSnippet)}` : "Waiting to send…";
     }

@@ -8461,6 +8461,10 @@ const outboxDispatch = createOutboxDispatch({
       throw error;
     }
   },
+  // `#2644` MUST 4: take back what the server still holds, on Dismiss or Edit.
+  cancelBatch: async (keys) => {
+    await api("/api/v1/reply/outbox/cancel", { method: "POST", body: { keys } });
+  },
   visible: () => typeof document === "undefined" || document.visibilityState !== "hidden",
   channelWritable: (channel) => knownChannel(channel)?.writable !== false,
   originView: () => selection().view, persist: () => persistOutgoingMessages(),

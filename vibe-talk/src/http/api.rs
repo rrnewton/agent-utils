@@ -6687,6 +6687,34 @@ pub async fn reply_batch(
         .into_response())
 }
 
+/// A cancel of posts the server still holds (`#2644` MUST 4): the keys, in the order
+/// the answers come back.
+#[derive(Debug, Deserialize)]
+pub struct CancelRequest {
+    /// The idempotency keys to cancel: a Dismissed or Edited send's, from any device.
+    pub keys: Vec<String>,
+}
+
+/// What `POST /api/v1/reply/outbox/cancel` answers, per key in request order.
+#[derive(Debug, Serialize)]
+pub struct CancelResponse {
+    /// `cancelled`, `in_flight` or `not_held`, per key.
+    pub answers: Vec<crate::send_outbox::CancelAnswer>,
+}
+
+/// `POST /api/v1/reply/outbox/cancel` — take back posts the server still holds
+/// (`#2644` MUST 4). A still-queued post is dropped and will never be posted; one
+/// already on its way is named `in_flight`, and what became of it is read back, never
+/// posted twice and never silently dropped.
+pub async fn reply_outbox_cancel(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Json(request): Json<CancelRequest>,
+) -> Result<Response, ApiError> {
+    let answers = ops::cancel_outbox(&state, &request.keys).await?;
+    Ok(Json(CancelResponse { answers }).into_response())
+}
+
 /// What `GET /api/v1/reply/outbox/count` answers: the queued posts a rollback must
 /// account for first (`#2644` rules (b) and (d)).
 #[derive(Debug, Serialize)]
