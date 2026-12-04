@@ -231,17 +231,10 @@ pub struct PreviewRow {
     pub grace_remaining_seconds: Option<f64>,
 }
 
-/// What a recorded first-seen clock proves at `now`: the grace
-/// remaining (clamped to the grace) and the real idle seconds. No
-/// recorded clock proves neither.
-fn clock_knowledge(since: Option<f64>, grace_seconds: f64, now: f64) -> (Option<f64>, Option<f64>) {
-    match since {
-        Some(since) => (
-            Some((grace_seconds - (now - since)).clamp(0.0, grace_seconds)),
-            Some(now - since),
-        ),
-        None => (None, None),
-    }
+/// The grace remaining a recorded first-seen clock proves at `now`
+/// (clamped to the grace); no recorded clock proves any.
+fn clock_knowledge(since: Option<f64>, grace_seconds: f64, now: f64) -> Option<f64> {
+    since.map(|since| (grace_seconds - (now - since)).clamp(0.0, grace_seconds))
 }
 
 /// Shape a listing that assumed every grace had elapsed (#2741) into an
@@ -267,8 +260,8 @@ pub fn shape_preview(
     // the recorded first-seen clock names that pane or tab. Keying by
     // tab alone would reshape every row of a shared tab — including a
     // live claimed seat's `keep` row — into a would-close preview.
-    let mut preview_by_pane: BTreeMap<String, (Option<f64>, Option<f64>)> = BTreeMap::new();
-    let mut preview_orphan_by_tab: BTreeMap<String, (Option<f64>, Option<f64>)> = BTreeMap::new();
+    let mut preview_by_pane: BTreeMap<String, Option<f64>> = BTreeMap::new();
+    let mut preview_orphan_by_tab: BTreeMap<String, Option<f64>> = BTreeMap::new();
     for action in actions.iter().filter(|action| is_grace_close(action)) {
         match action {
             TabAction::ClosePane { pane_id, .. } => {
@@ -286,11 +279,25 @@ pub fn shape_preview(
             _ => unreachable!("filtered by is_grace_close"),
         }
     }
-    // The live claimed seat of each tab, from the rows that name an
-    // owner: no row naming one may read as would-close (#2741, liaison
-    // 1694), so a shaped pane row names its pane and its tab's seat.
+    // Split first, so the seat rule below can see which tabs this
+    // same plan closes in apply: a "the tab keeps X's live seat"
+    // preview must never appear for a tab `would_do` closes (#2741,
+    // liaison 1711).
+    let (preview, would_do): (Vec<TabAction>, Vec<TabAction>) =
+        actions.into_iter().partition(is_grace_close);
+    let closed_tabs: BTreeSet<&str> = would_do
+        .iter()
+        .filter_map(|action| match action {
+            TabAction::CloseTab { tab_id, .. } => Some(tab_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    // The live claimed seat of each surviving tab, from the rows that
+    // name an owner: a shaped pane row names its pane and its tab's
+    // seat (liaison 1694), never the seat itself as would-close.
     let live_seat_by_tab: BTreeMap<String, String> = rows
         .iter()
+        .filter(|row| !closed_tabs.contains(row.tab_id.as_str()))
         .filter_map(|row| Some((row.tab_id.clone(), row.owner.clone()?)))
         .collect();
     let shaped = rows
@@ -314,7 +321,7 @@ pub fn shape_preview(
             } else {
                 preview_orphan_by_tab.get(&row.tab_id).copied()
             };
-            let Some((remaining, _idle)) = knowledge else {
+            let Some(remaining) = knowledge else {
                 return PreviewRow {
                     row,
                     grace_assumed: false,
@@ -335,8 +342,8 @@ pub fn shape_preview(
                 if let Some(remaining) = remaining {
                     parts.push(format!("{}s of grace remaining", remaining.ceil() as u64));
                 }
-                // The row names the pane, never the tab's agent.
-                row.label = pane_id.clone();
+                // The verdict names the pane (and `pane_id` carries
+                // it); `label` stays the tab's label as documented.
                 row.verdict = format!(
                     "preview: would close pane {pane_id} after grace ({})",
                     parts.join("; ")
@@ -354,8 +361,6 @@ pub fn shape_preview(
             }
         })
         .collect();
-    let (preview, would_do): (Vec<TabAction>, Vec<TabAction>) =
-        actions.into_iter().partition(is_grace_close);
     (shaped, would_do, preview)
 }
 
@@ -1243,9 +1248,11 @@ mod tests {
         assert!(split.grace_assumed);
         assert_eq!(split.grace_remaining_seconds, Some(590.0));
         assert_eq!(split.row.idle_seconds, Some(10.0));
-        // The split's row names the pane, not the tab's agent, and says
-        // the tab keeps the live seat (liaison 1694).
-        assert_eq!(split.row.label, "w1:p2");
+        // The split's verdict names the pane (its `pane_id` field
+        // carries it; `label` stays the tab's label), and the verdict
+        // says the tab keeps the live seat (liaison 1694).
+        assert_eq!(split.row.pane_id.as_deref(), Some("w1:p2"));
+        assert_eq!(split.row.label, "scratch");
         assert_eq!(
             split.row.verdict,
             "preview: would close pane w1:p2 after grace \
@@ -1255,6 +1262,68 @@ mod tests {
             .iter()
             .filter(|r| r.row.label == "agent-a" || r.row.owner.as_deref() == Some("agent-a"))
             .all(|r| !r.row.verdict.contains("would close")));
+    }
+
+    #[test]
+    fn a_seat_preview_never_names_a_tab_the_same_plan_closes() {
+        // #2741, liaison 1711: coord's stale tail viewer tab is closed
+        // by this plan's would_do, so an idle split previewed in that
+        // tab must not read "the tab keeps coord's live seat".
+        let rows = vec![
+            TabRow {
+                workspace_id: "w1".into(),
+                tab_id: "w1:t5".into(),
+                pane_id: Some("w1:p5".into()),
+                label: "coord".into(),
+                owner: Some("coord".into()),
+                foreground: "agentctl tail coord".into(),
+                idle_seconds: None,
+                verdict: "keep".into(),
+            },
+            TabRow {
+                workspace_id: "w1".into(),
+                tab_id: "w1:t5".into(),
+                pane_id: Some("w1:p6".into()),
+                label: "coord".into(),
+                owner: None,
+                foreground: "bash".into(),
+                idle_seconds: Some(600.0),
+                verdict: "close (bare idle shell)".into(),
+            },
+        ];
+        let actions = vec![
+            TabAction::CloseTab {
+                tab_id: "w1:t5".into(),
+                why: "stale tail viewer (console is the paved view)".into(),
+            },
+            TabAction::ClosePane {
+                pane_id: "w1:p6".into(),
+                tab_id: "w1:t5".into(),
+                why: "close (bare idle shell)".into(),
+            },
+        ];
+        let (shaped, would_do, _preview) =
+            shape_preview(rows, actions, 600.0, &BTreeMap::new(), &BTreeMap::new(), 10_000.0);
+        assert!(would_do.iter().any(
+            |a| matches!(a, TabAction::CloseTab { tab_id, .. } if tab_id == "w1:t5")
+        ));
+        let split = shaped
+            .iter()
+            .find(|r| r.row.pane_id.as_deref() == Some("w1:p6"))
+            .unwrap();
+        assert!(
+            !split.row.verdict.contains("keeps coord's live seat"),
+            "{}",
+            split.row.verdict
+        );
+        assert!(
+            split
+                .row
+                .verdict
+                .starts_with("preview: would close pane w1:p6 after grace"),
+            "{}",
+            split.row.verdict
+        );
     }
 
     #[test]

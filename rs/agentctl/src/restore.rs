@@ -5837,6 +5837,18 @@ fn census_pane_facts<A: ManagedApi + ?Sized>(
     (facts, truncated)
 }
 
+/// Whether a recorded hygiene state may be trusted (#2741): it
+/// belongs to this boot and was checked within
+/// [`TAB_HYGIENE_CLOCK_MAX_AGE`]. The one freshness rule, shared by
+/// the listing ([`recorded_grace_clocks`]) and apply ([`tabs_apply`])
+/// so the two cannot drift.
+fn hygiene_state_fresh(state: &Value, boot_id: Option<&str>, now: f64) -> bool {
+    state["boot_id"].as_str() == boot_id
+        && state["checked_at"]
+            .as_f64()
+            .is_some_and(|at| now - at <= TAB_HYGIENE_CLOCK_MAX_AGE && at <= now)
+}
+
 /// The recorded standalone grace clocks a listing may trust (#2741):
 /// the same freshness rule `tabs_apply` applies — the state belongs to
 /// this boot and was checked within [`TAB_HYGIENE_CLOCK_MAX_AGE`].
@@ -5851,12 +5863,7 @@ fn recorded_grace_clocks(
     let now = host.now();
     let boot_id = host.boot_id().ok();
     read_report(&registry.join(TAB_HYGIENE_STATE_FILE))
-        .filter(|state| {
-            state["boot_id"].as_str() == boot_id.as_deref()
-                && state["checked_at"]
-                    .as_f64()
-                    .is_some_and(|at| now - at <= TAB_HYGIENE_CLOCK_MAX_AGE && at <= now)
-        })
+        .filter(|state| hygiene_state_fresh(state, boot_id.as_deref(), now))
         .map(|state| {
             (
                 serde_json::from_value(state["bare_shell_since"].clone()).unwrap_or_default(),
@@ -5864,6 +5871,25 @@ fn recorded_grace_clocks(
             )
         })
         .unwrap_or_default()
+}
+
+/// Drop orphan candidates whose tab gained a pane after the census
+/// (#2741 review): `fresh_live` is the re-read's live tab set, or
+/// `None` when the re-read failed, which drops every orphan candidate
+/// (fail-closed, mirroring apply's close-time re-check). Tabs the
+/// census already saw live are never dropped.
+fn drop_gained_orphans(
+    order_tabs: Vec<(String, String)>,
+    census_live: &std::collections::BTreeSet<String>,
+    fresh_live: Option<&std::collections::BTreeSet<String>>,
+) -> Vec<(String, String)> {
+    order_tabs
+        .into_iter()
+        .filter(|(_, tab)| {
+            census_live.contains(tab)
+                || fresh_live.is_some_and(|live| !live.contains(tab))
+        })
+        .collect()
 }
 
 /// The `agentctl tabs` listing (#1793): every tab of every managed
@@ -5933,20 +5959,15 @@ pub fn tabs_listing<A: ManagedApi + ?Sized>(
     // ([`orphan_still_empty`]). A failed re-read drops every orphan
     // candidate (fail-closed, as there).
     {
-        let census_live: std::collections::BTreeSet<&str> =
-            pane_facts.iter().map(|fact| fact.tab_id.as_str()).collect();
-        match client.panes() {
-            Ok(panes_now) => {
-                let live_now: std::collections::BTreeSet<&str> =
-                    panes_now.iter().map(|pane| pane.tab_id.as_str()).collect();
-                order_tabs.retain(|(_, tab)| {
-                    census_live.contains(tab.as_str()) || !live_now.contains(tab.as_str())
-                });
-            }
-            Err(_) => {
-                order_tabs.retain(|(_, tab)| census_live.contains(tab.as_str()));
-            }
-        }
+        let census_live: std::collections::BTreeSet<String> =
+            pane_facts.iter().map(|fact| fact.tab_id.clone()).collect();
+        let fresh_live = client.panes().ok().map(|panes_now| {
+            panes_now
+                .iter()
+                .map(|pane| pane.tab_id.clone())
+                .collect::<std::collections::BTreeSet<String>>()
+        });
+        order_tabs = drop_gained_orphans(order_tabs, &census_live, fresh_live.as_ref());
     }
     // Plan as though every grace had elapsed, so the planner names the
     // closes a pass takes once each idle shell or orphan has stayed
@@ -6092,12 +6113,9 @@ pub fn tabs_apply<A: ManagedApi + ?Sized>(
     // checked_at more than about two passes ago.
     let previous = read_report(&registry.join(TAB_HYGIENE_STATE_FILE));
     let boot_id = host.boot_id().ok();
-    let clocks_fresh = previous.as_ref().is_some_and(|state| {
-        state["boot_id"].as_str() == boot_id.as_deref()
-            && state["checked_at"]
-                .as_f64()
-                .is_some_and(|at| host.now() - at <= TAB_HYGIENE_CLOCK_MAX_AGE && at <= host.now())
-    });
+    let clocks_fresh = previous
+        .as_ref()
+        .is_some_and(|state| hygiene_state_fresh(state, boot_id.as_deref(), host.now()));
     let clocks_reset = !clocks_fresh && (!bare_since.is_empty() || !tab_since.is_empty());
     if !clocks_fresh {
         bare_since.clear();
@@ -7190,6 +7208,32 @@ mod tests {
         assert_eq!(row["grace_assumed"], false);
         assert_eq!(row["grace_remaining_seconds"], Value::Null);
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_listing_reread_drops_only_orphans_that_gained_a_pane() {
+        // #2741 review SHOULD: the listing's pane re-read, three cases.
+        let order = vec![
+            ("w1".to_owned(), "w1:t1".to_owned()),
+            ("w1".to_owned(), "w1:t8".to_owned()),
+            ("w1".to_owned(), "w1:t9".to_owned()),
+        ];
+        let census_live: std::collections::BTreeSet<String> =
+            ["w1:t1".to_owned()].into_iter().collect();
+        // t9 gained a pane since the census: dropped. t8 still empty: kept.
+        let fresh: std::collections::BTreeSet<String> =
+            ["w1:t1".to_owned(), "w1:t9".to_owned()].into_iter().collect();
+        let kept = drop_gained_orphans(order.clone(), &census_live, Some(&fresh));
+        assert_eq!(
+            kept,
+            vec![
+                ("w1".to_owned(), "w1:t1".to_owned()),
+                ("w1".to_owned(), "w1:t8".to_owned()),
+            ]
+        );
+        // The re-read failed: no orphan rows at all (fail-closed).
+        let kept = drop_gained_orphans(order, &census_live, None);
+        assert_eq!(kept, vec![("w1".to_owned(), "w1:t1".to_owned())]);
     }
 
     #[test]
