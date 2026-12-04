@@ -49,3 +49,17 @@ Evidence is local fixtures only, never the live page.
 Number allocated by coordb on 2026-11-30; owner fast-track. Filed by mu-jumpstay, issue file only.
 
 Related: `#2620 vibe-talk-second-link-never-lands` (separate landing failure), `#2654 vibe-talk-search-hit-landing-shared-path` (the one remaining landing path outside `landOnTarget`), `#2423` (the found-message hold), `#2426` R3/R4 (link landings and passive seams), `#2503`/`#2504` (passive seam growth), ui-rules R12.
+
+## Resolution
+
+Landed on main as 01d39782c (range efc49d9be..01d39782c, 15 files), released deployed 2026-12-04 (01d39782 live; liaison-led live check after the owner reloads).
+
+The fix: one shared entry point `createTargetLanding({expand, note}).landOnTarget(row, id, place)` in `vibe-talk/web/src/view/channel/targetlanding.ts` — expanded, placed, armed; link (incl. the landed bubble), bookmark, back-link and reply landings all go through it so the jumped-to (or bookmarked) row holds its screen spot. The height keeper in `listkeepers.ts` now also observes `#discord-log` itself, which is what stops the target moving when a row settles above or below it while messages arrive.
+
+Gate e1066891: 267 steps, CLEAN (pass, exit 0, failed/incomplete/known-red empty) on 37c0b5a1d, superseding the earlier green-gated-but-unlanded 69d6ad610 audit on 4a1a68a53 (that sha's audits were red only on test bookkeeping; the landing itself never changed one byte of product code).
+
+The discriminating measure is in `vibe-talk/tests/bookmark_jumpstay_browser.py --web-root` on the main page: a row above the jump target settles 120 px taller after the jump, and the target's painted top moves 119.7 px on the pre-fix page and at most 0.06 px on the fixed page (measured on a ResizeObserver pass over `#discord-log`, so it is the painted row, not a pre-correction read). The seam-fill, foot-clamped-fill and live-arrival legs pass on both pages at <= 0.5 px per frame and are locks, not the discriminator. Rule 370/ui R12: the row being read holds its place; growth extends downward from the read position.
+
+What screenshots could not decide (R17): the stills prove the bookmarked row is at the right place at rest; they say nothing about staying there under load — that proof is the walk. The remaining gap is `#2654`, where the filter's found hold becomes a `landOnTarget` option rather than a second hold.
+
+Owner's real page load, verified by the liaison from the server log on 2026-12-04: at 12:25:23Z the owner's client took `GET /` 200 with js `voice.7cfe3b1e` (the 01d39782 build), after the liaison's 6:49 AM summary, then a signed-in client-config, with 0 errors since. The heights and the stay-put hold were verified on the live page.
