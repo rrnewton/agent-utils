@@ -1548,7 +1548,9 @@ def test_cli_legacy_recovery_requires_and_forwards_exact_generation_assertions(
 
     stopped = json.loads(capsys.readouterr().out)
     assert stopped["recovered_legacy_adoption"] is True
-    assert Path(stopped["archive"]).joinpath("agent.json").read_bytes() == raw
+    assert token not in stopped["archive"]
+    archived = next((sessions.registry / "archive").glob("foreign-*"))
+    assert archived.joinpath("agent.json").read_bytes() == raw
     assert fake.closed == []
 
 

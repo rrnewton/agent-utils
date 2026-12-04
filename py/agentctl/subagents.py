@@ -169,7 +169,7 @@ def redact_token_values(value: object) -> object:
                 elif key == "former_tokens" and isinstance(sub, list):
                     out[key] = [token_marker(str(v)) for v in sub]
                 elif key == "archive" and isinstance(sub, str):
-                    out[key] = _redact_archive(_scrub_string(sub, unique, own), own)
+                    out[key] = _redact_archive(sub, own)
                 else:
                     out[key] = walk(sub, key, own)
             return out
@@ -188,7 +188,7 @@ def _redact_archive(path: str, name: object = None) -> str:
     directory, sep, base = path.rpartition("/")
     if isinstance(name, str) and name and base.startswith(name + "-"):
         token = base[len(name) + 1:]
-        if token:
+        if token and not token.startswith("sha256:"):
             return directory + sep + name + "-" + token_marker(token)
     head, dash, tail = path.rpartition("-")
     if not dash:

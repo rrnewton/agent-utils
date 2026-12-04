@@ -3065,7 +3065,8 @@ def test_stop_refusal_legacy_adoption_command_binds_exact_raw_digest(
     assert cli.main(recovery[1:]) == 0
     stopped = json.loads(capsys.readouterr().out)
     assert stopped["recovered_legacy_adoption"] is True
-    assert Path(stopped["archive"]).joinpath("agent.json").read_bytes() == original
+    archived = next((sessions.registry / "archive").glob("foreign-*"))
+    assert archived.joinpath("agent.json").read_bytes() == original
     assert fake.closed == [] and fake.presentations == presentation
 
 
