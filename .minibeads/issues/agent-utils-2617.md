@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-jump-target-stays-put: a bookmark, link or back-link jump target moves when rows load above or below it'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: mu-jumpstay
 labels:
 - vibe-talk
 created_at: 2026-11-30T17:58:00-05:00
-updated_at: 2026-11-30T17:58:00-05:00
+updated_at: 2026-12-04T07:32:00-05:00
+closed_at: 2026-12-04T07:32:00-05:00
 ---
 
 # Description
