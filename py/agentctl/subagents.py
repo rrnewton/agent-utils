@@ -60,12 +60,19 @@ from agentctl.errors import (
 from agentctl.profiles import (
     blocking_question_warning,
     check_required_env,
+    check_stored_override,
+    check_strict_mcp_file,
     configuration_root,
     effective_environment,
+    enforce_safety_arguments,
     hooks_trust_policy,
     load_profiles,
+    no_mcp_arguments,
     reasoning_arguments,
     required_env_for_launch,
+    strip_codex_mcp_disables,
+    strip_mcp_config,
+    with_strict_mcp,
     validate_structured_harness_argument_conflicts,
     LaunchEnv,
     launch_env_for_registry,
@@ -545,6 +552,12 @@ def environment_entries(values: Sequence[str]) -> tuple[str, ...]:
 #: only once `wait` has seen it busy. A delivery is confirmed when the prompt has left the composer,
 #: which can precede the harness visibly starting its turn.
 DELIVERY_SETTLE_SECONDS = 10.0
+
+#: A status row's ``effective_args_error`` without ``--show-argv`` (#2558):
+#: the reason itself can quote a launch value.
+EFFECTIVE_ARGS_REFUSED = (
+    "the next launch would refuse these launch arguments; status --show-argv names the reason"
+)
 
 #: Record key for the one-line purpose (#1342 agent-purpose-line), an
 #: extension key like ``standing``: display-only, never sent to the harness.
@@ -5312,6 +5325,61 @@ class ManagedAgents:
             counts[name] = count
         return counts
 
+    def _next_launch_args(self, record: AgentRecord) -> list[str]:
+        """The vector the next launch of ``record`` runs (#2558), composed
+        and rendered as the Rust edition's relaunch paths do: the base (the
+        override, else the recorded vector) with structured effort/model,
+        the stored override re-checked, no-MCP and strict-MCP rendering and
+        the safety arguments last. Lean settings are launch-time files and
+        are not rendered here. Raises when the next launch would refuse."""
+        profile = None
+        if record.profile is not None:
+            # As the Rust edition's profile lookup: a profile file that
+            # does not load means no profile, never a failed status.
+            try:
+                _path, available = load_profiles(configuration_root(record.cwd, self.registry))
+                profile = available.get(record.profile)
+            except (AgentDeliveryError, OSError, ValueError):
+                profile = None
+        if record.mode == "headless" or record.args_override is None:
+            arguments = list(record.arguments)
+        else:
+            effort = record.reasoning_effort or (
+                profile.reasoning_effort if profile is not None else None)
+            model = record.model_override or record.model or (
+                profile.model if profile is not None else None)
+            arguments = list(harness_arguments(
+                record.harness, model=model, resume=None,
+                extra=(*reasoning_arguments(record.harness, effort), *record.args_override),
+            ))
+        if record.args_override is not None:
+            base = (
+                list(profile.argv) if profile is not None
+                else list(record.user_args) if record.user_args is not None
+                else list(record.arguments)
+            )
+            check_stored_override(record.name, record.harness, base, record.args_override)
+        no_mcp = profile is not None and profile.no_mcp_servers
+        lean = profile is not None and profile.coordinator_lean
+        if no_mcp or lean:
+            arguments = strip_mcp_config(arguments)
+        if no_mcp and record.harness == "codex":
+            arguments = strip_codex_mcp_disables(arguments)
+        if no_mcp:
+            arguments.extend(no_mcp_arguments(record.harness, self.registry))
+        if profile is not None and profile.strict_mcp_config is not None:
+            check_strict_mcp_file(profile.name, profile.strict_mcp_config)
+            arguments = with_strict_mcp(arguments, profile.strict_mcp_config)
+        # Only a Codex launch reads the launch environment, as in a launch.
+        launch_env = self._project_launch_env() if record.harness == "codex" else None
+        return enforce_safety_arguments(
+            record.harness,
+            arguments,
+            codex_non_login_shell=bool(
+                launch_env is not None and launch_env.codex_needs_non_login_shell()
+            ),
+        )
+
     def _record_row(self, record: AgentRecord, *, show_argv: bool = False,
                     children: int | None = None) -> dict[str, object]:
         """A `list` row's fields that need no live check: the record,
@@ -5349,62 +5417,18 @@ class ManagedAgents:
         result["model_override"] = record.model_override
         # Inserted after the row's redaction above, so redact here too:
         # human-facing rows never carry launch values (#1937). Composed
-        # as the relaunch paths compose it (#2558): base (override, else
-        # profile argv, else recorded user arguments) with structured
-        # effort/model and the profile's strict pin.
-        _profile = None
-        if record.profile is not None:
-            try:
-                _root = configuration_root(record.cwd, self.registry)
-                _path, _available = load_profiles(_root)
-                _profile = _available.get(record.profile)
-            except Exception:
-                _profile = None
-        _base = (
-            list(record.args_override) if record.args_override is not None
-            else list(_profile.argv) if _profile is not None
-            else list(record.user_args) if record.user_args is not None
-            else list(record.arguments)
-        )
-        _effort = record.reasoning_effort or (
-            _profile.reasoning_effort if _profile is not None else None)
-        if record.mode == "headless":
-            effective = list(record.arguments)
-        elif record.args_override is not None:
-            _model = record.model_override or record.model or (
-                _profile.model if _profile is not None else None)
-            effective = list(harness_arguments(
-                record.harness, model=_model, resume=None,
-                extra=(*reasoning_arguments(record.harness, _effort), *_base),
-            ))
-        else:
-            effective = list(record.arguments)
-        if _profile is not None and (_profile.no_mcp_servers or _profile.coordinator_lean):
-            from agentctl.profiles import strip_mcp_config as _strip_mcp
-            effective = _strip_mcp(effective)
-            if _profile.no_mcp_servers and record.harness == "claude":
-                from agentctl.profiles import strict_mcp_arguments as _strict_args
-                effective = [*effective, *_strict_args(str(self.registry / "mcp-empty.json"))]
-            elif _profile.no_mcp_servers and record.harness == "codex":
-                from agentctl.profiles import codex_mcp_server_names as _codex_names
-                for _server in _codex_names():
-                    effective = [*effective, "-c", f"mcp_servers.{_server}.enabled=false"]
-        if _profile is not None and _profile.strict_mcp_config is not None:
-            from agentctl.profiles import with_strict_mcp as _with_strict
-            effective = _with_strict(effective, _profile.strict_mcp_config)
+        # and rendered as the Rust edition's relaunch paths do (#2558).
         try:
-            _launch_env = self._project_launch_env()
-        except Exception:
-            _launch_env = None
-        from agentctl.profiles import enforce_safety_arguments as _enforce_safety
-        effective = _enforce_safety(
-            record.harness,
-            effective,
-            codex_non_login_shell=bool(
-                _launch_env is not None and _launch_env.codex_needs_non_login_shell()
-            ),
-        )
-        result["effective_args"] = effective if show_argv else launch_spec.redacted_argv(effective)
+            effective = self._next_launch_args(record)
+        except AgentDeliveryError as error:
+            # The reason can quote a launch value (an MCP config path),
+            # so only --show-argv rows carry it (#1937).
+            result["effective_args"] = None
+            result["effective_args_error"] = (
+                str(error) if show_argv else EFFECTIVE_ARGS_REFUSED)
+        else:
+            result["effective_args"] = (
+                effective if show_argv else launch_spec.redacted_argv(effective))
         result["args_override"] = (
             list(record.args_override) if record.args_override is None or show_argv
             else launch_spec.redacted_argv(list(record.args_override))

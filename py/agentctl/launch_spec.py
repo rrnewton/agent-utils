@@ -348,6 +348,16 @@ def redact_document(document: dict[str, object]) -> dict[str, object]:
         value = result.get(key)
         if isinstance(value, list):
             result[key] = redacted_argv(cast(list[str], value))
+    # The last-change log carries the same vectors one level down (its
+    # old and new base: profile argv, MCP config paths).
+    change = result.get("args_change")
+    if isinstance(change, dict):
+        copied_change = dict(change)
+        for key in ("previous", "arguments"):
+            value = copied_change.get(key)
+            if isinstance(value, list):
+                copied_change[key] = redacted_argv(cast(list[str], value))
+        result["args_change"] = copied_change
     return result
 
 

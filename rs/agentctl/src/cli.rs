@@ -539,15 +539,18 @@ struct SetArgs {
     /// Replace the agent's launch arguments (everything after the program), given after a `--` separator, e.g. set NAME --args -- --strict-mcp-config --mcp-config /path/empty.json; takes effect at the next launch or restart, never forces one (#2558)
     #[arg(long, value_name = "ARG", num_args = 1.., allow_hyphen_values = true)]
     args: Option<Vec<String>>,
-    /// Append one argument to the agent's launch arguments, or one flag with its value as --flag=value (#2558). Only the strict-MCP pin and the harness effort form may change; the record is stamped so older agentctl builds refuse that agent (not the registry) — do not run set until every agentctl reading this registry runs a build with #2558
+    /// Append one argument to the agent's launch arguments, or one flag with its value as --flag=value (#2558). Only the strict-MCP pin and the harness effort form may change; an effort form becomes the agent's declared reasoning effort, and the result reports previous_effort and declared_effort. The record is stamped: an agentctl build without #2558 refuses commands for that agent and skips it in every registry scan (coordinator and caller lookups, the control tree), so set refuses the designated coordinator unless --allow-coordinator is given; run set only when every agentctl reading this registry has #2558
     #[arg(long, value_name = "ARG", allow_hyphen_values = true)]
     add_arg: Option<String>,
     /// Remove one flag from the agent's launch arguments, with its value when the flag takes one (#2558)
     #[arg(long, value_name = "FLAG", allow_hyphen_values = true)]
     remove_arg: Option<String>,
-    /// Clear the recorded launch-argument override, back to the launch profile's arguments (#2558)
+    /// Clear the recorded launch-argument override, back to the launch profile's arguments (#2558). It also puts back the declared reasoning effort the override's sets replaced, unless set-effort chose a level since; the result reports previous_effort and declared_effort. Without an override it changes nothing
     #[arg(long)]
     clear_args: bool,
+    /// With --args, --add-arg or --remove-arg: change the designated coordinator's launch arguments too, which set otherwise refuses because an agentctl build without #2558 stops finding a changed coordinator (#2558). A headless coordinator is never refused: its record carries no stamp
+    #[arg(long)]
+    allow_coordinator: bool,
 }
 
 #[derive(Args)]
@@ -6480,6 +6483,17 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             CoordinatorCommand::Clear => manager.coordinator_clear()?,
         },
         Commands::Set(value) => {
+            let allow_coordinator = value.allow_coordinator;
+            if allow_coordinator
+                && value.args.is_none()
+                && value.add_arg.is_none()
+                && value.remove_arg.is_none()
+            {
+                return Err(Failure::Usage(
+                    "--allow-coordinator applies only with --args, --add-arg or --remove-arg"
+                        .to_owned(),
+                ));
+            }
             if let Some(mut args) = value.args {
                 // A leading separator the caller typed is not an argument.
                 if args.first().is_some_and(|first| first == "--") {
@@ -6499,6 +6513,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                             | "--no-standing"
                             | "--viewer-tab"
                             | "--no-viewer-tab"
+                            | "--allow-coordinator"
                             | "--registry"
                     )
                 }) {
@@ -6506,14 +6521,16 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         "--args swallowed one of set's own flags; put the arguments after a `--` separator".to_owned(),
                     ));
                 }
-                manager.set_launch_args(
+                manager.set_launch_args_allowing(
                     &value.agent.name,
                     &crate::subagents::LaunchArgsChange::Replace(args),
+                    allow_coordinator,
                 )?
             } else if let Some(arg) = value.add_arg {
-                manager.set_launch_args(
+                manager.set_launch_args_allowing(
                     &value.agent.name,
                     &crate::subagents::LaunchArgsChange::Add(arg),
+                    allow_coordinator,
                 )?
             } else if value.clear_args {
                 manager.set_launch_args(
@@ -6521,9 +6538,10 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     &crate::subagents::LaunchArgsChange::Clear,
                 )?
             } else if let Some(flag) = value.remove_arg {
-                manager.set_launch_args(
+                manager.set_launch_args_allowing(
                     &value.agent.name,
                     &crate::subagents::LaunchArgsChange::Remove(flag),
+                    allow_coordinator,
                 )?
             } else if value.viewer_tab.is_some() || value.no_viewer_tab {
                 manager.set_viewer_tab(&value.agent.name, value.viewer_tab)?
@@ -8864,6 +8882,69 @@ mod tests {
             panic!("not set")
         };
         assert_eq!(value.remove_arg.as_deref(), Some("--model"));
+    }
+
+    #[test]
+    fn allow_coordinator_needs_a_launch_argument_change_and_is_never_swallowed() {
+        // #2558 round 13: --allow-coordinator only qualifies --args, --add-arg
+        // or --remove-arg; typed before --args it is set's own flag, and typed
+        // after it --args would take it, which dispatch refuses.
+        let fixture = crate::subagents::tests::Fixture::new();
+        let argv = |rest: &[&str]| {
+            let mut argv: Vec<OsString> = vec![
+                "agentctl".into(),
+                "--registry".into(),
+                fixture.root.join("registry").into_os_string(),
+                "--herdr-bin=/definitely/missing/herdr".into(),
+                "set".into(),
+                "worker".into(),
+            ];
+            argv.extend(rest.iter().map(OsString::from));
+            argv
+        };
+        for rest in [
+            &["--allow-coordinator", "--clear-args"][..],
+            &["--allow-coordinator", "--standing"][..],
+        ] {
+            let error = run(Cli::try_parse_from(argv(rest)).unwrap(), &|_| None).unwrap_err();
+            let Failure::Usage(message) = error else {
+                panic!("expected a usage refusal for {rest:?}");
+            };
+            assert!(
+                message.contains("--allow-coordinator applies only"),
+                "{rest:?}: {message}"
+            );
+        }
+        let cli = Cli::try_parse_from(argv(&[
+            "--allow-coordinator",
+            "--args",
+            "--",
+            "--effort=low",
+        ]))
+        .unwrap();
+        let Some(Commands::Set(value)) = cli.command else {
+            panic!("not set")
+        };
+        assert!(value.allow_coordinator);
+        assert_eq!(
+            value.args.as_deref(),
+            Some(["--".to_owned(), "--effort=low".to_owned()].as_slice())
+        );
+        let error = run(
+            Cli::try_parse_from(argv(&[
+                "--args",
+                "--",
+                "--effort=low",
+                "--allow-coordinator",
+            ]))
+            .unwrap(),
+            &|_| None,
+        )
+        .unwrap_err();
+        let Failure::Usage(message) = error else {
+            panic!("expected the swallowed-flag refusal");
+        };
+        assert!(message.contains("swallowed"), "{message}");
     }
 
     #[test]

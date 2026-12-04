@@ -1291,34 +1291,8 @@ def check_set_allow_list(harness: str, old: Sequence[str], new: Sequence[str]) -
             raise AgentDeliveryError(
                 f"changing {unit[0]!r} is not allowed with set; change it in the launch profile (.agentctl/profiles.json) instead"
             )
-    for unit in _arg_units(new):
-        value: str | None = None
-        if unit[0] == "--mcp-config" and len(unit) > 1:
-            value = unit[1]
-        elif unit[0].startswith("--mcp-config="):
-            value = unit[0][len("--mcp-config="):]
-        if value is not None:
-            path = Path(value)
-            try:
-                info = path.lstat()
-                parent = path.parent.stat()
-            except OSError:
-                info = None
-                parent = None
-            private = bool(
-                info is not None
-                and parent is not None
-                and not stat.S_ISLNK(info.st_mode)
-                and stat.S_ISREG(info.st_mode)
-                and info.st_uid == os.geteuid()
-                and info.st_mode & 0o022 == 0
-                and parent.st_mode & 0o022 == 0
-            )
-            if not path.is_absolute() or not private:
-                raise AgentDeliveryError(
-                    "--mcp-config must be an absolute path to an existing regular file, owned by the caller, not a symlink, not group- or world-writable, in a directory that is not group- or world-writable: "
-                    f"{value!r}"
-                )
+    # Same order as the Rust edition, so both refuse with the same rule
+    # first: the strict pin, then the file it names.
     if any(
         unit[0] == "--mcp-config" or unit[0].startswith("--mcp-config=")
         for unit in _arg_units(new)
@@ -1329,6 +1303,37 @@ def check_set_allow_list(harness: str, old: Sequence[str], new: Sequence[str]) -
         raise AgentDeliveryError(
             "--mcp-config may only be set together with --strict-mcp-config; otherwise it adds MCP servers"
         )
+    for unit in _arg_units(new):
+        value: str | None = None
+        if unit[0] == "--mcp-config" and len(unit) > 1:
+            value = unit[1]
+        elif unit[0].startswith("--mcp-config="):
+            value = unit[0][len("--mcp-config="):]
+        if value is not None:
+            path = Path(value)
+            try:
+                info = path.lstat()
+            except OSError:
+                raise AgentDeliveryError(
+                    f"--mcp-config must name an existing regular file: {value!r}"
+                ) from None
+            try:
+                parent_mode: int | None = path.parent.stat().st_mode
+            except OSError:
+                parent_mode = None
+            private = bool(
+                parent_mode is not None
+                and not stat.S_ISLNK(info.st_mode)
+                and stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.getuid()
+                and info.st_mode & 0o022 == 0
+                and parent_mode & 0o022 == 0
+            )
+            if not path.is_absolute() or not private:
+                raise AgentDeliveryError(
+                    "--mcp-config must be an absolute path to an existing regular file, owned by the caller, not a symlink, not group- or world-writable, in a directory that is not group- or world-writable: "
+                    f"{value!r}"
+                )
     for unit in remaining:
         if not _allowed_unit(harness, unit):
             raise AgentDeliveryError(
@@ -1376,8 +1381,24 @@ def enforce_safety_arguments(
     return out
 
 
+def codex_mcp_server_names_in(config_text: str) -> list[str]:
+    """MCP server names a Codex config text declares, sorted (#2558).
+
+    A table path such as ``[mcp_servers.name.env]`` names server ``name``.
+    """
+    names: list[str] = []
+    for line in config_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[mcp_servers.") and stripped.endswith("]"):
+            rest = stripped[len("[mcp_servers."):-1]
+            name = rest.split(".", 1)[0].strip("\"'")
+            if name and name not in names:
+                names.append(name)
+    return sorted(names)
+
+
 def codex_mcp_server_names() -> list[str]:
-    """MCP server names a Codex user config declares (#2558 status)."""
+    """MCP server names the user's Codex config declares (#2558 status)."""
     home = os.environ.get("HOME")
     if not home:
         return []
@@ -1385,14 +1406,107 @@ def codex_mcp_server_names() -> list[str]:
         text = (Path(home) / ".codex" / "config.toml").read_text(encoding="utf-8")
     except OSError:
         return []
-    names: list[str] = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("[mcp_servers.") and stripped.endswith("]"):
-            name = stripped[len("[mcp_servers."):-1].strip().strip('"').strip("'")
-            if name and name not in names:
-                names.append(name)
-    return names
+    return codex_mcp_server_names_in(text)
+
+
+def _codex_provider_mux_present() -> bool:
+    """Whether the resolved Codex installation carries the provider mux (its
+    built-in MCP server): the mux binary and its config beside the
+    canonicalised ``codex`` on PATH."""
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(directory or ".") / "codex"
+        # An entry that cannot be read is skipped, never an error.
+        try:
+            install = Path(os.path.realpath(candidate, strict=True)).parent
+            if ((install / "bin" / "fast_mux").exists()
+                    and (install / "mcp" / "config.md").exists()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def no_mcp_arguments(harness: str, registry: Path) -> list[str]:
+    """Arguments that start ``harness`` with no MCP servers, as a launch of a
+    ``no_mcp_servers`` profile renders them (#2558 status)."""
+    if harness == "claude":
+        return list(strict_mcp_arguments(str(registry / "mcp-empty.json")))
+    if harness == "codex":
+        names = codex_mcp_server_names()
+        # Disabling a server Codex does not have is an error, so the
+        # provider's built-in server is named only when its mux is there.
+        if _codex_provider_mux_present() and "meta_core" not in names:
+            names.append("meta_core")
+        arguments: list[str] = []
+        for name in names:
+            arguments.extend(("-c", f"mcp_servers.{name}.enabled=false"))
+        return arguments
+    if harness == "muse":
+        raise AgentDeliveryError(
+            'no_mcp_servers has no per-launch form for harness "muse"; remove the key or the MCP servers for this profile'
+        )
+    return []
+
+
+def strip_codex_mcp_disables(argv: Sequence[str]) -> list[str]:
+    """``argv`` without ``-c mcp_servers.<name>.enabled=false`` pairs, so a
+    no-MCP rendering never repeats them (#2558)."""
+    kept: list[str] = []
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        following = argv[index + 1] if index + 1 < len(argv) else None
+        if (item in ("-c", "--config") and following is not None
+                and following.startswith("mcp_servers.")
+                and following.endswith(".enabled=false")):
+            index += 2
+            continue
+        kept.append(item)
+        index += 1
+    return kept
+
+
+def check_strict_mcp_file(profile: str, path: str) -> None:
+    """Refuse a strict-MCP pin whose file is gone, as a launch would (#2558)."""
+    if not Path(path).is_file():
+        raise AgentDeliveryError(
+            f"profile {profile!r} strict_mcp_config does not name an existing file: {path!r}"
+        )
+
+
+def effort_unit_flag(harness: str, argv: Sequence[str]) -> str | None:
+    """The flag of the first unit of ``argv`` in the harness's effort form
+    (#2558): ``set`` stores effort as the record's reasoning effort, never
+    in the override."""
+    for unit in _arg_units(argv):
+        flag = unit[0]
+        if flag == "--strict-mcp-config" or flag.startswith("--strict-mcp-config="):
+            continue
+        if flag == "--mcp-config" or flag.startswith("--mcp-config="):
+            continue
+        if _allowed_unit(harness, unit):
+            return flag
+    return None
+
+
+def check_stored_override(
+    name: str, harness: str, base: Sequence[str], override: Sequence[str],
+) -> None:
+    """Refuse a stored launch-argument override a relaunch would refuse
+    (#2558): outside the allow-list against ``base``, or carrying effort."""
+    try:
+        check_set_allow_list(harness, base, override)
+    except AgentDeliveryError as error:
+        raise AgentDeliveryError(
+            f"{error}; clear the override with `agentctl set {name} --clear-args` or restore the launch profile"
+        ) from error
+    flag = effort_unit_flag(harness, override)
+    if flag is not None:
+        raise AgentDeliveryError(
+            f"the stored launch-argument override carries the effort argument {flag!r}, which set never stores "
+            f"(effort is the record's reasoning effort: agentctl set-effort); clear the override with "
+            f"`agentctl set {name} --clear-args`"
+        )
 
 
 def reasoning_arguments(harness: str, effort: str | None) -> tuple[str, ...]:

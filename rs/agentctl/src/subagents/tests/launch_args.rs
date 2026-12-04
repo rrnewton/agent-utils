@@ -3,7 +3,8 @@ use super::*;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A profiled interactive start, as the CLI produces it: the profile
-/// names the harness, its bypass argv and its effort (#2558 matrix).
+/// names the harness, its bypass argv and its effort, and the record
+/// starts at that effort as a CLI start records it (#2558 matrix).
 fn profiled(fixture: &Fixture, harness: &str) -> &'static str {
     let bypass = match harness {
         "claude" => "--dangerously-skip-permissions",
@@ -38,9 +39,10 @@ fn profiled(fixture: &Fixture, harness: &str) -> &'static str {
         .store(true, Ordering::Relaxed);
     fixture
         .manager()
-        .start(
+        .start_with_reasoning_effort(
             "worker",
             &fixture.root,
+            "high",
             StartOptions {
                 harness: harness.to_owned(),
                 profile: Some("p".to_owned()),
@@ -49,6 +51,16 @@ fn profiled(fixture: &Fixture, harness: &str) -> &'static str {
             },
         )
         .unwrap();
+    assert_eq!(
+        fixture
+            .manager()
+            .load("worker")
+            .unwrap()
+            .reasoning_effort
+            .as_deref(),
+        Some("high"),
+        "the fixture record starts at the profile's effort"
+    );
     bypass
 }
 
@@ -781,51 +793,130 @@ fn removing_the_strict_flag_keeps_no_orphan_mcp_config() {
     assert!(error.to_string().contains("--strict-mcp-config"), "{error}");
 }
 
+fn effort_of(fixture: &Fixture) -> Option<String> {
+    fixture.manager().load("worker").unwrap().reasoning_effort
+}
+
+fn set(fixture: &Fixture, change: LaunchArgsChange) {
+    fixture
+        .manager()
+        .set_launch_args("worker", &change)
+        .unwrap();
+}
+
+fn add(fixture: &Fixture, argument: &str) {
+    set(fixture, LaunchArgsChange::Add(argument.to_owned()));
+}
+
 #[test]
 fn clear_reverts_the_whole_effort_chain_only_from_a_set() {
-    // Round 11 MUST, cases (a)-(c): a clear reverts to the effort
-    // before the override's first set, only while the current effort
-    // still equals what that set recorded; a clear's own log entry and
-    // a later set-effort are never reverted.
+    // Round 11 MUST, cases (a)-(c), from a record that starts at the
+    // profile's effort (high): a clear reverts to the effort before the
+    // override's first set, a second clear changes nothing, and a
+    // set-effort after the clear survives the next clear.
     let fixture = Fixture::new();
     profiled(&fixture, "claude");
-    let manager = fixture.manager();
-    // (c) two sets, then clear: back to before the first set (none).
-    manager
-        .set_launch_args("worker", &LaunchArgsChange::Add("--effort=low".to_owned()))
-        .unwrap();
-    manager
-        .set_launch_args(
-            "worker",
-            &LaunchArgsChange::Add("--strict-mcp-config".to_owned()),
-        )
-        .unwrap();
-    manager
-        .set_launch_args("worker", &LaunchArgsChange::Clear)
-        .unwrap();
-    let record = manager.load("worker").unwrap();
-    assert_eq!(
-        record.reasoning_effort, None,
-        "(c) {:?}",
-        record.args_change
-    );
+    // (c) two sets, then clear: back to before the first set.
+    add(&fixture, "--effort=low");
+    add(&fixture, "--strict-mcp-config");
+    assert_eq!(effort_of(&fixture).as_deref(), Some("low"));
+    set(&fixture, LaunchArgsChange::Clear);
+    assert_eq!(effort_of(&fixture).as_deref(), Some("high"), "(c)");
     // (a) a second clear changes nothing.
-    manager
-        .set_launch_args("worker", &LaunchArgsChange::Clear)
+    set(&fixture, LaunchArgsChange::Clear);
+    assert_eq!(effort_of(&fixture).as_deref(), Some("high"), "(a)");
+    // (b) a set-effort after the clear survives the next clear.
+    fixture
+        .manager()
+        .set_effort("worker", "medium", false)
         .unwrap();
-    let record = manager.load("worker").unwrap();
+    set(&fixture, LaunchArgsChange::Clear);
+    assert_eq!(effort_of(&fixture).as_deref(), Some("medium"), "(b)");
+}
+
+#[test]
+fn clear_set_clear_never_lands_on_an_effort_a_clear_logged() {
+    // Round 12 MUST: set --effort=low; clear (back to high, logging low
+    // as the effort before the clear); a set that does not touch effort;
+    // clear. The last clear must leave the lane at high: low was never
+    // asked for after the first clear.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    add(&fixture, "--effort=low");
+    set(&fixture, LaunchArgsChange::Clear);
+    assert_eq!(effort_of(&fixture).as_deref(), Some("high"));
+    add(&fixture, "--strict-mcp-config");
+    assert_eq!(effort_of(&fixture).as_deref(), Some("high"));
+    set(&fixture, LaunchArgsChange::Clear);
+    let record = fixture.manager().load("worker").unwrap();
     assert_eq!(
-        record.reasoning_effort, None,
-        "(a) {:?}",
+        record.reasoning_effort.as_deref(),
+        Some("high"),
+        "{:?}",
         record.args_change
     );
-    // (b) a set-effort after the clear survives the next clear.
-    manager.set_effort("worker", "medium", false).unwrap();
-    manager
+}
+
+#[test]
+fn a_set_effort_during_an_override_survives_the_clear() {
+    // Round 12 SHOULD 4: set --effort=low; set-effort medium while the
+    // override stands; a set that does not touch effort; clear. The
+    // set-effort is the operator's, so the clear keeps medium.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    add(&fixture, "--effort=low");
+    fixture
+        .manager()
+        .set_effort("worker", "medium", false)
+        .unwrap();
+    add(&fixture, "--strict-mcp-config");
+    set(&fixture, LaunchArgsChange::Clear);
+    let record = fixture.manager().load("worker").unwrap();
+    assert_eq!(
+        record.reasoning_effort.as_deref(),
+        Some("medium"),
+        "{:?}",
+        record.args_change
+    );
+}
+
+#[test]
+fn a_clear_without_an_override_changes_and_logs_nothing() {
+    // Round 12 MUST: a clear with no override must not leave a log entry
+    // that a later clear could revert to. set-effort medium; clear (no
+    // override: the record stays byte-identical); set-effort low; a set
+    // that does not touch effort; clear -> low, the operator's last level.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    fixture
+        .manager()
+        .set_effort("worker", "medium", false)
+        .unwrap();
+    let path = fixture.root.join("registry/agents/worker/agent.json");
+    let before = fs::read(&path).unwrap();
+    let cleared = fixture
+        .manager()
         .set_launch_args("worker", &LaunchArgsChange::Clear)
         .unwrap();
-    let record = manager.load("worker").unwrap();
-    assert_eq!(record.reasoning_effort.as_deref(), Some("medium"), "(b)");
+    assert_eq!(cleared["cleared"], false);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before,
+        "a no-op clear rewrote the record"
+    );
+    fixture
+        .manager()
+        .set_effort("worker", "low", false)
+        .unwrap();
+    add(&fixture, "--strict-mcp-config");
+    set(&fixture, LaunchArgsChange::Clear);
+    let record = fixture.manager().load("worker").unwrap();
+    assert_eq!(
+        record.reasoning_effort.as_deref(),
+        Some("low"),
+        "{:?}",
+        record.args_change
+    );
 }
 
 #[test]
@@ -867,4 +958,535 @@ fn a_muse_ultra_lane_refuses_a_same_pane_restart() {
         "{error}"
     );
     assert!(fixture.client.ended.lock().unwrap().is_empty());
+}
+
+#[test]
+fn set_and_clear_leave_a_lean_lanes_live_settings_file_alone() {
+    // Round 12 MUST: set computes the stored vector without lean, so it
+    // never rewrites the running lane's settings file (nor rebuilds its
+    // hook from the setter's executable); the next real launch renders
+    // lean (lean_set_then_revive_renders_lean_and_no_mcp).
+    let fixture = Fixture::new();
+    write_launch_profiles(
+        &fixture,
+        &json!({"lean": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions"],
+            "coordinator_lean": {"bash_timeout_seconds": 20, "lanes": ["lead-hands"]},
+        }}),
+    );
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    let manager = fixture.manager();
+    manager
+        .start_with_reasoning_effort(
+            "lead",
+            &fixture.root,
+            "high",
+            StartOptions {
+                harness: "claude".to_owned(),
+                profile: Some("lean".to_owned()),
+                harness_args: vec!["--dangerously-skip-permissions".to_owned()],
+                no_mcp_servers: true,
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    // The live lane's settings file, with content no render produces.
+    let settings = crate::lean::settings_path(&manager.registry, "lead");
+    agent::create_private_directory(
+        settings.parent().unwrap(),
+        "test lean settings",
+        false,
+        true,
+    )
+    .unwrap();
+    agent::atomic_json(&settings, &json!({"written-by": "the running lane"})).unwrap();
+    let before = fs::read(&settings).unwrap();
+    let inode = fs::metadata(&settings).unwrap().ino();
+    manager
+        .set_launch_args("lead", &LaunchArgsChange::Add("--effort=low".to_owned()))
+        .unwrap();
+    assert_eq!(
+        fs::read(&settings).unwrap(),
+        before,
+        "set rewrote the live settings file"
+    );
+    assert_eq!(fs::metadata(&settings).unwrap().ino(), inode);
+    let ours = settings.display().to_string();
+    let record = manager.load("lead").unwrap();
+    assert!(
+        !record.arguments.contains(&ours),
+        "set stored a lean rendering: {:?}",
+        record.arguments
+    );
+    manager
+        .set_launch_args("lead", &LaunchArgsChange::Clear)
+        .unwrap();
+    assert_eq!(
+        fs::read(&settings).unwrap(),
+        before,
+        "clear rewrote the live settings file"
+    );
+    assert_eq!(fs::metadata(&settings).unwrap().ino(), inode);
+}
+
+#[test]
+fn status_and_list_redact_the_last_change_log() {
+    // Round 12 MUST (#1937): args_change carries the old and new base
+    // (profile argv, MCP config paths); human-facing rows redact it as
+    // they redact the top-level vectors.
+    // A launch value in the profile argv (secret-looking options are
+    // refused at profile load, so a plain value stands in for one).
+    let token = "private-prompt-2558";
+    let fixture = Fixture::new();
+    let cfg = fixture.root.join("private-servers-2558.json");
+    write_launch_profiles(
+        &fixture,
+        &json!({"p": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions", format!("--append-system-prompt={token}")],
+        }}),
+    );
+    fs::write(&cfg, "{\"mcpServers\":{}}\n").unwrap();
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    let manager = fixture.manager();
+    manager
+        .start_with_reasoning_effort(
+            "worker",
+            &fixture.root,
+            "high",
+            StartOptions {
+                harness: "claude".to_owned(),
+                profile: Some("p".to_owned()),
+                harness_args: vec![
+                    "--dangerously-skip-permissions".to_owned(),
+                    format!("--append-system-prompt={token}"),
+                ],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    add(&fixture, "--strict-mcp-config");
+    add(&fixture, &format!("--mcp-config={}", cfg.display()));
+    // The stored log really carries both values (the test is not vacuous).
+    let stored = manager
+        .load("worker")
+        .unwrap()
+        .args_change
+        .unwrap()
+        .to_string();
+    assert!(stored.contains(token), "{stored}");
+    assert!(stored.contains("private-servers-2558"), "{stored}");
+    let shown = manager.status("worker").unwrap();
+    let listed = json!(manager.list().unwrap()).to_string();
+    for text in [shown.to_string(), listed] {
+        assert!(!text.contains(token), "{text}");
+        assert!(!text.contains("private-servers-2558"), "{text}");
+    }
+    assert_eq!(
+        shown["args_change"]["previous"],
+        json!([
+            "--dangerously-skip-permissions",
+            "--append-system-prompt=<set>",
+            "--strict-mcp-config"
+        ])
+    );
+    let full = manager.status_showing("worker", true).unwrap().to_string();
+    assert!(full.contains(token), "--show-argv keeps the values: {full}");
+}
+
+#[test]
+fn a_profile_with_an_unpinned_mcp_config_is_named_when_set_refuses() {
+    // Round 11 NIT: the refusal names the profile's own --mcp-config, not
+    // the change; adding --strict-mcp-config still pins it.
+    let fixture = Fixture::new();
+    let cfg = fixture.root.join("servers.json");
+    fs::write(&cfg, "{\"mcpServers\":{}}\n").unwrap();
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    let mcp = format!("--mcp-config={}", cfg.display());
+    write_launch_profiles(
+        &fixture,
+        &json!({"p": {
+            "harness": "claude", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--dangerously-skip-permissions", mcp],
+        }}),
+    );
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .start_with_reasoning_effort(
+            "worker",
+            &fixture.root,
+            "high",
+            StartOptions {
+                harness: "claude".to_owned(),
+                profile: Some("p".to_owned()),
+                harness_args: vec!["--dangerously-skip-permissions".to_owned(), mcp.clone()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let error = fixture
+        .manager()
+        .set_launch_args("worker", &LaunchArgsChange::Add("--effort=low".to_owned()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("launch profile \"p\""), "{error}");
+    assert!(error.contains("profiles.json"), "{error}");
+    add(&fixture, "--strict-mcp-config");
+    let record = fixture.manager().load("worker").unwrap();
+    assert!(
+        record.arguments.contains(&"--strict-mcp-config".to_owned()),
+        "{:?}",
+        record.arguments
+    );
+}
+
+#[test]
+fn a_hand_edited_override_carrying_effort_refuses_the_relaunch() {
+    // Round 12 NIT: set structures effort into reasoning_effort, so an
+    // override with an effort form was edited by hand; relaunching it
+    // would pass two efforts, so the relaunch refuses by name.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    let mut record = fixture.manager().load("worker").unwrap();
+    record.args_override = Some(vec![
+        "--dangerously-skip-permissions".to_owned(),
+        "--effort=max".to_owned(),
+    ]);
+    fixture.manager().save(&record).unwrap();
+    kill(&fixture, &record);
+    let error = fixture
+        .manager()
+        .revive("worker", false, Some(&record.token), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("effort argument \"--effort=max\""),
+        "{error}"
+    );
+    assert!(error.contains("--clear-args"), "{error}");
+}
+
+#[test]
+fn status_reports_a_refused_next_launch_instead_of_the_recorded_vector() {
+    // Round 12 NIT: a vector the next launch would refuse shows as an
+    // error, never as the recorded vector passed off as the next launch.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    let mut record = fixture.manager().load("worker").unwrap();
+    record.args_override = Some(vec![
+        "--dangerously-skip-permissions".to_owned(),
+        "--settings=/hand-edited.json".to_owned(),
+    ]);
+    fixture.manager().save(&record).unwrap();
+    let shown = fixture.manager().status("worker").unwrap();
+    assert_eq!(shown["effective_args"], Value::Null, "{shown}");
+    assert_eq!(shown["effective_args_error"], EFFECTIVE_ARGS_REFUSED);
+    let full = fixture.manager().status_showing("worker", true).unwrap();
+    assert_eq!(full["effective_args"], Value::Null, "{full}");
+    let reason = full["effective_args_error"].as_str().unwrap();
+    assert!(reason.contains("not allowed with set"), "{reason}");
+}
+
+#[test]
+fn a_codex_override_status_composes_like_a_relaunch() {
+    // Round 11/12 SHOULD: status of a Codex set record carries
+    // --no-alt-screen once, the structured effort, then the base.
+    let fixture = Fixture::new();
+    profiled(&fixture, "codex");
+    add(&fixture, "--config=model_reasoning_effort=low");
+    let full = fixture.manager().status_showing("worker", true).unwrap();
+    assert_eq!(
+        full["effective_args"],
+        json!([
+            "--no-alt-screen",
+            "--config",
+            "model_reasoning_effort=low",
+            "--yolo"
+        ]),
+        "{full}"
+    );
+    let shown = fixture.manager().status("worker").unwrap();
+    assert_eq!(
+        shown["effective_args"],
+        json!(["--no-alt-screen", "--config", "<set>", "--yolo"]),
+        "{shown}"
+    );
+}
+
+/// The unredacted `effective_args` of `worker`'s status row.
+fn shown_effective_args(fixture: &Fixture) -> Vec<String> {
+    let row = fixture.manager().status_showing("worker", true).unwrap();
+    serde_json::from_value(row["effective_args"].clone()).unwrap()
+}
+
+#[test]
+fn codex_no_mcp_disables_stay_single_across_renders() {
+    // Round 11/12 SHOULD: every render strips the recorded per-server
+    // disables before adding the current ones, so set, status and revive
+    // never repeat one and a stale one never survives.
+    let fixture = Fixture::new();
+    write_launch_profiles(
+        &fixture,
+        &json!({"quiet": {
+            "harness": "codex", "mode": "interactive", "reasoning_effort": "high",
+            "argv": ["--yolo"], "no_mcp_servers": true,
+        }}),
+    );
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    let manager = fixture.manager();
+    manager
+        .start_with_reasoning_effort(
+            "worker",
+            &fixture.root,
+            "high",
+            StartOptions {
+                harness: "codex".to_owned(),
+                profile: Some("quiet".to_owned()),
+                harness_args: vec!["--yolo".to_owned()],
+                no_mcp_servers: true,
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let stale = "mcp_servers.agentctl-test-absent.enabled=false".to_owned();
+    let mut record = manager.load("worker").unwrap();
+    for _ in 0..2 {
+        record.arguments.extend(["-c".to_owned(), stale.clone()]);
+    }
+    manager.save(&record).unwrap();
+    let disables = |vector: &[String]| -> Vec<String> {
+        vector
+            .iter()
+            .filter(|item| item.starts_with("mcp_servers.") && item.ends_with(".enabled=false"))
+            .cloned()
+            .collect()
+    };
+    let check = |label: &str, vector: &[String]| {
+        let found = disables(vector);
+        assert!(!found.contains(&stale), "{label}: {vector:?}");
+        let mut unique = found.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            found.len(),
+            "{label} repeats a disable: {vector:?}"
+        );
+    };
+    let first = shown_effective_args(&fixture);
+    check("status", &first);
+    add(&fixture, "--config=model_reasoning_effort=low");
+    let once = manager.load("worker").unwrap();
+    check("first set", &once.arguments);
+    add(&fixture, "--config=model_reasoning_effort=medium");
+    let twice = manager.load("worker").unwrap();
+    check("second set", &twice.arguments);
+    assert_eq!(disables(&once.arguments), disables(&twice.arguments));
+    assert_eq!(disables(&first), disables(&twice.arguments));
+    let shown = shown_effective_args(&fixture);
+    check("status after set", &shown);
+    assert_eq!(disables(&shown), disables(&twice.arguments));
+    kill(&fixture, &twice);
+    manager
+        .revive("worker", false, Some(&twice.token), TIMEOUT)
+        .unwrap();
+    let revived = manager.load("worker").unwrap();
+    check("revive", &revived.arguments);
+    assert_eq!(disables(&revived.arguments), disables(&twice.arguments));
+}
+
+#[test]
+fn set_refuses_the_designated_coordinator_unless_allowed() {
+    // Round 13 SHOULD 1: before anything is written, set refuses the
+    // designated coordinator (older builds would stop finding it); the
+    // allowing form changes it and warns; a clear is never refused.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    let manager = fixture.manager();
+    manager
+        .coordinator_set_in("worker", &fixture.root.join("teams-state"))
+        .unwrap();
+    let path = fixture.root.join("registry/agents/worker/agent.json");
+    let before = fs::read(&path).unwrap();
+    let error = manager
+        .set_launch_args("worker", &LaunchArgsChange::Add("--effort=low".to_owned()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("designated coordinator"), "{error}");
+    assert!(error.contains("--allow-coordinator"), "{error}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before,
+        "a refused set wrote the record"
+    );
+    let allowed = manager
+        .set_launch_args_allowing(
+            "worker",
+            &LaunchArgsChange::Add("--effort=low".to_owned()),
+            true,
+        )
+        .unwrap();
+    assert!(
+        allowed["warning"]
+            .as_str()
+            .is_some_and(|text| text.contains("designated coordinator")),
+        "{allowed}"
+    );
+    assert_eq!(effort_of(&fixture).as_deref(), Some("low"));
+    let cleared = manager
+        .set_launch_args("worker", &LaunchArgsChange::Clear)
+        .unwrap();
+    assert_eq!(cleared["cleared"], true, "{cleared}");
+    assert_eq!(effort_of(&fixture).as_deref(), Some("high"));
+}
+
+#[test]
+fn set_and_clear_report_the_declared_effort_before_and_after() {
+    // Round 13 SHOULD 2 (owner rule 319): every set and clear result says
+    // what the declared effort was and is; a non-coordinator gets no warning.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    let manager = fixture.manager();
+    let report = |change: LaunchArgsChange| manager.set_launch_args("worker", &change).unwrap();
+    let lowered = report(LaunchArgsChange::Add("--effort=low".to_owned()));
+    assert_eq!(lowered["previous_effort"], "high", "{lowered}");
+    assert_eq!(lowered["declared_effort"], "low", "{lowered}");
+    assert!(lowered.get("warning").is_none(), "{lowered}");
+    let pinned = report(LaunchArgsChange::Add("--strict-mcp-config".to_owned()));
+    assert_eq!(pinned["previous_effort"], "low", "{pinned}");
+    assert_eq!(pinned["declared_effort"], "low", "{pinned}");
+    let cleared = report(LaunchArgsChange::Clear);
+    assert_eq!(cleared["previous_effort"], "low", "{cleared}");
+    assert_eq!(cleared["declared_effort"], "high", "{cleared}");
+    let again = report(LaunchArgsChange::Clear);
+    assert_eq!(again["cleared"], false, "{again}");
+    assert_eq!(again["previous_effort"], "high", "{again}");
+    assert_eq!(again["declared_effort"], "high", "{again}");
+}
+
+#[test]
+fn a_set_effort_back_to_the_set_level_is_still_kept_by_clear() {
+    // Round 13 NIT: set low; set-effort medium; set-effort low; clear.
+    // The operator chose low after the set, so the clear keeps it even
+    // though it equals the level the set recorded.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    add(&fixture, "--effort=low");
+    for level in ["medium", "low"] {
+        fixture
+            .manager()
+            .set_effort("worker", level, false)
+            .unwrap();
+    }
+    set(&fixture, LaunchArgsChange::Clear);
+    let record = fixture.manager().load("worker").unwrap();
+    assert_eq!(
+        record.reasoning_effort.as_deref(),
+        Some("low"),
+        "{:?}",
+        record.args_change
+    );
+}
+
+#[test]
+fn set_and_clear_drop_an_observed_effort_fallback_only_when_the_effort_changes() {
+    // Round 13 NIT: as set-effort does, a recorded effort switch
+    // supersedes an observed fallback; an unchanged effort keeps it.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    let observe = |level: &str| {
+        let mut record = fixture.manager().load("worker").unwrap();
+        record.effective_reasoning_effort = Some(level.to_owned());
+        fixture.manager().save(&record).unwrap();
+    };
+    let observed = || {
+        fixture
+            .manager()
+            .load("worker")
+            .unwrap()
+            .effective_reasoning_effort
+    };
+    observe("medium");
+    add(&fixture, "--effort=low");
+    assert_eq!(observed(), None, "set changed the effort");
+    observe("medium");
+    add(&fixture, "--strict-mcp-config");
+    assert_eq!(observed().as_deref(), Some("medium"), "effort unchanged");
+    set(&fixture, LaunchArgsChange::Clear);
+    assert_eq!(observed(), None, "clear changed the effort back to high");
+}
+
+#[test]
+fn a_corrupt_designation_refuses_a_set_but_never_blocks_the_clear() {
+    // Round 13 delta NIT 1: a change that stamps the record fails closed
+    // on an unreadable designation; the clear (the rollback) never reads it.
+    let fixture = Fixture::new();
+    profiled(&fixture, "claude");
+    add(&fixture, "--effort=low");
+    let designation = fixture.root.join("registry/coordinator.json");
+    fs::write(&designation, "{not json").unwrap();
+    fs::set_permissions(&designation, fs::Permissions::from_mode(0o600)).unwrap();
+    let path = fixture.root.join("registry/agents/worker/agent.json");
+    let before = fs::read(&path).unwrap();
+    assert!(
+        fixture
+            .manager()
+            .set_launch_args(
+                "worker",
+                &LaunchArgsChange::Add("--strict-mcp-config".to_owned())
+            )
+            .is_err(),
+        "a set must fail closed on an unreadable designation"
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let cleared = fixture
+        .manager()
+        .set_launch_args("worker", &LaunchArgsChange::Clear)
+        .unwrap();
+    assert_eq!(cleared["cleared"], true, "{cleared}");
+    assert_eq!(effort_of(&fixture).as_deref(), Some("high"));
+}
+
+#[test]
+fn a_headless_designated_coordinator_is_neither_refused_nor_warned() {
+    // Round 13 delta NIT 2: a headless record carries no stamp, so older
+    // builds keep reading it; the reader-skew refusal and warning would be
+    // untrue for it.
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    manager
+        .coordinator_set_in("lead", &fixture.root.join("teams-state"))
+        .unwrap();
+    let changed = manager
+        .set_launch_args("lead", &LaunchArgsChange::Add("--effort=high".to_owned()))
+        .unwrap();
+    assert!(changed.get("warning").is_none(), "{changed}");
+    assert_eq!(changed["declared_effort"], "high", "{changed}");
 }

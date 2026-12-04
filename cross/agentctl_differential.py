@@ -637,6 +637,68 @@ def _launch_specs(harness: Harness, report: Report) -> None:
           ("profiles", "--cwd", "<ROOT>"), 75)
 
 
+def _set_record_status(harness: Harness, report: Report, case: PairCase) -> None:
+    """A record `agentctl set` changed (#2558): override, structured effort and
+    last-change log written into both editions' copies; both compose the same
+    next-launch vector and redact the log the same way."""
+    token = "sk-cross-token-2558"
+    base = ["--dangerously-enable-internet-mode", "--dangerously-bypass-approvals-and-sandbox"]
+    originals: dict[Path, bytes] = {}
+    for root in (case.python_root, case.rust_root):
+        path = root / "registry/agents/worker/agent.json"
+        originals[path] = path.read_bytes()
+        record = _record_document(path)
+        record["args_override"] = base
+        record["reasoning_effort"] = "low"
+        record["args_change"] = {
+            "change": "set", "by": "cli", "at": 0.0,
+            "previous": [*base, f"--api-key={token}"], "arguments": base,
+            "previous_reasoning_effort": "ultra", "reasoning_effort": "low",
+            "effort_before_override": "ultra",
+        }
+        path.write_text(json.dumps(record), encoding="utf-8")
+    expected = ["--no-alt-screen", "--model", "gpt-6-astra", "--config",
+                "model_reasoning_effort=low", *base]
+    rows: dict[str, list[object]] = {}
+    for view in ("--show-argv", None):
+        arguments = ("status", "worker", *((view,) if view else ()), *_COMMON)
+        python, rust = harness.invoke(case, arguments)
+        label = f"set-record/status{'-show-argv' if view else ''}"
+        values: list[object] = []
+        for outcome in (python, rust):
+            try:
+                row: object = json.loads(outcome.stdout)
+            except ValueError:
+                row = None
+            values.append(row)
+        rows[label] = values
+        python_row, rust_row = values
+        report.require(
+            label + "/agree",
+            python.returncode == rust.returncode == 0
+            and isinstance(python_row, dict) and isinstance(rust_row, dict)
+            and python_row.get("effective_args") == rust_row.get("effective_args")
+            and python_row.get("args_override") == rust_row.get("args_override")
+            and python_row.get("args_change") == rust_row.get("args_change"),
+            f"editions disagree on a set record: python={python!r} rust={rust!r}",
+        )
+    shown = rows["set-record/status-show-argv"][1]
+    report.require(
+        "set-record/effective-args",
+        isinstance(shown, dict) and shown.get("effective_args") == expected,
+        f"composed next launch is not the relaunch vector: {shown!r}",
+    )
+    redacted = rows["set-record/status"]
+    report.require(
+        "set-record/redacted",
+        all(token not in json.dumps(row) for row in redacted),
+        f"a human-facing row printed the change log's value: {redacted!r}",
+    )
+    # The rest of the group sees the record as start wrote it.
+    for path, content in originals.items():
+        path.write_bytes(content)
+
+
 def _profiles(harness: Harness, report: Report) -> None:
     document = {
         "schema": "agentctl-profiles/v1",
@@ -774,6 +836,8 @@ def _profiles(harness: Harness, report: Report) -> None:
             _state(root).get("launch_arguments") == expected[profile]
             for root in (case.python_root, case.rust_root)
         ), "profile argv changed, split, or reordered")
+        if profile == "astra-ultra":
+            _set_record_status(harness, report, case)
         if profile == "sol":
             # The Rust start would contact a real agentcloud service, so only the Python
             # refusal is exercised here; the Rust launcher is covered by its own tests.

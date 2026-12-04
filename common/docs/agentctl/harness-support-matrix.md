@@ -91,6 +91,8 @@ Every cell names its code path. Paths are relative to this repository;
 | Masked paths (`masked_paths`, #2163) | none | none | supported | none | partial (Muse only) |
 | No MCP servers (`no_mcp_servers`, #2163) | supported | partial | none | none | partial (Claude only) |
 | Coordinator-lean launch (`coordinator_lean`, #2322) | supported | none | none | none | partial (Claude only) |
+| Launch-argument overrides (`agentctl set --args`, #2558) | supported | partial (effort only) | partial (effort only) | none | supported (Claude and Muse) |
+| Strict MCP pin (`strict_mcp_config`, #2558) | supported | none | none | none | partial (Claude only) |
 | Transient-failure recovery | supported | supported | none | none | none |
 | Stalled-goal resume | none | supported | none | none | none |
 
@@ -1133,6 +1135,38 @@ with Claude Code 2.1.319).
 - **Headless**: Claude only. It is rendered at every wrapper launch, like
   the no-MCP arguments. A takeover's interactive session is the owner's
   own and is not lean.
+
+### Launch-argument overrides (`agentctl set --args`, #2558)
+
+`agentctl set NAME --args/--add-arg/--remove-arg/--clear-args` records a
+per-agent override of the launch profile's argv, applied at the next
+launch or restart (never forcing one) by every relaunch path through one
+renderer (`render_relaunch_arguments` in `rs/agentctl/src/subagents.rs`),
+which re-checks the stored override. Only an allow-list may change
+(`check_set_allow_list` in `rs/agentctl/src/profiles.rs`): the strict-MCP
+pin and the harness's own effort form, which moves into the record's
+reasoning effort. Supported for profiled interactive records with a launch
+spec, and for headless records; other kinds refuse by name. The Python
+edition reads and status-reports the override and refuses the Rust-only
+renderings by name; only the Rust edition writes one.
+
+- **Claude Code**: supported — `--strict-mcp-config`, `--mcp-config <private file>` and `--effort`.
+- **Codex**: partial — the effort form only (`-c model_reasoning_effort=…`).
+- **Muse**: partial — the effort form only (`--reasoning-effort`).
+- **Unknown TUI**: none — nothing is on its allow-list.
+- **Headless**: Claude and Muse, with the headless adapter's own argument check.
+
+### Strict MCP pin (`strict_mcp_config`, #2558)
+
+A Claude launch profile may pin its MCP servers to one config file
+(`strict_mcp_config`, an absolute path checked at load and existing at
+every launch); agentctl renders `--strict-mcp-config --mcp-config <path>`
+at start and at every relaunch, replacing any earlier pin.
+
+- **Claude Code**: supported.
+- **Codex, Muse, Unknown TUI**: none — the key is refused at load for any
+  other harness.
+- **Headless**: Claude only, through the same renderer.
 
 ### Transient-failure recovery; stalled-goal resume
 

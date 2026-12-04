@@ -73,6 +73,10 @@ const BRACKETED_PASTE_START: &str = "\u{1b}[200~";
 const BRACKETED_PASTE_END: &str = "\u{1b}[201~";
 const MAX_AGENT_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+/// A status row's `effective_args_error` without `--show-argv` (#2558):
+/// the reason itself can quote a launch value.
+const EFFECTIVE_ARGS_REFUSED: &str =
+    "the next launch would refuse these launch arguments; status --show-argv names the reason";
 /// Visible rows read to find a running turn and the input queued behind it.
 const TURN_SCREEN_LINES: usize = 200;
 /// How many agents one `list` probes at once (#2573 agentctl-list-fast):
@@ -11479,6 +11483,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         record.reasoning_effort = Some(level.to_owned());
         // A recorded switch supersedes any earlier observed fallback until relaunch.
         record.effective_reasoning_effort = None;
+        // #2558: a level chosen after a launch-argument change is the
+        // operator's; a later --clear-args keeps it.
+        if let Some(change) = record.args_change.as_mut().and_then(Value::as_object_mut) {
+            change.insert(control::EFFORT_SET_SINCE.to_owned(), json!(true));
+        }
         self.save(&record)?;
         let applies = if record.is_headless() {
             "next run-headless launch (restart the wrapper or its unit to apply now); the running turn is unchanged"
@@ -13387,10 +13396,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// relaunch paths compose it (#2558): the base (the record's override,
     /// else its profile's argv, else its recorded user arguments) with
     /// structured effort/model and the profile's strict-MCP pin.
-    fn next_launch_args(&self, record: &AgentRecord) -> Vec<String> {
+    fn next_launch_args(&self, record: &AgentRecord) -> Result<Vec<String>> {
         // Status names the same rendered vector a relaunch would use.
         // Lean settings are launch-time files, so status renders the
         // MCP, strict and safety parts and names the lean policy apart.
+        // A vector the next launch would refuse is an error, never the
+        // recorded vector passed off as the next one (round-12 NIT).
         let arguments = if record.is_headless() {
             record.arguments.clone()
         } else if let Some(base) = &record.args_override {
@@ -13400,19 +13411,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .clone()
                 .or_else(|| profile.as_ref().and_then(|p| p.reasoning_effort.clone()));
             let mut composed =
-                crate::profiles::reasoning_arguments(&record.harness, effort.as_deref())
-                    .unwrap_or_default();
+                crate::profiles::reasoning_arguments(&record.harness, effort.as_deref())?;
             composed.extend(base.iter().cloned());
             let declared_model = record
                 .declared_model()
                 .or_else(|| profile.as_ref().and_then(|p| p.model.clone()));
-            harness_arguments(&record.harness, declared_model.as_deref(), None, &composed)
-                .unwrap_or(composed)
+            harness_arguments(&record.harness, declared_model.as_deref(), None, &composed)?
         } else {
             record.arguments.clone()
         };
         self.render_relaunch_arguments(record, arguments, false)
-            .unwrap_or_else(|_| record.arguments.clone())
     }
 
     /// The one relaunch renderer (#2558): in start's order it
@@ -13441,6 +13449,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         record.name
                     ))
                 })?;
+            // `set` structures effort into reasoning_effort; an override
+            // carrying an effort form was edited by hand and would launch
+            // with two efforts (round-12 NIT).
+            if let Some(flag) = crate::profiles::effort_unit_flag(&record.harness, overridden) {
+                return Err(fail(format!(
+                    "the stored launch-argument override carries the effort argument {flag:?}, which set never stores (effort is the record's reasoning effort: agentctl set-effort); clear the override with `agentctl set {} --clear-args`",
+                    record.name
+                )));
+            }
         }
         let mut arguments = arguments;
         let no_mcp = profile
@@ -14132,12 +14149,25 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // model/effort + strict pin), as the relaunch paths build it.
         // Inserted after the row's redaction above, so redact here too:
         // human-facing rows never carry launch values (#1937).
-        let effective_args = self.next_launch_args(record);
-        result["effective_args"] = json!(if show_argv {
-            effective_args.clone()
-        } else {
-            launch_spec::redacted_argv(&effective_args, false)
-        });
+        match self.next_launch_args(record) {
+            Ok(effective_args) => {
+                result["effective_args"] = json!(if show_argv {
+                    effective_args
+                } else {
+                    launch_spec::redacted_argv(&effective_args, false)
+                });
+            }
+            Err(error) => {
+                // The reason can quote a launch value (an MCP config
+                // path), so only --show-argv rows carry it (#1937).
+                result["effective_args"] = Value::Null;
+                result["effective_args_error"] = json!(if show_argv {
+                    error.to_string()
+                } else {
+                    EFFECTIVE_ARGS_REFUSED.to_owned()
+                });
+            }
+        }
         result["args_override"] = json!(if show_argv {
             record.args_override.clone()
         } else {

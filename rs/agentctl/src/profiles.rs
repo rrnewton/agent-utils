@@ -2612,6 +2612,44 @@ mod tests {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     #[test]
+    fn codex_server_names_take_the_table_head_once_sorted() {
+        // #2558 parity: the Python edition's codex_mcp_server_names_in
+        // gives the same list for the same text (its own test).
+        let text = "[mcp_servers.beta.env]\nX = 1\n[mcp_servers.\"alpha\"]\n  [mcp_servers.beta]\n[other]\n";
+        assert_eq!(codex_mcp_server_names(text), ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn effort_unit_flag_finds_only_the_harness_effort_form() {
+        let argv = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            effort_unit_flag("claude", &argv(&["--strict-mcp-config", "--effort", "max"])),
+            Some("--effort".to_owned())
+        );
+        assert_eq!(
+            effort_unit_flag(
+                "codex",
+                &argv(&["--yolo", "-c", "model_reasoning_effort=low"])
+            ),
+            Some("-c".to_owned())
+        );
+        assert_eq!(
+            effort_unit_flag("codex", &argv(&["--yolo", "-c", "x=1"])),
+            None
+        );
+        assert_eq!(
+            effort_unit_flag("claude", &argv(&["--strict-mcp-config", "--mcp-config=/p"])),
+            None
+        );
+        assert_eq!(effort_unit_flag("muse", &argv(&["--effort=max"])), None);
+    }
+
+    #[test]
     fn the_send_deadline_comes_from_settings_json_and_falls_back_to_ten_minutes() {
         // #702 send-hard-timeout: a missing file or key is the default without comment; a
         // usable value wins; anything unusable is the default with a warning, never an error;
@@ -3571,6 +3609,24 @@ fn allowed_unit(harness: &str, unit: &[String]) -> bool {
                         .is_some_and(|_| harness == "muse"))
         }
     }
+}
+
+/// The flag of the first unit of `argv` in the harness's effort form
+/// (#2558): `set` moves effort into the record's reasoning effort, so a
+/// stored launch-argument override never carries one, and a relaunch
+/// refuses a hand-edited override that does.
+pub(crate) fn effort_unit_flag(harness: &str, argv: &[String]) -> Option<String> {
+    arg_units(argv)
+        .into_iter()
+        .find(|unit| {
+            unit.first().is_some_and(|flag| {
+                !(flag == "--strict-mcp-config"
+                    || flag.starts_with("--strict-mcp-config=")
+                    || flag == "--mcp-config"
+                    || flag.starts_with("--mcp-config="))
+            }) && allowed_unit(harness, unit)
+        })
+        .and_then(|unit| unit.first().cloned())
 }
 
 /// Refuse a `set` change that touches anything outside the allow-list

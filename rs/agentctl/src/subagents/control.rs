@@ -2776,7 +2776,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// Change a registered agent's launch arguments (#2558): see
     /// [`LaunchArgsChange`]. Takes effect at the next launch or restart.
+    /// Refuses the designated coordinator; see [`Self::set_launch_args_allowing`].
     pub fn set_launch_args(&self, agent_name: &str, change: &LaunchArgsChange) -> Result<Value> {
+        self.set_launch_args_allowing(agent_name, change, false)
+    }
+
+    /// [`Self::set_launch_args`], changing the designated coordinator's
+    /// arguments too when `allow_coordinator` is set. A changed record is
+    /// stamped, and an agentctl build without overrides skips stamped records
+    /// in its registry scans, so its coordinator and caller lookups would stop
+    /// finding the coordinator. A clear is never refused: it removes the stamp.
+    pub fn set_launch_args_allowing(
+        &self,
+        agent_name: &str,
+        change: &LaunchArgsChange,
+        allow_coordinator: bool,
+    ) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         // An interrupted revive finishes from its journal, which would
         // overwrite this change: refuse by name, as refresh-profile does.
@@ -2812,12 +2827,41 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent {agent_name:?} was started from a launch profile but has no launch spec; stop it and start it again so a spec is recorded, then change its launch arguments"
             )));
         }
+        // Reader skew (round 13): refuse the designated coordinator before
+        // anything is written, unless the caller allows it. Only a change
+        // that stamps the record reads the designation: a clear (the
+        // rollback) is never blocked by an unreadable designation file, and
+        // a headless record carries no stamp, so older builds still read it.
+        let designated = !matches!(change, LaunchArgsChange::Clear)
+            && !record.is_headless()
+            && read_designation(&self.registry)?
+                .is_some_and(|designation| record.answers_to(&designation.token));
+        if designated && !allow_coordinator {
+            return Err(fail(format!(
+                "agent {agent_name:?} is the designated coordinator: set stamps its record, and an agentctl build without launch-argument overrides skips stamped records, so its coordinator and caller lookups (an older chat bridge or watcher, say) would stop finding this agent; nothing was changed. Pass --allow-coordinator once every agentctl reading this registry has the change"
+            )));
+        }
+        // Captured before anything below assigns an override or moves the
+        // effort (round-12 MUST): the effort a clear of the EXISTING
+        // override chain would restore, if any.
+        let carried_effort_origin = effort_a_clear_restores(&record);
         if let LaunchArgsChange::Clear = change {
+            // No override: the lane already launches its base arguments.
+            // Such a clear changes nothing and logs nothing, so it can
+            // never become the effort source of a later clear.
+            let Some(previous) = record.args_override.clone() else {
+                return Ok(super::launch_spec::redact_document(&json!({
+                    "name": record.name,
+                    "arguments": record.arguments,
+                    "previous": Vec::<String>::new(),
+                    "cleared": false,
+                    "previous_effort": record.reasoning_effort,
+                    "declared_effort": record.reasoning_effort,
+                })));
+            };
             // Back to the base: drop the override and rebuild the record
             // vector and the spec tail from the profile's current argv
             // (or the recorded user arguments), composed as a launch does.
-            let had_override = record.args_override.is_some();
-            let previous = record.args_override.clone().unwrap_or_default();
             record.args_override = None;
             let base = match record.profile.clone() {
                 Some(profile_name) => {
@@ -2834,73 +2878,67 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 None => record.user_args.clone(),
             };
-            if base.is_none() && had_override {
+            let Some(base) = base else {
                 return Err(fail(format!(
                     "agent {agent_name:?} has no recorded user arguments or launch profile to clear back to; restart the lane so they are recorded"
                 )));
-            }
-            // Effort reverts only to what the cleared change itself
-            // recorded (MUST round 10): a level set by set-effort is
-            // not the profile's business, and effort is never cleared
-            // to nothing by a profile that lost its level.
+            };
+            // Effort reverts only through the override chain's own log
+            // (round-12 MUST): to the effort before the chain's sets, when
+            // the last change was a SET and the lane's effort still equals
+            // what it recorded. A clear's entry is never a source, and a
+            // set-effort since that set is kept.
             let effort_before_clear = record.reasoning_effort.clone();
-            let last_change = record.args_change.clone();
-            let from_set = last_change
-                .as_ref()
-                .is_some_and(|change| change.get("cleared") != Some(&json!(true)));
-            let recorded_new = last_change
-                .as_ref()
-                .and_then(|change| change.get("reasoning_effort"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            if had_override && from_set && recorded_new == record.reasoning_effort {
-                if let Some(value) = last_change
-                    .as_ref()
-                    .and_then(|change| change.get("previous_reasoning_effort"))
-                {
-                    record.reasoning_effort = value.as_str().map(str::to_owned);
-                }
+            if let Some(origin) = carried_effort_origin {
+                record.reasoning_effort = origin;
+            }
+            // As set-effort does: a recorded switch supersedes an observed
+            // fallback until the next launch reports one again.
+            if record.reasoning_effort != effort_before_clear {
+                record.effective_reasoning_effort = None;
             }
             record.args_change = Some(json!({
+                "change": CHANGE_CLEAR,
                 "by": std::env::var("AGENTCTL_AGENT").unwrap_or_else(|_| "cli".to_owned()),
                 "at": SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
                 "previous": previous.clone(),
-                "arguments": record.arguments.clone(),
-                "cleared": had_override,
+                "arguments": base.clone(),
                 "previous_reasoning_effort": effort_before_clear,
                 "reasoning_effort": record.reasoning_effort,
             }));
-            if let Some(base) = base {
-                if let Some(change) = record.args_change.as_mut().and_then(|v| v.as_object_mut()) {
-                    change.insert("arguments".to_owned(), json!(base));
-                }
-                let composed = self.composed_launch(&record, &base)?;
-                let composed =
-                    self.render_relaunch_arguments(&record, composed, !record.is_headless())?;
-                record.arguments = composed.clone();
-                rewrite_spec_tail(&mut record, &composed);
-                // (The spec stamp below protects interactive records; headless
-                // records have no spec, so an older reader can drop this
-                // override on save. The CLI help names the rollout rule.)
-                if let Some(spec) = record
-                    .launch_spec
-                    .as_mut()
-                    .and_then(|spec| spec.as_object_mut())
-                {
-                    spec.insert(
-                        "schema".to_owned(),
-                        Value::String(super::launch_spec::SCHEMA.to_owned()),
-                    );
-                }
+            let composed = self.composed_launch(&record, &base)?;
+            // Never render lean here (round-12 MUST): lean rendering
+            // writes the live lane's settings file and names this
+            // command's executable in its hook; the next real launch
+            // renders it.
+            let composed = self.render_relaunch_arguments(&record, composed, false)?;
+            record.arguments = composed.clone();
+            rewrite_spec_tail(&mut record, &composed);
+            // Back to the v1 stamp: older builds read this record again.
+            // (A headless record has no spec to stamp; an older build keeps
+            // unknown keys on save and relaunches it from its recorded
+            // vector. The CLI help names the rollout rule.)
+            if let Some(spec) = record
+                .launch_spec
+                .as_mut()
+                .and_then(|spec| spec.as_object_mut())
+            {
+                spec.insert(
+                    "schema".to_owned(),
+                    Value::String(super::launch_spec::SCHEMA.to_owned()),
+                );
             }
             self.save(&record)?;
+            // Effort changes are intentional and visible (owner rule 319).
             return Ok(super::launch_spec::redact_document(&json!({
                 "name": record.name,
                 "arguments": record.arguments,
                 "previous": previous,
-                "cleared": had_override,
+                "cleared": true,
+                "previous_effort": effort_before_clear,
+                "declared_effort": record.reasoning_effort,
             })));
         }
         // The base the change edits (#2558 redesign): the existing
@@ -3026,6 +3064,27 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         }
+        // A base that itself carries an unpinned --mcp-config (the profile
+        // adds MCP servers) refuses every change that leaves it unpinned;
+        // say where it comes from instead of blaming the change (round 11).
+        let unpinned_mcp = |argv: &[String]| {
+            argv.iter()
+                .any(|item| item == "--mcp-config" || item.starts_with("--mcp-config="))
+                && !argv.iter().any(|item| {
+                    item == "--strict-mcp-config" || item.starts_with("--strict-mcp-config=")
+                })
+        };
+        if unpinned_mcp(&previous) && unpinned_mcp(&next) {
+            let source = match (&record.args_override, record.profile.as_deref()) {
+                (None, Some(profile_name)) if profile_argv.is_some() => {
+                    format!("launch profile {profile_name:?} (.agentctl/profiles.json) passes")
+                }
+                _ => format!("agent {agent_name:?}'s recorded launch arguments pass"),
+            };
+            return Err(fail(format!(
+                "{source} --mcp-config without --strict-mcp-config, which adds MCP servers; set refuses to change such launch arguments unless the change adds --strict-mcp-config; pin the profile with strict_mcp_config or remove its --mcp-config"
+            )));
+        }
         // Allow-list (#2558 policy): only the strict-MCP pin and the
         // harness's effort form may change here; everything else is the
         // launch profile's business.
@@ -3036,6 +3095,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // record's reasoning_effort, never the base vector.
         if let Some(level) = Self::extract_effort(&record.harness, &mut next)? {
             record.reasoning_effort = Some(level);
+        }
+        // As set-effort does: a recorded switch supersedes an observed
+        // fallback until the next launch reports one again.
+        if record.reasoning_effort != previous_reasoning_effort {
+            record.effective_reasoning_effort = None;
         }
         // Refuse a vector the next relaunch would refuse (#1822 checks),
         // with the effective effort (the record's, else the profile's).
@@ -3089,35 +3153,33 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )?;
             }
         }
-        // Store the fully rendered vector, exactly as start stores it
-        // (MUST2): relaunch paths that replay record.arguments must
-        // not lose the MCP/lean/safety rendering.
-        let composed = self.render_relaunch_arguments(&record, composed, !record.is_headless())?;
+        // Store the rendered vector (MUST2): MCP, strict and safety
+        // arguments, so relaunch paths that replay record.arguments keep
+        // them. Lean is NOT rendered here (round-12 MUST): it writes the
+        // live lane's settings file and names this command's executable
+        // in its hook; every real relaunch renders lean itself
+        // (finish_launch_plan, restart_with_resume, the headless launch).
+        let composed = self.render_relaunch_arguments(&record, composed, false)?;
         record.arguments = composed.clone();
-        record.args_override = Some(next.clone());
         // Who changed what (#2558 policy): caller, UTC time, old -> new.
-        // While an override exists, the change log keeps the effort
-        // from before the override's first change, so a later clear
-        // reverts the whole chain, not the last step.
-        let chain_previous_effort = if record.args_override.is_some() {
-            record
-                .args_change
-                .as_ref()
-                .and_then(|change| change.get("previous_reasoning_effort"))
-                .cloned()
-                .unwrap_or(previous_reasoning_effort.clone().into())
-        } else {
-            previous_reasoning_effort.clone().into()
-        };
+        // The effort a later clear restores: carried along an existing
+        // override chain while the lane's effort is still what the
+        // chain's last set recorded; otherwise (a new override, or a
+        // set-effort since the last set) the effort before this change.
+        let effort_before_override =
+            carried_effort_origin.unwrap_or_else(|| previous_reasoning_effort.clone());
+        record.args_override = Some(next.clone());
         record.args_change = Some(json!({
+            "change": CHANGE_SET,
             "by": std::env::var("AGENTCTL_AGENT").unwrap_or_else(|_| "cli".to_owned()),
             "at": SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
             "previous": previous,
             "arguments": next,
-            "previous_reasoning_effort": chain_previous_effort,
+            "previous_reasoning_effort": previous_reasoning_effort,
             "reasoning_effort": record.reasoning_effort,
+            "effort_before_override": effort_before_override,
         }));
         rewrite_spec_tail(&mut record, &composed);
         // An override present: stamp the spec so older binaries refuse
@@ -3133,11 +3195,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             );
         }
         self.save(&record)?;
-        Ok(super::launch_spec::redact_document(&json!({
+        // Effort changes are intentional and visible (owner rule 319).
+        let mut result = super::launch_spec::redact_document(&json!({
             "name": record.name,
             "arguments": next,
             "previous": previous,
-        })))
+            "previous_effort": previous_reasoning_effort,
+            "declared_effort": record.reasoning_effort,
+        }));
+        // Allowed on the designated coordinator (checked before any write):
+        // say what an older build now misses.
+        if designated {
+            result["warning"] = json!(format!(
+                "agent {agent_name:?} is the designated coordinator: an agentctl build without launch-argument overrides skips this record now, so its coordinator and caller lookups no longer find it; clear it with `agentctl set {agent_name} --clear-args` if one still reads this registry"
+            ));
+        }
+        Ok(result)
     }
 
     /// The control tree: the designated coordinator at the root, every agent under its nearest
@@ -3480,6 +3553,39 @@ fn spec_selector(spec: &Value) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// `args_change.change` of an entry `agentctl set` logged by changing
+/// the override (#2558).
+const CHANGE_SET: &str = "set";
+/// `args_change.change` of an entry logged by `--clear-args`.
+const CHANGE_CLEAR: &str = "clear";
+/// `args_change` key set-effort adds (#2558 round 13): the operator chose
+/// a level after the last set, so a clear keeps it.
+pub(super) const EFFORT_SET_SINCE: &str = "effort_set_since";
+
+/// The effort a clear of `record`'s override restores (#2558 round-12
+/// MUST), or `None` to leave the effort alone. Only an entry logged by a
+/// SET is a source, and only while no set-effort ran since it and the
+/// record's effort still equals the level that set recorded: a clear's own
+/// entry never is, and a level chosen since is kept. The inner `None` is
+/// "no effort".
+fn effort_a_clear_restores(record: &AgentRecord) -> Option<Option<String>> {
+    record.args_override.as_ref()?;
+    let last = record.args_change.as_ref()?;
+    if last.get("change") != Some(&json!(CHANGE_SET))
+        || last.get(EFFORT_SET_SINCE) == Some(&json!(true))
+    {
+        return None;
+    }
+    if *last.get("reasoning_effort")? != json!(record.reasoning_effort) {
+        return None;
+    }
+    match last.get("effort_before_override")? {
+        Value::Null => Some(None),
+        Value::String(level) => Some(Some(level.clone())),
+        _ => None,
+    }
 }
 
 /// Rewrite a launch spec's tail to `program + selector + composed`,

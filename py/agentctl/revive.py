@@ -20,7 +20,7 @@ from typing import cast
 from agentctl import agent, launch_spec, registry_layout, sender_header
 from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane, herdr_error_code, muse_hooks_trust_dialog
 from agentctl.errors import AgentDeliveryError, HerdrRunError, HerdrUnavailable, RecoveryAction, _with_recovery
-from agentctl.profiles import LaunchProfile, check_required_env, check_set_allow_list, configuration_root, effective_environment, enforce_safety_arguments, hooks_trust_policy, load_profiles, reasoning_arguments, require_permission_bypass, required_env_for_launch, validate_structured_harness_argument_conflicts
+from agentctl.profiles import LaunchProfile, check_required_env, check_stored_override, configuration_root, effective_environment, enforce_safety_arguments, hooks_trust_policy, load_profiles, reasoning_arguments, require_permission_bypass, required_env_for_launch, validate_structured_harness_argument_conflicts
 from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256,
     _PinnedAgentDirectory, _missing_target, _name, _native_session,
@@ -388,12 +388,10 @@ def _profile_refresh(manager: ManagedAgents, record: AgentRecord) -> _ProfileRef
             "which only the Rust edition of agentctl renders; relaunch it with the Rust agentctl"
         )
     if record.args_override is not None:
-        try:
-            check_set_allow_list(record.harness, list(selected.argv), list(record.args_override))
-        except AgentDeliveryError as error:
-            raise AgentDeliveryError(
-                f"{error}; clear the override with `agentctl set {record.name} --clear-args` or restore the launch profile"
-            ) from error
+        # As the Rust renderer: the allow-list against the profile's argv,
+        # and no effort form (set stores effort in reasoning_effort).
+        check_stored_override(
+            record.name, record.harness, list(selected.argv), list(record.args_override))
     base_argv = list(record.args_override) if record.args_override is not None else list(selected.argv)
     structured = (*reasoning_arguments(record.harness, declared_effort), *base_argv)
     launch_env = manager._project_launch_env()

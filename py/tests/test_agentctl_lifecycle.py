@@ -3728,3 +3728,147 @@ def test_python_save_stamps_a_set_record(
     document = json.loads(
         (tmp_path / "registry/agents/worker/agent.json").read_text(encoding="utf-8"))
     assert document["launch_spec"]["schema"] == "agentctl-launch-spec/v2-set"
+
+
+def _codex_profiles(tmp_path: Path, profiles: dict[str, object]) -> None:
+    subprocess.run(["/usr/bin/git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text(".agentctl/\n", encoding="utf-8")
+    directory = tmp_path / ".agentctl"
+    directory.mkdir(mode=0o700)
+    path = directory / "profiles.json"
+    path.write_text(json.dumps({"schema": "agentctl-profiles/v1", "profiles": profiles}),
+                    encoding="utf-8")
+    path.chmod(0o600)
+
+
+def test_status_redacts_the_last_change_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2558 round-12 MUST (#1937), Python edition: the last-change log's
+    # vectors redact in human-facing rows, as the top-level ones do.
+    token = "sk-test-token-2558"
+    manager, _fake, old = prepare_revive(
+        tmp_path, monkeypatch, harness="claude",
+        harness_args=("--dangerously-skip-permissions",))
+    old._unknown["args_change"] = {
+        "change": "set", "by": "cli", "at": 0.0,
+        "previous": ["--dangerously-skip-permissions", f"--api-key={token}"],
+        "arguments": ["--dangerously-skip-permissions", f"--api-key={token}",
+                      "--strict-mcp-config", "--mcp-config=/private-servers-2558.json"],
+        "previous_reasoning_effort": None, "reasoning_effort": None,
+        "effort_before_override": None,
+    }
+    manager._save(old)
+    shown = manager.status("worker")
+    for text in (json.dumps(shown), json.dumps(manager.list())):
+        assert token not in text
+        assert "private-servers-2558" not in text
+    change = cast(dict[str, object], shown["args_change"])
+    assert change["previous"] == ["--dangerously-skip-permissions", "--api-key=<set>"]
+    assert token in json.dumps(manager.status("worker", show_argv=True))
+
+
+def test_python_codex_override_status_composes_like_a_relaunch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2558 round 11/12 SHOULD, Python edition: the composed vector of a
+    # Codex set record (--no-alt-screen once, structured effort, base).
+    _codex_profiles(tmp_path, {"codex-p": {
+        "harness": "codex", "mode": "interactive", "reasoning_effort": "high",
+        "argv": ["--yolo"], "env": {}}})
+    manager, _fake, old = prepare_revive(
+        tmp_path, monkeypatch, harness="codex", profile="codex-p", harness_args=("--yolo",))
+    old.args_override = ["--yolo"]
+    old.reasoning_effort = "low"
+    manager._save(old)
+    assert manager.status("worker", show_argv=True)["effective_args"] == [
+        "--no-alt-screen", "--config", "model_reasoning_effort=low", "--yolo"]
+    assert manager.status("worker")["effective_args"] == [
+        "--no-alt-screen", "--config", "<set>", "--yolo"]
+
+
+def test_python_codex_no_mcp_status_renders_like_the_rust_edition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2558 round 11/12 SHOULD: as the Rust renderer, recorded per-server
+    # disables are stripped before the current ones are added, so a stale
+    # or repeated disable never shows.
+    import agentctl.profiles as profiles_module
+
+    _codex_profiles(tmp_path, {"codex-quiet": {
+        "harness": "codex", "mode": "interactive", "reasoning_effort": "high",
+        "argv": ["--yolo"], "env": {}, "no_mcp_servers": True}})
+    manager, _fake, old = prepare_revive(
+        tmp_path, monkeypatch, harness="codex", profile="codex-quiet", harness_args=("--yolo",))
+    original = list(old.arguments)
+    stale = "mcp_servers.agentctl-test-absent.enabled=false"
+    old.arguments = [*original, "-c", stale, "-c", stale]
+    manager._save(old)
+    monkeypatch.setattr(profiles_module, "codex_mcp_server_names", lambda: ["alpha", "beta"])
+    # raising=False: the same test runs against a build without the helper.
+    monkeypatch.setattr(profiles_module, "_codex_provider_mux_present", lambda: False,
+                        raising=False)
+    shown = manager.status("worker", show_argv=True)["effective_args"]
+    assert shown == [*original, "-c", "mcp_servers.alpha.enabled=false",
+                     "-c", "mcp_servers.beta.enabled=false"], shown
+
+
+def test_python_codex_server_names_match_the_rust_parsing() -> None:
+    # #2558 parity with profiles.rs codex_server_names_take_the_table_head_once_sorted.
+    from agentctl.profiles import codex_mcp_server_names_in
+
+    text = "[mcp_servers.beta.env]\nX = 1\n[mcp_servers.\"alpha\"]\n  [mcp_servers.beta]\n[other]\n"
+    assert codex_mcp_server_names_in(text) == ["alpha", "beta"]
+
+
+def test_python_revive_refuses_a_hand_edited_override_carrying_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2558 round-12 NIT, Python edition: set never stores effort in the
+    # override, so a relaunch refuses one that carries it.
+    _settings_profile(tmp_path)
+    manager, _fake, old = prepare_revive(
+        tmp_path, monkeypatch, harness="claude", profile="claude-recovery",
+        model="opus", harness_args=("--dangerously-skip-permissions",))
+    old.args_override = ["--dangerously-skip-permissions", "--effort=max"]
+    manager._save(old)
+    with pytest.raises(AgentDeliveryError, match="effort argument '--effort=max'"):
+        manager.revive("worker")
+
+
+def test_python_status_reports_a_refused_next_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2558 round-12 NIT, Python edition: a vector the next launch would
+    # refuse is an error in status, never the recorded vector.
+    _settings_profile(tmp_path)
+    manager, _fake, old = prepare_revive(
+        tmp_path, monkeypatch, harness="claude", profile="claude-recovery",
+        model="opus", harness_args=("--dangerously-skip-permissions",))
+    old.args_override = ["--dangerously-skip-permissions", "--settings=/hand-edited.json"]
+    manager._save(old)
+    shown = manager.status("worker")
+    assert shown["effective_args"] is None
+    assert shown["effective_args_error"] == subagents_module.EFFECTIVE_ARGS_REFUSED
+    full = manager.status("worker", show_argv=True)
+    assert full["effective_args"] is None
+    assert "not allowed with set" in cast(str, full["effective_args_error"])
+
+
+def test_python_codex_mux_probe_skips_an_unreadable_path_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2558 round-13 NIT: as the Rust probe, a PATH entry that cannot be
+    # read is skipped, never an error.
+    if os.geteuid() == 0:
+        pytest.skip("root reads a mode-000 directory, so nothing is unreadable")
+    import agentctl.profiles as profiles_module
+
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    closed.chmod(0)
+    try:
+        monkeypatch.setenv("PATH", f"{closed}{os.pathsep}{tmp_path / 'absent'}")
+        assert profiles_module._codex_provider_mux_present() is False
+    finally:
+        closed.chmod(0o700)

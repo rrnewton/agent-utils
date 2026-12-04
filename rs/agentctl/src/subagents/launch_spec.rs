@@ -429,6 +429,19 @@ pub(super) fn redact_document(document: &Value) -> Value {
             result[key] = json!(redacted_argv(&arguments, false));
         }
     }
+    // The last-change log carries the same vectors one level down (its
+    // old and new base: profile argv, MCP config paths).
+    if let Some(change) = result.get_mut("args_change").and_then(Value::as_object_mut) {
+        for key in ["previous", "arguments"] {
+            if let Some(arguments) = change.get(key).and_then(Value::as_array) {
+                let arguments: Vec<String> = arguments
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect();
+                change.insert(key.to_owned(), json!(redacted_argv(&arguments, false)));
+            }
+        }
+    }
     result
 }
 
