@@ -23202,11 +23202,19 @@ printf '%s\n' "$request" >> "$1" || exit 4
             .expect("save binding");
         let flipped = std::sync::atomic::AtomicBool::new(false);
         let loop_state = state.clone();
+        let alive_file = state.state_root().join("owner-loop-alive");
         run_headless_loop(&fixture, &state, DrainOptions::default(), move |_, _| {
-            if !flipped.swap(true, AtomicOrdering::SeqCst) {
-                // The bound agent stops after the loop has started:
-                // its record, which the startup reconcile read as
-                // running, now says stopped.
+            if !flipped.load(AtomicOrdering::SeqCst) {
+                // Flip only once the loop's first health tick proves the
+                // startup pass (with its startup reconcile) has finished:
+                // that tick writes owner-loop-alive inside the loop, after
+                // the startup reconcile has already read the record. On a
+                // build without the in-loop reconcile the binding then
+                // stays active and this test times out red.
+                if !alive_file.exists() {
+                    return false;
+                }
+                flipped.store(true, AtomicOrdering::SeqCst);
                 let path = directory.join("agent.json");
                 let mut record: Value =
                     serde_json::from_slice(&fs::read(&path).expect("bound record"))
