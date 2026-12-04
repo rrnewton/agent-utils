@@ -97,6 +97,49 @@ fn effort_argument_replaces_an_earlier_setting() {
 }
 
 #[test]
+fn headless_stop_checks_the_printed_marker_before_any_wrapper_contact() {
+    // #2743: the headless stop dispatch accepts the marker of its own
+    // generation (failing later for the absent wrapper, never as a
+    // replacement) and refuses a foreign marker as a replacement.
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    let wrong = manager
+        .stop_with_options(
+            "lead",
+            &StopOptions {
+                expected_token: Some("sha256:000000000000".to_owned()),
+                ..StopOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(wrong.to_string().contains("was replaced"), "{wrong}");
+    let error = manager
+        .stop_with_options(
+            "lead",
+            &StopOptions {
+                expected_token: Some(crate::subagents::token_marker(&record.token)),
+                ..StopOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(!error.to_string().contains("was replaced"), "{error}");
+    assert!(!error.to_string().contains(&record.token), "{error}");
+}
+
+#[test]
 fn headless_start_records_its_effort_and_set_effort_switches_it() {
     let fixture = Fixture::new();
     let manager = fixture.manager();

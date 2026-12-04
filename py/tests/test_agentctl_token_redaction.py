@@ -15,7 +15,7 @@ import pytest
 
 from agentctl import cli
 from agentctl.client import AgentPaneInfo, HerdrClient
-from agentctl.errors import AgentCtlError, RecoveryAction
+from agentctl.errors import AgentCtlError, AgentDeliveryError, RecoveryAction
 from agentctl.sessions import Sessions
 from agentctl.stop_recovery import stop_refusal_message
 from agentctl.subagents import redact_token_values, token_marker, token_matches
@@ -74,6 +74,18 @@ def test_redact_replaces_values_and_keeps_field_names() -> None:
     assert parsed["message_id"] == FAKE_TOKEN
 
 
+def test_stale_archive_name_stays_readable() -> None:
+    digest = "a" * 64
+    parsed = redact_token_values({
+        "name": "worker",
+        "archive": f"/r/archive/worker-stale-{digest}",
+        "token": FAKE_TOKEN,
+    })
+    assert isinstance(parsed, dict)
+    assert parsed["archive"] == f"/r/archive/worker-stale-{digest}"
+    assert parsed["token"] == token_marker(FAKE_TOKEN)
+
+
 def test_status_and_list_rows_redact_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -103,8 +115,35 @@ def test_marker_form_is_accepted_as_expected_token(
 ) -> None:
     sessions, token, _registry = _adopt(tmp_path, monkeypatch)
     assert sessions._load_expected("worker", token_marker(token)).token == token  # noqa: SLF001
-    with pytest.raises(Exception):
+    with pytest.raises(AgentDeliveryError):
         sessions._load_expected("worker", token_marker(OTHER_TOKEN))  # noqa: SLF001
+
+
+def test_adopt_failed_error_carries_marker_not_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentctl.subagents import AgentRecord as _Record
+
+    from .test_agentctl_adopt import _suggestion13_foreign_muse
+
+    sessions, fake, pane, _pastes = _suggestion13_foreign_muse(tmp_path, monkeypatch)
+    original_save = sessions._save  # noqa: SLF001
+
+    def save(record: object) -> None:
+        original_save(record)  # type: ignore[arg-type]
+        fake.harness_pids[pane] += 1
+
+    monkeypatch.setattr(sessions, "_save", save)
+    with pytest.raises(AgentDeliveryError) as refused:
+        sessions.adopt("foreign", pane_id=pane, expected_workspace="subagents",
+                       expected_cwd=str(tmp_path), harness="muse")
+    archived = list((sessions.registry / "archive").iterdir())
+    assert len(archived) == 1
+    token = _Record.load(archived[0] / "agent.json", "foreign").token
+    message = str(refused.value)
+    assert "diagnostic record archived at" in message
+    assert token not in message
+    assert token_marker(token) in message
 
 
 def test_recovery_command_carries_marker_not_value() -> None:

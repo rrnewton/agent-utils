@@ -153,13 +153,16 @@ fn rename_directory_noreplace_at(
     let error = std::io::Error::last_os_error();
     match error.raw_os_error() {
         Some(libc::EEXIST) => Err(fail(format!(
-            "refusing to replace existing agent archive {destination_name}",
+            "refusing to replace existing agent archive {}",
+            display_token_shapes(destination_name)
         ))),
         Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => Err(fail(
             "cannot archive agent: filesystem lacks atomic no-replace rename support",
         )),
         _ => Err(fail(format!(
-            "cannot archive agent {source_name} as {destination_name}: {error}",
+            "cannot archive agent {} as {}: {error}",
+            display_token_shapes(source_name),
+            display_token_shapes(destination_name)
         ))),
     }
 }
@@ -7420,6 +7423,55 @@ pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
     }
 }
 
+/// A directory or file name as it may be shown: token-shaped segments
+/// (a `<nanos>-<pid>` generation or a 32+ hex generation) become markers.
+pub(crate) fn display_token_shapes(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() {
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            if index < bytes.len()
+                && bytes[index] == b'-'
+                && index + 1 < bytes.len()
+                && bytes[index + 1].is_ascii_digit()
+            {
+                let mut end = index + 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if index - start >= 10 {
+                    out.push_str(&token_marker(&name[start..end]));
+                    index = end;
+                    continue;
+                }
+            }
+            out.push_str(&name[start..index]);
+            continue;
+        }
+        if bytes[index].is_ascii_hexdigit() {
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_hexdigit() {
+                index += 1;
+            }
+            if index - start >= 32 {
+                out.push_str(&token_marker(&name[start..index]));
+                continue;
+            }
+            out.push_str(&name[start..index]);
+            continue;
+        }
+        let width = name[index..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&name[index..index + width]);
+        index += width;
+    }
+    out
+}
+
 /// How a token value may be shown: its marker, or itself when already a marker.
 pub(crate) fn token_display(value: &str) -> String {
     if value.strip_prefix("sha256:").is_some_and(|marker| {
@@ -12785,7 +12837,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             Err(error) => match self.archive_failed_adoption(&mut record, &error.to_string()) {
                 Ok(destination) => Err(fail(format!(
                     "adoption failed final verification and was not registered; diagnostic record archived at {}: {error}",
-                    destination.display()
+                    destination.with_file_name(format!(
+                        "{}-{}-adopt-failed",
+                        record.name,
+                        token_marker(&record.token)
+                    )).display()
                 ))),
                 Err(cleanup) => Err(fail(format!(
                     "adoption failed final verification ({error}); could not finish failed-record archival from {}: {cleanup}",
@@ -17583,7 +17639,13 @@ its drain would also type, so it was not queued",
             Ok(_) => {
                 return Err(fail(format!(
                     "refusing to overwrite existing agent archive {}",
-                    destination.display()
+                    destination
+                        .with_file_name(format!(
+                            "{}-{}",
+                            record.name,
+                            token_marker(&record.token)
+                        ))
+                        .display()
                 )))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

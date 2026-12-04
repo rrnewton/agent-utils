@@ -484,6 +484,29 @@ fn an_exclusively_locked_runtime_registry_is_inconclusive_until_released() {
 }
 
 #[test]
+fn dead_runner_stop_accepts_the_printed_marker_and_refuses_it_after_replacement() {
+    // #2743: the turn-runner stop dispatch accepts the marker of its own
+    // generation and refuses the old marker after replacement. This unit
+    // seam runs without a nested PID namespace, unlike the process test.
+    let worker = Worker::new();
+    assert_eq!(
+        worker.stop(Some(&crate::subagents::token_marker(&worker.token))).unwrap()["turn_runner_dead"],
+        true
+    );
+
+    let worker = Worker::new();
+    let path = worker.fixture.root.join("registry/agents/worker/agent.json");
+    let mut document = agent::read_private_json(&path).unwrap();
+    document["token"] = json!("replacement-generation");
+    agent::atomic_json(&path, &document).unwrap();
+    let failure = worker
+        .stop(Some(&crate::subagents::token_marker(&worker.token)))
+        .unwrap_err();
+    assert!(failure.to_string().contains("was replaced"), "{failure}");
+    assert!(!failure.to_string().contains(&worker.token), "{failure}");
+}
+
+#[test]
 fn stale_tokens_and_adoption_recovery_flags_are_refused() {
     let worker = Worker::new();
     let before = worker.record();

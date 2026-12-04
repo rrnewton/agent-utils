@@ -111,6 +111,14 @@ def token_matches(expected: str, actual: str) -> bool:
     return expected == actual
 
 
+_TOKEN_SHAPE_RUN = re.compile(r"\d{10,}-\d+|[0-9a-f]{32,}")
+
+
+def display_token_shapes(name: str) -> str:
+    """A directory or file name as it may be shown: token-shaped segments become markers."""
+    return _TOKEN_SHAPE_RUN.sub(lambda m: token_marker(m.group(0)), name)
+
+
 def token_display(value: str) -> str:
     """How a token value may be shown: its marker, or itself when already one."""
     return value if _MARKER.fullmatch(value) else token_marker(value)
@@ -138,6 +146,16 @@ def _collect_tokens(value: object, parent: str, tokens: list[str]) -> None:
             _collect_tokens(item, parent, tokens)
 
 
+def _token_shaped(candidate: str, tokens: list[str]) -> bool:
+    if candidate in tokens:
+        return True
+    parts = candidate.split("-")
+    if len(parts) == 2 and len(parts[0]) >= 10 and all(p.isdigit() for p in parts):
+        return True
+    return len(candidate) >= 32 and "-" not in candidate and all(
+        c in "0123456789abcdef" for c in candidate)
+
+
 def _scrub_string(text: str, tokens: list[str], name: object) -> str:
     out = text
     for token in tokens:
@@ -145,11 +163,23 @@ def _scrub_string(text: str, tokens: list[str], name: object) -> str:
             out = out.replace(token, token_marker(token))
     if isinstance(name, str) and name and "/archive/" in out:
         prefix = name + "-"
-        head, sep, rest = out.partition("/archive/")
-        if sep and rest.startswith(prefix):
-            candidate = rest[len(prefix):].split("/")[0]
-            if candidate and not candidate.startswith("sha256:"):
-                out = head + sep + prefix + token_marker(candidate) + rest[len(prefix) + len(candidate):]
+        rebuilt = ""
+        rest = out
+        while True:
+            head, sep, tail = rest.partition("/archive/")
+            if not sep:
+                rebuilt += rest
+                break
+            rebuilt += head + sep
+            if tail.startswith(prefix):
+                candidate = tail[len(prefix):].split("/")[0]
+                if candidate and not candidate.startswith("sha256:") and _token_shaped(candidate, tokens):
+                    rebuilt += prefix + token_marker(candidate)
+                    rest = tail[len(prefix) + len(candidate):]
+                    continue
+            rebuilt += prefix if tail.startswith(prefix) else ""
+            rest = tail[len(prefix):] if tail.startswith(prefix) else tail
+        out = rebuilt
     return out
 
 
@@ -157,7 +187,7 @@ def redact_token_values(value: object) -> object:
     """Copy a printed result with every record-token value replaced by its marker."""
     tokens: list[str] = []
     _collect_tokens(value, "", tokens)
-    unique = sorted(set(tokens))
+    unique = sorted(set(tokens), key=lambda t: (-len(t), t))
 
     def walk(item: object, parent: str, name: object) -> object:
         if isinstance(item, dict):
@@ -169,7 +199,7 @@ def redact_token_values(value: object) -> object:
                 elif key == "former_tokens" and isinstance(sub, list):
                     out[key] = [token_marker(str(v)) for v in sub]
                 elif key == "archive" and isinstance(sub, str):
-                    out[key] = _redact_archive(sub, own)
+                    out[key] = _redact_archive(_scrub_string(sub, unique, own), own, unique)
                 else:
                     out[key] = walk(sub, key, own)
             return out
@@ -182,13 +212,14 @@ def redact_token_values(value: object) -> object:
     return walk(value, "", None)
 
 
-def _redact_archive(path: str, name: object = None) -> str:
+def _redact_archive(path: str, name: object = None, tokens: list[str] | None = None) -> str:
     # Archive directories are named NAME-<token>: with the result's own name
-    # known, everything after it is the token, whatever its shape.
+    # known, the token is the shaped segment after it (a NAME-stale-<digest>
+    # segment holds no token and stays readable).
     directory, sep, base = path.rpartition("/")
     if isinstance(name, str) and name and base.startswith(name + "-"):
         token = base[len(name) + 1:]
-        if token and not token.startswith("sha256:"):
+        if token and not token.startswith("sha256:") and _token_shaped(token, tokens or []):
             return directory + sep + name + "-" + token_marker(token)
     head, dash, tail = path.rpartition("-")
     if not dash:
@@ -514,14 +545,14 @@ def _rename_directory_noreplace_at(
     number = ctypes.get_errno()
     if number == errno.EEXIST:
         raise AgentDeliveryError(
-            f"refusing to replace existing agent archive {destination_name}"
+            f"refusing to replace existing agent archive {display_token_shapes(destination_name)}"
         )
     if number in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
         raise AgentDeliveryError(
             "cannot archive agent: filesystem lacks atomic no-replace rename support"
         )
     raise AgentDeliveryError(
-        f"cannot archive agent {source_name} as {destination_name}: {os.strerror(number)}"
+        f"cannot archive agent {display_token_shapes(source_name)} as {display_token_shapes(destination_name)}: {os.strerror(number)}"
     )
 
 
@@ -4901,7 +4932,7 @@ class ManagedAgents:
                 ) from exc
             raise AgentDeliveryError(
                 f"adoption failed final verification and was not registered; "
-                f"diagnostic record archived at {failed}: {exc}"
+                f"diagnostic record archived at {failed.with_name(f'{record.name}-{token_marker(record.token)}-adopt-failed')}: {exc}"
             ) from exc
 
     def _archive_failed_adoption(self, record: AgentRecord, error: str) -> Path:
@@ -6112,7 +6143,7 @@ class ManagedAgents:
         destination = archive / f"{record.name}-{record.token}"
         if os.path.lexists(destination):
             raise AgentDeliveryError(
-                f"refusing to overwrite existing agent archive {destination}"
+                f"refusing to overwrite existing agent archive {destination.with_name(f'{record.name}-{token_marker(record.token)}')}"
             )
         return archive, destination
 

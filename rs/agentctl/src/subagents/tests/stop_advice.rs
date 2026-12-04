@@ -70,6 +70,69 @@ fn managed_dead_advice_is_bound_to_the_original_generation_and_can_be_executed()
 }
 
 #[test]
+fn managed_dead_stop_accepts_the_printed_marker_and_refuses_it_after_replacement() {
+    // #2743: the managed snapshot accepts the marker; a replaced record
+    // refuses the old marker.
+    let fixture = Fixture::new();
+    let (pane, token) = fixture.make_managed_dead();
+    let result = fixture
+        .manager()
+        .advised_stop_with_options(
+            "worker",
+            StopOptions {
+                expected_token: Some(crate::subagents::token_marker(&token)),
+                ..StopOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(result["managed_dead"], true);
+    assert_eq!(*fixture.client.closed.lock().unwrap(), [pane]);
+
+    let fixture = Fixture::new();
+    let (_pane, token) = fixture.make_managed_dead();
+    let path = fixture.root.join("registry/agents/worker/agent.json");
+    let mut document = agent::read_private_json(&path).unwrap();
+    document["token"] = json!("replacement-generation");
+    agent::atomic_json(&path, &document).unwrap();
+    let failure = fixture
+        .manager()
+        .advised_stop_with_options(
+            "worker",
+            StopOptions {
+                expected_token: Some(crate::subagents::token_marker(&token)),
+                ..StopOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(failure.to_string().contains("replaced"), "{failure}");
+    assert!(!failure.to_string().contains(&token), "{failure}");
+    assert!(fixture.client.closed.lock().unwrap().is_empty());
+}
+
+#[test]
+fn legacy_recovery_stop_accepts_the_printed_marker() {
+    // #2743: the legacy snapshot accepts the marker with the raw digest.
+    let fixture = Fixture::new();
+    let (token, digest, original) = fixture.make_legacy_dead();
+    let result = fixture
+        .manager()
+        .advised_stop_with_options(
+            "foreign",
+            StopOptions {
+                expected_token: Some(crate::subagents::token_marker(&token)),
+                recover_legacy_adoption: true,
+                expected_record_sha256: Some(digest.clone()),
+                ..StopOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(result["record_sha256"], digest);
+    assert_eq!(result["runtime_preserved"], true);
+    let archive = PathBuf::from(result["archive"].as_str().unwrap());
+    assert_eq!(fs::read(archive.join("agent.json")).unwrap(), original);
+}
+
+#[test]
 fn legacy_advice_captures_exact_bytes_and_its_retry_preserves_the_foreign_runtime() {
     let fixture = Fixture::new();
     let (token, digest, original) = fixture.make_legacy_dead();

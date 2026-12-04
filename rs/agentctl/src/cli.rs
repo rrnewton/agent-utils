@@ -3989,8 +3989,21 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                     let candidate = &after[..token_len];
                     let archive_context =
                         rest[..at].ends_with("/archive/") || rest[..at].ends_with("archive/");
-                    if archive_context && !candidate.is_empty() && !candidate.starts_with("sha256:")
-                    {
+                    // Only a token-shaped segment is masked: a name such
+                    // as NAME-stale-<record sha256> holds no token.
+                    let shaped = tokens.iter().any(|token| token == candidate)
+                        || (candidate.split('-').collect::<Vec<_>>().len() == 2
+                            && candidate.split('-').all(|part| {
+                                !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                            })
+                            && candidate
+                                .split('-')
+                                .next()
+                                .is_some_and(|part| part.len() >= 10))
+                        || (candidate.len() >= 32
+                            && !candidate.contains('-')
+                            && candidate.bytes().all(|b| b.is_ascii_hexdigit()));
+                    if archive_context && shaped && !candidate.starts_with("sha256:") {
                         rebuilt.push_str(&rest[..at + prefix.len()]);
                         rebuilt.push_str(&crate::subagents::token_marker(candidate));
                         rest = &after[token_len..];
@@ -4059,7 +4072,7 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
     }
     let mut tokens = Vec::new();
     collect(value, "", &mut tokens);
-    tokens.sort();
+    tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     tokens.dedup();
     walk(value, "", None, &tokens);
 }
@@ -9264,6 +9277,24 @@ mod tests {
                 "0123456789abcdef0123456789abcde0"
             ))
         );
+    }
+
+    #[test]
+    fn printed_json_keeps_a_stale_archive_name_readable() {
+        // #2743: archive/NAME-stale-<record sha256> holds no token; the
+        // shaped split leaves it readable instead of hashing the digest.
+        let digest = "a".repeat(64);
+        let mut parsed = json!({
+            "name": "worker",
+            "archive": format!("/r/archive/worker-stale-{digest}"),
+            "cwd": "/r/archive/worker-stale-place",
+        });
+        redact_token_value_tree(&mut parsed);
+        assert_eq!(
+            parsed["archive"],
+            json!(format!("/r/archive/worker-stale-{digest}"))
+        );
+        assert_eq!(parsed["cwd"], json!("/r/archive/worker-stale-place"));
     }
 
     #[test]

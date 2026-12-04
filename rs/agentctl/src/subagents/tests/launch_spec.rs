@@ -1115,6 +1115,62 @@ fn adopt_refuses_a_missing_or_mismatched_profile() {
 }
 
 #[test]
+fn promote_accepts_the_printed_marker_and_refuses_it_after_replacement() {
+    // #2743: the marker from default output is a promote input for its own
+    // generation only.
+    let (fixture, record) = failed_codex_launch();
+    let marker = crate::subagents::token_marker(&record.token);
+    let result = fixture.manager().promote("liteinst", Some(&marker)).unwrap();
+    assert_eq!(result["promoted"], true);
+
+    let (fixture, mut record) = failed_codex_launch();
+    let old_marker = crate::subagents::token_marker(&record.token);
+    record.token = "replacement-generation".to_owned();
+    fixture.manager().save(&record).unwrap();
+    let error = fixture
+        .manager()
+        .promote("liteinst", Some(&old_marker))
+        .unwrap_err();
+    assert!(error.to_string().contains("was replaced"), "{error}");
+    assert!(!error.to_string().contains("replacement-generation"), "{error}");
+    assert_eq!(
+        fixture.manager().load("liteinst").unwrap().lifecycle,
+        "launch_failed"
+    );
+}
+
+#[test]
+fn bind_profile_accepts_the_printed_marker_and_refuses_it_after_replacement() {
+    // #2743: the marker binds its own generation; after replacement the old
+    // marker refuses, and the refusal prints no token value.
+    let fixture = Fixture::new();
+    write_profiles(&fixture, &[("fast", "codex", &["--yolo"])]);
+    fixture.adopt();
+    let old = fixture.manager().load("foreign").unwrap();
+    let bound = fixture
+        .manager()
+        .bind_profile("foreign", "fast", &crate::subagents::token_marker(&old.token))
+        .unwrap();
+    assert_eq!(bound["profile"], "fast", "{bound}");
+
+    let fixture = Fixture::new();
+    write_profiles(&fixture, &[("fast", "codex", &["--yolo"])]);
+    fixture.adopt();
+    let mut record = fixture.manager().load("foreign").unwrap();
+    let old_token = record.token.clone();
+    record.token = "replacement-generation".to_owned();
+    fixture.manager().save(&record).unwrap();
+    let error = fixture
+        .manager()
+        .bind_profile("foreign", "fast", &crate::subagents::token_marker(&old_token))
+        .unwrap_err();
+    assert!(error.to_string().contains("was replaced"), "{error}");
+    assert!(!error.to_string().contains(&old_token), "{error}");
+    assert!(!error.to_string().contains("replacement-generation"), "{error}");
+    assert_eq!(fixture.manager().load("foreign").unwrap().profile, None);
+}
+
+#[test]
 fn bind_profile_attaches_only_with_the_exact_token() {
     let fixture = Fixture::new();
     write_profiles(

@@ -656,6 +656,59 @@ fn revive_resumes_without_reports_using_independent_process_and_terminal_anchors
 }
 
 #[test]
+fn revive_accepts_the_printed_marker_and_refuses_it_after_replacement() {
+    // #2743: a named revive and its dry run accept the marker of the
+    // generation they inspected; the old marker refuses after replacement.
+    let (fixture, old) = recoverable("claude", false);
+    let marker = crate::subagents::token_marker(&old.token);
+    let plan = fixture
+        .manager()
+        .revive("worker", true, Some(&marker), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert!(fixture
+        .manager()
+        .revive("worker", true, Some("sha256:000000000000"), TIMEOUT)
+        .is_err());
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&marker), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true);
+    let error = fixture
+        .manager()
+        .revive("worker", false, Some(&marker), TIMEOUT)
+        .unwrap_err();
+    assert!(error.to_string().contains("was replaced"), "{error}");
+    assert!(!error.to_string().contains(&old.token), "{error}");
+}
+
+#[test]
+fn revive_with_a_pending_journal_accepts_the_printed_marker() {
+    // #2743: the pending-journal checks (dry run and completion) accept the
+    // marker of the interrupted generation and refuse a foreign marker.
+    let (fixture, old, candidate) = interrupted_after_launch("claude");
+    let marker = crate::subagents::token_marker(&old.token);
+    assert!(fixture
+        .manager()
+        .revive("worker", true, Some("sha256:000000000000"), TIMEOUT)
+        .is_err());
+    let pane = candidate.pane_id.clone().unwrap();
+    fixture.client.dead_panes.lock().unwrap().insert(pane.clone());
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|row| row.pane_id != pane);
+    let revived = fixture
+        .manager()
+        .revive("worker", false, Some(&marker), TIMEOUT)
+        .unwrap();
+    assert_eq!(revived["revived"], true, "{revived}");
+}
+
+#[test]
 fn a_standing_agent_stays_standing_through_revive_until_set_otherwise() {
     // #901 watch-standing-agents: the flag is in the record, so the revived generation keeps
     // it; list and status show it, and `--no-standing` removes it.

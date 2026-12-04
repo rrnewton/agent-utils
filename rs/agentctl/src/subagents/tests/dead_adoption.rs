@@ -299,6 +299,37 @@ fn dead_adoption_retirement_preserves_every_original_artifact_without_server_cal
 }
 
 #[test]
+fn dead_adoption_retirement_accepts_the_printed_marker() {
+    // #2743: the dead-adoption snapshot accepts the marker with the raw
+    // digest, and refuses the old marker after replacement.
+    let (fixture, record) = adopted();
+    let mut assertions = options(&fixture, &record);
+    assertions.expected_token = Some(crate::subagents::token_marker(&record.token));
+    let client = OfflineClient::new(record.harness_anchor().unwrap(), &[ProcessLiveness::Dead]);
+    let result = offline_manager(&fixture, &client)
+        .stop_with_options("foreign", assertions)
+        .unwrap();
+    assert_eq!(result["retired_dead_adoption"], true);
+
+    let (fixture, record) = adopted();
+    let mut assertions = options(&fixture, &record);
+    let old_marker = crate::subagents::token_marker(&record.token);
+    let path = fixture.root.join("registry/agents/foreign/agent.json");
+    let mut document = agent::read_private_json(&path).unwrap();
+    document["token"] = json!("replacement-generation");
+    let raw = serde_json::to_string_pretty(&document).unwrap();
+    fs::write(&path, &raw).unwrap();
+    assertions.expected_token = Some(old_marker);
+    assertions.expected_record_sha256 = Some(format!("{:x}", Sha256::digest(raw.as_bytes())));
+    let client = OfflineClient::new(record.harness_anchor().unwrap(), &[ProcessLiveness::Dead]);
+    let error = offline_manager(&fixture, &client)
+        .stop_with_options("foreign", assertions)
+        .unwrap_err();
+    assert!(error.to_string().contains("replaced"), "{error}");
+    assert!(!error.to_string().contains(&record.token), "{error}");
+}
+
+#[test]
 fn dead_adoption_retirement_keeps_a_missing_queue_absent() {
     let (fixture, record) = adopted();
     let directory = fixture.root.join("registry/agents/foreign");

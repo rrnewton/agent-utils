@@ -53,6 +53,39 @@ fn retire_stale_archives_exact_record_and_queue_without_touching_runtime() {
 }
 
 #[test]
+fn retire_stale_accepts_the_printed_marker() {
+    // #2743: retire-stale-registration accepts the marker with the raw
+    // digest; the old marker refuses after replacement.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let mut options = pins(&fixture);
+    options.expected_token = crate::subagents::token_marker(&options.expected_token);
+    fixture.client.panes.lock().unwrap().clear();
+    let report = fixture
+        .manager()
+        .retire_stale_registration("worker", &options)
+        .unwrap();
+    assert_eq!(report["runtime_preserved"], true);
+
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let mut options = pins(&fixture);
+    let old_marker = crate::subagents::token_marker(&options.expected_token);
+    let path = fixture.root.join("registry/agents/worker/agent.json");
+    let mut document = agent::read_private_json(&path).unwrap();
+    document["token"] = json!("replacement-generation");
+    agent::atomic_json(&path, &document).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    options.expected_token = old_marker;
+    options.expected_record_sha256 = format!("{:x}", Sha256::digest(bytes));
+    fixture.client.panes.lock().unwrap().clear();
+    assert!(fixture
+        .manager()
+        .retire_stale_registration("worker", &options)
+        .is_err());
+}
+
+#[test]
 fn retire_stale_refuses_live_rows_wrong_pins_and_unreachable_terminal_server() {
     let fixture = Fixture::new();
     fixture.start(None);

@@ -2628,3 +2628,29 @@ def test_adopt_and_bind_profile_refusals(tmp_path: Path, monkeypatch: pytest.Mon
     with pytest.raises(AgentDeliveryError, match="already has launch profile"):
         manager.bind_profile("worker", "fast2", old.token)
     assert manager.get("worker").profile == "fast"
+
+
+def test_bind_profile_accepts_the_printed_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2743: the marker binds its own generation; after replacement the old
+    # marker refuses, and the refusal prints no token value.
+    from agentctl.subagents import token_marker
+
+    manager, fake = setup(tmp_path, monkeypatch)
+    _write_python_profiles(tmp_path, {"fast": ("codex", ["--yolo"])})
+    manager.start("worker", cwd=str(tmp_path))
+    old = manager.get("worker")
+    bound = manager.bind_profile("worker", "fast", token_marker(old.token))
+    assert bound["profile"] == "fast"
+
+    manager.start("second", cwd=str(tmp_path))
+    record = manager.get("second")
+    old_token = record.token
+    manager._save(replace(record, token="replacement-generation"))  # noqa: SLF001
+    with pytest.raises(AgentDeliveryError) as refused:
+        manager.bind_profile("second", "fast", token_marker(old_token))
+    message = str(refused.value)
+    assert "was replaced" in message
+    assert old_token not in message and "replacement-generation" not in message
+    assert manager.get("second").profile is None
