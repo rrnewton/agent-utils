@@ -119,7 +119,7 @@ fn headless_stop_checks_the_printed_marker_before_any_wrapper_contact() {
     let wrong = manager
         .stop_with_options(
             "lead",
-            &StopOptions {
+            StopOptions {
                 expected_token: Some("sha256:000000000000".to_owned()),
                 ..StopOptions::default()
             },
@@ -129,7 +129,7 @@ fn headless_stop_checks_the_printed_marker_before_any_wrapper_contact() {
     let error = manager
         .stop_with_options(
             "lead",
-            &StopOptions {
+            StopOptions {
                 expected_token: Some(crate::subagents::token_marker(&record.token)),
                 ..StopOptions::default()
             },
