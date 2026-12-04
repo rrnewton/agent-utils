@@ -67,6 +67,20 @@ impl ScriptedHost {
         ));
     }
 
+    /// Like `answer`, but the command times out: no status, and the
+    /// partial stdout a killed streaming producer left behind (#2758).
+    fn answer_timeout(&self, needle: &str, stdout: &str) {
+        self.answers.borrow_mut().push((
+            needle.to_owned(),
+            None,
+            CommandOutcome {
+                status: None,
+                stdout: stdout.to_owned(),
+                stderr: "wrkslots did not finish within 400s".to_owned(),
+            },
+        ));
+    }
+
     fn commands(&self) -> Vec<String> {
         self.calls
             .borrow()
@@ -113,6 +127,33 @@ impl Host for ScriptedHost {
         self.now.set(self.now.get() + duration.as_secs_f64());
     }
     fn run(&self, argv: &[String], cwd: Option<&Path>, timeout: Duration) -> CommandOutcome {
+        // Like SystemHost::run, a timed-out scripted outcome loses
+        // its stdout here; only run_partial keeps it (#2758), so a
+        // caller reverting to run cannot salvage.
+        let mut outcome = self.scripted_run(argv, cwd, timeout);
+        if outcome.status.is_none() {
+            outcome.stdout.clear();
+        }
+        outcome
+    }
+
+    fn run_partial(
+        &self,
+        argv: &[String],
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> CommandOutcome {
+        self.scripted_run(argv, cwd, timeout)
+    }
+}
+
+impl ScriptedHost {
+    fn scripted_run(
+        &self,
+        argv: &[String],
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> CommandOutcome {
         self.calls.borrow_mut().push(argv.to_vec());
         self.cwds.borrow_mut().push(cwd.map(Path::to_path_buf));
         self.timeouts.borrow_mut().push(timeout);
@@ -2890,8 +2931,8 @@ fn restore_restarts_eden_daemons_for_its_own_slots_only() {
         .unwrap();
     assert_eq!(
         host.timeouts()[eden_index],
-        Duration::from_secs(105),
-        "one slot in the run means a 105s outer timeout"
+        Duration::from_secs(200),
+        "one slot in the run means a 200s outer timeout"
     );
     let image = commands
         .iter()
@@ -3470,8 +3511,8 @@ fn restore_keeps_every_verb_row_for_a_slot_and_isolates_an_unreported_slot() {
         .unwrap();
     assert_eq!(
         host.timeouts()[eden_index],
-        Duration::from_secs(210),
-        "the outer timeout scales at 105s per slot in the run"
+        Duration::from_secs(400),
+        "the outer timeout scales at 200s per slot in the run"
     );
 }
 
@@ -3587,8 +3628,63 @@ fn restore_runs_one_eden_invocation_naming_only_the_eden_slots() {
         .unwrap();
     assert_eq!(
         host.timeouts()[eden_index],
-        Duration::from_secs(105),
-        "one Eden slot in the run means a 105s outer timeout"
+        Duration::from_secs(200),
+        "one Eden slot in the run means a 200s outer timeout"
+    );
+}
+
+#[test]
+fn restore_salvages_finished_eden_rows_when_the_verb_times_out() {
+    // #2758: the verb streams each row as its slot finishes and the
+    // run keeps partial stdout, so a verb killed by restore's own
+    // timeout still reports the slots it finished; the last reported
+    // slot also earns an unfinished refusal, and unreported slots
+    // keep their synthesised refusals.
+    let fixture = Fixture::new();
+    dead_agent(&fixture);
+    slotted_with_slot_dir(&fixture, "alpha", "eden-a", true);
+    slotted_with_slot_dir(&fixture, "beta", "eden-b", true);
+    let host = ScriptedHost::new();
+    let root = fixture.root.display().to_string();
+    host.answer(
+        "image status",
+        0,
+        &format!("work/eden-a at {root} (ready)\nwork/eden-b at {root} (ready)\n"),
+        "",
+    );
+    host.answer("findmnt", 0, &format!("{root} /dev/loop0\n"), "");
+    host.answer_timeout(
+        "restart-slot-daemons",
+        "{\n  \"dry_run\": false,\n  \"eden_daemons\": [\n\
+         {\"slot\": \"eden-a\", \"checkout\": \"main\", \"mount\": \"/mounts/eden-a\", \"config_dir\": \"/slots/eden-a/.eden-state\", \"status\": \"restarted\"},\n\
+         {\"slot\": \"eden-b\", \"checkout\": \"main\", \"status\": \"restar",
+    );
+    script_slot_transfer(&host, "eden-a", "alpha");
+    script_slot_transfer(&host, "eden-b", "beta");
+    let registry = fixture.root.join("registry");
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, None),
+        &options(Some("/opt/wrkslots")),
+    )
+    .unwrap();
+    let rows = report["eden_daemons"].as_array().unwrap();
+    let a: Vec<&Value> = rows.iter().filter(|row| row["slot"] == "eden-a").collect();
+    let b: Vec<&Value> = rows.iter().filter(|row| row["slot"] == "eden-b").collect();
+    assert_eq!(a.len(), 2, "{report}");
+    assert_eq!(a[0]["status"], "restarted", "{report}");
+    assert_eq!(a[1]["status"], "refused", "{report}");
+    assert!(
+        a[1]["reason"].as_str().unwrap().contains("did not finish"),
+        "{report}"
+    );
+    assert_eq!(b.len(), 1, "{report}");
+    assert_eq!(b[0]["status"], "refused", "{report}");
+    assert!(
+        b[0]["reason"].as_str().unwrap().contains("did not finish"),
+        "{report}"
     );
 }
 

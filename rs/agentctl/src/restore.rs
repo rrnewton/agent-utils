@@ -1096,6 +1096,19 @@ pub trait Host {
     }
     /// Run a program with a deadline, never through a shell.
     fn run(&self, argv: &[String], cwd: Option<&Path>, timeout: Duration) -> CommandOutcome;
+    /// Like [`Host::run`], but a timeout keeps the stdout drained so
+    /// far (with `status: None`): for callers that stream complete
+    /// records and can salvage the finished ones from a killed
+    /// producer (#2758). The default delegates to `run`, whose
+    /// timeout discards stdout.
+    fn run_partial(
+        &self,
+        argv: &[String],
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> CommandOutcome {
+        self.run(argv, cwd, timeout)
+    }
     /// Run a program with `stdin` piped to it (escalation commands read the
     /// incident that way; plain [`Host::run`] gives a null stdin). The default
     /// fails closed, so a fake must opt in before its escalation cases mean
@@ -1255,7 +1268,16 @@ impl Host for SystemHost {
     }
 
     fn run(&self, argv: &[String], cwd: Option<&Path>, timeout: Duration) -> CommandOutcome {
-        run_captured(argv, cwd, timeout, None)
+        run_captured(argv, cwd, timeout, None, false)
+    }
+
+    fn run_partial(
+        &self,
+        argv: &[String],
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> CommandOutcome {
+        run_captured(argv, cwd, timeout, None, true)
     }
 
     fn run_stdin(
@@ -1265,7 +1287,7 @@ impl Host for SystemHost {
         timeout: Duration,
         stdin: &str,
     ) -> CommandOutcome {
-        run_captured(argv, cwd, timeout, Some(stdin))
+        run_captured(argv, cwd, timeout, Some(stdin), false)
     }
 
     fn arm_wake(&self, request: &WakeRequest) -> WakeOutcome {
@@ -1343,11 +1365,35 @@ pub(crate) fn wake_argv(request: &WakeRequest, now: f64) -> Vec<String> {
     argv
 }
 
+/// The outcome of a timed-out capture (#2758): no status, the
+/// did-not-finish stderr, and the drained stdout only for a
+/// partial-stdout caller, which salvages complete records from
+/// what was drained before the kill. Pure, so the keep/drop
+/// decision is unit-tested with no process and no wall clock.
+fn timeout_outcome(
+    program: &str,
+    timeout: Duration,
+    drained: Option<(Vec<u8>, bool)>,
+    keep_partial_stdout: bool,
+) -> CommandOutcome {
+    let stdout = if keep_partial_stdout {
+        String::from_utf8_lossy(&drained.unwrap_or_default().0).into_owned()
+    } else {
+        String::new()
+    };
+    CommandOutcome {
+        stdout,
+        stderr: format!("{program} did not finish within {}s", timeout.as_secs()),
+        ..CommandOutcome::default()
+    }
+}
+
 fn run_captured(
     argv: &[String],
     cwd: Option<&Path>,
     timeout: Duration,
     stdin: Option<&str>,
+    keep_partial_stdout: bool,
 ) -> CommandOutcome {
     let Some((program, arguments)) = argv.split_first() else {
         return CommandOutcome {
@@ -1412,12 +1458,9 @@ fn run_captured(
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdin_writer.map(|writer| writer.join());
-                let _ = stdout_reader.map(|reader| reader.join());
+                let stdout = stdout_reader.and_then(|reader| reader.join().ok());
                 let _ = stderr_reader.map(|reader| reader.join());
-                return CommandOutcome {
-                    stderr: format!("{program} did not finish within {}s", timeout.as_secs()),
-                    ..CommandOutcome::default()
-                };
+                return timeout_outcome(program, timeout, stdout, keep_partial_stdout);
             }
         }
     };
@@ -2155,10 +2198,15 @@ fn project_image_row<'a>(by_project: &'a [Value], project: &Path) -> Option<&'a 
     })
 }
 
-/// Outer budget for one slot in the single Eden verb run (#1977): the
-/// verb itself caps each `eden info` at 15s and each `eden start` at
-/// 60s, and one slot can cost info + start + verify + re-query.
-const EDEN_PER_SLOT_TIMEOUT_SECONDS: u64 = 105;
+/// Per-slot budget for one `wrkslots eden restart-slot-daemons` run
+/// (#2758): the daemon-requiring probe (socket, info, host mount
+/// read), the unit-state queries, the manager start, and the
+/// re-probe are each capped inside the verb; the verb enforces a
+/// 180 s per-slot deadline across a slot's checkouts (every call
+/// clipped to the time left), so this 200 s budget leaves margin
+/// for startup and output, and a slow slot refuses alone instead
+/// of timing out the whole run and losing every slot's row.
+const EDEN_PER_SLOT_TIMEOUT_SECONDS: u64 = 200;
 
 /// The slot directory of `slot` as restore can derive it without a
 /// wrkslots call (#1977): the nearest ancestor of an agent's recorded
@@ -2197,6 +2245,79 @@ fn eden_slot_dir(
     candidates.into_iter().find(|directory| {
         fs::canonicalize(directory).is_ok_and(|canonical| canonical.starts_with(restore_canonical))
     })
+}
+
+/// The Eden rows in one verb run's stdout, and whether the whole
+/// document parsed (#2758). The verb writes each row as its slot
+/// finishes and this run keeps the partial stdout on timeout, so a
+/// verb killed mid-run still leaves complete row objects behind:
+/// parse the whole document when it is intact, else salvage every
+/// complete object in the `eden_daemons` array (stopping at the
+/// array's closing bracket or the first truncated object), so
+/// finished slots keep their rows instead of all reading refused.
+fn parse_eden_rows(stdout: &str) -> (Vec<Value>, bool) {
+    if let Some(rows) = serde_json::from_str::<Value>(stdout)
+        .ok()
+        .and_then(|document| document["eden_daemons"].as_array().cloned())
+    {
+        return (rows, true);
+    }
+    let Some(key) = stdout.find("\"eden_daemons\"") else {
+        return (Vec::new(), false);
+    };
+    let Some(open) = stdout[key..].find('[') else {
+        return (Vec::new(), false);
+    };
+    let bytes = stdout.as_bytes();
+    let mut rows = Vec::new();
+    let mut index = key + open + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b' ' | b'\t' | b'\n' | b'\r' | b',' => index += 1,
+            b']' => break,
+            b'{' => {
+                let start = index;
+                let mut depth = 0i32;
+                let mut in_string = false;
+                let mut escaped = false;
+                let mut end = None;
+                while index < bytes.len() {
+                    let byte = bytes[index];
+                    if in_string {
+                        if escaped {
+                            escaped = false;
+                        } else if byte == b'\\' {
+                            escaped = true;
+                        } else if byte == b'"' {
+                            in_string = false;
+                        }
+                    } else if byte == b'"' {
+                        in_string = true;
+                    } else if byte == b'{' || byte == b'[' {
+                        depth += 1;
+                    } else if byte == b'}' || byte == b']' {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(index + 1);
+                            break;
+                        }
+                        if depth < 0 {
+                            break;
+                        }
+                    }
+                    index += 1;
+                }
+                let Some(end) = end else { break };
+                match serde_json::from_str::<Value>(&stdout[start..end]) {
+                    Ok(row) if row.is_object() && row["slot"].is_string() => rows.push(row),
+                    _ => break,
+                }
+                index = end;
+            }
+            _ => break,
+        }
+    }
+    (rows, false)
 }
 
 /// Restart the per-slot Eden daemons of this registry's own slotted agents
@@ -2372,15 +2493,33 @@ fn restart_eden_daemons(
         }
         argv.push("--format".to_owned());
         argv.push("json".to_owned());
-        let outcome = host.run(
+        let outcome = host.run_partial(
             &argv,
             Some(project),
             Duration::from_secs(EDEN_PER_SLOT_TIMEOUT_SECONDS * slots.len() as u64),
         );
-        let reported: Vec<Value> = serde_json::from_str::<Value>(&outcome.stdout)
-            .ok()
-            .and_then(|document| document["eden_daemons"].as_array().cloned())
-            .unwrap_or_default();
+        let (mut reported, complete) = parse_eden_rows(&outcome.stdout);
+        if !complete {
+            // Salvage mode: the verb did not finish its document, so
+            // the last reported slot may have checkouts after its
+            // last row that were never checked. Refuse them by name
+            // instead of reading the slot as fully reported; slots
+            // with no row already earn a synthesised refusal below.
+            if let Some(last_slot) = reported
+                .last()
+                .and_then(|row| row["slot"].as_str())
+                .map(str::to_owned)
+            {
+                reported.push(json!({
+                    "slot": last_slot,
+                    "checkout": null,
+                    "mount": null,
+                    "config_dir": null,
+                    "status": "refused",
+                    "reason": "wrkslots eden restart-slot-daemons did not finish; checkouts after the last reported row may not have been checked",
+                }));
+            }
+        }
         for mut row in reported {
             let row_slot = row["slot"].as_str().unwrap_or_default().to_owned();
             if let Some(agents) = slot_agents.get(&row_slot) {
@@ -7569,6 +7708,78 @@ mod tests {
     }
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn eden_rows_salvage_complete_objects_from_truncated_output() {
+        // #2758: the verb writes each row as its slot finishes; a
+        // verb killed mid-run leaves a truncated document whose
+        // complete rows must still be recovered.
+        let truncated = "{\n  \"dry_run\": false,\n  \"eden_daemons\": [\n\
+            {\"slot\": \"a\", \"status\": \"restarted\"},\n\
+            {\"slot\": \"b\", \"status\": \"refused\", \"reason\": \"x } y\"},\n\
+            {\"slot\": \"c\", \"status\": \"restar";
+        let (rows, complete) = parse_eden_rows(truncated);
+        assert!(!complete);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["slot"], "a");
+        assert_eq!(rows[1]["reason"], "x } y");
+
+        let intact =
+            "{\"eden_daemons\": [{\"slot\": \"a\", \"status\": \"restarted\"}], \"refused\": 0}";
+        let (rows, complete) = parse_eden_rows(intact);
+        assert!(complete);
+        assert_eq!(rows.len(), 1);
+        assert!(parse_eden_rows("no rows here").0.is_empty());
+
+        // Salvage stops at the array's closing bracket: the
+        // complete slot-shaped object after it is not a row, so
+        // scanning past the bracket would report two rows here.
+        let after_close = "{\n  \"eden_daemons\": [\n\
+            {\"slot\": \"a\", \"status\": \"restarted\"}\n\
+            ], \"x\": {\"slot\": \"z\", \"status\": \"restarted\"}, \"y\": {\"slot\": \"w\", \"status\": \"restar";
+        let (rows, complete) = parse_eden_rows(after_close);
+        assert!(!complete);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["slot"], "a");
+    }
+
+    #[test]
+    fn timeout_outcome_keeps_partial_stdout_only_when_asked() {
+        // #2758: the keep/drop decision is pure — no process, no
+        // wall clock — so it cannot lose a scheduling race.
+        let drained = Some((b"partial-row".to_vec(), false));
+        let kept = timeout_outcome("prog", Duration::from_secs(5), drained.clone(), true);
+        assert_eq!(kept.status, None);
+        assert_eq!(kept.stdout, "partial-row");
+        assert!(kept.stderr.contains("did not finish"), "{kept:?}");
+
+        let dropped = timeout_outcome("prog", Duration::from_secs(5), drained, false);
+        assert_eq!(dropped.status, None);
+        assert!(dropped.stdout.is_empty(), "{dropped:?}");
+
+        let none = timeout_outcome("prog", Duration::from_secs(5), None, true);
+        assert!(none.stdout.is_empty(), "{none:?}");
+    }
+
+    #[test]
+    fn run_captured_timeout_keeps_partial_stdout_end_to_end() {
+        // One end-to-end case (#2758), driven through SystemHost so
+        // swapped keep/drop flags in run vs run_partial go red: a
+        // generous timeout and `exec sleep`, so the kill hits the
+        // process holding the pipe and printf wins no sub-second race.
+        let argv: Vec<String> = ["sh", "-c", "printf 'partial-row'; exec sleep 600"]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let host = SystemHost;
+        let kept = host.run_partial(&argv, None, Duration::from_secs(5));
+        assert_eq!(kept.status, None);
+        assert_eq!(kept.stdout, "partial-row");
+
+        let dropped = host.run(&argv, None, Duration::from_secs(5));
+        assert_eq!(dropped.status, None);
+        assert!(dropped.stdout.is_empty(), "{dropped:?}");
+    }
 
     #[test]
     fn pass_progress_heartbeats_from_daemon_start_before_the_first_pass() {

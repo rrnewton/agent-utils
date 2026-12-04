@@ -10,11 +10,14 @@ runner. Nothing here creates or removes a checkout by itself.
 
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import os
 import re
+import socket
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,6 +72,14 @@ class EdenDaemonDownError(EdenError):
 #: refuse its own slot, never stall the remaining slots.
 INFO_TIMEOUT_SECONDS = 15.0
 START_TIMEOUT_SECONDS = 60.0
+
+#: Budgets for the daemon-requiring probe (#2758): the socket connect
+#: itself is short, the manager queries are short, and the host mount
+#: read runs inside a transient service the manager itself times out.
+SOCKET_TIMEOUT_SECONDS = 5.0
+MANAGER_SHOW_TIMEOUT_SECONDS = 10.0
+MANAGER_PROBE_TIMEOUT_SECONDS = 20.0
+MANAGER_PROBE_RUNTIME_SECONDS = 15
 
 
 @dataclass(frozen=True)
@@ -667,40 +678,244 @@ def eden_state_containment_problem(
     return None
 
 
-def restart_slot_daemon(
-    runner: Runner, config_dir: str, mount: str, *, dry_run: bool = False
-) -> str:
-    """Restart one slot's Eden daemon when it is dead (#1977).
+def socket_connect(path: str, timeout: float = SOCKET_TIMEOUT_SECONDS) -> bool:
+    """Whether a daemon accepts connections on its Unix socket (#2758).
 
-    Returns ``already-healthy`` when ``eden info`` already answers for
-    ``mount``, ``restarted`` when our own start made it answer,
-    ``started-elsewhere`` when our start failed but the re-query
-    answers (someone else started it), or, with ``dry_run``,
-    ``would-restart`` for a dead daemon (no start is run).
-    Starting uses ``eden --config-dir <dir> start --if-not-running``, the
-    per-config-dir start the host Eden CLI provides (``eden start
-    --help``); provisioning started this daemon implicitly through
-    ``eden clone`` under the same ``--config-dir``, and removal stops
-    it with ``eden stop`` under it. No checkout is created, so this
-    never consumes host-cap room beyond the checkout that already
-    exists and counts. An answer that cannot be parsed, names another
-    mount, cannot be run, or times out is unqueryable
-    (:class:`UnqueryableEdenError`) and refuses rather than starting
-    blindly; only a daemon proven down (:class:`EdenDaemonDownError`)
-    is started. Every call is bounded (``info`` by
-    ``INFO_TIMEOUT_SECONDS``, ``start`` by ``START_TIMEOUT_SECONDS``)
-    and a timeout refuses this slot alone. After a failed start the
-    daemon is queried once more before refusing, because another
-    starter may have won the race in the meantime; a daemon that still
-    does not answer after a start refuses too.
+    A stale socket file left by a dead daemon refuses the connection,
+    so existence is never treated as health; only a completed connect
+    counts as live, and only a refused or missing socket counts as
+    dead. Any other failure (a timeout on a full backlog, a
+    permission error, an over-long path) is unqueryable: it proves
+    nothing about the daemon, so it refuses rather than reading dead.
+    No process is signalled: this is a plain socket connect.
     """
 
-    def query() -> CheckoutInfo:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(path)
+    except OSError as exc:
+        if exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
+            return False
+        raise UnqueryableEdenError(
+            f"cannot query Eden daemon socket {path}: {exc}"
+        ) from exc
+    finally:
+        sock.close()
+    return True
+
+
+def _clipped_timeout(deadline: float | None, base: float, mount: str) -> float:
+    """``base`` clipped to the per-slot budget left at ``deadline`` (#2758).
+
+    Every subprocess and socket timeout in the restart path goes
+    through here, so a slot's whole probe/start/re-probe sequence —
+    not just each call — stays inside the caller's budget. Running
+    out refuses this checkout with its own row.
+    """
+
+    if deadline is None:
+        return base
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise EdenError(
+            f"per-slot Eden restart budget exhausted for {mount}; "
+            "rerun the verb for this slot"
+        )
+    return min(base, left)
+
+
+def _socket_path(
+    runner: Runner, config_dir: str, mount: str, deadline: float | None = None
+) -> str:
+    """The daemon socket path from ``eden socket --no-check`` (#2758).
+
+    ``--no-check`` prints the path whether or not the socket exists,
+    so the connect itself decides dead versus live. A nonzero exit or
+    an empty answer means the path could not even be named, which is
+    unqueryable, never dead. A path escaping the slot's own config
+    dir is unqueryable too: it would name another instance's daemon.
+    """
+
+    cap = _clipped_timeout(deadline, INFO_TIMEOUT_SECONDS, mount)
+    try:
+        rc, stdout, stderr = _run_with_timeout(
+            runner,
+            ["eden", "--config-dir", config_dir, "socket", "--no-check"],
+            cap,
+        )
+    except OSError as exc:
+        raise UnqueryableEdenError(
+            f"cannot query Eden daemon for {mount}: {exc}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise UnqueryableEdenError(
+            f"cannot query Eden daemon for {mount}: eden socket timed "
+            f"out after {cap:g}s"
+        ) from exc
+    if rc != 0:
+        raise UnqueryableEdenError(
+            f"cannot query Eden daemon for {mount}: eden socket failed: "
+            f"{stderr.strip() or stdout.strip() or 'eden socket failed'}"
+        )
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        raise UnqueryableEdenError(
+            f"cannot query Eden daemon for {mount}: eden socket named no path"
+        )
+    path = lines[0]
+    if not is_inside(os.path.realpath(path), os.path.realpath(config_dir)):
+        raise UnqueryableEdenError(
+            f"cannot query Eden daemon for {mount}: eden socket reports "
+            f"socket {path!r} outside its config dir {config_dir}; "
+            "refusing to probe another instance's daemon"
+        )
+    return path
+
+
+def _host_mount_ok(
+    manager_runner: Runner | None,
+    mount: str,
+    probe_slice: str | None = None,
+    deadline: float | None = None,
+) -> bool:
+    """Whether ``sl root`` answers for ``mount`` from the host namespace.
+
+    Runs as a transient user *service* (never a scope: a scope would
+    inherit the caller's private mount namespace, #2758) so the read
+    judges the mount the host sees. The service is bounded by the
+    manager itself (``RuntimeMaxSec``) as well as by the runner cap,
+    so a hung FUSE read refuses this slot alone. ``probe_slice``
+    (configuration ``eden_probe_slice``) places the service in that
+    slice; absent means the manager's default slice.
+    """
+
+    if manager_runner is None:
+        raise UnqueryableEdenError(
+            f"cannot query Eden daemon for {mount}: no user-manager "
+            "runner; refusing to judge the mount from this namespace"
+        )
+    cap = _clipped_timeout(deadline, MANAGER_PROBE_TIMEOUT_SECONDS, mount)
+    runtime = min(MANAGER_PROBE_RUNTIME_SECONDS, max(1, int(cap)))
+    argv = [
+        "systemd-run", "--user", "--wait", "--pipe", "--collect",
+        f"--property=RuntimeMaxSec={runtime}s",
+        "--property=TimeoutStopSec=5s",
+    ]
+    if probe_slice is not None:
+        argv.append(f"--slice={probe_slice}")
+    argv += ["--", "sl", "-R", mount, "root"]
+    try:
+        rc, stdout, stderr = _run_with_timeout(manager_runner, argv, cap)
+    except OSError as exc:
+        raise EdenError(
+            f"user manager unreachable while probing mount {mount}: {exc}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise UnqueryableEdenError(
+            f"cannot query Eden daemon for {mount}: host mount read "
+            f"timed out after {cap:g}s"
+        ) from exc
+    if rc != 0 and (
+        "Failed to connect to bus" in stderr or "No medium found" in stderr
+    ):
+        raise EdenError(
+            f"user manager unreachable while probing mount {mount}: "
+            f"{stderr.strip()}; run from the coordinator or through "
+            "agentctl restore"
+        )
+    return rc == 0 and os.path.realpath(stdout.strip()) == os.path.realpath(mount)
+
+
+def _show_unit(
+    manager_runner: Runner,
+    unit: str,
+    mount: str,
+    deadline: float | None = None,
+) -> tuple[str, str]:
+    """(ActiveState, LoadState) for one exact unit, or an unreachable error."""
+
+    cap = _clipped_timeout(deadline, MANAGER_SHOW_TIMEOUT_SECONDS, mount)
+    try:
+        rc, stdout, stderr = _run_with_timeout(
+            manager_runner,
+            ["systemctl", "--user", "show", "-p", "ActiveState,LoadState", unit],
+            cap,
+        )
+    except OSError as exc:
+        raise EdenError(
+            f"user manager unreachable while checking {unit} for {mount}: {exc}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise EdenError(
+            f"user manager unreachable while checking {unit} for {mount}: "
+            f"query timed out after {cap:g}s"
+        ) from exc
+    if rc != 0:
+        raise EdenError(
+            f"user manager unreachable while checking {unit} for {mount}: "
+            f"{stderr.strip() or stdout.strip() or 'systemctl show failed'}; "
+            "run from the coordinator or through agentctl restore"
+        )
+    fields: dict[str, str] = {}
+    for line in stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            fields[key.strip()] = value.strip()
+    return fields.get("ActiveState", ""), fields.get("LoadState", "")
+
+
+def restart_slot_daemon(
+    runner: Runner,
+    config_dir: str,
+    mount: str,
+    *,
+    dry_run: bool = False,
+    manager_runner: Runner | None = None,
+    connect: Callable[[str, float], bool] | None = None,
+    hand_units: Sequence[str] = (),
+    probe_slice: str | None = None,
+    deadline: float | None = None,
+) -> str:
+    """Restart one slot's Eden daemon when it is dead (#1977, #2758).
+
+    Returns ``already-healthy`` when the daemon is proven alive,
+    ``restarted`` when our own start made it answer,
+    ``started-elsewhere`` when our start failed but the re-probe
+    answers (someone else started it), or, with ``dry_run``,
+    ``would-restart`` for a dead daemon (no start is run).
+
+    Health requires the daemon itself, never its on-disk config
+    (#2758): the daemon socket (found with ``eden socket``) must
+    accept a connection, ``eden info`` must still parse and name this
+    mount (identity only; its answer alone proves nothing), and, on
+    a real run, ``sl -R <mount> root`` must answer from the host
+    namespace through a transient user-manager service. Only a
+    daemon proven down that way is started, and only through the
+    user manager (``systemctl --user start`` of the slot's own
+    ``edenfs@`` unit), so the mount lands in the host namespace no
+    matter which shell ran the verb; a hand-made unit already
+    serving this state dir, an active unit whose daemon does not
+    answer, a missing template unit, or an unreachable manager each
+    refuse this slot. A dry run never contacts the manager. No
+    checkout is created, so the host cap is untouched. Unqueryable
+    answers refuse rather than start blindly, and every call is
+    bounded so a timeout refuses this slot alone. When ``deadline``
+    (a ``time.monotonic`` instant) is given, every subprocess and
+    socket timeout is clipped to the time left, so the whole
+    sequence stays inside the caller's per-slot budget; running out
+    refuses this checkout with its own budget reason.
+    """
+
+    connect_fn = socket_connect if connect is None else connect
+
+    def query_info() -> CheckoutInfo | None:
+        cap = _clipped_timeout(deadline, INFO_TIMEOUT_SECONDS, mount)
         try:
             rc, stdout, stderr = _run_with_timeout(
                 runner,
                 ["eden", "--config-dir", config_dir, "info", mount],
-                INFO_TIMEOUT_SECONDS,
+                cap,
             )
         except OSError as exc:
             raise UnqueryableEdenError(
@@ -709,13 +924,10 @@ def restart_slot_daemon(
         except subprocess.TimeoutExpired as exc:
             raise UnqueryableEdenError(
                 f"cannot query Eden daemon for {mount}: eden info timed "
-                f"out after {INFO_TIMEOUT_SECONDS:g}s"
+                f"out after {cap:g}s"
             ) from exc
         if rc != 0:
-            raise EdenDaemonDownError(
-                f"Eden daemon for {mount} does not answer: "
-                f"{stderr.strip() or stdout.strip() or 'eden info failed'}"
-            )
+            return None
         try:
             info = parse_info(stdout)
         except EdenError as exc:
@@ -729,57 +941,149 @@ def restart_slot_daemon(
             )
         return info
 
-    try:
-        query()
-    except UnqueryableEdenError:
-        # Unknown is not dead: never start blindly on an answer that
-        # could not be trusted.
-        raise
-    except EdenDaemonDownError as initial:
+    def probe() -> bool:
+        """Whether the daemon is proven alive (host view on real runs)."""
+
+        path = _socket_path(runner, config_dir, mount, deadline)
+        if not connect_fn(
+            path, _clipped_timeout(deadline, SOCKET_TIMEOUT_SECONDS, mount)
+        ):
+            # Dead or absent socket: still classify the config answer,
+            # so garbage config refuses instead of starting blindly.
+            query_info()
+            return False
+        if query_info() is None:
+            raise UnqueryableEdenError(
+                f"cannot query Eden daemon for {mount}: daemon socket "
+                "answers but eden info does not"
+            )
         if dry_run:
-            return "would-restart"
-        start_error: EdenError | None = None
-        try:
-            rc, stdout, stderr = _run_with_timeout(
-                runner,
-                ["eden", "--config-dir", config_dir, "start", "--if-not-running"],
-                START_TIMEOUT_SECONDS,
-            )
-        except OSError as exc:
-            start_error = EdenError(
-                f"cannot start Eden daemon for {mount}: {exc}"
-            )
-        except subprocess.TimeoutExpired:
-            start_error = EdenError(
-                f"eden start timed out for {mount} after "
-                f"{START_TIMEOUT_SECONDS:g}s; daemon before start: {initial}"
-            )
-        else:
-            if rc == 0:
-                try:
-                    query()
-                except EdenError as after:
-                    raise EdenError(
-                        f"Eden daemon for {mount} did not answer after "
-                        f"start: {after}"
-                    ) from after
-                return "restarted"
-            start_error = EdenError(
-                f"eden start failed for {mount}: "
-                f"{stderr.strip() or stdout.strip() or 'eden start failed'}; "
-                f"daemon before start: {initial}"
-            )
-        # The start failed, but another starter may have won meanwhile:
-        # query once more before refusing this slot. It answering now
-        # is not our restart, so it is labelled accordingly.
-        try:
-            query()
-        except EdenError as after:
+            return True
+        if _host_mount_ok(manager_runner, mount, probe_slice, deadline):
+            return True
+        raise EdenError(
+            f"Eden daemon for {mount} answers but its mount does not "
+            "read from the host namespace; refusing to restart a live "
+            "daemon (a separate decision)"
+        )
+
+    if probe():
+        return "already-healthy"
+    if dry_run:
+        return "would-restart"
+    if manager_runner is None:
+        raise UnqueryableEdenError(
+            f"cannot restart Eden daemon for {mount}: no user-manager "
+            "runner; refusing to start it in this namespace"
+        )
+    if re.search(r"[^A-Za-z0-9._/-]", config_dir):
+        raise UnqueryableEdenError(
+            f"cannot query Eden daemon for {mount}: config dir "
+            f"{config_dir!r} has characters the daemon unit name "
+            "cannot escape faithfully; refusing to name a unit for it"
+        )
+    unit = unit_name(config_dir)
+    # Start only from a proven-idle manager state: any unit that
+    # could be bringing a daemon up (activating, reloading,
+    # deactivating, or an answer that does not parse) refuses by
+    # name, so two daemons never race one state dir (#2758).
+    for candidate in (unit, *hand_units):
+        active_state, load_state = _show_unit(
+            manager_runner, candidate, mount, deadline
+        )
+        if candidate == unit and load_state == "not-found":
             raise EdenError(
-                f"{start_error}; re-query after the failed start: {after}"
-            ) from after
-        return "started-elsewhere"
-    return "already-healthy"
+                f"cannot start Eden daemon for {mount}: unit {unit} is "
+                "not installed on this host; install the EdenFS user "
+                "units, then retry"
+            )
+        if candidate == unit and load_state != "loaded":
+            raise EdenError(
+                f"cannot start Eden daemon for {mount}: unit {unit} "
+                f"has LoadState {load_state or 'unparsable'}; refusing "
+                "to start it in that state"
+            )
+        if active_state not in ("inactive", "failed"):
+            if candidate == unit and active_state == "active":
+                raise EdenError(
+                    f"Eden daemon unit {unit} for {mount} is active but "
+                    "the daemon does not answer; refusing to restart a "
+                    "live daemon (a separate decision)"
+                )
+            raise EdenError(
+                f"Eden daemon for {mount} is already served by unit "
+                f"{candidate} (state {active_state or 'unparsable'}); "
+                "refusing to start a second daemon for the same "
+                "state dir"
+            )
+    if deadline is not None:
+        # Never issue a start the budget cannot also verify (#2758):
+        # the start job would carry on in the manager while this
+        # row reported a misleading refusal.
+        left = deadline - time.monotonic()
+        required = (
+            START_TIMEOUT_SECONDS
+            + INFO_TIMEOUT_SECONDS
+            + SOCKET_TIMEOUT_SECONDS
+            + INFO_TIMEOUT_SECONDS
+            + MANAGER_PROBE_TIMEOUT_SECONDS
+        )
+        if left < required:
+            raise EdenError(
+                f"not enough per-slot budget left to start and verify "
+                f"Eden daemon for {mount}: {left:.0f}s left, "
+                f"{required:.0f}s needed; rerun the verb for this slot"
+            )
+    start_error: EdenError | None = None
+    start_cap = _clipped_timeout(deadline, START_TIMEOUT_SECONDS, mount)
+    try:
+        rc, stdout, stderr = _run_with_timeout(
+            manager_runner,
+            ["systemctl", "--user", "start", unit],
+            start_cap,
+        )
+    except OSError as exc:
+        start_error = EdenError(
+            f"user manager unreachable while starting {unit} for {mount}: {exc}"
+        )
+    except subprocess.TimeoutExpired:
+        start_error = EdenError(
+            f"starting Eden daemon for {mount} timed out after "
+            f"{start_cap:g}s"
+        )
+    else:
+        if rc == 0:
+            try:
+                healthy = probe()
+            except EdenError as after:
+                raise EdenError(
+                    f"Eden daemon for {mount} did not answer after "
+                    f"start: {after}"
+                ) from after
+            if not healthy:
+                raise EdenError(
+                    f"Eden daemon for {mount} did not answer after start"
+                )
+            return "restarted"
+        start_error = EdenError(
+            f"cannot start Eden daemon for {mount} through unit {unit}: "
+            f"{stderr.strip() or stdout.strip() or 'systemctl start failed'}"
+        )
+    # The start failed, but another starter may have won meanwhile:
+    # probe once more before refusing this slot. It answering now
+    # is not our restart, so it is labelled accordingly.
+    try:
+        healthy = probe()
+    except EdenError as after:
+        raise EdenError(
+            f"{start_error}; re-probe after the failed start: {after}"
+        ) from after
+    if not healthy:
+        raise EdenError(
+            f"{start_error}; re-probe after the failed start: daemon "
+            "still does not answer"
+        )
+    return "started-elsewhere"
 
 
 def provision_checkout(
@@ -904,7 +1208,13 @@ def verify_removed(
 
 
 def unit_name(config_dir: str) -> str:
-    """The per-slot daemon unit: ``edenfs@<escaped state dir>.service`` (#1423)."""
+    """The per-slot daemon unit: ``edenfs@<escaped state dir>.service`` (#1423).
+
+    The escaping covers the characters Path-built config dirs can
+    contain; a leading dot or a doubled slash is not escaped the way
+    ``systemd-escape --path`` would, and neither is reachable from a
+    config dir built from a slot path.
+    """
 
     escaped = config_dir.lstrip("/").replace("-", "\\x2d").replace("/", "-")
     return f"edenfs@{escaped}.service"

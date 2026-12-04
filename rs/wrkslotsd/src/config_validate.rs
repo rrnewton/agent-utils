@@ -31,12 +31,14 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 31] = [
+const OPTIONAL: [&str; 33] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
     "eden_host_cap",
     "eden_mount_root",
+    "eden_hand_unit_patterns",
+    "eden_probe_slice",
     "layout",
     "cache_globs",
     "repo_cache_globs",
@@ -1672,6 +1674,53 @@ pub(crate) fn validate_eden_mount_root(value: &Value, root: &Path) -> Result<Str
     Ok(raw.to_owned())
 }
 
+/// Hand-made per-slot daemon unit patterns (#2758): each names one
+/// unit per slot with exactly one `{slot}` placeholder. At most
+/// four: each costs one bounded manager query per dead daemon, and
+/// the per-slot budget restore allows covers at most four.
+pub(crate) fn validate_eden_hand_unit_patterns(value: &Value) -> Result<Vec<String>> {
+    let items = value
+        .as_array()
+        .ok_or("configuration.eden_hand_unit_patterns must be a list")?;
+    if items.len() > 4 {
+        return Err(format!(
+            "configuration.eden_hand_unit_patterns allows at most 4 patterns, got {}",
+            items.len()
+        ));
+    }
+    let mut out = Vec::new();
+    for item in items {
+        let raw = as_str(item, "configuration.eden_hand_unit_patterns entry")?;
+        let probe = raw.replace("{slot}", "slot");
+        let safe = probe.ends_with(".service")
+            && probe
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'));
+        if raw.matches("{slot}").count() != 1 || !safe {
+            return Err(format!(
+                "configuration.eden_hand_unit_patterns entries must be unit names with exactly one {{slot}} placeholder: {raw:?}"
+            ));
+        }
+        out.push(raw.to_owned());
+    }
+    Ok(out)
+}
+
+/// The configured Eden probe slice (#2758): a plain slice unit name.
+pub(crate) fn validate_eden_probe_slice(value: &Value) -> Result<String> {
+    let raw = as_str(value, "configuration.eden_probe_slice")?;
+    let safe = raw.ends_with(".slice")
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'));
+    if !safe {
+        return Err(format!(
+            "configuration.eden_probe_slice must be a slice unit name: {raw:?}"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
 fn normpath_absolute(raw: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for part in raw.split('/') {
@@ -1803,6 +1852,14 @@ pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -
     let eden_mount_root = match raw.get("eden_mount_root") {
         None | Some(Value::Null) => None,
         Some(value) => Some(json!(validate_eden_mount_root(value, &root)?)),
+    };
+    let eden_hand_unit_patterns = match raw.get("eden_hand_unit_patterns") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(json!(validate_eden_hand_unit_patterns(value)?)),
+    };
+    let eden_probe_slice = match raw.get("eden_probe_slice") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(json!(validate_eden_probe_slice(value)?)),
     };
     let cache_globs = match raw.get("cache_globs") {
         None => Vec::new(),
@@ -2024,6 +2081,18 @@ pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -
             .as_object_mut()
             .expect("config payload object")
             .insert("eden_mount_root".to_owned(), value);
+    }
+    if let Some(value) = eden_hand_unit_patterns {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("eden_hand_unit_patterns".to_owned(), value);
+    }
+    if let Some(value) = eden_probe_slice {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("eden_probe_slice".to_owned(), value);
     }
     Ok(payload)
 }
@@ -2294,6 +2363,41 @@ mod tests {
         // Validating twice stays loadable (the warning itself dedupes).
         assert!(validate_salvage_remote("https://bitbucket.org/owner/repo").is_ok());
         assert!(validate_salvage_remote("https://bitbucket.org/owner/repo").is_ok());
+    }
+
+    #[test]
+    fn eden_hand_patterns_and_probe_slice_validate() {
+        assert_eq!(
+            validate_eden_hand_unit_patterns(&json!(["hand-eden-{slot}.service"]))
+                .expect("one pattern"),
+            ["hand-eden-{slot}.service"]
+        );
+        assert!(validate_eden_hand_unit_patterns(&json!(["a-{slot}-{slot}.service"])).is_err());
+        assert!(validate_eden_hand_unit_patterns(&json!(["bad name-{slot}.service"])).is_err());
+        assert!(validate_eden_hand_unit_patterns(&json!([
+            "a-{slot}.service",
+            "b-{slot}.service",
+            "c-{slot}.service",
+            "d-{slot}.service",
+            "e-{slot}.service"
+        ]))
+        .is_err());
+        assert_eq!(
+            validate_eden_hand_unit_patterns(&json!([
+                "a-{slot}.service",
+                "b-{slot}.service",
+                "c-{slot}.service",
+                "d-{slot}.service"
+            ]))
+            .expect("exactly four patterns")
+            .len(),
+            4
+        );
+        assert_eq!(
+            validate_eden_probe_slice(&json!("app.slice")).expect("slice"),
+            "app.slice"
+        );
+        assert!(validate_eden_probe_slice(&json!("not-a-slice")).is_err());
     }
 
     #[test]

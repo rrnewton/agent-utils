@@ -3465,6 +3465,35 @@ raise the cap in your own project's configuration only, never by
 editing another project's. Other daemons wrkslots does not manage
 are named in `unmanaged_state_dirs` and not counted.
 
+Restarting dead slot daemons (`wrkslots eden restart-slot-daemons`)
+is a coordinator/restore action, not a lane-shell one. Health is
+proven against the daemon itself: its socket must accept a
+connection and the mount must answer from the host namespace, so a
+stopped daemon reads unhealthy even though its on-disk config still
+answers. Dead daemons are started only through the user manager
+(the slot's own `edenfs@` unit), which puts the mount in the host
+namespace; a lane already running in a box must then be restarted
+to see it. A dry run reports `would-restart` without contacting
+the manager, so its `already-healthy` skips the host-namespace
+mount read and is a socket-level judgement only. A daemon already
+served by a hand-made unit, a live daemon whose mount does not
+read, an `edenfs@` unit that is active while its daemon does not
+answer, a missing `edenfs@` unit, or an unreachable user manager
+refuses that slot and starts nothing.
+
+JSON rows stream in processing order (refused unknown-slot rows
+first, then slots in sorted order); a hard failure mid-run can
+leave a partial JSON document, from which restore salvages the
+finished rows.
+
+Two configuration keys tune this (both absent by default):
+`eden_hand_unit_patterns` lists unit-name patterns with one
+`{slot}` placeholder for per-slot daemons started by hand outside
+wrkslots (empty: no hand-made unit is consulted), and
+`eden_probe_slice` names the slice for the host-namespace probe
+service (absent: the user manager's default slice). Host-specific
+values belong in the host's own configuration, never in the tool.
+
 With a worktrees image, `configuration.worktrees_image.eden_backing_repo`
 names the in-image backing repositories `create --eden` may clone
 from, each under `<image mount>/.eden-backing/`: one plain name, a

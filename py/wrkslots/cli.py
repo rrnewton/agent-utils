@@ -644,6 +644,8 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "max_active_slots",
         "eden_host_cap",
         "eden_mount_root",
+        "eden_hand_unit_patterns",
+        "eden_probe_slice",
         "layout",
         "cache_globs",
         "repo_cache_globs",
@@ -767,6 +769,19 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "stay in the slot directory; only the mount moves. Absent derives a per-host "
         "default under the user's local directory. List the key in ignorable_keys so an "
         "older wrkslots ignores it instead of refusing."
+    ),
+    "eden_hand_unit_patterns": (
+        "Unit-name patterns (each with exactly one {slot} placeholder) for per-slot Eden "
+        "daemons started by hand outside wrkslots. restart-slot-daemons refuses a slot "
+        "whose daemon one of these units already serves instead of starting a second "
+        "daemon. Absent or empty means no hand-made unit is consulted. List the key in "
+        "ignorable_keys so an older wrkslots ignores it instead of refusing."
+    ),
+    "eden_probe_slice": (
+        "Slice for the transient user-manager service that probes an Eden mount from "
+        "the host namespace during restart-slot-daemons (a slice unit name such as "
+        "app.slice). Absent means the user manager's default slice. List the key in "
+        "ignorable_keys so an older wrkslots ignores it instead of refusing."
     ),
     "cache_globs": "Slot-relative globs of regenerable caches that `clean-caches` may delete.",
     "repo_cache_globs": "Per-repository cache globs: repository name to a list of globs.",
@@ -1689,6 +1704,13 @@ class Config:
     #: None (key absent) derives a per-host default under the user's
     #: local directory; slot records and storage stay in place.
     eden_mount_root: Path | None = None
+    #: Hand-made per-slot daemon unit patterns (#2758): unit names with
+    #: a ``{slot}`` placeholder, for daemons started outside wrkslots.
+    #: Empty (key absent) means no hand-made unit is ever consulted.
+    eden_hand_unit_patterns: tuple[str, ...] = ()
+    #: Slice for the host-namespace probe service (#2758). None (key
+    #: absent) means the user manager's default slice.
+    eden_probe_slice: str | None = None
     layout: str = "nested"
     cache_globs: tuple[str, ...] = ()
     repo_cache_globs: tuple[tuple[str, tuple[str, ...]], ...] = ()
@@ -5537,6 +5559,57 @@ def _validate_eden_mount_root(raw: object, root: Path) -> Path:
     return candidate
 
 
+_EDEN_HAND_UNIT_PATTERN = re.compile(r"^[A-Za-z0-9._@-]+\.service$")
+_EDEN_PROBE_SLICE_PATTERN = re.compile(r"^[A-Za-z0-9_.@-]+\.slice$")
+
+
+#: Most hand-made unit patterns restart-slot-daemons consults (#2758):
+#: each pattern costs one bounded manager query per dead daemon, and
+#: the per-slot budget restore allows covers at most four.
+MAX_EDEN_HAND_UNIT_PATTERNS = 4
+
+
+def _validate_eden_hand_unit_patterns(raw: object) -> tuple[str, ...]:
+    """Configured hand-made daemon unit patterns (#2758).
+
+    Each pattern names one unit per slot with a ``{slot}`` placeholder
+    (for example ``hand-eden-{slot}.service``); anything else could
+    match another slot's daemon, so it refuses at load. At most
+    ``MAX_EDEN_HAND_UNIT_PATTERNS`` patterns are allowed.
+    """
+
+    items = _as_list(raw, "configuration.eden_hand_unit_patterns")
+    if len(items) > MAX_EDEN_HAND_UNIT_PATTERNS:
+        raise StateError(
+            "configuration.eden_hand_unit_patterns allows at most "
+            f"{MAX_EDEN_HAND_UNIT_PATTERNS} patterns, got {len(items)}"
+        )
+    patterns: list[str] = []
+    for item in items:
+        value = _as_str(item, "configuration.eden_hand_unit_patterns entry")
+        if value.count("{slot}") != 1 or not _EDEN_HAND_UNIT_PATTERN.fullmatch(
+            value.replace("{slot}", "slot")
+        ):
+            raise StateError(
+                "configuration.eden_hand_unit_patterns entries must be "
+                "unit names with exactly one {slot} placeholder: "
+                f"{value!r}"
+            )
+        patterns.append(value)
+    return tuple(patterns)
+
+
+def _validate_eden_probe_slice(raw: object) -> str:
+    """The configured probe slice: a plain slice unit name (#2758)."""
+
+    value = _as_str(raw, "configuration.eden_probe_slice")
+    if not _EDEN_PROBE_SLICE_PATTERN.fullmatch(value):
+        raise StateError(
+            f"configuration.eden_probe_slice must be a slice unit name: {value!r}"
+        )
+    return value
+
+
 def _validate_validation_exclusion_root(value: str) -> Path:
     """One configured exclusion root: a canonical absolute path."""
 
@@ -5857,6 +5930,16 @@ def _load_config(
             None
             if "eden_mount_root" not in raw
             else _validate_eden_mount_root(raw["eden_mount_root"], root)
+        ),
+        eden_hand_unit_patterns=(
+            ()
+            if raw.get("eden_hand_unit_patterns") is None
+            else _validate_eden_hand_unit_patterns(raw["eden_hand_unit_patterns"])
+        ),
+        eden_probe_slice=(
+            None
+            if raw.get("eden_probe_slice") is None
+            else _validate_eden_probe_slice(raw["eden_probe_slice"])
         ),
         layout=layout,
         cache_globs=cache_globs,
@@ -51406,6 +51489,32 @@ def _eden_runner(
     return done.returncode, done.stdout, done.stderr
 
 
+def _eden_manager_runner(
+    argv: Sequence[str], timeout: float | None = None
+) -> tuple[int, str, str]:
+    """Runner for user-manager calls (systemctl/systemd-run) (#2758).
+
+    Kept separate from ``_eden_runner`` so tests can fake the manager
+    without faking Eden, and so no test ever runs a real manager
+    start. Standard input is /dev/null: a transient probe service
+    must never read the caller's terminal.
+    """
+
+    done = subprocess.run(
+        list(argv),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+    )
+    return done.returncode, done.stdout, done.stderr
+
+#: Socket-connect seam for the daemon probe (#2758): a plain Unix
+#: socket connect, never a signal to the daemon pid.
+_eden_socket_connect = eden.socket_connect
+
+
 def _accounting_runner(runner: eden.Runner) -> eden.Runner:
     """The runner for draft-accounting queries, capped (review S1).
 
@@ -51438,6 +51547,16 @@ def _cmd_eden_help(args: argparse.Namespace) -> int:
     assert isinstance(parser, argparse.ArgumentParser)
     parser.print_help()
     return 0
+
+
+#: Per-slot budget for the Eden restart verb (#2758): one slot's
+#: checkouts share it, and every subprocess timeout is clipped to
+#: the time left, so a slot's whole sequence stays inside it. It
+#: sits under the 200 s per slot agentctl restore allows, leaving
+#: margin for process startup and for writing the rows (which are
+#: emitted incrementally, so even a killed verb leaves complete
+#: rows for the slots it finished).
+_EDEN_SLOT_BUDGET_SECONDS = 180.0
 
 
 def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
@@ -51474,9 +51593,32 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
     known = {record.slot for record in state.slots}
     rows: list[dict[str, object]] = []
     refused = 0
+    json_format = getattr(args, "format", "human") == "json"
+    emitted = 0
+
+    def add_row(row: dict[str, object]) -> None:
+        # JSON rows are written as each slot finishes (#2758): if
+        # the verb is killed, the rows already written are complete
+        # JSON objects a reader can salvage, instead of every row
+        # being lost with the unprinted document.
+        nonlocal emitted
+        rows.append(row)
+        if json_format:
+            separator = ",\n" if emitted else "\n"
+            sys.stdout.write(separator + json.dumps(row, sort_keys=True))
+            sys.stdout.flush()
+            emitted += 1
+
+    if json_format:
+        sys.stdout.write(
+            "{\n"
+            f'  "dry_run": {json.dumps(dry_run)},\n'
+            '  "eden_daemons": ['
+        )
+        sys.stdout.flush()
     for name in requested:
         if name not in known:
-            rows.append(
+            add_row(
                 {
                     "slot": name,
                     "checkout": None,
@@ -51502,7 +51644,7 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
         ]
         if not eden_checkouts:
             if record.slot in requested_set:
-                rows.append(
+                add_row(
                     {
                         "slot": record.slot,
                         "checkout": None,
@@ -51516,12 +51658,36 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
                     }
                 )
             continue
+        # One slot's checkouts share the per-slot budget restore
+        # allows (#2758): a checkout that would start after the
+        # deadline refuses without any probe, so one slow slot can
+        # never make the verb lose every slot's rows. _wall_now
+        # reads the monotonic clock eden compares the deadline
+        # against, so both sides measure the same instant.
+        slot_deadline = _wall_now() + _EDEN_SLOT_BUDGET_SECONDS
         for checkout in eden_checkouts:
+            if _wall_now() > slot_deadline:
+                add_row(
+                    {
+                        "slot": record.slot,
+                        "checkout": checkout.name,
+                        "mount": checkout.path,
+                        "config_dir": None,
+                        "status": "refused",
+                        "reason": (
+                            "per-slot Eden restart budget exhausted by "
+                            "an earlier checkout of this slot; rerun "
+                            "the verb for this slot"
+                        ),
+                    }
+                )
+                refused += 1
+                continue
             try:
                 mount = _stored_path(config, checkout.path, "checkout path")
                 slot_path = _eden_slot_path(config, mount, checkout)
             except Refusal as exc:
-                rows.append(
+                add_row(
                     {
                         "slot": record.slot,
                         "checkout": checkout.name,
@@ -51547,7 +51713,7 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
                 str(config_dir), str(slot_path), slot_root
             )
             if problem is not None:
-                rows.append(
+                add_row(
                     {
                         "slot": record.slot,
                         "checkout": checkout.name,
@@ -51563,46 +51729,59 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
                 continue
             try:
                 status = eden.restart_slot_daemon(
-                    _eden_runner, str(config_dir), str(mount), dry_run=dry_run
+                    _eden_runner,
+                    str(config_dir),
+                    str(mount),
+                    dry_run=dry_run,
+                    manager_runner=_eden_manager_runner,
+                    connect=_eden_socket_connect,
+                    hand_units=tuple(
+                        pattern.replace("{slot}", record.slot)
+                        for pattern in config.eden_hand_unit_patterns
+                    ),
+                    probe_slice=config.eden_probe_slice,
+                    deadline=slot_deadline,
                 )
             except eden.EdenError as exc:
-                rows.append(
+                add_row(
                     {
                         "slot": record.slot,
                         "checkout": checkout.name,
                         "mount": str(mount),
                         "config_dir": str(config_dir),
+                        "unit": _edenfs_unit_name(str(config_dir)),
                         "status": "refused",
                         "reason": str(exc),
                     }
                 )
                 refused += 1
                 continue
-            rows.append(
-                {
-                    "slot": record.slot,
-                    "checkout": checkout.name,
-                    "mount": str(mount),
-                    "config_dir": str(config_dir),
-                    "status": status,
-                }
-            )
-    rows.sort(key=lambda row: str(row["slot"]))
-    if getattr(args, "format", "human") == "json":
-        print(
-            json.dumps(
-                {
-                    "schema": SCHEMA,
-                    "project_root": str(config.root),
-                    "dry_run": dry_run,
-                    "eden_daemons": rows,
-                    "refused": refused,
-                },
-                indent=2,
-                sort_keys=True,
-            )
+            row: dict[str, object] = {
+                "slot": record.slot,
+                "checkout": checkout.name,
+                "mount": str(mount),
+                "config_dir": str(config_dir),
+                "unit": _edenfs_unit_name(str(config_dir)),
+                "status": status,
+            }
+            if status in ("restarted", "started-elsewhere"):
+                row["note"] = (
+                    "daemon started through the user manager in the "
+                    "host namespace; a lane already running in a box "
+                    "must be restarted to see the mount"
+                )
+            add_row(row)
+    if json_format:
+        sys.stdout.write(
+            "\n  ],\n"
+            f'  "project_root": {json.dumps(str(config.root))},\n'
+            f'  "refused": {refused},\n'
+            f'  "schema": {SCHEMA}\n'
+            "}\n"
         )
+        sys.stdout.flush()
     else:
+        rows.sort(key=lambda row: str(row["slot"]))
         for row in rows:
             line = (
                 f"slot={row['slot']} checkout={row['checkout']} "
@@ -51610,6 +51789,8 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
             )
             if row.get("reason") is not None:
                 line += f" reason={row['reason']}"
+            if row.get("note") is not None:
+                line += f" note={row['note']}"
             print(line)
         print(
             f"eden-daemons: checked={len(rows)} refused={refused}"
@@ -112736,26 +112917,36 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "restart-slot-daemons",
         help="restart this project's dead per-slot Eden daemons",
         description=(
-            "Query 'eden --config-dir <slot>/.eden-state info <mount>' for every "
-            "active Eden slot of this project on this machine that still has its "
-            ".eden-state, skip daemons that already answer, start dead ones with "
-            "'eden --config-dir <slot>/.eden-state start --if-not-running', and "
-            "re-query info to verify each start. Each info call is bounded to "
-            "about 15 seconds and each start to about 60 seconds; a timed-out "
-            "call refuses that slot alone. A daemon that cannot be queried "
-            "(unparsable or another mount's answer, no runnable eden, or a "
-            "timed-out query) or whose start fails refuses that slot alone with "
-            "its reason while the rest proceed; the exit is then 3, otherwise "
-            "0. A named slot with no Eden checkout reports skipped and is never "
-            "queried; a named slot no longer in the active records reports a "
-            "refused row while the rest still run (only a malformed name "
-            "refuses the whole verb). A .eden-state whose realpath leaves its "
-            "slot directory refuses that slot and starts nothing. Idempotent: "
-            "a healthy daemon records already-healthy and is never started. "
-            "Only this project's active records are read; another project's "
-            "slots are never enumerated. No checkout is created, so the host "
-            "Eden cap that creation checks is not re-decided: an existing "
-            "checkout already counts toward it."
+            "Probe every active Eden slot of this project on this machine "
+            "that still has its .eden-state: the daemon socket (from "
+            "'eden --config-dir <slot>/.eden-state socket') must accept a "
+            "connection, 'eden info' must name the mount (identity only), "
+            "and 'sl -R <mount> root' must answer from the host namespace "
+            "through a transient user-manager service. A daemon proven "
+            "dead that way is started only through the user manager "
+            "('systemctl --user start' of its edenfs@ unit, so the mount "
+            "lands in the host namespace), then re-probed. A dry run "
+            "never contacts the manager, so its already-healthy is a "
+            "socket-level judgement without the host mount read. A "
+            "hand-made unit already serving the state dir, a live "
+            "daemon whose mount does not read, an edenfs@ unit that is "
+            "active while its daemon does not answer, a missing "
+            "edenfs@ unit, or an unreachable manager "
+            "refuses that slot; unqueryable or timed-out probes refuse "
+            "that slot alone while the rest proceed; the exit is then "
+            "3, otherwise 0. A named slot with no Eden checkout reports "
+            "skipped and is never queried; a named slot no longer in "
+            "the active records reports a refused row while the rest "
+            "still run (only a malformed name refuses the whole verb). "
+            "A .eden-state whose realpath leaves its slot directory "
+            "refuses that slot and starts nothing. Idempotent: a "
+            "healthy daemon records already-healthy and is never "
+            "started. Only this project's active records are read; "
+            "another project's slots are never enumerated. No checkout "
+            "is created, so the host Eden cap that creation checks is "
+            "not re-decided: an existing checkout already counts toward "
+            "it. Run this from the coordinator or agentctl restore, "
+            "not from a lane shell."
         ),
         epilog=(
             "examples:\n"
@@ -112771,7 +112962,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
     )
     eden_restart.add_argument(
         "--dry-run", action="store_true",
-        help="report what would start without starting anything: a dead daemon reports would-restart, a healthy one already-healthy, and no 'eden start' is run (default: off)",
+        help="report what would start without starting anything and without contacting the user manager: a dead daemon reports would-restart, a healthy one already-healthy (default: off)",
     )
     eden_restart.add_argument(
         "--format", choices=("human", "json"), default="human",

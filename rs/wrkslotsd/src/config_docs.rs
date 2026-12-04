@@ -19,6 +19,8 @@ pub(crate) const TOP_DOCS: &[(&str, &str)] = &[
     ("max_active_slots", "Cap on active slots. Absent means uncapped."),
     ("eden_host_cap", "Host cap on OUTER Eden checkouts (outside the worktrees image), counted across every daemon config dir; in-image checkouts are bounded by the image."),
     ("eden_mount_root", "Absolute host-local directory under which Eden checkouts mount, at <eden_mount_root>/<slot-type>/<slot> (#1730). It must live outside the project checkout, so Sapling discovery at a mount resolves to the mount itself instead of walking to an outer working tree. Slot records, locks, journals and .eden-state stay in the slot directory; only the mount moves. Absent derives a per-host default under the user's local directory. List the key in ignorable_keys so an older wrkslots ignores it instead of refusing."),
+    ("eden_hand_unit_patterns", "Unit-name patterns (each with exactly one {slot} placeholder) for per-slot Eden daemons started by hand outside wrkslots. restart-slot-daemons refuses a slot whose daemon one of these units already serves instead of starting a second daemon. Absent or empty means no hand-made unit is consulted. List the key in ignorable_keys so an older wrkslots ignores it instead of refusing."),
+    ("eden_probe_slice", "Slice for the transient user-manager service that probes an Eden mount from the host namespace during restart-slot-daemons (a slice unit name such as app.slice). Absent means the user manager's default slice. List the key in ignorable_keys so an older wrkslots ignores it instead of refusing."),
     ("cache_globs", "Slot-relative globs of regenerable caches that `clean-caches` may delete."),
     ("repo_cache_globs", "Per-repository cache globs: repository name to a list of globs."),
     (
@@ -103,6 +105,8 @@ pub(crate) const OPTIONAL_KEYS: &[&str] = &[
     "max_active_slots",
     "eden_host_cap",
     "eden_mount_root",
+    "eden_hand_unit_patterns",
+    "eden_probe_slice",
     "cache_globs",
     "repo_cache_globs",
     "post_provision_hooks",
