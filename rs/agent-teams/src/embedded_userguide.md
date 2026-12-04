@@ -512,7 +512,9 @@ through the ledger as usual.
   part once. A message still holding any such part 7 days after its first
   post is **parked**: its record, part texts included, moves to
   `relay/parked-parts/` (mode 0600), the team gets a `parts-parked-notice`
-  naming the file, and nothing retries it. `relay status` lists refused,
+  naming the file, and nothing retries it. A parked file is kept 30 days,
+  or less once that poster's parked files pass 16 MiB (its oldest go
+  first); the team gets a `parked-parts-pruned-notice` for each removal. `relay status` lists refused,
   possibly-delivered and unsettled parts and the parked count.
 - A part post is never rendered as if it were an envelope: before assembly
   it is held, and when delivered at all it is UNVERIFIED, under its own key

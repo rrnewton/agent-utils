@@ -444,10 +444,9 @@ fn deliver_and_drop_orphans(state: &Path, this_host: &str, id: &str, why_prefix:
         }
         return 0;
     };
-    let delivered = deliver_orphans(state, this_host, &doc, why_prefix);
-    let sent = doc["orphans"].as_array().cloned().unwrap_or_default();
+    let sent = deliver_orphans(state, this_host, &doc, why_prefix);
     drop_delivered_orphans(state, id, &sent);
-    delivered
+    sent.len()
 }
 
 /// Take the orphans in `sent` out of an orphan-only record under the store lock, removing the
@@ -485,13 +484,16 @@ fn drop_delivered_orphans(state: &Path, id: &str, sent: &[Value]) {
 }
 
 /// Deliver an orphan-only assembly's parts, each on its own as UNVERIFIED.
-fn deliver_orphans(state: &Path, this_host: &str, doc: &Value, why_prefix: &str) -> usize {
+/// Returns the orphans handed on: delivered, already known, possibly delivered, or quarantined
+/// (each then has another keeper); one whose attempt failed with an error stays out of the list,
+/// so its record keeps it for the next sweep (#2566 review round 15).
+fn deliver_orphans(state: &Path, this_host: &str, doc: &Value, why_prefix: &str) -> Vec<Value> {
     let id = doc["id"].as_str().unwrap_or("?");
-    let mut delivered = 0;
+    let mut handed_on = Vec::new();
     for orphan in doc["orphans"].as_array().cloned().unwrap_or_default() {
         let index = orphan["index"].as_u64().unwrap_or(0);
         let why = format!("orphan body part {index} of {id}, {why_prefix}");
-        let _ = unverified_part(
+        let attempt = unverified_part(
             state,
             this_host,
             doc["route"].as_str().unwrap_or_default(),
@@ -502,9 +504,11 @@ fn deliver_orphans(state: &Path, this_host: &str, doc: &Value, why_prefix: &str)
             &why,
             OnRefusal::Quarantine,
         );
-        delivered += 1;
+        if attempt.is_ok() {
+            handed_on.push(orphan);
+        }
     }
-    delivered
+    handed_on
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1209,17 +1213,23 @@ fn parked_dir(state: &Path) -> PathBuf {
     state.join("relay").join("parked-parts")
 }
 
-/// How long a parked file is kept, and the most bytes all parked files may hold.
+/// How long a parked file is kept, and the most bytes one poster's parked files may hold.
 const PARKED_KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
-const MAX_PARKED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PARKED_BYTES_PER_POSTER: u64 = 16 * 1024 * 1024;
 
-/// Prune parked files (#2566 review round 15: bounded storage): older than 30 days, then the
-/// oldest while all of them together pass 64 MiB. Each removal is logged; the team was told the
-/// retention when the file was parked.
-fn prune_parked(state: &Path) {
+/// The parked-file name prefix of one poster: its files are pruned against its own cap only.
+fn parked_prefix(peer_sender: &str) -> String {
+    format!("p{}-", &sha256_hex(peer_sender.as_bytes())[..12])
+}
+
+/// Prune parked files (#2566 review round 15: bounded storage): any older than 30 days, then
+/// `peer_sender`'s own oldest while its files together pass 16 MiB, so one poster can never push
+/// out another's. Every removal is logged and told to the receiving team.
+fn prune_parked(state: &Path, peer_sender: &str) {
     let Ok(entries) = std::fs::read_dir(parked_dir(state)) else {
         return;
     };
+    let prefix = parked_prefix(peer_sender);
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .flatten()
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
@@ -1230,20 +1240,55 @@ fn prune_parked(state: &Path) {
         .collect();
     files.sort();
     let now = std::time::SystemTime::now();
-    let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    let mine = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(&prefix))
+    };
+    let mut total: u64 = files
+        .iter()
+        .filter(|(_, _, path)| mine(path))
+        .map(|(_, len, _)| len)
+        .sum();
     for (modified, len, path) in files {
         let old = now
             .duration_since(modified)
             .is_ok_and(|age| age >= PARKED_KEEP);
-        if !old && total <= MAX_PARKED_BYTES {
+        let over = mine(&path) && total > MAX_PARKED_BYTES_PER_POSTER;
+        if !old && !over {
             continue;
         }
-        if std::fs::remove_file(&path).is_ok() {
+        let parked: Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null);
+        if std::fs::remove_file(&path).is_err() {
+            continue;
+        }
+        if mine(&path) {
             total = total.saturating_sub(len);
-            crate::sender::log_event(
-                state,
-                &json!({"event": "parked-parts-pruned", "path": path.to_string_lossy(), "why": if old { "30 days" } else { "64 MiB of parked texts" }}),
-            );
+        }
+        let why = if old {
+            "30 days old"
+        } else {
+            "its poster's parked texts passed 16 MiB"
+        };
+        let team = parked["to_team"].as_str().unwrap_or_default();
+        let id = parked["id"].as_str().unwrap_or("?");
+        let notice = json!({
+            "event": "parked-parts-pruned-notice", "team": team, "id": id,
+            "sender": parked["peer_sender"].as_str().unwrap_or("?"),
+            "path": path.to_string_lossy(),
+            "reason": format!("the parked texts of a message sent in parts were removed ({why}): {}", path.display()),
+            "at": format_rfc3339_ms(now_unix_ms()),
+        });
+        crate::sender::log_event(state, &notice);
+        if crate::model::valid_team_name(team) {
+            let name = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("parked");
+            write_notice_file(state, team, &format!("{name}-pruned.json"), &notice);
         }
     }
 }
@@ -1265,8 +1310,9 @@ fn park_assembly(state: &Path, doc: &Value, why: &str) -> bool {
         .unwrap_or("assembly")
         .to_string();
     let first_at = doc["first_at"].as_i64().unwrap_or(0);
-    let path = parked_dir(state).join(format!("{stem}-{first_at}.json"));
-    prune_parked(state);
+    let peer = doc["peer_sender"].as_str().unwrap_or_default();
+    let path = parked_dir(state).join(format!("{}{stem}-{first_at}.json", parked_prefix(peer)));
+    prune_parked(state, peer);
     let mut parked = doc.clone();
     parked["parked_at"] = json!(format_rfc3339_ms(now_unix_ms()));
     parked["parked_reason"] = json!(why);
@@ -1291,7 +1337,7 @@ fn park_assembly(state: &Path, doc: &Value, why: &str) -> bool {
         "path": path.to_string_lossy(),
         // The reason names the file: the coordinator's watcher shows
         // only this line.
-        "reason": format!("a message sent in parts was parked ({why}): every kept part text is in {}, kept 30 days (fewer if parked texts pass 64 MiB); nothing retries it, so read it and ask the sender for anything you still need", path.display()),
+        "reason": format!("a message sent in parts was parked ({why}): every kept part text is in {}, kept 30 days (fewer if this poster's parked texts pass 16 MiB; you are told when it goes); nothing retries it, so read it and ask the sender for anything you still need", path.display()),
         "at": format_rfc3339_ms(now_unix_ms()),
     });
     let safe = crate::envelope::delivered_id(&json!({"id": id, "from": {"team": team}}));
@@ -1319,7 +1365,8 @@ fn park_assembly(state: &Path, doc: &Value, why: &str) -> bool {
 ///   assembly also kept. At every sweep, each entry from this poster whose reason names this
 ///   message's late parts is removed and its alarm closed: for a partial assembly when its text
 ///   is exactly some set of the verified parts (the assembly keeps and retries that text); for a
-///   completed one whatever its text (every part was delivered or dismissed by the assembly).
+///   completed one only when every part is recorded delivered or dismissed (otherwise the entry
+///   may hold a part's only copy, and stays with the quarantine).
 fn settle_legacy_quarantine(state: &Path, doc: &Value, id: &str) -> Value {
     let shape = match doc["legacy_shape"].as_str() {
         Some(shape) => shape.to_string(),
@@ -1337,6 +1384,13 @@ fn settle_legacy_quarantine(state: &Path, doc: &Value, id: &str) -> Value {
         return load_assembly(state, id).unwrap_or_else(|| doc.clone());
     }
     let complete = doc["state"].as_str() == Some("complete");
+    // A completed record's texts are cleared, so an entry's text can't be
+    // matched; it is settled only when every part is recorded delivered
+    // or dismissed. Some earlier builds completed a record while a
+    // refused part's only copy was its quarantine entry (the part sat in
+    // intent, never delivered): that entry stays with the quarantine.
+    let delivered_or_dismissed = union_of(doc, &["delivered_parts", "dismissed_parts"]);
+    let every_part_settled = (1..=part_count(doc)).all(|n| delivered_or_dismissed.contains(&n));
     let peer = doc["peer_sender"].as_str().unwrap_or_default();
     let named = format!("late parts of {id},");
     for post in super::quarantined_posts(state) {
@@ -1350,7 +1404,7 @@ fn settle_legacy_quarantine(state: &Path, doc: &Value, id: &str) -> Value {
         let (Some(qid), Some(text)) = (post["id"].as_str(), post["post"].as_str()) else {
             continue;
         };
-        if complete || match_part_set(doc, text).is_some() {
+        if (complete && every_part_settled) || match_part_set(doc, text).is_some() {
             let _ = super::settle_quarantined(state, qid, peer, "settled-by-assembly");
         }
     }
@@ -1360,8 +1414,9 @@ fn settle_legacy_quarantine(state: &Path, doc: &Value, id: &str) -> Value {
 /// Parts of `set` an older build's quarantine entry already put in front of the team through a
 /// hand retry (#2566 upgrade path): the relay recorded that text under its unparseable key for
 /// this poster. Any assembly: the whole set. An `earlier-2566` assembly (the only shape whose
-/// text was also quarantined): every subset of `set` up to 12 parts, else each single part and
-/// the whole set, hashing at most 8 MiB of text.
+/// text was also quarantined): the subsets of `set` up to 12 parts, smallest first, else each
+/// single part and the whole set, hashing at most 8 MiB of text (subsets past that are not
+/// checked).
 fn hand_retried_parts(state: &Path, doc: &Value, set: &[usize]) -> Vec<usize> {
     let peer = doc["peer_sender"].as_str().unwrap_or_default();
     let keys = unverified_record_keys(state, peer);
@@ -1371,14 +1426,20 @@ fn hand_retried_parts(state: &Path, doc: &Value, set: &[usize]) -> Vec<usize> {
     let mut candidates: Vec<Vec<usize>> = vec![set.to_vec()];
     if doc["legacy_shape"].as_str() == Some("earlier-2566") {
         if set.len() <= 12 {
-            for mask in 1u32..(1u32 << set.len()) {
-                let subset: Vec<usize> = (0..set.len())
-                    .filter(|bit| mask & (1 << bit) != 0)
-                    .map(|bit| set[bit])
-                    .collect();
-                if subset.len() < set.len() {
-                    candidates.push(subset);
-                }
+            // Smallest subsets first: a hand retry of an older entry most
+            // often covered one part, then two, so the hashing cap below
+            // is spent where a match is likeliest.
+            let mut masks: Vec<u32> = (1u32..(1u32 << set.len()))
+                .filter(|mask| (mask.count_ones() as usize) < set.len())
+                .collect();
+            masks.sort_by_key(|mask| (mask.count_ones(), *mask));
+            for mask in masks {
+                candidates.push(
+                    (0..set.len())
+                        .filter(|bit| mask & (1 << bit) != 0)
+                        .map(|bit| set[bit])
+                        .collect(),
+                );
             }
         } else {
             candidates.extend(set.iter().map(|n| vec![*n]));
@@ -2851,6 +2912,8 @@ mod round14_tests {
         progress(&state, "host-a", &id, now + HOUR).unwrap();
         assert_eq!(reload(&state)["rest_attempts"], json!(2));
         fix_inbox(&state);
+        // The refused texts stayed with the assembly only.
+        assert!(super::super::quarantined_posts(&state).is_empty());
         progress(&state, "host-a", &id, now + 3 * HOUR).unwrap();
         let _ = super::super::retry_quarantine(&state, "host-a", None).unwrap();
         let inbox = state.join("inbox-as-file");
@@ -3507,6 +3570,7 @@ mod round14_tests {
         let held = assembly_lock(&state, id).unwrap();
         let doc = load_assembly(&state, id).unwrap();
         let sent = deliver_orphans(&state, "host-a", &doc, "test");
+        assert_eq!(sent.len(), 1);
         {
             let _store = lock_store(&state).unwrap();
             let mut arrived = load_assembly(&state, id).unwrap();
@@ -3516,9 +3580,8 @@ mod round14_tests {
                 .push(json!({"index": 3, "of": 3, "text": "late-three", "at": 0}));
             save_assembly(&state, id, &arrived).unwrap();
         }
-        drop_delivered_orphans(&state, id, doc["orphans"].as_array().unwrap());
+        drop_delivered_orphans(&state, id, &sent);
         drop(held);
-        assert_eq!(sent, 1);
         let kept = load_assembly(&state, id).expect("the newer orphan keeps the record");
         assert_eq!(
             kept["orphans"],
@@ -3547,5 +3610,99 @@ mod round14_tests {
         let left = names_in(&dir);
         assert_eq!(left.len(), 1, "{left:?}");
         assert!(!old.exists(), "{left:?}");
+    }
+
+    #[test]
+    fn a_completed_record_never_settles_an_entry_holding_an_undelivered_part() {
+        // An earlier build completed the record while part 3 was refused
+        // (still in intent, never delivered) and its only copy is the
+        // quarantine entry: the entry and its alarm stay; the owner's
+        // retry types part 3 once and closes the alarm.
+        let (state, id, _doc) = fixture_with(Opts {
+            parts: 3,
+            first_delivered: false,
+            relay_channel: true,
+            ..Opts::default()
+        });
+        old_build_quarantine(&state, "part-three");
+        edit(&state, |doc| {
+            doc["state"] = json!("complete");
+            doc["delivered_parts"] = json!([1, 2]);
+            doc["intent_parts"] = json!([1, 2, 3]);
+            doc["parts"] = json!({"1": "", "2": "", "3": ""});
+        });
+        progress(&state, "host-a", &id, now_unix_ms()).unwrap();
+        assert_eq!(super::super::quarantined_posts(&state).len(), 1, "removed");
+        assert_eq!(open_alarms(&state), 1);
+        let _ = super::super::retry_quarantine(&state, "host-a", None).unwrap();
+        let inbox = state.join("teams.d/tools/hook-inbox");
+        assert_eq!(
+            items_with(&inbox, "part-three"),
+            1,
+            "{:?}",
+            names_in(&inbox)
+        );
+        assert_eq!(open_alarms(&state), 0);
+    }
+
+    #[test]
+    fn one_posters_parked_files_never_push_out_anothers() {
+        let (state, id, _doc) = fixture("command");
+        let dir = state.join("relay/parked-parts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = |peer: &str| format!("p{}-", &sha256_hex(peer.as_bytes())[..12]);
+        // Another poster's file, the oldest of all.
+        let other = dir.join(format!(
+            "{}tm-other-1111111111111111-1.json",
+            prefix("UOTHER")
+        ));
+        std::fs::write(&other, "{}").unwrap();
+        let file = std::fs::File::options().write(true).open(&other).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86_400))
+            .unwrap();
+        drop(file);
+        // This poster's own parked texts, past every cap (sparse).
+        let mine = dir.join(format!("{}tm-sim-2222222222222222-2.json", prefix("UBOT")));
+        let file = std::fs::File::create(&mine).unwrap();
+        file.set_len(65 * 1024 * 1024).unwrap();
+        drop(file);
+        progress(&state, "host-a", &id, now_unix_ms()).unwrap();
+        edit(&state, |doc| {
+            doc["first_at"] = json!(now_unix_ms() - 8 * 24 * HOUR);
+        });
+        deliver_due_assemblies(&state, "host-a");
+        assert!(
+            other.exists(),
+            "another poster's parked file was pushed out"
+        );
+        assert!(!mine.exists(), "{:?}", names_in(&dir));
+        // Its content names no team (a sparse test file), so the removal
+        // is told in the log only.
+        let log = std::fs::read_to_string(state.join("team-log.jsonl")).unwrap_or_default();
+        assert!(
+            log.lines()
+                .any(|line| line.contains("parked-parts-pruned-notice")
+                    && line.contains("tm-sim-2222222222222222-2.json")),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn an_orphan_whose_delivery_failed_stays_held() {
+        // The deliverer cannot be built, so the orphan is neither
+        // delivered nor quarantined: its record keeps it.
+        let (state, _id, _doc) = fixture_with(Opts {
+            deliverer: "broken",
+            relay_channel: true,
+            ..Opts::default()
+        });
+        let id = "tm-sim-00000000000000bb";
+        let mut orphan = new_assembly(id, "relay-x", "UBOT", "C1", now_unix_ms() - 25 * HOUR);
+        orphan["orphans"] = json!([{"index": 2, "of": 3, "text": "late-two", "at": 0}]);
+        save_assembly(&state, id, &orphan).unwrap();
+        deliver_due_assemblies(&state, "host-a");
+        assert!(super::super::quarantined_posts(&state).is_empty());
+        let kept = load_assembly(&state, id).expect("an undelivered orphan was dropped");
+        assert_eq!(kept["orphans"].as_array().map(Vec::len), Some(1));
     }
 }

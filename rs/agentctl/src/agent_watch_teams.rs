@@ -20,8 +20,8 @@ const TEAM_NOTICE_LINES: usize = 20;
 /// message delivered more than 30 days late as unverified, a runaway sender paced, a message
 /// still undelivered a day past its `not_after`, and a message sent in parts whose late parts
 /// may have been delivered, were refused before typing, have no recorded outcome yet, or were
-/// parked with their text in a file (#2566).
-const TEAM_ALARM_EVENTS: [&str; 7] = [
+/// parked with their text in a file, and a parked file's removal (#2566).
+const TEAM_ALARM_EVENTS: [&str; 8] = [
     "replay-unproven-notice",
     "rate-paced-notice",
     "overdue-notice",
@@ -29,6 +29,7 @@ const TEAM_ALARM_EVENTS: [&str; 7] = [
     "late-parts-refused-notice",
     "late-parts-unsettled-notice",
     "parts-parked-notice",
+    "parked-parts-pruned-notice",
 ];
 
 /// One team notice: its file and its contents, borrowed from the pass's list.
