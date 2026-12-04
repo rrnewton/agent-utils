@@ -42881,6 +42881,75 @@ def test_validate_remove_refuses_an_unstatable_declared_checkout(
     assert slot_path.is_dir()
 
 
+def test_scan_undeclared_enotconn_refuses_as_dead_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2757: an undeclared directory failing ENOTCONN is a dead mount.
+
+    On df1292265's behaviour this same shape was filed as an
+    undeclared mounted tree; the errno now classifies it as dead.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    blocked = tree / "blocked"
+    blocked.mkdir()
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    real_lstat = os.lstat
+
+    def dead_lstat(path: object) -> os.stat_result:
+        if Path(path) == blocked:  # type: ignore[arg-type]
+            raise OSError(errno.ENOTCONN, "transport endpoint is not connected")
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", dead_lstat)
+    with pytest.raises(wrkslots.StateError, match="dead FUSE entry"):
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    assert blocked.is_dir()
+
+
+def test_scan_declared_eacces_refuses_as_uninspectable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2757: a declared checkout failing EACCES could not be inspected.
+
+    On df1292265's behaviour this shape took the dead-mount wording;
+    EACCES is not a dead-mount errno, so it gets its own message.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    made = create(project, slot_type="validate", branch=None)
+    assert made.returncode == 0, made.stderr
+    tree = checkout(project, slot_type="validate")
+    config = wrkslots._load_config(str(project), "testhost")
+    states, _archives = wrkslots._validate_global_state(
+        config, require_repository=False
+    )
+    state = next(item for item in states if item.machine == "testhost")
+    record = wrkslots._find_record(state, "slot01")
+    real_lstat = os.lstat
+
+    def refused_lstat(path: object) -> os.stat_result:
+        if Path(path) == tree:  # type: ignore[arg-type]
+            raise OSError(errno.EACCES, "permission denied")
+        return real_lstat(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", refused_lstat)
+    with pytest.raises(wrkslots.StateError, match="could not be inspected"):
+        wrkslots._assert_no_cross_repository_target_registrations(
+            config, states, record, refuse_undeclared_nested_linked=True
+        )
+    assert tree.is_dir()
+
+
 @pytest.mark.parametrize(
     ("interrupt", "sealed"),
     (

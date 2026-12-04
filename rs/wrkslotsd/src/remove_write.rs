@@ -4865,32 +4865,72 @@ fn directory_device(path: &Path) -> Option<u64> {
 /// 600 default is ~49x that (the >=10x rule), in both editions.
 const UNDECLARED_SCAN_CPU_SECONDS: f64 = 600.0;
 
+/// What one nested scan found (#2718). Mount and dead entries
+/// carry the errno that filed them, when there is one.
+struct NestedScanOutcome {
+    found: Option<(PathBuf, PathBuf, PathBuf)>,
+    mounts: Vec<(PathBuf, Option<i32>)>,
+    dead: Vec<(PathBuf, Option<i32>)>,
+    budget_refusal: Option<String>,
+}
+
+/// Whether a device-read failure is a dead-mount errno (#2757).
+fn device_failure_is_dead(error: &std::io::Error) -> bool {
+    crate::storage_state::is_dead_mount_errno(error.raw_os_error())
+}
+
+/// The errno suffix of a scan refusal text, when there is one.
+fn errno_text(error: Option<i32>) -> String {
+    error
+        .map(|number| format!(" (errno {number})"))
+        .unwrap_or_default()
+}
+
+/// The dead-mount refusal for one scan dead point (#2718, #2757).
+fn dead_mount_refusal(point: &Path, slot: &str, error: Option<i32>) -> String {
+    format!(
+        "dead FUSE entry at {}{}, owning slot {slot}; unmount the dead FUSE entry at {} from this mount namespace (or restart the sandbox that holds the slave copy), then rerun; the entry belongs to its owning slot's lifecycle, so no other slot's command repairs or removes it",
+        point.display(),
+        errno_text(error),
+        point.display()
+    )
+}
+
+/// The refusal for one crossed mount the scan did not walk (#2718).
+fn mount_refusal(mount: &Path, slot: &str, declared: bool, error: Option<i32>) -> String {
+    if declared {
+        format!(
+            "declared checkout {} inside target slot {slot} could not be inspected{}; its contents cannot be proven disposable and nothing was deleted; restore access to the named checkout, then rerun the removal",
+            mount.display(),
+            errno_text(error)
+        )
+    } else {
+        format!(
+            "mounted tree {} inside target slot {slot} is declared by no record{}; its contents were not walked and cannot be proven disposable; declare the worktree with 'wrkslots adopt-checkout SLOT --repo <name>=<path> --coordinator-pid PID --expected-generation N' or move it out of the slot with 'git worktree move' before retrying removal; if the mounted tree is not a worktree, delete the mounted tree or move it out of the slot before retrying removal",
+            mount.display(),
+            errno_text(error)
+        )
+    }
+}
+
 /// Scan for an undeclared nested linked worktree without descending
 /// across a mount boundary (#2718, mirroring the Python scan).
 ///
-/// Returns the first candidate `(path, repository, common)`, every
-/// undeclared mount root crossed, every dead-mount point found, and
-/// a budget refusal when the CPU backstop (or its wall hang
-/// backstop) is spent. Only the slot's own
-/// *Eden* checkouts may be pruned at a mount boundary (their root
-/// `.git` file is still probed, no descent): a declared *Git*
-/// checkout on its own mount is walked exactly as before, because
-/// teardown deletes through it. Any other crossed mount — and any
-/// directory whose device cannot be read (other than one that
-/// vanished) — is reported so the caller refuses it fail-closed by
-/// name. Accepted residual, as in Python: a linked worktree of a
+/// Returns, in a `NestedScanOutcome`, the first candidate
+/// `(path, repository, common)`, every undeclared mount root
+/// crossed, every dead-mount point found, and a budget refusal when
+/// the CPU backstop (or its wall hang backstop) is spent. Only the
+/// slot's own *Eden* checkouts may be pruned at a mount boundary
+/// (their root `.git` file is still probed, no descent): a declared
+/// *Git* checkout on its own mount is walked exactly as before,
+/// because teardown deletes through it. Any other crossed mount —
+/// and any directory whose device cannot be read (other than one
+/// that vanished) — is reported so the caller refuses it fail-closed
+/// by name. Accepted residual, as in Python: a linked worktree of a
 /// repository declared by no record, hidden deep inside a *declared
 /// Eden* mount, is not seen. Neither backstop can interrupt one
 /// blocked syscall (an lstat into a hung FUSE daemon), which is no
 /// worse than before, when the walk had no bound at all.
-/// What one nested scan found (#2718).
-struct NestedScanOutcome {
-    found: Option<(PathBuf, PathBuf, PathBuf)>,
-    mounts: Vec<PathBuf>,
-    dead: Vec<PathBuf>,
-    budget_refusal: Option<String>,
-}
-
 fn scan_undeclared_nested_linked(
     slot_dir: &Path,
     declared: &BTreeSet<PathBuf>,
@@ -4902,8 +4942,8 @@ fn scan_undeclared_nested_linked(
     let wall_started = std::time::Instant::now();
     let mut candidates: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     let mut unreadable: Vec<PathBuf> = Vec::new();
-    let mut mounts: Vec<PathBuf> = Vec::new();
-    let mut dead: Vec<PathBuf> = Vec::new();
+    let mut mounts: Vec<(PathBuf, Option<i32>)> = Vec::new();
+    let mut dead: Vec<(PathBuf, Option<i32>)> = Vec::new();
     // (directory, its device, its parent's device)
     let mut pending: Vec<(PathBuf, Option<u64>, Option<u64>)> =
         vec![(slot_dir.to_path_buf(), device_of(slot_dir), None)];
@@ -4917,18 +4957,18 @@ fn scan_undeclared_nested_linked(
                     budget_refusal: None,
                 };
             }
-            Err(error) if matches!(error.raw_os_error(), Some(107) | Some(5)) => {
+            Err(error) if device_failure_is_dead(&error) => {
                 return NestedScanOutcome {
                     found: None,
                     mounts,
-                    dead: vec![slot_dir.to_path_buf()],
+                    dead: vec![(slot_dir.to_path_buf(), error.raw_os_error())],
                     budget_refusal: None,
                 };
             }
             _ => {
                 return NestedScanOutcome {
                     found: None,
-                    mounts: vec![slot_dir.to_path_buf()],
+                    mounts: vec![(slot_dir.to_path_buf(), None)],
                     dead,
                     budget_refusal: None,
                 }
@@ -4974,7 +5014,7 @@ fn scan_undeclared_nested_linked(
             (Some(parent), Some(device)) if parent != device
         );
         if crossed && !eden.contains(&directory) && !declared.contains(&directory) {
-            mounts.push(directory);
+            mounts.push((directory, None));
             continue;
         }
         let probe_only = crossed && eden.contains(&directory);
@@ -5000,10 +5040,10 @@ fn scan_undeclared_nested_linked(
                         Some(device) => pending.push((path, Some(device), dir_device)),
                         None => match std::fs::symlink_metadata(&path) {
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(error) if matches!(error.raw_os_error(), Some(107) | Some(5)) => {
-                                dead.push(path)
+                            Err(error) if device_failure_is_dead(&error) => {
+                                dead.push((path, error.raw_os_error()))
                             }
-                            _ => mounts.push(path),
+                            _ => mounts.push((path, None)),
                         },
                     }
                 }
@@ -5134,26 +5174,14 @@ fn refuse_undeclared_nested_linked_worktree(
             path.display()
         ));
     }
-    if let Some(point) = dead.iter().min() {
-        return Err(format!(
-            "dead FUSE entry at {}, owning slot {slot}; unmount the dead FUSE entry at {} from this mount namespace (or restart the sandbox that holds the slave copy), then rerun; the entry belongs to its owning slot's lifecycle, so no other slot's command repairs or removes it",
-            point.display(),
-            point.display()
-        ));
+    if let Some((point, error)) = dead.iter().min() {
+        return Err(dead_mount_refusal(point, slot, *error));
     }
-    if let Some(mount) = mounts.iter().min() {
-        if declared.contains(mount) || eden.contains(mount) {
-            // A declared checkout that could not be inspected is
-            // neither a dead FUSE entry nor an undeclared tree.
-            return Err(format!(
-                "declared checkout {} inside target slot {slot} could not be inspected; its contents cannot be proven disposable and nothing was deleted; restore access to the named checkout, then rerun the removal",
-                mount.display()
-            ));
-        }
-        return Err(format!(
-            "mounted tree {} inside target slot {slot} is declared by no record; its contents were not walked and cannot be proven disposable; declare the worktree with 'wrkslots adopt-checkout SLOT --repo <name>=<path> --coordinator-pid PID --expected-generation N' or move it out of the slot with 'git worktree move' before retrying removal; if the mounted tree is not a worktree, delete the mounted tree or move it out of the slot before retrying removal",
-            mount.display()
-        ));
+    if let Some((mount, error)) = mounts.iter().min() {
+        // A declared checkout that could not be inspected is neither
+        // a dead FUSE entry nor an undeclared tree.
+        let is_declared = declared.contains(mount) || eden.contains(mount);
+        return Err(mount_refusal(mount, slot, is_declared, *error));
     }
     Ok(())
 }
@@ -7055,7 +7083,7 @@ mod nested_scan_tests {
             600.0,
         );
         assert!(found.is_none());
-        assert_eq!(mounts, vec![mount.clone()]);
+        assert_eq!(mounts, vec![(mount.clone(), None)]);
         assert!(refusal.is_none());
         // Declared Git mount: walked as before, so the nested
         // worktree inside it still refuses (#2718 MUST 2).
@@ -7117,7 +7145,37 @@ mod nested_scan_tests {
         };
         let NestedScanOutcome { mounts, .. } =
             scan_undeclared_nested_linked(&slot, &BTreeSet::new(), &BTreeSet::new(), &flaky, 600.0);
-        assert_eq!(mounts, vec![slot.join("d000")]);
+        assert_eq!(mounts, vec![(slot.join("d000"), None)]);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn dead_errno_classification_and_refusal_texts() {
+        // #2757: errno 107/5 classify as dead; the refusal texts name
+        // the branch (and the errno), as the Python edition does. On
+        // df1292265 these branches took the mounted-tree wording.
+        use super::{dead_mount_refusal, device_failure_is_dead, mount_refusal};
+        assert!(device_failure_is_dead(&std::io::Error::from_raw_os_error(
+            107
+        )));
+        assert!(device_failure_is_dead(&std::io::Error::from_raw_os_error(
+            5
+        )));
+        assert!(!device_failure_is_dead(&std::io::Error::from_raw_os_error(
+            13
+        )));
+        let path = Path::new("/slot/checkout");
+        let dead = dead_mount_refusal(path, "slot01", Some(107));
+        assert!(
+            dead.contains("dead FUSE entry at /slot/checkout (errno 107)"),
+            "{dead}"
+        );
+        let declared = mount_refusal(path, "slot01", true, Some(13));
+        assert!(
+            declared.contains("could not be inspected (errno 13)"),
+            "{declared}"
+        );
+        let undeclared = mount_refusal(path, "slot01", false, None);
+        assert!(undeclared.contains("declared by no record"), "{undeclared}");
     }
 }

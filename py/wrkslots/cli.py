@@ -19816,6 +19816,7 @@ def _undeclared_nested_linked_worktree(
     stat_fn: Callable[[Path], os.stat_result] | None = None,
     undeclared_mounts: list[Path] | None = None,
     dead_mounts: list[Path] | None = None,
+    error_numbers: dict[Path, int | None] | None = None,
 ) -> tuple[Path, Path, Path] | None:
     """First undeclared linked worktree inside ``target_slot`` (#2309).
 
@@ -19867,10 +19868,13 @@ def _undeclared_nested_linked_worktree(
         # by errno alone here: _is_dead_mount_failure additionally
         # requires a mountinfo entry, which a just-died daemon may no
         # longer have.)
+        absolute = path.absolute()
+        if error_numbers is not None:
+            error_numbers[absolute] = exc.errno
         if exc.errno in _DEAD_MOUNT_ERRNOS:
-            dead.append(path.absolute())
+            dead.append(absolute)
         else:
-            mounts.append(path.absolute())
+            mounts.append(absolute)
 
     def classify(directory: Path, *, probe: bool = False) -> None:
         marker = directory / ".git"
@@ -19955,8 +19959,21 @@ def _undeclared_nested_linked_worktree(
             # name, as the Rust scan does.
             note_unstatable(target_slot, exc)
             root_unstatable = True
+    def _note_walk_error(exc: OSError) -> None:
+        # A directory that cannot even be listed (its scandir fails)
+        # is judged exactly like one whose lstat fails (#2757); the
+        # slot root itself is already filed by the lstat above.
+        if exc.errno == errno.ENOENT or not exc.filename:
+            return
+        failed = Path(exc.filename)
+        if failed.absolute() == target_slot.absolute():
+            return
+        note_unstatable(failed, exc)
+
     visited = 0
-    for dirpath, dirnames, _filenames in os.walk(target_slot):
+    for dirpath, dirnames, _filenames in os.walk(
+        target_slot, onerror=_note_walk_error
+    ):
         visited += 1
         if visited % 256 == 0:
             _interrupt_for_test("during-undeclared-nested-linked-scan")
@@ -20118,6 +20135,13 @@ def _assert_no_cross_repository_target_registrations(
             )
         mounts: list[Path] = []
         dead: list[Path] = []
+        error_numbers: dict[Path, int | None] = {}
+
+        def errno_suffix(path: Path) -> str:
+            number = error_numbers.get(path)
+            if number is None:
+                return ""
+            return f" (errno {number} {errno.errorcode.get(number, 'unknown')})"
         # #2718: without an agent-batch item deadline the scan installs
         # its own #2219 budget (a hang backstop, fail-closed), so no
         # remove path walks unbounded.
@@ -20149,6 +20173,7 @@ def _assert_no_cross_repository_target_registrations(
                 eden_paths=eden_paths,
                 undeclared_mounts=mounts,
                 dead_mounts=dead,
+                error_numbers=error_numbers,
             )
         finally:
             if scan_token is not None:
@@ -20169,7 +20194,7 @@ def _assert_no_cross_repository_target_registrations(
         if dead:
             point = sorted(dead, key=str)[0]
             raise _target_storage_refusal(
-                _dead_mount_detail(point, record.slot),
+                _dead_mount_detail(point, record.slot) + errno_suffix(point),
                 _dead_mount_remedy(point),
                 record,
                 before_any_change=before_any_change,
@@ -20182,7 +20207,8 @@ def _assert_no_cross_repository_target_registrations(
                 # nor an undeclared tree (#2718 round 2).
                 raise _target_storage_refusal(
                     f"declared checkout {mount} inside target slot "
-                    f"{record.slot} could not be inspected; its "
+                    f"{record.slot} could not be inspected"
+                    f"{errno_suffix(mount)}; its "
                     "contents cannot be proven disposable and nothing "
                     "was deleted",
                     "restore access to the named checkout, then rerun "
@@ -20192,7 +20218,8 @@ def _assert_no_cross_repository_target_registrations(
                 )
             raise _target_storage_refusal(
                 f"mounted tree {mount} inside target slot {record.slot} "
-                "is declared by no record; its contents were not walked "
+                f"is declared by no record{errno_suffix(mount)}; its "
+                "contents were not walked "
                 "and cannot be proven disposable",
                 "declare the worktree with 'wrkslots adopt-checkout SLOT "
                 "--repo <name>=<path> --coordinator-pid PID "
