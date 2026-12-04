@@ -434,7 +434,7 @@ fn load_hist_field(samples: &[f64]) -> (&'static str, JournalValue) {
 /// Whether the per-step monitor thread runs.
 ///
 /// Always: it enforces the CPU budget when one is live and samples host
-/// load on the same tick (#2747), matching the Python runner. Kept as a
+/// load on the same tick (#2747), matching the sibling edition. Kept as a
 /// named decision so a step with no box and no budget is provably sampled.
 fn should_spawn_monitor(_boxed: bool, _cpu_budget: i64) -> bool {
     true
