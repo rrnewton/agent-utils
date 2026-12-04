@@ -1473,8 +1473,9 @@ mod tests {
         assert_eq!(subtree_cpu_seconds_in(100, tmp.path()), None);
     }
 
-    /// How long a native test waits for its fixture to reach a state before it calls the run
-    /// hung: a stop for a hang, never a measure of speed (owner rule 346, #2765).
+    /// How long a native test waits on its fixture (its next line of output, a state it must
+    /// reach) before it calls the run hung: a stop for a hang, never a measure of speed (owner
+    /// rule 346, #2765).
     const NATIVE_HANG_TIMEOUT: Duration = Duration::from_secs(120);
 
     struct Native {
@@ -1531,11 +1532,14 @@ mod tests {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // The fixture's next line is the event; the timeout only stops a hung run, so a hot
+            // host just waits longer (owner rule 346, #2765).
+            let hung = i32::try_from(NATIVE_HANG_TIMEOUT.as_millis()).unwrap();
             // SAFETY: event describes one live owned pipe; finite wait only in the native test.
             assert_eq!(
-                unsafe { libc::poll(&mut event, 1, 5000) },
+                unsafe { libc::poll(&mut event, 1, hung) },
                 1,
-                "native fixture output deadline"
+                "native fixture output deadline: no line within {NATIVE_HANG_TIMEOUT:?}"
             );
             let mut line = String::new();
             self.output.read_line(&mut line).unwrap();

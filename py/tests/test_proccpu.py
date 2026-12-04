@@ -310,15 +310,17 @@ def native_helper(tmp_path: Path) -> Path:
     return target
 
 
-# How long a native test waits for its fixture to reach a state before it calls the run hung:
-# a stop for a hang, never a measure of speed (owner rule 346, #2765).
+# How long a native test waits on its fixture (its next line of output, a state it must reach)
+# before it calls the run hung: a stop for a hang, never a measure of speed (owner rule 346, #2765).
 _NATIVE_HANG_TIMEOUT_S = 120
 
 
 def _line(child: subprocess.Popen[str]) -> str:
     assert child.stdout is not None
-    ready, _, _ = select.select([child.stdout], [], [], 5)
-    assert ready, "native fixture output deadline"
+    # The fixture's next line is the event; the timeout only stops a hung run, so a hot host
+    # just waits longer (owner rule 346, #2765).
+    ready, _, _ = select.select([child.stdout], [], [], _NATIVE_HANG_TIMEOUT_S)
+    assert ready, f"native fixture output deadline: no line within {_NATIVE_HANG_TIMEOUT_S} s"
     line: object = child.stdout.readline()
     assert isinstance(line, str)
     return line.strip()
