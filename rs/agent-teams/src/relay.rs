@@ -2954,6 +2954,20 @@ pub(super) fn unverified_record_keys(
         .collect()
 }
 
+/// The team whose declaration serves `route` and `channel` (the team an UNVERIFIED post there is
+/// delivered to), if any.
+pub(super) fn route_team(state: &Path, route: &str, channel: &str) -> Option<String> {
+    load_declarations(state)
+        .ok()?
+        .into_iter()
+        .find(|(_, _, declaration)| {
+            declaration.relay_channels.iter().any(|entry| {
+                entry.route == route && (entry.channel.is_empty() || entry.channel == channel)
+            })
+        })
+        .map(|(_, _, declaration)| declaration.team)
+}
+
 /// The deliverer an UNVERIFIED post on `route` and `channel` goes to, chosen exactly as
 /// `deliver_raw_unverified` chooses it (the team whose declaration serves that route), or None
 /// when no team serves it or its deliverer cannot be built.

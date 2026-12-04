@@ -38,4 +38,6 @@ The same indent rule is implemented in more than one rendering path, so the path
 
 The serve fence check relies on the teams file being correct (its sender-to-host routing is now security-relevant, since a fence may name only namespaces routed to the authenticated host).
 
+Privacy leftovers found in the review of the late-parts fixes, not changed here (a cleanup can be its own issue): builds before this change wrote a backup copy `<id>.json.<stamp>` beside an assembly file at every save, so `relay/body-parts/` can still hold old message texts; `relay/quarantine.json` and the other relay JSON files keep a backup copy per write; and an UNVERIFIED delivery of a text over 32 KiB saves the full text under `relay/raw-posts/` before each attempt, including a refused one that its assembly retries.
+
 Reported 2026-11-29. Related: the warn-and-deliver rule for relay checks, under which a body that differs from its signed hash is delivered as received with a warning and never held.

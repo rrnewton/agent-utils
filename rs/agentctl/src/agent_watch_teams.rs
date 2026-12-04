@@ -20,7 +20,7 @@ const TEAM_NOTICE_LINES: usize = 20;
 /// message delivered more than 30 days late as unverified, a runaway sender paced, a message
 /// still undelivered a day past its `not_after`, and a message sent in parts whose late parts
 /// may have been delivered, were refused before typing, have no recorded outcome yet, or were
-/// parked with their text in a file, and a parked file's removal (#2566).
+/// parked with their text in a file, or whose orphan parts could not be handed over (#2566).
 const TEAM_ALARM_EVENTS: [&str; 8] = [
     "replay-unproven-notice",
     "rate-paced-notice",
@@ -29,8 +29,13 @@ const TEAM_ALARM_EVENTS: [&str; 8] = [
     "late-parts-refused-notice",
     "late-parts-unsettled-notice",
     "parts-parked-notice",
-    "parked-parts-pruned-notice",
+    "orphan-parts-refused-notice",
 ];
+
+/// The agent-teams notice events that say text was REMOVED from this host (#2566): a parked
+/// file of a message sent in parts whose retention ran out. Told under their own heading, never
+/// under "nothing was dropped".
+const TEAM_REMOVAL_EVENTS: [&str; 1] = ["parked-parts-pruned-notice"];
 
 /// One team notice: its file and its contents, borrowed from the pass's list.
 type TeamNotice<'a> = &'a (PathBuf, Value);
@@ -39,6 +44,12 @@ fn is_team_alarm(notice: &Value) -> bool {
     notice["event"]
         .as_str()
         .is_some_and(|event| TEAM_ALARM_EVENTS.contains(&event))
+}
+
+fn is_team_removal(notice: &Value) -> bool {
+    notice["event"]
+        .as_str()
+        .is_some_and(|event| TEAM_REMOVAL_EVENTS.contains(&event))
 }
 
 /// Who receives agent-teams notices: the registry's designated coordinator now, else the
@@ -189,8 +200,12 @@ pub(super) fn report_team_notices(
         // agent-teams alarms (#2420 relay-never-lossy) are not refusals: the message was
         // delivered (late, superseded or unverified, with a first-line warning) or is kept and
         // retried; each is told under its own heading.
-        let (alarms, refusals): (Vec<&TeamNotice>, Vec<&TeamNotice>) =
-            fresh.iter().partition(|(_, notice)| is_team_alarm(notice));
+        let (removals, rest): (Vec<&TeamNotice>, Vec<&TeamNotice>) = fresh
+            .iter()
+            .partition(|(_, notice)| is_team_removal(notice));
+        let (alarms, refusals): (Vec<&TeamNotice>, Vec<&TeamNotice>) = rest
+            .into_iter()
+            .partition(|(_, notice)| is_team_alarm(notice));
         let mut paragraphs = Vec::new();
         if !refusals.is_empty() {
             paragraphs.push(format!(
@@ -205,6 +220,13 @@ pub(super) fn report_team_notices(
                 "agent-teams raised {} alarm(s). Nothing was dropped: each message was delivered with a warning on its first line, is kept for reconciliation, is kept and retried, or was parked with its text in a file the notice names:\n{}",
                 alarms.len(),
                 lines_of(&alarms)
+            ));
+        }
+        if !removals.is_empty() {
+            paragraphs.push(format!(
+                "agent-teams REMOVED the parked texts of {} message(s) sent in parts: their retention ran out, and the text is gone from this host. Each was parked earlier with a notice naming its file; ask its sender for anything you still need:\n{}",
+                removals.len(),
+                lines_of(&removals)
             ));
         }
         let text = agent_queue::pane::sanitize_pane_text_with_headers(
@@ -555,6 +577,44 @@ mod tests {
             "{text}"
         );
         assert_eq!(notifier.acknowledged, vec![refused, overdue]);
+    }
+
+    /// #2566: a parked file's removal deletes text; it is never told as "nothing was dropped".
+    #[test]
+    fn a_parked_file_removal_is_told_as_a_removal_not_an_alarm() {
+        let options = options();
+        let parked = PathBuf::from("/state/teams.d/tools/notices/tm-c-parked.json");
+        let pruned = PathBuf::from("/state/teams.d/tools/notices/tm-d-pruned.json");
+        let mut probe = TeamsProbe {
+            notices: vec![
+                (
+                    parked.clone(),
+                    json!({"event": "parts-parked-notice", "team": "tools", "id": "tm-c",
+                           "sender": "UBOT", "reason": "parked with its text in a file"}),
+                ),
+                (
+                    pruned.clone(),
+                    json!({"event": "parked-parts-pruned-notice", "team": "tools", "id": "tm-d",
+                           "sender": "UBOT", "reason": "the parked texts were removed (30 days old)"}),
+                ),
+            ],
+            ..TeamsProbe::default()
+        };
+        let mut notifier = TeamsNotifier::default();
+        let rows = report_team_notices(&mut probe, &mut notifier, 1_000.0, &options);
+        assert!(rows.iter().all(|row| row["reported"] == true), "{rows:?}");
+        let text = &notifier.sent[0].1;
+        let (alarm_part, removal_part) = text
+            .split_once("agent-teams REMOVED the parked texts of 1 message(s)")
+            .expect("a removal paragraph");
+        assert!(alarm_part.contains("Nothing was dropped"), "{text}");
+        assert!(alarm_part.contains("tm-c from UBOT"), "{text}");
+        assert!(!alarm_part.contains("tm-d"), "{text}");
+        assert!(
+            removal_part.contains("tm-d from UBOT: the parked texts were removed"),
+            "{text}"
+        );
+        assert_eq!(notifier.acknowledged, vec![parked, pruned]);
     }
 
     /// A refused retry of a message already told about is set aside without telling again.
