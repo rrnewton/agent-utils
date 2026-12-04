@@ -1779,8 +1779,9 @@ fn relay_in_with_sweep(
             // be unparseable), so no receipt_text is set on either branch.
             if is_confirmed_sender(state, peer_sender, route, channel) {
                 // Delivered as received, with a warning, never held (#2420 R1). Only when no
-                // local team receives the route, or the hand-over fails, is it quarantined as
-                // before, so nothing is lost.
+                // local team receives the route, or the hand-over is refused, is it quarantined as
+                // before, so nothing is lost; a possibly-submitted hand-over counts as delivered
+                // inside (#2769), never quarantined for a replay.
                 if let Some(delivered) = deliver_unparseable_confirmed(
                     state,
                     this_host,
@@ -2994,7 +2995,9 @@ const MAX_UNPARSEABLE_DELIVERED_BYTES: usize = 32 * 1024;
 /// most, never delay). The usual cause is a relay post the provider split, truncated or
 /// rewrote. It carries no envelope, so the tag names the sender's confirmed team and the
 /// post's own hash as its ID. Returns `None` when no local team receives this route or the
-/// hand-over fails; the caller then quarantines it as before, so nothing is lost.
+/// hand-over is refused; the caller then quarantines it as before, so nothing is lost. A
+/// possibly-submitted hand-over counts as handed on (#2769): it is recorded once and never
+/// quarantined, so no replay can type the post a second time.
 #[allow(clippy::too_many_arguments)]
 fn deliver_unparseable_confirmed(
     state: &Path,
@@ -3128,23 +3131,31 @@ fn deliver_unparseable_confirmed(
             format!("unparseable post {key} was already delivered as received"),
         )));
     }
-    if !matches!(
-        crate::deliver::handover_sanitized(
-            deliverer.as_ref(),
-            &key,
-            &notice_envelope,
-            &rendered,
-            2
-        ),
-        crate::deliver::Handover::Accepted
-    ) {
+    let handover = crate::deliver::handover_sanitized(
+        deliverer.as_ref(),
+        &key,
+        &notice_envelope,
+        &rendered,
+        2,
+    );
+    // Only a refusal (nothing handed over) leaves the post to the caller's
+    // quarantine. A possibly-submitted hand-over may already have typed the
+    // post into the receiving agent (#2769, same rule as the raw unverified
+    // path in #2566): it counts as handed on below, never as a refusal, so
+    // no quarantine replay can type it a second time.
+    if matches!(handover, crate::deliver::Handover::Refused(_)) {
         return Ok(None);
     }
+    let possibly = matches!(handover, crate::deliver::Handover::PossiblySubmitted(_));
     if let Some(posts) = doc.get_mut("posts").and_then(Value::as_array_mut) {
-        posts.push(json!({
+        let mut post = json!({
             "key": key, "peer_sender": peer_sender, "route": route,
             "local_team": declaration.team, "at": format_rfc3339_ms(now_unix_ms()),
-        }));
+        });
+        if possibly {
+            post["possibly_submitted"] = json!(true);
+        }
+        posts.push(post);
         prune_raw_posts(state);
         prune_unparseable_delivered(posts, now_unix_ms());
     }
@@ -3155,6 +3166,18 @@ fn deliver_unparseable_confirmed(
             state,
             &json!({"event": "relay-in", "outcome": "unparseable-record-not-written", "key": key, "error": error.to_string()}),
         );
+    }
+    if possibly {
+        log_event(
+            state,
+            &json!({"event": "relay-in", "outcome": "unparseable-possibly-delivered", "route": route, "peer_sender": peer_sender, "key": key, "local_team": declaration.team}),
+        );
+        return Ok(Some(result(
+            "possibly-delivered",
+            format!(
+                "unparseable post {key} may have been delivered; recorded once, never re-handed"
+            ),
+        )));
     }
     log_event(
         state,
@@ -4317,10 +4340,16 @@ fn raise_alarm_at(state: &Path, index: usize, now_ms: i64) -> DataResult<bool> {
         &rendered,
         2,
     );
-    let raised = matches!(outcome, crate::deliver::Handover::Accepted);
-    // Only a successful hand-over is stamped as raised: a failed raise
-    // stays due, so the next relay activity retries it instead of
-    // silently waiting out a full interval.
+    // A possibly-submitted raise is stamped like an accepted one (#2769):
+    // it may already have typed the alarm text, and each raise carries a
+    // fresh raise_id no deliverer can dedup, so leaving it unstamped would
+    // retype the alarm at the next relay activity. It still repeats on its
+    // interval like any raised alarm. Only a refusal (nothing handed over)
+    // stays due for the next relay activity.
+    let raised = matches!(
+        outcome,
+        crate::deliver::Handover::Accepted | crate::deliver::Handover::PossiblySubmitted(_)
+    );
     if raised {
         let list = doc
             .get_mut("alarms")
@@ -4703,10 +4732,18 @@ pub fn retry_quarantine(
         // recorded delivered in the receiving team's ledger, or the post was a receipt or an
         // announcement that is now handled. A banned sender, another team's filter, a ledger
         // refusal or a new quarantine keeps it.
+        // `possibly-delivered` counts as consumed (#2769): the post may
+        // already have been typed, so leaving it quarantined would keep an
+        // alarm inviting a replay that could type it a second time. A
+        // `known` from the unparseable-delivered record (the retry's first
+        // hand-over was possibly-submitted and recorded) is consumed for
+        // the same reason; other `known` outcomes (a ledger entry, which
+        // post_delivered already checks) are not settled on the word alone.
         let consumed = post_delivered(state, &post)
             || matches!(
                 out.outcome.as_str(),
                 "accepted"
+                    | "possibly-delivered"
                     | "receipt-recorded"
                     | "receipt-ignored-terminal"
                     | "receipt-unknown"
@@ -4714,7 +4751,8 @@ pub fn retry_quarantine(
                     | "ignored-own-announce"
                     | "ignored-own-post"
                     | "ignored-unparseable-receipt"
-            );
+            )
+            || (out.outcome == "known" && unverified_record(state, &id, &peer_sender).is_some());
         if consumed {
             // Its alarm closes with it (#2566 review round 14): a post
             // delivered by a retry leaves no "quarantined, not

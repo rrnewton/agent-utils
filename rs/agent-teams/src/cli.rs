@@ -3761,7 +3761,12 @@ fn cmd_relay_trust_key(globals: &Globals, args: &[String]) -> Result<i32, DataEr
     let released = crate::relay::retry_quarantine(&globals.state, &globals.host, None)?;
     let released_ids: Vec<&str> = released
         .iter()
-        .filter(|(_, outcome)| matches!(outcome.as_str(), "accepted" | "known"))
+        .filter(|(_, outcome)| {
+            matches!(
+                outcome.as_str(),
+                "accepted" | "known" | "possibly-delivered"
+            )
+        })
         .map(|(id, _)| id.as_str())
         .collect();
     crate::relay::close_alarms_claiming(&globals.state, &team, &host)?;

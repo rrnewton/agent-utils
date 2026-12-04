@@ -3552,6 +3552,278 @@ fn an_unparseable_post_from_a_confirmed_sender_is_delivered_as_received_with_a_w
     );
 }
 
+#[test]
+fn an_unparseable_post_whose_handover_is_possibly_submitted_is_never_quarantined() {
+    // #2769: the receiving team's deliverer is a command that takes the text
+    // and then exits non-zero, so its hand-over is possibly-submitted: the
+    // post may already have been typed. It must count as handed on (recorded
+    // once, possibly-delivered), never quarantined for a replay that could
+    // type it a second time, and never handed over again on a re-offer.
+    let world = World::new();
+    world.init_tools_possibly_submitted(&format!("relay-coord:{CHAN}:{BOT1}=sim@host-a"));
+    let text = "[from mallory@host-x via agent-teams · to: tools@host-a · id: tm-mallory-0123456789abcdef]\nvisible text with no fence at all";
+    let outcome = world.relay_in(BOT1, text);
+    assert_eq!(outcome["outcome"], "possibly-delivered", "{outcome}");
+    assert!(
+        agent_teams::relay::quarantined_posts(&world.state).is_empty(),
+        "never quarantined for a replay"
+    );
+    assert!(
+        agent_teams::relay::alarms(&world.state)
+            .iter()
+            .all(|a| a["kind"] != "unparseable" || a["state"] != "open"),
+        "no alarm inviting a replay"
+    );
+    assert_eq!(world.possibly_submitted_runs(), 1, "handed over once");
+    let record: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(world.state.join("relay/unparseable-delivered.json"))
+            .expect("delivered record"),
+    )
+    .expect("delivered record json");
+    assert_eq!(record["posts"][0]["possibly_submitted"], true, "{record}");
+    let outcome = world.relay_in(BOT1, text);
+    assert_eq!(outcome["outcome"], "known", "{outcome}");
+    assert_eq!(world.possibly_submitted_runs(), 1, "never re-handed");
+}
+
+#[test]
+fn a_quarantined_unparseable_post_retried_into_a_possible_hand_over_is_consumed() {
+    // #2769 (review MUST): at first sight the hand-over is refused (blocked
+    // inbox), so the post is quarantined under its alarm. A later retry
+    // whose hand-over is possibly-submitted must consume the entry and
+    // close the alarm: the post may already have been typed, so it must
+    // not stay quarantined behind an alarm inviting a replay.
+    let world = World::new();
+    world.init_tools(&format!("relay-coord:{CHAN}:{BOT1}=sim@host-a"));
+    let announce = agent_teams::relay::build_announce(
+        "tools",
+        "host-a",
+        BOT1,
+        "https://example.invalid/org/repo.git",
+    );
+    let outcome = world.relay_in(BOT1, &agent_teams::relay::render_announce(&announce));
+    assert_eq!(outcome["outcome"], "candidate-recorded", "{outcome}");
+    let (code, out, err) = world.run(&["relay", "confirm", BOT1, "--owner-approved"]);
+    assert_eq!(code, 0, "confirm: {out} {err}");
+    let inbox = world.state.join("teams.d/tools/hook-inbox");
+    let kept_inbox = world.root.join("hook-inbox-kept");
+    std::fs::create_dir_all(&inbox).expect("inbox dir");
+    std::fs::rename(&inbox, &kept_inbox).expect("move the inbox aside");
+    std::fs::write(&inbox, "not a directory").expect("block the inbox");
+    let text = "visible text with no fence at all";
+    let outcome = world.relay_in(BOT1, text);
+    assert_eq!(outcome["outcome"], "not-recorded", "{outcome}");
+    assert_eq!(agent_teams::relay::quarantined_posts(&world.state).len(), 1);
+    assert!(
+        agent_teams::relay::alarms(&world.state)
+            .iter()
+            .any(|a| a["kind"] == "unparseable" && a["state"] == "open"),
+        "alarm open while quarantined"
+    );
+    std::fs::remove_file(&inbox).expect("unblock the inbox");
+    std::fs::rename(&kept_inbox, &inbox).expect("restore the inbox");
+    world.switch_tools_to_possibly_submitted();
+    let results = agent_teams::relay::retry_quarantine(&world.state, "host-a", None)
+        .expect("retry quarantine");
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].1, "possibly-delivered", "{results:?}");
+    assert!(
+        agent_teams::relay::quarantined_posts(&world.state).is_empty(),
+        "consumed, not left quarantined"
+    );
+    assert!(
+        agent_teams::relay::alarms(&world.state)
+            .iter()
+            .all(|a| a["kind"] != "unparseable" || a["state"] != "open"),
+        "alarm closed with the entry"
+    );
+    assert_eq!(world.possibly_submitted_runs(), 1, "handed over once");
+    let outcome = world.relay_in(BOT1, text);
+    assert_eq!(outcome["outcome"], "known", "{outcome}");
+    assert_eq!(world.possibly_submitted_runs(), 1, "never re-handed");
+}
+
+#[test]
+fn a_quarantined_unparseable_post_delivered_live_settles_on_a_known_retry() {
+    // #2769 (delta review SHOULD): at first sight the hand-over is refused
+    // (blocked inbox), so the post is quarantined. The inbox heals and a
+    // bridge rescan delivers the same post live (accepted, recorded), but
+    // the quarantine entry stays. A retry then answers known from the
+    // delivered record and must settle the entry and close its alarm,
+    // not leave a "quarantined, not delivered" alarm repeating forever.
+    let world = World::new();
+    world.init_tools(&format!("relay-coord:{CHAN}:{BOT1}=sim@host-a"));
+    let announce = agent_teams::relay::build_announce(
+        "tools",
+        "host-a",
+        BOT1,
+        "https://example.invalid/org/repo.git",
+    );
+    let outcome = world.relay_in(BOT1, &agent_teams::relay::render_announce(&announce));
+    assert_eq!(outcome["outcome"], "candidate-recorded", "{outcome}");
+    let (code, out, err) = world.run(&["relay", "confirm", BOT1, "--owner-approved"]);
+    assert_eq!(code, 0, "confirm: {out} {err}");
+    let inbox = world.state.join("teams.d/tools/hook-inbox");
+    let kept_inbox = world.root.join("hook-inbox-kept");
+    std::fs::create_dir_all(&inbox).expect("inbox dir");
+    std::fs::rename(&inbox, &kept_inbox).expect("move the inbox aside");
+    std::fs::write(&inbox, "not a directory").expect("block the inbox");
+    let text = "visible text with no fence at all";
+    let outcome = world.relay_in(BOT1, text);
+    assert_eq!(outcome["outcome"], "not-recorded", "{outcome}");
+    assert_eq!(agent_teams::relay::quarantined_posts(&world.state).len(), 1);
+    std::fs::remove_file(&inbox).expect("unblock the inbox");
+    std::fs::rename(&kept_inbox, &inbox).expect("restore the inbox");
+    let outcome = world.relay_in(BOT1, text);
+    assert_eq!(outcome["outcome"], "accepted", "{outcome}");
+    // The re-raised alarm may share the inbox; count only the post itself.
+    let post_copies = |world: &World| {
+        world
+            .hook_inbox_texts("tools")
+            .iter()
+            .filter(|t| t.contains("visible text with no fence at all"))
+            .count()
+    };
+    assert_eq!(post_copies(&world), 1, "delivered live once");
+    assert_eq!(
+        agent_teams::relay::quarantined_posts(&world.state).len(),
+        1,
+        "the live delivery does not settle the entry itself"
+    );
+    let results = agent_teams::relay::retry_quarantine(&world.state, "host-a", None)
+        .expect("retry quarantine");
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].1, "known", "{results:?}");
+    assert!(
+        agent_teams::relay::quarantined_posts(&world.state).is_empty(),
+        "settled on the known retry"
+    );
+    assert!(
+        agent_teams::relay::alarms(&world.state)
+            .iter()
+            .all(|a| a["kind"] != "unparseable" || a["state"] != "open"),
+        "alarm closed with the entry"
+    );
+    assert_eq!(post_copies(&world), 1, "never typed twice");
+}
+
+#[test]
+fn a_possibly_submitted_alarm_raise_is_stamped_and_not_retyped_at_the_next_activity() {
+    // #2769 (SHOULD): an alarm raise whose hand-over is possibly-submitted
+    // may already have typed the alarm text, and every raise carries a
+    // fresh raise_id, so it is stamped like an accepted raise. The next
+    // relay activity must not type it again.
+    let world = World::new();
+    world.init_tools_possibly_submitted(&format!("relay-coord:{CHAN}:{BOT1}=sim@host-a"));
+    let outcome = world.relay_in(STRANGER, "junk from an unconfirmed bot, no fence");
+    assert_eq!(outcome["outcome"], "not-recorded", "{outcome}");
+    assert_eq!(world.possibly_submitted_runs(), 1, "alarm raised once");
+    // The next relay activity hands nothing over itself; it only gives the
+    // alarm sweep a chance to re-raise.
+    let outcome = world.relay_in(
+        BOT1,
+        "agent-teams receipt: not-recorded (unparseable relay post)",
+    );
+    assert_eq!(
+        outcome["outcome"], "ignored-unparseable-receipt",
+        "{outcome}"
+    );
+    assert_eq!(
+        world.possibly_submitted_runs(),
+        1,
+        "stamped raise is not retyped at the next activity"
+    );
+}
+
+impl World {
+    /// Like `init_tools`, but the receiving team's deliverer is a command
+    /// that records each run and exits non-zero, so every hand-over answers
+    /// possibly-submitted (#2769).
+    fn init_tools_possibly_submitted(&self, relay_spec: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let count = self.root.join("possibly-runs.txt");
+        let script = self.root.join("bin/possibly.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho run >> \"{}\"\ncat > /dev/null\nexit 1\n",
+                count.display()
+            ),
+        )
+        .expect("possibly script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make the possibly script executable");
+        let pid = std::process::id().to_string();
+        let (code, out, err) = self.run(&[
+            "init",
+            "tools",
+            "--coordinator-self",
+            "--coordinator-pid",
+            &pid,
+            "--deliver",
+            "command",
+            "--accepts-from",
+            "sim",
+            "--relay",
+            relay_spec,
+            "--argv",
+            script.to_str().expect("script path"),
+        ]);
+        assert_eq!(code, 0, "init tools: {out} {err}");
+        let (code, out, err) = self.run(&[
+            "init",
+            "sim",
+            "--coordinator-self",
+            "--coordinator-pid",
+            &pid,
+            "--deliver",
+            "hook-inbox",
+            "--accepts-from",
+            "tools",
+            "--relay",
+            "relay-coord:CCHAN123456:UBOTTOOLS=tools@host-a",
+        ]);
+        assert_eq!(code, 0, "init sim: {out} {err}");
+    }
+
+    /// Switch the receiving team's deliverer to the exit-1 command
+    /// deliverer (#2769 retry path), creating its script if needed.
+    fn switch_tools_to_possibly_submitted(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        let count = self.root.join("possibly-runs.txt");
+        let script = self.root.join("bin/possibly.sh");
+        if !script.exists() {
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho run >> \"{}\"\ncat > /dev/null\nexit 1\n",
+                    count.display()
+                ),
+            )
+            .expect("possibly script");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("make the possibly script executable");
+        }
+        let path = self.state.join("teams.d/tools/declaration.json");
+        let mut declaration: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("declaration"))
+                .expect("declaration json");
+        declaration["deliverer"] = serde_json::json!({
+            "kind": "command",
+            "argv": [script.to_str().expect("script path")],
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&declaration).unwrap())
+            .expect("rewrite declaration");
+    }
+
+    /// How many times the possibly-submitted deliverer ran.
+    fn possibly_submitted_runs(&self) -> usize {
+        std::fs::read_to_string(self.root.join("possibly-runs.txt"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // #2420 R12: messages too large for one relay post, sent in parts.
 
