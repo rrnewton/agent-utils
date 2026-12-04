@@ -353,6 +353,16 @@ pub fn contention(registry: &Path, agent: &str) -> Value {
     })
 }
 
+/// Whether a priority sender is waiting for `agent`'s lifecycle lock (records
+/// only, no `/proc/locks` scan): a drain about to re-take the lock checks this
+/// at each release and yields (#2683).
+#[must_use]
+pub fn has_priority_waiter(registry: &Path, agent: &str) -> bool {
+    waiters(registry, agent, now())
+        .iter()
+        .any(|waiter| waiter["priority"] == json!(true))
+}
+
 /// The longest any sender has been waiting, in seconds, in a [`contention`] report.
 #[must_use]
 pub fn longest_wait(report: &Value) -> f64 {

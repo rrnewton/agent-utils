@@ -294,6 +294,119 @@ fn a_prompt_an_idle_muse_never_accepts_is_taken_back_out_and_stays_pending() {
         .exists());
 }
 
+/// A clock that reports monotonic time like [`Clock`] but chunks delivery
+/// waits at 250 ms, as the chat bridge's runtime does (#2683 review MUST 1).
+struct ChunkedClock(Clock);
+
+impl agent::AgentRuntime for ChunkedClock {
+    fn monotonic(&self) -> Duration {
+        agent::AgentRuntime::monotonic(&self.0)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        agent::AgentRuntime::sleep(&self.0, duration);
+    }
+
+    fn delivery_wait_chunk(&self) -> Option<Duration> {
+        Some(Duration::from_millis(250))
+    }
+}
+
+fn start_idle_muse(fixture: &Fixture) -> ManagedAgents<'_, Fake> {
+    let manager = start_busy_muse(fixture, false);
+    *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+    fixture
+        .client
+        .muse_editor
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .busy = false;
+    manager
+}
+
+#[test]
+fn a_chunked_wait_never_takes_the_prompt_back_before_the_enter_retry() {
+    // #2683 review MUST 1: with 250 ms delivery chunks (the chat bridge), the
+    // first chunk deadline is not the submission deadline. Muse missed the
+    // first Enter; the retry half a second later lands it. The old take-back
+    // cleared the editor at the first chunk and requeued the owner message.
+    let fixture = Fixture::new();
+    let manager = start_idle_muse(&fixture);
+    fixture
+        .client
+        .muse_editor
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .missed_enters = 1;
+    let result = manager
+        .send_identified_with_runtime(
+            "worker",
+            "owner message in chunks",
+            DrainOptions {
+                ready_timeout: Duration::ZERO,
+                working_timeout: Duration::from_secs(5),
+                ..DrainOptions::default()
+            },
+            "chunked-owner",
+            &ChunkedClock(Clock::default()),
+        )
+        .unwrap();
+    assert_eq!(result.delivered, ["chunked-owner"], "{result:?}");
+    assert!(
+        !keys(&fixture).iter().any(|key| key == "ctrl+u"),
+        "the editor was cleared at a chunk boundary: {:?}",
+        keys(&fixture)
+    );
+    assert!(fixture
+        .client
+        .muse_editor
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .staged()
+        .is_none());
+}
+
+#[test]
+fn a_prompt_accepted_while_it_is_taken_back_is_never_typed_twice() {
+    // #2683 review MUST 2: Muse accepts the prompt (it becomes a user turn)
+    // in the same moment the take-back clears the editor. The withdraw sees
+    // the new turn and the outcome stays possibly submitted — the prompt is
+    // filed failed, never re-typed by a later pass.
+    let fixture = Fixture::new();
+    let manager = start_idle_muse(&fixture);
+    {
+        let mut editor = fixture.client.muse_editor.lock().unwrap();
+        let editor = editor.as_mut().unwrap();
+        editor.ignore_enter = true;
+        editor.accept_on_clear = true;
+    }
+    let error = manager
+        .send_identified_with_runtime(
+            "worker",
+            "accepted during clear",
+            held(),
+            "race-accepted",
+            &Clock::default(),
+        )
+        .unwrap_err();
+    assert!(
+        !matches!(error, AgentError::Pending(_)),
+        "a possibly submitted prompt must not stay pending: {error}"
+    );
+    assert_eq!(fixture.client.literal_pastes.lock().unwrap().len(), 1);
+    assert!(manager
+        .queue("worker")
+        .unwrap()
+        .join("failed/race-accepted.json")
+        .exists());
+}
+
 #[test]
 fn an_operator_draft_an_approval_form_or_a_slash_command_holds_the_prompt_untyped() {
     let fixture = Fixture::new();
@@ -614,8 +727,8 @@ fn a_later_send_to_an_input_stalled_pane_queues_untyped_and_both_land_once_muse_
     let queue = manager.queue("worker").unwrap();
     assert!(queue.join("inbox/owner.json").is_file());
     // An urgent send, which types only its own prompt, waits too, and says why; no turn is
-    // interrupted (#2683: the outcome itself carries the urgent object, pending
-    // with the reason, instead of an error with no urgent record).
+    // interrupted (#2683: a stalled paste is never Escape's business, and
+    // undelivered stays a Pending error at exit 75 naming the reason).
     let urgent = manager
         .send_urgent(
             "worker",
@@ -624,14 +737,13 @@ fn a_later_send_to_an_input_stalled_pane_queues_untyped_and_both_land_once_muse_
             Some("urgent"),
             Duration::ZERO,
         )
-        .unwrap();
-    assert_eq!(urgent["outcome"], "pending", "{urgent}");
-    assert_eq!(urgent["urgent"]["interrupted"], false, "{urgent}");
+        .unwrap_err();
+    assert!(matches!(urgent, AgentError::Pending(_)), "{urgent}");
+    assert_eq!(urgent.exit_code(), 75);
     assert!(
-        urgent["blocked"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("stays pending"),
+        urgent
+            .to_string()
+            .contains("not interrupting a pane whose input is stalled"),
         "{urgent}"
     );
     assert_eq!(fixture.client.literal_pastes.lock().unwrap().len(), 1);

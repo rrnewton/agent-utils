@@ -476,6 +476,23 @@ pub trait AgentApi: Send + Sync {
     ) -> Option<String> {
         None
     }
+    /// Take a prompt this delivery staged back out of the pane's editor at the
+    /// caller's real submission deadline (#2683): `Ok(Some(detail))` when the
+    /// editor is proved empty with no acceptance of the prompt, so nothing was
+    /// submitted and the prompt stays pending; `Ok(None)` when this client has
+    /// no staged prompt of its own there (or cannot prove whose the text is, so
+    /// it is left untouched); `Err(detail)` when the staged prompt was this
+    /// delivery's but taking it back could not prove that, so the caller keeps
+    /// the outcome possibly submitted and says why. The default has no staged
+    /// prompt to take back. Called only once the whole submission wait has run
+    /// out, never at an intermediate chunk of it.
+    fn withdraw_staged_prompt(
+        &self,
+        _pane_id: &str,
+        _runtime: &dyn AgentRuntime,
+    ) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
     /// Submit a draft that agentctl itself typed and the harness left unsent in the pane's
     /// editor, so that it no longer holds every later prompt (#720 agentctl-muse-stale-draft).
     /// `Ok(Some(evidence))` once one was submitted; `Ok(None)` when the editor holds no draft,
@@ -6831,9 +6848,6 @@ fn deliver_one<A: AgentApi + ?Sized>(
     // A confirmation key (such as a goal-replacement Enter) can itself misroute.
     let misrouted = |error: &AdapterError| -> Option<std::result::Result<Delivered, Undelivered>> {
         match error.kind() {
-            // A confirmation wait that took its own staged prompt back out of the
-            // composer proved nothing was submitted (#2683): the prompt stays pending.
-            AdapterErrorKind::NotStaged => Some(Ok(Delivered::NotStaged(error.to_string()))),
             AdapterErrorKind::MisrouteRecovered => {
                 Some(Ok(Delivered::Misrouted(error.to_string())))
             }
@@ -6857,6 +6871,23 @@ fn deliver_one<A: AgentApi + ?Sized>(
             _ => None,
         }
     };
+    // At the real submission deadline (never at an intermediate chunk of the
+    // wait), a staged prompt the agent never accepted is taken back out of its
+    // editor when the client can prove that (#2683), so it stays pending
+    // instead of quarantined as possibly submitted.
+    let withdraw_at_deadline =
+        |error: &AdapterError| -> Option<std::result::Result<Delivered, Undelivered>> {
+            match client.withdraw_staged_prompt(&info.pane_id, runtime) {
+                Ok(Some(detail)) => Some(Ok(Delivered::NotStaged(detail))),
+                Ok(None) => None,
+                Err(detail) => Some(Err(AgentError::delivery(format!(
+                    "pane {} did not confirm idle/done -> working submission: {error}; \
+                 taking the staged prompt back out failed: {detail}",
+                    info.pane_id
+                ))
+                .into())),
+            }
+        };
     let Some(chunk) = runtime.delivery_wait_chunk() else {
         let millis = working_timeout.as_millis().clamp(1, u64::MAX.into()) as u64;
         return match client.wait_agent_status_with_runtime(
@@ -6870,13 +6901,15 @@ fn deliver_one<A: AgentApi + ?Sized>(
                 evidence: None,
                 queued: false,
             }),
-            Err(error) => misrouted(&error).unwrap_or_else(|| {
-                Err(AgentError::delivery(format!(
-                    "pane {} did not confirm idle/done -> working submission: {error}",
-                    info.pane_id
-                ))
-                .into())
-            }),
+            Err(error) => misrouted(&error)
+                .or_else(|| withdraw_at_deadline(&error))
+                .unwrap_or_else(|| {
+                    Err(AgentError::delivery(format!(
+                        "pane {} did not confirm idle/done -> working submission: {error}",
+                        info.pane_id
+                    ))
+                    .into())
+                }),
         };
     };
     let deadline = runtime.monotonic().saturating_add(working_timeout);
@@ -6892,6 +6925,10 @@ fn deliver_one<A: AgentApi + ?Sized>(
         let remaining = deadline.saturating_sub(runtime.monotonic());
         if remaining.is_zero() {
             let detail = last_error.unwrap_or_else(|| "working-state deadline elapsed".to_owned());
+            let error = AdapterError::unavailable(detail.clone());
+            if let Some(outcome) = withdraw_at_deadline(&error) {
+                return outcome;
+            }
             return Err(AgentError::delivery(format!(
                 "pane {} did not confirm idle/done -> working submission: {detail}",
                 info.pane_id

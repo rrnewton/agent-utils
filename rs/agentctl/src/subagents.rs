@@ -4017,27 +4017,32 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         )))
     }
 
-    /// Take the prompt this delivery staged back out of the Muse editor when its
-    /// submission deadline passes with the prompt still the whole editor (#2683
+    /// Take the prompt this delivery staged back out of the Muse editor at its
+    /// submission deadline, with the prompt still the whole editor (#2683
     /// agentctl-watch-lifecycle-lock-starves-urgent). Proven ours: this delivery
     /// staged the exact text held in `submission`, and the withdraw proves the
-    /// editor empty with no new user turn of it. `Some(detail)` only then, so the
-    /// caller can report the prompt as not typed (stays pending). Anything else —
-    /// the editor holding other text, no recognisable editor, or a clear that
-    /// cannot prove it empty — returns `None` and leaves the text untouched.
+    /// editor empty with no acceptance of it — no new user turn on screen and
+    /// none in Muse's journal (#678), either of which would make a later
+    /// re-type a duplicate. `Ok(Some(detail))` only then, so the caller can
+    /// report the prompt as not typed (stays pending). `Ok(None)`: the editor
+    /// does not hold this delivery's exact text (other text, or no recognisable
+    /// editor), so whatever is there is left untouched. `Err(detail)`: the text
+    /// was this delivery's but taking it back could not prove nothing was
+    /// submitted — the detail says what the editor was left holding, and the
+    /// caller keeps the outcome possibly submitted rather than re-typing.
     fn take_back_staged_muse(
         &self,
         pane_id: &str,
         submission: &CustomPaneSubmission,
         runtime: &dyn agent::AgentRuntime,
-    ) -> Option<String> {
+    ) -> std::result::Result<Option<String>, String> {
         let screen = self
             .muse_status_screen_with_runtime(pane_id, runtime)
-            .ok()?;
+            .map_err(|error| error.to_string())?;
         if !muse_verified_process_paste_is_exact_composer(&screen, &submission.text) {
-            return None;
+            return Ok(None);
         }
-        let guarded = self.guarded(runtime).ok()?;
+        let guarded = self.guarded(runtime).map_err(|error| error.to_string())?;
         let presses = submission
             .enter
             .lock()
@@ -4053,13 +4058,29 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             runtime,
         ) {
             Ok(Submission::NotStaged(detail)) => {
+                // #678: Muse can accept a prompt in its journal before it draws
+                // the user turn; a withdraw that raced that acceptance is not
+                // "not staged", or the next pass would type the prompt twice.
+                if submission.journal.as_ref().is_some_and(|watch| {
+                    watch
+                        .lock()
+                        .expect("journal watch lock poisoned")
+                        .accepted(&submission.text)
+                }) {
+                    return Err(
+                        "Muse's journal records the prompt as accepted while it was \
+                         taken back out of the editor; the outcome is unknown"
+                            .to_owned(),
+                    );
+                }
                 *self
                     .custom_submission
                     .lock()
                     .expect("custom submission lock poisoned") = None;
-                Some(detail)
+                Ok(Some(detail))
             }
-            _ => None,
+            Ok(_) => Ok(None),
+            Err(error) => Err(error.to_string()),
         }
     }
 
@@ -6498,13 +6519,6 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                     return Ok(());
                 }
                 if Instant::now() >= deadline {
-                    // #2683: as in the runtime wait below, take back a prompt
-                    // still staged whole in the editor past its deadline.
-                    let runtime = agent::SystemRuntime::default();
-                    if let Some(detail) = self.take_back_staged_muse(pane_id, &submission, &runtime)
-                    {
-                        return Err(crate::error::AdapterError::not_staged(detail));
-                    }
                     return Err(crate::error::AdapterError::unavailable(
                         "Muse did not show a verified post-Enter screen transition",
                     ));
@@ -6613,13 +6627,6 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                     }
                 }
                 if Instant::now() >= deadline {
-                    // #2683: the prompt this delivery staged is still the whole
-                    // editor past its submission deadline: take it back out so it
-                    // stays pending and the next delivery finds an empty editor.
-                    if let Some(detail) = self.take_back_staged_muse(pane_id, &submission, runtime)
-                    {
-                        return Err(crate::error::AdapterError::not_staged(detail));
-                    }
                     return Err(crate::error::AdapterError::unavailable(
                         "Muse did not show a verified post-Enter screen transition",
                     ));
@@ -6667,6 +6674,25 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
 }
 
 impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
+    fn withdraw_staged_prompt(
+        &self,
+        pane_id: &str,
+        runtime: &dyn agent::AgentRuntime,
+    ) -> std::result::Result<Option<String>, String> {
+        if !self.uses_muse_composer() {
+            return Ok(None);
+        }
+        let submission = self
+            .custom_submission
+            .lock()
+            .expect("custom submission lock poisoned")
+            .clone();
+        let Some(submission) = submission else {
+            return Ok(None);
+        };
+        self.take_back_staged_muse(pane_id, &submission, runtime)
+    }
+
     fn verifies_muse_followups(&self) -> bool {
         self.uses_muse_composer()
     }
@@ -15297,7 +15323,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 // A working Muse or Claude Code pane's typeable frame can fall
                 // between the probes above (#804 live finding): retry the oldest
                 // prompt the way an urgent send does, waiting inside the call
-                // for the boundary instead of sampling it.
+                // for the boundary instead of sampling it. The wait inside each
+                // call is bounded (#2683: at most 10 s under one lock hold,
+                // released and re-checked between holds, yielding to a priority
+                // waiter) — the #804 in-call wait is kept, the unbounded hold
+                // is not.
                 let harness = row["harness"].as_str().unwrap_or_default();
                 if remaining > 0 && (harness == "muse" || harness.starts_with("claude")) {
                     if let Some((identifier, _)) = self
@@ -15754,8 +15784,8 @@ its drain would also type, so it was not queued",
     /// after which the caller types the queued prompt into the freed composer.
     /// The usual guards still refuse: an approval prompt or a composer draft is
     /// never pressed through.
-    pub(crate) fn interrupt_turn(&self, agent_name: &str) -> Result<Value> {
-        self.interrupt_with(agent_name, false, None)
+    pub(crate) fn interrupt_turn(&self, agent_name: &str, bound: Duration) -> Result<Value> {
+        self.interrupt_with_bound(agent_name, false, None, Some(bound))
     }
 
     /// Flush a draft agentctl itself typed that is still sitting unsent in
@@ -16215,10 +16245,25 @@ its drain would also type, so it was not queued",
         require_held: bool,
         watched: Option<u64>,
     ) -> Result<Value> {
+        self.interrupt_with_bound(agent_name, require_held, watched, None)
+    }
+
+    /// [`Self::interrupt_with`], with the lifecycle-lock wait bounded by `bound`
+    /// (an urgent send's remaining deadline, #2683) instead of unbounded.
+    fn interrupt_with_bound(
+        &self,
+        agent_name: &str,
+        require_held: bool,
+        watched: Option<u64>,
+        bound: Option<Duration>,
+    ) -> Result<Value> {
         let system = agent::SystemRuntime::default();
         let bounded = agent::UntilRuntime::after(&system, Duration::from_secs(30));
         let _lock = if watched.is_some() {
             self.lock_with_runtime(agent_name, &bounded)?
+        } else if let Some(bound) = bound {
+            let deadline = agent::UntilRuntime::after(&system, bound);
+            self.lock_with_runtime(agent_name, &deadline)?
         } else {
             self.lock(agent_name)?
         };
@@ -16245,6 +16290,18 @@ its drain would also type, so it was not queued",
                 "interrupted": false,
                 "submitted": false,
                 "detail": "no input is queued in the harness; nothing was pressed",
+            }));
+        }
+        // The urgent path (bounded, nothing held in the harness): Escape is
+        // pressed only on proof, re-read under the lock, that a turn is
+        // actually running (#2683). An idle or unreadable pane gets no key:
+        // Escape there could wipe a stranded paste it cannot see, and
+        // reporting an interrupt without a running turn would be a guess.
+        if !require_held && watched.is_none() && bound.is_some() && !before.running {
+            return Ok(json!({
+                "interrupted": false,
+                "submitted": false,
+                "detail": "no running turn is visible; nothing was pressed",
             }));
         }
         // Escape on an approval dialog denies the command, and a draft in the input box would
@@ -16384,13 +16441,19 @@ its drain would also type, so it was not queued",
     ) -> Result<Value> {
         // #2683: an urgent send waits for the agent's lifecycle lock as a priority
         // sender, so a watcher holding it hands it over at its next release instead
-        // of the urgent send racing ordinary re-takes until its deadline.
-        let previous_priority = self.lock_priority.swap(true, Ordering::SeqCst);
-        let value =
-            self.send_urgent_prioritized(agent_name, text, options, message_id, boundary_wait);
-        self.lock_priority
-            .store(previous_priority, Ordering::SeqCst);
-        value
+        // of the urgent send racing ordinary re-takes until its deadline. The
+        // guard restores the previous rank even if the send panics.
+        struct PriorityGuard<'a>(&'a AtomicBool, bool);
+        impl Drop for PriorityGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(self.1, Ordering::SeqCst);
+            }
+        }
+        let _priority = PriorityGuard(
+            &self.lock_priority,
+            self.lock_priority.swap(true, Ordering::SeqCst),
+        );
+        self.send_urgent_prioritized(agent_name, text, options, message_id, boundary_wait)
     }
 
     fn send_urgent_prioritized(
@@ -16411,6 +16474,10 @@ its drain would also type, so it was not queued",
             deliver_while_working: true,
             ..options
         };
+        let started = Instant::now();
+        let total = options
+            .deadline
+            .unwrap_or(crate::profiles::DEFAULT_SEND_DEADLINE);
         let first = self.send_holding_no_lock_while_waiting(
             agent_name,
             text,
@@ -16422,7 +16489,8 @@ its drain would also type, so it was not queued",
         let result = match first {
             Ok(result) => result,
             Err(AgentError::Pending(pending)) => {
-                return self.interrupt_then_deliver(agent_name, &pending, options);
+                let remaining = total.saturating_sub(started.elapsed());
+                return self.interrupt_then_deliver(agent_name, &pending, options, remaining);
             }
             Err(error) => return Err(error),
         };
@@ -16434,7 +16502,6 @@ its drain would also type, so it was not queued",
             });
             return Ok(value);
         }
-        let started = Instant::now();
         loop {
             let record = self.load(agent_name)?;
             let screen = crate::turn_state::read_screen(&self.turn_screen(&record)?);
@@ -16458,60 +16525,96 @@ its drain would also type, so it was not queued",
     }
 
     /// An urgent prompt its pane never took (#2683): interrupt the running turn,
-    /// then type the prompt into the freed composer. Whatever happens, the outcome
-    /// carries an `urgent` object, and when the prompt still is not delivered it
-    /// stays pending with the reason, never dropped.
+    /// then type the prompt into the freed composer. Undelivered stays
+    /// `Err(Pending)` (exit 75, as `--deadline` documents), its message naming
+    /// the urgent outcome; delivered carries the `urgent` object in its JSON.
+    /// Escape is pressed only on proof of a running turn and only when the
+    /// pending reason is a busy/not-ready pane — never for an input-stalled or
+    /// stranded prompt, an approval, or a lock deadline — and the turn,
+    /// pending state and screen are re-checked under the interrupt's lock
+    /// before any key. `remaining` bounds the whole interrupt-and-retry by the
+    /// caller's own deadline, which is never restarted.
     fn interrupt_then_deliver(
         &self,
         agent_name: &str,
         pending: &agent::UndeliveredMessage,
         options: DrainOptions,
+        remaining: Duration,
     ) -> Result<Value> {
         let identifier = pending.message_id.clone();
-        let pending_value = |interrupted: bool, detail: String| {
-            json!({
-                "outcome": "pending",
-                "message_id": identifier.clone(),
-                "delivered": [],
-                "quarantined": [],
-                "pending": [identifier.clone()],
-                "cancelled": [],
-                "blocked": detail.clone(),
-                "urgent": {
-                    "interrupted": interrupted,
-                    "detail": detail,
-                },
-            })
-        };
+        // Never queued (no identifier, or no longer pending): the original
+        // pending error stands — exit 75, safe to retry, nothing typed.
         if identifier.is_empty() {
-            return Ok(pending_value(
-                false,
-                format!(
-                    "the urgent prompt was not typed and its queue identifier is unknown, \
-                     so no interrupt was attempted: {}",
-                    pending.message
-                ),
-            ));
+            return Err(AgentError::Pending(pending.clone()));
         }
-        // A prompt that never reached the queue (a lock deadline before enqueue)
-        // has nothing to interrupt for: keep the original pending error.
-        let queued = self
-            .queue(agent_name)
-            .ok()
-            .and_then(|queue| agent::message_state(&queue, &identifier).ok())
-            .flatten();
+        let queue = self.queue(agent_name)?;
+        let queued = agent::message_state(&queue, &identifier).ok().flatten();
         if queued != Some(agent::QueueMessageState::Pending) {
             return Err(AgentError::Pending(pending.clone()));
         }
-        let report = match self.interrupt_turn(agent_name) {
+        let artifact = [
+            queue.join("inbox"),
+            queue.join(agent_queue::queue::INBOX_V2),
+        ]
+        .into_iter()
+        .map(|inbox| inbox.join(format!("{identifier}.json")))
+        .find(|path| std::fs::symlink_metadata(path).is_ok())
+        .unwrap_or_else(|| queue.join("inbox").join(format!("{identifier}.json")));
+        let still_pending = |interrupted: bool, detail: String| {
+            AgentError::Pending(agent::UndeliveredMessage {
+                message: format!(
+                    "urgent interrupted={interrupted}: {detail}; the prompt stays \
+                     pending, safe to send again"
+                ),
+                message_id: identifier.clone(),
+                artifact: artifact.clone(),
+            })
+        };
+        // Why the prompt is pending decides whether an interrupt may help at
+        // all: a stalled or stranded paste is never Escape's business (a key
+        // behind it can destroy it), and neither is a blocked pane.
+        let reason = pending.message.as_str();
+        if reason.contains("input_stalled") || reason.contains("pane input stalled") {
+            return Err(still_pending(
+                false,
+                format!("not interrupting a pane whose input is stalled: {reason}"),
+            ));
+        }
+        if reason.contains("stranded_at") || reason.contains("stranded") {
+            return Err(still_pending(
+                false,
+                format!("not interrupting a pane with a stranded paste: {reason}"),
+            ));
+        }
+        if reason.contains("is blocked;") {
+            return Err(still_pending(
+                false,
+                format!("not interrupting a blocked pane: {reason}"),
+            ));
+        }
+        // A running turn must be visible before Escape is even considered;
+        // the interrupt re-reads the screen under its own lock and refuses
+        // again there if none is running then.
+        let record = self.load(agent_name)?;
+        let screen = self.turn_screen(&record)?;
+        if !crate::turn_state::read_screen(&screen).running {
+            return Err(still_pending(
+                false,
+                format!(
+                    "no running turn is visible, so nothing was pressed; \
+                     the prompt was not typed ({reason})"
+                ),
+            ));
+        }
+        let bound = remaining.min(Duration::from_secs(30));
+        let report = match self.interrupt_turn(agent_name, bound) {
             Ok(report) => report,
             Err(error) => {
-                return Ok(pending_value(
+                return Err(still_pending(
                     false,
                     format!(
-                        "the urgent prompt was not typed ({}); interrupting the turn \
-                         failed, so it stays pending: {error}",
-                        pending.message
+                        "the urgent prompt was not typed ({reason}); interrupting \
+                         the turn failed, so it stays pending: {error}"
                     ),
                 ));
             }
@@ -16522,18 +16625,15 @@ its drain would also type, so it was not queued",
             .unwrap_or("interrupted the turn")
             .to_owned();
         if !interrupted {
-            return Ok(pending_value(
+            return Err(still_pending(
                 false,
-                format!(
-                    "the urgent prompt was not typed ({}); {detail}; it stays pending",
-                    pending.message
-                ),
+                format!("the prompt was not typed ({reason}); {detail}"),
             ));
         }
         let retry = DrainOptions {
-            ready_timeout: options.ready_timeout,
+            ready_timeout: remaining,
             working_timeout: options.working_timeout,
-            deadline: options.deadline,
+            deadline: Some(remaining),
             deliver_while_working: true,
             max_attempts: options.max_attempts,
             ..DrainOptions::default()
@@ -16547,7 +16647,7 @@ its drain would also type, so it was not queued",
                 });
                 Ok(value)
             }
-            Ok(result) => Ok(pending_value(
+            Ok(result) => Err(still_pending(
                 true,
                 format!(
                     "{detail}; the urgent prompt still was not delivered: {}",
@@ -16557,14 +16657,14 @@ its drain would also type, so it was not queued",
                         .unwrap_or("the pane did not take it")
                 ),
             )),
-            Err(AgentError::Pending(next)) => Ok(pending_value(
+            Err(AgentError::Pending(next)) => Err(still_pending(
                 true,
                 format!(
                     "{detail}; the urgent prompt still was not delivered: {}",
                     next.message
                 ),
             )),
-            Err(error) => Ok(pending_value(
+            Err(error) => Err(still_pending(
                 true,
                 format!("{detail}; the urgent prompt still was not delivered: {error}"),
             )),
@@ -17201,7 +17301,10 @@ its drain would also type, so it was not queued",
             .unwrap_or(crate::profiles::DEFAULT_SEND_DEADLINE);
         loop {
             let probe = DrainOptions {
-                ready_timeout: Duration::ZERO,
+                // A short in-call wait for a typeable frame (#804), bounded so
+                // one hold of the lock stays short; the loop re-checks between
+                // holds and yields to a priority waiter at each release.
+                ready_timeout: Duration::from_secs(10),
                 deadline: Some(
                     deadline
                         .saturating_sub(started.elapsed())
@@ -17326,13 +17429,7 @@ its drain would also type, so it was not queued",
     /// urgent send behind a watcher-held lock is handed the lock at the watcher's
     /// next release; the ranked gate then keeps ordinary re-takes behind it.
     fn priority_waiter(&self, agent_name: &str) -> bool {
-        crate::lock_wait::contention(&self.registry, agent_name)["waiters"]
-            .as_array()
-            .is_some_and(|waiters| {
-                waiters
-                    .iter()
-                    .any(|waiter| waiter["priority"] == json!(true))
-            })
+        crate::lock_wait::has_priority_waiter(&self.registry, agent_name)
     }
 
     /// Drain only prompts known not to have been injected.
@@ -20802,6 +20899,7 @@ pub(crate) mod tests {
                     screen_after_run: Mutex::new(None),
                     screen_after_enter: Mutex::new(None),
                     screen_after_escape: Mutex::new(None),
+                    escape_keeps_working: AtomicBool::new(false),
                     screens_after_run: Mutex::new(std::collections::VecDeque::new()),
                     labels: Mutex::new(BTreeMap::new()),
                     terminals: Mutex::new(BTreeMap::new()),
@@ -21374,6 +21472,10 @@ pub(crate) mod tests {
         /// set: an interrupt stops the foreground shell command a busy pane runs
         /// and the composer comes back (#2683 fake busy Muse pane).
         pub(crate) screen_after_escape: Mutex<Option<String>>,
+        /// With `screen_after_escape`: the pane stays `working` (only its screen
+        /// changes), as when Escape stops the shell command but the turn's own
+        /// work continues unreadable (#2683).
+        pub(crate) escape_keeps_working: AtomicBool,
         /// Texts successive reads return after the next `run`, first to last, before
         /// `screen` applies: a screen sequence only the typing sets in motion, counted
         /// in reads so a test never waits on the clock or races its own staging.
@@ -22933,7 +23035,9 @@ pub(crate) mod tests {
             if key == "Escape" {
                 if let Some(screen) = self.screen_after_escape.lock().unwrap().take() {
                     *self.screen.lock().unwrap() = Some(screen);
-                    *self.status.lock().unwrap() = Some("idle".to_owned());
+                    if !self.escape_keeps_working.load(Ordering::SeqCst) {
+                        *self.status.lock().unwrap() = Some("idle".to_owned());
+                    }
                 }
             }
             if key != "Enter" {

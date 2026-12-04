@@ -29,6 +29,10 @@ pub(super) struct MuseEditor {
     pub(super) busy: bool,
     /// Enter leaves the staged prompt where it is, as from a Muse that never accepts it.
     pub(super) ignore_enter: bool,
+    /// A clearing key accepts the staged prompt instead (it becomes a user
+    /// turn), as when Muse took the prompt while agentctl was taking it back
+    /// out (#2683 journal/transcript race model).
+    pub(super) accept_on_clear: bool,
     /// A command approval form takes the editor's place.
     pub(super) approval: bool,
     /// Muse's peer-approval dialog takes the editor's place (#974).
@@ -88,6 +92,7 @@ impl Default for MuseEditor {
             collapse_over: None,
             busy: false,
             ignore_enter: false,
+            accept_on_clear: false,
             approval: false,
             peer_approval: false,
             garble: false,
@@ -350,7 +355,13 @@ impl MuseEditor {
             return;
         }
         if key == "ctrl+u" && !self.approval {
-            self.staged = None;
+            if self.accept_on_clear {
+                if let Some(prompt) = self.staged.take() {
+                    self.history.push(format!("❯ {prompt}\n◆ response"));
+                }
+            } else {
+                self.staged = None;
+            }
         }
     }
 

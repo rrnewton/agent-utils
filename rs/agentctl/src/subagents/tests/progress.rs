@@ -232,10 +232,22 @@ fn an_urgent_send_into_a_busy_pane_interrupts_and_stays_pending_with_its_reason(
     let fixture = Fixture::new();
     fixture.use_pane("urgent-busy-2683");
     let manager = start(&fixture, "codex");
-    show(&fixture, "working", "$ sleep 3600\nsome shell output\n");
+    // A running turn is visible (the `esc to interrupt` footer), so the
+    // interrupt has proof to act on; after Escape the shell row is gone but
+    // the pane still never takes input.
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    *fixture.client.screen_after_escape.lock().unwrap() =
+        Some("$ sleep 3600\nsome shell output\n".to_owned());
+    fixture
+        .client
+        .escape_keeps_working
+        .store(true, Ordering::SeqCst);
     fixture.client.keys_sent.lock().unwrap().clear();
-    let started = std::time::Instant::now();
-    let result = manager
+    let error = manager
         .send_urgent(
             "worker",
             "urgent: break the shell",
@@ -248,21 +260,18 @@ fn an_urgent_send_into_a_busy_pane_interrupts_and_stays_pending_with_its_reason(
             Some("urgent-busy"),
             Duration::ZERO,
         )
-        .unwrap();
+        .unwrap_err();
+    // Undelivered urgent stays exit 75 (the --deadline contract), its message
+    // naming the urgent outcome and the reason.
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(error.exit_code(), 75);
     assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "the urgent send waited for readiness: {:?}",
-        started.elapsed()
+        error.to_string().contains("urgent interrupted=true"),
+        "{error}"
     );
-    assert_eq!(result["outcome"], "pending", "{result}");
-    assert_eq!(result["pending"], json!(["urgent-busy"]), "{result}");
-    assert_eq!(result["urgent"]["interrupted"], true, "{result}");
     assert!(
-        result["blocked"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("still was not delivered"),
-        "{result}"
+        error.to_string().contains("still was not delivered"),
+        "{error}"
     );
     let queue = manager.queue("worker").unwrap();
     assert_eq!(
@@ -299,7 +308,11 @@ fn an_urgent_send_delivers_after_interrupting_a_busy_pane() {
     let fixture = Fixture::new();
     fixture.use_pane("urgent-escape-2683");
     let manager = start(&fixture, "codex");
-    show(&fixture, "working", "$ sleep 3600\nsome shell output\n");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
     *fixture.client.screen_after_escape.lock().unwrap() =
         Some("• done\n\n» Ask Codex to do anything\n".to_owned());
     fixture.client.keys_sent.lock().unwrap().clear();
@@ -328,6 +341,89 @@ fn an_urgent_send_delivers_after_interrupting_a_busy_pane() {
         1,
         "{runs:?}"
     );
+}
+
+#[test]
+fn an_urgent_send_that_never_queued_stays_a_pending_error() {
+    // #2683 review MUST: with no --message-id and the lock held past the send
+    // deadline, nothing was queued or typed; the send stays Err(Pending),
+    // exit 75, safe to retry — never an Ok "pending" with an empty id.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-never-queued-2683");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "idle", "• done\n\n» Ask Codex to do anything\n");
+    let holder = manager.lock("worker").expect("first lock is free");
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: never queued",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_millis(300)),
+                ..DrainOptions::default()
+            },
+            None,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    drop(holder);
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(error.exit_code(), 75);
+    assert!(error.to_string().contains("nothing was queued"), "{error}");
+    let queue = manager.queue("worker").unwrap();
+    assert!(agent::queued_prompts(&queue).unwrap().is_empty());
+}
+
+#[test]
+fn two_contenders_typing_into_one_ready_pane_each_type_exactly_once() {
+    // #2683: two senders racing one ready pane (the watcher's re-take loop is
+    // the other contender's shape) never type two prompts at once and never
+    // lose one: the locks serialise them, each text lands exactly once.
+    let fixture = Fixture::new();
+    fixture.use_pane("two-contenders-2683");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "idle", "• done\n\n» Ask Codex to do anything\n");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            manager.send_identified(
+                "worker",
+                "first contender",
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(60),
+                    working_timeout: Duration::from_millis(50),
+                    deadline: Some(Duration::from_secs(60)),
+                    ..DrainOptions::default()
+                },
+                Some("contender-1"),
+                None,
+            )
+        });
+        let second = scope.spawn(|| {
+            manager.send_identified(
+                "worker",
+                "second contender",
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(60),
+                    working_timeout: Duration::from_millis(50),
+                    deadline: Some(Duration::from_secs(60)),
+                    ..DrainOptions::default()
+                },
+                Some("contender-2"),
+                None,
+            )
+        });
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+    });
+    let runs = fixture.client.runs.lock().unwrap().clone();
+    for text in ["first contender", "second contender"] {
+        assert_eq!(
+            runs.iter().filter(|run| run.contains(text)).count(),
+            1,
+            "{runs:?}"
+        );
+    }
 }
 
 #[test]
@@ -390,9 +486,10 @@ fn a_watcher_drain_yields_its_agents_lock_to_an_urgent_waiter() {
         };
         assert_eq!(report["waiters"][0]["priority"], true, "{report}");
         drop(holder);
-        let urgent = urgent.join().unwrap().unwrap();
-        assert_eq!(urgent["outcome"], "pending", "{urgent}");
-        assert!(urgent.get("urgent").is_some(), "{urgent}");
+        let error = urgent.join().unwrap().unwrap_err();
+        assert!(matches!(error, AgentError::Pending(_)), "{error}");
+        assert_eq!(error.exit_code(), 75);
+        assert!(error.to_string().contains("urgent interrupted="), "{error}");
     });
     assert_eq!(
         agent::message_state(&queue, "urgent-yield").unwrap(),
