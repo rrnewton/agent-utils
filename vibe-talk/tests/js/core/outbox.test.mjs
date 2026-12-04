@@ -1076,6 +1076,48 @@ test("`#2644`: a lane-blocked entry stays waiting behind an unplaced reply; it i
   assert.deepStrictEqual(batches, [], "a lane-blocked entry was handed over behind an unplaced reply");
 });
 
+test("`#2644`: a handed post the drainer could not post says it failed and goes again on the page's schedule, never still Sending", async () => {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const flush = async () => { for (let i = 0; i < 30; i += 1) await Promise.resolve(); };
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (_path, options) => ({ parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] }),
+    batch: async (posts) => ({ accepted: posts.map((post) => post.idempotency_key) }),
+    token: () => "tok", identity: () => "me", online: () => true,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "first", marksRead: null });
+  void dispatch.queue({ channel: "c", threadId: "t1", replyTo: null, text: "behind it", marksRead: null });
+  void dispatch.queue({ channel: "c", threadId: "t2", replyTo: null, text: "also held", marksRead: null });
+  await flush();
+  const entry = [...store.values()].find((held) => held.text === "also held");
+  assert.equal(entry.phase, "handed", "the row was not handed over");
+  dispatch.noteSendSettled(entry.id, {
+    state: "failed", posted: 0, parts: [], retryable: true,
+    detail: "the provider returned HTTP 502",
+  });
+  assert.equal(entry.state, "failed", "a drained post that failed still said Sending");
+  assert.ok(dispatch.retryOf(entry.id), "the failed hand-over was not armed to go again on its own");
+});
+
 test("`#2644`: a handed-over row the server forgets stays the page's own, as may-have-posted, and is never re-posted on its own", async () => {
   const { createOutboxDispatch, createOutboxStore, outgoingFromSaved } = OUTBOX;
   const flush = async () => { for (let i = 0; i < 30; i += 1) await Promise.resolve(); };
