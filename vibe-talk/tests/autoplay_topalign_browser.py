@@ -245,8 +245,10 @@ REST_JS = """(() => {
     node = walker.nextNode();
   }
   const banner = document.getElementById('summarizer-health-banner');
+  const rowBox = row.getBoundingClientRect();
   return { id: row.getAttribute('data-id'), head, drawnTop, top, bottom, sentence,
-           rowHeight: row.getBoundingClientRect().height, portHeight: area.clientHeight,
+           centre: (rowBox.top + rowBox.bottom) / 2, rawBottom: top + area.clientHeight,
+           rowHeight: rowBox.height, portHeight: area.clientHeight,
            bannerShown: !!banner && !banner.hidden };
 })();"""
 
@@ -260,11 +262,17 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
           f"{name}: the summaries banner was not shown")
     page.click("#read-aloud")
     viewport = page.viewport_size
-    if viewport is not None and viewport["width"] < 600:
-        page.tap(f'#discord-log > li[data-id="{IDS[0]}"] .body')
-    else:
-        page.click(f'#discord-log > li[data-id="{IDS[0]}"] .body')
-    page.wait_for_selector('#discord-log > li[data-reading="true"]', timeout=browser_waits.HANG_BACKSTOP_MS)
+    # `#2003`: the Read press itself starts the first message on screen where it
+    # can; a tap on that same row then would abort it. Only tap where no read
+    # has started (the phone path), never as a second tap on a started one.
+    try:
+        page.wait_for_selector('#discord-log > li[data-reading="true"]', timeout=3000)
+    except Exception:
+        if viewport is not None and viewport["width"] < 600:
+            page.tap(f'#discord-log > li[data-id="{IDS[0]}"] .body')
+        else:
+            page.click(f'#discord-log > li[data-id="{IDS[0]}"] .body')
+        page.wait_for_selector('#discord-log > li[data-reading="true"]', timeout=browser_waits.HANG_BACKSTOP_MS)
     page.click("#read-autoplay")
     check(page.get_attribute("#read-autoplay", "aria-pressed") == "true", "autoplay did not turn on")
     # A SHORT message advanced by autoplay also lands top-aligned, never centred
@@ -315,14 +323,16 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
     else:
         page.click(f'#discord-log > li[data-id="{IDS[3]}"] .body')
     browser_waits.wait_until(
-        page, f"() => {{ const s = {REST_JS}; return s && s.id === '{IDS[3]}' && s.sentence && s.sentence.top >= s.top - 1 && s.sentence.bottom <= s.bottom + 40; }}",
-        f"{name}: the manual read of the short fourth message to come to rest in view")
+        page, f"() => {{ const s = {REST_JS}; return s && s.id === '{IDS[3]}'; }}",
+        f"{name}: the manual read of the short fourth message to start")
     manual = page.evaluate(f"() => {REST_JS}")
     check(abs(manual["drawnTop"] - (manual["head"] + 8)) > 40,
           f"{name}: a manual start of a short message landed top-aligned as an advance would: {manual}")
-    check(manual["sentence"] is not None and manual["sentence"]["top"] >= manual["top"] - 1
-          and manual["sentence"]["bottom"] <= manual["bottom"] + 40,
-          f"{name}: a manual start left its short message out of view: {manual}")
+    # Manual behaviour unchanged (`#1587`): the row rests centred in the port's
+    # middle third, as the start-follow measures it, not at the head.
+    third = (manual["rawBottom"] - manual["top"]) / 3
+    check(manual["top"] + third - 1 <= manual["centre"] <= manual["rawBottom"] - third + 1,
+          f"{name}: a manual start did not rest centred in the middle third as before: {manual}")
     print(f"autoplay top-align ({name}): manual short row top at {manual['drawnTop']:.0f} (head {manual['head']:.0f}), not top-aligned")
     if screenshots:
         page.screenshot(path=str(screenshots / f"autoplay-topalign-{name}.png"))
