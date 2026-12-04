@@ -17319,7 +17319,6 @@ its drain would also type, so it was not queued",
         Ok(crate::failed_digest::failed_entries(&queue))
     }
 
-    /// Drain only prompts known not to have been injected.
     /// Whether a priority sender is visibly waiting for `agent_name`'s lifecycle lock
     /// (#2683 agentctl-watch-lifecycle-lock-starves-urgent): the waiter records
     /// `lock_wait` registers while a ranked wait runs. A drain that is about to re-take
@@ -17336,6 +17335,7 @@ its drain would also type, so it was not queued",
             })
     }
 
+    /// Drain only prompts known not to have been injected.
     pub fn drain(&self, agent_name: &str, options: DrainOptions) -> Result<QueueResult> {
         // A cloud agent has no queue to drain: its prompts were journaled
         // into its session at submission.
