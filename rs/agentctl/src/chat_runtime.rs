@@ -17303,9 +17303,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 Settled::Moved if new_target.is_none() && verbatim_kind.is_some() => {
                     Settled::Uncertain(
                         match verbatim_kind {
-                            Some("a `/goal` request") => format!(
-                                "this `/goal` request was not typed into the coordinator, where it would run as a command, and will not be typed again. Please send it again in this thread if you still want it taken there"
-                            ),
+                            Some("a `/goal` request") => "this `/goal` request was not typed into the coordinator, where it would run as a command, and will not be typed again. Please send it again in this thread if you still want it taken there".to_owned(),
                             _ => format!(
                                 "this approval answer was written for {old_name} and was not offered to the coordinator, whose approval IDs are its own. It has not been applied anywhere; please send it again if it still needs an answer"
                             ),
