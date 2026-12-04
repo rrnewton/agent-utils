@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-census-live-child-cpu-counted-test: no test checks that a running child''s CPU counts against a CPU work budget'
-status: open
+status: closed
 priority: 2
 issue_type: task
 assignee: cl-flaketriage
@@ -8,7 +8,8 @@ labels:
 - wrkslots
 - tests
 created_at: 2026-12-03T17:48:00-05:00
-updated_at: 2026-12-03T18:18:00-05:00
+updated_at: 2026-12-03T19:01:00-05:00
+closed_at: 2026-12-03T19:01:00-05:00
 ---
 
 # Description
@@ -49,3 +50,7 @@ The removed-live-term check, each edit made alone in a scratch copy and restored
 - `_communicate_within` item command's allowance: exactly the `item-command` at-allowance case failed;
 - Rust `nested_git_run`: exactly `a_live_git_reading_at_the_allowance_refuses_the_command` failed.
 Every just-under case passed under every edit.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] 2026-12-03: landed on main as 4c92463f0 (the tests and the Rust test seams) and 9825ee0bf (these Notes). The change's files are identical to the gated commit 673dd724e. That commit passed its gate: 79 steps, none failed, incomplete or known-red, including all 16 wrkslots Python shards, the 3 host shards, `rust.wrkslots.test`, clippy and the Rust format check. A first gate on the same commit was aborted by a host-wide restart of the user service manager, not by a failure. All four Acceptance Criteria hold. At the allowance, the census worker gives `'error'` in binding or walk and `'partial'` in finalize; `_communicate_within`'s three checks kill the command and refuse; and the Rust `nested_git_run` refuses. Just under, each finishes. Each new test fails when the live term is removed from its site, and passed 10 of 10 rounds. Production code paths are unchanged: the Rust seams are test-only, and outside tests they return the real Git program and CPU readings.
