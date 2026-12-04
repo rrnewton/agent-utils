@@ -664,7 +664,9 @@ fn write_json(value: &impl Serialize) -> Result<(), CliError> {
     } else {
         crate::cli::scrub_printed_tokens(&text)
     };
-    output.write_all(text.as_bytes()).map_err(CliError::Output)?;
+    output
+        .write_all(text.as_bytes())
+        .map_err(CliError::Output)?;
     output.write_all(b"\n").map_err(CliError::Output)
 }
 

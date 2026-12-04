@@ -2257,7 +2257,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             } else {
                 format!(
                     "revive of '{}' is incomplete; rerun `agentctl revive {} --expected-token {}`",
-                    journal.name, journal.name, token_marker(&journal.old_token)
+                    journal.name,
+                    journal.name,
+                    token_marker(&journal.old_token)
                 )
             }));
         }

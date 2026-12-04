@@ -4187,7 +4187,10 @@ fn run_history(registry: &Path, value: &History) -> Result<i32, Failure> {
     if value.json {
         write_json(&history).map_err(Failure::Output)?;
     } else {
-        print!("{}", crate::lineage::render_showing(&history, tokens_shown()));
+        print!(
+            "{}",
+            crate::lineage::render_showing(&history, tokens_shown())
+        );
     }
     Ok(i32::from(!found))
 }

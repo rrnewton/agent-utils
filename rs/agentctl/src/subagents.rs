@@ -7400,7 +7400,10 @@ pub struct StopOptions {
 /// knows it is a marker and not a value. 48 bits distinguish generations of
 /// one record; the comparison is per-record, never a global lookup.
 pub(crate) fn token_marker(token: &str) -> String {
-    format!("sha256:{:.12}", format!("{:x}", Sha256::digest(token.as_bytes())))
+    format!(
+        "sha256:{:.12}",
+        format!("{:x}", Sha256::digest(token.as_bytes()))
+    )
 }
 
 /// Whether an `expected_token` argument names `actual`: either the raw token,
@@ -7408,7 +7411,9 @@ pub(crate) fn token_marker(token: &str) -> String {
 pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
     if let Some(marker) = expected.strip_prefix("sha256:") {
         marker.len() == 12
-            && marker.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && marker
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             && token_marker(actual) == expected
     } else {
         expected == actual
@@ -7429,11 +7434,15 @@ pub(crate) fn token_display(value: &str) -> String {
 pub(crate) fn expected_token_valid(value: &str) -> bool {
     if let Some(marker) = value.strip_prefix("sha256:") {
         marker.len() == 12
-            && marker.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && marker
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     } else {
         !value.is_empty()
             && value.len() <= 80
-            && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     }
 }
 
