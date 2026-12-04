@@ -310,6 +310,11 @@ def native_helper(tmp_path: Path) -> Path:
     return target
 
 
+# How long a native test waits for its fixture to reach a state before it calls the run hung:
+# a stop for a hang, never a measure of speed (owner rule 346, #2765).
+_NATIVE_HANG_TIMEOUT_S = 120
+
+
 def _line(child: subprocess.Popen[str]) -> str:
     assert child.stdout is not None
     ready, _, _ = select.select([child.stdout], [], [], 5)
@@ -380,9 +385,12 @@ def test_native_exited_leader_with_live_worker(native_helper: Path) -> None:
         reader = cpu.ProcessGroupCpu(child.pid)
         try:
             assert reader.owner is not None
-            wait_until = time.monotonic() + 5
+            # The leader thread's own exit has no event to wait on (its pidfd polls readable
+            # only once the whole group has exited), so poll its state until it shows Z. The
+            # timeout only stops a hung run; a hot host just waits longer (owner rule 346, #2765).
+            hung = time.monotonic() + _NATIVE_HANG_TIMEOUT_S
             while cpu._stat(cpu._read(reader.owner.statfd, cpu._deadline())).state != "Z":
-                assert time.monotonic() < wait_until
+                assert time.monotonic() < hung, f"the exited leader did not show Z within {_NATIVE_HANG_TIMEOUT_S} s"
                 time.sleep(.001)
             assert cpu._poll(reader.owner.pidfd, cpu._deadline()) == 0
             assert reader.owner.valid(cpu._deadline())
