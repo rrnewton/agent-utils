@@ -9,7 +9,7 @@ labels:
 - dagrun
 - validation
 created_at: 2026-12-03T19:45:00-05:00
-updated_at: 2026-12-03T19:45:00-05:00
+updated_at: 2026-12-04T18:44:00-05:00
 ---
 
 # Description
@@ -58,3 +58,9 @@ A dynamic test proves the custody:
 # Notes
 
 Filed 2026-12-03 by cl-orphanguard for coordb; the number is from coordb. Priority 1. Related: #2653 (gate.py signal handling) rebases onto this; the gate.py hunks are listed in the Design.
+
+2026-12-04, head-to-head (the liaison's request; recorded by cl-flaketriage): the custody runner against main's, the same code under test, paired rounds started together. It was STOPPED after round 5, where the custody arm alone went red on `repository.check.wrkslots-debug-test`. The red: `audit_state.rs:2601`, `a_live_git_reading_at_the_allowance_refuses_the_command`, "cannot execute Git: Text file busy (os error 26)".
+- Custody run 1796425037948864295-df798c39, on 0c0945162: red, started 22:57:25Z.
+- Main run 1796425037947367606-e8261fa9, on e205949d5: green, started 22:57:22Z, 3 s apart.
+
+With the two earlier ETXTBSY gate reds on this issue's heads, the ETXTBSY attribution now points at this change. Back to design: a repro of the mechanism comes first. #2792 stays filed, because the write-then-exec helper is fragile on its own too.

@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T09:57:00-05:00
-updated_at: 2026-12-04T14:37:00-05:00
+updated_at: 2026-12-04T18:44:00-05:00
 ---
 
 # Description
@@ -41,3 +41,17 @@ Filed 2026-12-01 by cl-flaketriage for coordb (liaison 1416); the number is from
 2026-12-04, a second sighting of this form: the gate of #2759's change (gate 1796376874783131336-87cc009b) failed `vibe-talk.check.documents-browser` with "the ctrl+click on the guide's link opened no page by the hang backstop". Solo reruns through `gate.py --rerun -- common/bin/dagrun run --dag validation.dag.yaml --keep-going --selected vibe-talk.check.documents-browser` were green on the change's tree 25801545d (208 s) and on main 50c0fc2c2 (195 s). The change doesn't touch `documents_browser.py` or the page. Cause unknown.
 
 Priority raised to P1 the same day (the liaison, 2026-12-04; owner rule 346: gating checks must hold on a hot host). Next step: a CPU-quota repro of the documents walk, in a `systemd-run --user --scope` with CPUQuota (the team's recipe). If the form recurs a third time before a fix, the plan is to disable only that one walk step, not the whole documents-browser check. #2674 would be named in the skip, and this issue would say how to re-enable it. The liaison sees that plan first.
+
+2026-12-04, CPU-quota repro (cl-flaketriage). The walk ran on main 93471c01c after a cold release build, each run alone in its own user scope. All 7 runs were green, every one passing the Control-click step that went red:
+- no quota: 16 s at load1 204.9;
+- CPUQuota=100%: 16, 17 and 16 s at load1 220.5, 208.1 and 197.9;
+- CPUQuota=50%: 32, 33 and 34 s at load1 197.9, 194.4 and 200.5.
+
+A CPU quota alone does not reproduce it, even at half a CPU, where the walk runs twice as slow. Both reds came inside a full gate, where this walk shares the host with the gate's other browser steps. The working hypothesis is concurrency with those steps, not CPU starvation. No concurrency repro is planned for now (the liaison, 2026-12-04).
+
+Sighting count, stated exactly: 1 clean sighting plus 1 possibly caused by #2759.
+- The clean one is the gate of f9ffbe2ed (Description).
+- The second was on 7be920755, gate 1796376874783131336-87cc009b. That was #2759's first gate, whose custody runner is still under investigation, and its cold review could not exclude documents-browser (Chromium's helpers get a new parent under that runner).
+- The third-sighting rule counts only heads without #2759's runner.
+
+Next, test only: the fixed 10 s wall-clock wait after the popup opens (`documents_browser.py`, the `deadline = time.time() + 10` loop after the Control-click) becomes a wait on the condition itself (the popup's URL or the GitHub request seen), under a generous backstop that fails naming what it waited for. A mutation where the popup never navigates must give a clear failure.

@@ -9,7 +9,7 @@ labels:
 - wrkslots
 - wrkviz
 created_at: 2026-12-04T14:37:00-05:00
-updated_at: 2026-12-04T14:37:00-05:00
+updated_at: 2026-12-04T18:44:00-05:00
 ---
 
 # Description
@@ -37,3 +37,5 @@ Grep the repository for every other "write a fake executable then exec it" helpe
 # Notes
 
 Found by the liaison in gate log 1796376874783131336-87cc009b while attributing #2759's run-B reds (12-04): solo reruns of both steps passed on the fix tree 25801545d (246/0, 26/0) and on main 50c0fc2c2 (261/0, 26/0). Until this lands, a re-gate red on exactly this ETXTBSY signature in either test goes to the liaison for a STEP-WAIVER decision citing this issue; any other red is real.
+
+2026-12-04: in the head-to-head of #2759's custody runner against main's (paired rounds, the same code under test), round 5's custody arm alone went red here. The test was `audit_state.rs:2601`, `a_live_git_reading_at_the_allowance_refuses_the_command`, with "cannot execute Git: Text file busy (os error 26)" (custody run 1796425037948864295-df798c39 red; main run 1796425037947367606-e8261fa9 green, started 3 s apart). The attribution of the reds seen so far now points at #2759 (see its Notes). This issue stays open: a helper that writes a file and then executes it is fragile on its own, under any runner that forks from a test thread (the liaison, 2026-12-04). The fix is staffed (change 1: the two named tests, a deterministic race test, and a survey of every fake-executable writer).
