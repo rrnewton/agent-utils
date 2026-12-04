@@ -752,11 +752,13 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // cannot post it twice — the row says it failed and when it goes again, never
       // that it is still Sending. As with a post whose own answer was a moment's
       // failure, it reads unconfirmed: it may have posted, and only its thread waits.
-      if (settled.retryable && entry.handedHere) {
+      if (settled.retryable) {
         entry.state = "unconfirmed";
         entry.mayHavePosted = true;
-        const armed = planOutgoingRetry(entry, now(), "not-posted");
-        if (armed) entry.retryingSince = entry.retryingSince || now();
+        if (entry.handedHere) {
+          const armed = planOutgoingRetry(entry, now(), "not-posted");
+          if (armed) entry.retryingSince = entry.retryingSince || now();
+        }
       }
     }
     settleOutgoing(id);
