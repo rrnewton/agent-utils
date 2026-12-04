@@ -4746,6 +4746,10 @@ struct CancellableDelivery<'a, A: ManagedApi + ?Sized> {
 }
 
 impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for CancellableDelivery<'_, A> {
+    fn cancelled(&self) -> bool {
+        self.runtime.cancelled()
+    }
+
     fn message_state(
         &self,
         agent_name: &str,
@@ -4941,6 +4945,10 @@ impl TypingWatch<'_> {
 }
 
 impl chat_runtime::CoordinatorDelivery for TypingWatch<'_> {
+    fn cancelled(&self) -> bool {
+        self.delivery.cancelled()
+    }
+
     fn message_state(
         &self,
         agent_name: &str,

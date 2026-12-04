@@ -6303,8 +6303,9 @@ pub(crate) trait CoordinatorDelivery {
         self.submit(agent_name, text, message_id, options)
     }
     fn drain(&self, agent_name: &str, options: DrainOptions) -> std::result::Result<(), String>;
-    /// Whether the loop running this delivery is stopping (#2768). A delivery that cannot tell
-    /// says no.
+    /// Whether the loop running this delivery is stopping (#2768). A pass that the stop cuts
+    /// short has no delivery outcome, so [`deliver_request_with`] records none and puts the
+    /// request back as the pass found it. A delivery that cannot tell says no.
     fn cancelled(&self) -> bool {
         false
     }
@@ -16442,6 +16443,28 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         Ok(record)
     }
 
+    /// Put request `key` back as a delivery pass found it (#2768): its phase and delivery error
+    /// only. A pass that the loop's stop cut short has no outcome, so none of
+    /// [`Self::set_delivery_phase`]'s bookkeeping runs: a blocked span is not extended to the stop.
+    fn restore_delivery_state(
+        &self,
+        key: &str,
+        phase: RequestPhase,
+        delivery_error: Option<&str>,
+    ) -> Result<RequestRecord> {
+        let state_lock =
+            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
+        let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+        let mut record = self.read_request(key)?;
+        record.phase = phase;
+        record.delivery_error = delivery_error.map(str::to_owned);
+        let mut checkpoint = self.read_checkpoint()?;
+        self.write_request_accounted(&record, &mut checkpoint)?;
+        self.persist_checkpoint(&mut checkpoint)?;
+        Ok(record)
+    }
+
     /// Record that `key`'s uncertain delivery was reported to its channel, with `detail` as
     /// its delivery error, so [`resolve_uncertain_delivery`] reports it once. The phase stays
     /// `delivery_uncertain`: the prompt was not proven typed.
@@ -18498,6 +18521,17 @@ pub(crate) fn deliver_request_with(
         }
         Err(error) => return Err(error),
     };
+    // The request as this pass found it, so a pass that the loop's stop cuts short can put it
+    // back (#2768): the stop is not a delivery outcome, and never replaces the error recorded.
+    let found = (record.phase.clone(), record.delivery_error.clone());
+    let put_back = || -> Result<CoordinatorDeliveryResult> {
+        let (phase, error) = found.clone();
+        state.restore_delivery_state(key, phase, error.as_deref())?;
+        Ok(CoordinatorDeliveryResult::Pending(error.unwrap_or_else(|| {
+            "the bridge stopped during this delivery; the request waits for its next pass"
+                .to_owned()
+        })))
+    };
     match record.phase {
         RequestPhase::Delivered => return Ok(CoordinatorDeliveryResult::AlreadyDelivered),
         RequestPhase::DeliveryUncertain => {
@@ -18514,6 +18548,8 @@ pub(crate) fn deliver_request_with(
     let message_id = &record.delivery_message_id;
     let observed = match delivery.message_state(agent_name, message_id) {
         Ok(observed) => observed,
+        // A read the loop's stop refused is not the queue's answer (#2768).
+        Err(_) if delivery.cancelled() => return put_back(),
         Err(error) => {
             state.set_delivery_phase(key, RequestPhase::Submitting, Some(&error))?;
             return Ok(CoordinatorDeliveryResult::Pending(error));
@@ -18593,6 +18629,13 @@ pub(crate) fn deliver_request_with(
         }
     };
 
+    // A pass that failed because the loop is stopping records nothing (#2768). The queue is
+    // still the record of what was typed, and the next pass reads it first, so the request goes
+    // back as the pass found it, keeping the error it had.
+    if operation_error.is_some() && delivery.cancelled() {
+        return put_back();
+    }
+
     if operation_error.is_none() && observed != Some(QueueMessageState::Pending) {
         // The queue showed the prompt processed, or took it: a headless agent's queue takes a
         // prompt only once the model started it.
@@ -18637,6 +18680,7 @@ pub(crate) fn deliver_request_with(
             state.set_delivery_phase(key, RequestPhase::Pending, Some(&detail))?;
             Ok(CoordinatorDeliveryResult::Pending(detail))
         }
+        Err(_) if delivery.cancelled() => put_back(),
         Err(error) => {
             let detail = operation_error.map_or(error.clone(), |operation| {
                 format!("{operation}; recovery probe failed: {error}")

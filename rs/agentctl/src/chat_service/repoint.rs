@@ -120,6 +120,10 @@ struct PreviousQueue<'a, A: ManagedApi + ?Sized> {
 }
 
 impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for PreviousQueue<'_, A> {
+    fn cancelled(&self) -> bool {
+        self.inner.cancelled()
+    }
+
     fn message_state(
         &self,
         agent_name: &str,
