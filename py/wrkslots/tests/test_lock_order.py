@@ -358,13 +358,14 @@ def test_old_and_new_writer_reader_pairings_complete(
             _status_completes(project, old_tree=old_tree)
             assert writer.poll() is None
         else:
+            # Prove the new status queues at admission behind the old
+            # writer: a short-wait status refuses naming the queue.
+            short_status = _spawn(project, ["--wait-lock", "0.5", "status"])
+            _out, short_err = short_status.communicate(timeout=300)
+            assert short_status.returncode == 3, short_err
+            assert "queued behind a waiting writer" in short_err
             status_party = _spawn(project, ["status"])
-            _wait_for(
-                lambda: status_party.poll() is None and _intent_held(control),
-                "the new status read did not queue",
-                status_party,
-                writer,
-            )
+            assert status_party.poll() is None
             assert writer.poll() is None
     finally:
         os.close(reader)

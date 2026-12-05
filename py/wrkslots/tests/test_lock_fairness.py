@@ -161,9 +161,12 @@ def test_t2_admission_is_atomic_against_a_writer_announcement(
     holder = _hold_shared(subject, holder_entered, holder_release)
     assert holder_entered.wait(timeout=120)
     real_until = cli._flock_until
+    real_blocking = cli._flock_blocking
     paused = threading.Event()
     proceed = threading.Event()
     reader_acquired = threading.Event()
+    writer_blocking = threading.Event()
+    writer_granted = threading.Event()
     calls: dict[int, int] = {}
     calls_lock = threading.Lock()
 
@@ -177,9 +180,19 @@ def test_t2_admission_is_atomic_against_a_writer_announcement(
         if operation == fcntl.LOCK_SH and count == 2 and threading.current_thread().name == "t2-reader":
             paused.set()
             proceed.wait(timeout=300)
-        return real_until(fd, operation, deadline)
+        granted = real_until(fd, operation, deadline)
+        if operation == fcntl.LOCK_EX and threading.current_thread().name == "t2-writer":
+            if granted:
+                writer_granted.set()
+        return granted
+
+    def signaling_blocking(fd: int, operation: int, deadline: float) -> bool:
+        if threading.current_thread().name == "t2-writer":
+            writer_blocking.set()
+        return real_blocking(fd, operation, deadline)
 
     monkeypatch.setattr(cli, "_flock_until", pausing_until)
+    monkeypatch.setattr(cli, "_flock_blocking", signaling_blocking)
 
     def reader() -> None:
         with cli._locked(subject, exclusive=False, wait_seconds=60):
@@ -192,20 +205,23 @@ def test_t2_admission_is_atomic_against_a_writer_announcement(
         with cli._locked(subject, exclusive=True, wait_seconds=60):
             writer_acquired.set()
 
-    writer_thread = threading.Thread(target=writer, daemon=True)
+    writer_thread = threading.Thread(target=writer, name="t2-writer", daemon=True)
     try:
         reader_thread.start()
         assert paused.wait(timeout=120), "reader never reached its global flock"
         writer_thread.start()
-        # On the old code the reader has already released admission, so
-        # the writer announces here; on the new code it cannot. The
-        # backstop only bounds the absence check.
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            assert writer_thread.is_alive(), "writer finished during reader passage"
-            if _intent_held(tmp_path):
-                break
-            time.sleep(0.05)
+        # State proof, no window: the writer is blocked inside its
+        # admission wait while the reader still holds admission shared
+        # (paused before its global flock), so the writer cannot have
+        # announced. On the old code the writer's admission grant
+        # fires instead, because the reader already released it.
+        _wait_for(
+            lambda: writer_blocking.is_set() or writer_granted.is_set(),
+            "writer admission never settled",
+            writer_thread,
+        )
+        assert writer_blocking.is_set(), "writer announced during reader passage"
+        assert not writer_granted.is_set()
         assert not _intent_held(tmp_path), "writer announced during reader passage"
     finally:
         proceed.set()
@@ -327,9 +343,11 @@ def test_t3_queued_create_and_register_hold_no_config_lock(tmp_path: Path) -> No
     assert {"slot03", "slot04"} <= slots
 
 
-def test_t3_fenced_finish_queues_without_config_and_ledger_stays_clean(
+def test_t3_keeper_family_queues_without_config_and_ledger_stays_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The no-pair-while-queued ledger across the keeper family: a
+    fenced finish, a direct mutation, and a prevalidated round."""
     project = _project_with_slots(tmp_path)
     config = cli._load_config(str(project), "testhost")
     control = control_directory(project)
@@ -360,43 +378,77 @@ def test_t3_fenced_finish_queues_without_config_and_ledger_stays_clean(
         with real_locked(subject, **kwargs):  # type: ignore[arg-type]
             yield
 
-    entered, release = threading.Event(), threading.Event()
-    holder = _hold_shared(control / "ACTIVE", entered, release)
-    assert entered.wait(timeout=120)
     monkeypatch.setattr(cli, "_locked_config", ledger_config)
     monkeypatch.setattr(cli, "_locked", ledger_locked)
     outcome: list[str] = []
+
+    def run_queued(name: str, body: object) -> None:
+        entered, release = threading.Event(), threading.Event()
+        holder = _hold_shared(control / "ACTIVE", entered, release)
+        assert entered.wait(timeout=120)
+        thread = threading.Thread(target=body, daemon=True)  # type: ignore[arg-type]
+        thread.start()
+        try:
+            _wait_for(lambda: _intent_held(control), f"{name} never queued", thread)
+            assert _flock_free(project, _FLAGS_DIR), (
+                f"project-root flock held while {name} queued"
+            )
+            assert _flock_free(control / "config.lock", _FLAGS_FILE), (
+                f"config.lock held while {name} queued"
+            )
+        finally:
+            release.set()
+            thread.join(timeout=120)
+            holder.join(timeout=120)
 
     def fenced() -> None:
         try:
             with cli._fenced_finish_locks(
                 config, "revalidate the fenced finish", control / "FINISH.test.journal"
             ):
-                outcome.append("acquired")
+                outcome.append("fenced-acquired")
         except cli.Refusal as exc:
             outcome.append(str(exc))
 
-    thread = threading.Thread(target=fenced, daemon=True)
-    thread.start()
-    try:
-        _wait_for(lambda: _intent_held(control), "fenced finish never queued", thread)
-        assert _flock_free(project, _FLAGS_DIR), "project-root flock held while queued"
-        assert _flock_free(control / "config.lock", _FLAGS_FILE), (
-            "config.lock held while queued"
-        )
-    finally:
-        release.set()
-        thread.join(timeout=120)
-        holder.join(timeout=120)
-    assert outcome == ["acquired"], outcome
+    def direct() -> None:
+        try:
+            with cli._mutation_locks(config, 30):
+                outcome.append("direct-acquired")
+        except cli.Refusal as exc:
+            outcome.append(str(exc))
+
+    def prevalidated() -> None:
+        try:
+            result = cli._run_prevalidated_mutation(
+                config,
+                30,
+                "probe",
+                lambda _identity: object(),
+                lambda _identity, _prepared: ("done", []),
+            )
+            outcome.append(f"prevalidated-{result}")
+        except cli.Refusal as exc:
+            outcome.append(str(exc))
+
+    run_queued("fenced finish", fenced)
+    run_queued("direct mutation", direct)
+    run_queued("prevalidated round", prevalidated)
+    assert outcome == [
+        "fenced-acquired",
+        "direct-acquired",
+        "prevalidated-done",
+    ], outcome
     config_spans = [
         (enter, exit_)
         for (enter, kind), (exit_, kind2) in zip(events, events[1:])
         if kind == "config-enter" and kind2 == "config-exit"
     ]
     global_enters = [seq for seq, kind in events if kind == "global-enter"]
-    assert global_enters, events
-    assert all(exit_ < global_enters[0] for _enter, exit_ in config_spans), events
+    assert len(config_spans) >= 3 and len(global_enters) >= 3, events
+    for enter, exit_ in config_spans:
+        following = [seq for seq in global_enters if seq > enter]
+        assert following and exit_ < following[0], events
+        assert not any(enter < seq < exit_ for seq in global_enters), events
 
 
 def test_t4_heartbeat_records_while_reader_loop_still_runs(tmp_path: Path) -> None:
@@ -413,9 +465,18 @@ def test_t4_heartbeat_records_while_reader_loop_still_runs(tmp_path: Path) -> No
     }
     announced = threading.Event()
 
+    gate = threading.Event()
+
     def reader(index: int) -> None:
         successor = 1 - index
+        cycle = 0
         while True:
+            if cycle >= 1:
+                # The chain does not cycle freely before the create
+                # announces: second attempts wait for the gate, so the
+                # announcement snapshot is stable.
+                gate.wait(timeout=300)
+            cycle += 1
             with cond:
                 if state["stop"]:
                     return
@@ -468,7 +529,30 @@ def test_t4_heartbeat_records_while_reader_loop_still_runs(tmp_path: Path) -> No
             ), state
         create_party = _spawn_cli(project, _create_argv("slot03", "codex-3"))
         _wait_for(lambda: _intent_held(control), "create never queued", create_party)
+        with cond:
+            snap_attempts = list(state["attempts"])
+            snap_acquired = list(state["acquired"])
         announced.set()
+        # Short-wait branch: a heartbeat queued behind the create
+        # refuses naming another writer waiting, and records nothing.
+        short_party = _spawn_cli(
+            project,
+            [
+                "--wait-lock",
+                "0.5",
+                "heartbeat",
+                "slot01",
+                "--agent",
+                "codex-1",
+                "--owner-pid",
+                str(os.getpid()),
+                "--expected-generation",
+                "1",
+            ],
+        )
+        _short_out, short_err = short_party.communicate(timeout=120)
+        assert short_party.returncode == 3, short_err
+        assert "another writer is waiting" in short_err
         heartbeat_party = _spawn_cli(
             project,
             [
@@ -486,13 +570,17 @@ def test_t4_heartbeat_records_while_reader_loop_still_runs(tmp_path: Path) -> No
         )
         watcher = threading.Thread(target=watch_heartbeat, daemon=True)
         watcher.start()
+        gate.set()
         with cond:
             settled = cond.wait_for(
                 lambda: recorded.is_set()
                 or state["post"] >= 2
                 or (
-                    (state["attempts"][0] >= 2 or state["attempts"][1] >= 2)
-                    and state["acquired"] == [1, 1]
+                    any(
+                        state["attempts"][i] > snap_attempts[i]
+                        for i in (0, 1)
+                    )
+                    and state["acquired"] == snap_acquired
                     and not recorded.is_set()
                 ),
                 timeout=300,
@@ -698,7 +786,9 @@ def test_t7_reentrant_child_passes_and_non_descendant_waits(
     assert writer_acquired.is_set()
 
 
-def test_t7_grandchild_inherits_no_token(tmp_path: Path) -> None:
+def test_t7_grandchild_token_rejected_by_parent_check(tmp_path: Path) -> None:
+    """The grandchild does inherit the token through the non-wrkslots
+    intermediate; what this proves is the parent-pid rejection."""
     project = _project_with_slots(tmp_path)
     control = control_directory(project)
     subject = control / "ACTIVE"
@@ -822,12 +912,30 @@ def test_t7_capped_fenced_finish_refuses_then_recover_completes(
     assert "wrkslots recover" in err
     assert cli._validate_batch_seal_journals(config) != []
     assert cli._outstanding_journals(config) != []
-    assert _remove_validate_with_wait(project, "30") == 0
+    # The named remedy completes it: recover, not a second remove.
+    assert (
+        cli.main(
+            [
+                "--project-root",
+                str(project),
+                "--wait-lock",
+                "30",
+                "recover",
+                "--coordinator-authorized",
+                "--coordinator-pid",
+                str(os.getpid()),
+            ]
+        )
+        == 0
+    )
     assert [row["slot"] for row in active_slots(project) if isinstance(row, dict)] == []
     assert cli._outstanding_journals(config) == []
+    assert cli._validate_batch_seal_journals(config) == []
 
 
-def test_t7_overlap_reread_waits_for_the_writer(tmp_path: Path) -> None:
+def test_t7_overlap_reread_waits_for_the_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     project = _project_with_slots(tmp_path)
     config = cli._load_config(str(project), "testhost")
     control = control_directory(project)
@@ -863,15 +971,31 @@ def test_t7_overlap_reread_waits_for_the_writer(tmp_path: Path) -> None:
         except BaseException as exc:  # noqa: BLE001 - recorded for the verdict
             outcome.append(exc)
 
-    reread_thread = threading.Thread(target=reread, daemon=True)
+    reread_thread = threading.Thread(target=reread, name="t7-reread", daemon=True)
+    real_until = cli._flock_until
+    reread_at_admission = threading.Event()
+    admission_bounds: list[float] = []
+
+    def recording_until(fd: int, operation: int, deadline: float) -> bool:
+        if threading.current_thread().name == "t7-reread" and operation == fcntl.LOCK_SH:
+            if not admission_bounds:
+                admission_bounds.append(deadline - time.monotonic())
+                reread_at_admission.set()
+        return real_until(fd, operation, deadline)
+
+    monkeypatch.setattr(cli, "_flock_until", recording_until)
     try:
         writer_thread.start()
         _wait_for(lambda: _intent_held(control), "writer never announced", writer_thread)
         reread_thread.start()
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not outcome:
-            time.sleep(0.05)
+        assert reread_at_admission.wait(timeout=120), "re-read never reached admission"
+        # State proof: the writer holds intent exclusively and the
+        # holder still holds shared, so the re-read's admission grant
+        # is impossible until the holder releases. The recorded bound
+        # is the reader floor, not the old 10 s deferral.
+        assert _intent_held(control)
         assert not outcome, f"re-read returned before the writer ran: {outcome}"
+        assert admission_bounds and admission_bounds[0] > 60, admission_bounds
         assert not writer_acquired.is_set()
     finally:
         holder_release.set()
@@ -996,6 +1120,7 @@ def test_t9_lock_busy_json_keys_are_unchanged(
 
 
 def test_t10_deletion_probe_refuses_before_any_write(tmp_path: Path) -> None:
+    """Unit test: the probe at `_begin_finish` entry, staged directly."""
     project = _project_with_slots(tmp_path)
     config = cli._load_config(str(project), "testhost")
     control = control_directory(project)

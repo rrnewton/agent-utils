@@ -303,7 +303,9 @@ fn open_lock_file_shared(path: &Path, subject: &Path, shared: bool) -> Result<st
 }
 
 /// The generous default reader wait (#2833), mirroring Python
-/// `_READER_LOCK_WAIT_FLOOR_SECONDS`.
+/// `_READER_LOCK_WAIT_FLOOR_SECONDS`. Test-only: production readers
+/// in this edition take no shared lock.
+#[cfg(test)]
 pub(crate) const READER_LOCK_WAIT_FLOOR: std::time::Duration =
     std::time::Duration::from_secs(300);
 
@@ -321,6 +323,7 @@ fn writer_intent_cap() -> std::time::Duration {
 
 /// The reader wait: an explicit `WRKSLOTS_WAIT_LOCK` wins (0 stays
 /// fail-fast); unset means the generous floor.
+#[cfg(test)]
 fn reader_lock_wait() -> std::time::Duration {
     match std::env::var("WRKSLOTS_WAIT_LOCK") {
         Ok(_) => lock_wait(),
@@ -1816,6 +1819,10 @@ mod lock_wait_tests {
         );
     }
 
+    /// Serialises the tests that set process-wide lock environment
+    /// variables while cargo runs tests in parallel threads.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn turnstile_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "wrkslots-turnstile-{tag}-{}-{}",
@@ -1833,6 +1840,7 @@ mod lock_wait_tests {
 
     #[test]
     fn waiting_writer_holds_the_intent_lock() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("WRKSLOTS_WAIT_LOCK", "10");
         let (subject, lock_path, dir) = turnstile_fixture("holds");
         let reader = acquire_shared_lock(&lock_path, &subject).unwrap();
@@ -1870,6 +1878,7 @@ mod lock_wait_tests {
 
     #[test]
     fn reader_queues_behind_waiting_writer_and_refuses_by_name() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
         let (subject, lock_path, dir) = turnstile_fixture("reader-waits");
         let intent = std::fs::OpenOptions::new()
             .read(true)
@@ -1893,6 +1902,7 @@ mod lock_wait_tests {
 
     #[test]
     fn writer_intent_cap_refuses_and_admits_queued_reader() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
         let (subject, lock_path, dir) = turnstile_fixture("cap");
         let reader = acquire_shared_lock(&lock_path, &subject).unwrap();
         std::env::set_var("WRKSLOTS_TEST_WRITER_INTENT_CAP_SECONDS", "0.2");

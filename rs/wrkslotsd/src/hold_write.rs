@@ -860,7 +860,7 @@ pub(crate) fn hold_slot(
     }
     // Queues without the configuration locks (#2000): the hold write is built
     // only from the re-judged record and the reason argument.
-    let _locks = acquire_mutation_locks_releasing_config(root, machine_override, &cfg, &selected)?;
+    let _locks = acquire_mutation_locks(root, machine_override, &cfg, &selected)?;
     refuse_partial_state(&cfg.control)?;
     let journals = parse_journals(root)?;
     if let Some(names) = journals.get("journals").and_then(Value::as_array) {
@@ -1013,7 +1013,7 @@ pub(crate) fn unhold_slot(
     validate_name(slot, "slot")?;
     // Queues without the configuration locks (#2000): releasing a hold writes
     // only a hold-released event from the re-judged record.
-    let _locks = acquire_mutation_locks_releasing_config(root, machine_override, &cfg, &selected)?;
+    let _locks = acquire_mutation_locks(root, machine_override, &cfg, &selected)?;
     refuse_partial_state(&cfg.control)?;
     let journals = parse_journals(root)?;
     if let Some(names) = journals.get("journals").and_then(Value::as_array) {

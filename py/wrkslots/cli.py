@@ -5794,6 +5794,10 @@ def _parse_config_bytes(data: bytes, path: Path) -> Mapping[str, object]:
         text = data.decode("utf-8")
     except UnicodeError as exc:
         raise StateError(f"cannot read {label} {path}: {exc}") from exc
+    # Mirror Path.read_text's universal-newline translation, so a
+    # CRLF configuration parses as it did at command start; the hash
+    # still covers the raw bytes.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     try:
         value, _fmt = yamlconfig.load_document(text)
     except yamlconfig.YamlError as exc:

@@ -32,7 +32,7 @@ use crate::finish_write::{
 use crate::global_state::load_event_chain;
 use crate::heartbeat_write::{assert_caller, release_in_effect};
 use crate::hold_write::{
-    acquire_mutation_locks_releasing_config, active_document, refuse_target_storage_except_nested,
+    acquire_mutation_locks, active_document, refuse_target_storage_except_nested,
     validate_global,
 };
 use crate::journals_state::parse_journals;
@@ -751,8 +751,7 @@ pub(crate) fn transfer_owner(
     // between its fsync and its rename. Still there under the locks, the
     // refusal stands; gone, the peer finished and this prepare goes on.
     if refuse_partial_state(&cfg.control).is_err() {
-        let _locks =
-            acquire_mutation_locks_releasing_config(root, machine_override, &cfg, &selected)?;
+        let _locks = acquire_mutation_locks(root, machine_override, &cfg, &selected)?;
         refuse_partial_state(&cfg.control)?;
     }
     validate_global(root, &cfg)?;
@@ -787,7 +786,7 @@ pub(crate) fn transfer_owner(
     // Commit: only the touched record is re-judged before the write.
     // Queue without the configuration locks, as in Python (#2000);
     // the #1987 identity-compare gaps are unaffected by the hold mode.
-    let _locks = acquire_mutation_locks_releasing_config(root, machine_override, &cfg, &selected)?;
+    let _locks = acquire_mutation_locks(root, machine_override, &cfg, &selected)?;
     refuse_partial_state(&cfg.control)?;
     let journals = parse_journals(root)?;
     if let Some(names) = journals.get("journals").and_then(Value::as_array) {
