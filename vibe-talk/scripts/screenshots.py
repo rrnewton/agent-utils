@@ -5151,6 +5151,11 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
     driver.page.evaluate(
         f"() => {{ window.__bindingThreads = {json.dumps(threads)}; }}"
     )
+    # The list virtualises: cards below the fold are not in the DOM until scrolled to.
+    page.evaluate(
+        "() => { const el = document.getElementById('side-scroll'); if (el) el.scrollTop = el.scrollHeight; }"
+    )
+    driver.settle(300)
     page.wait_for_function(
         "() => { const t = window.__bindingThreads; "
         "const state = (id) => { const m = document.querySelector(`#side-cards > li[data-id='${id}'] .side-card-binding`); "
