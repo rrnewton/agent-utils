@@ -27,12 +27,28 @@ The matrix, each walk from a fresh profile:
   a2a  an UNRELATED earlier jump left on the stack, then thread A's reply in All ->
        `:email:` to a message All already draws -> landed in place (the owner's shape);
 
+and the Draft chip's jumps (`#2815 vibe-talk-draft-jump-pushes-back`: the chip's
+jump is a link jump, so Back returns as it does above; drafts are written through
+the real UI first, as the owner writes them):
+
+  t2t-draft-composer  thread A -> Draft -> thread B's composer, focused on its draft;
+  a2t-draft-composer  All -> Draft -> thread B's composer;
+  a2a-draft-drawn     All, scrolled up -> Draft -> a drawn reply's draft, landed in All;
+  t2t-draft           thread A -> Draft -> a thread B reply's draft, in thread B's view
+                      (on the pre-fix page this lands in All, and its Back already
+                      returns: the lock half of the case);
+
 each followed by Back by three means: the browser's Back (`page.go_back`), the
 system Back (`history.back()`, the traversal a phone's back gesture makes), and the
-page's own keyboard Back (Ctrl+[). After Back the view is the one the jump left and
-the reader's row stands within 0.5 px of its pre-jump top on the first frame it is
-back and on each of the next 45 frames (a per-frame trace, `#2261`'s). At phone
-412x915 and desk 1280x800, light and dark (`--schemes`).
+page's own keyboard Back (Ctrl+[). A reply draft takes two Back presses (the first
+puts the reply down, its draft kept; the second undoes the jump) and a composer
+draft one; on Android the keyboard-dismissal press comes before those (3 and 2 in
+the owner's count), which no local walk can emulate — the composer legs put the
+keyboard down by blurring the box before Back, and the evidence states the count.
+After Back the view is the one the jump left and the reader's row stands within
+0.5 px of its pre-jump top on the first frame it is back and on each of the next
+45 frames (a per-frame trace, `#2261`'s). At phone 412x915 and desk 1280x800,
+light and dark (`--schemes`).
 
 Pass --screenshots DIR to keep, per walk, the frame before the tap, the landing and
 the frame after Back, with a sidecar naming the row, its text and both tops.
@@ -74,7 +90,8 @@ EPOCH = datetime(2026, 8, 17, 9, 0, tzinfo=timezone.utc)
 # frame it is back it must stay there.
 BACK_TOLERANCE_PX = 0.5
 BACK_WATCH_FRAMES = 45
-CASES = ("t2a", "a2t", "t2t", "a2a")
+CASES = ("t2a", "a2t", "t2t", "a2a",
+         "t2t-draft-composer", "a2t-draft-composer", "a2a-draft-drawn", "t2t-draft")
 MEANS = ("browser", "system", "keys")
 Json = dict[str, object]
 
@@ -169,10 +186,31 @@ class Fixture:
 
 
 class Case:
-    """One jump shape: where it starts, the row whose link is tapped, and what that link names."""
+    """One jump shape: where it starts, the row whose link is tapped, and what that link names.
+
+    A Draft case (`#2815`) instead names the draft it jumps to: `draft` is "composer" or
+    "reply", `target` the draft's message (a reply draft's) or thread B's root (a composer
+    draft's, for the landing checks), `linker` the anchor row Back must restore, and
+    `backs` the Back presses the return takes (a reply draft's box goes down first).
+    """
 
     def __init__(self, fx: Fixture, name: str) -> None:
         self.name = name
+        self.draft = ""
+        self.backs = 1
+        if name in ("t2t-draft-composer", "a2t-draft-composer", "a2a-draft-drawn", "t2t-draft"):
+            self.draft = "composer" if name.endswith("composer") else "reply"
+            self.start = "thread" if name.startswith("t2t") else "all"
+            self.prior = False
+            self.linker = fx.a_linker if self.start == "thread" else fx.all_linker
+            self.thread = THREAD_B
+            self.short = False
+            self.target = fx.b_root if self.draft == "composer" else (
+                fx.held if name == "a2a-draft-drawn" else fx.b_replies[2])
+            self.lands = "flat" if name == "a2a-draft-drawn" else f"thread:{THREAD_B}"
+            self.view = f"thread:{THREAD_A}" if self.start == "thread" else "flat"
+            self.backs = 2 if self.draft == "reply" else 1
+            return
         self.start = "all" if name in ("a2t", "a2a") else "thread"
         self.prior = name == "a2a"
         self.linker = fx.all_linker if name == "a2t" else fx.a_linker
@@ -227,6 +265,23 @@ LINK_POS_JS = """(id) => {
   return {x: r.left + Math.min(r.width / 2, 20), y: r.top + r.height / 2, inApp: a.hasAttribute('data-in-app'),
           text: a.textContent};
 }"""
+
+CHIP_POS_JS = """() => {
+  const chip = document.getElementById('draft-chip');
+  if (!chip || chip.hidden) return null;
+  const r = chip.getBoundingClientRect();
+  return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+}"""
+
+DRAFT_JS = """() => ({
+  chipHidden: document.getElementById('draft-chip')?.hidden,
+  chipLabel: document.getElementById('draft-chip-label')?.textContent || '',
+  composer: document.getElementById('channel-compose-text')?.value || '',
+  reply: document.getElementById('reply-text')?.value || '',
+  replyOpen: !(document.getElementById('column-reply')?.hidden ?? true),
+  focused: document.activeElement?.id || '',
+  linked: [...document.querySelectorAll('#discord-log li[data-linked="true"]')].map(r => r.getAttribute('data-id')),
+})"""
 
 PLACE_JS = """([id, f]) => {
   const area = document.getElementById('scroll-area');
@@ -458,8 +513,168 @@ class Walk:
         else:
             self.page.keyboard.press("Control+BracketLeft")
 
+    # --- the Draft chip's jumps (`#2815`) -----------------------------------------------------
+
+    def draft_state(self) -> Json:
+        found: Json = self.page.evaluate(DRAFT_JS)
+        return found
+
+    def pick(self, value: str) -> None:
+        self.page.select_option("#thread-select", value)
+        self.until(f"() => document.getElementById('thread-select')?.value === '{value}'",
+                   f"the {value} view chosen")
+
+    def tap_chip(self) -> None:
+        pos: Json | None = self.page.evaluate(CHIP_POS_JS)
+        check(pos is not None, f"{self.label}: the Draft chip is not up: {self.draft_state()}")
+        assert pos is not None
+        x, y = number(pos["x"]), number(pos["y"])
+        assert x is not None and y is not None
+        if self.phone:
+            self.page.touchscreen.tap(x, y)
+        else:
+            self.page.mouse.click(x, y)
+
+    def seed_draft(self) -> None:
+        """Write this case's draft through the real UI, as the owner writes it, and leave it unsent."""
+        case = self.case
+        page = self.page
+        if case.draft == "composer":
+            self.pick(f"thread:{THREAD_B}")
+            self.until(f"() => ({ROW_JS})('{self.fx.b_root}') !== null", "thread B open to write in")
+            page.fill("#channel-compose-text", "composer draft for thread B")
+            self.until("() => (localStorage.getItem('vibe-talk.channel-drafts') || '').includes('composer draft')",
+                       "the composer draft kept")
+            return
+        if case.name == "t2t-draft":
+            self.pick(f"thread:{THREAD_B}")
+            self.until(f"() => ({ROW_JS})('{case.target}') !== null", "the draft's message drawn in thread B")
+        else:
+            self.until(f"() => ({ROW_JS})('{case.target}') !== null", "the draft's message drawn in All")
+            page.evaluate(PLACE_JS, [case.target, 0.4])
+            self.stable(case.target)
+        browser_waits.click_when_clear(page, f"#discord-log li[data-id='{case.target}'] .reply-button")
+        self.until("() => !(document.getElementById('column-reply')?.hidden ?? true)", "the reply open to write in")
+        page.fill("#reply-text", "reply draft words")
+        page.keyboard.press("Escape")
+        self.until("() => document.getElementById('column-reply')?.hidden === true", "the reply put down, draft kept")
+        self.until("() => (localStorage.getItem('vibe-talk.voice.drafts') || '').includes('reply draft words')",
+                   "the reply draft kept")
+
+    def run_draft(self, every: dict[str, Json]) -> Json:
+        case = self.case
+        self.open(every)
+        self.seed_draft()
+        if case.start == "thread":
+            self.pick("flat")
+            self.into_thread_a()
+        else:
+            self.pick("flat")
+        self.until(f"() => ({ROW_JS})('{case.linker}') !== null", "the anchor row drawn")
+        self.stable(case.linker)
+        self.page.evaluate(PLACE_JS, [case.linker, 0.33])
+        self.stable(case.linker, 30)
+        before = self.row(case.linker)
+        before_view = self.view()
+        check(before is not None and before_view["view"] == case.view,
+              f"{self.label}: not on the anchor row in {case.view}: {before_view} {before}")
+        assert before is not None
+        expected = number(before["top"])
+        assert expected is not None
+        self.shot("1-before-tap")
+        self.tap_chip()
+        if case.draft == "composer":
+            self.until(f"() => document.getElementById('thread-select')?.value === '{case.lands}'"
+                       " && document.getElementById('channel-compose-text')?.value === 'composer draft for thread B'",
+                       "the Draft jump landing on thread B's composer")
+        else:
+            self.until(f"() => document.getElementById('thread-select')?.value === '{case.lands}'"
+                       " && !(document.getElementById('column-reply')?.hidden ?? true)"
+                       " && document.getElementById('reply-text')?.value === 'reply draft words'",
+                       f"the Draft jump landing on {case.target} in {case.lands}")
+        self.stable(case.target)
+        landed_view = self.view()
+        landed = self.draft_state()
+        self.shot("2-landed")
+
+        self.page.evaluate(BACK_TRACE_START, case.linker)
+        self.page.evaluate(MARKS_JS)
+        if case.draft == "composer":
+            # The keyboard press Android spends first is not emulated: the box is blurred,
+            # as a tap on the list puts the keyboard down, and Back then traverses.
+            self.page.evaluate("() => document.activeElement?.blur()")
+        for press in range(case.backs):
+            self.back()
+            if press + 1 < case.backs:
+                self.until("() => document.getElementById('column-reply')?.hidden === true",
+                           "the first Back putting the reply down")
+        self.stable(case.linker, BACK_WATCH_FRAMES)
+        after = self.row(case.linker)
+        after_view = self.view()
+        after_draft = self.draft_state()
+        self.shot("3-after-back")
+        dump: Json = self.page.evaluate(BACK_DUMP, [case.linker, expected])
+        changed = dump.get("trace_frames_changed")
+        frames = [f for f in (changed if isinstance(changed, list) else []) if isinstance(f, list)]
+        total = int(str(dump.get("trace_frames_total", 0)))
+        back_at: int | None = None
+        worst = 0.0
+        for frame in frames:
+            top = number(frame[2])
+            if back_at is None:
+                if top is not None and abs(top - expected) <= BACK_TOLERANCE_PX:
+                    back_at = int(frame[0])
+                continue
+            worst = max(worst, abs(top - expected) if top is not None else float("inf"))
+        after_top = number(after["top"]) if after else None
+        problems: list[str] = []
+        if landed_view["view"] != case.lands:
+            problems.append(f"the Draft jump landed in {landed_view['view']}, not {case.lands}")
+        if landed.get("linked"):
+            problems.append(f"the Draft landing set the Linked mark: {landed.get('linked')}")
+        if "linked" in str(landed_view["status"]).lower():
+            problems.append(f"the Draft landing spoke as a link: {landed_view['status']!r}")
+        if after_view["view"] != case.view:
+            problems.append(f"Back left the reader in {after_view['view']}, not {case.view}")
+        if after_top is None:
+            problems.append("the anchor row is not drawn after Back")
+        else:
+            worst = max(worst, abs(after_top - expected))
+            if abs(after_top - expected) > BACK_TOLERANCE_PX:
+                problems.append(f"the anchor row stands at {after_top:.2f}, {abs(after_top - expected):.2f} px "
+                                f"from {expected:.2f}")
+        if back_at is None:
+            problems.append("no frame put the row back within the tolerance")
+        elif total - back_at < BACK_WATCH_FRAMES:
+            problems.append(f"only {total - back_at} frames watched after the row was back")
+        elif worst > BACK_TOLERANCE_PX:
+            problems.append(f"the row moved {worst:.2f} px after it was back")
+        if after_view["status"] != "Back where you were.":
+            problems.append(f"the status says {after_view['status']!r}")
+        if case.draft == "reply" and after_draft.get("replyOpen"):
+            problems.append("the reply stayed open over the restored spot")
+        if after_draft.get("chipHidden"):
+            problems.append("the chip does not offer the draft again after Back")
+        if self.errors:
+            problems.append(f"the page threw: {self.errors}")
+        result: Json = {
+            "label": self.label, "ok": not problems, "problems": problems,
+            "row": case.linker, "row_text": before.get("text"), "before_top": expected, "after_top": after_top,
+            "max_drift_px": round(worst, 3), "frames_after_back": (total - back_at) if back_at is not None else 0,
+            "before_view": before_view, "landed_view": landed_view, "after_view": after_view,
+            "landed_draft": landed, "after_draft": after_draft, "backs": case.backs,
+        }
+        if self.shots is not None:
+            (self.shots / f"{self.label}-sidecar.json").write_text(json.dumps(result, indent=1))
+            (self.shots / f"{self.label}-trace.json").write_text(json.dumps(dump, indent=1))
+        elif problems:
+            result["dump"] = dump
+        return result
+
     def run(self, every: dict[str, Json]) -> Json:
         case = self.case
+        if case.draft:
+            return self.run_draft(every)
         self.open(every)
         if case.prior:
             self.prior_jump()

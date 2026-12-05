@@ -19,7 +19,7 @@ function makeNavigation(state) {
   const el = (id) => {
     if (!elements.has(id)) {
       const element = {
-        id, scrollTop: 0, textContent: "", title: "", attrs: {},
+        id, scrollTop: 0, textContent: "", title: "", attrs: {}, children: [],
         focus() { calls.push(["focus", id]); }, replaceChildren: () => calls.push(["clear", id]),
         setAttribute(name, value) { this.attrs[name] = value; },
         getAttribute(name) { return this.attrs[name] ?? null; },
@@ -81,7 +81,8 @@ function makeNavigation(state) {
     nowMs: () => (state.nowMs = (state.nowMs ?? 1000) + 7),
     providerNameOf: () => "discord", providerName: () => "discord", threadOf: () => null,
     setStatus: (text) => calls.push(["status", text]), showError: (text) => calls.push(["error", text]),
-    guardQuietly: (run) => (...args) => run(...args), settleFocus: () => {}, replyOnScreen: () => false,
+    guardQuietly: (run) => (...args) => run(...args), settleFocus: () => calls.push("settleFocus"),
+    closeQuickReply: () => calls.push("closeQuickReply"), replyOnScreen: () => false,
     setLinkedMark: (channel, id) => { if (state.markModel) { state.mark = { channel, id }; calls.push(["mark", channel, id]); } },
     // `#2270`: the linked mark's owner, wired only where a test asks, as a host may leave it unwired.
     ...(state.markModel ? {
@@ -392,6 +393,82 @@ test("`#2261 vibe-talk-summary-link-back-race`: Back ends the undone jump's land
   plain.nav.returnFromLinkJump();
   for (let i = 0; i < 20; i += 1) await Promise.resolve();
   assert.ok(plain.calls.some((call) => Array.isArray(call) && call[0] === "restore"), "unwired, Back no longer returned");
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back`: a jump's return puts the floating quick reply away before restoring, and settles focus after", async () => {
+  const state = freshState();
+  state.selection = { view: "flat", threadId: null, origin: null };
+  state.landSeek = true;
+  state.row = { className: "" };
+  const eye = { getAttribute: (name) => (name === "data-context-id" ? "m1" : null), className: "" };
+  state.capture = { pinned: false, anchor: eye, top: 120 };
+  state.listRows = [eye];
+  const { nav, calls } = makeNavigation(state);
+  await nav.jumpToMessageInPlace({ service: "discord", channel: "C1", message: "m42", thread: "T1" });
+  calls.length = 0;
+  nav.returnFromLinkJump();
+  assert.equal(calls[0], "closeQuickReply", "the quick reply was not put away as the return began");
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  const order = calls.filter((call) => call === "closeQuickReply" || call === "settleFocus" ||
+    (Array.isArray(call) && call[0] === "restore")).map((call) => (Array.isArray(call) ? call[0] : call));
+  assert.deepStrictEqual(order, ["closeQuickReply", "restore", "settleFocus"],
+    "the return did not close the quick reply, restore the spot, then settle focus");
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back`: a Draft jump starts no read, sets no Linked mark and says no linked status, where a link jump does all three", async () => {
+  const state = freshState();
+  state.selection = { view: "flat", threadId: null, origin: null };
+  state.landSeek = true;
+  state.row = { className: "" };
+  state.readerActive = true;
+  state.markModel = true;
+  state.mark = { channel: "C1", id: "m1" };
+  const eye = { getAttribute: (name) => (name === "data-context-id" ? "m1" : null), className: "" };
+  state.capture = { pinned: false, anchor: eye, top: 120 };
+  state.listRows = [eye];
+  const { nav, calls } = makeNavigation(state);
+  const stands = await nav.jumpToMessageLink({ service: "discord", channel: "C1", message: "m42", thread: "T1" }, null,
+    { readStart: false, linked: false });
+  assert.equal(stands, true, "the Draft jump did not stand");
+  assert.deepStrictEqual(calls.filter((call) => Array.isArray(call) && call[0] === "startReading"), [],
+    "the Draft jump started reading over its box");
+  assert.deepStrictEqual(calls.filter((call) => Array.isArray(call) && call[0] === "mark"), [],
+    "the Draft jump set the Linked mark");
+  assert.deepStrictEqual(state.mark, { channel: "C1", id: "m1" }, "the Draft jump moved the standing mark");
+  assert.deepStrictEqual(calls.filter((call) => Array.isArray(call) && call[0] === "status" && /linked/.test(call[1])), [],
+    "the Draft jump spoke as a link");
+  assert.ok(nav.backLevels().includes("jump"), "the Draft jump took no jump level");
+
+  // The drawn-message entry lands in place with the same side effects off.
+  calls.length = 0;
+  const drawnStands = await nav.jumpToDrawnMessage({ service: "discord", channel: "C1", message: "m42", thread: "T1" });
+  assert.equal(drawnStands, true, "the drawn Draft jump did not stand");
+  assert.deepStrictEqual(calls.filter((call) => Array.isArray(call) && call[0] === "seek"), [["seek", "m42"]],
+    "the drawn Draft jump did not seek its message");
+  assert.deepStrictEqual(calls.filter((call) => Array.isArray(call) && (call[0] === "mark" || call[0] === "startReading")), [],
+    "the drawn Draft jump carried a link side effect");
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back`: the thread jump arrives as a :thread: link does, in two columns and in one", async () => {
+  const two = freshState();
+  two.selection = { view: "flat", threadId: null, origin: null };
+  two.layout = "two";
+  two.sideMode = "cards";
+  two.capture = { pinned: true, anchor: null, top: 0 };
+  const twoNav = makeNavigation(two);
+  assert.equal(await twoNav.nav.jumpToThread("C1", "T1"), true, "the two-column thread jump did not stand");
+  assert.ok(twoNav.nav.backLevels().includes("jump"), "the two-column thread jump took no jump level");
+  assert.deepStrictEqual(twoNav.calls.filter((call) => Array.isArray(call) && call[0] === "status" && /linked/.test(call[1])), [],
+    "the thread Draft jump spoke as a link");
+
+  const one = freshState();
+  one.selection = { view: "flat", threadId: null, origin: null };
+  one.capture = { pinned: true, anchor: null, top: 0 };
+  const oneNav = makeNavigation(one);
+  assert.equal(await oneNav.nav.jumpToThread("C1", "T1"), true, "the one-column thread jump did not stand");
+  assert.deepStrictEqual(oneNav.calls.filter((call) => Array.isArray(call) && call[0] === "oneColumn"), [["oneColumn", "thread"]],
+    "the one-column thread jump did not open the thread view");
+  assert.ok(oneNav.nav.backLevels().includes("jump"), "the one-column thread jump took no jump level");
 });
 
 /** A row stand-in the spot can name and `putBackOnSpot` can find again (`data-context-id`). */

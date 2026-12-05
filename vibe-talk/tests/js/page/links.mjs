@@ -10,9 +10,10 @@ import { moduleForTests } from "../../../web/build.mjs";
 import { CHANNEL, CSS, GLYPHS, HOLD_MS, HTML_CODE, PRESENT_ROWS, REPO, SCRIPT, PAGE_CODE, SCRIPT_CODE, SETTINGS,
   assertMarkupContains, assistantSays, atBottomOf, backFacts, backlog, brokenModule, brokenScript,
   cssBlock, cssRules, doneButton, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
-  pagedTimeline, passTime, press, reReadChannel, readAloudMessages, reloadWith, reopenedChannel, rowMore,
-  rowMoreButton, rowMoreMenu, rowState, rowWithId, search, showDiscord, showLinks, signIn,
-  sourceConstant, startTalking, statusText, storedPin, tapKind, tapPin, test, threadData,
+  focused, forwardTimeline, pagedTimeline, passTime, pickThread, press, reReadChannel, readAloudMessages, reloadWith, reopenedChannel, replyButton,
+  replyInStream, rowMore,
+  rowMoreButton, rowMoreMenu, rowState, rowWithId, search, showDiscord, showLinks, sideIds, sideRow, signIn,
+  sourceConstant, startTalking, statusText, storedPin, tapKind, tapPin, test, threadBadge, threadData, twoColumns,
   turnTodoOn, unfiltered, untilDeepLink, upstreamReadButton, togglePinned } from "./fixture.mjs";
 
 // --- `#543 in-app-message-links` ----------------------------------------------------------------------
@@ -378,6 +379,326 @@ test("`#543 in-app-message-links`: a Back while the jump still walks back for it
   assert.notEqual(rowWithId(page, all[1].id)?.getAttribute("data-landed"), "true",
     "the walk the reader's Back ended landed on the linked message anyway");
   assert.doesNotMatch(page.el("status").textContent, /Here is the linked message/);
+});
+
+// --- `#2815 vibe-talk-draft-jump-pushes-back` ------------------------------------------------------------------
+//
+// The Draft chip's jump is a link jump: it records the reader's spot, takes a jump level, lands through the one
+// target landing, and Back returns to the spot. Drafts are seeded as a previous session left them (their stores
+// plus the ledger), which is how the owner meets them. Cases are grouped by what main does (cold review p1, M4):
+// R1/R3/R4/R5 push no back entry on main; L1-L3 already return on main and lock what must not change.
+
+const THREAD_A = "spaces/A/threads/one & two";
+const THREAD_B = "spaces/A/threads/another";
+
+const replyDraftStored = (id, words) => new Map([
+  ["vibe-talk.voice.drafts", JSON.stringify({ [id]: words })],
+  ["vibe-talk.draft-ledger", JSON.stringify([{ kind: "reply", key: id, channel: CHANNEL.id, at: 1000 }])],
+]);
+
+const composerDraftStored = (thread, words) => {
+  const key = JSON.stringify([CHANNEL.id, thread]);
+  return new Map([
+    ["vibe-talk.channel-drafts", JSON.stringify({ [key]: words })],
+    ["vibe-talk.draft-ledger", JSON.stringify([{ kind: "composer", key, channel: CHANNEL.id, at: 1000 }])],
+  ]);
+};
+
+const quickDraftStored = (id, quote, words) => {
+  const key = `${CHANNEL.id}\n${id}\n${quote}`;
+  return new Map([
+    ["vibe-talk.quick-reply-drafts", JSON.stringify({ [key]: words })],
+    ["vibe-talk.draft-ledger", JSON.stringify([{ kind: "quick", key, channel: CHANNEL.id, at: 1000 }])],
+  ]);
+};
+
+/** Tap the Draft chip, which the fixture must be offering. */
+async function tapDraftChip(page) {
+  assert.equal(page.el("draft-chip").hidden, false, "fixture: the Draft chip is not up");
+  await page.el("draft-chip").click();
+  await page.settle();
+}
+
+/** Scroll the list on screen so `row` stands just under its top, as `linkedPage` scrolls to its link. */
+async function scrollRowUp(page, row) {
+  const area = page.el("scroll-area");
+  area.scrollTop += row.getBoundingClientRect().top - area.getBoundingClientRect().top - 40;
+  await area.dispatch("scroll");
+  await page.settle();
+}
+
+/** `linkedThreadData`, with thread A tall enough to stand part way up: nine more long answers in it. */
+function tallThreadData() {
+  const data = linkedThreadData();
+  const first = data.messages[1].thread;
+  const answers = Array.from({ length: 9 }, (_unused, i) =>
+    message({ id: `${205 + i}`, content: longMessage(`first thread answer ${i}`), thread: { ...first, is_root: false } }));
+  data.messages.splice(3, 0, ...answers);
+  data.threads[0].reply_count = 10;
+  return data;
+}
+
+/** A history-keeping page standing in thread A, part way up it, with `stored` drafts seeded. */
+async function threadAPage({ stored = new Map(), script = SCRIPT } = {}) {
+  const page = newPage(stored, script, (p) => p.enableHistory());
+  const data = tallThreadData();
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await pickThread(page, `thread:${THREAD_A}`);
+  const row = rowWithId(page, "202");
+  assert.ok(row, "fixture: thread A's answer is not drawn");
+  await scrollRowUp(page, row);
+  return page;
+}
+
+test("`#2815 vibe-talk-draft-jump-pushes-back` R1: a composer draft in thread B jumps from thread A as ONE jump entry, and Back returns to thread A on the message the eye was on", async () => {
+  const page = await threadAPage({ stored: composerDraftStored(THREAD_B, "composer draft for B") });
+  const before = { top: rowWithId(page, "202").getBoundingClientRect().top, facts: backFacts(page) };
+  assert.deepStrictEqual(before.facts, { depth: 1, tag: "thread" }, "fixture: thread A's entry is not the one standing");
+  await tapDraftChip(page);
+  await untilDeepLink(page, () => page.el("channel-compose-text").value === "composer draft for B");
+  assert.equal(page.el("thread-select").value, `thread:${THREAD_B}`, "the Draft jump did not open thread B");
+  assert.equal(page.el("thread-heading").hidden, false, "thread B's heading is not up");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "jump" }, "the Draft jump is not one jump level over thread A");
+  assert.equal(page.el("draft-chip").hidden, true, "the chip still offers the composer on screen");
+  assert.notEqual(statusText(page), "Here is the linked thread.", "a Draft jump spoke as a link");
+
+  await page.browserBack();
+  await untilDeepLink(page, () => page.el("thread-select").value === `thread:${THREAD_A}` && statusText(page) === "Back where you were.");
+  assert.equal(page.left, false, "Back after a Draft jump left the app");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "thread" }, "Back did not leave thread A's own entry standing");
+  assert.ok(Math.abs(rowWithId(page, "202").getBoundingClientRect().top - before.top) <= 1,
+    `Back put thread A's message at ${rowWithId(page, "202").getBoundingClientRect().top}, not ${before.top}`);
+  // The composer element is thread A's box now, shown at the foot: focus kept there is the page's
+  // own text-field rule (`settleFocus`), not a stranded focus. Its words are A's, not B's.
+  assert.equal(page.el("channel-compose-text").value, "", "the restored composer's words are not thread A's");
+  assert.match(page.storage.get("vibe-talk.channel-drafts"), /composer draft for B/, "the return lost thread B's draft");
+
+  // NEGATIVE CONTROL: with no way back from a jump, Back leaves thread B open.
+  const deaf = await threadAPage({ stored: composerDraftStored(THREAD_B, "composer draft for B"),
+    script: await brokenModule([{ file: "src/view/shell/navigation.ts", find: '    else if (tag === "jump") returnFromLinkJump();\n', replace: "\n" }]) });
+  await tapDraftChip(deaf);
+  await untilDeepLink(deaf, () => deaf.el("channel-compose-text").value === "composer draft for B");
+  await deaf.browserBack();
+  await deaf.settle();
+  assert.equal(deaf.el("thread-select").value, `thread:${THREAD_B}`, "the control without a return left thread B anyway");
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back` R3: a reply draft whose row is drawn but scrolled off lands in place as a jump, and two Backs return to the eye's message", async () => {
+  const page = await linkedPage({ stored: replyDraftStored("204", "draft words for 204") });
+  const before = { top: rowWithId(page, "300").getBoundingClientRect().top, length: page.history.length };
+  await tapDraftChip(page);
+  await untilDeepLink(page, () => replyInStream(page) && page.el("reply-text").value === "draft words for 204");
+  assert.equal(page.el("thread-select").value, "flat", "a drawn-row Draft jump left All for the thread");
+  assert.equal(rowWithId(page, "204").getAttribute("data-landed"), "true", "the draft's row was not landed through the one landing");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "reply" }, "the Draft jump is not a jump with the reply over it");
+  assert.equal(page.history.length - before.length, 2, "the jump and its reply did not push their two entries");
+
+  await page.browserBack();
+  await untilDeepLink(page, () => !replyInStream(page));
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "jump" }, "the first Back did not put only the reply down");
+  await page.browserBack();
+  await untilDeepLink(page, () => statusText(page) === "Back where you were.");
+  assert.equal(page.left, false, "Back after a Draft jump left the app");
+  assert.deepStrictEqual(backFacts(page), { depth: 0, tag: "top" });
+  assert.ok(Math.abs(rowWithId(page, "300").getBoundingClientRect().top - before.top) <= 1,
+    `Back put the eye's message at ${rowWithId(page, "300").getBoundingClientRect().top}, not ${before.top}`);
+  assert.notEqual(focused(page)?.id, "reply-text", "the return left the focus in the hidden reply box");
+  assert.match(page.storage.get("vibe-talk.voice.drafts"), /draft words for 204/, "the return lost the reply draft");
+
+  // NEGATIVE CONTROL: with no way back from a jump, the second Back does not restore the spot.
+  const deaf = await linkedPage({ stored: replyDraftStored("204", "draft words for 204"),
+    script: await brokenModule([{ file: "src/view/shell/navigation.ts", find: '    else if (tag === "jump") returnFromLinkJump();\n', replace: "\n" }]) });
+  await tapDraftChip(deaf);
+  await untilDeepLink(deaf, () => replyInStream(deaf));
+  await deaf.browserBack();
+  await deaf.settle();
+  await deaf.browserBack();
+  await deaf.settle();
+  assert.notEqual(statusText(deaf), "Back where you were.", "the control without a return said it returned");
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back` R4: a quick-reply draft on a drawn row jumps with a back entry, and Back returns with the box put away and the draft kept", async () => {
+  const page = await linkedPage({ stored: quickDraftStored("204", "second thread answer", "quick words for 204") });
+  const before = rowWithId(page, "300").getBoundingClientRect().top;
+  await tapDraftChip(page);
+  await untilDeepLink(page, () => !page.el("quick-reply").hidden && page.el("quick-reply-text").value === "quick words for 204");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "jump" }, "the quick Draft jump pushed no jump entry");
+  assert.equal(page.el("thread-select").value, "flat", "a drawn-row quick jump left All");
+
+  await page.browserBack();
+  await untilDeepLink(page, () => statusText(page) === "Back where you were.");
+  assert.equal(page.left, false, "Back after a quick Draft jump left the app");
+  assert.equal(page.el("quick-reply").hidden, true, "the quick box stayed up over the restored spot");
+  assert.notEqual(focused(page)?.id, "quick-reply-text", "the return left the focus in the hidden quick box");
+  assert.deepStrictEqual(backFacts(page), { depth: 0, tag: "top" });
+  assert.ok(Math.abs(rowWithId(page, "300").getBoundingClientRect().top - before) <= 1,
+    `Back put the eye's message at ${rowWithId(page, "300").getBoundingClientRect().top}, not ${before}`);
+  assert.equal(page.el("draft-chip").hidden, false, "the chip does not offer the quick draft again");
+  assert.match(page.storage.get("vibe-talk.quick-reply-drafts"), /quick words for 204/, "the return lost the quick draft");
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back` L1+S-b: a reply draft not drawn in Main lands in its thread with no Linked mark or linked status, the address naming it, and Back still returns", async () => {
+  const page = await linkedPage({ stored: replyDraftStored("204", "draft words for 204") });
+  await pickThread(page, "main");
+  await scrollRowUp(page, rowWithId(page, "300"));
+  const before = rowWithId(page, "300").getBoundingClientRect().top;
+  assert.equal(rowWithId(page, "204"), undefined, "fixture: the draft's message is drawn in Main");
+  await tapDraftChip(page);
+  await untilDeepLink(page, () => replyInStream(page) && page.el("reply-text").value === "draft words for 204");
+  assert.equal(page.el("thread-select").value, `thread:${THREAD_B}`, "the not-drawn Draft jump did not land in the draft's thread");
+  assert.equal(page.el("thread-heading").hidden, false, "thread B's heading is not up");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "reply" }, "the Draft jump is not a jump with the reply over it");
+  assert.equal(rowWithId(page, "204").getAttribute("data-linked"), null, "a Draft landing set the Linked mark");
+  assert.equal(rowWithId(page, "204").children.find((node) => node.className === "linked-marker"), undefined,
+    "a Draft landing put the Linked note on the row");
+  assert.notEqual(statusText(page), "Here is the linked message.", "a Draft jump spoke as a link");
+  const address = page.history.addresses[page.history.addresses.length - 1] || "";
+  assert.match(decodeURIComponent(address), /204/, "the address does not name the draft's message after the jump");
+
+  await page.browserBack();
+  await untilDeepLink(page, () => !replyInStream(page));
+  await page.browserBack();
+  await untilDeepLink(page, () => statusText(page) === "Back where you were.");
+  assert.equal(page.el("thread-select").value, "main", "Back did not return to Main");
+  assert.deepStrictEqual(backFacts(page), { depth: 0, tag: "top" });
+  assert.ok(Math.abs(rowWithId(page, "300").getBoundingClientRect().top - before) <= 1,
+    `Back put the eye's message at ${rowWithId(page, "300").getBoundingClientRect().top}, not ${before}`);
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back` L3: the thread back arrow is unchanged — it leaves the Draft jump standing and Back then returns", async () => {
+  const page = await threadAPage({ stored: composerDraftStored(THREAD_B, "composer draft for B") });
+  const before = rowWithId(page, "202").getBoundingClientRect().top;
+  await tapDraftChip(page);
+  await untilDeepLink(page, () => page.el("channel-compose-text").value === "composer draft for B");
+  await page.el("thread-back").click();
+  await page.settle();
+  await page.traverse();
+  assert.equal(page.el("thread-select").value, "flat", "the arrow did not leave thread B for its origin view");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "jump" }, "leaving the jump's thread took the jump's entry with it");
+  await page.browserBack();
+  await untilDeepLink(page, () => page.el("thread-select").value === `thread:${THREAD_A}` && statusText(page) === "Back where you were.");
+  assert.ok(Math.abs(rowWithId(page, "202").getBoundingClientRect().top - before) <= 1,
+    `Back put thread A's message at ${rowWithId(page, "202").getBoundingClientRect().top}, not ${before}`);
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back` R5: a reply draft drawn in the side column jumps in that column, two columns stay, and Back returns the side spot", async () => {
+  const page = newPage(replyDraftStored("202", "side draft words"), SCRIPT, (p) => p.enableHistory());
+  const data = threadData();
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  page.messages = data.messages;
+  forwardTimeline(page);
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await twoColumns(page);
+  await page.settle();
+  await threadBadge(rowWithId(page, "201")).click();
+  await page.settle();
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "fixture: the first thread is not on the right");
+  const before = { top: sideRow(page, "202").getBoundingClientRect().top, facts: backFacts(page) };
+  assert.deepStrictEqual(before.facts, { depth: 1, tag: "side" }, "fixture: the side thread's entry is not standing");
+  await tapDraftChip(page);
+  await untilDeepLink(page, () => page.el("reply-text").value === "side draft words");
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "the side Draft jump folded the layout or left the thread");
+  assert.deepStrictEqual(backFacts(page), { depth: 3, tag: "reply" }, "the side Draft jump is not a jump over the side thread with the reply over it");
+  await page.browserBack();
+  await untilDeepLink(page, () => backFacts(page).tag === "jump");
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "the first Back left the side thread");
+  await page.browserBack();
+  await untilDeepLink(page, () => statusText(page) === "Back where you were.");
+  assert.equal(page.left, false, "Back after a side Draft jump left the app");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "side" }, "Back did not leave the side thread's own entry standing");
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "Back folded the layout");
+  assert.ok(Math.abs(sideRow(page, "202").getBoundingClientRect().top - before.top) <= 1,
+    `Back put the side message at ${sideRow(page, "202").getBoundingClientRect().top}, not ${before.top}`);
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back` S-a: a Draft jump from a held read opens its box with the read still held", async () => {
+  const stored = replyDraftStored("5001", "draft words for 5001");
+  const page = newPage(stored, SCRIPT, (p) => p.enableHistory());
+  const all = pagedTimeline(page, { steps: 4, size: 4 });
+  await signIn(page);
+  const rows = await inReadingMode(page, []);
+  assert.ok(rows.length > 0, "fixture: no rows to read");
+  const newest = rowWithId(page, all[all.length - 1].id);
+  await newest.dispatch("click", {});
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Pause", "fixture: the read is not playing");
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "fixture: the read is not held");
+  const held = { count: page.el("read-steer-count").text(), players: page.players.length };
+  await tapDraftChip(page);
+  await untilDeepLink(page, () => replyInStream(page) && page.el("reply-text").value === "draft words for 5001");
+  assert.equal(page.el("read-aloud-label").text(), "Resume", "the Draft jump started reading over its box");
+  assert.equal(page.el("read-steer-count").text(), held.count, "the Draft jump moved the held read");
+  assert.equal(page.players.length, held.players, "the Draft jump handed a new block to a player");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "reply" }, "the Draft jump is not a jump with the reply over it");
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back` S-c: Draft pressed with a reply docked jumps to the next draft, and no Back press is wasted on the leftover entry", async () => {
+  const page = await linkedPage({ stored: replyDraftStored("204", "draft words for 204") });
+  await replyButton(rowWithId(page, "300")).click();
+  await page.settle();
+  assert.ok(replyInStream(page), "fixture: the reply did not open");
+  await page.el("reply-text").setValue("docked words");
+  await page.el("reply-text").dispatch("input", {});
+  await page.settle();
+  const before = rowWithId(page, "300").getBoundingClientRect().top;
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "reply" }, "fixture: the docked reply's entry is not standing");
+  // The chip offers 204's draft; the docked reply's own is on screen and passed over.
+  await tapDraftChip(page);
+  await untilDeepLink(page, () => replyInStream(page) && page.el("reply-text").value === "draft words for 204");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "jump" }, "the Draft jump is not a jump inside the docked reply's entry");
+  await page.browserBack();
+  await untilDeepLink(page, () => statusText(page) === "Back where you were.");
+  assert.ok(Math.abs(rowWithId(page, "300").getBoundingClientRect().top - before) <= 1,
+    `Back put the eye's message at ${rowWithId(page, "300").getBoundingClientRect().top}, not ${before}`);
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "reply" },
+    "the leftover reply entry does not stand for the reply still docked");
+  assert.ok(replyInStream(page), "the return put the landed reply down");
+  await page.browserBack();
+  await untilDeepLink(page, () => !replyInStream(page));
+  assert.deepStrictEqual(backFacts(page), { depth: 0, tag: "top" }, "the reply's entry was spent without closing it");
+  assert.match(page.storage.get("vibe-talk.voice.drafts"), /docked words/, "the jump lost the docked draft it put down");
+  assert.match(page.storage.get("vibe-talk.voice.drafts"), /draft words for 204/, "the return lost the landed draft");
+});
+
+test("`#2815 vibe-talk-draft-jump-pushes-back` S-d: a Back while the Draft jump still walks ends it — no box opens over the place put back", async () => {
+  const stored = replyDraftStored("5001", "draft words for 5001");
+  const page = newPage(stored, SCRIPT, (p) => p.enableHistory());
+  const all = pagedTimeline(page, { steps: 4, size: 4 });
+  const serve = page.timeline;
+  let release = () => {};
+  const held = new Promise((resolve) => { release = resolve; });
+  page.timeline = async (path, options) => {
+    if (/[?&]before=/.test(path)) await held;
+    return serve(path, options);
+  };
+  await signIn(page);
+  await showDiscord(page, []);
+  await page.settle();
+  assert.equal(page.el("draft-chip").hidden, false, "fixture: the Draft chip is not up");
+  // Dispatched and not awaited: the press's own promise ends only when the held walk does.
+  void page.el("draft-chip").dispatch("click", { button: 0, preventDefault() {}, stopPropagation() {} });
+  await passTime(page, 60);
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "jump" }, "fixture: the Draft jump is not under way");
+  await page.browserBack();
+  await untilDeepLink(page, () => statusText(page) === "Back where you were.");
+  assert.deepStrictEqual(backFacts(page), { depth: 0, tag: "top" });
+  release();
+  for (let spins = 0; spins < 20; spins += 1) {
+    await passTime(page, 60);
+    await page.settle();
+  }
+  assert.equal(replyInStream(page), false, "the ended Draft walk opened its reply over the restored spot");
+  assert.notEqual(rowWithId(page, all[1].id)?.getAttribute("data-landed"), "true",
+    "the ended Draft walk landed on the draft's message anyway");
+  assert.doesNotMatch(statusText(page), /Here is the linked message/);
+  assert.match(page.storage.get("vibe-talk.voice.drafts"), /draft words for 5001/, "the ended walk lost the draft");
 });
 
 test("mark read through here targets the newest part without archiving the row", async () => {

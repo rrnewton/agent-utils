@@ -380,6 +380,8 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   reloadPage?(): void;
   guardQuietly<A extends unknown[], R>(run: (...args: A) => R): (...args: A) => Promise<Awaited<R>>;
   settleFocus(): void;
+  /** `#2815`: put the floating quick reply away, its words kept as its draft, as a jump's return does. */
+  closeQuickReply(): void;
   replyOnScreen(): boolean;
   // Linked mark (owned by `view/channel`'s `createLinkedMark`, still created in the legacy script).
   setLinkedMark(channel: string, id: string): void;
@@ -487,7 +489,7 @@ export interface PageNavigation {
   deepLinkFor(ref: DeepLinkRef): string;
   syncDeepLinkAddress(): void;
   linkedRowShown(row: HTMLElement): boolean;
-  landOnDeepLink(id: string, center?: boolean): boolean;
+  landOnDeepLink(id: string, center?: boolean, linked?: boolean): boolean;
   waitForDeepLink(ready: () => boolean): Promise<boolean>;
   applyDeepLink(): Promise<void>;
   copyDeepLink(message: NavMessage): Promise<boolean>;
@@ -504,7 +506,24 @@ export interface PageNavigation {
   arriveAtPlace(place: NavChannelPlace): void;
   jumpToDocumentLink(key: string, from?: Element | null): void;
   documentBack(): void;
-  jumpToMessageLink(ref: MessageLinkRef, from?: Element | null): Promise<void>;
+  /**
+   * Jump to a linked message; resolves whether the jump still stands when it settles. `opts` turns
+   * off a link tap's side effects for a jump that is not a link tap (`#2815`'s Draft jump): no read
+   * start, no Linked mark or linked status. The address still follows the reader.
+   */
+  jumpToMessageLink(ref: MessageLinkRef, from?: Element | null, opts?: { readStart?: boolean; linked?: boolean }): Promise<boolean>;
+  /**
+   * `#2815 vibe-talk-draft-jump-pushes-back`: jump to a message a list on screen already draws,
+   * landing it where it is in the column worked on, with its own jump level (`#2273`), and with
+   * none of a link tap's side effects (no Linked mark, no linked status, no read start). Resolves
+   * whether the jump still stands when it settles.
+   */
+  jumpToDrawnMessage(ref: MessageLinkRef): Promise<boolean>;
+  /**
+   * `#2815`: jump into a thread as a `:thread:` link does (its side thread in two columns, its
+   * thread view in one), with none of a link tap's side effects. Resolves whether the jump stands.
+   */
+  jumpToThread(channel: string, thread: string): Promise<boolean>;
   /** `#2080 vibe-talk-summary-link-stays-in-view`: jump without leaving the view on screen
    * where that view can show the message (a summary's citation tap). */
   jumpToMessageInPlace(ref: MessageLinkRef): Promise<void>;
@@ -1090,7 +1109,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * head of the list, never on the hidden column under the cards nor on the root's row unpacked
    * beneath it.
    */
-  function landOnDeepLink(id: string, center = true): boolean {
+  function landOnDeepLink(id: string, center = true, linked = true): boolean {
     const cardOf = (): HTMLElement | null => (deps.cardsCycle() ? [...deps.leftEl("side-cards").children]
       .find((one) => one.hasAttribute("data-card") && (one as HTMLElement & { cardRoot?: { id: unknown } }).cardRoot &&
         String((one as HTMLElement & { cardRoot?: { id: unknown } }).cardRoot?.id) === String(id)) as HTMLElement || null : null);
@@ -1101,7 +1120,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       deps.openReadRun(card);
       card = cardOf() || card;
       // `#890 voice-page-linked-highlight`. Marked before it is brought on screen.
-      deps.setLinkedMark(String(deps.selectedChannelId()), String(id));
+      if (linked) deps.setLinkedMark(String(deps.selectedChannelId()), String(id));
       if (!deps.rowShown(card)) {
         deps.setStatus("Hide read is hiding that message.");
         return true;
@@ -1110,21 +1129,21 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       deps.finishPackSlide();
       deps.toPosition(area, deps.headOfList(area, card));
       deps.renderScrollTools();
-      deps.setStatus("Here is the linked message's card.");
+      if (linked) deps.setStatus("Here is the linked message's card.");
       return true;
     }
     const row = deps.rowHolding(id);
     if (!row) return false;
     if (String(row.className).split(/\s+/).includes("search-hidden")) deps.setSearchOpen(false);
     deps.openReadRun(row as HTMLElement);
-    deps.setLinkedMark(String(deps.selectedChannelId()), String(id));
+    if (linked) deps.setLinkedMark(String(deps.selectedChannelId()), String(id));
     // `#2617`: through the one target landing, which places the row and arms its stay-put
     // hold (`#1224`): what arrives above it after this holds this row, not the first on screen.
     const landed = (deps.rowHolding(id) || row) as HTMLElement;
     if (deps.landOnTarget) deps.landOnTarget(landed, String(id), (r) => deps.revealRow(r, center));
     else deps.revealRow(landed, center);
     deps.renderScrollTools();
-    deps.setStatus("Here is the linked message.");
+    if (linked) deps.setStatus("Here is the linked message.");
     return true;
   }
 
@@ -1353,8 +1372,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * an `:email:` highlights its message where the current view already shows it, else makes
    * it visible by landing in All. Both reuse the message-link jump and its Back level.
    */
-  /** Highlight a just-opened thread's root: its first row, lit as a linked message is. */
-  async function highlightThreadRoot(channel: string, notId?: string, side = false): Promise<void> {
+  /** Highlight a just-opened thread's root: its first row, revealed, and lit as a linked message is unless `linked` is off (`#2815`). */
+  async function highlightThreadRoot(channel: string, notId?: string, side = false, linked = true): Promise<void> {
     // The side list is named outright: the column context does not survive an await.
     const list = (): HTMLElement => {
       if (!side) return deps.visibleList();
@@ -1371,12 +1390,13 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     if (!first) return;
     const id = first.getAttribute("data-context-id") || deps.idsOf(first)[0];
     if (!id) return;
-    deps.setLinkedMark(channel, String(id));
+    if (linked) deps.setLinkedMark(channel, String(id));
     deps.revealRow(first, false);
   }
 
-  async function jumpToShortRef(kind: string, ref: MessageLinkRef, from: Element | null = null): Promise<void> {
-    if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return undefined;
+  async function jumpToShortRef(kind: string, ref: MessageLinkRef, from: Element | null = null,
+    opts: { readStart?: boolean; linked?: boolean } = {}): Promise<boolean> {
+    if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return false;
     const here = String(deps.selectedChannelId() || "");
     if (kind === "thread" && ref.thread) {
       const now = ref.channel === here ? channelPlace() : null;
@@ -1395,33 +1415,33 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
               .find((row) => row.getAttribute("data-id"))?.getAttribute("data-id") || undefined;
           });
           arriveAtPlace({ screen: "main", channel: ref.channel, layout: "two", view: null, thread: null, origin: null, side: ref.thread });
-          deps.setStatus("Here is the linked thread.");
-          await highlightThreadRoot(ref.channel, beforeRow, true);
+          if (opts.linked !== false) deps.setStatus("Here is the linked thread.");
+          await highlightThreadRoot(ref.channel, beforeRow, true, opts.linked !== false);
         } finally {
           if (jump.landed === null && linkJumps.holds(jump)) {
             jump.landed = screenLevelsNow();
             scheduleBackSync();
           }
         }
-        return undefined;
+        return linkJumps.holds(jump);
       }
       // One column, from All, Main or another thread (or another channel): the thread
       // view itself, root highlighted, with the message jump's Back level.
       const spot = tapSpot(from);
-      await deps.inColumn(deps.mainColumn(), async () => {
-        await jumpFromSpot(ref, spot);
-        await highlightThreadRoot(ref.channel);
+      return deps.inColumn(deps.mainColumn(), async () => {
+        const stands = await jumpFromSpot(ref, spot, opts);
+        if (stands) await highlightThreadRoot(ref.channel, undefined, false, opts.linked !== false);
+        return stands;
       });
-      return undefined;
     }
     if (kind === "email" && ref.message && ref.channel === here && deps.rowHolding(ref.message)) {
-      return jumpToHeldMessage(ref, tapSpot(from));
+      return jumpToHeldMessage(ref, tapSpot(from), opts.linked !== false);
     }
     if (kind === "email") {
       const spot = tapSpot(from);
-      return deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { view: "flat", center: true }));
+      return deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { view: "flat", center: true, ...opts }));
     }
-    return jumpToMessageLink(ref, from);
+    return jumpToMessageLink(ref, from, opts);
   }
 
   // The jumps taken by links: one owner in `core/navigation` (`createLinkJumps`).
@@ -1435,7 +1455,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * level of an EARLIER jump on top, so Back undid that one and put the reader on its
    * spot: an unrelated older message, "Back where you were".
    */
-  async function jumpToHeldMessage(ref: MessageLinkRef, spot: NavLinkSpot): Promise<void> {
+  async function jumpToHeldMessage(ref: MessageLinkRef, spot: NavLinkSpot, linked = true): Promise<boolean> {
     const target = ref.message as string;
     const under = linkJumps.top();
     // A jump still under way when this one is taken: what it had opened by now is its own.
@@ -1446,7 +1466,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     try {
       deepLinks.setFocus({ provider: String(deps.providerNameOf(ref.channel) || ref.service).toLowerCase(), channel: ref.channel, message: target, thread: ref.thread });
       // A Back while the walk is under way ends it: nothing lands over the place put back.
-      await deps.seekMessage(target, () => linkJumps.current(ticket) && landOnDeepLink(target), () => false);
+      await deps.seekMessage(target, () => linkJumps.current(ticket) && landOnDeepLink(target, true, linked), () => false);
     } finally {
       // Landed, or given up: what is open now is the jump's, and what opens after is over it.
       if (jump.landed === null && linkJumps.holds(jump)) {
@@ -1454,6 +1474,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         scheduleBackSync();
       }
     }
+    return linkJumps.holds(jump);
   }
 
   /** Where the reader is, to come back to: the place, the column, and the message their eye is on. */
@@ -1610,11 +1631,29 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * and the jump is a level from the start, so its entry is pushed in the tap's own task and a Back
    * at any point undoes it.
    */
-  async function jumpToMessageLink(ref: MessageLinkRef, from: Element | null = null): Promise<void> {
-    if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return undefined;
+  async function jumpToMessageLink(ref: MessageLinkRef, from: Element | null = null,
+    opts: { readStart?: boolean; linked?: boolean } = {}): Promise<boolean> {
+    if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return false;
     // Where the reader is, in the column the link was tapped in; the jump itself is the left column's.
     const spot = tapSpot(from);
-    return deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot));
+    return deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, opts));
+  }
+
+  /**
+   * `#2815 vibe-talk-draft-jump-pushes-back`: the held-message jump for a caller that is not a link
+   * tap (the Draft chip): the spot is the eye's anchor in the column worked on, the landing carries
+   * no Linked mark or linked status, and no read starts. The address still follows the reader.
+   */
+  async function jumpToDrawnMessage(ref: MessageLinkRef): Promise<boolean> {
+    if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return false;
+    if (!ref.message) return false;
+    return jumpToHeldMessage(ref, linkJumpSpot(), false);
+  }
+
+  /** `#2815`: the `:thread:` jump for the Draft chip's thread composer, with no link side effects. */
+  async function jumpToThread(channel: string, thread: string): Promise<boolean> {
+    return jumpToShortRef("thread", { service: "", channel, message: "", thread }, null,
+      { readStart: false, linked: false });
   }
 
   /**
@@ -1625,14 +1664,14 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   async function jumpToMessageInPlace(ref: MessageLinkRef): Promise<void> {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return undefined;
     const spot = linkJumpSpot();
-    return deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { stay: true }));
+    await deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { stay: true }));
   }
 
   /** `#2080`: a summary's return-to-bound tap: land in the bound scope's own view. */
   async function jumpToMessageInView(ref: MessageLinkRef, view: "flat" | "main"): Promise<void> {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return undefined;
     const spot = linkJumpSpot();
-    return deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { view }));
+    await deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { view }));
   }
 
   /**
@@ -1656,7 +1695,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       // A channel the jump changes to is read as it is chosen; the one already chosen is read here.
       if (String(deps.selectedChannelId()) === ref.channel) await readEnteredChannel(deps.viewRestored());
     } : null;
-    return deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { view: deps.storedOpenInView(), center: true, enter }));
+    await deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { view: deps.storedOpenInView(), center: true, enter }));
   }
 
   /**
@@ -1707,11 +1746,13 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     view?: "flat" | "main"; center?: boolean; enter?: (() => Promise<void>) | null;
     /** `#2080`: stay in the view on screen where it can show the message (summary taps). */
     stay?: boolean;
-  } = {}): Promise<void> {
+    /** `#2815`: false turns off a link tap's side effects (no read start, no Linked mark or status). */
+    readStart?: boolean; linked?: boolean;
+  } = {}): Promise<boolean> {
     const here = String(deps.selectedChannelId() || "");
     if (ref.channel === here && !ref.message && !ref.thread) {
       deps.setStatus("That link is to this channel.");
-      return;
+      return false;
     }
     const under = linkJumps.top();
     // A jump still under way when another is taken: what it had opened by now is its own.
@@ -1722,10 +1763,10 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     scheduleBackSync();
     try {
       if (options.enter) await options.enter();
-      if (!linkJumps.current(ticket)) return;
+      if (!linkJumps.current(ticket)) return linkJumps.holds(jump);
       if (ref.channel !== here) {
         arriveOnChannel(ref.channel);
-        if (!await linkJumpRead(ref.channel, ticket)) return;
+        if (!await linkJumpRead(ref.channel, ticket)) return linkJumps.holds(jump);
       }
       const channel = ref.channel;
       const now = channelPlace();
@@ -1759,11 +1800,13 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       }
       if (place) {
         arriveAtPlace(place);
-        if (!await linkJumpRead(channel, ticket)) return;
+        if (!await linkJumpRead(channel, ticket)) return linkJumps.holds(jump);
       }
       if (!ref.message) {
-        deps.setStatus(ref.thread ? "Here is the linked thread." : `Here is #${deps.channelLabel(channel)}.`);
-        return;
+        if (options.linked !== false) {
+          deps.setStatus(ref.thread ? "Here is the linked thread." : `Here is #${deps.channelLabel(channel)}.`);
+        }
+        return linkJumps.holds(jump);
       }
       const name = deps.providerNameOf(channel);
       deepLinks.setFocus({ provider: String(name || ref.service).toLowerCase(), channel, message: ref.message, thread: ref.thread });
@@ -1775,7 +1818,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       let landed = false;
       // A Back while the walk looks further back ends it: nothing lands over the place put back.
       await deps.seekMessage(target, () => {
-        const ok = linkJumps.current(ticket) && landOnDeepLink(target, options.center !== false);
+        const ok = linkJumps.current(ticket) && landOnDeepLink(target, options.center !== false, options.linked !== false);
         if (ok) landed = true;
         return ok;
       },
@@ -1787,7 +1830,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       // expanded the row and put its top on screen (revealRow re-asserts
       // while the Discuss sheet settles); now, with no second tap, start
       // reading that message from its start.
-      if (shouldStartReadingAfterJump({
+      if (options.readStart !== false && shouldStartReadingAfterJump({
         readerActive: readerWasActive, messageId: target, landed,
         current: linkJumps.current(ticket),
       }) && deps.startReadingMessage) {
@@ -1803,6 +1846,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         scheduleBackSync();
       }
     }
+    return linkJumps.holds(jump);
   }
 
   /** Undo the last jump: its level goes at once, and the reader is put back where they were. */
@@ -1820,10 +1864,16 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       // ...and a jump that landed where it was tapped, in the right column (`#2273`), ends there too.
       if (jump.spot.column === "side" && deps.sideShowing()) deps.inColumn(deps.sideColumn(), () => deps.leaveLanding?.());
     }
+    // `#2815`: the floating quick reply belongs to the place being left; its words stay kept as
+    // its draft, and the chip offers it again from the restored spot.
+    deps.closeQuickReply();
     linkJumps.returnStarted();
     void deps.guardQuietly(returnToLinkSpot)(jump.spot).finally(() => {
       linkJumps.returnEnded();
       scheduleBackSync();
+      // Focus stranded in a box the return hid settles on the restored list; a shown text field
+      // keeps its focus, as `settleFocus` decides everywhere.
+      deps.settleFocus();
     });
   }
 
@@ -2135,7 +2185,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     noteDeepLinkReaderMove, deepLinkReaderMoved, deepLinkRefOf, deepLinkFromAddress, deepLinkFor,
     syncDeepLinkAddress, linkedRowShown, landOnDeepLink, waitForDeepLink, applyDeepLink, copyDeepLink,
     keepsInApp, messageLinkLabel, wireMessageLinks, onMessageLinkTap, linkJumpSpot, withLinkJumps,
-    arriveOnChannel, arriveAtPlace, jumpToDocumentLink, documentBack, jumpToMessageLink, jumpToMessageInPlace, jumpToMessageInView, jumpToSentMessage, returnFromLinkJump,
+    arriveOnChannel, arriveAtPlace, jumpToDocumentLink, documentBack, jumpToMessageLink, jumpToDrawnMessage, jumpToThread, jumpToMessageInPlace, jumpToMessageInView, jumpToSentMessage, returnFromLinkJump,
     putBackOnSpot, pressViewSwitch, readEnteredChannel, changeSelectedChannel, showView,
   };
 }

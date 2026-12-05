@@ -1215,6 +1215,7 @@ const shellNavigation = createPageNavigation({
   reloadPage: () => window.location.reload(),
   guardQuietly: (run) => guardQuietly(run),
   settleFocus: () => settleFocus(),
+  closeQuickReply: () => closeQuickReply(),
   replyOnScreen: () => replyOnScreen(),
   setLinkedMark: (channel, id) => linkedMark.set(channel, id),
   // `#2270 vibe-talk-linked-bubble-follows-back`: Back puts the mark back as the spot had it.
@@ -7032,9 +7033,10 @@ const replySession = createReplySession({
   renderOutgoingEverywhere: () => renderOutgoingEverywhere(),
   renderOutgoingMessages: () => renderOutgoingMessages(),
   outbox,
-  openThread: (id, opts) => openThread(id, opts),
   closeThread: () => closeThread(),
-  jumpToMessageLink: (ref) => jumpToMessageLink(/** @type {any} */ (ref)),
+  jumpToMessageLink: (ref) => jumpToMessageLink(/** @type {any} */ (ref), null, { readStart: false, linked: false }),
+  jumpToDrawnMessage: (ref) => shellNavigation.jumpToDrawnMessage(/** @type {any} */ (ref)),
+  jumpToThread: (channel, thread) => shellNavigation.jumpToThread(channel, thread),
   // `#2864 vibe-talk-react-keeps-reading`: React brings back a message no list draws now, in the view on screen.
   jumpToMessageInPlace: (ref) => shellNavigation.jumpToMessageInPlace(/** @type {any} */ (ref)),
   openReadRun: (row) => openReadRun(/** @type {any} */ (row)),
