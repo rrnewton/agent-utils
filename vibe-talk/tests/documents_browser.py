@@ -191,6 +191,21 @@ def check(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
+def wait_new_page_target(popup: Page, requests: list[str], what: str) -> None:
+    """Until a page a click opened asked for its target (its aborted request is in `requests`)
+    or committed a navigation (its URL left about:blank). A condition wait (#2674): the hang
+    backstop only reports a hang, and the failure names what was awaited. It waits through
+    Playwright, so the route handler that records the request runs meanwhile; a bare
+    `time.sleep` runs neither it nor the page's events."""
+    deadline = time.monotonic() + HANG_BACKSTOP_MS / 1000
+    while not requests and popup.url == "about:blank":
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"waiting for {what}: the new page neither requested it nor left about:blank "
+                f"by the hang backstop ({HANG_BACKSTOP_MS // 1000}s)")
+        popup.wait_for_timeout(50)
+
+
 def wait_heading_at_top(page: Page, heading_id: str, label: str) -> None:
     """The heading sits in the scroller's top band and its outline entry is HERE."""
     page.wait_for_function(
@@ -575,13 +590,17 @@ def main() -> int:
                           "[guide](https://github.com/octo/widgets/blob/main/docs/guide.md) "
                           "plus https://github.com/octo/widgets/blob/main/docs/broken.md"})
             docs = []
-            deadline = time.time() + 30
-            while time.time() < deadline:
+            # A condition wait under the hang backstop (#2674), not a 30 s budget.
+            deadline = time.monotonic() + HANG_BACKSTOP_MS / 1000
+            while True:
                 call(base, "GET", f"/api/v1/channels/{CHANNEL}/page?limit=10&render=html", WRITE_TOKEN)
                 answer = call(base, "GET", "/api/v1/documents?limit=10", READ_TOKEN)
                 docs = cast(list[dict[str, object]], answer["documents"])
                 if len(docs) == 3:
                     break
+                check(time.monotonic() < deadline,
+                      f"waiting for the fold to register 3 documents: {len(docs)} by the hang "
+                      f"backstop ({HANG_BACKSTOP_MS // 1000}s): {docs}")
                 time.sleep(0.5)
             check(len(docs) == 3, f"the fold registered {len(docs)} documents, not 3: {docs}")
             by_file = {d["file_name"]: d for d in docs}
@@ -760,9 +779,7 @@ def main() -> int:
                 with ctx.expect_page(timeout=HANG_BACKSTOP_MS) as popup_info:
                     page.tap("#doc-title a")
                 popup = popup_info.value
-                deadline = time.time() + 10
-                while not source_requests and popup.url == "about:blank" and time.time() < deadline:
-                    time.sleep(0.1)
+                wait_new_page_target(popup, source_requests, "the document source")
                 check(source_requests == ["https://paste.example/demo-doc"]
                       or popup.url == "https://paste.example/demo-doc",
                       f"the title opened {popup.url!r} (requests: {source_requests}), "
@@ -990,9 +1007,7 @@ def main() -> int:
                     raise AssertionError(
                         "the ctrl+click on the guide's link opened no page by the hang backstop; the reader "
                         f"and what the click hit: {dpage.evaluate(READER_STATE_JS)}") from None
-                deadline = time.time() + 10
-                while not github_requests and popup.url == "about:blank" and time.time() < deadline:
-                    time.sleep(0.1)
+                wait_new_page_target(popup, github_requests, "the GitHub page of the guide's link")
                 check(github_requests == [NEXT_URL] or popup.url == NEXT_URL,
                       f"the ctrl+click opened {popup.url!r} (requests: {github_requests}), "
                       "not the GitHub page")
@@ -1040,15 +1055,19 @@ def main() -> int:
                     timeout=HANG_BACKSTOP_MS)
                 check_star_gold("phone card star", phone_card_off,
                                 star_appearance(spage, card_star_find("demo-doc")))
-                deadline = time.time() + 30
+                # A condition wait under the hang backstop (#2674), not a 30 s budget.
+                deadline = time.monotonic() + HANG_BACKSTOP_MS / 1000
                 held_states: dict[str, object] = {}
-                while time.time() < deadline:
+                while True:
                     settings = call(base, "GET", "/api/v1/client-settings", READ_TOKEN)
                     for entry in cast(list[dict[str, object]], settings["settings"]):
                         if entry["key"] == "vibe-talk.voice.doc-states" and entry["value"]:
                             held_states = json.loads(str(entry["value"]))
                     if held_states.get(paste_key) == {"s": 1}:
                         break
+                    check(time.monotonic() < deadline,
+                          f"waiting for the star to reach the server state by the hang backstop "
+                          f"({HANG_BACKSTOP_MS // 1000}s): {held_states}")
                     time.sleep(0.5)
                 check(held_states.get(paste_key) == {"s": 1},
                       f"the star did not reach the server state: {held_states}")
