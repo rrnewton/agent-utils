@@ -494,7 +494,7 @@ async fn a_slack_message_nobody_has_answered_can_have_its_thread_started_from_th
         json!({"id": first, "root_message_id": message["id"], "is_root": true,
             "reply_count": 0, "reply_count_exact": true, "hue": 210,
             "unread_count": 0, "unread_exact": true, "replies_done": 0,
-            "pinned": false, "root_done": false}),
+            "pinned": false, "root_done": false, "binding": null}),
         "{message}"
     );
 

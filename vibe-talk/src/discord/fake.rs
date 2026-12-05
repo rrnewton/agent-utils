@@ -1794,9 +1794,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["thread root", "thread reply"]
         );
-        // The thread-list view stays refused on this fake (`#1844`): it
-        // holds no thread summaries to list.
-        assert!(fake
+        // The thread-list view lists the seeded thread (`#2812`: the fake lists its
+        // threads as Discord's active listing would).
+        let listed = fake
             .fetch_timeline(
                 &channel(),
                 &crate::threads::TimelineRequest {
@@ -1808,7 +1808,10 @@ mod tests {
                 },
             )
             .await
-            .is_err());
+            .expect("threads timeline");
+        assert!(listed.has_threads);
+        assert_eq!(listed.threads.len(), 1);
+        assert_eq!(listed.threads[0].id, "thread-1");
     }
 
     #[tokio::test]

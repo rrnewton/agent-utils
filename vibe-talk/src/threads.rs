@@ -350,9 +350,10 @@ pub struct ThreadSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replies_done: Option<u64>,
     /// The thread's binding to an agent (`#2812`), resolved by this server at serve time so
-    /// the card needs no second read and no walk to the root. Always serialized (`null` for
-    /// none): summaries reach the page only through the facts pass, which computes it.
-    #[serde(default)]
+    /// the card needs no second read and no walk to the root. Absent for none (the page
+    /// falls back to the root record's binding, which the facts pass always stamps), so
+    /// summaries from older producers still decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<ThreadBindingState>,
 }
 

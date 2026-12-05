@@ -196,10 +196,9 @@ async fn the_newer_pin_supersedes_the_older_and_the_plain_thread_has_none() {
 
     let plain = summary_of(&body, &ts(200, 0));
     assert!(
-        plain.get("binding").is_some(),
-        "summary binding always serialized: {plain}"
+        plain.get("binding").is_none_or(Value::is_null),
+        "an unbound summary carries no binding state: {plain}"
     );
-    assert_eq!(plain["binding"], Value::Null);
 
     // The envelope names the newest pin, so a held card can strike in this same answer.
     let pins = body["newest_pins"].as_array().expect("newest_pins");
@@ -762,7 +761,6 @@ async fn discord_two_rounds_of_pins_supersede_across_reads() {
     // The evidence scenes' shape against the Discord fake: round one pins, a threads
     // read, round two pins again through the real post route, then threads reads
     // until the refresh lands. The second round's older pin must be listed and struck.
-    use std::sync::Arc;
     use vibe_talk::testing::{self, ManualClock, TempDir, WRITE_CHANNEL};
 
     let dir = TempDir::new("binding-discord-two-rounds");
