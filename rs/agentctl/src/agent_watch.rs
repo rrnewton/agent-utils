@@ -12286,7 +12286,7 @@ mod tests {
             &std::collections::BTreeMap::new(),
             10_000.0,
             600.0,
-            None,
+            &crate::tabs::Evidence::complete("w1"),
         );
         assert!(
             !actions.iter().any(|action| matches!(

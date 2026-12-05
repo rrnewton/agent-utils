@@ -2339,7 +2339,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         .unwrap_or_default()
                         .iter()
                         .any(|argv| argv_is_tail_for(argv, agent_name));
-                let closable = allow_close && ours && tab_panes.len() == 1 && (idle || runs_tail);
+                // The last proofs (#2807 M1'): no other record names the
+                // tab or its pane, the pane is still in the tab, and Herdr's
+                // own report, read last, shows exactly one pane, no agent
+                // status, in this workspace. The pane listing above can miss a
+                // live pane; Herdr's pane count does not.
+                let closable = allow_close
+                    && ours
+                    && tab_panes.len() == 1
+                    && (idle || runs_tail)
+                    && self.viewer_close_proven(agent_name, tab, &pane.pane_id, workspace);
                 if closable {
                     self.client.close_tab(tab)?;
                 }
@@ -2388,11 +2397,65 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
     }
 
+    /// Whether no registered record other than `agent_name` names `tab` (as
+    /// its tab or viewer tab) or `pane` (#2807 S8). A failed read of the names
+    /// or of any record answers `false`: nothing is closed or typed into on a
+    /// partial read.
+    fn no_other_record_names(&self, agent_name: &str, tab: &str, pane: &str) -> bool {
+        let Ok(names) = crate::restore::registered_names(&self.registry) else {
+            return false;
+        };
+        names
+            .iter()
+            .filter(|name| name.as_str() != agent_name)
+            .all(|name| {
+                self.load(name).is_ok_and(|record| {
+                    record.tab_id.as_deref() != Some(tab)
+                        && record.pane_id.as_deref() != Some(pane)
+                        && record.viewer_tab().as_deref() != Some(tab)
+                })
+            })
+    }
+
+    /// The last proofs before closing `agent_name`'s recorded viewer tab `tab`
+    /// (#2807): [`Self::no_other_record_names`]; a fresh `pane get` of `pane`
+    /// still places it in `tab`; and Herdr's own report on the tab, read last,
+    /// shows exactly one pane, no agent status, in `workspace`. Any failed read
+    /// or missing field refuses.
+    fn viewer_close_proven(
+        &self,
+        agent_name: &str,
+        tab: &str,
+        pane: &str,
+        workspace: &str,
+    ) -> bool {
+        self.no_other_record_names(agent_name, tab, pane)
+            && self
+                .client
+                .pane_info(pane)
+                .is_ok_and(|info| info.tab_id.as_deref() == Some(tab))
+            && self.client.tab_info(tab).is_ok_and(|info| {
+                info.pane_count == Some(1)
+                    && info.agent_status.is_none()
+                    && info.workspace_id.as_deref() == Some(workspace)
+            })
+    }
+
     /// [`Self::ensure_headless_viewer`] with the workspace resolved here (#1973):
     /// the recorded viewer's workspace when it names one, else
     /// [`Self::viewer_workspace`]. This is the entry `start --mode headless` and
     /// the headless wrapper itself call, so no start path can forget the tab.
     pub fn ensure_headless_console_tab(&self, agent_name: &str) -> Result<String> {
+        self.ensure_headless_console_tab_with_close(agent_name, true)
+    }
+
+    /// [`Self::ensure_headless_console_tab`], closing a replaced viewer tab only
+    /// when `allow_close` (#2807 S17: restore passes its hygiene switches).
+    pub(crate) fn ensure_headless_console_tab_with_close(
+        &self,
+        agent_name: &str,
+        allow_close: bool,
+    ) -> Result<String> {
         let record = self.load(agent_name)?;
         let workspace = record
             .viewer_tab()
@@ -2409,11 +2472,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // falls back to the currently resolved viewer workspace — but only when
         // creating the tab there failed at all; a later failure has already
         // closed the tab it created and is reported as-is (#1973).
-        match self.ensure_headless_viewer_inner(agent_name, &workspace, true) {
+        match self.ensure_headless_viewer_inner(agent_name, &workspace, allow_close) {
             Ok(tab) => Ok(tab),
             Err(EnsureError::CreationFailed(error)) => match self.viewer_workspace() {
                 Some(fallback) if fallback != workspace => {
-                    self.ensure_headless_viewer(agent_name, &fallback)
+                    self.ensure_headless_viewer_with_close(agent_name, &fallback, allow_close)
                 }
                 _ => Err(error),
             },
@@ -2508,6 +2571,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     pub(crate) fn recreate_headless_viewer(
         &self,
         agent_name: &str,
+        allow_close: bool,
     ) -> Result<(String, ViewerRecreation)> {
         let (recorded, proof) = self.headless_viewer_proof(agent_name)?;
         match proof {
@@ -2530,7 +2594,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .client
                     .tab_label(&tab)
                     .is_ok_and(|label| label == agent_name);
-                if ours && tab_panes.len() == 1 {
+                // Never type into a pane another record names (#2807 S15).
+                if ours
+                    && tab_panes.len() == 1
+                    && self.no_other_record_names(agent_name, &tab, &tab_panes[0].pane_id)
+                {
                     let pane = tab_panes[0];
                     if self
                         .client
@@ -2555,7 +2623,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         return Ok((tab, ViewerRecreation::InRecordedTab));
                     }
                 }
-                let ensured = self.ensure_headless_console_tab(agent_name)?;
+                let ensured =
+                    self.ensure_headless_console_tab_with_close(agent_name, allow_close)?;
                 let how = if ensured == tab {
                     ViewerRecreation::EnsuredExisting
                 } else {
@@ -2573,7 +2642,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// only), `unproven` (dry run only), `recreated`, `failed` — a failed
     /// or unproven viewer is never touched, and no row ever starts or
     /// restarts a harness process.
+    #[cfg(test)]
     pub(crate) fn restore_headless_viewer(&self, agent_name: &str, dry_run: bool) -> Option<Value> {
+        self.restore_headless_viewer_with_close(agent_name, dry_run, true)
+    }
+
+    /// [`Self::restore_headless_viewer`], closing a replaced viewer tab only
+    /// when `allow_close` (#2807 S17).
+    pub(crate) fn restore_headless_viewer_with_close(
+        &self,
+        agent_name: &str,
+        dry_run: bool,
+        allow_close: bool,
+    ) -> Option<Value> {
         let (tab, proof) = match self.headless_viewer_proof(agent_name) {
             Ok(found) => found,
             Err(error) => {
@@ -2598,7 +2679,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     row["state"] = json!("dead");
                     row["reason"] = json!(reason);
                 } else {
-                    match self.recreate_headless_viewer(agent_name) {
+                    match self.recreate_headless_viewer(agent_name, allow_close) {
                         Ok((now, how)) => {
                             row["viewer_tab_id"] = json!(now);
                             let proven = !matches!(how, ViewerRecreation::EnsuredExisting)

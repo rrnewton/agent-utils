@@ -19888,7 +19888,7 @@ pub(crate) mod tests {
 
     pub(crate) struct Fake {
         root: PathBuf,
-        panes: Mutex<Vec<Pane>>,
+        pub(crate) panes: Mutex<Vec<Pane>>,
         named_pane: Mutex<String>,
         /// The pane id this fake allocates for a launch (`owned` unless a test picks its own with
         /// [`Fixture::use_pane`]; a fresh presentation appends `-<n>`). Every fixture shares one

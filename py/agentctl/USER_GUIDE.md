@@ -1880,6 +1880,43 @@ target's viewer first, a lane's viewer as that lane — instead of last as an
 unmanaged tab. The name is a tab only: no pane id is read or changed, and a
 record with no viewer tab behaves as before.
 
+Tab hygiene acts only inside the registry's own workspace (#2807): the
+`workspace` label of the project's `.agentctl/profiles.json`, resolved to
+exactly one Herdr workspace that also holds a verified claim of one of the
+registry's agents (a record's pane or viewer tab, verified by workspace or
+terminal, never by a matching directory). A registry with no such policy,
+a label that matches no workspace or two, a workspace with no verified
+claim, or one that disagrees with the designated coordinator's workspace
+gets a listing only, with the reason in `own_workspace_reason` (a
+`launch_failed` record proven live is still promoted: that is a record
+write, not a Herdr action). Nothing outside the own workspace is renamed,
+moved or closed, and no pane there gets an idle-shell proof or a screen
+read (listing reads such as tab and pane lists are metadata only); a duplicate
+of one of the registry's agents there (its name as the tab label and a
+related directory) is reported under `outside_findings`, and `agentctl
+watch` sends the coordinator one notice the first time it sees each one.
+
+A pass closes nothing while its census is incomplete: an unreadable record
+or registered-name list, the probe budget running out, the workspace and
+global pane listings disagreeing, the CLI and socket tab listings
+disagreeing, a pane read failing, or a record's pane that Herdr neither
+places in a tab nor positively reports gone. The listing names each reason
+in `census_incomplete`. An orphan tab closes only on positive proof: one
+of the registry's records names it as its seat and Herdr reports that
+record's pane gone, no pane listing shows a pane in it, no record names it
+as a viewer, and Herdr's own `tab get` reports zero panes and no agent
+status. Right before each close, rename or orphan close, the pass decides
+again from fresh reads that are not the census pane listing (the records,
+`pane get`, the idle-shell proof, the screen, and Herdr's tab report, read
+last) and skips any target whose evidence changed. Herdr has no
+conditional close, so a pane created between that last read and the close
+dies with it. A viewer tab is replaced (closed) only when Herdr's report
+shows exactly one pane, no agent status, in the expected workspace, and no
+other record names the tab or its pane. `restore`'s tidy of auto-restored
+duplicate shells follows the same rules and the `tab_hygiene` duty, and
+`restore`'s viewer recreation closes a replaced viewer only when both
+`tab_hygiene` and `close_bare_shells` are on.
+
 Tab hygiene also runs without a watch daemon (#1971
 agentctl-tabs-scheduled-hygiene). `agentctl tabs` lists every managed tab
 with its owner, foreground process, idle time and verdict; `--dry-run`

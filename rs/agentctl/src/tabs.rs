@@ -1,13 +1,17 @@
 //! Planning for fully cultivated workspaces (#1793 agentctl-workspace-cultivation).
 //!
-//! Pure decisions over observed facts: which workspaces this registry manages,
-//! which tabs a hygiene pass would close, rename, create, or promote. Execution
-//! (Herdr calls, record writes) lives in `restore::hygiene_pass` and the
-//! `agentctl tabs` command; everything here is decided from values, so fakes
-//! prove the safety cases without a terminal: a pass never closes a pane with
-//! a foreground process other than its shell (`idle_shell` false), never closes
-//! a pane whose composer holds unsent text (an unreadable screen counts as
-//! holding text), and never closes a pane a registry record points to.
+//! Pure decisions over observed facts: which tabs a hygiene pass would close,
+//! rename, create, or promote, inside the registry's own workspace only.
+//! Execution (Herdr calls, record writes) lives in `restore::hygiene_pass` and
+//! the `agentctl tabs` command; everything here is decided from values, so
+//! fakes prove the safety cases without a terminal: a pass never acts outside
+//! the own workspace, never closes anything while its census is incomplete,
+//! never closes a pane with a foreground process other than its shell
+//! (`idle_shell` false), never closes a pane whose composer holds unsent text
+//! (an unreadable screen counts as holding text), never closes a pane a
+//! registry record points to, and closes an orphan tab only on positive proof
+//! ([`orphan_proof`]). The close-time re-checks ([`recheck_close_pane`],
+//! [`recheck_close_tab`]) decide again from fresh reads just before acting.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -94,17 +98,16 @@ pub fn claimed_by_id(pane: &PaneFacts, agents: &[AgentFacts]) -> bool {
 }
 
 /// Whether a record's viewer claim on `pane`'s tab is verified (#1971
-/// re-review): the record names this tab as its viewer, and its recorded
-/// workspace is the pane's workspace, its recorded terminal is the
-/// pane's terminal, or the pane's cwd is the record's cwd or inside it
-/// (where a viewer is created). Anything else may be a reused tab id
-/// and manages nothing.
+/// re-review, #2807): the record names this tab as its viewer, and its
+/// recorded workspace is the pane's workspace or its recorded terminal is
+/// the pane's terminal. A cwd match alone never verifies a claim: a
+/// reused tab id in another workspace whose shell sits in a related
+/// directory manages nothing.
 #[must_use]
 pub fn viewer_claim_verified(pane: &PaneFacts, agent: &AgentFacts) -> bool {
     agent.viewer_tab_id.as_deref() == Some(pane.tab_id.as_str())
         && (agent.workspace_id.as_deref() == Some(pane.workspace_id.as_str())
-            || (agent.terminal_id.is_some() && agent.terminal_id == pane.terminal_id)
-            || cwd_related(&pane.cwd, &agent.cwd))
+            || (agent.terminal_id.is_some() && agent.terminal_id == pane.terminal_id))
 }
 
 /// The verified viewer claim on `pane`'s tab, when one record holds it.
@@ -115,18 +118,16 @@ pub fn viewer_claim_of<'a>(pane: &PaneFacts, agents: &'a [AgentFacts]) -> Option
         .find(|agent| viewer_claim_verified(pane, agent))
 }
 
-/// Whether a viewer tab's pane plausibly runs `agent`'s view (#1971
-/// re-review, rename side of #1973): an idle shell, or a foreground
-/// command that is `agentctl` itself (argv0 basename `agentctl`) with
-/// a `tail` or `console` subcommand naming this agent. Anything else —
-/// a plain `tail -F log`, another agent's console, any program whose
-/// name merely contains those letters — is somebody else's process in
-/// a possibly reused tab, and label sync must not rename its tab.
+/// Whether a viewer tab's pane runs `agent`'s view (#1971 re-review,
+/// rename side of #1973, #2807): a foreground command that is
+/// `agentctl` itself (argv0 basename `agentctl`) with a `tail` or
+/// `console` subcommand naming this agent. Anything else — a bare idle
+/// shell, a plain `tail -F log`, another agent's console, any program
+/// whose name merely contains those letters — may be somebody else's
+/// process in a reused tab id, and label sync must not rename its tab:
+/// a rename would make the viewer replacement take it for this agent's.
 #[must_use]
 pub fn viewer_pane_is_view(pane: &PaneFacts, agent: &str) -> bool {
-    if pane.idle_shell {
-        return true;
-    }
     let mut words = pane.foreground.split_whitespace();
     let Some(argv0) = words.next() else {
         return false;
@@ -140,6 +141,302 @@ pub fn viewer_pane_is_view(pane: &PaneFacts, agent: &str) -> bool {
 /// Why an orphan tab closes: its tab holds no live pane. Shared by the
 /// planner, the preview shaping, and the apply close-time re-check.
 pub const ORPHAN_TAB_WHY: &str = "orphan tab, no live pane";
+
+/// What Herdr answered for a registered record's pane that the pane
+/// census did not hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaneFate {
+    /// `pane get` answered: the pane is live, in `tab_id` when reported.
+    Live {
+        /// The tab that holds the pane, when Herdr reported it.
+        tab_id: Option<String>,
+    },
+    /// Herdr positively answered that the pane does not exist.
+    Gone,
+    /// Any other answer: nothing is known about the pane.
+    Unknown,
+}
+
+/// One registered record's seat: its recorded tab and pane, and, when
+/// the pane census did not hold that pane, what Herdr answered for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatClaim {
+    /// The record's name.
+    pub agent: String,
+    /// The record's tab.
+    pub tab_id: Option<String>,
+    /// The record's pane.
+    pub pane_id: Option<String>,
+    /// `None` when the pane census holds the pane; otherwise Herdr's
+    /// answer for it.
+    pub fate: Option<PaneFate>,
+}
+
+/// What one pass knows beyond the pane facts: the registry's own
+/// workspace, why the census is incomplete, every record's seat, the own
+/// workspace's tab listing, and Herdr's report for each orphan
+/// candidate. A pass acts only inside the own workspace, closes nothing
+/// while any incompleteness reason stands, and closes an orphan only on
+/// positive proof ([`orphan_proof`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Evidence {
+    /// The registry's own workspace; `None` lists only and acts nowhere.
+    pub own_workspace: Option<String>,
+    /// Why there is no own workspace, when there is none.
+    pub own_reason: Option<String>,
+    /// Why the census is incomplete; any reason means no close at all.
+    pub incomplete: Vec<String>,
+    /// Every registered record's seat.
+    pub seats: Vec<SeatClaim>,
+    /// The tabs the own workspace's tab listing names.
+    pub listed_tabs: BTreeSet<String>,
+    /// Herdr's report for each orphan candidate, or why it is unreadable.
+    pub tab_reports: BTreeMap<String, Result<crate::client::TabInfo, String>>,
+}
+
+impl Evidence {
+    /// Evidence of a complete census of `own` with no seats, listings or
+    /// reports yet.
+    #[must_use]
+    pub fn complete(own: &str) -> Self {
+        Self {
+            own_workspace: Some(own.to_owned()),
+            ..Self::default()
+        }
+    }
+}
+
+/// The record seats and viewer claims that bear on closing tab `tab` as
+/// an orphan: `Ok` when at least one record names `tab` as its seat and
+/// every record naming it, or whose pane Herdr places in it, is
+/// positively gone.
+fn seats_allow_orphan(tab: &str, seats: &[SeatClaim], viewer_tabs: &[&str]) -> Result<(), String> {
+    if viewer_tabs.contains(&tab) {
+        return Err("a record names this tab as its viewer".to_owned());
+    }
+    if let Some(seat) = seats.iter().find(|seat| {
+        matches!(
+            seat.fate,
+            Some(PaneFate::Live { tab_id: None } | PaneFate::Unknown)
+        )
+    }) {
+        return Err(format!("record {}'s pane has no known tab", seat.agent));
+    }
+    let mut named = false;
+    for seat in seats {
+        let names_tab = seat.tab_id.as_deref() == Some(tab);
+        let placed_here = matches!(
+            &seat.fate,
+            Some(PaneFate::Live { tab_id: Some(placed) }) if placed == tab
+        );
+        if !names_tab && !placed_here {
+            continue;
+        }
+        named |= names_tab && seat.pane_id.is_some();
+        if seat.fate != Some(PaneFate::Gone) {
+            return Err(format!("record {} may still hold this tab", seat.agent));
+        }
+    }
+    if named {
+        Ok(())
+    } else {
+        Err("no record of ours names this tab".to_owned())
+    }
+}
+
+/// Whether Herdr's own report proves tab `tab` empty in `own`: zero
+/// panes, no agent status, the own workspace. Anything else, a missing
+/// field or an unreadable report, refuses.
+fn report_allows_orphan(
+    report: Option<&Result<crate::client::TabInfo, String>>,
+    own: &str,
+) -> Result<(), String> {
+    match report {
+        Some(Ok(info))
+            if info.pane_count == Some(0)
+                && info.agent_status.is_none()
+                && info.workspace_id.as_deref() == Some(own) =>
+        {
+            Ok(())
+        }
+        Some(Ok(info)) => Err(format!(
+            "Herdr reports pane count {:?}, agent status {:?}, workspace {:?}",
+            info.pane_count, info.agent_status, info.workspace_id
+        )),
+        Some(Err(error)) => Err(format!("tab report unreadable: {error}")),
+        None => Err("no tab report".to_owned()),
+    }
+}
+
+/// Whether tab `tab` may close as an orphan (#2807): `Ok` only when the
+/// census is complete; the own workspace's tab listing names the tab; no
+/// pane in any pane-list read is in it; no record names it as a viewer;
+/// at least one record names it as its seat and every record naming it,
+/// or whose pane Herdr places in it, is positively gone; and Herdr's own
+/// report shows zero panes, no agent status, in the own workspace. The
+/// grace period is judged separately. The error says which proof failed.
+///
+/// # Errors
+///
+/// The reason the tab must be kept.
+pub fn orphan_proof(
+    tab: &str,
+    panes: &[PaneFacts],
+    agents: &[AgentFacts],
+    evidence: &Evidence,
+) -> Result<(), String> {
+    let Some(own) = evidence.own_workspace.as_deref() else {
+        return Err("no own workspace".to_owned());
+    };
+    if !evidence.incomplete.is_empty() {
+        return Err("census incomplete".to_owned());
+    }
+    if !evidence.listed_tabs.contains(tab) {
+        return Err("not in the workspace's tab listing".to_owned());
+    }
+    if panes.iter().any(|pane| pane.tab_id == tab) {
+        return Err("a pane list shows a pane in it".to_owned());
+    }
+    let viewer_tabs: Vec<&str> = agents
+        .iter()
+        .filter_map(|agent| agent.viewer_tab_id.as_deref())
+        .collect();
+    seats_allow_orphan(tab, &evidence.seats, &viewer_tabs)?;
+    report_allows_orphan(evidence.tab_reports.get(tab), own)
+}
+
+/// Fresh reads for one orphan close a pass chose, taken just before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreshTab {
+    /// The reloaded records: their seats (with fresh fates) and viewer
+    /// tabs, or why the reload failed.
+    pub seats: Result<(Vec<SeatClaim>, Vec<String>), String>,
+    /// The own workspace's panes from a fresh scoped listing.
+    pub scoped_panes: Result<Vec<crate::client::Pane>, String>,
+    /// The own workspace's tab listing.
+    pub listed: Result<BTreeSet<String>, String>,
+    /// Herdr's report on the tab, read last.
+    pub report: Result<crate::client::TabInfo, String>,
+}
+
+/// The close-time re-check of an orphan close (#2807): every orphan
+/// proof again, from fresh reads that are not the census pane list.
+///
+/// # Errors
+///
+/// The reason the close must be skipped.
+pub fn recheck_close_tab(tab: &str, own: &str, fresh: &FreshTab) -> Result<(), String> {
+    let (seats, viewer_tabs) = fresh
+        .seats
+        .as_ref()
+        .map_err(|error| format!("registry reload failed: {error}"))?;
+    match &fresh.listed {
+        Ok(listed) if listed.contains(tab) => {}
+        Ok(_) => return Err("the tab left the workspace's tab listing".to_owned()),
+        Err(error) => return Err(format!("tab listing unreadable: {error}")),
+    }
+    match &fresh.scoped_panes {
+        Ok(panes) if !panes.iter().any(|pane| pane.tab_id == tab) => {}
+        Ok(_) => return Err("a pane appeared in the tab".to_owned()),
+        Err(error) => return Err(format!("workspace pane listing unreadable: {error}")),
+    }
+    let viewer_tabs: Vec<&str> = viewer_tabs.iter().map(String::as_str).collect();
+    seats_allow_orphan(tab, seats, &viewer_tabs)?;
+    report_allows_orphan(Some(&fresh.report), own)
+}
+
+/// Fresh reads for one bare-shell close a pass chose, taken just before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreshPane {
+    /// Whether a reloaded record names the pane (or its tab, where the
+    /// caller requires that), or why the reload failed.
+    pub claimed: Result<bool, String>,
+    /// `pane get`: the pane's workspace, tab and terminal, or why it failed.
+    pub located: Result<(String, Option<String>, Option<String>), String>,
+    /// The kernel idle-shell proof, or why it failed.
+    pub idle_shell: Result<bool, String>,
+    /// Whether the composer holds text; an unreadable screen counts as text.
+    pub composer_text: bool,
+}
+
+/// The close-time re-check of a bare-shell close (#2807): no record
+/// names the pane, it is still in the own workspace in the tab and on the
+/// terminal the pass saw, the kernel still proves an idle shell, and the
+/// composer is still empty.
+///
+/// # Errors
+///
+/// The reason the close must be skipped.
+pub fn recheck_close_pane(planned: &PaneFacts, own: &str, fresh: &FreshPane) -> Result<(), String> {
+    match &fresh.claimed {
+        Ok(false) => {}
+        Ok(true) => return Err("a record now names the pane".to_owned()),
+        Err(error) => return Err(format!("registry reload failed: {error}")),
+    }
+    match &fresh.located {
+        Ok((workspace, tab, terminal)) => {
+            if workspace != own {
+                return Err(format!("the pane moved to workspace {workspace}"));
+            }
+            if tab.as_deref() != Some(planned.tab_id.as_str()) {
+                return Err("the pane moved to another tab".to_owned());
+            }
+            if planned.terminal_id.is_some() && terminal != &planned.terminal_id {
+                return Err("the pane holds another terminal".to_owned());
+            }
+        }
+        Err(error) => return Err(format!("pane unreadable: {error}")),
+    }
+    match &fresh.idle_shell {
+        Ok(true) => {}
+        Ok(false) => return Err("a process started in the pane".to_owned()),
+        Err(error) => return Err(format!("idle-shell proof failed: {error}")),
+    }
+    if fresh.composer_text {
+        return Err("the composer holds text".to_owned());
+    }
+    Ok(())
+}
+
+/// A duplicate of one of our agents outside the own workspace: reported,
+/// never acted on (#2807).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutsideDuplicate {
+    /// The agent the pane duplicates.
+    pub agent: String,
+    /// The pane's workspace.
+    pub workspace_id: String,
+    /// The pane's tab.
+    pub tab_id: String,
+    /// The pane.
+    pub pane_id: String,
+}
+
+/// Every duplicate ([`duplicate_of`]: an agent's name as the tab label
+/// and a related cwd) outside `own`, except panes a record names as its
+/// own. Empty when there is no own workspace.
+#[must_use]
+pub fn outside_duplicates(
+    panes: &[PaneFacts],
+    agents: &[AgentFacts],
+    own: Option<&str>,
+) -> Vec<OutsideDuplicate> {
+    let Some(own) = own else {
+        return Vec::new();
+    };
+    panes
+        .iter()
+        .filter(|pane| pane.workspace_id != own && !claimed_by_id(pane, agents))
+        .filter_map(|pane| {
+            duplicate_of(pane, agents).map(|agent| OutsideDuplicate {
+                agent: agent.name.clone(),
+                workspace_id: pane.workspace_id.clone(),
+                tab_id: pane.tab_id.clone(),
+                pane_id: pane.pane_id.clone(),
+            })
+        })
+        .collect()
+}
 
 /// One row of an `agentctl tabs` listing.
 #[derive(Clone, Debug, PartialEq)]
@@ -422,31 +719,16 @@ pub fn duplicate_of<'a>(pane: &PaneFacts, agents: &'a [AgentFacts]) -> Option<&'
         .find(|agent| agent.name == label && cwd_related(&pane.cwd, &agent.cwd))
 }
 
-/// Workspaces this registry manages: holding a verified claimed pane
-/// ([`claim_of`]), a verified viewer tab ([`viewer_claim_of`]), or a
-/// corroborated duplicate pane (name + cwd, never label alone).
-#[must_use]
-pub fn managed_workspaces(panes: &[PaneFacts], agents: &[AgentFacts]) -> BTreeSet<String> {
-    panes
-        .iter()
-        .filter(|pane| {
-            claim_of(pane, agents).is_some()
-                || viewer_claim_of(pane, agents).is_some()
-                || duplicate_of(pane, agents).is_some()
-        })
-        .map(|pane| pane.workspace_id.clone())
-        .collect()
-}
-
-/// Plan one pass. `order_tabs` lists every tab of every workspace (from the
-/// workspace tab order, snapshotted before the pane census by the caller);
+/// Plan one pass (#2807). `order_tabs` lists the own workspace's tabs (in
+/// shown order, snapshotted before the pane census by the caller);
 /// `bare_since`/`now`/`grace_seconds` drive the idle grace with injected
 /// time (no wall clock). `tab_since` is the first-seen clock for orphan
 /// tabs (#1918): an orphan closes only when first seen strictly before
-/// `now` and at least `grace_seconds` ago, so a tab first seen this pass —
-/// including one created between the census and the order read on the old
-/// code path — is never closed. `viewer_workspace` is where a missing
-/// headless viewer is created.
+/// `now` and at least `grace_seconds` ago, and only on [`orphan_proof`].
+/// Every action stays inside `evidence.own_workspace`; with none, the
+/// plan only lists. While any incompleteness reason stands, nothing
+/// closes. A stale tail viewer is never closed here: the viewer
+/// replacement ([`TabAction::CreateViewer`]) proves and closes it.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
@@ -457,14 +739,27 @@ pub fn plan(
     tab_since: &BTreeMap<String, f64>,
     now: f64,
     grace_seconds: f64,
-    viewer_workspace: Option<&str>,
+    evidence: &Evidence,
 ) -> (Vec<TabRow>, Vec<TabAction>) {
-    let managed = managed_workspaces(panes, agents);
+    let own = evidence.own_workspace.as_deref();
+    let complete = evidence.incomplete.is_empty();
     let by_viewer: BTreeMap<&str, &AgentFacts> = agents
         .iter()
         .filter_map(|a| Some((a.viewer_tab_id.as_deref()?, a)))
         .collect();
     let live_tabs: BTreeSet<&str> = panes.iter().map(|p| p.tab_id.as_str()).collect();
+    // A tab any record names as its seat or viewer tab (#2807): no bare
+    // shell in it is closed, verified claim or not, so a headless agent's
+    // blank viewer is left to the viewer path and its proofs.
+    let tab_named = |tab: &str| {
+        agents
+            .iter()
+            .any(|agent| agent.viewer_tab_id.as_deref() == Some(tab))
+            || evidence
+                .seats
+                .iter()
+                .any(|seat| seat.tab_id.as_deref() == Some(tab))
+    };
 
     let mut rows = Vec::new();
     let mut actions = Vec::new();
@@ -473,13 +768,17 @@ pub fn plan(
         // unverified pane or viewer claim confers no owner here.
         let owner = claim_of(pane, agents).or_else(|| viewer_claim_of(pane, agents));
         let idle = bare_since.get(&pane.pane_id).map(|since| now - since);
+        let inside = own == Some(pane.workspace_id.as_str());
         let mut verdict = "keep".to_owned();
-        if !managed.contains(&pane.workspace_id) {
-            verdict = "keep (unmanaged workspace)".to_owned();
+        if own.is_none() {
+            verdict = "keep (no own workspace: listing only)".to_owned();
+        } else if !inside {
+            verdict = "keep (outside the registry's workspace)".to_owned();
         } else if owner.is_none() && claimed_by_id(pane, agents) {
-            // #1971 re-review (1): an unverified claim blocks every
-            // close, even inside a managed workspace.
+            // #1971 re-review (1): an unverified claim blocks every close.
             verdict = "keep (unverified claim)".to_owned();
+        } else if owner.is_none() && tab_named(&pane.tab_id) {
+            verdict = "keep (a record names this tab)".to_owned();
         } else if owner.is_none() {
             // Unclaimed: a duplicate only with name+cwd corroboration.
             let duplicate = duplicate_of(pane, agents).is_some();
@@ -487,7 +786,11 @@ pub fn plan(
                 verdict = "keep (foreground process)".to_owned();
             } else if pane.composer_text {
                 verdict = "keep (composer text)".to_owned();
-            } else if idle.is_some_and(|idle| idle >= grace_seconds) {
+            } else if !idle.is_some_and(|idle| idle >= grace_seconds) {
+                verdict = "keep (idle grace)".to_owned();
+            } else if !complete {
+                verdict = "keep (census incomplete)".to_owned();
+            } else {
                 verdict = if duplicate {
                     "close (duplicate idle shell)".to_owned()
                 } else {
@@ -498,21 +801,17 @@ pub fn plan(
                     tab_id: pane.tab_id.clone(),
                     why: verdict.clone(),
                 });
-            } else {
-                verdict = "keep (idle grace)".to_owned();
             }
         }
-        // Label sync: a claimed or viewer tab carries its agent's name.
-        // A viewer tab is renamed only when its pane plausibly runs
-        // that agent's view (#1973 rename side, #1971 re-review (3)):
-        // an idle shell, or an `agentctl` tail/console foreground. A
-        // pane running anything else may be a reused tab id, and
-        // renaming it would make it look ours.
-        if let Some(agent) = owner {
+        // Label sync, inside the own workspace only: a claimed or viewer
+        // tab carries its agent's name. A viewer tab is renamed only when
+        // its pane runs that agent's view (#1973 rename side, #2807): a
+        // pane running anything else, a bare shell included, may be a
+        // reused tab id, and renaming it would make it look ours.
+        if let Some(agent) = owner.filter(|_| inside) {
             let via_viewer = agent.viewer_tab_id.as_deref() == Some(pane.tab_id.as_str())
                 && agent.pane_id.as_deref() != Some(pane.pane_id.as_str());
             if pane.label.as_deref() != Some(agent.name.as_str())
-                && managed.contains(&pane.workspace_id)
                 && (!via_viewer || viewer_pane_is_view(pane, &agent.name))
             {
                 actions.push(TabAction::RenameTab {
@@ -532,51 +831,47 @@ pub fn plan(
             verdict,
         });
     }
-    // Orphan tabs: in a managed workspace's order, holding no live pane.
-    let managed_tabs: BTreeSet<&str> = order_tabs
-        .iter()
-        .filter(|(workspace, _)| managed.contains(workspace))
-        .map(|(_, tab)| tab.as_str())
-        .collect();
-    for tab in managed_tabs {
-        if !live_tabs.contains(tab) {
+    // Orphan candidates: the own workspace's tabs holding no live pane.
+    if let Some(own) = own {
+        let candidates: BTreeSet<&str> = order_tabs
+            .iter()
+            .filter(|(workspace, _)| workspace == own)
+            .map(|(_, tab)| tab.as_str())
+            .collect();
+        for tab in candidates
+            .into_iter()
+            .filter(|tab| !live_tabs.contains(tab))
+        {
             // #1918: only an orphan first seen strictly before this pass
             // and at least `grace_seconds` ago may close. A tab first seen
             // this pass (no entry, or an entry stamped `now`) is kept.
             let aged = tab_since
                 .get(tab)
                 .is_some_and(|since| *since < now && now - since >= grace_seconds);
-            let workspace_id = order_tabs
-                .iter()
-                .find(|(_, t)| t == tab)
-                .map_or_else(String::new, |(w, _)| w.clone());
-            if aged {
-                rows.push(TabRow {
-                    workspace_id,
-                    tab_id: tab.to_owned(),
-                    pane_id: None,
-                    label: String::new(),
-                    owner: by_viewer.get(tab).map(|agent| agent.name.clone()),
-                    foreground: String::new(),
-                    idle_seconds: tab_since.get(tab).map(|since| now - since),
-                    verdict: format!("close ({ORPHAN_TAB_WHY})"),
-                });
-                actions.push(TabAction::CloseTab {
-                    tab_id: tab.to_owned(),
-                    why: ORPHAN_TAB_WHY.to_owned(),
-                });
+            let verdict = if !aged {
+                "keep (orphan grace)".to_owned()
             } else {
-                rows.push(TabRow {
-                    workspace_id,
-                    tab_id: tab.to_owned(),
-                    pane_id: None,
-                    label: String::new(),
-                    owner: by_viewer.get(tab).map(|agent| agent.name.clone()),
-                    foreground: String::new(),
-                    idle_seconds: tab_since.get(tab).map(|since| now - since),
-                    verdict: "keep (orphan grace)".to_owned(),
-                });
-            }
+                match orphan_proof(tab, panes, agents, evidence) {
+                    Ok(()) => {
+                        actions.push(TabAction::CloseTab {
+                            tab_id: tab.to_owned(),
+                            why: ORPHAN_TAB_WHY.to_owned(),
+                        });
+                        format!("close ({ORPHAN_TAB_WHY})")
+                    }
+                    Err(reason) => format!("keep ({reason})"),
+                }
+            };
+            rows.push(TabRow {
+                workspace_id: own.to_owned(),
+                tab_id: tab.to_owned(),
+                pane_id: None,
+                label: String::new(),
+                owner: by_viewer.get(tab).map(|agent| agent.name.clone()),
+                foreground: String::new(),
+                idle_seconds: tab_since.get(tab).map(|since| now - since),
+                verdict,
+            });
         }
     }
     for agent in agents {
@@ -585,31 +880,21 @@ pub fn plan(
                 agent: agent.name.clone(),
             });
         }
-        // One console viewer per live headless agent (#1879): missing,
-        // closed, pane-dead, or a stale tail viewer heals as console.
+        // One console viewer per live headless agent (#1879): a missing,
+        // closed or pane-dead viewer, or a stale tail viewer, heals as a
+        // console in the own workspace. Replacing a stale viewer is the
+        // viewer path's to prove and close (#2807), never a direct close.
         let viewer_alive = agent
             .viewer_tab_id
             .as_deref()
             .is_some_and(|tab| live_tabs.contains(tab));
         let stale_tail = viewer_alive && agent.viewer_is_tail;
-        if agent.headless && (agent.lifecycle == "running" || agent.live_proven) && stale_tail {
-            if let Some(tab) = agent.viewer_tab_id.clone() {
-                actions.push(TabAction::CloseTab {
-                    tab_id: tab,
-                    why: "stale tail viewer (console is the paved view)".to_owned(),
-                });
-            }
-            if let Some(workspace) = viewer_workspace {
-                actions.push(TabAction::CreateViewer {
-                    agent: agent.name.clone(),
-                    workspace_id: workspace.to_owned(),
-                });
-            }
-        } else if agent.headless
+        if agent.headless
             && (agent.lifecycle == "running" || agent.live_proven)
-            && !viewer_alive
+            && (stale_tail || !viewer_alive)
         {
-            if let Some(workspace) = viewer_workspace {
+            // Not while the census is incomplete (#2807 S3).
+            if let Some(workspace) = own.filter(|_| complete) {
                 actions.push(TabAction::CreateViewer {
                     agent: agent.name.clone(),
                     workspace_id: workspace.to_owned(),
@@ -654,6 +939,29 @@ mod tests {
     fn since(pane: &str, at: f64) -> BTreeMap<String, f64> {
         BTreeMap::from([(pane.to_owned(), at)])
     }
+    fn report(own: &str, panes: u64, status: Option<&str>) -> crate::client::TabInfo {
+        crate::client::TabInfo {
+            workspace_id: Some(own.to_owned()),
+            pane_count: Some(panes),
+            agent_status: status.map(str::to_owned),
+        }
+    }
+    /// Complete evidence in w1 that proves `tab` an orphan: listed, a
+    /// dead seat of ours names it, and Herdr reports it empty.
+    fn orphan_evidence(tab: &str) -> Evidence {
+        let mut evidence = Evidence::complete("w1");
+        evidence.listed_tabs.insert(tab.to_owned());
+        evidence.seats.push(SeatClaim {
+            agent: "dead-lane".into(),
+            tab_id: Some(tab.to_owned()),
+            pane_id: Some("w1:p99".into()),
+            fate: Some(PaneFate::Gone),
+        });
+        evidence
+            .tab_reports
+            .insert(tab.to_owned(), Ok(report("w1", 0, None)));
+        evidence
+    }
 
     #[test]
     fn never_closes_a_foreground_process_composer_text_or_registered_pane() {
@@ -682,7 +990,7 @@ mod tests {
             &BTreeMap::new(),
             10_000.0,
             600.0,
-            None,
+            &Evidence::complete("w1"),
         );
         assert_eq!(
             actions,
@@ -698,10 +1006,11 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_idle_shell_in_an_unclaimed_workspace_is_managed_and_closed() {
-        // Live-proof shape: the real pane lives in w1; w2 holds only a
-        // duplicate-labelled bare shell. w2 joins the managed set by that
-        // label alone, and the duplicate closes past grace — within grace it keeps.
+    fn a_duplicate_idle_shell_in_another_workspace_is_reported_not_acted_on() {
+        // Live-proof shape: the real pane lives in w1 (the own workspace);
+        // w2 holds only a duplicate-labelled bare shell. #2807: nothing
+        // outside the own workspace is acted on, past grace or not; the
+        // duplicate is reported instead.
         let panes = vec![
             pane("w1:p1", "w1:t1", "w1", "agent-a", false, false),
             pane("w2:p9", "w2:t9", "w2", "agent-a", true, false),
@@ -719,20 +1028,20 @@ mod tests {
             &BTreeMap::new(),
             10_000.0,
             600.0,
-            None,
+            &Evidence::complete("w1"),
         );
-        assert_eq!(actions.len(), 1);
-        let (_, actions) = plan(
-            &panes,
-            &order,
-            &agents,
-            &since("w2:p9", 9_900.0),
-            &BTreeMap::new(),
-            10_000.0,
-            600.0,
-            None,
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(
+            outside_duplicates(&panes, &agents, Some("w1")),
+            vec![OutsideDuplicate {
+                agent: "agent-a".into(),
+                workspace_id: "w2".into(),
+                tab_id: "w2:t9".into(),
+                pane_id: "w2:p9".into(),
+            }]
         );
-        assert!(actions.is_empty(), "within grace: {actions:?}");
+        // No own workspace: nothing to report against, nothing acted on.
+        assert!(outside_duplicates(&panes, &agents, None).is_empty());
     }
 
     #[test]
@@ -758,13 +1067,14 @@ mod tests {
             &BTreeMap::new(),
             10_000.0,
             600.0,
-            None,
+            &Evidence::complete("w1"),
         );
         assert!(actions.is_empty(), "{actions:?}");
         assert!(rows
             .iter()
             .find(|r| r.tab_id == "w9:t1")
-            .is_some_and(|r| r.verdict.contains("unmanaged")));
+            .is_some_and(|r| r.verdict == "keep (outside the registry's workspace)"));
+        assert!(outside_duplicates(&panes, &agents, Some("w1")).is_empty());
     }
 
     #[test]
@@ -785,11 +1095,11 @@ mod tests {
             &BTreeMap::new(),
             10_000.0,
             600.0,
-            None,
+            &Evidence::complete("w9"),
         );
         assert!(actions.is_empty(), "{actions:?}");
         assert_eq!(rows[0].owner, None);
-        assert!(rows[0].verdict.contains("unmanaged"), "{}", rows[0].verdict);
+        assert_eq!(rows[0].verdict, "keep (outside the registry's workspace)");
         stale.terminal_id = Some("term-1".into());
         let mut verified_pane = panes[0].clone();
         verified_pane.terminal_id = Some("term-1".into());
@@ -820,7 +1130,7 @@ mod tests {
             &BTreeMap::new(),
             10_000.0,
             600.0,
-            None,
+            &Evidence::complete("w1"),
         );
         assert!(actions.is_empty(), "{actions:?}");
         let row = rows.iter().find(|r| r.tab_id == "w1:t2").unwrap();
@@ -856,7 +1166,7 @@ mod tests {
             &BTreeMap::new(),
             10_000.0,
             600.0,
-            None,
+            &Evidence::complete("w1"),
         );
         assert!(
             !actions
@@ -880,7 +1190,7 @@ mod tests {
                 &BTreeMap::new(),
                 10_000.0,
                 600.0,
-                None,
+                &Evidence::complete("w1"),
             );
             assert!(
                 !actions
@@ -902,7 +1212,7 @@ mod tests {
             &BTreeMap::new(),
             10_000.0,
             600.0,
-            None,
+            &Evidence::complete("w1"),
         );
         assert!(
             actions.iter().any(|a| matches!(
@@ -933,12 +1243,31 @@ mod tests {
             &tab_since,
             10_000.0,
             600.0,
-            Some("w1"),
+            &orphan_evidence("w1:t9"),
         );
         assert!(actions.contains(&TabAction::CloseTab {
             tab_id: "w1:t9".into(),
             why: "orphan tab, no live pane".into()
         }));
+        // #2807: the same tab with no positive proof is kept, saying why.
+        let (rows, actions) = plan(
+            &panes,
+            &order,
+            &agents,
+            &BTreeMap::new(),
+            &tab_since,
+            10_000.0,
+            600.0,
+            &Evidence::complete("w1"),
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, TabAction::CloseTab { .. })),
+            "{actions:?}"
+        );
+        let row = rows.iter().find(|r| r.tab_id == "w1:t9").unwrap();
+        assert_eq!(row.verdict, "keep (not in the workspace's tab listing)");
         assert!(actions.contains(&TabAction::CreateViewer {
             agent: "coord".into(),
             workspace_id: "w1".into()
@@ -970,7 +1299,7 @@ mod tests {
                 &tab_since,
                 10_000.0,
                 600.0,
-                None,
+                &Evidence::complete("w1"),
             );
             assert!(
                 !actions
@@ -1005,7 +1334,7 @@ mod tests {
                 &tab_since,
                 now,
                 600.0,
-                None,
+                &Evidence::complete("w1"),
             );
             assert!(actions.is_empty(), "now={now}: {actions:?}");
         }
@@ -1017,7 +1346,7 @@ mod tests {
             &tab_since,
             1_600.0,
             600.0,
-            None,
+            &orphan_evidence("w1:t9"),
         );
         assert!(actions.contains(&TabAction::CloseTab {
             tab_id: "w1:t9".into(),
@@ -1028,8 +1357,9 @@ mod tests {
     #[test]
     fn a_stale_tail_viewer_is_recreated_as_a_console_viewer() {
         // #1879 D: a live headless agent whose viewer runs tail (not
-        // console) is stale: close it and create the console viewer. A
-        // console viewer is left alone.
+        // console) is stale: the console viewer is created, and the viewer
+        // path proves and closes the stale tab itself; the planner never
+        // closes it directly (#2807 M1). A console viewer is left alone.
         let viewer_pane = pane("w1:p5", "w1:t5", "w1", "coord", false, false);
         let panes = vec![viewer_pane];
         let mut stale = agent("coord", None);
@@ -1045,12 +1375,14 @@ mod tests {
             &BTreeMap::new(),
             0.0,
             600.0,
-            Some("w1"),
+            &Evidence::complete("w1"),
         );
-        assert!(actions.contains(&TabAction::CloseTab {
-            tab_id: "w1:t5".into(),
-            why: "stale tail viewer (console is the paved view)".into()
-        }));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, TabAction::CloseTab { .. })),
+            "{actions:?}"
+        );
         assert!(actions.contains(&TabAction::CreateViewer {
             agent: "coord".into(),
             workspace_id: "w1".into()
@@ -1068,7 +1400,7 @@ mod tests {
             &BTreeMap::new(),
             0.0,
             600.0,
-            Some("w1"),
+            &Evidence::complete("w1"),
         );
         assert!(actions.is_empty(), "{actions:?}");
     }
@@ -1090,7 +1422,7 @@ mod tests {
             &BTreeMap::new(),
             0.0,
             600.0,
-            None,
+            &Evidence::complete("w1"),
         );
         assert!(actions.contains(&TabAction::Promote {
             agent: "agent-a".into()
@@ -1140,7 +1472,7 @@ mod tests {
             &BTreeMap::from([("w1:t9".to_owned(), 0.0)]),
             600.0,
             600.0,
-            Some("w1"),
+            &orphan_evidence("w1:t9"),
         );
         // Apply's planner output is unchanged: the closes are really there.
         assert!(actions
@@ -1170,13 +1502,16 @@ mod tests {
                     || matches!(a, TabAction::CloseTab { tab_id, .. } if tab_id == "w1:t9")),
             "assumed closes must stay out of would_do: {would_do:?}"
         );
+        // #2807 M1: a stale tail viewer heals through the viewer path,
+        // which proves and closes it itself; the plan never closes it.
         assert!(
             would_do.iter().any(|a| matches!(
                 a,
-                TabAction::CloseTab { tab_id, why }
-                    if tab_id == "w1:t5" && why.starts_with("stale tail viewer")
-            )),
-            "stale-tail close is not grace-assumed: {would_do:?}"
+                TabAction::CreateViewer { agent, .. } if agent == "coord"
+            )) && !would_do
+                .iter()
+                .any(|a| matches!(a, TabAction::CloseTab { tab_id, .. } if tab_id == "w1:t5")),
+            "stale-tail viewer heals as a console, never a direct close: {would_do:?}"
         );
         for tab in ["w1:t4", "w1:t9"] {
             let row = shaped.iter().find(|r| r.row.tab_id == tab).unwrap();
@@ -1206,7 +1541,7 @@ mod tests {
             &known_tabs,
             now,
             600.0,
-            Some("w1"),
+            &orphan_evidence("w1:t9"),
         );
         assert!(
             !apply_actions
@@ -1242,7 +1577,7 @@ mod tests {
             &BTreeMap::new(),
             600.0,
             600.0,
-            None,
+            &orphan_evidence("w1:t9"),
         );
         assert!(actions
             .iter()
@@ -1396,6 +1731,328 @@ mod tests {
         assert_eq!(
             shaped[0].row.verdict,
             "preview: would close after grace (orphan tab, no live pane)"
+        );
+    }
+
+    #[test]
+    fn a_viewer_claim_never_verifies_on_a_cwd_match_alone() {
+        // #2807: a record naming w2:t3 as its viewer, whose pane
+        // there merely sits in a related directory, verifies nothing.
+        let foreign = pane("w2:p3", "w2:t3", "w2", "coord", true, false);
+        let mut headless = agent("coord", None);
+        headless.headless = true;
+        headless.viewer_tab_id = Some("w2:t3".into());
+        assert!(!viewer_claim_verified(&foreign, &headless));
+        headless.workspace_id = Some("w2".into());
+        assert!(viewer_claim_verified(&foreign, &headless));
+    }
+
+    #[test]
+    fn a_bare_shell_in_a_viewer_tab_is_not_renamed() {
+        // #2807 S8: an idle shell in a recorded viewer tab (a recycled id)
+        // is no proof of this agent's view; renaming it would make the
+        // viewer replacement take it for ours.
+        let viewer = pane("w1:p9", "w1:t9", "w1", "drifted", true, false);
+        let mut headless = agent("coord", None);
+        headless.headless = true;
+        headless.viewer_tab_id = Some("w1:t9".into());
+        let panes = vec![
+            pane("w1:p1", "w1:t1", "w1", "agent-a", false, false),
+            viewer,
+        ];
+        let order: Vec<(String, String)> = panes
+            .iter()
+            .map(|p| (p.workspace_id.clone(), p.tab_id.clone()))
+            .collect();
+        let (_, actions) = plan(
+            &panes,
+            &order,
+            &[agent("agent-a", Some("w1:p1")), headless],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            10_000.0,
+            600.0,
+            &Evidence::complete("w1"),
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, TabAction::RenameTab { tab_id, .. } if tab_id == "w1:t9")),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn nothing_closes_while_the_census_is_incomplete_or_without_an_own_workspace() {
+        let panes = vec![
+            pane("w1:p1", "w1:t1", "w1", "agent-a", false, false),
+            pane("w1:p4", "w1:t4", "w1", "scratch", true, false),
+        ];
+        let agents = vec![agent("agent-a", Some("w1:p1"))];
+        let mut order: Vec<(String, String)> = panes
+            .iter()
+            .map(|p| (p.workspace_id.clone(), p.tab_id.clone()))
+            .collect();
+        order.push(("w1".into(), "w1:t9".into()));
+        let tab_since = BTreeMap::from([("w1:t9".to_owned(), 0.0)]);
+        let mut incomplete = orphan_evidence("w1:t9");
+        incomplete
+            .incomplete
+            .push("pane census budget reached".into());
+        let (rows, actions) = plan(
+            &panes,
+            &order,
+            &agents,
+            &since("w1:p4", 0.0),
+            &tab_since,
+            10_000.0,
+            600.0,
+            &incomplete,
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(rows
+            .iter()
+            .any(|r| r.tab_id == "w1:t4" && r.verdict == "keep (census incomplete)"));
+        assert!(rows
+            .iter()
+            .any(|r| r.tab_id == "w1:t9" && r.verdict == "keep (census incomplete)"));
+        let mut listing_only = orphan_evidence("w1:t9");
+        listing_only.own_workspace = None;
+        listing_only.own_reason = Some("no workspace policy".into());
+        let (rows, actions) = plan(
+            &panes,
+            &order,
+            &agents,
+            &since("w1:p4", 0.0),
+            &tab_since,
+            10_000.0,
+            600.0,
+            &listing_only,
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(rows
+            .iter()
+            .all(|r| r.verdict == "keep (no own workspace: listing only)"));
+    }
+
+    #[test]
+    fn an_orphan_needs_every_positive_proof() {
+        // #2807 C.1-C.7: each missing proof keeps the tab, naming why.
+        let check = |evidence: &Evidence| orphan_proof("w1:t9", &[], &[], evidence);
+        assert_eq!(check(&orphan_evidence("w1:t9")), Ok(()));
+        let live = |fate: PaneFate| {
+            let mut e = orphan_evidence("w1:t9");
+            e.seats[0].fate = Some(fate);
+            e
+        };
+        assert!(check(&live(PaneFate::Live {
+            tab_id: Some("w1:t9".into())
+        }))
+        .is_err());
+        assert!(check(&live(PaneFate::Unknown)).is_err());
+        assert!(check(&live(PaneFate::Live { tab_id: None })).is_err());
+        // A legacy record (no tab field) whose live pane Herdr places in it.
+        let mut legacy = orphan_evidence("w1:t9");
+        legacy.seats.push(SeatClaim {
+            agent: "legacy".into(),
+            tab_id: None,
+            pane_id: Some("w1:p6".into()),
+            fate: Some(PaneFate::Live {
+                tab_id: Some("w1:t9".into()),
+            }),
+        });
+        assert!(check(&legacy).is_err());
+        let mut unnamed = orphan_evidence("w1:t9");
+        unnamed.seats.clear();
+        assert_eq!(
+            check(&unnamed),
+            Err("no record of ours names this tab".to_owned())
+        );
+        for bad in [
+            Ok(report("w1", 1, None)),
+            Ok(report("w1", 0, Some("working"))),
+            Ok(report("w2", 0, None)),
+            Ok(crate::client::TabInfo::default()),
+            Err("tab get failed".to_owned()),
+        ] {
+            let mut e = orphan_evidence("w1:t9");
+            e.tab_reports.insert("w1:t9".into(), bad.clone());
+            assert!(check(&e).is_err(), "{bad:?}");
+        }
+        let viewer = {
+            let mut headless = agent("coord", None);
+            headless.viewer_tab_id = Some("w1:t9".into());
+            headless
+        };
+        assert!(orphan_proof("w1:t9", &[], &[viewer], &orphan_evidence("w1:t9")).is_err());
+    }
+
+    #[test]
+    fn close_time_rechecks_refuse_any_changed_evidence() {
+        // #2807 §5.E: a target whose evidence changed between plan and act
+        // is skipped; fresh reads that still hold let it close.
+        let planned = pane("w1:p4", "w1:t4", "w1", "scratch", true, false);
+        let good = FreshPane {
+            claimed: Ok(false),
+            located: Ok(("w1".into(), Some("w1:t4".into()), None)),
+            idle_shell: Ok(true),
+            composer_text: false,
+        };
+        assert_eq!(recheck_close_pane(&planned, "w1", &good), Ok(()));
+        for bad in [
+            FreshPane {
+                claimed: Ok(true),
+                ..good.clone()
+            },
+            FreshPane {
+                claimed: Err("x".into()),
+                ..good.clone()
+            },
+            FreshPane {
+                located: Ok(("w2".into(), Some("w2:t4".into()), None)),
+                ..good.clone()
+            },
+            FreshPane {
+                located: Ok(("w1".into(), Some("w1:t5".into()), None)),
+                ..good.clone()
+            },
+            FreshPane {
+                located: Err("gone".into()),
+                ..good.clone()
+            },
+            FreshPane {
+                idle_shell: Ok(false),
+                ..good.clone()
+            },
+            FreshPane {
+                composer_text: true,
+                ..good.clone()
+            },
+        ] {
+            assert!(recheck_close_pane(&planned, "w1", &bad).is_err(), "{bad:?}");
+        }
+        let dead = SeatClaim {
+            agent: "dead-lane".into(),
+            tab_id: Some("w1:t9".into()),
+            pane_id: Some("w1:p99".into()),
+            fate: Some(PaneFate::Gone),
+        };
+        let tab_ok = FreshTab {
+            seats: Ok((vec![dead.clone()], Vec::new())),
+            scoped_panes: Ok(Vec::new()),
+            listed: Ok(BTreeSet::from(["w1:t9".to_owned()])),
+            report: Ok(report("w1", 0, None)),
+        };
+        assert_eq!(recheck_close_tab("w1:t9", "w1", &tab_ok), Ok(()));
+        let back = SeatClaim {
+            fate: Some(PaneFate::Live {
+                tab_id: Some("w1:t9".into()),
+            }),
+            ..dead.clone()
+        };
+        for bad in [
+            FreshTab {
+                seats: Ok((vec![back], Vec::new())),
+                ..tab_ok.clone()
+            },
+            FreshTab {
+                seats: Err("reload".into()),
+                ..tab_ok.clone()
+            },
+            FreshTab {
+                scoped_panes: Ok(vec![crate::client::Pane {
+                    pane_id: "w1:p7".into(),
+                    tab_id: "w1:t9".into(),
+                    workspace_id: "w1".into(),
+                }]),
+                ..tab_ok.clone()
+            },
+            FreshTab {
+                listed: Ok(BTreeSet::new()),
+                ..tab_ok.clone()
+            },
+            FreshTab {
+                report: Ok(report("w1", 1, None)),
+                ..tab_ok.clone()
+            },
+            FreshTab {
+                report: Ok(report("w1", 0, Some("idle"))),
+                ..tab_ok.clone()
+            },
+        ] {
+            assert!(recheck_close_tab("w1:t9", "w1", &bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_shell_in_a_recorded_tab_is_kept_and_no_viewer_is_created_while_incomplete() {
+        // #2807 S1: an idle shell in a tab a record names as its viewer or
+        // seat tab is never closed by the bare-shell path. S3: while the
+        // census is incomplete, no viewer is created either.
+        let panes = vec![
+            pane("w1:p1", "w1:t1", "w1", "agent-a", false, false),
+            pane("w1:p5", "w1:t5", "w1", "drifted", true, false),
+            pane("w1:p6", "w1:t6", "w1", "scratch", true, false),
+        ];
+        let mut headless = agent("coord", None);
+        headless.headless = true;
+        headless.workspace_id = None;
+        headless.viewer_tab_id = Some("w1:t5".into());
+        let agents = vec![agent("agent-a", Some("w1:p1")), headless];
+        let order: Vec<(String, String)> = panes
+            .iter()
+            .map(|p| (p.workspace_id.clone(), p.tab_id.clone()))
+            .collect();
+        let mut bare = since("w1:p5", 0.0);
+        bare.insert("w1:p6".into(), 0.0);
+        let mut evidence = Evidence::complete("w1");
+        evidence.seats.push(SeatClaim {
+            agent: "lane".into(),
+            tab_id: Some("w1:t6".into()),
+            pane_id: Some("w1:p60".into()),
+            fate: Some(PaneFate::Gone),
+        });
+        let (rows, actions) = plan(
+            &panes,
+            &order,
+            &agents,
+            &bare,
+            &BTreeMap::new(),
+            10_000.0,
+            600.0,
+            &evidence,
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, TabAction::ClosePane { .. })),
+            "{actions:?}"
+        );
+        assert!(rows
+            .iter()
+            .filter(|r| r.tab_id == "w1:t5" || r.tab_id == "w1:t6")
+            .all(|r| r.verdict == "keep (a record names this tab)"));
+        // The headless viewer pane is live, so no viewer is created; with
+        // the viewer gone and the census incomplete, still none.
+        let mut incomplete = Evidence::complete("w1");
+        incomplete
+            .incomplete
+            .push("pane census budget reached".into());
+        let (_, actions) = plan(
+            &panes[..1],
+            &order,
+            &agents,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            10_000.0,
+            600.0,
+            &incomplete,
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, TabAction::CreateViewer { .. })),
+            "{actions:?}"
         );
     }
 

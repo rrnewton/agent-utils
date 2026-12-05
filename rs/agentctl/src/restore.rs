@@ -3859,6 +3859,7 @@ fn headless_viewer_rows<A: ManagedApi + ?Sized>(
     host: &dyn Host,
     names: &[String],
     dry_run: bool,
+    allow_close: bool,
 ) -> Vec<Value> {
     let mut rows = Vec::new();
     for name in names {
@@ -3869,7 +3870,8 @@ fn headless_viewer_rows<A: ManagedApi + ?Sized>(
         {
             continue;
         }
-        let Some(mut row) = manager.restore_headless_viewer(name, dry_run) else {
+        let Some(mut row) = manager.restore_headless_viewer_with_close(name, dry_run, allow_close)
+        else {
             continue;
         };
         if let Some(refresh) = stale_wrapper_refresh(host, registry, name) {
@@ -4418,94 +4420,253 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 row["disposition"] = json!(disposition);
             }
         }
+        let tidy_skip = |reason: &str| json!({"action": "skipped", "reason": reason});
         let mut tidy = Vec::new();
-        if let Ok(panes) = client.panes() {
-            let claimed: std::collections::BTreeSet<String> = names
-                .iter()
-                .filter_map(|name| manager.census_record(name).ok())
-                .filter_map(|status| status["pane_id"].as_str().map(str::to_owned))
-                .collect();
-            // A tab a record names as its headless viewer is claimed as
-            // that viewer (#2214): the tidy never parks or closes it as
-            // an orphan shell — the viewer check below owns its fate.
-            let viewer_tabs: std::collections::BTreeSet<String> = names
-                .iter()
-                .filter_map(|name| manager.census_record(name).ok())
-                .filter_map(|status| status["viewer_tab_id"].as_str().map(str::to_owned))
-                .collect();
-            let cwd_of = |name: &str| {
+        // The tidy is tab hygiene on the auto-restored shells (#2807 M3): it
+        // follows the tab_hygiene duty, acts only in the registry's own
+        // workspace, reads every record or nothing, needs label AND cwd to
+        // call a shell a duplicate, and re-checks each close from fresh reads.
+        let own = if config.duties.tab_hygiene {
+            resolve_own_label(client, registry)
+        } else {
+            Err("tab_hygiene duty off".to_owned())
+        };
+        let records: std::result::Result<Vec<(String, Value)>, String> = names
+            .iter()
+            .map(|name| {
                 manager
                     .census_record(name)
-                    .ok()
-                    .and_then(|s| s["cwd"].as_str().map(str::to_owned))
-            };
-            let pane_of = |name: &str| {
-                manager
-                    .census_record(name)
-                    .ok()
-                    .and_then(|s| s["pane_id"].as_str().map(str::to_owned))
-            };
-            for pane in panes {
-                if claimed.contains(&pane.pane_id) || viewer_tabs.contains(&pane.tab_id) {
-                    continue;
+                    .map(|status| (name.clone(), status))
+                    .map_err(|error| format!("record {name} unreadable: {error}"))
+            })
+            .collect();
+        match (own, records) {
+            (Err(reason), _) | (_, Err(reason)) => tidy.push(tidy_skip(&reason)),
+            (Ok(own), Ok(records)) => match client.panes_in_workspace(&own) {
+                Err(error) => tidy.push(tidy_skip(&format!(
+                    "workspace pane listing unreadable: {error}"
+                ))),
+                Ok(panes)
+                    if !records.iter().any(|(_, status)| {
+                        status["workspace_id"].as_str() == Some(own.as_str())
+                            && status["pane_id"]
+                                .as_str()
+                                .is_some_and(|pane| panes.iter().any(|found| found.pane_id == pane))
+                    }) =>
+                {
+                    tidy.push(tidy_skip(&format!(
+                        "workspace {own} holds no verified claim of ours"
+                    )));
                 }
-                if !client.pane_is_idle_shell(&pane.pane_id).unwrap_or(false) {
-                    continue;
+                Ok(_)
+                    if config
+                        .coordinator
+                        .as_deref()
+                        .and_then(|name| records.iter().find(|(record, _)| record == name))
+                        .and_then(|(_, status)| status["workspace_id"].as_str())
+                        .is_some_and(|workspace| workspace != own) =>
+                {
+                    tidy.push(tidy_skip(
+                        "policy label and the coordinator's workspace disagree",
+                    ));
                 }
-                let Ok(info) = client.pane_info(&pane.pane_id) else {
-                    continue;
-                };
-                let label = info
-                    .tab_id
-                    .as_deref()
-                    .and_then(|tab| client.tab_label(tab).ok())
-                    .unwrap_or_default();
-                if label.starts_with("parked:") {
-                    continue;
-                }
-                // Parked labelling is only for lanes that did not come
-                // back (excluded/skipped); a duplicate of a lane that DID
-                // resume in place must be closed below, not labelled.
-                let disposition_of = |name: &str| {
-                    report["agents"]
-                        .as_array()
-                        .into_iter()
+                Ok(panes) => {
+                    let claimed: std::collections::BTreeSet<String> = records
+                        .iter()
+                        .filter_map(|(_, status)| status["pane_id"].as_str().map(str::to_owned))
+                        .collect();
+                    // A tab a record names as its tab or headless viewer is
+                    // claimed (#2214, #2807 S18): the tidy never parks or
+                    // closes in it, so a duplicate sharing a resumed lane's
+                    // own tab is kept too.
+                    let claimed_tabs: std::collections::BTreeSet<String> = records
+                        .iter()
+                        .flat_map(|(_, status)| {
+                            [status["viewer_tab_id"].as_str(), status["tab_id"].as_str()]
+                        })
                         .flatten()
-                        .find(|row| row["name"].as_str() == Some(name))
-                        .and_then(|row| row["disposition"].as_str().map(str::to_owned))
-                };
-                let parked_lane = names.iter().find(|name| {
-                    label == **name
-                        && cwd_of(name).as_deref() == Some(info.cwd.as_str())
-                        && disposition_of(name).as_deref() == Some("parked")
-                });
-                if let (Some(name), Some(tab)) = (parked_lane, info.tab_id.as_deref()) {
-                    if client.rename_tab(tab, &format!("parked: {name}")).is_ok() {
-                        tidy.push(json!({
-                            "pane_id": pane.pane_id, "tab_id": tab, "cwd": info.cwd,
-                            "action": "labelled-parked", "lane": name,
-                        }));
+                        .map(str::to_owned)
+                        .collect();
+                    let cwd_of = |name: &str| {
+                        records
+                            .iter()
+                            .find(|(record, _)| record == name)
+                            .and_then(|(_, s)| s["cwd"].as_str().map(str::to_owned))
+                    };
+                    let pane_of = |name: &str| {
+                        records
+                            .iter()
+                            .find(|(record, _)| record == name)
+                            .and_then(|(_, s)| s["pane_id"].as_str().map(str::to_owned))
+                    };
+                    let related = |left: &str, right: &str| {
+                        !left.is_empty()
+                            && !right.is_empty()
+                            && (left == right
+                                || left.starts_with(&format!("{right}/"))
+                                || right.starts_with(&format!("{left}/")))
+                    };
+                    let disposition_of = |name: &str| {
+                        report["agents"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|row| row["name"].as_str() == Some(name))
+                            .and_then(|row| row["disposition"].as_str().map(str::to_owned))
+                    };
+                    // (pane, cwd, terminal at plan time, lane, close?)
+                    type TidyAction = (crate::client::Pane, String, Option<String>, String, bool);
+                    let mut actions: Vec<TidyAction> = Vec::new();
+                    for pane in panes {
+                        if claimed.contains(&pane.pane_id) || claimed_tabs.contains(&pane.tab_id) {
+                            continue;
+                        }
+                        if !client.pane_is_idle_shell(&pane.pane_id).unwrap_or(false) {
+                            continue;
+                        }
+                        let Ok(info) = client.pane_info(&pane.pane_id) else {
+                            continue;
+                        };
+                        // The label is read from the tab the listing named,
+                        // and only when `pane get` agrees (#2807 S2).
+                        if info.tab_id.as_deref() != Some(pane.tab_id.as_str()) {
+                            continue;
+                        }
+                        let label = client.tab_label(&pane.tab_id).unwrap_or_default();
+                        if label.starts_with("parked:") {
+                            continue;
+                        }
+                        // Parked labelling is only for lanes that did not
+                        // come back (excluded/skipped); a duplicate of a lane
+                        // that DID resume must be closed below, not labelled.
+                        let parked_lane = names.iter().find(|name| {
+                            label == **name
+                                && cwd_of(name).as_deref() == Some(info.cwd.as_str())
+                                && disposition_of(name).as_deref() == Some("parked")
+                        });
+                        if let Some(name) = parked_lane {
+                            actions.push((pane, info.cwd, info.terminal_id, name.clone(), false));
+                            continue;
+                        }
+                        let duplicate = names.iter().find(|name| {
+                            label == **name
+                                && cwd_of(name).is_some_and(|cwd| related(&info.cwd, &cwd))
+                                && pane_of(name).is_some_and(|pane| claimed.contains(&pane))
+                                && matches!(
+                                    disposition_of(name).as_deref(),
+                                    Some("resumed-in-place" | "resumed-fresh")
+                                )
+                        });
+                        if let Some(name) = duplicate {
+                            actions.push((pane, info.cwd, info.terminal_id, name.clone(), true));
+                        }
                     }
-                    continue;
+                    let snapshotting = client.snapshots_reads();
+                    for (pane, cwd, terminal, lane, close) in actions {
+                        tidy_before_act(&pane.pane_id);
+                        let tab = pane.tab_id.clone();
+                        // Re-check from fresh reads, the volatile ones last
+                        // (#2807 §5.E): records, `pane get`, idle shell, screen.
+                        let claimed_now = reload_seats(client, &manager, registry, None).map(
+                            |(seats, viewers)| {
+                                seats.iter().any(|seat| {
+                                    seat.pane_id.as_deref() == Some(pane.pane_id.as_str())
+                                        || seat.tab_id.as_deref() == Some(tab.as_str())
+                                }) || viewers.iter().any(|(_, viewer)| *viewer == tab)
+                            },
+                        );
+                        if !close {
+                            let refused = match claimed_now {
+                                Ok(false) => None,
+                                Ok(true) => {
+                                    Some("a record now names the pane or its tab".to_owned())
+                                }
+                                Err(error) => Some(format!("registry reload failed: {error}")),
+                            };
+                            // Re-read the pane's tab just before renaming
+                            // (#2807 S2).
+                            let refused = refused.or_else(|| {
+                                (!client
+                                    .pane_info(&pane.pane_id)
+                                    .is_ok_and(|info| info.tab_id.as_deref() == Some(tab.as_str())))
+                                .then(|| "the pane left its tab".to_owned())
+                            });
+                            if let Some(reason) = refused {
+                                tidy.push(json!({
+                                    "pane_id": pane.pane_id, "tab_id": tab,
+                                    "action": "kept", "reason": reason,
+                                }));
+                            } else if client.rename_tab(&tab, &format!("parked: {lane}")).is_ok() {
+                                tidy.push(json!({
+                                    "pane_id": pane.pane_id, "tab_id": tab, "cwd": cwd,
+                                    "action": "labelled-parked", "lane": lane,
+                                }));
+                            }
+                            continue;
+                        }
+                        if !config.close_bare_shells || snapshotting {
+                            tidy.push(json!({
+                                "pane_id": pane.pane_id, "tab_id": tab, "action": "kept",
+                                "reason": (if snapshotting {
+                                    "the client snapshots reads"
+                                } else {
+                                    "close_bare_shells is off"
+                                }),
+                            }));
+                            continue;
+                        }
+                        let planned = crate::tabs::PaneFacts {
+                            pane_id: pane.pane_id.clone(),
+                            tab_id: tab.clone(),
+                            workspace_id: own.clone(),
+                            label: None,
+                            idle_shell: true,
+                            composer_text: false,
+                            foreground: String::new(),
+                            cwd: cwd.clone(),
+                            terminal_id: terminal.clone(),
+                        };
+                        let info = client.pane_info(&pane.pane_id);
+                        let fresh = crate::tabs::FreshPane {
+                            claimed: claimed_now,
+                            located: info
+                                .as_ref()
+                                .map(|info| {
+                                    (
+                                        info.workspace_id.clone(),
+                                        info.tab_id.clone(),
+                                        info.terminal_id.clone(),
+                                    )
+                                })
+                                .map_err(|error| error.to_string()),
+                            idle_shell: client
+                                .pane_is_idle_shell(&pane.pane_id)
+                                .map_err(|error| error.to_string()),
+                            composer_text: match client.read_screen_with_runtime(
+                                &pane.pane_id,
+                                &crate::agent::SystemRuntime::default(),
+                            ) {
+                                Ok(screen) => crate::tabs::composer_holds_text(&screen),
+                                Err(_) => true,
+                            },
+                        };
+                        if let Err(reason) = crate::tabs::recheck_close_pane(&planned, &own, &fresh)
+                        {
+                            tidy.push(json!({
+                                "pane_id": pane.pane_id, "tab_id": tab,
+                                "action": "kept", "reason": reason,
+                            }));
+                            continue;
+                        }
+                        if client.close_pane(&pane.pane_id).is_ok() {
+                            tidy.push(json!({
+                                "pane_id": pane.pane_id, "tab_id": tab, "cwd": cwd,
+                                "action": "closed-duplicate", "lane": lane,
+                            }));
+                        }
+                    }
                 }
-                let duplicate = names.iter().find(|name| {
-                    label == **name
-                        && pane_of(name).is_some_and(|pane| claimed.contains(&pane))
-                        && matches!(
-                            disposition_of(name).as_deref(),
-                            Some("resumed-in-place" | "resumed-fresh")
-                        )
-                });
-                if duplicate.is_some() {
-                    tidy_before_act(&pane.pane_id);
-                }
-                if duplicate.is_some() && client.close_pane(&pane.pane_id).is_ok() {
-                    tidy.push(json!({
-                        "pane_id": pane.pane_id, "tab_id": info.tab_id, "cwd": info.cwd,
-                        "action": "closed-duplicate", "lane": duplicate,
-                    }));
-                }
-            }
+            },
         }
         report["tidy"] = json!(tidy);
     }
@@ -4590,12 +4751,15 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // #2214: prove every headless agent's recorded viewer tab, and
     // recreate a dead one through the #1973 ensure path. Report-only:
     // viewers change neither completion nor the exit class.
+    // A replaced viewer tab closes only under the hygiene switches (#2807
+    // S17), so turning tab hygiene off covers this close path too.
     report["headless_viewers"] = json!(headless_viewer_rows(
         &manager,
         registry,
         host,
         &names,
         options.dry_run,
+        config.duties.tab_hygiene && config.close_bare_shells,
     ));
     report["in_progress"] = json!(false);
     report["complete"] =
@@ -5585,6 +5749,104 @@ fn apply_restore_missing_once(
     }
 }
 
+/// The `alerted` key prefix of a duplicate notice (#2807); the key goes on
+/// with the workspace, tab, pane and agent, space-separated.
+const DUPLICATE_NOTICE: &str = "duplicate-notice:";
+
+/// One notice to the coordinator the first time each duplicate of one of
+/// our agents is seen outside the registry's workspace (#2807), gated
+/// like [`alert`] by the caller. The dedupe lives in `alerted` under
+/// [`DUPLICATE_NOTICE`] keys: a key is recorded only after a send that did
+/// not fail, so a failed send or a coordinator that cannot hear retries
+/// next pass; it stays while the duplicate persists, so nothing repeats,
+/// across a watch restart too; and it is removed only when a successful
+/// global pane listing no longer shows its pane. Each notice carries its
+/// own message id. Returns how many notices were delivered.
+fn notify_new_duplicates<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &RestoreConfig,
+    host: &dyn Host,
+    findings: &[Value],
+    alerted: &mut BTreeMap<String, f64>,
+) -> usize {
+    let now = host.now();
+    if let Ok(panes) = client.panes() {
+        prune_duplicate_notices(alerted, &panes);
+    }
+    let coordinator_alive = findings
+        .iter()
+        .any(|row| row["check"] == "coordinator" && row["ok"] == true);
+    let Some(name) = config.coordinator.as_deref().filter(|_| coordinator_alive) else {
+        return 0;
+    };
+    let mut delivered = 0;
+    for (index, (key, text)) in duplicate_notices(findings, alerted).into_iter().enumerate() {
+        let message_id = format!("watch-duplicate-{}-{index}", (now * 1000.0) as u64);
+        let sent = ManagedAgents::new(client, registry).and_then(|manager| {
+            manager.send_identified(
+                name,
+                &text,
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(30),
+                    deliver_while_working: true,
+                    ..DrainOptions::default()
+                },
+                Some(&message_id),
+                None,
+            )
+        });
+        if sent.is_ok() {
+            alerted.insert(key, now);
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
+/// The `(dedupe key, notice text)` of every duplicate row in `findings`
+/// that `alerted` does not already hold (#2807).
+fn duplicate_notices(findings: &[Value], alerted: &BTreeMap<String, f64>) -> Vec<(String, String)> {
+    findings
+        .iter()
+        .filter_map(|row| row.get("duplicate"))
+        .map(|duplicate| {
+            let field = |key: &str| duplicate[key].as_str().unwrap_or_default().to_owned();
+            (
+                format!(
+                    "{DUPLICATE_NOTICE} {} {} {} {}",
+                    field("workspace_id"),
+                    field("tab_id"),
+                    field("pane_id"),
+                    field("agent")
+                ),
+                format!(
+                    "[agentctl watch] duplicate of {} outside the registry's workspace: \
+                     {} {} {} (reported, not acted on)",
+                    field("agent"),
+                    field("workspace_id"),
+                    field("tab_id"),
+                    field("pane_id")
+                ),
+            )
+        })
+        .filter(|(key, _)| !alerted.contains_key(key))
+        .collect()
+}
+
+/// Forget every duplicate-notice key whose pane a successful global pane
+/// listing `panes` no longer shows (#2807); other keys are untouched.
+fn prune_duplicate_notices(alerted: &mut BTreeMap<String, f64>, panes: &[crate::client::Pane]) {
+    alerted.retain(|key, _| {
+        let mut words = key.split(' ');
+        if words.next() != Some(DUPLICATE_NOTICE) {
+            return true;
+        }
+        let pane = words.nth(2).unwrap_or_default();
+        panes.iter().any(|candidate| candidate.pane_id == pane)
+    });
+}
+
 /// Tell the coordinator about failing findings, each at most once an hour, when it can hear.
 fn alert<A: ManagedApi + ?Sized>(
     client: &A,
@@ -5832,23 +6094,69 @@ impl HygieneSeams<'static> {
     }
 }
 
-/// Build the pane facts of one census; the second return is true when
-/// the census budget cut the expensive probes short. A pane counts as
-/// claimed only on a verified claim ([`crate::tabs::claim_verified`],
-/// workspace or terminal) or when its tab is a record's viewer tab.
+/// The probe budget one census spends (#2807): every expensive read
+/// (an idle-shell proof with its screen read, a record pane's `pane get`,
+/// a tab report) spends one unit of [`CensusLimit`].
+struct CensusBudget {
+    started: Instant,
+    limit: CensusLimit,
+    used: usize,
+}
+
+impl CensusBudget {
+    fn new(limit: CensusLimit) -> Self {
+        Self {
+            started: Instant::now(),
+            limit,
+            used: 0,
+        }
+    }
+
+    /// Spend one unit; `false` once the budget is exhausted.
+    fn spend(&mut self) -> bool {
+        let exhausted = match self.limit {
+            CensusLimit::Budget(budget) => self.started.elapsed() > budget,
+            CensusLimit::Probes(most) => self.used >= most,
+        };
+        if !exhausted {
+            self.used += 1;
+        }
+        !exhausted
+    }
+}
+
+/// Build the pane facts of one census. Only panes in `probe_workspace`
+/// pay for the idle-shell proof and the screen read, and only unclaimed
+/// ones; every other pane is kept (`idle_shell: false`, composer holding
+/// text). Returns the facts, whether the budget cut the probes short, and
+/// every pane whose `pane get` failed, with its reason (#2807). A pane
+/// counts as claimed only on a verified claim
+/// ([`crate::tabs::claim_verified`], workspace or terminal) or a verified
+/// viewer claim.
 fn census_pane_facts<A: ManagedApi + ?Sized>(
     client: &A,
     panes: &[crate::client::Pane],
     labels_by_tab: &BTreeMap<String, String>,
     agents: &[crate::tabs::AgentFacts],
-    limit: CensusLimit,
+    budget: &mut CensusBudget,
     seed: u64,
-) -> (Vec<crate::tabs::PaneFacts>, bool) {
-    let started = Instant::now();
+    probe_workspace: Option<&str>,
+) -> (Vec<crate::tabs::PaneFacts>, bool, Vec<(String, String)>) {
     let mut facts: Vec<crate::tabs::PaneFacts> = Vec::with_capacity(panes.len());
     let mut probe_order: Vec<usize> = Vec::new();
+    let mut unreadable: Vec<(String, String)> = Vec::new();
     for pane in panes {
-        let info = client.pane_info(&pane.pane_id).ok();
+        let probed_here = probe_workspace == Some(pane.workspace_id.as_str());
+        let info = match client.pane_info(&pane.pane_id) {
+            Ok(info) => Some(info),
+            Err(error) => {
+                unreadable.push((
+                    pane.pane_id.clone(),
+                    format!("pane {} unreadable: {error}", pane.pane_id),
+                ));
+                None
+            }
+        };
         let mut fact = crate::tabs::PaneFacts {
             cwd: info
                 .as_ref()
@@ -5861,7 +6169,7 @@ fn census_pane_facts<A: ManagedApi + ?Sized>(
             idle_shell: false,
             // An unreadable or unprobed screen counts as holding text
             // (fail-closed); a claimed pane's composer is never read.
-            composer_text: false,
+            composer_text: true,
             foreground: info
                 .as_ref()
                 .map(|info| info.agent.clone().unwrap_or_else(|| info.status.clone()))
@@ -5872,12 +6180,27 @@ fn census_pane_facts<A: ManagedApi + ?Sized>(
             crate::tabs::claim_verified(&fact, agent)
                 || crate::tabs::viewer_claim_verified(&fact, agent)
         });
-        fact.composer_text = !claimed;
-        if !claimed {
+        if claimed {
+            fact.composer_text = false;
+        } else if probed_here {
             probe_order.push(facts.len());
         }
         facts.push(fact);
     }
+    let truncated = probe_unclaimed(client, &mut facts, probe_order, budget, seed);
+    (facts, truncated, unreadable)
+}
+
+/// The idle-shell proof and screen read of the facts at `probe_order`,
+/// within `budget`, from a seed-rotated start; true when the budget cut
+/// them short.
+fn probe_unclaimed<A: ManagedApi + ?Sized>(
+    client: &A,
+    facts: &mut [crate::tabs::PaneFacts],
+    mut probe_order: Vec<usize>,
+    budget: &mut CensusBudget,
+    seed: u64,
+) -> bool {
     // Rotate the probe start (#1971 nit): when the budget cuts a census
     // short, the unprobed tail is a different tail each pass instead of
     // the same panes starving forever.
@@ -5885,18 +6208,10 @@ fn census_pane_facts<A: ManagedApi + ?Sized>(
         let rotation = (seed as usize) % probe_order.len();
         probe_order.rotate_left(rotation);
     }
-    let mut truncated = false;
-    let mut probes = 0_usize;
     for index in probe_order {
-        let exhausted = match limit {
-            CensusLimit::Budget(budget) => started.elapsed() > budget,
-            CensusLimit::Probes(most) => probes >= most,
-        };
-        if exhausted {
-            truncated = true;
-            break;
+        if !budget.spend() {
+            return true;
         }
-        probes += 1;
         let pane_id = facts[index].pane_id.clone();
         facts[index].idle_shell = client.pane_is_idle_shell(&pane_id).unwrap_or(false);
         facts[index].composer_text = match client
@@ -5906,7 +6221,369 @@ fn census_pane_facts<A: ManagedApi + ?Sized>(
             Err(_) => true,
         };
     }
-    (facts, truncated)
+    false
+}
+
+/// The registry's own workspace from its `workspace` policy label
+/// (#2807), resolved to exactly one Herdr workspace; the error says why
+/// there is none.
+fn resolve_own_label<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+) -> std::result::Result<String, String> {
+    let label = match crate::profiles::workspace_for_registry(registry) {
+        Ok(Some(label)) => label,
+        Ok(None) => return Err(NO_WORKSPACE_POLICY.to_owned()),
+        Err(error) => return Err(format!("workspace policy unreadable: {error}")),
+    };
+    match client.workspace_id_for_label(&label) {
+        Ok(Some(id)) => Ok(id),
+        Ok(None) => Err(format!(
+            "workspace label {label:?} matches no Herdr workspace"
+        )),
+        Err(error) => Err(format!("workspace label {label:?}: {error}")),
+    }
+}
+
+/// Why a registry with no workspace policy only lists (#2807).
+const NO_WORKSPACE_POLICY: &str = "no workspace policy in profiles.json: listing only";
+
+/// What Herdr answers for a record's pane that no listing holds (#2807):
+/// live in a tab, positively gone, or unknown.
+fn pane_fate<A: ManagedApi + ?Sized>(client: &A, pane: &str) -> crate::tabs::PaneFate {
+    match client.pane_info(pane) {
+        Ok(info) => crate::tabs::PaneFate::Live {
+            tab_id: info.tab_id,
+        },
+        Err(_) if client.pane_process_missing(pane).unwrap_or(false) => crate::tabs::PaneFate::Gone,
+        Err(_) => crate::tabs::PaneFate::Unknown,
+    }
+}
+
+/// The tab-facing fields of one record, read for a census.
+fn agent_facts_of(name: &str, status: &Value) -> crate::tabs::AgentFacts {
+    crate::tabs::AgentFacts {
+        cwd: status["cwd"].as_str().unwrap_or_default().to_owned(),
+        name: name.to_owned(),
+        pane_id: status["pane_id"].as_str().map(str::to_owned),
+        viewer_tab_id: status["viewer_tab_id"].as_str().map(str::to_owned),
+        lifecycle: status["lifecycle"].as_str().unwrap_or_default().to_owned(),
+        headless: status["mode"].as_str() == Some("headless"),
+        viewer_is_tail: status["viewer_kind"].as_str() == Some("tail"),
+        live_proven: false,
+        workspace_id: status["workspace_id"].as_str().map(str::to_owned),
+        terminal_id: status["terminal_id"].as_str().map(str::to_owned),
+    }
+}
+
+/// Every record's seat, and each (record name, viewer tab), from one reload.
+type SeatReload = (Vec<crate::tabs::SeatClaim>, Vec<(String, String)>);
+
+/// Every record's seat and (name, viewer tab), read fresh (#2807): a failed read
+/// of the names or of any record fails the whole reload. A pane in
+/// `listed` takes its tab from there; any other pane gets a fresh
+/// [`pane_fate`].
+fn reload_seats<A: ManagedApi + ?Sized>(
+    client: &A,
+    manager: &ManagedAgents<'_, A>,
+    registry: &Path,
+    listed: Option<&[crate::client::Pane]>,
+) -> std::result::Result<SeatReload, String> {
+    let names = registered_names(registry).map_err(|error| error.to_string())?;
+    let mut seats = Vec::new();
+    let mut viewers = Vec::new();
+    for name in &names {
+        let status = manager
+            .census_record(name)
+            .map_err(|error| format!("record {name}: {error}"))?;
+        if let Some(viewer) = status["viewer_tab_id"].as_str() {
+            viewers.push((name.clone(), viewer.to_owned()));
+        }
+        let pane_id = status["pane_id"].as_str().map(str::to_owned);
+        let fate = listed.and_then(|listed| {
+            pane_id.as_deref().map(|pane| {
+                match listed.iter().find(|candidate| candidate.pane_id == pane) {
+                    Some(found) => crate::tabs::PaneFate::Live {
+                        tab_id: Some(found.tab_id.clone()),
+                    },
+                    None => pane_fate(client, pane),
+                }
+            })
+        });
+        seats.push(crate::tabs::SeatClaim {
+            agent: name.clone(),
+            tab_id: status["tab_id"].as_str().map(str::to_owned),
+            pane_id,
+            fate,
+        });
+    }
+    Ok((seats, viewers))
+}
+
+/// One census for a hygiene pass or the listing (#2807).
+struct Census {
+    /// Every readable record's status, by name.
+    statuses: BTreeMap<String, Value>,
+    /// The tab-facing facts of every readable record.
+    agents: Vec<crate::tabs::AgentFacts>,
+    /// The global pane listing.
+    panes: Vec<crate::client::Pane>,
+    /// One fact per pane of the global listing.
+    pane_facts: Vec<crate::tabs::PaneFacts>,
+    /// The own workspace's tabs in shown order, read before the probes.
+    order_tabs: Vec<(String, String)>,
+    /// Everything else the planner needs.
+    evidence: crate::tabs::Evidence,
+    /// The budget cut the probes short.
+    truncated: bool,
+}
+
+/// Take one census (#2807): the records, the global pane listing, the own
+/// workspace (its policy label, a verified claim of ours in it, and no
+/// disagreement with the designated coordinator), its tab listing and
+/// order (read before any probe, #1918), its scoped pane listing (which
+/// must agree with the global one), the probes of its unclaimed panes,
+/// the fate of every record pane no listing holds, and Herdr's report on
+/// each orphan candidate. Every read that fails or disagrees becomes an
+/// incompleteness reason, which closes nothing.
+fn gather_census<A: ManagedApi + ?Sized>(
+    client: &A,
+    manager: &ManagedAgents<'_, A>,
+    registry: &Path,
+    config: &RestoreConfig,
+    socket: Option<&Path>,
+    seams: &HygieneSeams<'_>,
+) -> Result<Census> {
+    let mut incomplete: Vec<String> = Vec::new();
+    let names = registered_names(registry).unwrap_or_else(|error| {
+        incomplete.push(format!("registered names unreadable: {error}"));
+        Vec::new()
+    });
+    let mut statuses = BTreeMap::new();
+    let mut agents = Vec::new();
+    let mut seats = Vec::new();
+    for name in &names {
+        match manager.census_record(name) {
+            Ok(status) => {
+                agents.push(agent_facts_of(name, &status));
+                seats.push(crate::tabs::SeatClaim {
+                    agent: name.clone(),
+                    tab_id: status["tab_id"].as_str().map(str::to_owned),
+                    pane_id: status["pane_id"].as_str().map(str::to_owned),
+                    fate: None,
+                });
+                statuses.insert(name.clone(), status);
+            }
+            Err(error) => incomplete.push(format!("record {name} unreadable: {error}")),
+        }
+    }
+    let panes = client.panes().map_err(|error| fail(error.to_string()))?;
+    let mut own = resolve_own_label(client, registry);
+    let mut workspaces: Vec<&str> = panes.iter().map(|p| p.workspace_id.as_str()).collect();
+    workspaces.sort_unstable();
+    workspaces.dedup();
+    let mut labels_by_tab: BTreeMap<String, String> = BTreeMap::new();
+    for workspace in &workspaces {
+        if own.as_deref().ok() == Some(*workspace) {
+            continue;
+        }
+        if let Ok(found) = client.tab_labels(workspace) {
+            labels_by_tab.extend(found);
+        }
+    }
+    // The own workspace's listings, before any probe (#1918 (a)): a tab
+    // created during the census is not in them and cannot be an orphan.
+    let mut listed_tabs = std::collections::BTreeSet::new();
+    let mut order_tabs = Vec::new();
+    if let Ok(own_id) = &own {
+        match client.tab_labels(own_id) {
+            Ok(found) => {
+                listed_tabs = found.keys().cloned().collect();
+                labels_by_tab.extend(found);
+            }
+            Err(error) => incomplete.push(format!("tab listing unreadable: {error}")),
+        }
+        match socket.map(|socket| crate::tab_order::list_tabs(socket, own_id)) {
+            Some(Ok(order)) => {
+                let socket_set: std::collections::BTreeSet<String> =
+                    order.iter().cloned().collect();
+                if socket_set != listed_tabs {
+                    incomplete.push("the socket and CLI tab listings disagree".to_owned());
+                }
+                order_tabs = order.into_iter().map(|tab| (own_id.clone(), tab)).collect();
+            }
+            _ => {
+                order_tabs = listed_tabs
+                    .iter()
+                    .map(|tab| (own_id.clone(), tab.clone()))
+                    .collect();
+            }
+        }
+        match client.panes_in_workspace(own_id) {
+            Ok(scoped) => {
+                let scoped: std::collections::BTreeSet<String> =
+                    scoped.into_iter().map(|pane| pane.pane_id).collect();
+                let global: std::collections::BTreeSet<String> = panes
+                    .iter()
+                    .filter(|pane| &pane.workspace_id == own_id)
+                    .map(|pane| pane.pane_id.clone())
+                    .collect();
+                if scoped != global {
+                    incomplete.push("the workspace and global pane listings disagree".to_owned());
+                }
+            }
+            Err(error) => {
+                incomplete.push(format!("workspace pane listing unreadable: {error}"));
+            }
+        }
+    }
+    let mut budget = CensusBudget::new(seams.limit);
+    // Facts first, with no probe at all: the label's workspace is probed
+    // only once a verified claim of ours proves it is our own (#2807).
+    // Its `pane get` failures are counted here.
+    let (mut pane_facts, _, unreadable) = census_pane_facts(
+        client,
+        &panes,
+        &labels_by_tab,
+        &agents,
+        &mut CensusBudget::new(CensusLimit::Probes(0)),
+        0,
+        None,
+    );
+    let unreadable_in = |workspace: &str| {
+        unreadable
+            .iter()
+            .filter(|(pane, _)| {
+                panes
+                    .iter()
+                    .any(|found| &found.pane_id == pane && found.workspace_id == workspace)
+            })
+            .map(|(_, line)| line.clone())
+            .collect::<Vec<_>>()
+    };
+    // The label alone is no proof (#2807 S1): the own workspace must hold
+    // a verified claim of ours, and must not disagree with the designated
+    // coordinator's verified workspace.
+    if let Ok(own_id) = own.clone() {
+        let verified = |fact: &crate::tabs::PaneFacts, agent: &crate::tabs::AgentFacts| {
+            crate::tabs::claim_verified(fact, agent)
+                || crate::tabs::viewer_claim_verified(fact, agent)
+        };
+        let ours = pane_facts.iter().any(|fact| {
+            fact.workspace_id == own_id && agents.iter().any(|agent| verified(fact, agent))
+        });
+        let coordinator_elsewhere = config
+            .coordinator
+            .as_deref()
+            .and_then(|name| agents.iter().find(|agent| agent.name == name))
+            .and_then(|coordinator| {
+                pane_facts
+                    .iter()
+                    .find(|fact| crate::tabs::claim_verified(fact, coordinator))
+            })
+            .map(|fact| fact.workspace_id.clone())
+            .filter(|workspace| *workspace != own_id);
+        own = if let Some(workspace) = coordinator_elsewhere {
+            Err(format!(
+                "policy label and the coordinator's workspace disagree ({own_id} vs {workspace})"
+            ))
+        } else if !ours {
+            Err(format!(
+                "workspace {own_id} holds no verified claim of ours"
+            ))
+        } else {
+            Ok(own_id)
+        };
+    }
+    let mut truncated = false;
+    if let Ok(own_id) = &own {
+        incomplete.extend(unreadable_in(own_id));
+        let probe_order: Vec<usize> = pane_facts
+            .iter()
+            .enumerate()
+            .filter(|(_, fact)| {
+                &fact.workspace_id == own_id
+                    && !agents.iter().any(|agent| {
+                        crate::tabs::claim_verified(fact, agent)
+                            || crate::tabs::viewer_claim_verified(fact, agent)
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        truncated = probe_unclaimed(
+            client,
+            &mut pane_facts,
+            probe_order,
+            &mut budget,
+            seams.seed.unwrap_or_else(|| unix_now() as u64),
+        );
+    }
+    if truncated {
+        incomplete.push("pane census budget reached".to_owned());
+    }
+    // Every record pane no listing holds (#2807 M2): whatever the
+    // record's workspace or tab fields say, Herdr is asked; any answer
+    // but live-in-a-tab or positively gone makes the census incomplete.
+    for seat in &mut seats {
+        let Some(pane) = seat.pane_id.clone() else {
+            continue;
+        };
+        if panes.iter().any(|candidate| candidate.pane_id == pane) {
+            continue;
+        }
+        let fate = if budget.spend() {
+            pane_fate(client, &pane)
+        } else {
+            crate::tabs::PaneFate::Unknown
+        };
+        match &fate {
+            crate::tabs::PaneFate::Unknown | crate::tabs::PaneFate::Live { tab_id: None } => {
+                incomplete.push(format!(
+                    "record {}'s pane {pane}: no definite answer",
+                    seat.agent
+                ));
+            }
+            _ => {}
+        }
+        seat.fate = Some(fate);
+    }
+    let live_tabs: std::collections::BTreeSet<&str> =
+        panes.iter().map(|pane| pane.tab_id.as_str()).collect();
+    let mut tab_reports = BTreeMap::new();
+    for (_, tab) in order_tabs
+        .iter()
+        .filter(|(_, tab)| !live_tabs.contains(tab.as_str()))
+    {
+        let report = if budget.spend() {
+            client.tab_info(tab).map_err(|error| error.to_string())
+        } else {
+            Err("pane census budget reached".to_owned())
+        };
+        tab_reports.insert(tab.clone(), report);
+    }
+    let (own_workspace, own_reason) = match own {
+        Ok(id) => (Some(id), None),
+        Err(reason) => (None, Some(reason)),
+    };
+    if own_workspace.is_none() {
+        order_tabs.clear();
+    }
+    Ok(Census {
+        statuses,
+        agents,
+        panes,
+        pane_facts,
+        order_tabs,
+        evidence: crate::tabs::Evidence {
+            own_workspace,
+            own_reason,
+            incomplete,
+            seats,
+            listed_tabs,
+            tab_reports,
+        },
+        truncated,
+    })
 }
 
 /// Whether a recorded hygiene state may be trusted (#2741): it
@@ -5998,66 +6675,19 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
 ) -> Result<Value> {
     let manager = crate::subagents::ManagedAgents::new(client, registry)
         .map_err(|error| fail(error.to_string()))?;
-    let names = registered_names(registry).unwrap_or_default();
-    let panes = client.panes().map_err(|error| fail(error.to_string()))?;
-    let mut labels_by_tab: BTreeMap<String, String> = BTreeMap::new();
-    let mut workspaces: Vec<&str> = panes.iter().map(|p| p.workspace_id.as_str()).collect();
-    workspaces.sort_unstable();
-    workspaces.dedup();
-    for workspace in &workspaces {
-        if let Ok(found) = client.tab_labels(workspace) {
-            labels_by_tab.extend(found);
-        }
-    }
-    let agent_facts: Vec<crate::tabs::AgentFacts> = names
-        .iter()
-        .filter_map(|name| {
-            let status = manager.census_record(name).ok()?;
-            Some(crate::tabs::AgentFacts {
-                cwd: status["cwd"].as_str().unwrap_or_default().to_owned(),
-                name: name.clone(),
-                pane_id: status["pane_id"].as_str().map(str::to_owned),
-                viewer_tab_id: status["viewer_tab_id"].as_str().map(str::to_owned),
-                lifecycle: status["lifecycle"].as_str().unwrap_or_default().to_owned(),
-                headless: status["mode"].as_str() == Some("headless"),
-                viewer_is_tail: status["viewer_kind"].as_str() == Some("tail"),
-                live_proven: false,
-                workspace_id: status["workspace_id"].as_str().map(str::to_owned),
-                terminal_id: status["terminal_id"].as_str().map(str::to_owned),
-            })
-        })
-        .collect();
-    let (pane_facts, census_truncated) =
-        census_pane_facts(
-            client,
-            &panes,
-            &labels_by_tab,
-            &agent_facts,
-            seams.limit,
-            seams.seed.unwrap_or_else(|| unix_now() as u64),
-        );
-    let mut order_tabs: Vec<(String, String)> = workspaces
-        .iter()
-        .filter_map(|workspace| {
-            socket
-                .and_then(|socket| crate::tab_order::list_tabs(socket, workspace).ok())
-                .map(|tabs| {
-                    tabs.into_iter()
-                        .map(|tab| (workspace.to_string(), tab))
-                        .collect::<Vec<_>>()
-                })
-        })
-        .flatten()
-        .collect();
-    // The census above can take a minute or more, so a seat launched
+    let census = gather_census(client, &manager, registry, config, socket, seams)?;
+    let mut order_tabs = census.order_tabs.clone();
+    // The census can take a minute or more, so a seat launched
     // mid-listing is in no census pane yet would read as an orphan
-    // (#2741 review): re-read the panes and drop orphan candidates
-    // whose tab gained a pane, mirroring apply's close-time re-check
-    // ([`orphan_still_empty`]). A failed re-read drops every orphan
-    // candidate (fail-closed, as there).
+    // (#2741 review): re-read the panes and drop orphan candidates whose
+    // tab gained a pane. A failed re-read drops every orphan candidate
+    // (fail-closed).
     {
-        let census_live: std::collections::BTreeSet<String> =
-            pane_facts.iter().map(|fact| fact.tab_id.clone()).collect();
+        let census_live: std::collections::BTreeSet<String> = census
+            .pane_facts
+            .iter()
+            .map(|fact| fact.tab_id.clone())
+            .collect();
         let fresh_live = client.panes().ok().map(|panes_now| {
             panes_now
                 .iter()
@@ -6069,17 +6699,20 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
     // Plan as though every grace had elapsed, so the planner names the
     // closes a pass takes once each idle shell or orphan has stayed
     // past `bare_shell_grace_seconds`; shaping below turns exactly
-    // those closes into previews. Without this an empty clock made
-    // `--dry-run` unable to name any close at all.
+    // those closes into previews.
     let grace = config.bare_shell_grace_seconds as f64;
-    let assumed_since: BTreeMap<String, f64> = pane_facts
+    let assumed_since: BTreeMap<String, f64> = census
+        .pane_facts
         .iter()
-        .filter(|pane| pane.idle_shell && crate::tabs::claim_of(pane, &agent_facts).is_none())
+        .filter(|pane| pane.idle_shell && crate::tabs::claim_of(pane, &census.agents).is_none())
         .map(|pane| (pane.pane_id.clone(), 0.0))
         .collect();
     // Same assumption for orphan tabs (#1918): previewed as long-seen.
-    let live_tabs: std::collections::BTreeSet<&str> =
-        pane_facts.iter().map(|pane| pane.tab_id.as_str()).collect();
+    let live_tabs: std::collections::BTreeSet<&str> = census
+        .pane_facts
+        .iter()
+        .map(|pane| pane.tab_id.as_str())
+        .collect();
     let assumed_tab_since: BTreeMap<String, f64> = order_tabs
         .iter()
         .map(|(_, tab)| tab.as_str())
@@ -6087,14 +6720,14 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
         .map(|tab| (tab.to_owned(), 0.0))
         .collect();
     let (rows, actions) = crate::tabs::plan(
-        &pane_facts,
+        &census.pane_facts,
         &order_tabs,
-        &agent_facts,
+        &census.agents,
         &assumed_since,
         &assumed_tab_since,
         grace,
         grace,
-        workspaces.first().copied(),
+        &census.evidence,
     );
     // #2741: the closes above rest on the assumed grace, so they are
     // previews, never apply verdicts.
@@ -6102,15 +6735,24 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
     let (rows, would_do, preview) = crate::tabs::shape_preview(
         rows,
         actions,
-        &agent_facts,
+        &census.agents,
         grace,
         &known_bare,
         &known_tabs,
         host.now(),
     );
+    let outside = crate::tabs::outside_duplicates(
+        &census.pane_facts,
+        &census.agents,
+        census.evidence.own_workspace.as_deref(),
+    );
     Ok(json!({
         "grace_assumed_elapsed": true,
-        "census_truncated": census_truncated,
+        "census_truncated": census.truncated,
+        "own_workspace": census.evidence.own_workspace,
+        "own_workspace_reason": census.evidence.own_reason,
+        "census_complete": census.evidence.incomplete.is_empty(),
+        "census_incomplete": census.evidence.incomplete,
         "bare_shell_grace_seconds": config.bare_shell_grace_seconds,
         "tabs": rows.iter().map(|preview_row| json!({
             "workspace_id": preview_row.row.workspace_id, "tab_id": preview_row.row.tab_id,
@@ -6123,6 +6765,11 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
         })).collect::<Vec<_>>(),
         "would_do": would_do.iter().map(|action| format!("{action:?}")).collect::<Vec<_>>(),
         "preview_after_grace": preview.iter().map(|action| format!("{action:?}")).collect::<Vec<_>>(),
+        "outside_findings": outside.iter().map(|duplicate| json!({
+            "workspace_id": duplicate.workspace_id, "tab_id": duplicate.tab_id,
+            "pane_id": duplicate.pane_id, "duplicate_of": duplicate.agent,
+            "detail": "reported, not acted on",
+        })).collect::<Vec<_>>(),
     }))
 }
 
@@ -6274,9 +6921,14 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
     }))
 }
 
-/// One hygiene pass: canonical tab order in managed workspaces, and
-/// closing unclaimed bare shells idle past the grace period. Returns
-/// findings; every close is logged with pane, tab, cwd, and why.
+/// One hygiene pass, inside the registry's own workspace only (#2807):
+/// canonical tab order, label sync, closing unclaimed bare shells idle
+/// past the grace period, closing proven orphan tabs, and healing
+/// headless viewers. Returns findings; every close is logged with pane,
+/// tab, cwd, and why. Nothing closes while the census is incomplete or
+/// through a client that snapshots reads, and every action is re-checked
+/// from fresh reads right before it runs. Duplicates of our agents in
+/// other workspaces are reported as findings, never acted on.
 ///
 /// Canonical order (#1004 liaison-first-tab-order, see
 /// [`crate::tab_order::role_for`]): a chat bridge's target first, then an
@@ -6285,13 +6937,6 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
 /// come from the bridges registered for discovery
 /// ([`crate::chat_lookup::candidates`]); a registry with none and no
 /// liaison mark keeps the designated coordinator first.
-/// Whether a fresh herdr pane listing still shows no pane in `tab_id`
-/// (#1918 close-time re-check): a pane that appeared after the census
-/// vetoes the orphan close.
-fn orphan_still_empty(panes_now: &[crate::client::Pane], tab_id: &str) -> bool {
-    !panes_now.iter().any(|pane| pane.tab_id == tab_id)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn hygiene_pass<A: ManagedApi + ?Sized>(
     client: &A,
@@ -6305,7 +6950,7 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
     suppress_viewers: bool,
     seams: &HygieneSeams<'_>,
 ) -> Vec<Value> {
-    let findings = Vec::new();
+    let mut findings = Vec::new();
     let manager = match crate::subagents::ManagedAgents::new(client, registry) {
         Ok(manager) => manager,
         Err(error) => {
@@ -6318,18 +6963,67 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
             )];
         }
     };
-    let names = registered_names(registry).unwrap_or_default();
+    let census = match gather_census(client, &manager, registry, config, socket, seams) {
+        Ok(census) => census,
+        Err(error) => {
+            return vec![unchecked(
+                "hygiene",
+                "census",
+                error.to_string(),
+                Value::Null,
+            )];
+        }
+    };
+    let own = census.evidence.own_workspace.clone();
+    if let Some(reason) = &census.evidence.own_reason {
+        findings.push(finding(
+            "hygiene",
+            "workspace",
+            reason == NO_WORKSPACE_POLICY,
+            format!("{reason}; no hygiene actions"),
+            Value::Null,
+        ));
+    }
+    if !census.evidence.incomplete.is_empty() {
+        findings.push(finding(
+            "hygiene",
+            "census",
+            false,
+            format!(
+                "census incomplete ({}); no closes this pass",
+                census.evidence.incomplete.join("; ")
+            ),
+            Value::Null,
+        ));
+    }
+    let snapshotting = client.snapshots_reads();
+    if snapshotting {
+        findings.push(finding(
+            "hygiene",
+            "client",
+            false,
+            "refusing closes through a client that snapshots reads",
+            Value::Null,
+        ));
+    }
+    let closes_allowed = config.close_bare_shells && !snapshotting;
     let bridge_targets: std::collections::BTreeSet<String> =
         crate::chat_lookup::candidates(registry)
             .into_iter()
             .map(|candidate| candidate.agent)
             .collect();
     let roles = profile_roles(registry);
+    // Ordering claims count only verified claims (#1971 cold review): a
+    // stale record naming another team's pane must not rename or reorder
+    // that team's tabs.
     let mut claimed: BTreeMap<String, ClaimedTab> = BTreeMap::new();
     let mut viewer_tabs: BTreeMap<String, ViewerTab> = BTreeMap::new();
-    for name in &names {
-        if let Ok(status) = manager.census_record(name) {
-            if let Some(pane) = status["pane_id"].as_str() {
+    for (name, status) in &census.statuses {
+        if let Some(pane) = status["pane_id"].as_str() {
+            let verified = census.pane_facts.iter().any(|fact| {
+                fact.pane_id == pane && crate::tabs::claim_of(fact, &census.agents).is_some()
+            });
+            if verified {
                 claimed.insert(
                     pane.to_owned(),
                     (
@@ -6340,115 +7034,25 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                     ),
                 );
             }
-            // A headless record may name a viewer tab (#1225 Phase 1): that
-            // tab ranks with the agent, and no pane id is claimed or changed.
-            if let Some(viewer) = status["viewer_tab_id"].as_str() {
-                viewer_tabs.insert(
-                    viewer.to_owned(),
-                    (
-                        name.clone(),
-                        status["profile"].as_str().map(str::to_owned),
-                        status["role"].as_str().map(str::to_owned),
-                    ),
-                );
-            }
+        }
+        // A headless record may name a viewer tab (#1225 Phase 1): that
+        // tab ranks with the agent, and no pane id is claimed or changed.
+        if let Some(viewer) = status["viewer_tab_id"].as_str() {
+            viewer_tabs.insert(
+                viewer.to_owned(),
+                (
+                    name.clone(),
+                    status["profile"].as_str().map(str::to_owned),
+                    status["role"].as_str().map(str::to_owned),
+                ),
+            );
         }
     }
-    let Ok(panes) = client.panes() else {
-        return findings;
-    };
-    // #1918 (a): snapshot every workspace's tab order BEFORE the pane
-    // census below (per-pane info, idle state and screen; over 90 s with
-    // ~110 panes). The planner judges orphans against this snapshot only,
-    // so a tab created during the census is not in it and cannot be
-    // called an orphan this pass.
-    let order_snapshot: Vec<(String, String)> = {
-        let mut workspaces: Vec<&str> = panes.iter().map(|p| p.workspace_id.as_str()).collect();
-        workspaces.sort_unstable();
-        workspaces.dedup();
-        workspaces
-            .iter()
-            .filter_map(|workspace| {
-                socket
-                    .and_then(|socket| crate::tab_order::list_tabs(socket, workspace).ok())
-                    .map(|tabs| {
-                        tabs.into_iter()
-                            .map(|tab| (workspace.to_string(), tab))
-                            .collect::<Vec<_>>()
-                    })
-            })
-            .flatten()
-            .collect()
-    };
-    // #1793: a workspace is also managed when a pane's tab label names a
-    // registered agent (a duplicate tab in a second workspace), so its bare
-    // shells and order are cultivated instead of invisible.
-    let labels_by_tab: BTreeMap<String, String> = {
-        let mut labels = BTreeMap::new();
-        let mut workspaces: Vec<&str> = panes.iter().map(|p| p.workspace_id.as_str()).collect();
-        workspaces.sort_unstable();
-        workspaces.dedup();
-        for workspace in workspaces {
-            if let Ok(found) = client.tab_labels(workspace) {
-                labels.extend(found);
-            }
-        }
-        labels
-    };
-    let agent_facts_early: Vec<crate::tabs::AgentFacts> = names
-        .iter()
-        .filter_map(|name| {
-            let status = manager.census_record(name).ok()?;
-            Some(crate::tabs::AgentFacts {
-                name: name.clone(),
-                pane_id: status["pane_id"].as_str().map(str::to_owned),
-                viewer_tab_id: status["viewer_tab_id"].as_str().map(str::to_owned),
-                lifecycle: status["lifecycle"].as_str().unwrap_or_default().to_owned(),
-                headless: status["mode"].as_str() == Some("headless"),
-                viewer_is_tail: status["viewer_kind"].as_str() == Some("tail"),
-                cwd: status["cwd"].as_str().unwrap_or_default().to_owned(),
-                live_proven: false,
-                workspace_id: status["workspace_id"].as_str().map(str::to_owned),
-                terminal_id: status["terminal_id"].as_str().map(str::to_owned),
-            })
-        })
-        .collect();
-    let (pane_facts, census_truncated) =
-        census_pane_facts(
-            client,
-            &panes,
-            &labels_by_tab,
-            &agent_facts_early,
-            seams.limit,
-            seams.seed.unwrap_or_else(|| unix_now() as u64),
-        );
-    // Ordering claims count only verified claims (#1971 cold review):
-    // a stale record naming another team's pane must not rename or
-    // reorder that team's tabs.
-    claimed.retain(|pane_id, _| {
-        pane_facts.iter().any(|fact| {
-            &fact.pane_id == pane_id && crate::tabs::claim_of(fact, &agent_facts_early).is_some()
-        })
-    });
-    let mut findings = findings;
-    if census_truncated {
-        findings.push(finding(
-            "hygiene",
-            "census",
-            false,
-            "pane census budget reached; unprobed panes were kept, not closed",
-            Value::Null,
-        ));
-    }
-    let managed_workspaces = crate::tabs::managed_workspaces(&pane_facts, &agent_facts_early);
-    // Canonical tab order, through the guarded Herdr socket when the
-    // caller's Herdr binary is the one serving it (#1971 nit).
-    if let Some(socket) = socket {
-        for workspace in &managed_workspaces {
-            let Ok(order) = crate::tab_order::list_tabs(socket, workspace) else {
-                continue;
-            };
-            let labels = client.tab_labels(workspace).unwrap_or_default();
+    // Canonical tab order, in the own workspace only, through the guarded
+    // Herdr socket when the caller's Herdr binary is the one serving it.
+    if let (Some(socket), Some(own)) = (socket, own.as_deref()) {
+        if let Ok(order) = crate::tab_order::list_tabs(socket, own) {
+            let labels = client.tab_labels(own).unwrap_or_default();
             let entries = ranked_entries(
                 &order,
                 &claimed,
@@ -6475,20 +7079,32 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
             }
         }
     }
-    // Cultivation (#1793): the pure planner decides; this pass only executes.
     let now = host.now();
     let mut seen: std::collections::BTreeSet<String> = Default::default();
-    for fact in &pane_facts {
-        if fact.idle_shell && !claimed.contains_key(&fact.pane_id) {
+    for fact in &census.pane_facts {
+        if fact.idle_shell
+            && own.as_deref() == Some(fact.workspace_id.as_str())
+            && !claimed.contains_key(&fact.pane_id)
+        {
             seen.insert(fact.pane_id.clone());
             bare_since.entry(fact.pane_id.clone()).or_insert(now);
         }
     }
     bare_since.retain(|pane, _| seen.contains(pane));
-    let agent_facts: Vec<crate::tabs::AgentFacts> = names
+    // Promotion proof (#1793 check (2)): the recorded pane is live, its
+    // foreground is not a bare shell, Herdr recognises an agent in it,
+    // and the recorded process identity is alive in the kernel (pid +
+    // start time + executable). A label never promotes. Only a
+    // `launch_failed` record can be promoted, so the proof (an idle-shell
+    // probe per pane, #1971) is paid only for those.
+    let agent_facts: Vec<crate::tabs::AgentFacts> = census
+        .agents
         .iter()
-        .filter_map(|name| {
-            let status = manager.census_record(name).ok()?;
+        .map(|facts| {
+            let mut facts = facts.clone();
+            let Some(status) = census.statuses.get(&facts.name) else {
+                return facts;
+            };
             let identity = ["harness_identity", "custom_process_identity"]
                 .iter()
                 .find_map(|key| {
@@ -6497,17 +7113,12 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                     )
                     .ok()
                 });
-            // Promotion proof (#1793 check (2)): the recorded pane is live,
-            // its foreground is not a bare shell, Herdr recognises an agent
-            // in it, and the recorded process identity is alive in the
-            // kernel (pid + start time + executable). A label never promotes.
-            // Only a `launch_failed` record can be promoted, so the proof
-            // (an idle-shell probe per pane, #1971) is paid only for those;
-            // every other record reads `live_proven: false`, which the
-            // planner uses for nothing else.
-            let live_proven = status["lifecycle"].as_str() == Some("launch_failed")
+            facts.live_proven = status["lifecycle"].as_str() == Some("launch_failed")
                 && status["pane_id"].as_str().is_some_and(|pane| {
-                    panes.iter().any(|candidate| candidate.pane_id == pane)
+                    census
+                        .panes
+                        .iter()
+                        .any(|candidate| candidate.pane_id == pane)
                         && !client.pane_is_idle_shell(pane).unwrap_or(true)
                         && client
                             .pane_info(pane)
@@ -6516,33 +7127,19 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                 && identity.as_ref().is_some_and(|identity| {
                     client.process_liveness(identity) == crate::client::ProcessLiveness::Alive
                 });
-            Some(crate::tabs::AgentFacts {
-                cwd: status["cwd"].as_str().unwrap_or_default().to_owned(),
-                name: name.clone(),
-                pane_id: status["pane_id"].as_str().map(str::to_owned),
-                viewer_tab_id: status["viewer_tab_id"].as_str().map(str::to_owned),
-                lifecycle: status["lifecycle"].as_str().unwrap_or_default().to_owned(),
-                headless: status["mode"].as_str() == Some("headless"),
-                viewer_is_tail: status["viewer_kind"].as_str() == Some("tail"),
-                live_proven,
-                workspace_id: status["workspace_id"].as_str().map(str::to_owned),
-                terminal_id: status["terminal_id"].as_str().map(str::to_owned),
-            })
+            facts
         })
         .collect();
-    // #1918: orphans are judged against the pre-census snapshot only,
-    // restricted to managed workspaces (never a fresh post-census read).
-    let order_tabs: Vec<(String, String)> = order_snapshot
-        .into_iter()
-        .filter(|(workspace, _)| managed_workspaces.contains(workspace))
-        .collect();
-    // #1918 (b): stamp first-seen for each current orphan; forget tabs
-    // that gained a pane or left the order, so the clock restarts if a
-    // tab id is ever reused for a genuinely new empty tab.
+    // #1918 (b): stamp first-seen for each current orphan of the own
+    // workspace; forget tabs that gained a pane or left the order.
     {
-        let live: std::collections::BTreeSet<&str> =
-            pane_facts.iter().map(|fact| fact.tab_id.as_str()).collect();
-        let orphans: std::collections::BTreeSet<String> = order_tabs
+        let live: std::collections::BTreeSet<&str> = census
+            .pane_facts
+            .iter()
+            .map(|fact| fact.tab_id.as_str())
+            .collect();
+        let orphans: std::collections::BTreeSet<String> = census
+            .order_tabs
             .iter()
             .map(|(_, tab)| tab.as_str())
             .filter(|tab| !live.contains(tab))
@@ -6553,75 +7150,136 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
         }
         tab_since.retain(|tab, _| orphans.contains(tab));
     }
-    let viewer_workspace = config
-        .coordinator
-        .as_deref()
-        .and_then(|name| agent_facts.iter().find(|agent| agent.name == name))
-        .and_then(|agent| {
-            agent
-                .viewer_tab_id
-                .as_deref()
-                .and_then(|tab| tab.split(':').next().map(str::to_owned))
-                .or_else(|| {
-                    agent.pane_id.as_deref().and_then(|pane| {
-                        panes
-                            .iter()
-                            .find(|candidate| candidate.pane_id == pane)
-                            .map(|candidate| candidate.workspace_id.clone())
-                    })
-                })
-        })
-        .or_else(|| managed_workspaces.iter().next().cloned());
+    for duplicate in
+        crate::tabs::outside_duplicates(&census.pane_facts, &agent_facts, own.as_deref())
+    {
+        let mut row = finding(
+            "hygiene",
+            &format!("duplicate {}", duplicate.agent),
+            true,
+            format!(
+                "{} {} {}: outside the registry's workspace; reported, not acted on",
+                duplicate.workspace_id, duplicate.tab_id, duplicate.pane_id
+            ),
+            Value::Null,
+        );
+        row["duplicate"] = json!({
+            "agent": duplicate.agent, "workspace_id": duplicate.workspace_id,
+            "tab_id": duplicate.tab_id, "pane_id": duplicate.pane_id,
+        });
+        findings.push(row);
+    }
     let (_, actions) = crate::tabs::plan(
-        &pane_facts,
-        &order_tabs,
+        &census.pane_facts,
+        &census.order_tabs,
         &agent_facts,
         bare_since,
         tab_since,
         now,
         config.bare_shell_grace_seconds as f64,
-        viewer_workspace.as_deref(),
+        &census.evidence,
     );
+    let skipped = |subject: &str, reason: String| {
+        finding(
+            "hygiene",
+            subject,
+            true,
+            format!("skipped, evidence changed ({reason})"),
+            Value::Null,
+        )
+    };
     for action in actions {
         (seams.before_act)(&action);
+        // A promotion is a record write with no Herdr action: it needs no
+        // own workspace (as before #2807). Every Herdr action does.
+        if let crate::tabs::TabAction::Promote { agent } = &action {
+            let _ = manager.promote_launch_failed(agent);
+            continue;
+        }
+        let Some(own) = own.as_deref() else {
+            continue;
+        };
         match action {
             crate::tabs::TabAction::ClosePane {
                 pane_id,
                 tab_id,
                 why,
             } => {
-                if !config.close_bare_shells {
+                if !closes_allowed {
                     continue;
                 }
-                let info = client.pane_info(&pane_id).ok();
+                let Some(planned) = census.pane_facts.iter().find(|f| f.pane_id == pane_id) else {
+                    continue;
+                };
+                // Stable reads first, the volatile ones last (#2807 S6).
+                // A record naming the pane, or its tab as a seat or viewer
+                // tab, blocks the close (#2807 S1).
+                let claimed_now =
+                    reload_seats(client, &manager, registry, None).map(|(seats, viewers)| {
+                        seats.iter().any(|seat| {
+                            seat.pane_id.as_deref() == Some(pane_id.as_str())
+                                || seat.tab_id.as_deref() == Some(tab_id.as_str())
+                        }) || viewers.iter().any(|(_, viewer)| *viewer == tab_id)
+                    });
+                let info = client.pane_info(&pane_id);
+                let fresh = crate::tabs::FreshPane {
+                    claimed: claimed_now,
+                    located: info
+                        .as_ref()
+                        .map(|info| {
+                            (
+                                info.workspace_id.clone(),
+                                info.tab_id.clone(),
+                                info.terminal_id.clone(),
+                            )
+                        })
+                        .map_err(|error| error.to_string()),
+                    idle_shell: client
+                        .pane_is_idle_shell(&pane_id)
+                        .map_err(|error| error.to_string()),
+                    composer_text: match client
+                        .read_screen_with_runtime(&pane_id, &crate::agent::SystemRuntime::default())
+                    {
+                        Ok(screen) => crate::tabs::composer_holds_text(&screen),
+                        Err(_) => true,
+                    },
+                };
+                if let Err(reason) = crate::tabs::recheck_close_pane(planned, own, &fresh) {
+                    findings.push(skipped(&pane_id, reason));
+                    continue;
+                }
                 if client.close_pane(&pane_id).is_ok() {
                     closed.push(json!({
                         "pane_id": pane_id, "tab_id": tab_id,
-                        "cwd": info.as_ref().map(|info| info.cwd.clone()),
+                        "cwd": info.as_ref().ok().map(|info| info.cwd.clone()),
                         "why": why, "closed_at": now,
                     }));
                     bare_since.remove(&pane_id);
                 }
             }
             crate::tabs::TabAction::CloseTab { tab_id, why } => {
-                // #1918 (c): an orphan close re-lists the tab's panes from
-                // herdr at close time; any pane that appeared since the
-                // census vetoes the close. A failed re-list also vetoes
-                // (fail-closed). Stale-viewer closes keep their own path:
-                // their tab holds a live pane by design.
-                if suppress_viewers && why.starts_with("stale tail viewer") {
+                if !closes_allowed || why != crate::tabs::ORPHAN_TAB_WHY {
                     continue;
                 }
-                if !config.close_bare_shells {
+                let scoped = client
+                    .panes_in_workspace(own)
+                    .map_err(|error| error.to_string());
+                let fresh = crate::tabs::FreshTab {
+                    seats: reload_seats(client, &manager, registry, scoped.as_deref().ok()).map(
+                        |(seats, viewers)| {
+                            (seats, viewers.into_iter().map(|(_, tab)| tab).collect())
+                        },
+                    ),
+                    listed: client
+                        .tab_labels(own)
+                        .map(|labels| labels.into_keys().collect())
+                        .map_err(|error| error.to_string()),
+                    scoped_panes: scoped,
+                    report: client.tab_info(&tab_id).map_err(|error| error.to_string()),
+                };
+                if let Err(reason) = crate::tabs::recheck_close_tab(&tab_id, own, &fresh) {
+                    findings.push(skipped(&tab_id, reason));
                     continue;
-                }
-                if why == crate::tabs::ORPHAN_TAB_WHY {
-                    let still_empty = client
-                        .panes()
-                        .is_ok_and(|panes_now| orphan_still_empty(&panes_now, &tab_id));
-                    if !still_empty {
-                        continue;
-                    }
                 }
                 if client.close_tab(&tab_id).is_ok() {
                     closed.push(json!({"tab_id": tab_id, "why": why, "closed_at": now}));
@@ -6629,27 +7287,68 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
                 }
             }
             crate::tabs::TabAction::RenameTab { tab_id, to } => {
+                // No other record may name the tab or a pane in it (#2807 S8).
+                let tab_panes: Vec<&str> = census
+                    .pane_facts
+                    .iter()
+                    .filter(|fact| fact.tab_id == tab_id)
+                    .map(|fact| fact.pane_id.as_str())
+                    .collect();
+                let refused = match reload_seats(client, &manager, registry, None) {
+                    Err(error) => Some(format!("registry reload failed: {error}")),
+                    Ok((seats, viewers)) => seats
+                        .iter()
+                        .filter(|seat| seat.agent != to)
+                        .find(|seat| {
+                            seat.tab_id.as_deref() == Some(tab_id.as_str())
+                                || seat
+                                    .pane_id
+                                    .as_deref()
+                                    .is_some_and(|pane| tab_panes.contains(&pane))
+                        })
+                        .map(|seat| format!("record {} names the tab", seat.agent))
+                        .or_else(|| {
+                            viewers
+                                .iter()
+                                .find(|(name, tab)| *name != to && *tab == tab_id)
+                                .map(|(name, _)| {
+                                    format!("record {name} names the tab as its viewer")
+                                })
+                        }),
+                };
+                if let Some(reason) = refused {
+                    findings.push(skipped(&tab_id, reason));
+                    continue;
+                }
                 let _ = client.rename_tab(&tab_id, &to);
             }
-            crate::tabs::TabAction::Promote { agent } => {
-                let _ = manager.promote_launch_failed(&agent);
-            }
+            crate::tabs::TabAction::Promote { .. } => {}
             crate::tabs::TabAction::CreateViewer {
                 agent,
                 workspace_id,
             } => {
-                // Suppressed in standalone passes (#1971 cold review)
-                // until #1973 mu-headlesstab settles viewer ownership;
-                // that fix has landed as ensure_headless_viewer_with_close,
-                // so the watch path uses it and standalone passes keep
-                // suppressing creation until coordb lifts the hold.
-                if !suppress_viewers {
-                    let _ = manager.ensure_headless_viewer_with_close(
-                        &agent,
-                        &workspace_id,
-                        config.close_bare_shells,
-                    );
+                // Suppressed in standalone passes (#1971 cold review) until
+                // #1973 mu-headlesstab settles viewer ownership. The viewer
+                // path proves and closes a stale viewer itself (#2807): it
+                // may close only inside the own workspace, never through a
+                // snapshotting client.
+                if suppress_viewers {
+                    continue;
                 }
+                let recorded_inside = agent_facts
+                    .iter()
+                    .find(|facts| facts.name == agent)
+                    .and_then(|facts| facts.viewer_tab_id.as_deref())
+                    .is_some_and(|tab| {
+                        client
+                            .tab_info(tab)
+                            .is_ok_and(|info| info.workspace_id.as_deref() == Some(own))
+                    });
+                let _ = manager.ensure_headless_viewer_with_close(
+                    &agent,
+                    &workspace_id,
+                    closes_allowed && recorded_inside,
+                );
             }
         }
     }
@@ -6744,6 +7443,9 @@ pub fn watch<A: ManagedApi + ?Sized>(
             ));
         }
         ensure_skipped(&mut findings, &config.duties);
+        if config.duties.notify && !options.check_only {
+            notify_new_duplicates(client, registry, config, host, &findings, &mut alerted);
+        }
         let notice = if !config.duties.notify {
             json!({"sent": false, "reason": "notify duty off (skipped-by-config)"})
         } else if options.check_only {
@@ -6913,24 +7615,43 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_whose_relist_shows_a_pane_is_not_closed() {
-        // #1918 (c): the census saw no pane in w1:t9, so the planner
-        // (past grace) emitted an orphan close; by close time a lane's
-        // pane has appeared in the tab. The re-list vetoes the close.
-        let appeared = vec![crate::client::Pane {
-            pane_id: "w1:p9".into(),
-            tab_id: "w1:t9".into(),
-            workspace_id: "w1".into(),
-        }];
-        assert!(!orphan_still_empty(&appeared, "w1:t9"));
-        // Still genuinely empty: no pane, or only other tabs' panes.
-        assert!(orphan_still_empty(&[], "w1:t9"));
-        let other = vec![crate::client::Pane {
-            pane_id: "w1:p1".into(),
-            tab_id: "w1:t1".into(),
-            workspace_id: "w1".into(),
-        }];
-        assert!(orphan_still_empty(&other, "w1:t9"));
+    fn duplicate_notices_are_deduped_across_passes_and_pruned() {
+        // #2807: one notice per duplicate the first
+        // time it is seen; none while it persists, a watch restart
+        // included (the map is the persisted `alerted`); the key goes only
+        // when a successful global pane listing no longer shows its pane.
+        let row = |pane: &str| {
+            json!({"check": "hygiene", "subject": "duplicate lane", "ok": true,
+                   "duplicate": {"agent": "lane", "workspace_id": "w2",
+                                 "tab_id": "w2:t9", "pane_id": pane}})
+        };
+        let pane = |id: &str| crate::client::Pane {
+            pane_id: id.to_owned(),
+            tab_id: "w2:t9".to_owned(),
+            workspace_id: "w2".to_owned(),
+        };
+        let mut alerted: BTreeMap<String, f64> =
+            BTreeMap::from([("hygiene:census".to_owned(), 1.0)]);
+        let first = duplicate_notices(&[row("w2:p9")], &alerted);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].1.contains("duplicate of lane"), "{first:?}");
+        // A failed send records nothing, so the next pass offers it again.
+        assert_eq!(duplicate_notices(&[row("w2:p9")], &alerted).len(), 1);
+        alerted.insert(first[0].0.clone(), 2.0);
+        // Persisting: later passes, and a restart that reloads the map.
+        let reloaded: BTreeMap<String, f64> =
+            serde_json::from_value(serde_json::to_value(&alerted).unwrap()).unwrap();
+        assert!(duplicate_notices(&[row("w2:p9")], &alerted).is_empty());
+        assert!(duplicate_notices(&[row("w2:p9")], &reloaded).is_empty());
+        // Still listed: kept. Gone from a successful listing: pruned, and
+        // only duplicate keys are ever touched.
+        prune_duplicate_notices(&mut alerted, &[pane("w2:p9")]);
+        assert!(alerted.contains_key(&first[0].0));
+        prune_duplicate_notices(&mut alerted, &[]);
+        assert!(!alerted.contains_key(&first[0].0));
+        assert!(alerted.contains_key("hygiene:census"));
+        // A new duplicate (a new pane id) is noticed again.
+        assert_eq!(duplicate_notices(&[row("w2:p10")], &alerted).len(), 1);
     }
 
     /// Counting fake for the census tests (#1971): every Herdr-shaped
@@ -7108,16 +7829,17 @@ mod tests {
             workspace_id: Some("w1".to_owned()),
             terminal_id: None,
         }];
-        let (facts, truncated) =
-            census_pane_facts(
-                &fake,
-                &fake.panes.clone(),
-                &BTreeMap::new(),
-                &agents,
-                CensusLimit::Budget(CENSUS_BUDGET),
-                0,
-            );
+        let (facts, truncated, unreadable) = census_pane_facts(
+            &fake,
+            &fake.panes.clone(),
+            &BTreeMap::new(),
+            &agents,
+            &mut CensusBudget::new(CensusLimit::Budget(CENSUS_BUDGET)),
+            0,
+            Some("w1"),
+        );
         assert!(!truncated);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
         assert_eq!(
             fake.pane_info_calls.lock().unwrap().len(),
             3,
@@ -7320,6 +8042,102 @@ mod tests {
                 stderr: String::new(),
             }
         }
+    }
+
+    #[test]
+    fn the_duplicate_notifier_waits_for_a_hearing_coordinator_and_ids_each_notice() {
+        // #2807 S-B(2): no notice and no recorded key while the coordinator
+        // cannot hear (a later pass retries); then one notice per duplicate,
+        // each under its own message id (a reused id would be refused), and
+        // none again while the duplicates persist.
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture
+            .manager()
+            .start(
+                "coord",
+                &fixture.root,
+                crate::subagents::StartOptions {
+                    harness: "codex".to_owned(),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..crate::subagents::StartOptions::default()
+                },
+            )
+            .unwrap();
+        let registry = fixture.root.join("registry");
+        let mut config = RestoreConfig::load(&registry).unwrap();
+        config.coordinator = Some("coord".to_owned());
+        let host = ListingHost {
+            now: 2_000_000_000.0,
+            boot: "boot-a".to_owned(),
+        };
+        let duplicate = |pane: &str| {
+            json!({"check": "hygiene", "subject": "duplicate coord", "ok": true,
+                   "duplicate": {"agent": "coord", "workspace_id": "w2",
+                                 "tab_id": format!("{pane}-tab"), "pane_id": pane}})
+        };
+        for pane in ["w2-a", "w2-b"] {
+            fixture
+                .client
+                .panes
+                .lock()
+                .unwrap()
+                .push(crate::client::Pane {
+                    pane_id: pane.to_owned(),
+                    tab_id: format!("{pane}-tab"),
+                    workspace_id: "w2".to_owned(),
+                });
+        }
+        let runs_before = fixture.client.runs.lock().unwrap().len();
+        let mut alerted = BTreeMap::new();
+        let deaf = [duplicate("w2-a"), duplicate("w2-b")];
+        assert_eq!(
+            notify_new_duplicates(
+                &fixture.client,
+                &registry,
+                &config,
+                &host,
+                &deaf,
+                &mut alerted
+            ),
+            0
+        );
+        assert!(alerted.is_empty(), "{alerted:?}");
+        let hearing = [
+            json!({"check": "coordinator", "subject": "coord", "ok": true}),
+            duplicate("w2-a"),
+            duplicate("w2-b"),
+        ];
+        assert_eq!(
+            notify_new_duplicates(
+                &fixture.client,
+                &registry,
+                &config,
+                &host,
+                &hearing,
+                &mut alerted
+            ),
+            2
+        );
+        assert_eq!(alerted.len(), 2, "{alerted:?}");
+        let runs = fixture.client.runs.lock().unwrap()[runs_before..].to_vec();
+        assert_eq!(
+            runs.iter()
+                .filter(|text| text.contains("duplicate of coord"))
+                .count(),
+            2,
+            "{runs:?}"
+        );
+        assert_eq!(
+            notify_new_duplicates(
+                &fixture.client,
+                &registry,
+                &config,
+                &host,
+                &hearing,
+                &mut alerted
+            ),
+            0
+        );
     }
 
     #[test]
