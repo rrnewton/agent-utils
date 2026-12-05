@@ -836,7 +836,11 @@ def subtree_cpu_seconds(pgid: int, *, proc_root: Path | None = None) -> float | 
                 owner = ProcessGroupCpu(pgid)
             else:
                 owner = entry[0]
-            _compat[pgid] = (owner, now)
-            return owner.seconds()
+            # Stamped when the reading completes, not before its scan (#2773): the entry's age
+            # must not include the scan, or a scan slower than the TTL expires it at once.
+            try:
+                return owner.seconds()
+            finally:
+                _compat[pgid] = (owner, _clock())
     except (OSError, Unavailable):
         return None

@@ -1052,10 +1052,14 @@ pub fn subtree_cpu_seconds(pgid: u32) -> Option<f64> {
             registry.create(pgid, Path::new("/proc")).ok()?
         }
     };
+    // Stamped when the reading completes, not before its scan (#2773): the entry's age must
+    // not include the scan itself, or a scan slower than SNAPSHOT_TTL would expire it before
+    // the next call. Recorded whether or not the reading succeeded, as before.
+    let reading = registry.seconds(&owner).ok();
     registry
         .compatibility
         .insert(pgid, (Arc::clone(&owner), compat_now()));
-    registry.seconds(&owner).ok()
+    reading
 }
 
 /// Uncached observation from an explicit authentic procfs/PID view, not synthetic stat files.
