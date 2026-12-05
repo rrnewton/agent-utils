@@ -1,0 +1,41 @@
+---
+title: 'vibe-talk-thread-card-bound-agent: thread cards say which agent a thread is bound to and whether that binding is still live'
+status: open
+priority: 1
+issue_type: feature
+assignee: mu-cardbind
+labels:
+- vibe-talk
+- agentctl
+- chat
+created_at: 2026-12-05T02:28:00-05:00
+updated_at: 2026-12-05T02:28:00-05:00
+---
+
+# Description
+
+Requested by the owner (2:02-2:03 AM ET on 12-05, "ship this asap"). To learn whether a long thread is pinned to a sub-agent, the owner must scroll to its first message and load old messages to find a leading `!@NAME` word. The thread card in the Threads view shows "4m … 118 replies · 78 unread" and nothing about the binding. The owner asked for the binding metadata integrated into the viewer: when new messages are sent in a thread, the metadata should say which agent they are from, and vibe-talk should know whether a bound thread is still bound to its agent or has been disconnected, shown right on the thread card — on the bottom line, left of "N replies": `@agentname` when the binding is live, the same text grey and struck through when it is no longer connected (for example a later thread was bound to that agent).
+
+The binding truth already exists: the chat bridge records every binding in `thread-bindings.json` (`rs/agentctl/src/chat_runtime/bang.rs`, `ThreadBinding`: agent name and token, state `active`/`ended`, ended reason), and vibe-talk already parses the root's `!@NAME` for thread pins (`bang_agent_of` in `vibe-talk/src/threads.rs`, `bangAgent` in the page). What is missing is any path for the bridge's live/ended/superseded state to reach the card. Vibe-talk must display bridge-published state only; it must not re-implement binding logic, and it must not spend Slack reads to learn it.
+
+# Design
+
+Bridge-published metadata stamps, server-joined, root-parse fallback (full design: the lane's Step 1 design note, reviewed before implementation):
+
+- The bridge stamps every post it makes in or about a bound thread with Slack message metadata `{event_type, event_payload}`: `binding {agent, state: active|ended, reason?, superseded_by?}` plus `from_agent` on agent replies (bound or not). Stamp sites: agent replies (merged into the existing reply-to payload when present, `rs/agentctl/src/chat_runtime.rs` reply metadata path), bang notices (`!end`, agent-stopped, and #2713's replaced notice, through the `BangPost` send path), and `chat open-thread` roots. The `!@` root is the owner's own message and cannot be stamped; the first bridge post in such a thread is the bound agent's first reply. The generation token is never stamped. Stamps are ~200 bytes, far inside the 2,048-byte reader cap and the shim's 8 KB whole-metadata rule; the existing metadata-refusal downgrade still posts plain.
+- Vibe-talk parses stamps at ingest (history/replies reads already send `include_all_metadata=true`), persists the newest stamp per thread as an observation, and joins it in the existing serve-time facts pass onto `ThreadSummary` and the root's `MessageThread` as `binding {agent, state: live|ended|superseded|unknown, ended_reason?, superseded_by?, source: bridge|root}`. `ended` with reason `replaced` and a successor maps to `superseded`. With no stamp, the cached root's leading `!@NAME` (the existing `bang_agent_of` parse) yields `unknown`; with neither, no binding field. No new upstream reads on any path: stamps ride reads already made, the join reads cache/store only.
+- The page derives the binding once in `threadChoice` (server binding, else root-record mirror, else its own root parse against an older server) and draws one marker span immediately left of the replies chip on all three card surfaces (side cards, one-column thread list, open-thread header card). States: live `@agentname` in ink; ended and superseded `@agentname` in muted with line-through (aria/title distinguish them); unknown `@agentname?` muted without line-through; unbound no marker. The marker is never inside the opener button, never adds a line (single-line ellipsis, chip stays whole), and its state changes move nothing (chip anchored, marker absorbs width). Card signatures include the binding so a stamp redraws exactly its card; search finds the card by `@agent`. UI rules R5-R7, R10-R12, R15-R17 (`vibe-talk/docs/ui-rules.md`) govern; the thread-pin default is unchanged.
+- Coordination: #2713's replaced notices stamp `superseded_by` by construction through the shared notice path (either landing order works; live/ended/unknown ship without waiting for #2713). #2744 part B's rename-follow notice stamps `active` under the new name and its definitive-class endings stamp `ended`; display follows the bridge's word, tokens never cross. #2809's retire reply stamps through the reply path. #2810's revive notices must stamp like every other ending or follow (see Notes).
+
+# Acceptance Criteria
+
+- Bridge: a reply in a bound thread carries the active stamp and `from_agent`; a reply with reply-to metadata keeps `reply_to` and gains both keys; `!end`, agent-stopped, and replaced endings stamp `ended` with reason (and `superseded_by` for replaced); an open-thread root carries the active stamp; an unbound reply carries `from_agent` only; metadata-refusal downgrade behaviour unchanged. Each test red on main first.
+- Server: stamp parsing refuses oversize, bad version, bad agent shape, unknown state, and other apps' metadata; ingest plus serve-time join yields live/ended/superseded/unknown/absent correctly on summaries and roots, newest stamp wins, older replays never regress; a counting fake backend proves the provider call set is unchanged (no added `conversations.replies`); contract validators regenerated and checked.
+- Page: derivation matrix (server wins, root-parse unknown, malformed → no marker), marker placement left of the replies span on all three surfaces, per-state treatment and aria words, binding-only redraw in place, search by `@agent`; a real-router browser walk with fixtures asserts chip stillness across a live→ended flip (≤0.5px), unchanged card height, ellipsis with whole chip at 360px/150% type, and line-through only for ended/superseded. No test touches a live server.
+- Evidence: screenshot matrix light/dark × phone/desktop × keyboard open/closed with Discuss open, all five states on all three surfaces, with the R17 cannot-judge set stated and the advisory design review recorded. Focused suites green, then one gate on the coordinator's GO; landing only on the coordinator's word.
+
+# Notes
+
+Owner request 2:02-2:03 AM ET 12-05 via coordb; the number was pre-assigned. Motivation: at 1:56-1:58 AM ET on 12-05, the owner's walk up the long thread to find the root's `!@` pin used up the Slack `conversations.replies` rate bucket. app.log shows "a step back's walk of older history ended … refusals=4 outcome=chat_error" (86 s); then the page's cache-first re-read failed, because the server refused `conversations.replies` while that bucket was known to be empty. The owner saw "Refresh failed". So the card marker saves both the scroll and the owner's Slack quota — which is why "no new Slack reads" is a requirement, not a preference: a marker bought with replies reads would spend the bucket it exists to save.
+
+Related: #2713 agentctl-chat-one-thread-per-agent (replaced endings and their notices), #2744 agentctl-chat-binding-follows-token-not-name (rename-follow and revive endings), #2809 chat-bridge-rename-strands-requests (operator retire/retarget), #917 chat-bang-commands (bindings), #1550 thread-list-pins (the root parse and pin default this reuses). #2810 (binding survives revive) had no issue file on main when this was designed; under either of its outcomes the bridge's revive/follow notice must carry the stamp (active under the successor's name if the binding survives, ended with reason `agent-revived` if it ends) — vibe-talk displays the stamp and decides no revive policy. Known limit: if the bridge never runs again after an agent stops, no ending stamp is posted and the card keeps the last stamp until the bridge next passes; the bridge is the only writer that can end a binding. Per-message display of `from_agent` on message rows is a follow-up; the stamp is carried now so it needs no second bridge change.
