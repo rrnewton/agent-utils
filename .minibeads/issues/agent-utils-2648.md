@@ -18,6 +18,8 @@ The pill is placed by `#channel-freshness-anchor` (vibe-talk/web/styles/voice/09
 
 Sibling under the same rule, confirmed and numbered #2672 vibe-talk-reading-note-covers-text: the floating "reading from the first message on screen, and it archives when it finishes." note in read-aloud (vibe-talk/web/src/view/voice/readingacts.ts, said on `#status-line` via vibe-talk/web/src/view/shell/notices.ts) covers the top row of the next message card, on main a55440575 and on #2624 (stills in ~/agent_scratch/mu-chunknav/main-note-check/shots/). It gets the same shared treatment, not a per-note special case. Proposed land order: one shared-path code change covering both notes, gated once, closing both issues; neither note lands a private fix first.
 
+Scope addition (liaison 1450): the floating "1 message marked as dealt with here" toast (vibe-talk/web/src/view/channel/doneact.ts, said on `#status-line`) also sits over message text. It is in this issue's scope under the same shared placement path, with its own check in the evidence walk (red on main, green on the fix); no per-note placement for it.
+
 # Design
 
 - One shared path for placing floating notes (owner DRY rule): every floating note at the head or foot of a list is placed by the same measured-clearance mechanism that already keeps foot floaters clear (`--scroll-tools-clearance`, `--read-steer-clearance`, `--chips-foot`), extended to the head.
