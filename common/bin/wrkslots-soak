@@ -203,6 +203,23 @@ if [[ "$CMD" == "create" ]]; then
     fi
 fi
 
+# Absent stray registration retirement is Python-served (#2497): the
+# Rust edition refuses absent strays by name and never deletes an
+# admin directory, so reap --apply is handed to Python before Rust
+# runs. Dry-run stays covered by Rust. Any other Rust outcome stays
+# final; this never reruns a started command.
+if [[ "$CMD" == "reap-stray-worktrees" ]]; then
+    for arg in "${REST[@]}"; do
+        case "$arg" in
+            --apply)
+                PYTHON_NOTE="absent stray retirement in Python"
+                run_python "$CMD" "${ORIGINAL[@]}"
+                ;;
+            --) break ;;
+        esac
+    done
+fi
+
 # Refuse (to Python) anything the Rust command does not accept: compare
 # the caller's flags with the Rust command's own --help.
 HELP_TEXT="$("$ROOT/rs/bin/wrkslotsd" "$RUST_CMD" --help 2>/dev/null)" || run_python "$CMD" "${ORIGINAL[@]}"

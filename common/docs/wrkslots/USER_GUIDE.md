@@ -1323,8 +1323,12 @@ back to `.git/worktrees/`, so the next retirement proves it again. No removal ro
 `git worktree prune`, which would also drop other slots' unlocked registrations whose paths are
 unavailable at that moment (an unmounted image). `reap-stray-worktrees` retires an absent
 stray's registration the same exact way: only the administrative directory whose `gitdir` names
-the missing path, after the absence, lock and submodule proofs, read back afterwards; an entry
-it keeps is reported `retained-registration-kept` with the reason.
+the missing path, after the absence, lock and submodule proofs, read back afterwards. A locked
+stray is never unlocked by reap -- wrkslots' own image lock is dropped only behind a slot
+record's deletion proof, which a stray has none of -- and is reported `retained-locked`; any
+other kept entry is reported `retained-registration-kept` with the reason. Reap judges absence
+in the caller's mount view, so run it where the slots' mounts are visible, and it refuses
+`--apply` while a mutation journal is outstanding.
 
 ### Prompt, deterministic teardown: `--unit-proof` (#2392)
 

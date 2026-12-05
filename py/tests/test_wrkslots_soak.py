@@ -282,6 +282,23 @@ def test_reap_stray_worktrees_runs_in_rust(tmp_path: Path) -> None:
     assert "cmd=reap-stray-worktrees edition=rust rc=0" in log.read_text()
 
 
+def test_reap_stray_apply_hands_off_to_python(tmp_path: Path) -> None:
+    # #2641/#2497 S1: absent stray retirement is Python-served; the
+    # Rust edition refuses absent strays by name, so --apply must
+    # never reach it. Dry-run stays in Rust (covered above).
+    root, log = _sandbox(tmp_path)
+    result = _run(
+        root, log, "reap-stray-worktrees", "--repository", "repo1", "--apply"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith(
+        "PY wrkslots reap-stray-worktrees --repository repo1 --apply"
+    )
+    assert "absent stray retirement in Python" in result.stderr
+    assert "cmd=reap-stray-worktrees edition=python rc=0" in log.read_text()
+    assert "cmd=reap-stray-worktrees edition=rust" not in log.read_text()
+
+
 def test_reclaim_orphan_state_runs_in_rust(tmp_path: Path) -> None:
     root, log = _sandbox(tmp_path)
     result = _run(root, log, "reclaim-orphan-state")

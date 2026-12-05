@@ -21,7 +21,7 @@ import pytest
 
 from wrkslots import cli as wrkslots_cli
 
-from wrkslots.tests.test_create_text_rust import _fixture, _git, _python_create
+from wrkslots.tests.test_create_text_rust import _fixture, _git, _python_create, _repo
 
 
 def _stray(base: Path) -> Path:
@@ -321,45 +321,160 @@ def _absent_worktree(base: Path, name: str, *, lock_reason: str | None = None) -
 
 
 def test_reap_absent_stray_retires_only_its_own_registration(tmp_path: Path) -> None:
-    # #2497/S3: an absent stray's registration is retired exactly.
-    # A momentarily absent owned sibling and a foreign-locked absent
-    # entry survive byte-identical; a self-locked absent entry is
-    # truthfully reaped (its own lock dropped, read back gone).
+    # #2641/#2497 S1: an absent stray's registration is retired
+    # exactly. The survivors are registrations reap skips: an ACTIVE
+    # row's checkout and a nested registration under it, both
+    # momentarily absent, plus an absent registration in a second
+    # repository reap was not asked about. Locked absent strays
+    # (foreign or wrkslots' own lock) are retained by name with
+    # their admin directories byte-identical: a stray has no slot
+    # record, so no lock is ever dropped for it.
     root = _fixture(tmp_path / "case")
     rc, _out, err = _python_create(root, fmt="json")
     assert rc == 0, err
     upstream = tmp_path / "case" / "upstream-repo"
     slot_checkout = root / "worktrees" / "slot-b" / "repo"
     assert slot_checkout.is_dir()
+    nested = slot_checkout / ".muse" / "worktrees" / "nested-wt"
+    nested.parent.mkdir(parents=True)
+    _git(upstream, "worktree", "add", "-q", "-b", "nested-work", str(nested), "HEAD")
     gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    gone_two = _absent_worktree(tmp_path / "case", "gone-stray-two")
     foreign = _absent_worktree(tmp_path / "case", "gone-foreign", lock_reason="keep me")
     own_locked = _absent_worktree(
         tmp_path / "case", "gone-own", lock_reason="in worktrees image"
     )
+    second = tmp_path / "case" / "second-repo"
+    _repo(second)
+    second_gone = second.parent / "second-gone"
+    _git(second, "worktree", "add", "-q", "-b", "second-work", str(second_gone), "HEAD")
+    shutil.rmtree(second_gone)
     before = _admin_snapshot(upstream)
-    assert str(slot_checkout.resolve()) in before
-    assert str(gone.resolve()) in before and str(foreign.resolve()) in before and str(own_locked.resolve()) in before
-    # The owned sibling is momentarily absent while the reap runs.
+    second_before = _admin_snapshot(second)
+    for path in (slot_checkout, nested, gone, gone_two, foreign, own_locked):
+        assert str(path.resolve()) in before
+    # The owned slot (and its nested registration) is momentarily
+    # absent while the reap runs.
     slot_checkout.rename(slot_checkout.with_name("repo-aside"))
     try:
         rc, out = _run(root, apply=True, fmt="json")
     finally:
         slot_checkout.with_name("repo-aside").rename(slot_checkout)
-    assert rc == 1  # the foreign-locked entry is retained
+    assert rc == 1  # the locked entries are retained
     payload = json.loads(out)
     reaped = {row["path"]: row["outcome"] for row in payload["stray"]}
     retained = {row["path"]: row for row in payload["retained"]}
-    assert reaped == {str(gone): "reaped", str(own_locked): "reaped"}
-    assert retained[str(foreign)]["outcome"] == "retained-registration-kept"
-    assert "locked" in retained[str(foreign)]["reason"]
+    assert reaped == {str(gone): "reaped", str(gone_two): "reaped"}
+    assert retained[str(foreign)]["outcome"] == "retained-locked"
+    assert "keep me" in retained[str(foreign)]["reason"]
+    assert retained[str(own_locked)]["outcome"] == "retained-locked"
+    assert "in worktrees image" in retained[str(own_locked)]["reason"]
     assert str(slot_checkout) not in reaped and str(slot_checkout) not in retained
+    assert str(nested) not in reaped and str(nested) not in retained
     after = _admin_snapshot(upstream)
-    assert after[str(slot_checkout.resolve())] == before[str(slot_checkout.resolve())]
-    assert after[str(foreign.resolve())] == before[str(foreign.resolve())]
-    assert str(gone.resolve()) not in after and str(own_locked.resolve()) not in after
+    for survivor in (slot_checkout, nested, foreign, own_locked):
+        assert after[str(survivor.resolve())] == before[str(survivor.resolve())]
+    assert str(gone.resolve()) not in after
+    assert str(gone_two.resolve()) not in after
+    assert _admin_snapshot(second) == second_before
     listed = _git(upstream, "worktree", "list", "--porcelain")
-    assert str(slot_checkout) in listed and str(foreign) in listed
-    assert str(gone) not in listed and str(own_locked) not in listed
+    for survivor in (slot_checkout, nested, foreign, own_locked):
+        assert str(survivor) in listed
+    assert str(gone) not in listed and str(gone_two) not in listed
+
+
+def test_reap_apply_refuses_while_a_journal_is_outstanding(tmp_path: Path) -> None:
+    root = _fixture(tmp_path / "case")
+    stray = _stray(tmp_path / "case")
+    journal = root / "worktrees" / "FINISH.node-a.journal"
+    journal.write_text("{}\n")
+    with pytest.raises(wrkslots_cli.Refusal, match="interrupted mutation"):
+        _run(root, apply=True)
+    assert stray.exists()
+    rc, out = _run(root, apply=False)
+    assert rc == 0 and f"STRAY: {stray}" in out
+
+
+def test_reap_skips_a_checkout_under_a_fenced_sibling(tmp_path: Path) -> None:
+    root = _fixture(tmp_path / "case")
+    rc, _out, err = _python_create(root, fmt="json")
+    assert rc == 0, err
+    upstream = tmp_path / "case" / "upstream-repo"
+    fenced_checkout = (
+        root / "worktrees" / ".slot-b.fenced.1.deadbeef" / "repo"
+    )
+    fenced_checkout.parent.mkdir(parents=True)
+    _git(
+        upstream,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "fenced-work",
+        str(fenced_checkout),
+        "HEAD",
+    )
+    before = _admin_snapshot(upstream)
+    shutil.rmtree(fenced_checkout)
+    rc, out = _run(root, apply=True, fmt="json")
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["stray"] == [] and payload["retained"] == []
+    assert _admin_snapshot(upstream) == before
+
+
+def test_stray_absence_proof_is_errno_exact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _fixture(tmp_path / "case")
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    target = tmp_path / "case" / "gone-checkout"
+    real_lstat = wrkslots_cli.os.lstat
+
+    def denied(path: object, *args: object, **kwargs: object) -> object:
+        if str(path) == str(target):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli.os, "lstat", denied)
+    unproven = wrkslots_cli._stray_absence_unproven(config, target)
+    assert unproven is not None and "cannot be inspected" in unproven
+
+
+def test_stray_absence_proof_refuses_an_unreadable_mount_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _fixture(tmp_path / "case")
+    config = wrkslots_cli._load_config(str(root), "node-a")
+
+    def unreadable() -> object:
+        raise wrkslots_cli.slotimage.ImageError("no mount table")
+
+    monkeypatch.setattr(wrkslots_cli.slotimage, "mount_table", unreadable)
+    unproven = wrkslots_cli._stray_absence_unproven(
+        config, tmp_path / "case" / "gone-checkout"
+    )
+    assert unproven is not None and "mount table cannot be read" in unproven
+
+
+def test_absent_stray_with_submodule_history_is_retained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _fixture(tmp_path / "case")
+    gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    inventory = wrkslots_cli._AdminInventory(
+        True, (("sub", tmp_path / "case" / "upstream-repo" / ".git" / "modules" / "sub"),), ()
+    )
+    monkeypatch.setattr(
+        wrkslots_cli, "_retained_private_admin", lambda *_args: inventory
+    )
+    rc, out = _run(root, apply=True, fmt="json")
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["stray"] == []
+    assert payload["retained"][0]["outcome"] == "retained-registration-kept"
+    assert "submodule" in payload["retained"][0]["reason"]
+    assert str(gone.resolve()) in _admin_snapshot(tmp_path / "case" / "upstream-repo")
 
 
 def test_no_repository_wide_worktree_prune_in_product_code() -> None:
@@ -383,10 +498,26 @@ def test_no_repository_wide_worktree_prune_in_product_code() -> None:
                 for pair in zip(values, values[1:], strict=False)
             ):
                 offenders.append(f"{source.name}:{node.lineno}")
-    rust_pattern = '"worktree", "prune"'
+    # The Rust scan is whitespace-normalized so a rustfmt-split
+    # array cannot hide the call; the shell scope covers the
+    # wrkslots launchers in common/bin.
+    rust_pattern = '"worktree","prune"'
     for source in sorted((root / "rs" / "wrkslotsd" / "src").glob("*.rs")):
-        if rust_pattern in source.read_text(encoding="utf-8"):
+        normalized = "".join(source.read_text(encoding="utf-8").split())
+        if rust_pattern in normalized:
             offenders.append(source.name)
+    for source in sorted((root / "common" / "bin").glob("wrkslots*")):
+        if not source.is_file():
+            continue
+        for line in source.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            normalized = "".join(
+                char for char in line if char not in " \t\"',"
+            )
+            if "worktreeprune" in normalized:
+                offenders.append(source.name)
+                break
     assert offenders == []
 
 

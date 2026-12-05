@@ -64469,25 +64469,39 @@ def _stray_absence_unproven(config: Config, path: Path) -> str | None:
     """Why an absent stray path is not proven deleted in this mount view, or None.
 
     A missing path proves deletion only where storage cannot be hiding
-    it: every spelling is absent, the parent chain reaches a directory,
-    nothing is mounted at or below the path, and -- when the path sits
-    under the worktrees root of a project with a worktrees image -- the
-    image is mounted here and no bind record targets the path or an
-    ancestor without a mount. Anything else keeps the registration.
+    it. Absence is proven by ``os.lstat`` accepting only ENOENT or
+    ENOTDIR for every spelling (any other errno keeps the row); the
+    parent chain reaches a directory; nothing is mounted at or below
+    the path. Backing-store refusals name their inputs: the configured
+    worktrees image (``_configured_image_mount``) must be mounted when
+    the path sits under the worktrees root, no bind record
+    (``load_bind_records``) may target the path or an ancestor without
+    a mount, and no per-slot image record on an ancestor slot
+    directory may name storage for it. The judgement is in the
+    caller's mount view: a jailed launcher view is not the services'
+    view, so run reap where the slots' mounts are visible.
     """
 
     for form in sorted(_path_forms(path)):
-        if os.path.lexists(form):
-            return f"path {form} exists again"
+        try:
+            os.lstat(form)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            return f"path {form} cannot be inspected ({exc})"
+        return f"path {form} exists again"
     ancestor = path.parent
-    while not os.path.lexists(ancestor):
-        if ancestor.parent == ancestor:
-            break
-        ancestor = ancestor.parent
-    try:
-        metadata = os.lstat(ancestor)
-    except OSError as exc:
-        return f"parent {ancestor} cannot be inspected ({exc})"
+    while True:
+        try:
+            metadata = os.lstat(ancestor)
+        except (FileNotFoundError, NotADirectoryError):
+            if ancestor.parent == ancestor:
+                return "no existing parent directory"
+            ancestor = ancestor.parent
+            continue
+        except OSError as exc:
+            return f"parent {ancestor} cannot be inspected ({exc})"
+        break
     if not stat.S_ISDIR(metadata.st_mode):
         return f"parent {ancestor} is not a directory"
     try:
@@ -64497,6 +64511,16 @@ def _stray_absence_unproven(config: Config, path: Path) -> str | None:
     for entry in table:
         if _path_is_within(entry.mount_point, path):
             return f"a mount at {entry.mount_point} covers the absent path"
+    for slot_dir in path.parents:
+        image = _slot_image_at(config, slot_dir)
+        if image is None:
+            continue
+        if os.path.lexists(image.slot_image):
+            return f"its per-slot image {image.slot_image} still exists"
+        return (
+            f"its per-slot image record names {image.slot_image}, which "
+            "is gone; refusing rather than proving"
+        )
     if config.worktrees_image is not None and _path_is_within(path, config.worktrees):
         image_entry, why = _configured_image_mount(config, config.worktrees_image)
         if image_entry is None:
@@ -64519,33 +64543,108 @@ def _stray_absence_unproven(config: Config, path: Path) -> str | None:
     return None
 
 
+def _stray_admin_matches(
+    common: Path, forms: set[str]
+) -> list[tuple[str, Path, str | None]]:
+    """Admin directories whose ``gitdir`` names a target form.
+
+    Only each directory's ``gitdir`` is read to decide the match; the
+    ``locked`` file is read only for a match, so a registration
+    naming any other path is never read past its gitdir. Fail-closed:
+    an entry whose gitdir cannot be read refuses the count, so a
+    second match is never missed because it was unreadable.
+    """
+
+    root = common / "worktrees"
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise Refusal(
+            f"cannot read {root} to count the registrations of the "
+            f"path ({exc}); nothing was changed"
+        ) from exc
+    matches: list[tuple[str, Path, str | None]] = []
+    for name in names:
+        admin = root / name
+        try:
+            admin_fd = os.open(admin, _ONE_MOUNT_DIR_FLAGS)
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError:
+            continue
+        except OSError as exc:
+            raise Refusal(
+                f"cannot read {admin} to count the registrations of "
+                f"the path ({exc}); nothing was changed"
+            ) from exc
+        try:
+            checkout = _registered_checkout(admin_fd, admin)
+            if checkout is None:
+                try:
+                    os.lstat("gitdir", dir_fd=admin_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise Refusal(
+                        f"cannot read {admin / 'gitdir'} to count the "
+                        f"registrations of the path ({exc}); nothing "
+                        "was changed"
+                    ) from exc
+                raise Refusal(
+                    f"cannot read {admin / 'gitdir'} to count the "
+                    "registrations of the path (not a readable gitdir "
+                    "file); nothing was changed"
+                )
+            if not (_path_forms(checkout) & forms):
+                continue
+            try:
+                lock = (admin / "locked").read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                lock = None
+            except (OSError, UnicodeDecodeError) as exc:
+                raise Refusal(
+                    f"cannot read {admin / 'locked'} to count the "
+                    f"registrations of the path ({exc}); nothing was "
+                    "changed"
+                ) from exc
+        finally:
+            os.close(admin_fd)
+        matches.append((name, checkout, lock))
+    return matches
+
+
 def _retire_absent_stray_registration(
     config: Config, vcs: _GitVcs, repository: Path, path: Path
-) -> tuple[bool, str]:
-    """Retire exactly one absent stray registration; (retired, reason if kept).
+) -> tuple[bool, str, str]:
+    """Retire exactly one absent stray registration; (retired, outcome, reason).
 
     Only the one administrative directory whose ``gitdir`` names
     ``path`` is touched, after the absence proof, an exactly-one admin
-    and spelling check, a lock-agreement check (only wrkslots' own
-    image lock is ever dropped) and a complete private-submodule
-    count. The retirement itself is the exact retirement the validate
-    routes use, and its result is read back: the admin directory must
-    be gone and Git must no longer list the path. No repository-wide
-    prune runs; a registration naming any other path is never touched.
+    and spelling check, a lock-agreement check and a complete
+    private-submodule count with no submodule history inside. A
+    locked stray is retained, named ``retained-locked``, with its
+    admin directory byte-identical: wrkslots' own image lock exists
+    so a prune with the image unmounted cannot detach a slot's
+    registration, and the only proof that lets wrkslots drop it needs
+    the slot's record, which a stray by definition has none. Retiring
+    own-locked record-less registrations is the archived-row
+    retirement's job, behind its proofs. The act is
+    ``_retire_exact_registrations``, re-planned immediately before it
+    (skipped when Git no longer lists the path), and its result is
+    read back: the admin directory must be gone and Git must no
+    longer list the path. No repository-wide prune runs.
     """
 
+    kept = "retained-registration-kept"
     try:
         unproven = _stray_absence_unproven(config, path)
         if unproven is not None:
-            return False, f"registration kept: {unproven}"
+            return False, kept, f"registration kept: {unproven}"
         forms = _path_forms(path)
         common = vcs.common_directory(repository)
-        entries = _registration_admin_entries(common)
-        matches = [
-            (name, entry)
-            for name, entry in entries.items()
-            if _path_forms(entry[0]) & forms
-        ]
+        matches = _stray_admin_matches(common, forms)
         listed = [
             listed_path
             for listed_path in vcs.listed_worktrees(repository)
@@ -64553,51 +64652,85 @@ def _retire_absent_stray_registration(
         ]
         if not matches:
             if not listed:
-                return True, "registration already gone; read back unlisted"
-            return False, (
+                return True, "reaped", "registration already gone; read back unlisted"
+            return False, kept, (
                 f"no admin directory under {common / 'worktrees'} has a "
                 f"gitdir naming {path}; the registration is kept"
             )
         if len(matches) != 1:
-            return False, (
+            return False, kept, (
                 f"{len(matches)} admin directories under "
                 f"{common / 'worktrees'} name {path}; expected exactly "
                 "one; the registration is kept"
             )
         if len(listed) != 1:
-            return False, (
+            return False, kept, (
                 f"Git lists {len(listed)} spellings of {path} in "
                 f"{repository}; expected exactly one; the registration "
                 "is kept"
             )
-        admin, (_named, lock, _head) = matches[0]
+        admin, _named, lock = matches[0]
         registered = listed[0]
         state = vcs.worktree_lock_state(repository, registered)
         if state is None or state[0] != (lock is not None) or (
             lock is not None and (state[1] or "") != lock
         ):
-            return False, (
+            return False, kept, (
                 f"Git's lock state for {registered} disagrees with its "
                 f"admin directory {admin}; the registration is kept"
             )
-        if lock is not None and lock != WORKTREES_IMAGE_LOCK_REASON:
-            return False, (
-                f"registration kept: {registered} is locked in "
-                f"{repository} ({lock or 'no reason given'}); only "
-                f"wrkslots' own lock ({WORKTREES_IMAGE_LOCK_REASON!r}) "
-                "is ever dropped"
-            )
+        if lock is not None:
+            if lock == WORKTREES_IMAGE_LOCK_REASON:
+                reason = (
+                    f"{registered} carries wrkslots' own lock "
+                    f"({WORKTREES_IMAGE_LOCK_REASON!r}) in {repository}; "
+                    "a stray has no slot record, so the deletion proof "
+                    "that permits dropping it cannot run; the "
+                    "registration is kept"
+                )
+            else:
+                reason = (
+                    f"{registered} is locked in {repository} "
+                    f"({lock or 'no reason given'}); the registration "
+                    "is kept"
+                )
+            return False, "retained-locked", reason
         inventory = _retained_private_admin(repository, (path, registered))
         if not inventory.complete:
-            return False, (
+            return False, kept, (
                 "registration kept: the private submodule repositories "
                 "inside it cannot be counted: " + "; ".join(inventory.reasons)
             )
+        if inventory.modules:
+            names = ", ".join(name for name, _git_dir in inventory.modules)
+            return False, kept, (
+                "registration kept: private submodule repositories "
+                f"inside it ({names}) hold history the stray's rescue "
+                "ref does not cover"
+            )
+        # Re-plan immediately before acting: skip when Git no longer
+        # lists the path, and re-prove absence, lock and spelling.
+        listed = [
+            listed_path
+            for listed_path in vcs.listed_worktrees(repository)
+            if _path_forms(listed_path) & forms
+        ]
+        if not listed:
+            return True, "reaped", "registration already gone; read back unlisted"
+        if listed != [registered]:
+            return False, kept, (
+                f"Git's listing of {path} in {repository} changed "
+                "since it was planned; the registration is kept"
+            )
+        state = vcs.worktree_lock_state(repository, registered)
+        if state is None or state[0]:
+            return False, "retained-locked", (
+                f"{registered} gained a lock in {repository} since "
+                "it was planned; the registration is kept"
+            )
         unproven = _stray_absence_unproven(config, path)
         if unproven is not None:
-            return False, f"registration kept: {unproven}"
-        if lock is not None:
-            vcs.drop_own_worktree_lock(repository, registered)
+            return False, kept, f"registration kept: {unproven}"
         rows = _retire_exact_registrations(
             vcs, [repository], list(dict.fromkeys((path, registered)))
         )
@@ -64612,14 +64745,14 @@ def _retire_absent_stray_registration(
             or still_listed
         ):
             outcomes = "; ".join(outcome for _repo, _checkout, outcome in rows)
-            return False, (
+            return False, kept, (
                 f"registration kept: the exact retirement kept {admin} "
                 f"in {repository} ({outcomes or 'no entry was retired'}); "
                 "read back still registered"
             )
-        return True, "exactly this registration retired; read back unlisted"
+        return True, "reaped", "exactly this registration retired; read back unlisted"
     except (Refusal, OSError) as exc:
-        return False, f"registration kept: {exc}"
+        return False, kept, f"registration kept: {exc}"
 
 
 def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
@@ -64634,6 +64767,13 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
     """
 
     config = _load_config(args.project_root, args.machine)
+    if args.apply:
+        journals = _outstanding_journals(config, stream_events=True)
+        if journals:
+            raise Refusal(
+                f"an interrupted mutation is recorded in {journals[0]}; "
+                "run 'wrkslots recover' first; nothing was reaped"
+            )
     states = _load_all_active(config)
     # #877: archived records validate with the archive schema, and a
     # malformed one is named and read past -- never parsed with the
@@ -64642,9 +64782,32 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
     archives, malformed_archives = _load_archives_tolerant(config)
     owned: set[Path] = set()
     repositories: set[Path] = set()
+    validate_dir = _validate_slots_directory(config)
+    try:
+        validate_siblings = sorted(validate_dir.iterdir())
+    except OSError:
+        validate_siblings = []
     for state in states:
         for record in state.slots:
-            owned.add(_slot_directory(config, record.slot, record.slot_type))
+            slot_dir = _slot_directory(config, record.slot, record.slot_type)
+            owned.add(slot_dir)
+            # A checkout under a live removal's fenced path is mid-
+            # removal, never a stray: its fenced sibling tree is owned.
+            try:
+                siblings = sorted(slot_dir.parent.iterdir())
+            except OSError:
+                siblings = []
+            fenced_prefix = f".{record.slot}.fenced.{record.generation}."
+            owned.update(
+                sibling for sibling in siblings if sibling.name.startswith(fenced_prefix)
+            )
+            if record.slot_type == "validate":
+                ownerless_prefix = f".{record.slot}.ownerless-validate."
+                owned.update(
+                    sibling
+                    for sibling in validate_siblings
+                    if sibling.name.startswith(ownerless_prefix)
+                )
             for checkout in record.checkouts:
                 owned.add(_stored_path(config, checkout.path, "checkout path"))
                 if checkout.vcs != "eden":
@@ -64759,7 +64922,14 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
                     retained.append({**row, "outcome": "retained-rescue-failed", "reason": "rescue ref did not read back"})
                     continue
             if path.exists():
-                vcs.drop_own_worktree_lock(repository, path)
+                try:
+                    lock_state = vcs.worktree_lock_state(repository, path)
+                except (Refusal, OSError) as exc:
+                    retained.append({**row, "outcome": "retained-registration-kept", "reason": f"registration kept: its lock state could not be read ({exc})"})
+                    continue
+                if lock_state is not None and lock_state[0]:
+                    retained.append({**row, "outcome": "retained-locked", "reason": f"{path} is locked in {repository} ({lock_state[1] or 'no reason given'}); a stray's lock is never dropped"})
+                    continue
                 removed = vcs._run(
                     repository, ["worktree", "remove", "--force", str(path)], check=False
                 )
@@ -64781,11 +64951,11 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
                 retained.append({**row, "outcome": "retained-registration-kept", "reason": f"registration kept: path {path} is present but is not a directory"})
                 continue
             else:
-                retired, reason = _retire_absent_stray_registration(
+                retired, outcome, reason = _retire_absent_stray_registration(
                     config, vcs, repository, path
                 )
                 if not retired:
-                    retained.append({**row, "outcome": "retained-registration-kept", "reason": reason})
+                    retained.append({**row, "outcome": outcome, "reason": reason})
                     continue
             reaped.append({**row, "outcome": "reaped", "rescue_ref": rescue_ref})
     rows = planned if not args.apply else reaped

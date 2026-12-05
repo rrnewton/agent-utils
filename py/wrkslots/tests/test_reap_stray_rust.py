@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import re
 import subprocess
 from pathlib import Path
@@ -22,7 +23,7 @@ from wrkslots.tests.test_reap_stray_worktrees import (
     _stray,
     _write_registry,
 )
-from wrkslots.tests.test_create_text_rust import _fixture, _git, _python_create
+from wrkslots.tests.test_create_text_rust import _fixture, _git, _python_create, _repo
 
 
 AU_ROOT = Path(__file__).resolve().parents[3]
@@ -138,15 +139,35 @@ def test_reap_stray_rust_refuses_active_record_with_deleted_repository(
         assert "does not exist or cannot be resolved" in result.stderr
 
 
-def _absent_shape(base: Path) -> tuple[Path, Path, Path, Path, Path]:
+def _absent_shape(
+    base: Path,
+) -> tuple[Path, Path, Path, Path, Path, Path, Path]:
     root = _fixture(base)
     rc, _out, err = _python_create(root, fmt="json")
     assert rc == 0, err
     slot_checkout = root / "worktrees" / "slot-b" / "repo"
+    nested = slot_checkout / ".Muse" / "worktrees" / "nested-wt"
+    nested.parent.mkdir(parents=True)
+    _git(
+        base / "upstream-repo",
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "nested-work",
+        str(nested),
+        "HEAD",
+    )
     gone = _absent_worktree(base, "gone-stray")
+    gone_two = _absent_worktree(base, "gone-stray-two")
     foreign = _absent_worktree(base, "gone-foreign", lock_reason="keep me")
     own_locked = _absent_worktree(base, "gone-own", lock_reason="in worktrees image")
-    return root, slot_checkout, gone, foreign, own_locked
+    second = base / "second-repo"
+    _repo(second)
+    second_gone = base / "second-gone"
+    _git(second, "worktree", "add", "-q", "-b", "second-work", str(second_gone), "HEAD")
+    shutil.rmtree(second_gone)
+    return root, slot_checkout, nested, gone, gone_two, foreign, own_locked
 
 
 def _outcomes(payload: dict[str, list[dict[str, str]]]) -> dict[str, str]:
@@ -157,14 +178,14 @@ def _outcomes(payload: dict[str, list[dict[str, str]]]) -> dict[str, str]:
     return outcomes
 
 
-def test_reap_absent_stray_rust_matches_python(tmp_path: Path) -> None:
-    # #2497/S3: both editions retire exactly the absent stray's own
-    # registration. The momentarily absent owned sibling and the
-    # foreign-locked entry survive; outcomes agree across editions.
-    rust_root, rust_slot, rust_gone, rust_foreign, rust_own = _absent_shape(
-        tmp_path / "rust"
-    )
-    oracle_root, oracle_slot, _o_gone, _o_foreign, _o_own = _absent_shape(
+def test_reap_absent_stray_rust_refuses_python_serves(tmp_path: Path) -> None:
+    # #2641/#2497 S1: absent stray retirement is Python-served. The
+    # Rust edition refuses absent strays by name and deletes no
+    # admin directory; Python retires exactly the unlocked strays.
+    # Momentarily absent owned and nested registrations and a
+    # second repository's absent registration survive in both.
+    rust_root, rust_slot, rust_nested, *_rust_rest = _absent_shape(tmp_path / "rust")
+    oracle_root, oracle_slot, _o_nested, *_o_rest = _absent_shape(
         tmp_path / "oracle"
     )
     for slot in (rust_slot, oracle_slot):
@@ -181,22 +202,45 @@ def test_reap_absent_stray_rust_matches_python(tmp_path: Path) -> None:
     assert rc == 1
     assert result.returncode == 1, result.stderr
     rust_payload = json.loads(result.stdout)
-    expected = {
+    assert _outcomes(oracle_payload) == {
         "gone-stray": "reaped",
-        "gone-own": "reaped",
-        "gone-foreign": "retained-registration-kept",
+        "gone-stray-two": "reaped",
+        "gone-foreign": "retained-locked",
+        "gone-own": "retained-locked",
     }
-    assert _outcomes(oracle_payload) == expected
-    assert _outcomes(rust_payload) == expected
-    for base, slot, gone, foreign, own in (
-        (tmp_path / "rust", rust_slot, rust_gone, rust_foreign, rust_own),
-        (tmp_path / "oracle", oracle_slot, _o_gone, _o_foreign, _o_own),
-    ):
-        after = _admin_snapshot(base / "upstream-repo")
-        assert str(slot.resolve()) in after
-        assert str(foreign.resolve()) in after
-        assert str(gone.resolve()) not in after
-        assert str(own.resolve()) not in after
+    assert _outcomes(rust_payload) == {
+        "gone-stray": "retained-absent-python-only",
+        "gone-stray-two": "retained-absent-python-only",
+        "gone-foreign": "retained-absent-python-only",
+        "gone-own": "retained-absent-python-only",
+    }
+    rust_after = _admin_snapshot(tmp_path / "rust" / "upstream-repo")
+    for survivor in (rust_slot, rust_nested, *_rust_rest):
+        assert str(survivor.resolve()) in rust_after
+    oracle_after = _admin_snapshot(tmp_path / "oracle" / "upstream-repo")
+    assert str(_o_rest[0].resolve()) not in oracle_after
+    assert str(_o_rest[1].resolve()) not in oracle_after
+    for survivor in (oracle_slot, _o_nested, _o_rest[2], _o_rest[3]):
+        assert str(survivor.resolve()) in oracle_after
+    for base in (tmp_path / "rust", tmp_path / "oracle"):
+        assert str((base / "second-gone").resolve()) in _admin_snapshot(
+            base / "second-repo"
+        )
+
+
+def test_reap_stray_rust_fails_closed_on_malformed_active(tmp_path: Path) -> None:
+    # #2497/S1 N2: an unreadable ACTIVE must refuse the Rust reap,
+    # never silently empty the owned set and reap live checkouts.
+    rust_root = _fixture(tmp_path / "rust")
+    stray = _stray(tmp_path / "rust")
+    active = rust_root / "worktrees" / "ACTIVE.node-a.json"
+    active.write_text("{not json\n")
+    result = _rust(
+        rust_root, tmp_path / "rust" / "upstream-repo", apply=True, fmt="json"
+    )
+    assert result.returncode != 0
+    assert "ACTIVE.node-a.json" in result.stderr
+    assert stray.exists()
 
 
 def test_reap_stray_rust_apply_reaps(tmp_path: Path) -> None:
