@@ -1321,8 +1321,10 @@ only when that marker names it, no veto (`<name>.<hex>.veto`, written when a mar
 removed) stands beside it, it is unlocked, and its path is still missing. Anything else goes
 back to `.git/worktrees/`, so the next retirement proves it again. No removal route runs a repository-wide
 `git worktree prune`, which would also drop other slots' unlocked registrations whose paths are
-unavailable at that moment (an unmounted image). `reap-stray-worktrees` is not a removal route
-and still runs its own prune.
+unavailable at that moment (an unmounted image). `reap-stray-worktrees` retires an absent
+stray's registration the same exact way: only the administrative directory whose `gitdir` names
+the missing path, after the absence, lock and submodule proofs, read back afterwards; an entry
+it keeps is reported `retained-registration-kept` with the reason.
 
 ### Prompt, deterministic teardown: `--unit-proof` (#2392)
 

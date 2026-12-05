@@ -2,15 +2,17 @@
 //!
 //! Reports registrations belonging to no slot and no live process;
 //! with apply, preserves a rescue ref and removes each reapable
-//! registration. Live or unpushed work is retained. Mirrors the
-//! Python edition.
+//! registration. An absent stray's registration is retired exactly
+//! (only its own admin directory, proven by its gitdir, read back
+//! after); no repository-wide prune runs. Live or unpushed work is
+//! retained. Mirrors the Python edition.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::active_state::{load_cfg, slot_directory};
+use crate::active_state::{load_cfg, slot_directory, Cfg};
 use crate::batch_text::sort_keys;
 use crate::finish_write::stored_path;
 use crate::git_storage_state::git_run;
@@ -48,6 +50,595 @@ fn live_use(path: &Path) -> Option<String> {
 
 fn git(repo: &Path, args: &[&str]) -> std::result::Result<String, String> {
     git_run(repo, args)
+}
+
+/// wrkslots' own worktree lock reason, mirroring the Python edition.
+const OWN_WORKTREE_LOCK_REASON: &str = "in worktrees image";
+const GITDIR_FILE_LIMIT: u64 = 64 * 1024;
+const RETIRED_REGISTRATIONS_DIR: &str = "wrkslots-retired-worktrees";
+
+fn norm_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+fn path_forms(path: &Path) -> BTreeSet<PathBuf> {
+    let absolute = norm_path(path);
+    let mut forms = BTreeSet::new();
+    forms.insert(absolute.clone());
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+        if let Ok(real_parent) = std::fs::canonicalize(parent) {
+            forms.insert(real_parent.join(name));
+        }
+    }
+    forms
+}
+
+fn lexists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn mount_entries() -> Result<Vec<crate::image_mounts::MountEntry>> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|error| format!("the mount table cannot be read ({error})"))?;
+    Ok(crate::image_mounts::parse_mountinfo(&text))
+}
+
+/// Why an absent stray path is not proven deleted here, or None.
+/// Mirrors the Python `_stray_absence_unproven`: every spelling
+/// absent, the parent chain reaches a directory, nothing mounted at
+/// or below the path, and -- under the worktrees root of an image
+/// project -- the image mounted here with no unmounted bind target
+/// covering the path.
+fn stray_absence_unproven(cfg: &Cfg, path: &Path) -> Option<String> {
+    for form in path_forms(path) {
+        if lexists(&form) {
+            return Some(format!("path {} exists again", form.display()));
+        }
+    }
+    let mut ancestor = path.parent().map(Path::to_path_buf);
+    while let Some(candidate) = ancestor.clone() {
+        if lexists(&candidate) {
+            break;
+        }
+        ancestor = candidate.parent().map(Path::to_path_buf);
+    }
+    let Some(ancestor) = ancestor else {
+        return Some("no existing parent directory".to_string());
+    };
+    match std::fs::symlink_metadata(&ancestor) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Some(format!("parent {} is not a directory", ancestor.display())),
+        Err(error) => {
+            return Some(format!(
+                "parent {} cannot be inspected ({error})",
+                ancestor.display()
+            ))
+        }
+    }
+    let table = match mount_entries() {
+        Ok(table) => table,
+        Err(reason) => return Some(reason),
+    };
+    for entry in &table {
+        if within(&entry.mount_point, path) {
+            return Some(format!(
+                "a mount at {} covers the absent path",
+                entry.mount_point.display()
+            ));
+        }
+    }
+    if within(path, &cfg.worktrees) && crate::worktrees_image::record_path(&cfg.control).is_file() {
+        let image_dir = crate::worktrees_image::image_mount_dir(&cfg.control);
+        let image_mounted = table.iter().any(|entry| {
+            (entry.mount_point == image_dir || entry.mount_point == cfg.worktrees)
+                && entry.fstype == "btrfs"
+        });
+        if !image_mounted {
+            return Some(format!(
+                "its absence cannot be seen here (the worktrees image is not mounted at {})",
+                image_dir.display()
+            ));
+        }
+        let records = match crate::worktrees_image::load_bind_records(&cfg.control) {
+            Ok(records) => records,
+            Err(error) => {
+                return Some(format!(
+                    "the worktrees-image bind records cannot be read ({error})"
+                ))
+            }
+        };
+        for (key, record) in &records {
+            let Some(target) = &record.target else {
+                continue;
+            };
+            let target = norm_path(Path::new(target));
+            if within(path, &target) && !table.iter().any(|entry| entry.mount_point == target) {
+                return Some(format!(
+                    "the worktrees-image bind record {key} (subvolume {}) still targets {}, which is not mounted here",
+                    record.subvolume,
+                    target.display()
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn listed_worktrees(repository: &Path) -> Result<Vec<PathBuf>> {
+    let listed = git(repository, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut paths = Vec::new();
+    for field in listed.split('\0') {
+        for line in field.lines() {
+            if let Some(value) = line.strip_prefix("worktree ") {
+                paths.push(norm_path(Path::new(value)));
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn worktree_lock_state(
+    repository: &Path,
+    registered: &Path,
+) -> Result<Option<(bool, Option<String>)>> {
+    let listed = git(repository, &["worktree", "list", "--porcelain", "-z"])?;
+    let target = norm_path(registered);
+    let mut current: Option<(PathBuf, bool, Option<String>)> = None;
+    for field in listed.split('\0') {
+        for line in field.lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "worktree" => {
+                    if let Some((path, locked, reason)) = current.take() {
+                        if path == target {
+                            return Ok(Some((locked, reason)));
+                        }
+                    }
+                    current = Some((norm_path(Path::new(value)), false, None));
+                }
+                "locked" => {
+                    if let Some((_, locked, reason)) = current.as_mut() {
+                        *locked = true;
+                        *reason = if value.is_empty() {
+                            None
+                        } else {
+                            Some(value.to_string())
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    match current {
+        Some((path, locked, reason)) if path == target => Ok(Some((locked, reason))),
+        _ => Ok(None),
+    }
+}
+
+fn common_directory(repository: &Path) -> Result<PathBuf> {
+    let out = git(repository, &["rev-parse", "--git-common-dir"])?;
+    let raw = out.trim();
+    let path = PathBuf::from(raw);
+    Ok(norm_path(&if path.is_absolute() {
+        path
+    } else {
+        repository.join(path)
+    }))
+}
+
+/// Every linked-worktree admin directory: name -> (checkout, lock,
+/// HEAD), mirroring the Python `_registration_admin_entries`.
+/// Fail-closed: an unreadable entry is an error, never skipped past.
+fn admin_entries(
+    common: &Path,
+) -> Result<std::collections::BTreeMap<String, (PathBuf, Option<String>, String)>> {
+    let root = common.join("worktrees");
+    let mut entries = std::collections::BTreeMap::new();
+    let listing = match std::fs::read_dir(&root) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+        Err(error) => {
+            return Err(format!(
+            "cannot read {} to count the registrations of the path ({error}); nothing was changed",
+            root.display()
+        ))
+        }
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in listing {
+        let entry = entry.map_err(|error| {
+            format!(
+                "cannot read {} to count the registrations of the path ({error}); nothing was changed",
+                root.display()
+            )
+        })?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    for name in names {
+        let admin = root.join(&name);
+        let metadata = match std::fs::symlink_metadata(&admin) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot read {} to count the registrations of the path ({error}); nothing was changed",
+                    admin.display()
+                ))
+            }
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let gitdir_path = admin.join("gitdir");
+        let gitdir_metadata = match std::fs::symlink_metadata(&gitdir_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot read {} to count the registrations of the path ({error}); nothing was changed",
+                    gitdir_path.display()
+                ))
+            }
+        };
+        if !gitdir_metadata.is_file() || gitdir_metadata.len() > GITDIR_FILE_LIMIT {
+            return Err(format!(
+                "cannot read {} to count the registrations of the path (not a readable gitdir file); nothing was changed",
+                gitdir_path.display()
+            ));
+        }
+        let text = std::fs::read(&gitdir_path).map_err(|error| {
+            format!(
+                "cannot read {} to count the registrations of the path ({error}); nothing was changed",
+                gitdir_path.display()
+            )
+        })?;
+        let named = String::from_utf8_lossy(&text).trim().to_string();
+        if named.is_empty() {
+            return Err(format!(
+                "cannot read {} to count the registrations of the path (not a readable gitdir file); nothing was changed",
+                gitdir_path.display()
+            ));
+        }
+        let named_path = PathBuf::from(&named);
+        let named_path = if named_path.is_absolute() {
+            named_path
+        } else {
+            admin.join(named_path)
+        };
+        let checkout = norm_path(&named_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| norm_path(&named_path));
+        let mut texts: std::collections::BTreeMap<&str, Option<String>> =
+            std::collections::BTreeMap::new();
+        for field in ["locked", "HEAD"] {
+            match std::fs::read_to_string(admin.join(field)) {
+                Ok(value) => {
+                    texts.insert(field, Some(value.trim().to_string()));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    texts.insert(field, None);
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot read {} to count the registrations of the path ({error}); nothing was changed",
+                        admin.join(field).display()
+                    ))
+                }
+            }
+        }
+        entries.insert(
+            name,
+            (
+                checkout,
+                texts.get("locked").cloned().unwrap_or_default(),
+                texts
+                    .get("HEAD")
+                    .cloned()
+                    .unwrap_or_default()
+                    .unwrap_or_default(),
+            ),
+        );
+    }
+    Ok(entries)
+}
+
+/// Whether the private submodule admin inside one admin directory
+/// can be counted completely: a bounded walk that never follows a
+/// symlink and fails on any unreadable entry.
+fn submodule_inventory_complete(admin: &Path) -> Result<()> {
+    fn walk(dir: &Path, seen: &mut usize, depth: usize) -> Result<()> {
+        if depth > 32 {
+            return Err("the private submodule walk exceeded its depth bound".to_string());
+        }
+        let listing = std::fs::read_dir(dir)
+            .map_err(|error| format!("cannot list {} ({error})", dir.display()))?;
+        for entry in listing {
+            let entry =
+                entry.map_err(|error| format!("cannot list {} ({error})", dir.display()))?;
+            *seen += 1;
+            if *seen > 100_000 {
+                return Err("the private submodule walk exceeded its entry bound".to_string());
+            }
+            let metadata = std::fs::symlink_metadata(entry.path())
+                .map_err(|error| format!("cannot inspect {} ({error})", entry.path().display()))?;
+            if metadata.is_dir() {
+                walk(&entry.path(), seen, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+    let modules = admin.join("modules");
+    if !lexists(&modules) {
+        return Ok(());
+    }
+    let mut seen = 0usize;
+    walk(&modules, &mut seen, 0)
+}
+
+/// Move one inspected admin directory out, re-prove it, delete it.
+/// Mirrors the Python `_retire_one`: the moved entry must still be
+/// the inspected directory (dev/ino), its gitdir must still name a
+/// target, it must be unlocked and its checkout still absent; a
+/// durable proof marker precedes the delete, and any failure puts
+/// the entry back or parks it `.kept`.
+fn retire_one_admin(common: &Path, name: &str, forms: &BTreeSet<PathBuf>) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let admin_root = common.join("worktrees");
+    let admin = admin_root.join(name);
+    let inspected = std::fs::symlink_metadata(&admin)
+        .map_err(|error| format!("cannot inspect {} ({error})", admin.display()))?;
+    let identity = (inspected.dev(), inspected.ino());
+    if lexists(&admin.join("locked")) {
+        return Err("kept-locked".to_string());
+    }
+    let retired_root = common.join(RETIRED_REGISTRATIONS_DIR);
+    std::fs::create_dir_all(&retired_root)
+        .map_err(|error| format!("cannot create {} ({error})", retired_root.display()))?;
+    let retired_file = std::fs::File::open(&retired_root)
+        .map_err(|error| format!("cannot open {} ({error})", retired_root.display()))?;
+    crate::ensure_states::flock_wait(
+        &retired_file,
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    )
+    .map_err(|error| {
+        format!(
+            "{} is locked by another retirement; kept ({error})",
+            retired_root.display()
+        )
+    })?;
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let moved_name = format!("{name}.{suffix}");
+    let moved = retired_root.join(&moved_name);
+    std::fs::rename(&admin, &moved)
+        .map_err(|error| format!("cannot move {} aside ({error})", admin.display()))?;
+    let proof_path = retired_root.join(format!("{moved_name}.proven"));
+    let put_back = |why: String| -> String {
+        let _ = std::fs::remove_file(&proof_path);
+        match std::fs::rename(&moved, &admin) {
+            Ok(()) => why,
+            Err(error) => {
+                let parked = retired_root.join(format!("{moved_name}.kept"));
+                match std::fs::rename(&moved, &parked) {
+                    Ok(()) => format!(
+                        "{why}; put back failed ({error}); left at {}",
+                        parked.display()
+                    ),
+                    Err(park_error) => format!(
+                        "{why}; put back failed ({error}); parking failed ({park_error}); left at {}",
+                        moved.display()
+                    ),
+                }
+            }
+        }
+    };
+    let recheck = (|| -> Result<()> {
+        let found = std::fs::symlink_metadata(&moved)
+            .map_err(|error| format!("cannot inspect the moved entry ({error})"))?;
+        if (found.dev(), found.ino()) != identity {
+            return Err(
+                "kept: the entry moved was not the directory inspected (its name was reused)"
+                    .to_string(),
+            );
+        }
+        // Re-read this entry's gitdir from the moved directory itself.
+        let gitdir_text = std::fs::read_to_string(moved.join("gitdir"))
+            .map_err(|error| format!("kept: its gitdir changed while it was retired ({error})"))?;
+        let named = PathBuf::from(gitdir_text.trim());
+        let named = if named.is_absolute() {
+            named
+        } else {
+            moved.join(named)
+        };
+        let checkout = norm_path(&named)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| norm_path(&named));
+        if path_forms(&checkout).is_disjoint(forms) {
+            return Err("kept: its gitdir changed while it was retired".to_string());
+        }
+        if lexists(&moved.join("locked")) {
+            return Err("kept-locked".to_string());
+        }
+        for form in forms {
+            if lexists(form) {
+                return Err("kept-path-exists".to_string());
+            }
+        }
+        Ok(())
+    })();
+    if let Err(why) = recheck {
+        return Err(put_back(why));
+    }
+    let proof = format!("{}:{}\n", identity.0, identity.1);
+    if let Err(error) = std::fs::write(&proof_path, proof) {
+        return Err(put_back(format!(
+            "kept: it could not be re-checked after the move ({error})"
+        )));
+    }
+    match std::fs::remove_dir_all(&moved) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&proof_path);
+            Ok(())
+        }
+        Err(error) => Err(put_back(format!(
+            "kept: the retired entry could not be deleted ({error})"
+        ))),
+    }
+}
+
+/// Retire exactly one absent stray registration; (retired, reason).
+/// Mirrors the Python `_retire_absent_stray_registration`.
+fn retire_absent_stray_registration(cfg: &Cfg, repository: &Path, path: &Path) -> (bool, String) {
+    let kept = |reason: String| (false, reason);
+    if let Some(unproven) = stray_absence_unproven(cfg, path) {
+        return kept(format!("registration kept: {unproven}"));
+    }
+    let forms = path_forms(path);
+    let common = match common_directory(repository) {
+        Ok(common) => common,
+        Err(error) => return kept(format!("registration kept: {error}")),
+    };
+    let entries = match admin_entries(&common) {
+        Ok(entries) => entries,
+        Err(error) => return kept(format!("registration kept: {error}")),
+    };
+    let matches: Vec<(&String, &(PathBuf, Option<String>, String))> = entries
+        .iter()
+        .filter(|(_, entry)| !path_forms(&entry.0).is_disjoint(&forms))
+        .collect();
+    let listed: Vec<PathBuf> = match listed_worktrees(repository) {
+        Ok(listed) => listed
+            .into_iter()
+            .filter(|listed_path| !path_forms(listed_path).is_disjoint(&forms))
+            .collect(),
+        Err(error) => return kept(format!("registration kept: {error}")),
+    };
+    if matches.is_empty() {
+        if listed.is_empty() {
+            return (
+                true,
+                "registration already gone; read back unlisted".to_string(),
+            );
+        }
+        return kept(format!(
+            "no admin directory under {} has a gitdir naming {}; the registration is kept",
+            common.join("worktrees").display(),
+            path.display()
+        ));
+    }
+    if matches.len() != 1 {
+        return kept(format!(
+            "{} admin directories under {} name {}; expected exactly one; the registration is kept",
+            matches.len(),
+            common.join("worktrees").display(),
+            path.display()
+        ));
+    }
+    if listed.len() != 1 {
+        return kept(format!(
+            "Git lists {} spellings of {} in {}; expected exactly one; the registration is kept",
+            listed.len(),
+            path.display(),
+            repository.display()
+        ));
+    }
+    let (admin, (_named, lock, _head)) = matches[0];
+    let registered = listed[0].clone();
+    let state = match worktree_lock_state(repository, &registered) {
+        Ok(state) => state,
+        Err(error) => return kept(format!("registration kept: {error}")),
+    };
+    let agrees = match &state {
+        Some((locked, reason)) => {
+            *locked == lock.is_some()
+                && match lock {
+                    Some(expected) => reason.as_deref().unwrap_or("") == expected.as_str(),
+                    None => true,
+                }
+        }
+        None => false,
+    };
+    if !agrees {
+        return kept(format!(
+            "Git's lock state for {} disagrees with its admin directory {admin}; the registration is kept",
+            registered.display()
+        ));
+    }
+    if let Some(lock) = lock {
+        if lock != OWN_WORKTREE_LOCK_REASON {
+            return kept(format!(
+                "registration kept: {} is locked in {} ({}); only wrkslots' own lock ({OWN_WORKTREE_LOCK_REASON:?}) is ever dropped",
+                registered.display(),
+                repository.display(),
+                if lock.is_empty() { "no reason given" } else { lock.as_str() }
+            ));
+        }
+    }
+    if let Err(error) = submodule_inventory_complete(&common.join("worktrees").join(admin)) {
+        return kept(format!(
+            "registration kept: the private submodule repositories inside it cannot be counted: {error}"
+        ));
+    }
+    if let Some(unproven) = stray_absence_unproven(cfg, path) {
+        return kept(format!("registration kept: {unproven}"));
+    }
+    if lock.is_some() {
+        let _ = git(
+            repository,
+            &["worktree", "unlock", &registered.to_string_lossy()],
+        );
+    }
+    let retired = retire_one_admin(&common, admin, &forms);
+    let still_listed = listed_worktrees(repository)
+        .map(|listed| {
+            listed
+                .iter()
+                .any(|listed_path| !path_forms(listed_path).is_disjoint(&forms))
+        })
+        .unwrap_or(true);
+    match retired {
+        Ok(()) if !lexists(&common.join("worktrees").join(admin)) && !still_listed => {
+            (true, "exactly this registration retired; read back unlisted".to_string())
+        }
+        Ok(()) => kept(format!(
+            "registration kept: the exact retirement kept {admin} in {}; read back still registered",
+            repository.display()
+        )),
+        Err(reason) => kept(format!(
+            "registration kept: the exact retirement kept {admin} in {} ({reason}); read back still registered",
+            repository.display()
+        )),
+    }
 }
 
 pub(crate) fn reap_stray_worktrees(
@@ -265,25 +856,71 @@ pub(crate) fn reap_stray_worktrees(
                     continue;
                 }
             }
-            let removed = if path.exists() {
-                git(
+            if path.exists() {
+                if let Ok(Some((true, reason))) = worktree_lock_state(repository, &path) {
+                    if reason.as_deref() == Some(OWN_WORKTREE_LOCK_REASON) {
+                        let _ = git(repository, &["worktree", "unlock", &path.to_string_lossy()]);
+                    }
+                }
+                match git(
                     repository,
                     &["worktree", "remove", "--force", &path.to_string_lossy()],
-                )
+                ) {
+                    Ok(_) => {
+                        let forms = path_forms(&path);
+                        let still_listed = listed_worktrees(repository)
+                            .map(|listed| {
+                                listed
+                                    .iter()
+                                    .any(|listed_path| !path_forms(listed_path).is_disjoint(&forms))
+                            })
+                            .unwrap_or(true);
+                        if still_listed {
+                            retained.push(json!({
+                                "repository": row["repository"], "path": row["path"],
+                                "head": row["head"], "branch": row["branch"],
+                                "outcome": "retained-registration-kept",
+                                "reason": "registration kept: Git still lists the path after the removal; read back still registered",
+                            }));
+                        } else {
+                            stray.push(json!({
+                                "repository": row["repository"], "path": row["path"],
+                                "head": row["head"], "branch": row["branch"],
+                                "outcome": "reaped", "rescue_ref": rescue_ref,
+                            }));
+                        }
+                    }
+                    Err(error) => retained.push(json!({
+                        "repository": row["repository"], "path": row["path"],
+                        "head": row["head"], "branch": row["branch"],
+                        "outcome": "retained-remove-failed", "reason": error,
+                    })),
+                }
+            } else if lexists(&path) {
+                retained.push(json!({
+                    "repository": row["repository"], "path": row["path"],
+                    "head": row["head"], "branch": row["branch"],
+                    "outcome": "retained-registration-kept",
+                    "reason": format!(
+                        "registration kept: path {} is present but is not a directory",
+                        path.display()
+                    ),
+                }));
             } else {
-                git(repository, &["worktree", "prune", "--expire", "now"])
-            };
-            match removed {
-                Ok(_) => stray.push(json!({
-                    "repository": row["repository"], "path": row["path"],
-                    "head": row["head"], "branch": row["branch"],
-                    "outcome": "reaped", "rescue_ref": rescue_ref,
-                })),
-                Err(error) => retained.push(json!({
-                    "repository": row["repository"], "path": row["path"],
-                    "head": row["head"], "branch": row["branch"],
-                    "outcome": "retained-remove-failed", "reason": error,
-                })),
+                let (retired, reason) = retire_absent_stray_registration(&cfg, repository, &path);
+                if retired {
+                    stray.push(json!({
+                        "repository": row["repository"], "path": row["path"],
+                        "head": row["head"], "branch": row["branch"],
+                        "outcome": "reaped", "rescue_ref": rescue_ref,
+                    }));
+                } else {
+                    retained.push(json!({
+                        "repository": row["repository"], "path": row["path"],
+                        "head": row["head"], "branch": row["branch"],
+                        "outcome": "retained-registration-kept", "reason": reason,
+                    }));
+                }
             }
         }
     }
@@ -647,4 +1284,20 @@ pub(crate) fn doctor_stray_worktrees(
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Pin (#2497/S3): no repository-wide worktree prune call site
+    /// returns to this module. The pattern is assembled so this
+    /// test's own text does not match it.
+    #[test]
+    fn no_repository_wide_worktree_prune_call_site() {
+        let source = include_str!("reap_strays.rs");
+        let pattern = format!("\"worktree\", \"{}\"", "prune");
+        assert!(
+            !source.contains(&pattern),
+            "repository-wide worktree prune call site reintroduced"
+        );
+    }
 }

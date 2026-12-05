@@ -9,9 +9,11 @@ with unpushed commits is retained. Temporary fixtures only.
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import io
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -19,7 +21,7 @@ import pytest
 
 from wrkslots import cli as wrkslots_cli
 
-from wrkslots.tests.test_create_text_rust import _fixture, _git
+from wrkslots.tests.test_create_text_rust import _fixture, _git, _python_create
 
 
 def _stray(base: Path) -> Path:
@@ -287,6 +289,105 @@ def test_reap_stray_apply_skips_archived_record_with_deleted_repository(
     assert [row["slot"] for row in payload["unresolvable_archives"]] == ["slot-gone"]
     assert payload["stray"][0]["outcome"] == "reaped"
     assert not stray.exists()
+
+
+def _admin_snapshot(upstream: Path) -> dict[str, tuple[bytes, bytes | None, bytes]]:
+    """Admin directories keyed by the checkout path their gitdir names."""
+
+    snapshot: dict[str, tuple[bytes, bytes | None, bytes]] = {}
+    admin_root = upstream / ".git" / "worktrees"
+    if not admin_root.is_dir():
+        return snapshot
+    for admin in sorted(admin_root.iterdir()):
+        if not admin.is_dir():
+            continue
+        gitdir = (admin / "gitdir").read_bytes()
+        locked_path = admin / "locked"
+        locked = locked_path.read_bytes() if locked_path.exists() else None
+        head = (admin / "HEAD").read_bytes()
+        checkout = str(Path(gitdir.decode().strip()).parent.resolve())
+        snapshot[checkout] = (gitdir, locked, head)
+    return snapshot
+
+
+def _absent_worktree(base: Path, name: str, *, lock_reason: str | None = None) -> Path:
+    upstream = base / "upstream-repo"
+    path = base / name
+    _git(upstream, "worktree", "add", "-q", "-b", f"{name}-work", str(path), "HEAD")
+    if lock_reason is not None:
+        _git(upstream, "worktree", "lock", "--reason", lock_reason, str(path))
+    shutil.rmtree(path)
+    return path
+
+
+def test_reap_absent_stray_retires_only_its_own_registration(tmp_path: Path) -> None:
+    # #2497/S3: an absent stray's registration is retired exactly.
+    # A momentarily absent owned sibling and a foreign-locked absent
+    # entry survive byte-identical; a self-locked absent entry is
+    # truthfully reaped (its own lock dropped, read back gone).
+    root = _fixture(tmp_path / "case")
+    rc, _out, err = _python_create(root, fmt="json")
+    assert rc == 0, err
+    upstream = tmp_path / "case" / "upstream-repo"
+    slot_checkout = root / "worktrees" / "slot-b" / "repo"
+    assert slot_checkout.is_dir()
+    gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    foreign = _absent_worktree(tmp_path / "case", "gone-foreign", lock_reason="keep me")
+    own_locked = _absent_worktree(
+        tmp_path / "case", "gone-own", lock_reason="in worktrees image"
+    )
+    before = _admin_snapshot(upstream)
+    assert str(slot_checkout.resolve()) in before
+    assert str(gone.resolve()) in before and str(foreign.resolve()) in before and str(own_locked.resolve()) in before
+    # The owned sibling is momentarily absent while the reap runs.
+    slot_checkout.rename(slot_checkout.with_name("repo-aside"))
+    try:
+        rc, out = _run(root, apply=True, fmt="json")
+    finally:
+        slot_checkout.with_name("repo-aside").rename(slot_checkout)
+    assert rc == 1  # the foreign-locked entry is retained
+    payload = json.loads(out)
+    reaped = {row["path"]: row["outcome"] for row in payload["stray"]}
+    retained = {row["path"]: row for row in payload["retained"]}
+    assert reaped == {str(gone): "reaped", str(own_locked): "reaped"}
+    assert retained[str(foreign)]["outcome"] == "retained-registration-kept"
+    assert "locked" in retained[str(foreign)]["reason"]
+    assert str(slot_checkout) not in reaped and str(slot_checkout) not in retained
+    after = _admin_snapshot(upstream)
+    assert after[str(slot_checkout.resolve())] == before[str(slot_checkout.resolve())]
+    assert after[str(foreign.resolve())] == before[str(foreign.resolve())]
+    assert str(gone.resolve()) not in after and str(own_locked.resolve()) not in after
+    listed = _git(upstream, "worktree", "list", "--porcelain")
+    assert str(slot_checkout) in listed and str(foreign) in listed
+    assert str(gone) not in listed and str(own_locked) not in listed
+
+
+def test_no_repository_wide_worktree_prune_in_product_code() -> None:
+    # #2497/S3 pin: no repository-wide `git worktree prune` call site
+    # in either edition's wrkslots product code. Scope is wrkslots
+    # only (other tools' own clones are out of scope).
+    root = Path(__file__).resolve().parents[3]
+    offenders: list[str] = []
+    for source in sorted((root / "py" / "wrkslots").glob("*.py")):
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.List, ast.Tuple)):
+                continue
+            values = [
+                elt.value
+                for elt in node.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+            if any(
+                pair == ("worktree", "prune")
+                for pair in zip(values, values[1:], strict=False)
+            ):
+                offenders.append(f"{source.name}:{node.lineno}")
+    rust_pattern = '"worktree", "prune"'
+    for source in sorted((root / "rs" / "wrkslotsd" / "src").glob("*.rs")):
+        if rust_pattern in source.read_text(encoding="utf-8"):
+            offenders.append(source.name)
+    assert offenders == []
 
 
 def test_reap_stray_unpushed_is_retained(tmp_path: Path) -> None:
