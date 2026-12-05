@@ -691,6 +691,23 @@ fn a_crash_between_publication_and_the_directory_move_recovers_with_one_history_
     assert!(!registry(&fixture).join("agents/worker").exists());
 }
 
+#[test]
+fn invalid_rename_journal_error_masks_the_token_in_its_path() {
+    // #2743: a journal named after its token must not print the token when
+    // it fails validation.
+    let token = "0123456789abcdef0123456789abcdef";
+    let path = PathBuf::from(format!("/registry/.renames/{token}.json"));
+    let error = RenameJournal::parse(&json!({}), &path).unwrap_err();
+    assert!(error.to_string().contains("invalid rename journal"), "{error}");
+    assert!(!error.to_string().contains(token), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&crate::subagents::token_marker(token)),
+        "{error}"
+    );
+}
+
 fn alias_document(fixture: &Fixture, old: &str) -> Value {
     agent::read_private_json(&registry(fixture).join(format!("aliases/{old}.json"))).unwrap()
 }

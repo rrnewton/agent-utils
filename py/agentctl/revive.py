@@ -906,7 +906,7 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
                     _ready(manager, prospective, original, cast(dict[str, object], journal["proof"]))
                 except HerdrRunError as exc:
                     raise AgentDeliveryError(
-                        f"retained revive candidate cannot be verified: {exc}; inspect {_candidate / 'agent.json'} "
+                        f"retained revive candidate cannot be verified: {exc}; inspect {display_token_shapes(str(_candidate / 'agent.json'))} "
                         "and its recorded terminal; no automatic relaunch"
                     ) from exc
             current = _proof(manager, original)
@@ -1177,7 +1177,7 @@ def _complete_locked(manager: ManagedAgents, journal: dict[str, object]) -> dict
                 _ready(manager, recovered, original, cast(dict[str, object], journal["proof"]))
             except HerdrRunError as exc:
                 raise AgentDeliveryError(
-                    f"revive launch is incomplete; inspect {stage / 'agent.json'} and its recorded terminal. "
+                    f"revive launch is incomplete; inspect {display_token_shapes(str(stage / 'agent.json'))} and its recorded terminal. "
                     f"Use `agentctl revive {name} --dry-run`, then rerun `agentctl revive {name}` "
                     "after the saved process and terminal anchors can be verified; no second harness was launched"
                 ) from exc
@@ -1633,7 +1633,7 @@ def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected
                 candidate.lifecycle = "launch_failed"
                 candidate.error = "revive launch failed; inspect its retained terminal" if policy.environment else str(exc)
                 manager._save(candidate)
-                raise AgentDeliveryError(f"revive launch failed; inspect {stage / 'agent.json'} and its terminal; rerun `agentctl revive {name}`") from exc
+                raise AgentDeliveryError(f"revive launch failed; inspect {display_token_shapes(str(stage / 'agent.json'))} and its terminal; rerun `agentctl revive {name}`") from exc
         return _complete(manager, journal)
 
 

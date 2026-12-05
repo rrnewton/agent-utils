@@ -111,12 +111,9 @@ def token_matches(expected: str, actual: str) -> bool:
     return expected == actual
 
 
-_TOKEN_SHAPE_RUN = re.compile(r"\d{10,}-\d+|[0-9a-f]{32,}")
-
-
 def display_token_shapes(name: str) -> str:
     """A directory or file name as it may be shown: token-shaped segments become markers."""
-    return _TOKEN_SHAPE_RUN.sub(lambda m: token_marker(m.group(0)), name)
+    return agent.display_token_shapes(name)
 
 
 def token_display(value: str) -> str:
@@ -135,7 +132,7 @@ _ID_KEYS = frozenset({"message_id", "session", "session_id", "request_id", "goal
 def _collect_tokens(value: object, parent: str, tokens: list[str]) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
-            if key in ("token", "previous_token", "designated_token") and parent != "takeover":
+            if key in ("token", "previous_token", "designated_token", "new_token", "old_token") and parent != "takeover":
                 if isinstance(item, str):
                     tokens.append(item)
             elif key == "former_tokens" and isinstance(item, list):
@@ -194,7 +191,7 @@ def redact_token_values(value: object) -> object:
             own = item.get("name") if isinstance(item.get("name"), str) else name
             out: dict[str, object] = {}
             for key, sub in item.items():
-                if key in ("token", "previous_token", "designated_token") and parent != "takeover" and isinstance(sub, str):
+                if key in ("token", "previous_token", "designated_token", "new_token", "old_token") and parent != "takeover" and isinstance(sub, str):
                     out[key] = token_marker(sub)
                 elif key == "former_tokens" and isinstance(sub, list):
                     out[key] = [token_marker(str(v)) for v in sub]
@@ -2805,7 +2802,7 @@ class ManagedAgents:
         except OSError as exc:
             raise AgentDeliveryError(
                 f"cannot archive agent {display_token_shapes(str(source))} as "
-                f"{display_token_shapes(str(destination))}: {exc.strerror or exc}"
+                f"{display_token_shapes(str(destination))}: {exc.strerror or f'errno {exc.errno}'}"
             ) from exc
         agent._fsync_dir(str(archive))
         agent._fsync_dir(str(source.parent))

@@ -334,7 +334,8 @@ fn overwrite_refusal_masks_the_token_in_its_archive_path() {
     // #2743: refusing to overwrite an archive names it with the marker.
     let (fixture, record) = adopted();
     let archive = fixture.root.join("registry/archive");
-    fs::create_dir_all(archive.join(format!("foreign-{}", record.token))).unwrap();
+    DirBuilder::new().mode(0o700).create(&archive).unwrap();
+    fs::create_dir(archive.join(format!("foreign-{}", record.token))).unwrap();
     let error = fixture
         .manager()
         .archive_destination(&record)

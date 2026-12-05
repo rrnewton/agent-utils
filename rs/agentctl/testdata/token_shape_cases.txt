@@ -1,0 +1,16 @@
+worker-0123456789abcdef0123456789abcdef	worker-<marker:0123456789abcdef0123456789abcdef>
+worker-abcdef0123456789abcdef0123456789	worker-<marker:abcdef0123456789abcdef0123456789>
+worker-1796397645818201107-3660124	worker-<marker:1796397645818201107-3660124>
+.orphan-0123456789abcdef0123456789abcdef-journal1	.orphan-<marker:0123456789abcdef0123456789abcdef>-journal1
+foreign-0123456789abcdef0123456789abcdef-adopt-failed	foreign-<marker:0123456789abcdef0123456789abcdef>-adopt-failed
+.renames/0123456789abcdef0123456789abcdef.json	.renames/<marker:0123456789abcdef0123456789abcdef>.json
+.revives/0123456789abcdef0123456789abcdef.json	.revives/<marker:0123456789abcdef0123456789abcdef>.json
+.revives/0123456789abcdef0123456789abcdef/new/agent.json	.revives/<marker:0123456789abcdef0123456789abcdef>/new/agent.json
+/r/archive/worker-0123456789abcdef0123456789abcdef	/r/archive/worker-<marker:0123456789abcdef0123456789abcdef>
+/r/archive/worker-1796397645818201107-3660124/runtime	/r/archive/worker-<marker:1796397645818201107-3660124>/runtime
+worker-deadbeef	worker-deadbeef
+550e8400-e29b-41d4-a716-446655440000	550e8400-e29b-41d4-a716-446655440000
+worker-stale-place	worker-stale-place
+worker-stale-0123456789abcdef	worker-stale-0123456789abcdef
+e1796397645818201107-3660124	e1796397645818201107-3660124
+worker-ABCDEF0123456789ABCDEF0123456789	worker-ABCDEF0123456789ABCDEF0123456789

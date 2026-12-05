@@ -83,6 +83,84 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub fn io_error(action: &str, path: &Path, error: io::Error) -> Error {
     Error::new(
         ErrorKind::Io,
-        format!("cannot {action} {}: {error}", path.display()),
+        format!("cannot {action} {}: {error}", display_path(path)),
     )
+}
+
+/// A path as it may be shown in an error: token-shaped segments (a
+/// `<nanos>-<pid>` generation or a 32+ lowercase-hex generation, as in
+/// `archive/NAME-<token>` or `.revives/<token>.json`) become their
+/// `sha256:<12 hex>` markers, so an error never prints a record token.
+#[must_use]
+pub fn display_path(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let text = path.display().to_string();
+    let is_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if is_hex(bytes[index]) {
+            let start = index;
+            while index < bytes.len() && is_hex(bytes[index]) {
+                index += 1;
+            }
+            let run = &text[start..index];
+            let digits = run.bytes().all(|byte| byte.is_ascii_digit());
+            if digits
+                && run.len() >= 10
+                && index < bytes.len()
+                && bytes[index] == b'-'
+                && index + 1 < bytes.len()
+                && bytes[index + 1].is_ascii_digit()
+            {
+                let mut end = index + 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                out.push_str(&format!(
+                    "sha256:{:.12}",
+                    format!("{:x}", Sha256::digest(&text[start..end]))
+                ));
+                index = end;
+                continue;
+            }
+            if run.len() >= 32 {
+                out.push_str(&format!(
+                    "sha256:{:.12}",
+                    format!("{:x}", Sha256::digest(run.as_bytes()))
+                ));
+                continue;
+            }
+            out.push_str(run);
+            continue;
+        }
+        let width = text[index..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&text[index..index + width]);
+        index += width;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_errors_mask_token_shaped_path_segments() {
+        // #2743: a failure on a token-named path never prints the token.
+        let token = "0123456789abcdef0123456789abcdef";
+        let error = io_error(
+            "make abandoned revive attempt private",
+            Path::new(&format!("/registry/.revives/.abandoned/{token}-123")),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        );
+        assert!(!error.to_string().contains(token), "{error}");
+        assert!(error.to_string().contains("sha256:"), "{error}");
+        assert_eq!(
+            display_path(Path::new("/registry/agents/worker/agent.json")),
+            "/registry/agents/worker/agent.json"
+        );
+    }
 }

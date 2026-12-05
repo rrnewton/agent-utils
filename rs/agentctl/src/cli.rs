@@ -3866,10 +3866,12 @@ impl Cli {
 /// Print the final error line. In the service log it starts with the UTC time, like every other
 /// service log line, so the log shows when the service stopped as well as why.
 fn print_failure(service_log: bool, message: std::fmt::Arguments<'_>) {
+    // No failure text prints a record token, whatever path it names.
+    let shown = crate::subagents::display_token_shapes(&message.to_string());
     if service_log {
-        crate::chat_service::service_log(format_args!("agentctl: {message}"));
+        crate::chat_service::service_log(format_args!("agentctl: {shown}"));
     } else {
-        eprintln!("agentctl: {message}");
+        eprintln!("agentctl: {shown}");
     }
 }
 
@@ -3942,7 +3944,7 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                 for (key, item) in map {
                     if matches!(
                         key.as_str(),
-                        "token" | "previous_token" | "designated_token"
+                        "token" | "previous_token" | "designated_token" | "new_token" | "old_token"
                     ) && parent != "takeover"
                     {
                         if let Some(token) = item.as_str() {
@@ -4030,7 +4032,7 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                 for (key, item) in map.iter_mut() {
                     if matches!(
                         key.as_str(),
-                        "token" | "previous_token" | "designated_token"
+                        "token" | "previous_token" | "designated_token" | "new_token" | "old_token"
                     ) && parent != "takeover"
                     {
                         if let Some(token) = item.as_str() {
@@ -9220,6 +9222,7 @@ mod tests {
             "archive": "/registry/archive/worker-1700000000000000000-4242",
             "runtime_home": "/registry/archive/worker-1700000000000000000-4242/runtime",
             "headless": {"takeover": {"token": "takeover-nonce-1"}},
+            "abandoned_candidate": {"new_token": "0123456789abcdef0123456789abcdef", "old_token": "1700000000000000001-4242"},
             "message_id": "1700000000000000000-4242",
         });
         redact_token_value_tree(&mut parsed);
@@ -9247,6 +9250,14 @@ mod tests {
         assert_eq!(
             parsed["headless"]["takeover"]["token"],
             json!("takeover-nonce-1")
+        );
+        assert_eq!(
+            parsed["abandoned_candidate"]["new_token"],
+            json!(crate::subagents::token_marker("0123456789abcdef0123456789abcdef"))
+        );
+        assert_eq!(
+            parsed["abandoned_candidate"]["old_token"],
+            json!(crate::subagents::token_marker("1700000000000000001-4242"))
         );
     }
 
@@ -9282,37 +9293,22 @@ mod tests {
 
     #[test]
     fn display_token_shapes_masks_token_shaped_segments() {
-        // #2743 shared table (same cases in the Python test): digit-led and
-        // letter-led 32-hex, nanos-pid, and names that must stay readable.
-        let marker = crate::subagents::token_marker;
-        for (raw, shown) in [
-            (
-                "worker-0123456789abcdef0123456789abcdef",
-                format!("worker-{}", marker("0123456789abcdef0123456789abcdef")),
-            ),
-            (
-                "worker-abcdef0123456789abcdef0123456789",
-                format!("worker-{}", marker("abcdef0123456789abcdef0123456789")),
-            ),
-            (
-                "worker-1796397645818201107-3660124",
-                format!("worker-{}", marker("1796397645818201107-3660124")),
-            ),
-            (
-                ".orphan-0123456789abcdef0123456789abcdef-journal1",
-                format!(".orphan-{}-journal1", marker("0123456789abcdef0123456789abcdef")),
-            ),
-            (
-                "foreign-0123456789abcdef0123456789abcdef-adopt-failed",
-                format!("foreign-{}-adopt-failed", marker("0123456789abcdef0123456789abcdef")),
-            ),
-            ("worker-deadbeef", "worker-deadbeef".to_owned()),
-            (
-                "550e8400-e29b-41d4-a716-446655440000",
-                "550e8400-e29b-41d4-a716-446655440000".to_owned(),
-            ),
-            ("worker-stale-place", "worker-stale-place".to_owned()),
-        ] {
+        // #2743 shared table (one fixture file, read by both editions):
+        // digit-led and letter-led 32-hex, nanos-pid, the .renames/,
+        // .revives/ and /archive/ path shapes, and names that stay readable.
+        let cases = include_str!("../testdata/token_shape_cases.txt");
+        for line in cases.lines().filter(|line| !line.trim().is_empty()) {
+            let (raw, shown) = line.split_once('\t').expect("tab-separated case");
+            let shown = {
+                let mut out = shown.to_owned();
+                while let Some(at) = out.find("<marker:") {
+                    let end = out[at..].find('>').expect("marker placeholder") + at;
+                    let token = &out[at + "<marker:".len()..end];
+                    let marker = crate::subagents::token_marker(token);
+                    out.replace_range(at..=end, &marker);
+                }
+                out
+            };
             assert_eq!(crate::subagents::display_token_shapes(raw), shown, "{raw}");
         }
     }

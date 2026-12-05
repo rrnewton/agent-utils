@@ -656,6 +656,30 @@ fn revive_resumes_without_reports_using_independent_process_and_terminal_anchors
 }
 
 #[test]
+fn invalid_revive_journal_error_masks_the_token_in_its_path() {
+    // #2743: a journal named after its old token must not print the token
+    // when it fails validation.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let token = "0123456789abcdef0123456789abcdef";
+    let directory = fixture.root.join("registry/.revives");
+    DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    agent::atomic_json(&directory.join(format!("{token}.json")), &json!({})).unwrap();
+    let error = fixture
+        .manager()
+        .revive("worker", true, None, TIMEOUT)
+        .unwrap_err();
+    assert!(error.to_string().contains("invalid revive journal"), "{error}");
+    assert!(!error.to_string().contains(token), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&crate::subagents::token_marker(token)),
+        "{error}"
+    );
+}
+
+#[test]
 fn revive_accepts_the_printed_marker_and_refuses_it_after_replacement() {
     // #2743: a named revive and its dry run accept the marker of the
     // generation they inspected; the old marker refuses after replacement.
@@ -5184,6 +5208,13 @@ fn revive_refuses_a_live_candidate_on_a_different_session() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("not independently verified"), "{error}");
+    // The inspect hint names the staged record with the marker, never the
+    // raw old token in its .revives/<old_token>/ path (#2743).
+    assert!(!error.contains(&old.token), "{error}");
+    assert!(
+        error.contains(&crate::subagents::token_marker(&old.token)),
+        "{error}"
+    );
     assert!(journal_path(&fixture, &old).exists());
     // The old generation is still the active one; the candidate stays staged.
     let active =

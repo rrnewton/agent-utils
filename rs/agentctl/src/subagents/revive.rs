@@ -3841,7 +3841,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     {
                         return Err(fail(format!(
                             "retained revive candidate cannot be verified: {error}; inspect {} and its recorded terminal; no automatic relaunch; use `agentctl revive {} --dry-run` and `agentctl revive {}`; if the candidate never started, `agentctl revive {} --abandon-candidate` marks it failed and launches again (refused while a harness runs for it)",
-                            stage_path.join("agent.json").display(), journal.name, journal.name, journal.name
+                            display_token_shapes(&stage_path.join("agent.json").display().to_string()), journal.name, journal.name, journal.name
                         )));
                     }
                 }
@@ -5678,8 +5678,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             fs::rename(&from, &to).map_err(|error| {
                 fail(format!(
                     "cannot move {} into {}: {error}",
-                    from.display(),
-                    to.display()
+                    display_token_shapes(&from.display().to_string()),
+                    display_token_shapes(&to.display().to_string())
                 ))
             })
         };
@@ -5821,7 +5821,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 } else {
                     return Err(fail(format!(
                         "interrupted revive candidate is not independently verified; refusing another launch; no automatic relaunch; journal and diagnostics retained at {}; use `agentctl revive {} --dry-run` and `agentctl revive {}`; if the candidate never started, `agentctl revive {} --abandon-candidate` marks it failed and launches again (refused while a harness runs for it)",
-                        stage_path.join("agent.json").display(), journal.name, journal.name, journal.name
+                        display_token_shapes(&stage_path.join("agent.json").display().to_string()), journal.name, journal.name, journal.name
                     )));
                 }
             }

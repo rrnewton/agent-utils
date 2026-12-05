@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use fs2::FileExt;
 use serde_json::Value;
 
-use crate::error::{io_error, Error, ErrorKind, Result};
+use crate::error::{display_path, io_error, Error, ErrorKind, Result};
 
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -74,7 +74,7 @@ pub fn validate_private_directory(path: &Path, purpose: &str, tighten: bool) -> 
     if !metadata.file_type().is_dir() || metadata.uid() != uid() {
         return Err(Error::unsafe_path(format!(
             "unsafe {purpose}: {}",
-            path.display()
+            display_path(path)
         )));
     }
     let mode = metadata.permissions().mode() & 0o7777;
@@ -82,7 +82,7 @@ pub fn validate_private_directory(path: &Path, purpose: &str, tighten: bool) -> 
         if !tighten {
             return Err(Error::unsafe_path(format!(
                 "{purpose} is not private: {} has mode {mode:04o}; {}",
-                path.display(),
+                display_path(path),
                 private_remedy(path, mode)
             )));
         }
@@ -103,7 +103,7 @@ pub fn repair_private_directory(path: &Path, purpose: &str) -> Result<()> {
     if !metadata.file_type().is_dir() || metadata.uid() != uid() {
         return Err(Error::unsafe_path(format!(
             "unsafe {purpose}: {}",
-            path.display()
+            display_path(path)
         )));
     }
     let mode = metadata.permissions().mode() & 0o7777;
@@ -113,7 +113,7 @@ pub fn repair_private_directory(path: &Path, purpose: &str) -> Result<()> {
     if mode & 0o022 != 0 {
         return Err(Error::unsafe_path(format!(
             "{purpose} is not private: {} has mode {mode:04o}; {}",
-            path.display(),
+            display_path(path),
             private_remedy(path, mode)
         )));
     }
@@ -127,12 +127,12 @@ fn private_remedy(path: &Path, mode: u32) -> String {
         format!(
             "group or others can write to it, so check that every file in it is yours, then run: \
              chmod 700 {}",
-            path.display()
+            display_path(path)
         )
     } else {
         format!(
             "only its owner can write to it, so it is safe to run: chmod 700 {}",
-            path.display()
+            display_path(path)
         )
     }
 }
@@ -158,7 +158,7 @@ pub fn open_private_lock(path: &Path, purpose: &str) -> Result<File> {
     {
         return Err(Error::unsafe_path(format!(
             "unsafe {purpose}: {}",
-            path.display()
+            display_path(path)
         )));
     }
     Ok(file)
@@ -302,7 +302,7 @@ pub fn lock_exclusive(lock: &File, path: &Path, purpose: &str, waiter: &dyn Wait
                         ErrorKind::Cancelled,
                         format!(
                             "cancelled while waiting to lock {purpose}: {}",
-                            path.display()
+                            display_path(path)
                         ),
                     ));
                 }
@@ -398,7 +398,7 @@ pub fn lock_exclusive_ranked(
                 ErrorKind::Cancelled,
                 format!(
                     "cancelled while waiting to lock {purpose}: {}",
-                    path.display()
+                    display_path(path)
                 ),
             ));
         }
@@ -411,7 +411,7 @@ pub fn lock_exclusive_ranked(
 pub fn atomic_json(path: &Path, value: &Value) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| Error::invalid(format!("JSON path has no parent: {}", path.display())))?;
+        .ok_or_else(|| Error::invalid(format!("JSON path has no parent: {}", display_path(path))))?;
     let (temporary, mut file) = temporary_file(parent)?;
     let write_result = (|| -> io::Result<()> {
         {
@@ -512,7 +512,7 @@ fn validate_atomic_temporary(file: &File, path: &Path) -> Result<()> {
     {
         return Err(Error::unsafe_path(format!(
             "unsafe durable JSON temporary: {}",
-            path.display()
+            display_path(path)
         )));
     }
     Ok(())
@@ -526,7 +526,7 @@ pub fn is_atomic_json_temporary(path: &Path) -> Result<bool> {
     let parent = path.parent().ok_or_else(|| {
         Error::invalid(format!(
             "durable JSON temporary has no parent: {}",
-            path.display()
+            display_path(path)
         ))
     })?;
     let directory = OpenOptions::new()
@@ -598,7 +598,7 @@ pub fn cleanup_atomic_json_temporaries(directory: &Path) -> Result<()> {
         if current.st_dev != metadata.dev() || current.st_ino != metadata.ino() {
             return Err(Error::unsafe_path(format!(
                 "durable JSON temporary changed before cleanup: {}",
-                entry.path().display()
+                display_path(&entry.path())
             )));
         }
         // SAFETY: `name_c` is NUL-terminated and names an entry of the open directory.
@@ -676,14 +676,14 @@ fn read_json_with_policy(path: &Path, require_private: bool) -> Result<Value> {
     {
         return Err(Error::unsafe_path(format!(
             "unsafe JSON artifact: {}",
-            path.display()
+            display_path(path)
         )));
     }
     let mut contents = String::new();
     file.read_to_string(&mut contents)
         .map_err(|error| io_error("read JSON", path, error))?;
     serde_json::from_str(&contents)
-        .map_err(|error| Error::invalid(format!("cannot read JSON {}: {error}", path.display())))
+        .map_err(|error| Error::invalid(format!("cannot read JSON {}: {error}", display_path(path))))
 }
 
 /// Move `source` to `destination`, refusing to replace an existing file, then sync both
@@ -698,7 +698,7 @@ pub fn transition(source: &Path, destination: &Path) -> Result<()> {
                 ErrorKind::Duplicate,
                 format!(
                     "refusing to replace durable queue artifact {}",
-                    destination.display()
+                    display_path(destination)
                 ),
             ))
         }

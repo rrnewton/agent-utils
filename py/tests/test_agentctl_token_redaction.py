@@ -75,24 +75,18 @@ def test_redact_replaces_values_and_keeps_field_names() -> None:
 
 
 def test_display_token_shapes_masks_token_shaped_segments() -> None:
+    import re
+
     from agentctl.subagents import display_token_shapes
 
-    cases = [
-        ("worker-0123456789abcdef0123456789abcdef",
-         "worker-" + token_marker("0123456789abcdef0123456789abcdef")),
-        ("worker-abcdef0123456789abcdef0123456789",
-         "worker-" + token_marker("abcdef0123456789abcdef0123456789")),
-        ("worker-1796397645818201107-3660124",
-         "worker-" + token_marker("1796397645818201107-3660124")),
-        (".orphan-0123456789abcdef0123456789abcdef-journal1",
-         ".orphan-" + token_marker("0123456789abcdef0123456789abcdef") + "-journal1"),
-        ("foreign-0123456789abcdef0123456789abcdef-adopt-failed",
-         "foreign-" + token_marker("0123456789abcdef0123456789abcdef") + "-adopt-failed"),
-        ("worker-deadbeef", "worker-deadbeef"),
-        ("550e8400-e29b-41d4-a716-446655440000", "550e8400-e29b-41d4-a716-446655440000"),
-        ("worker-stale-place", "worker-stale-place"),
-    ]
-    for raw, shown in cases:
+    fixture = (Path(__file__).parents[2]
+               / "rs" / "agentctl" / "testdata" / "token_shape_cases.txt")
+    for line in fixture.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        raw, shown = line.split("\t")
+        shown = re.sub(
+            r"<marker:([^>]+)>", lambda m: token_marker(m.group(1)), shown)
         assert display_token_shapes(raw) == shown, raw
 
 
@@ -183,6 +177,67 @@ def test_invalid_rename_journal_error_masks_the_token_in_its_path(
     assert token_marker(token) in message
 
 
+def test_invalid_revive_journal_error_masks_the_token_in_its_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentctl import revive as revive_module
+
+    sessions, _token, _registry = _adopt(tmp_path, monkeypatch)
+    token = "0123456789abcdef0123456789abcdef"
+    directory = sessions.registry / ".revives"
+    directory.mkdir(mode=0o700)
+    journal = directory / f"{token}.json"
+    journal.write_text("{}", encoding="utf-8")
+    journal.chmod(0o600)
+    with pytest.raises(AgentDeliveryError) as refused:
+        revive_module.journals(sessions)
+    message = str(refused.value)
+    assert "invalid revive journal" in message
+    assert token not in message
+    assert token_marker(token) in message
+
+
+def test_revive_launch_failure_inspect_path_masks_the_old_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentctl import revive as revive_module
+    from agentctl.errors import HerdrRunError
+
+    from .test_agentctl_lifecycle import prepare_revive
+
+    manager, _fake, old = prepare_revive(tmp_path, monkeypatch, harness="claude")
+
+    def fail_ready(*_args: object, **_kwargs: object) -> None:
+        raise HerdrRunError("candidate never became ready")
+
+    monkeypatch.setattr(revive_module, "_ready", fail_ready)
+    with pytest.raises(AgentDeliveryError) as refused:
+        manager.revive("worker")
+    message = str(refused.value)
+    assert "inspect" in message
+    assert old.token not in message
+    assert token_marker(old.token) in message
+
+
+def test_archive_rename_failure_masks_both_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os as _os
+
+    sessions, token, _registry = _adopt(tmp_path, monkeypatch)
+
+    def fail_rename(src: object, dst: object) -> None:
+        raise OSError(18, "Invalid cross-device link", str(src), str(dst))
+
+    monkeypatch.setattr(_os, "rename", fail_rename)
+    destination = sessions.registry / "archive" / f"worker-{token}"
+    with pytest.raises(AgentDeliveryError) as refused:
+        sessions._move_to_archive("worker", destination, sessions.registry / "archive")  # noqa: SLF001
+    message = str(refused.value)
+    assert token not in message
+    assert token_marker(token) in message
+
+
 def test_snapshots_and_named_revive_accept_the_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -214,6 +269,18 @@ def test_snapshots_and_named_revive_accept_the_marker(
     assert plan["name"] == "worker"
     with pytest.raises(AgentDeliveryError):
         sessions.revive("worker", dry_run=True, expected_token=token_marker(OTHER_TOKEN))
+
+
+def test_named_revive_run_accepts_the_marker_and_refuses_it_after_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from .test_agentctl_lifecycle import prepare_revive
+
+    manager, _fake, old = prepare_revive(tmp_path, monkeypatch, harness="claude")
+    result = manager.revive("worker", expected_token=token_marker(old.token))
+    assert result["revived"] is True
+    with pytest.raises(AgentDeliveryError):
+        manager.revive("worker", expected_token=token_marker(old.token))
 
 
 def test_recovery_command_carries_marker_not_value() -> None:

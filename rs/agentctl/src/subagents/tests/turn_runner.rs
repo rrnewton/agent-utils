@@ -512,23 +512,6 @@ fn dead_runner_stop_accepts_the_printed_marker_and_refuses_it_after_replacement(
 }
 
 #[test]
-fn invalid_rename_journal_error_masks_the_token_in_its_path() {
-    // #2743: a journal named after its token must not print the token when
-    // it fails validation.
-    let token = "0123456789abcdef0123456789abcdef";
-    let path = PathBuf::from(format!("/registry/.renames/{token}.json"));
-    let error = RenameJournal::parse(&json!({}), &path).unwrap_err();
-    assert!(error.to_string().contains("invalid rename journal"), "{error}");
-    assert!(!error.to_string().contains(token), "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains(&crate::subagents::token_marker(token)),
-        "{error}"
-    );
-}
-
-#[test]
 fn stale_tokens_and_adoption_recovery_flags_are_refused() {
     let worker = Worker::new();
     let before = worker.record();
