@@ -4414,8 +4414,7 @@
               "type": "null"
             }
           ],
-          "default": null,
-          "description": "The thread's binding to an agent (`#2812`), resolved by this server at serve time so\nthe card needs no second read and no walk to the root. Always serialized (`null` for\nnone): summaries reach the page only through the facts pass, which computes it."
+          "description": "The thread's binding to an agent (`#2812`), resolved by this server at serve time so\nthe card needs no second read and no walk to the root. Absent for none (the page\nfalls back to the root record's binding, which the facts pass always stamps), so\nsummaries from older producers still decode."
         },
         "class": {
           "anyOf": [
@@ -4576,8 +4575,7 @@
         "title",
         "reply_count",
         "reply_count_exact",
-        "updated_at",
-        "binding"
+        "updated_at"
       ],
       "type": "object"
     },

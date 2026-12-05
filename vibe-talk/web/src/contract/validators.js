@@ -6669,7 +6669,7 @@ return errors === 0;
 }
 validate60.evaluated = {"props":{"from":true,"messages":true},"dynamicProps":false,"dynamicItems":false};
 
-const schema91 = {"properties":{"binding":{"anyOf":[{"$ref":"#/$defs/ThreadBindingState"},{"type":"null"}],"default":null},"class":{"anyOf":[{"$ref":"#/$defs/ThreadClass"},{"type":"null"}]},"display_name":{"type":["string","null"]},"hue":{"format":"uint16","maximum":65535,"minimum":0,"type":["integer","null"]},"id":{"type":"string"},"last_reply_at":{"type":["string","null"]},"last_reply_author":{"type":["string","null"]},"last_reply_author_id":{"anyOf":[{"$ref":"#/$defs/UserId"},{"type":"null"}]},"last_reply_excerpt":{"type":["string","null"]},"participants":{"items":{"$ref":"#/$defs/ThreadParticipant"},"type":"array"},"participants_more":{"format":"uint32","minimum":0,"type":"integer"},"pinned":{"type":["boolean","null"]},"replies_done":{"format":"uint64","minimum":0,"type":["integer","null"]},"reply_count":{"format":"uint64","minimum":0,"type":["integer","null"]},"reply_count_exact":{"type":"boolean"},"root":{"anyOf":[{"$ref":"#/$defs/Message"},{"type":"null"}]},"root_done":{"type":["boolean","null"]},"summary":{"type":["string","null"]},"title":{"type":"string"},"unread_count":{"format":"uint64","minimum":0,"type":["integer","null"]},"unread_exact":{"type":"boolean"},"updated_at":{"type":"string"}},"required":["id","root","title","reply_count","reply_count_exact","updated_at","binding"],"type":"object"};
+const schema91 = {"properties":{"binding":{"anyOf":[{"$ref":"#/$defs/ThreadBindingState"},{"type":"null"}]},"class":{"anyOf":[{"$ref":"#/$defs/ThreadClass"},{"type":"null"}]},"display_name":{"type":["string","null"]},"hue":{"format":"uint16","maximum":65535,"minimum":0,"type":["integer","null"]},"id":{"type":"string"},"last_reply_at":{"type":["string","null"]},"last_reply_author":{"type":["string","null"]},"last_reply_author_id":{"anyOf":[{"$ref":"#/$defs/UserId"},{"type":"null"}]},"last_reply_excerpt":{"type":["string","null"]},"participants":{"items":{"$ref":"#/$defs/ThreadParticipant"},"type":"array"},"participants_more":{"format":"uint32","minimum":0,"type":"integer"},"pinned":{"type":["boolean","null"]},"replies_done":{"format":"uint64","minimum":0,"type":["integer","null"]},"reply_count":{"format":"uint64","minimum":0,"type":["integer","null"]},"reply_count_exact":{"type":"boolean"},"root":{"anyOf":[{"$ref":"#/$defs/Message"},{"type":"null"}]},"root_done":{"type":["boolean","null"]},"summary":{"type":["string","null"]},"title":{"type":"string"},"unread_count":{"format":"uint64","minimum":0,"type":["integer","null"]},"unread_exact":{"type":"boolean"},"updated_at":{"type":"string"}},"required":["id","root","title","reply_count","reply_count_exact","updated_at"],"type":"object"};
 
 function validate62(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -6684,7 +6684,7 @@ evaluated0.items = undefined;
 if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
-if((((((((data.id === undefined) && (missing0 = "id")) || ((data.root === undefined) && (missing0 = "root"))) || ((data.title === undefined) && (missing0 = "title"))) || ((data.reply_count === undefined) && (missing0 = "reply_count"))) || ((data.reply_count_exact === undefined) && (missing0 = "reply_count_exact"))) || ((data.updated_at === undefined) && (missing0 = "updated_at"))) || ((data.binding === undefined) && (missing0 = "binding"))){
+if(((((((data.id === undefined) && (missing0 = "id")) || ((data.root === undefined) && (missing0 = "root"))) || ((data.title === undefined) && (missing0 = "title"))) || ((data.reply_count === undefined) && (missing0 = "reply_count"))) || ((data.reply_count_exact === undefined) && (missing0 = "reply_count_exact"))) || ((data.updated_at === undefined) && (missing0 = "updated_at"))){
 validate62.errors = [{instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0},message:"must have required property '"+missing0+"'"}];
 return false;
 }
@@ -12418,7 +12418,7 @@ evaluated0.items = undefined;
 if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
-if((((((((data.id === undefined) && (missing0 = "id")) || ((data.root === undefined) && (missing0 = "root"))) || ((data.title === undefined) && (missing0 = "title"))) || ((data.reply_count === undefined) && (missing0 = "reply_count"))) || ((data.reply_count_exact === undefined) && (missing0 = "reply_count_exact"))) || ((data.updated_at === undefined) && (missing0 = "updated_at"))) || ((data.binding === undefined) && (missing0 = "binding"))){
+if(((((((data.id === undefined) && (missing0 = "id")) || ((data.root === undefined) && (missing0 = "root"))) || ((data.title === undefined) && (missing0 = "title"))) || ((data.reply_count === undefined) && (missing0 = "reply_count"))) || ((data.reply_count_exact === undefined) && (missing0 = "reply_count_exact"))) || ((data.updated_at === undefined) && (missing0 = "updated_at"))){
 validate247.errors = [{instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0},message:"must have required property '"+missing0+"'"}];
 return false;
 }

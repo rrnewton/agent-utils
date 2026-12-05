@@ -2021,7 +2021,6 @@
   ],
   "ThreadSummary": [
     {
-      "binding": null,
       "id": "t1",
       "reply_count": null,
       "reply_count_exact": false,
@@ -2040,7 +2039,6 @@
       "updated_at": "2026-09-25T12:00:00+00:00"
     },
     {
-      "binding": null,
       "id": "t1",
       "reply_count": null,
       "reply_count_exact": false,
@@ -2152,7 +2150,6 @@
       "thread": null,
       "threads": [
         {
-          "binding": null,
           "id": "t1",
           "reply_count": null,
           "reply_count_exact": false,
@@ -2171,7 +2168,6 @@
           "updated_at": "2026-09-25T12:00:00+00:00"
         },
         {
-          "binding": null,
           "id": "t1",
           "reply_count": null,
           "reply_count_exact": false,
@@ -2247,7 +2243,6 @@
       "page_build": "0123456789abcdef0123456789abcdef",
       "returned": 1,
       "thread": {
-        "binding": null,
         "id": "t1",
         "reply_count": null,
         "reply_count_exact": false,
@@ -2585,7 +2580,6 @@
       "thread": null,
       "threads": [
         {
-          "binding": null,
           "id": "t1",
           "reply_count": null,
           "reply_count_exact": false,

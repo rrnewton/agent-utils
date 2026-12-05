@@ -3451,10 +3451,11 @@ export interface ThreadPinsResponse {
 export interface ThreadSummary {
   /**
    * The thread's binding to an agent (`#2812`), resolved by this server at serve time so
-   * the card needs no second read and no walk to the root. Always serialized (`null` for
-   * none): summaries reach the page only through the facts pass, which computes it.
+   * the card needs no second read and no walk to the root. Absent for none (the page
+   * falls back to the root record's binding, which the facts pass always stamps), so
+   * summaries from older producers still decode.
    */
-  binding: ThreadBindingState | null;
+  binding?: ThreadBindingState | null;
   /**
    * This thread's transcript class, when it is an agent transcript
    * (`#1608 agent-transcripts-timeline`). A transcript summary carries a
