@@ -5286,6 +5286,10 @@ def _act_thread_card_binding_discuss_keyboard(driver: Driver) -> None:
     if bool(driver.js("window.__visible('discuss-panel')")):
         driver.click("discuss-open")
         driver.page.wait_for_function("() => !window.__visible('discuss-panel')", timeout=10_000)
+    driver.page.evaluate(
+        "() => document.getElementById('channel-compose-text').scrollIntoView({block: 'center'})"
+    )
+    driver.settle(300)
     shrink_keyboard(driver, "158-thread-card-binding-discuss-keyboard", focus="#channel-compose-text")
     if not bool(driver.js("window.__visible('discuss-panel')")):
         driver.click("discuss-open")
