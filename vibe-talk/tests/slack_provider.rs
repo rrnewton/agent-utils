@@ -1097,6 +1097,7 @@ async fn a_message_nobody_has_answered_heads_its_own_empty_thread_which_its_firs
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }),
         "a message nobody has answered names no thread to start"
     );

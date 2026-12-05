@@ -1016,6 +1016,11 @@ pub struct TimelineResponse {
     /// cannot say, and from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_summary: Option<ChannelSummary>,
+    /// The newest root pin per agent pinned on this page (`#2812`): a page strikes held
+    /// root-pinned cards older than these, so a superseded card strikes in the answer that
+    /// brings the new root. Absent when the page pins nothing, and from an older server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub newest_pins: Vec<crate::threads::NewestPin>,
     /// This channel's bookmark and its revision. `#240 reading-bookmark`.
     ///
     /// On every read, newest page and delta alike, as `pins_revision` is, and for its reason: a

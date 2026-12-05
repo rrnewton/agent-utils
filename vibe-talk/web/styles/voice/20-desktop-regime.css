@@ -1767,11 +1767,44 @@ li.discord-message[data-root-continuation] .thread-replies {
 .side-card-facts {
   grid-column: 1;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
+  overflow: hidden;
   gap: 0 0.6rem;
   padding-inline-start: 0.75rem;
   color: var(--muted);
   font-size: 0.8rem;
+}
+
+.side-card-age {
+  flex: none;
+}
+
+/* `#2812`: a card's binding marker, left of its replies chip. Muted while merely pinned or
+   unconfirmed (ink is reserved for a bridge-confirmed live binding); struck when ended or
+   superseded. It gives way first: shrink 100 against the hint's 0. */
+.side-card-binding {
+  flex: 0 100 auto;
+  min-width: 0;
+  margin-inline-start: auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--muted);
+}
+
+.side-card-binding[data-binding-state="live"] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.side-card-binding[data-binding-state="ended"],
+.side-card-binding[data-binding-state="superseded"] {
+  text-decoration: line-through;
+}
+
+.side-card-hint {
+  flex: 0 0 auto;
 }
 
 /* `#277 thread-card-focus`. The way into the thread, "3 replies · 2 unread": a chip at the foot of the
@@ -1873,6 +1906,44 @@ li.discord-message[data-root-continuation] .thread-replies {
   grid-column: 3;
   width: 1.75rem;
   height: 1.75rem;
+}
+
+/* `#2812`: with a binding, the header card gains the marker's column between age and
+   count. The marker is the flexible track: it takes only what is left after the count
+   reaches max-content, so the count keeps its two-line budget. Stretch + end-aligned
+   text: the box fills its track and overflow ellipsizes at the end edge. */
+.side-card-row.thread-card-header[data-binding] {
+  grid-template-columns: auto minmax(0, 1fr) minmax(min-content, auto) auto;
+}
+
+.side-card-row.thread-card-header[data-binding] > .side-card-binding {
+  grid-column: 2;
+  margin-inline-start: 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: end;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.side-card-row.thread-card-header[data-binding] > .side-card-binding[data-binding-state="live"] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.side-card-row.thread-card-header[data-binding] > .side-card-binding[data-binding-state="ended"],
+.side-card-row.thread-card-header[data-binding] > .side-card-binding[data-binding-state="superseded"] {
+  text-decoration: line-through;
+}
+
+.side-card-row.thread-card-header[data-binding] > .thread-card-count {
+  grid-column: 3;
+}
+
+.side-card-row.thread-card-header[data-binding] > .thread-card-close {
+  grid-column: 4;
 }
 
 @media (pointer: coarse) {

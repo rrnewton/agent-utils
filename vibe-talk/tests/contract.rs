@@ -131,6 +131,7 @@ fn threaded_message(id: &str) -> Message {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }),
         spoken_time: "noon".into(),
         // `#320 slack-edited-mark`: edited here, not on the plain sample, so the generated
@@ -203,6 +204,7 @@ fn thread_summary(root: Option<Message>) -> ThreadSummary {
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     }
 }
 
@@ -449,6 +451,7 @@ fn timeline(view: TimelineView, page: TimelinePage) -> TimelineResponse {
         thread_pins_revision: None,
         labels_revision: None,
         channel_summary: None,
+        newest_pins: Vec::new(),
         bookmark: None,
         // `#529 page-build-stale-notice`.
         page_build: Some("0123456789abcdef0123456789abcdef"),

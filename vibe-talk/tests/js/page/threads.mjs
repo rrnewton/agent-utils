@@ -19,7 +19,7 @@ import { PAGE_CODE, brokenModule, BASE_CSS, BIG, BIG_ROOT, CHANNEL, CHARS_PER_LI
   fillTranscript, focusName, focused, forwardTimeline, freshMessageData, freshMessagePage, gate,
   gatherChip, gutterChild, headerCard, heldRow, holdCountsRead, inTwoColumns, inlineAnchors, json,
   jumpShown, keyless, layColumnsOut, listCardSays, litCards, litRows, liveReply, longMessage,
-  mainMessagesPage, mainOnlyThreadPage, manyThreadColumns, markupPlace, mediaBody, mediaBodyOf,
+  mainMessagesPage, mainOnlyThreadPage, manyThreadColumns, manyThreads, markupPlace, mediaBody, mediaBodyOf,
   message, mouseOnto, newPage, nodeWithinFixture, openerOf, optionLabel, outgoingRows, parityPage,
   passTime, pickThread, pollOnce, press, pressHere, readButton, readChannel, readModeTo,
   readViewsSince, refreshDiscord, reloadWith, reopenedChannel, replyBoxAt, replyButton,
@@ -2089,6 +2089,80 @@ test("`#421 chip-states`: every toggle chip is pressed by one rule, from aria-pr
   }
   assert.match(cssRules(CSS_UNCONDITIONAL, '.chip[aria-pressed="mixed"]').join("\n"), /border-color:\s*var\(--accent\)/,
     "a chip in its middle state is not drawn pressed");
+});
+
+test("`#2812 vibe-talk-thread-card-bound-agent`: bound cards say @agent left of the replies count, in two columns and in the list, and pressing the marker lights the card", async () => {
+  const data = manyThreads(3);
+  const pinned = { agent: "fake-agent", state: "pinned", source: "root" };
+  const superseded = { agent: "fake-agent", state: "superseded", source: "root", superseded_by: data.threads[2].id };
+  data.threads[0].binding = superseded;
+  data.threads[0].root.thread.binding = superseded;
+  data.threads[2].binding = pinned;
+  data.threads[2].root.thread.binding = pinned;
+  data.threads[1].binding = null;
+  const page = newPage();
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  page.messages = data.messages;
+  forwardTimeline(page);
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await twoColumns(page);
+  await page.settle();
+
+  const markerOf = (row) => {
+    const walk = (node) => {
+      for (const kid of node.children || []) {
+        if (kid.hasClass && kid.hasClass("side-card-binding")) return kid;
+        const found = walk(kid);
+        if (found) return found;
+      }
+      return null;
+    };
+    return walk(row);
+  };
+  const [oldId, plainId, newId] = data.threads.map((thread) => thread.id);
+  const oldMarker = markerOf(cardRow(page, oldId));
+  assert.ok(oldMarker, "the superseded card has no marker");
+  assert.equal(oldMarker.getAttribute("data-binding-state"), "superseded");
+  assert.equal(oldMarker.text(), "@fake-agent");
+  assert.equal(markerOf(cardRow(page, newId)).getAttribute("data-binding-state"), "pinned");
+  assert.equal(markerOf(cardRow(page, plainId)), null, "an unbound card grew a marker");
+  // The marker stands in the facts, before the chip in row order, and the chip announces it.
+  const oldRow = cardRow(page, oldId);
+  assert.ok(oldRow.children.indexOf(oldMarker.parentNode) < oldRow.children.indexOf(openerOf(oldRow)),
+    "the marker is not left of the replies chip");
+  assert.match(openerOf(oldRow).getAttribute("aria-label"), /a newer thread pinned @fake-agent later/);
+  assert.doesNotMatch(openerOf(cardRow(page, plainId)).getAttribute("aria-label"), /fake-agent/);
+  // Pressing the marker is pressing the card: it lights, and does not open the thread.
+  await oldMarker.click();
+  await page.settle();
+  assert.deepStrictEqual(litCards(page), [oldId], "a press on the marker did not light its card");
+  assert.equal(page.el("thread-heading").hidden, true, "a press on the marker opened the thread");
+
+  // In the one-column list the marker rides in the foot with the chip, and pressing it lights too.
+  await press(page, focused(page) || page.el("side-scroll"), "3", { ctrlKey: true });
+  assert.equal(page.el("screen-main").getAttribute("data-columns"), "list");
+  const listRow = page.el("thread-list").children.find((li) => li.getAttribute("data-context-id") === newId);
+  assert.ok(listRow, "the bound thread has no list card");
+  assert.equal(listRow.hasAttribute("data-binding"), true);
+  const foot = listRow.children.find((kid) => kid.hasClass("thread-card-foot"));
+  assert.ok(foot, "the list card has no foot");
+  const listMarker = foot.children.find((kid) => kid.hasClass("thread-card-binding"));
+  assert.ok(listMarker, "the foot holds no marker");
+  assert.equal(listMarker.getAttribute("data-binding-state"), "pinned");
+  assert.ok(foot.children.indexOf(listMarker) < foot.children.indexOf(openerOf(listRow, "thread-card-open")),
+    "the list marker is not left of its chip");
+  const litBefore = listRow.getAttribute("data-highlighted");
+  await listMarker.click();
+  await page.settle();
+  assert.notEqual(listRow.getAttribute("data-highlighted"), litBefore, "a press on the list marker did not toggle its card");
+  // The header card of the opened bound thread carries the marker in its own column.
+  await openerOf(listRow, "thread-card-open").click();
+  await page.settle();
+  assert.equal(page.el("thread-card").hasAttribute("data-binding"), true);
+  assert.equal(page.el("thread-card-binding").hidden, false);
+  assert.equal(page.el("thread-card-binding").getAttribute("data-binding-state"), "pinned");
 });
 
 test("`#281 view-keys` x `#279 thread-card-focus`: the thread list's cards are two columns' cards — a click highlights one without leaving the list, the highlight goes on through Ctrl+4, and its replies button or → opens its thread across the window", async () => {

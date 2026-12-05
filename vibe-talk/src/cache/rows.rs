@@ -232,7 +232,12 @@ pub(crate) fn reconstruct(
     content: String,
     extra: &str,
 ) -> Message {
-    let extra: Extra = serde_json::from_str(extra).unwrap_or_default();
+    let mut extra: Extra = serde_json::from_str(extra).unwrap_or_default();
+    // `#2812`: binding is a serve-time fact, never a held one — a row written by any path
+    // serves with it uncomputed, and the facts pass recomputes it.
+    if let Some(thread) = extra.thread.as_mut() {
+        thread.binding = None;
+    }
     Message {
         thread: extra.thread,
         id: MessageId(message_id.to_owned()),
@@ -303,6 +308,7 @@ mod tests {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         });
         assert_eq!(thread_id(&message), None);
         if let Some(thread) = message.thread.as_mut() {

@@ -756,6 +756,7 @@ export interface ElementById {
   "side-summary-note": HTMLParagraphElement;
   "side-thread-card": HTMLDivElement;
   "side-thread-card-age": HTMLSpanElement;
+  "side-thread-card-binding": HTMLSpanElement;
   "side-thread-card-count": HTMLSpanElement;
   "side-thread-card-text": HTMLButtonElement;
   "side-thread-list": HTMLOListElement;
@@ -803,6 +804,7 @@ export interface ElementById {
   "thread-back": HTMLButtonElement;
   "thread-card": HTMLDivElement;
   "thread-card-age": HTMLSpanElement;
+  "thread-card-binding": HTMLSpanElement;
   "thread-card-count": HTMLSpanElement;
   "thread-card-text": HTMLButtonElement;
   "thread-heading": HTMLDivElement;

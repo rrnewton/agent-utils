@@ -482,6 +482,27 @@ pub struct ThreadFactReply {
     pub content: String,
 }
 
+/// One held root pin (`#2812`): a human-authored top-level root whose first word is
+/// `!@NAME`, as the bounded pin scan ([`MessageCache::bang_pins`]) found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BangPin {
+    /// The thread the pin opened.
+    pub thread_id: String,
+    /// The root message that pinned it.
+    pub root_message_id: MessageId,
+    /// The pinned agent's name.
+    pub agent: String,
+    /// When the root was written, Unix milliseconds (provider time).
+    pub created_ms: i64,
+    /// The id's numeric part: the same-millisecond tie-break.
+    pub numeric_id: i64,
+}
+
+/// The most rows one pin scan examines (`#2812`): the scan is newest-first over
+/// `message_by_time`, so the newest pins are found first; a superseder past the cap leaves
+/// its card muted pinned (stale, never falsely live).
+pub const MAX_PIN_SCAN_ROWS: usize = 2000;
+
 /// A channel's thread list as the file holds it ([`MessageCache::thread_list`]). `#614
 /// timeline-read-failures`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2901,6 +2922,33 @@ impl MessageCache {
             .collect();
         self.read_scope(chan, &Scope::Main.key(), |connection| {
             reader::thread_facts(connection, chan, &ids)
+        })
+    }
+
+    /// Held root pins for `agents` newer than `after_ms`, newest first, from one bounded
+    /// scan ([`reader::bang_pins`]): what a serve-time binding is superseded by (`#2812`).
+    /// Also how many rows the scan examined, at most [`MAX_PIN_SCAN_ROWS`]. A pin in a
+    /// blocked thread scope contributes nothing, as a blocked thread is left out of the list
+    /// itself.
+    #[must_use]
+    pub fn bang_pins(
+        &self,
+        chan: &ChanKey,
+        after_ms: i64,
+        agents: &std::collections::HashSet<String>,
+    ) -> Read<(Vec<BangPin>, usize)> {
+        let read = self.read_scope(chan, &Scope::Main.key(), |connection| {
+            reader::bang_pins(connection, chan, after_ms, agents)
+        });
+        read.map(|(pins, examined)| {
+            (
+                pins.into_iter()
+                    .filter(|pin| {
+                        !self.scope_blocked(chan, &Scope::Thread(pin.thread_id.clone()).key())
+                    })
+                    .collect(),
+                examined,
+            )
         })
     }
 

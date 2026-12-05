@@ -129,6 +129,7 @@ fn root(id: &str, created_ms: i64, replies: u64) -> Message {
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     });
     root
 }

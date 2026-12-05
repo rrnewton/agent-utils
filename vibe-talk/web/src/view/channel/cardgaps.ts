@@ -276,7 +276,11 @@ function markReplyMatch(row: HTMLElement & { cardFacts?: HTMLElement; replyHint?
     const hint = document.createElement("span");
     hint.className = "side-card-hint";
     hint.textContent = "in replies";
-    row.cardFacts.append(hint);
+    // `#2812`: the facts order is age, hint, marker — the hint goes before the binding
+    // marker where one stands, so the marker stays at the line's end beside the chip.
+    const marker = [...row.cardFacts.children].find((kid) => kid.className.includes("side-card-binding"));
+    if (marker) row.cardFacts.insertBefore(hint, marker);
+    else row.cardFacts.append(hint);
     row.replyHint = hint;
     row.setAttribute("data-search-in", "replies");
   } else if (row.replyHint) {

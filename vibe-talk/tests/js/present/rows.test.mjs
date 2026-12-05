@@ -174,6 +174,53 @@ test("`#624 voice-page-modularity`: a card's lines by the server's proxy, and a 
   assert.equal(threadFacts({ ...choice, count: 0 }), "5m", "a count of nought was printed");
 });
 
+test("`#2812 vibe-talk-thread-card-bound-agent`: a thread's binding by key presence, its sentence and its marker words", () => {
+  const { threadChoice, bindingSentence, bindingText, bindingKey, cardBindingOf, validCardAgentName } = ROWS;
+  const pinned = { agent: "fake-agent", state: "pinned", source: "root" };
+  const summary = (binding) => ({ id: "7", reply_count: 1, updated_at: "2026-10-01T00:00:00Z", binding,
+    root: { id: "r", timestamp: "2026-10-01T00:00:00Z", thread: { id: "7", is_root: true, binding: { agent: "stale-agent", state: "live", source: "bridge" } } } });
+  // The summary's key wins, null included: computed-none never falls through to a held mirror.
+  assert.deepStrictEqual(threadChoice(7, summary(pinned)).binding,
+    { agent: "fake-agent", state: "pinned", source: "root", supersededBy: null });
+  assert.equal(threadChoice(7, summary(null)).binding, null);
+  // No summary key: the root record's binding stands; a root with no filed name still binds.
+  const rootOnly = threadChoice(7, null, { id: "r", timestamp: "2026-10-01T00:00:00Z",
+    thread: { id: "7", is_root: true, binding: pinned } });
+  assert.equal(rootOnly.binding.agent, "fake-agent");
+  assert.equal(threadChoice(7, null, { id: "r", timestamp: "2026-10-01T00:00:00Z" }).binding, null);
+  // Malformed values derive to none, never to a guess.
+  for (const bad of [{ agent: "Bad Name", state: "pinned", source: "root" },
+    { agent: "archive", state: "pinned", source: "root" },
+    { agent: "fake-agent", state: "live-ish", source: "root" },
+    { agent: "fake-agent", state: "pinned", source: "page" }, "pinned", 7]) {
+    assert.equal(cardBindingOf(bad), null, JSON.stringify(bad));
+  }
+  assert.deepStrictEqual([validCardAgentName("fake-agent"), validCardAgentName("archive"), validCardAgentName("a".repeat(33))],
+    [true, false, false]);
+  // Sentences: pinned never claims live; superseded says who took over, by source.
+  assert.equal(bindingSentence({ agent: "fake-agent", state: "pinned", source: "root", supersededBy: null }),
+    "Pinned to @fake-agent when this thread started; live status comes later");
+  assert.equal(bindingSentence({ agent: "fake-agent", state: "live", source: "bridge", supersededBy: null }),
+    "Bound to @fake-agent; the binding is live");
+  assert.equal(bindingSentence({ agent: "fake-agent", state: "superseded", source: "root", supersededBy: "9" }),
+    "Pinned to @fake-agent when this thread started; a newer thread pinned @fake-agent later");
+  assert.equal(bindingSentence({ agent: "fake-agent", state: "superseded", source: "bridge", supersededBy: "9" }),
+    "Was bound to @fake-agent; a newer thread took over");
+  assert.equal(bindingSentence({ agent: "fake-agent", state: "ended", source: "bridge", supersededBy: null }),
+    "Was bound to @fake-agent; the binding ended");
+  // Marker words: middle truncation keeps the tail; unconfirmed carries its `?` inside the budget.
+  assert.equal(bindingText({ agent: "fake-agent", state: "pinned", source: "root", supersededBy: null }), "@fake-agent");
+  assert.equal(bindingText({ agent: "fake-agent", state: "unconfirmed", source: "bridge", supersededBy: null }), "@fake-agent?");
+  const long = bindingText({ agent: "a-very-long-agent-name-0123456789", state: "pinned", source: "root", supersededBy: null });
+  assert.equal(long.length, 24, long);
+  assert.ok(long.startsWith("@a-very-lo") && long.endsWith("0123456789"), long);
+  const longQ = bindingText({ agent: "a-very-long-agent-name-0123456789", state: "unconfirmed", source: "bridge", supersededBy: null });
+  assert.equal(longQ.length, 24, longQ);
+  assert.ok(longQ.endsWith("?"), longQ);
+  assert.equal(bindingKey(null), "");
+  assert.equal(bindingKey({ agent: "fake-agent", state: "superseded", source: "root", supersededBy: "9" }), "superseded:fake-agent:9");
+});
+
 test("`#624 voice-page-modularity`: a new thread's colour stands clear of its neighbours, and a message's text, from the module alone", () => {
   const { hueApart, spreadThreadHue, newestThreadHues, THREAD_HUE_APART, THREAD_HUE_BESIDE, rawTextOf, renderedHtmlOf, messageLook, BLANK_TEXT } = ROWS;
   assert.deepStrictEqual([hueApart(10, 350), hueApart(0, 180), hueApart(90, 90)], [20, 180, 0]);

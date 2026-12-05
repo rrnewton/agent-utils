@@ -4722,6 +4722,56 @@ test("`#624 voice-page-modularity`: one card highlighted — per channel, toggle
   assert.equal(owner.litCard(), null, "the Threads view highlighted a card");
 });
 
+test("`#2812 vibe-talk-thread-card-bound-agent`: the binding marker and the opener's words, from the module alone", () => {
+  const { createLitCards } = CHANNEL_VIEW;
+  const was = globalThis.document;
+  const el = () => {
+    const made = { attrs: new Map(), children: [], className: "", textContent: "",
+      hasAttribute: (name) => made.attrs.has(name), getAttribute: (name) => (made.attrs.has(name) ? made.attrs.get(name) : null),
+      setAttribute: (name, value) => made.attrs.set(name, String(value)),
+      append: (...kids) => made.children.push(...kids),
+      addEventListener: () => {} };
+    return made;
+  };
+  globalThis.document = { createElement: () => el(), createTextNode: (text) => ({ text }) };
+  try {
+    const owner = createLitCards({
+      cardsCycle: () => false, selectedChannelId: () => "c1", leftById: () => el(),
+      noteLinkedSelection: () => {}, rowShown: () => true,
+      sidePane: () => ({ scroller: () => ({}) }), channelPane: () => ({ scroller: () => ({}) }),
+      fitOverscroll: () => {}, bringIntoView: () => {}, noteOverscrollReader: () => {}, nudge: () => {},
+      sayRowShortcut: () => {}, openThread: () => {}, openThreadFromList: () => {},
+      selectSideThread: () => {}, markSideFromCards: () => {}, threadListShown: () => false,
+      sideShowing: () => false, focusList: () => {}, columnLinksShown: () => false,
+      sideMode: () => "list", channelOnScreen: () => true, sideColumnUp: () => true,
+      inMainColumn: (act) => act(), selectionView: () => "flat", pinsOnly: () => false,
+      paneFor: () => null, nodeWithin: () => false, keyRow: () => null, rowInView: () => false,
+    });
+    const pinned = { agent: "fake-agent", state: "pinned", source: "root", supersededBy: null };
+    const marker = owner.bindingMarker("side-card", pinned);
+    assert.equal(marker.className, "side-card-binding");
+    assert.equal(marker.getAttribute("data-binding-state"), "pinned");
+    assert.equal(marker.getAttribute("aria-hidden"), "true");
+    assert.equal(marker.getAttribute("title"), "Pinned to @fake-agent when this thread started; live status comes later");
+    assert.equal(marker.children[0].className, "side-card-binding-text");
+    assert.equal(marker.children[0].textContent, "@fake-agent");
+    // Repainting in place keeps the node and its words child; only what changed is written.
+    const words = marker.children[0];
+    owner.paintBindingMarker(marker, { ...pinned, state: "superseded", supersededBy: "t9" });
+    assert.equal(marker.children[0], words);
+    assert.equal(marker.getAttribute("data-binding-state"), "superseded");
+    assert.equal(words.textContent, "@fake-agent");
+    // The opener announces the binding after its counts; unbound, its words are as before.
+    const opener = owner.cardOpener("thread-card", "3 replies", "1 unread", () => {}, pinned);
+    assert.equal(opener.getAttribute("aria-label"),
+      "Open this thread, 3 replies · 1 unread, Pinned to @fake-agent when this thread started; live status comes later");
+    const plain = owner.cardOpener("thread-card", "3 replies", "", () => {});
+    assert.equal(plain.getAttribute("aria-label"), "Open this thread, 3 replies");
+  } finally {
+    globalThis.document = was;
+  }
+});
+
 test("`#624 voice-page-modularity`: the card at the top of a thread — drawn once per signature, folded by a press under its own kept key — from the module alone", () => {
   const { createThreadCardHead } = CHANNEL_VIEW;
   const was = globalThis.document;
@@ -4740,7 +4790,9 @@ test("`#624 voice-page-modularity`: the card at the top of a thread — drawn on
   const ageNode = el({ id: "thread-card-age" }); ageNode.id = "thread-card-age";
   const countNode = el({ id: "thread-card-count" }); countNode.id = "thread-card-count";
   countNode.replaceChildren = (...kids) => { countNode.children = kids; };
+  const bindingNode = el({ id: "thread-card-binding" }); bindingNode.id = "thread-card-binding"; bindingNode.hidden = true;
   const byId = { "thread-card": card, "thread-card-text": textButton, "thread-card-age": ageNode, "thread-card-count": countNode,
+    "thread-card-binding": bindingNode,
     "side-thread-card": el({}), "side-thread-card-text": el({}), "scroll-area": el({}), "side-scroll": el({}) };
   let folded = false;
   const choice = { id: "t1", root: { thread: {} }, at: 1000, started: 900 };
@@ -4757,7 +4809,8 @@ test("`#624 voice-page-modularity`: the card at the top of a thread — drawn on
       cardIsSummarized: () => false, watchPendingSummaries: () => {}, threadHue: () => 25,
       markCardLayout: () => {}, fillCardText: (words, _view, text) => { words.textContent = text; },
       setTextIfChanged: (node, text) => { node.textContent = text; }, fullLocalAt: () => "then",
-      cardCountParts: () => ["parts"], scheduleColumnLinks: () => log.push("links"),
+      cardCountParts: () => ["parts"], paintBindingMarker: (marker, binding) => log.push(["marker", binding.state]),
+      scheduleColumnLinks: () => log.push("links"),
       drawnOnPage: () => false, atBottom: () => false, overscrollRoom: () => 0,
       fitOverscroll: () => {}, followFoot: () => {}, sideShowing: () => false,
       toPosition: (area, top) => { area.scrollTop = top; },
@@ -4766,6 +4819,19 @@ test("`#624 voice-page-modularity`: the card at the top of a thread — drawn on
     assert.equal(owner.THREAD_CARD_FOLD_KEY, "vibe-talk.voice.thread-card-folded", "the fold's stored key changed");
     owner.paintThreadCard(card, choice, tally);
     assert.equal(card.getAttribute("data-thread"), "t1");
+    // `#2812`: unbound, the header keeps today's template: no data-binding, marker hidden.
+    assert.equal(card.hasAttribute("data-binding"), false);
+    assert.equal(bindingNode.hidden, true);
+    // Bound: attribute, marker and paint move together; a state change redraws once.
+    owner.paintThreadCard(card, { ...choice, binding: { agent: "fake-agent", state: "pinned", source: "root", supersededBy: null } }, tally);
+    assert.equal(card.hasAttribute("data-binding"), true);
+    assert.equal(bindingNode.hidden, false);
+    assert.deepStrictEqual(log.at(-2), ["marker", "pinned"]);
+    owner.paintThreadCard(card, { ...choice, binding: { agent: "fake-agent", state: "superseded", source: "root", supersededBy: "t9" } }, tally);
+    assert.deepStrictEqual(log.at(-2), ["marker", "superseded"]);
+    owner.paintThreadCard(card, choice, tally);
+    assert.equal(card.hasAttribute("data-binding"), false);
+    assert.equal(bindingNode.hidden, true);
     assert.equal(card.style.values.get("--thread-hue"), "25");
     assert.deepStrictEqual(log, ["links"]);
     // The same signature draws nothing again.

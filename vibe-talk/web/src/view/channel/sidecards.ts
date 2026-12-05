@@ -11,7 +11,8 @@
 // they are handed in. The store, the rows and the unpacked blocks are handed in too.
 
 import type { Message } from "../../contract/index.ts";
-import { THREAD_ORDERS, renderedHtmlOf, rawTextOf } from "../../present/rows/index.ts";
+import { THREAD_ORDERS, bindingKey, renderedHtmlOf, rawTextOf } from "../../present/rows/index.ts";
+import type { CardBinding } from "../../present/rows/index.ts";
 import { createCardsDrawn } from "./cardsdrawn.ts";
 import type { CardsDrawn } from "./cardsdrawn.ts";
 
@@ -29,6 +30,7 @@ export interface SideChoice {
   } | null;
   at?: number;
   started?: number;
+  binding?: CardBinding | null;
 }
 
 /** The reply tally, as a card reads it. */
@@ -291,7 +293,7 @@ export function createSideCards(deps: SideCardsDependencies): SideCards {
     // cut, and the root's body the card draws. The highlight is painted on a kept card in place.
     const parts = { card: JSON.stringify([choice.id, view.mode, text, summarized, root, state, deps.threadName(choice, Infinity),
       view.cut ? [view.cut.head, view.cut.whole] : null, choice.root ? renderedHtmlOf(choice.root) || rawTextOf(choice.root) : ""]),
-      counts: JSON.stringify([age, replies, unread, read, size.messages, size.exact]), block: "", read: "", fold: "" };
+      counts: JSON.stringify([age, replies, unread, read, size.messages, size.exact, bindingKey(choice.binding || null)]), block: "", read: "", fold: "" };
     if (state !== "unpacked") return parts;
     const held = deps.unpackHeldMessages(deps.channelCanon(), choice, deps.channelCanon().channel === String(deps.selectedChannelId()));
     return { ...parts, block: deps.unpackSignature(choice, held), read: deps.unpackReadSignature(held, deps.channelCanon().dismissed, deps.unpackFilter()),

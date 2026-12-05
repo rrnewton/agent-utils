@@ -3076,6 +3076,7 @@ pub async fn transcript_thread(
         thread_pins_revision: None,
         labels_revision: None,
         channel_summary: None,
+        newest_pins: Vec::new(),
         bookmark: None,
         returned,
         channel,
@@ -3217,6 +3218,7 @@ pub async fn timeline(
         // `#2279`: from memory, no store read: the index is written through on every change.
         labels_revision: ops::labels_revision(&state),
         channel_summary: thread_facts.channel_summary,
+        newest_pins: thread_facts.newest_pins,
         bookmark,
         returned: page.messages.len() + page.threads.len(),
         channel,
@@ -8895,6 +8897,7 @@ fn fill_pin_links<'p>(
                 pinned: None,
                 root_done: None,
                 replies_done: None,
+                binding: None,
             });
         pin.upstream_url =
             client.upstream_url(&channel.id, &pin.snapshot.message_id, thread.as_ref());
@@ -11953,6 +11956,7 @@ mod transcript_exclusion_tests {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         });
         message
     }

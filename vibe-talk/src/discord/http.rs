@@ -884,9 +884,16 @@ pub fn parse_message(value: &serde_json::Value) -> Result<Message, ChatError> {
             .filter(|thread| !thread.is_null())
             .map(|thread| {
                 if thread.get("is_root").is_some() {
-                    serde_json::from_value(thread.clone()).map_err(|error| {
-                        ChatError::Shape(format!("invalid thread membership: {error}"))
-                    })
+                    // `#2812`: binding is this server's serve-time fact; a bridge copy's
+                    // claim is stripped at ingest, as hue is overwritten at serve time.
+                    serde_json::from_value::<crate::threads::MessageThread>(thread.clone())
+                        .map(|mut thread| {
+                            thread.binding = None;
+                            thread
+                        })
+                        .map_err(|error| {
+                            ChatError::Shape(format!("invalid thread membership: {error}"))
+                        })
                 } else {
                     let id = thread
                         .get("id")
@@ -916,6 +923,7 @@ pub fn parse_message(value: &serde_json::Value) -> Result<Message, ChatError> {
                         pinned: None,
                         root_done: None,
                         replies_done: None,
+                        binding: None,
                     })
                 }
             })

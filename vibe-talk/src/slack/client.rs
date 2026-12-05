@@ -1287,6 +1287,7 @@ impl Raw {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         });
         Some(Message {
             thread,
@@ -2168,6 +2169,7 @@ mod tests {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         };
         assert_eq!(
             client.upstream_app_url(&channel, &reply_id, Some(&thread)),

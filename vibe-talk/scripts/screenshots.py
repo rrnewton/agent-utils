@@ -5063,6 +5063,82 @@ def _act_thread_card_header(driver: Driver) -> None:
     driver.settle(400)
 
 
+def _binding_posts(driver: Driver) -> dict[str, str]:
+    """Post the binding scene's threads through the real post route (`#2812`): two pins for
+    one agent (the newer with 123 replies, so its header count wraps), a plain thread, a
+    long-name pin, and a reserved-name root that must never pin. Answers thread ids by role."""
+    page = driver.page
+    posted = page.evaluate(
+        """async () => {
+          const token = localStorage.getItem('vibe-talk.token');
+          const config = await (await fetch('/api/v1/client-config', { headers: { authorization: `Bearer ${token}` } })).json();
+          const channel = config.channels[0].id;
+          const post = async (text, threadId) => {
+            const answer = await fetch(`/api/v1/channels/${channel}/reply`, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+              body: JSON.stringify({ text, thread_id: threadId || null }),
+            });
+            if (!answer.ok) throw new Error(`post ${text}: ${answer.status}`);
+            return (await answer.json()).posted;
+          };
+          const thread = async (rootText, replies) => {
+            const root = await post(rootText, null);
+            const threadId = root.thread.id;
+            for (let i = 0; i < replies; i += 1) await post(`reply ${i} here`, threadId);
+            return threadId;
+          };
+          return {
+            older: await thread('!@fake-agent first pin', 1),
+            plain: await thread('an ordinary thread', 1),
+            reserved: await thread('!@archive reserved name', 1),
+            long: await thread('!@a-very-long-agent-name-0123456789 long pin', 1),
+            newer: await thread('!@fake-agent second pin', 123),
+          };
+        }"""
+    )
+    return {str(key): str(value) for key, value in cast(dict[str, object], posted).items()}
+
+
+def _act_thread_card_binding(driver: Driver) -> None:
+    """`#2812`: bound cards in the thread list — pinned, superseded, none — with Discuss open,
+    the newer thread opened under its header card. Roots are posted in-scene through the real
+    post route on this Discuss (cache-on) run; nothing is seeded."""
+    page = driver.page
+    driver.load(with_token=True)
+    page.wait_for_function("() => window.__visible('control-pane')", timeout=10_000)
+    _ensure_pane(driver, "pane-discord")
+    page.wait_for_function(
+        "() => document.querySelectorAll('#discord-log > li[data-id]').length > 0 && !window.__visible('channel-loading')",
+        timeout=15_000,
+    )
+    threads = _binding_posts(driver)
+    page.select_option("#thread-select", "threads")
+    page.wait_for_function(
+        "() => document.getElementById('screen-main').getAttribute('data-columns') === 'list' "
+        "&& document.querySelectorAll('#side-cards > li[data-card]').length >= 5",
+        timeout=15_000,
+    )
+    driver.page.evaluate(
+        f"() => {{ window.__bindingThreads = {json.dumps(threads)}; }}"
+    )
+    _open_discuss(driver)
+    page.click(f"#side-cards > li[data-id='{threads['newer']}'] .side-card-open")
+    page.wait_for_function(
+        "() => document.getElementById('thread-card').hasAttribute('data-binding') "
+        "&& !document.getElementById('thread-card-binding').hidden",
+        timeout=15_000,
+    )
+    driver.settle(400)
+
+
+def _act_thread_card_binding_keyboard(driver: Driver) -> None:
+    """`#2812`: the binding cards with the keyboard really open over the composer."""
+    _act_thread_card_binding(driver)
+    shrink_keyboard(driver, "157-thread-card-binding-keyboard", focus="#channel-compose-text")
+    driver.settle(300)
+
+
 def _act_thread_card_header_list(driver: Driver) -> None:
     """`#298 thread-card-header`: the thread list from the view picker, and the summarised thread opened
     from its card's replies button, across the window under that card, moved up to the top of the screen."""
@@ -10463,6 +10539,86 @@ SCENES: tuple[Scene, ...] = (
         ),
     ),
     Scene(
+        name="156-thread-card-binding",
+        what="bound thread cards: @agent left of the replies count — pinned muted, superseded struck, none — in the list and on the header card, Discuss open",
+        act=_act_thread_card_binding,
+        profiles=MATRIX_PROFILES,
+        expect=(
+            ("the Discuss panel is open", "window.__visible('discuss-panel')"),
+            (
+                "the older pin is struck, the newer pinned, the plain and reserved cards bare",
+                "(() => { const t = window.__bindingThreads; "
+                "const marker = (id) => document.querySelector(`#side-cards > li[data-id='${id}'] .side-card-binding`); "
+                "const state = (id) => { const m = marker(id); return m ? m.getAttribute('data-binding-state') : null; }; "
+                "const struck = (id) => { const m = marker(id); return !!m && getComputedStyle(m).textDecorationLine.includes('line-through'); }; "
+                "return state(t.older) === 'superseded' && struck(t.older) "
+                "&& state(t.newer) === 'pinned' && !struck(t.newer) "
+                "&& marker(t.plain) === null && marker(t.reserved) === null; })()",
+            ),
+            (
+                "pinned is muted, its words end within the gap of the chip, and it overlaps neither age nor title",
+                "(() => { const t = window.__bindingThreads; "
+                "const card = document.querySelector(`#side-cards > li[data-id='${t.newer}']`); "
+                "const marker = card.querySelector('.side-card-binding'); "
+                "const textNode = marker.querySelector('.side-card-binding-text').firstChild; "
+                "const range = document.createRange(); range.selectNodeContents(textNode); "
+                "const text = range.getBoundingClientRect(); "
+                "const chip = card.querySelector('.side-card-open').getBoundingClientRect(); "
+                "const box = marker.getBoundingClientRect(); "
+                "const age = card.querySelector('.side-card-age').getBoundingClientRect(); "
+                "const facts = card.querySelector('.side-card-facts'); "
+                "const sameColour = getComputedStyle(marker).color === getComputedStyle(facts).color; "
+                "const overlap = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5; "
+                "return sameColour && text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= 11 "
+                "&& !overlap(box, age) && Math.abs(box.top - age.top) <= 1 && box.height <= facts.getBoundingClientRect().height + 1; })()",
+            ),
+            (
+                "the long name middle-truncates inside its budget",
+                "(() => { const t = window.__bindingThreads; "
+                "const marker = document.querySelector(`#side-cards > li[data-id='${t.long}'] .side-card-binding-text`); "
+                "return !!marker && marker.textContent.length <= 24 && marker.textContent.includes('…') "
+                "&& marker.textContent.endsWith('0123456789'); })()",
+            ),
+            (
+                "the header card carries the marker in its own column, its count within two lines, nothing sideways",
+                "(() => { const marker = document.getElementById('thread-card-binding'); "
+                "const count = document.getElementById('thread-card-count'); "
+                "const age = document.getElementById('thread-card-age'); "
+                "const range = document.createRange(); range.selectNodeContents(marker.querySelector('.side-card-binding-text').firstChild); "
+                "const text = range.getBoundingClientRect(); const countBox = count.getBoundingClientRect(); "
+                "const box = marker.getBoundingClientRect(); const ageBox = age.getBoundingClientRect(); "
+                "const line = parseFloat(getComputedStyle(count).lineHeight); "
+                "const overlap = box.left < ageBox.right - 0.5 && ageBox.left < box.right - 0.5; "
+                "return !marker.hidden && marker.getAttribute('data-binding-state') === 'pinned' "
+                "&& countBox.left - text.right >= 0 && countBox.left - text.right <= 11 && !overlap "
+                "&& countBox.height <= 2 * line + 1 && document.documentElement.scrollWidth <= window.innerWidth; })()",
+            ),
+        ),
+    ),
+    Scene(
+        name="157-thread-card-binding-keyboard",
+        what="the bound cards with the keyboard really open over the composer: markers still beside their chips, heights unmoved",
+        act=_act_thread_card_binding_keyboard,
+        profiles=MATRIX_PROFILES,
+        expect=(
+            ("the composer holds the focus", "document.activeElement === document.getElementById('channel-compose-text')"),
+            (
+                "the marker text still ends within the gap of its chip and overlaps nothing",
+                "(() => { const t = window.__bindingThreads; "
+                "const card = document.querySelector(`#side-cards > li[data-id='${t.newer}']`); "
+                "const marker = card.querySelector('.side-card-binding'); "
+                "const range = document.createRange(); range.selectNodeContents(marker.querySelector('.side-card-binding-text').firstChild); "
+                "const text = range.getBoundingClientRect(); "
+                "const chip = card.querySelector('.side-card-open').getBoundingClientRect(); "
+                "const age = card.querySelector('.side-card-age').getBoundingClientRect(); "
+                "const box = marker.getBoundingClientRect(); "
+                "const overlap = box.left < age.right - 0.5 && age.left < box.right - 0.5 && box.top < age.bottom - 0.5 && age.top < box.bottom - 0.5; "
+                "return text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= 11 && !overlap "
+                "&& document.documentElement.scrollWidth <= window.innerWidth; })()",
+            ),
+        ),
+    ),
+    Scene(
         name="58-all-thread-strip",
         what="All: every message of an answered thread has a strip in its thread's colour on its left edge",
         act=_act_all_thread_strip,
@@ -12804,7 +12960,7 @@ def run_captures(
     discuss_scenes = [s for s in scenes if s.name.startswith(("73-", "74-", "75-", "76-", "78-", "84-", "85-", "89-", "90-", "91-", "92-", "93-", "94-", "95-", "96-", "97-", "98-", "99-", "100-", "101-", "102-", "103-",
                                                                         "107-", "108-", "109-", "110-", "111-", "112-", "113-", "114-", "115-", "116-", "117-",
                                                                         "120-", "121-", "123-", "124-", "125-", "126-", "127-", "128-", "129-", "130-", "131-", "138-",
-                                                                        "140-", "141-", "142-", "143-", "144-", "145-", "146-"))]
+                                                                        "140-", "141-", "142-", "143-", "144-", "145-", "146-", "156-", "157-"))]
     discuss_only = bool(wanted) and len(wanted) == len(discuss_scenes)
     if discuss_scenes and not seed_discuss_cache(60 if discuss_only else 10):
         if discuss_only:

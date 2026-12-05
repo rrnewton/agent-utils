@@ -75,6 +75,7 @@ pub(crate) fn reply(id: &str, thread: &str, content: &str, created_ms: i64) -> M
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }),
         ..message(id, "replier", content, created_ms)
     }

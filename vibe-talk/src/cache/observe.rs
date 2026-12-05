@@ -840,6 +840,7 @@ mod tests {
                 pinned: None,
                 root_done: None,
                 replies_done: None,
+                binding: None,
             }),
             ..message(id, "a", "root", at)
         }
@@ -1131,6 +1132,7 @@ mod tests {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         };
         let page = TimelinePage {
             threads: vec![summary("m100", 3), summary("m200", 1)],

@@ -899,6 +899,87 @@ pub(crate) fn thread_facts(
     Ok(facts)
 }
 
+/// Held root pins for `agents` newer than `after_ms`, newest first, and how many rows the
+/// scan examined (`#2812`): ONE newest-first scan of `message_by_time` capped at
+/// [`super::MAX_PIN_SCAN_ROWS`] rows **examined** (the cap is on the inner scan, before any
+/// filter — none of the pin filters is indexed), then the pin predicate in Rust: top-level
+/// (`is_root = 1 OR thread_id IS NULL`, so an unanswered root counts), human-authored, first
+/// word `!@NAME` for an agent in `agents`. The thread id is the row's `thread_id`, else the
+/// held record's `thread.id` from `extra` (an unanswered root's row has no `thread_id`).
+pub(crate) fn bang_pins(
+    connection: &Connection,
+    chan: &ChanKey,
+    after_ms: i64,
+    agents: &std::collections::HashSet<String>,
+) -> rusqlite::Result<(Vec<super::BangPin>, usize)> {
+    let Some(chan_id) = chan_id(connection, chan)? else {
+        return Ok((Vec::new(), 0));
+    };
+    let mut statement = connection.prepare(
+        "SELECT message_id, created_ms, numeric_id, author_is_bot, is_root, thread_id, content, extra
+         FROM message
+         WHERE chan = ?1 AND created_ms > ?2
+         ORDER BY created_ms DESC, numeric_id DESC LIMIT ?3",
+    )?;
+    let rows = statement.query_map(
+        params![
+            chan_id,
+            after_ms,
+            i64::try_from(super::MAX_PIN_SCAN_ROWS).unwrap_or(i64::MAX)
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        },
+    )?;
+    let mut pins = Vec::new();
+    let mut examined = 0_usize;
+    for row in rows {
+        let (message_id, created_ms, numeric_id, author_is_bot, is_root, thread_id, content, extra) =
+            row?;
+        examined += 1;
+        if author_is_bot || !(is_root || thread_id.is_none()) {
+            continue;
+        }
+        let Some(agent) = crate::threads::bang_agent_of(&content) else {
+            continue;
+        };
+        if !agents.contains(agent) {
+            continue;
+        }
+        let thread_id = thread_id
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                serde_json::from_str::<serde_json::Value>(&extra)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("thread")
+                            .and_then(|thread| thread.get("id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+            })
+            .unwrap_or_else(|| message_id.clone());
+        pins.push(super::BangPin {
+            thread_id,
+            root_message_id: MessageId(message_id),
+            agent: agent.to_owned(),
+            created_ms,
+            numeric_id,
+        });
+    }
+    Ok((pins, examined))
+}
+
 /// The `limit` threads of `chan` with the latest activity, newest first, each with its root as the
 /// file holds it: a thread whose root the file does not hold, or that says it has no replies, is
 /// not listed. Also when the latest read of Main's newest end began. In ONE read transaction. `#614

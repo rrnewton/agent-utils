@@ -905,6 +905,54 @@
   white-space: nowrap;
 }
 
+/* `#2812`: the marker and chip in one non-wrapping foot. Unbound, the foot is the chip's
+   own box at the row's end (today's geometry); bound, the foot grows and the title stops
+   growing, so the marker fills the free space on whichever line the chip lands. The
+   marker's containment keeps its text out of the row's line breaking. */
+.thread-card-foot {
+  display: flex;
+  flex-wrap: nowrap;
+  flex: none;
+  margin-inline-start: auto;
+  align-items: center;
+}
+
+.thread-card[data-binding] > .thread-card-foot {
+  flex: 1 0 auto;
+  justify-content: flex-end;
+}
+
+.thread-card[data-binding] > .thread-open {
+  flex-grow: 0;
+}
+
+.thread-card-binding {
+  flex: 1 1 0;
+  min-width: 0;
+  contain: inline-size;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.thread-card-binding-text {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: end;
+  margin-inline-end: 0.6rem;
+}
+
+.thread-card-binding[data-binding-state="live"] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.thread-card-binding[data-binding-state="ended"],
+.thread-card-binding[data-binding-state="superseded"] {
+  text-decoration: line-through;
+}
+
 .thread-card-unread {
   color: var(--accent);
   font-weight: 600;

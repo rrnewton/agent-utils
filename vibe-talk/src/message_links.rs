@@ -671,6 +671,7 @@ mod tests {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         };
         let formed = crate::upstream_url::google_chat_url(
             space,

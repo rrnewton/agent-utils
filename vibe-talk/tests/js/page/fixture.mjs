@@ -9696,11 +9696,21 @@ function cardRow(page, id) {
 }
 
 /**
- * The way into a card's thread, its "N replies · M unread": a child of the card's row, by its class —
- * "side-card-open" on the right, "thread-card-open" on the Threads list.
+ * The way into a card's thread, its "N replies · M unread": in the card's row, by its class —
+ * "side-card-open" on the right, "thread-card-open" on the Threads list (where it sits in
+ * the card's foot since `#2812`, so the search is deep, as the page's own `childByClass` is).
  */
 function openerOf(row, name = "side-card-open") {
-  return row ? row.children.find((kid) => kid.hasClass(name)) || null : null;
+  if (!row) return null;
+  const walk = (node) => {
+    for (const kid of node.children || []) {
+      if (kid.hasClass && kid.hasClass(name)) return kid;
+      const found = walk(kid);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(row);
 }
 
 /** The threads whose cards are drawn highlighted in `list`: the right column's cards, or "thread-list". */

@@ -865,6 +865,7 @@ mod tests {
                 pinned: None,
                 root_done: None,
                 replies_done: None,
+                binding: None,
             }),
             reactions: None,
             heading: None,

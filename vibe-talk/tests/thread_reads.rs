@@ -130,6 +130,7 @@ impl Thread {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }
     }
 

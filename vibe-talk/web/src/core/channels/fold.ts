@@ -123,6 +123,13 @@ export function mergeIntoCanon(
       // message's upstream address — a read answered before the server learned its workspace
       // — does not take a held copy's away.
       if (copy && copy.upstream_url && !item.upstream_url) return { ...item, upstream_url: copy.upstream_url };
+      // `#2812`: as in `foldLiveIn`, a root copy with no `binding` key (not computed) does
+      // not take a held binding away; a facts-pass copy carries the key and replaces it.
+      if (copy && copy.thread && copy.thread.is_root === true && "binding" in copy.thread &&
+          item.thread && item.thread.is_root === true && String(item.thread.id) === String(copy.thread.id) &&
+          !("binding" in item.thread)) {
+        return { ...item, thread: { ...item.thread, binding: copy.thread.binding } };
+      }
       return item;
     });
   }
@@ -170,6 +177,59 @@ export function mergeIntoCanon(
 /** A thread's summary, from a thread page or a live reply, replacing the one held by id. */
 export function upsertThreadSummary(canon: ChannelCanon, summary: ThreadSummary): void {
   upsertThread(canon, summary);
+}
+
+/**
+ * Strike held root-pinned cards an answer's `newest_pins` supersede (`#2812`): a held
+ * binding that is `pinned` from the root, for an agent whose newest pin stands in another
+ * thread at a later root, becomes `superseded` in place — summaries and root records
+ * alike, each replaced object noted changed so exactly its card redraws. Bridge-sourced
+ * bindings are never struck (root inference yields to bridge evidence), and a root whose
+ * start the store cannot say (`NaN`) is never struck. This canon only: pins are per
+ * channel, and the answer folds into its own channel's store.
+ */
+export function applyNewestPins(canon: ChannelCanon, pins: readonly { agent: string; thread_id: string; root_message_id: string; root_micros: number }[]): boolean {
+  if (!pins.length) return false;
+  let changed = false;
+  const byAgent = new Map(pins.map((pin) => [pin.agent, pin]));
+  const older = (startedMs: number, rootId: string, pin: { root_micros: number; root_message_id: string }): boolean => {
+    if (!Number.isFinite(startedMs)) return false;
+    const pinMs = Math.floor(pin.root_micros / 1000);
+    if (startedMs !== pinMs) return startedMs < pinMs;
+    const held = Number(rootId);
+    const newest = Number(pin.root_message_id);
+    if (Number.isFinite(held) && Number.isFinite(newest) && held !== newest) return held < newest;
+    return rootId < pin.root_message_id;
+  };
+  const strike = (binding: unknown, threadId: string, startedMs: number, rootId: string): Record<string, unknown> | null => {
+    const held = binding as { agent?: unknown; state?: unknown; source?: unknown } | null;
+    if (!held || held.state !== "pinned" || held.source !== "root" || typeof held.agent !== "string") return null;
+    const pin = byAgent.get(held.agent);
+    if (!pin || String(pin.thread_id) === threadId) return null;
+    if (!older(startedMs, rootId, pin)) return null;
+    return { ...held, state: "superseded", superseded_by: String(pin.thread_id) };
+  };
+  for (const [at, summary] of canon.threads.entries()) {
+    const root = summary.root;
+    const struck = strike(summary.binding, String(summary.id),
+      root ? timeOf(root, "timestamp") : NaN, root ? String(root.id) : "");
+    if (struck) {
+      canon.threads[at] = { ...summary, binding: struck } as ThreadSummary;
+      noteThreadChanged(canon, String(summary.id));
+      changed = true;
+    }
+  }
+  for (const [at, message] of canon.messages.entries()) {
+    const thread = message.thread;
+    if (!thread || thread.is_root !== true) continue;
+    const struck = strike(thread.binding, String(thread.id), timeOf(message, "timestamp"), String(message.id));
+    if (struck) {
+      canon.messages[at] = { ...message, thread: { ...thread, binding: struck } } as Message;
+      noteMessageChanged(canon, String(message.id));
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 
@@ -545,7 +605,9 @@ export function foldDeltaIn(
     canon.hasThreads = payload.has_threads === true;
   }
   deps.noteReplyGaps(before);
-  if (!gone.size && !fresh.length && !readChanged && !(payload.threads || []).length && !removed.size &&
+  // `#2812`: the answer's newest pins strike held root-pinned cards it does not re-serve.
+  const struck = applyNewestPins(canon, payload.newest_pins || []);
+  if (!gone.size && !fresh.length && !readChanged && !(payload.threads || []).length && !removed.size && !struck &&
       (payload.notice || "") === (cover.notice || "") && deltaSideState(canon, payload.thread) === sideBefore) {
     deps.markUnchanged();
   }
@@ -680,4 +742,6 @@ export function foldPageIn(
   // ...and read state too, and what it says of the replies the store lacks. `#222 unread-replies`.
   deps.foldReadState();
   deps.noteReplyGaps(before);
+  // `#2812`: as a delta's do, the page's newest pins strike held root-pinned cards.
+  applyNewestPins(canon, payload.newest_pins || []);
 }

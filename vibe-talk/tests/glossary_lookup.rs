@@ -387,6 +387,7 @@ fn threaded_message(seq: i64, thread_id: &str, is_root: bool, content: &str) -> 
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     });
     held
 }

@@ -147,6 +147,7 @@ impl ChatClient for Threaded {
                 pinned: None,
                 root_done: None,
                 replies_done: None,
+                binding: None,
             }],
             messages,
             has_threads: true,

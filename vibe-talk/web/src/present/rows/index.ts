@@ -30,10 +30,16 @@ export { GLOM_WINDOW_MS, isNoise, joinsGroup } from "./grouping.ts";
 export { READ_RUN_MIN_ROWS, READ_RUN_PEEL_MIN, READ_RUN_PEEL_SIZE, createReadRuns } from "./runs.ts";
 export type { ReadRuns, RunPlace } from "./runs.ts";
 export {
+  BINDING_TEXT_CHARS,
   CARD_INDENTED_CHARS,
   CARD_LINE_CHARS,
   MAX_THREAD_SLUG_CHARS,
+  bindingKey,
+  bindingSentence,
+  bindingText,
+  cardBindingOf,
   cardProxyLines,
+  choiceBinding,
   filedThreadSlug,
   firstLineOf,
   foldedCardText,
@@ -41,10 +47,11 @@ export {
   threadChoice,
   titleLineOf,
   threadFacts,
+  validCardAgentName,
   validThreadSlug,
   wrapCardLine,
 } from "./cards.ts";
-export type { ThreadChoice } from "./cards.ts";
+export type { CardBinding, ThreadChoice } from "./cards.ts";
 export { THREAD_HUE_APART, THREAD_HUE_BESIDE, hueApart, newestThreadHues, spreadThreadHue } from "./hues.ts";
 export { BLANK_TEXT, messageLook, rawTextOf, renderedHtmlOf } from "./message.ts";
 export { GLOM_SEPARATOR, combinedContent, editedDrawn, reactionsDrawn, rowEdited, rowReactions } from "./rowdata.ts";

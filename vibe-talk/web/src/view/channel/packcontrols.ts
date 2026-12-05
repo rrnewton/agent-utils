@@ -7,12 +7,13 @@
 import type { Message } from "../../contract/index.ts";
 import type { UnpackChoice } from "../../core/channels/index.ts";
 import { CARD_STATES, UNPACK_MODE_NAMES, UNPACK_MODE_SAID } from "../../present/rows/index.ts";
+import type { CardBinding } from "../../present/rows/index.ts";
 import { rowShown } from "./rows.ts";
 import { childByClass, nodeWithin, setAttributeIfChanged, setTextIfChanged } from "../dom/index.ts";
 import { fillCardText, markCardLayout } from "./cards.ts";
 
 /** A thread choice with the fields a card stands for. */
-export type CardChoice = UnpackChoice & { count?: number; root?: Message | null; at?: number; started?: number; summary?: unknown; exact?: boolean; read?: boolean };
+export type CardChoice = UnpackChoice & { count?: number; root?: Message | null; at?: number; started?: number; summary?: unknown; exact?: boolean; read?: boolean; binding?: CardBinding | null };
 
 /** What packing and the side cards ask of the page. */
 export interface PackControlsDependencies {
@@ -28,7 +29,9 @@ export interface PackControlsDependencies {
   cardView(choice: CardChoice): { mode: string; cut: { head: number } | null; body(): Node | null };
   cardsCycle(): boolean;
   keepingCardPlace(change: () => void, still?: boolean): void;
-  cardOpener(kind: string, replies: string, unread: string, open: () => void): HTMLElement;
+  cardOpener(kind: string, replies: string, unread: string, open: () => void, binding?: CardBinding | null): HTMLElement;
+  bindingMarker(prefix: string, binding: CardBinding): HTMLSpanElement;
+  paintBindingMarker(marker: HTMLSpanElement, binding: CardBinding): void;
   searchable(row: Element, text: string, name: string, root: unknown): void;
   threadName(choice: CardChoice, limit: number): string;
   guard(fn: () => void): () => void;
@@ -379,15 +382,23 @@ function sideCard({ choice, view = cardView(choice), text, summarized, root, age
   row.setAttribute("data-card-state", state);
   const facts = document.createElement("span");
   facts.className = "side-card-facts";
-  facts.textContent = age;
+  // The age keeps its own span (`#2812`): the facts row also holds the binding marker, and
+  // the age's full-date hover is the age's own, not the marker's.
+  const ageSpan = document.createElement("span");
+  ageSpan.className = "side-card-age";
+  ageSpan.textContent = age;
+  facts.append(ageSpan);
+  (row as HTMLLIElement & { cardAge?: HTMLElement }).cardAge = ageSpan;
   // `#479 message-time-full-date`. Hovering a card's age says the day it last moved, whole.
   const lastMoved = Number.isFinite(choice.at) ? choice.at : choice.started;
-  if (Number.isFinite(lastMoved)) facts.setAttribute("title", fullLocalAt(new Date(lastMoved as number)));
+  if (Number.isFinite(lastMoved)) ageSpan.setAttribute("title", fullLocalAt(new Date(lastMoved as number)));
+  // `#2812`: the binding marker at the facts line's end, left of the replies chip.
+  if (choice.binding) facts.append(deps.bindingMarker("side-card", choice.binding));
   // `#259 thread-list-unread-filter`: the card's "N unread" or "N new".
   if (unread) row.setAttribute("data-unread", "");
   // `#432 read-mode-unify`. Read: every message of its thread, root and replies, as the read modes see it.
   if (read) row.setAttribute("data-thread-read", "");
-  const open = cardOpener("side-card", replies, unread, () => guardQuietly(() => enterCard(now().id, now().summary, row))());
+  const open = cardOpener("side-card", replies, unread, () => guardQuietly(() => enterCard(now().id, now().summary, row))(), choice.binding || null);
   row.append(button, facts, open);
   // A press on the card's facts, or on its edge round the buttons, is a press on the card. Its two
   // buttons answer their own.
@@ -409,7 +420,7 @@ function sideCard({ choice, view = cardView(choice), text, summarized, root, age
   // `#129 message-search`. A card stands in this list where messages stand in the others, so the
   // search reaches it, as it reaches the cards of the Threads list; and by its first message's words
   // where the card says a summary of them. `#262 search-load-older`.
-  searchable(row, text, threadName(choice, Infinity), root);
+  searchable(row, text, choice.binding ? `${threadName(choice, Infinity)} @${choice.binding.agent}` : threadName(choice, Infinity), root);
   // `#890 voice-page-linked-highlight`. A card whose first message is the linked one is marked as its row is.
   linkedMark.drawOn(row);
   return row;
@@ -427,15 +438,24 @@ function sideCard({ choice, view = cardView(choice), text, summarized, root, age
 function countSideCard(row: HTMLElement, { choice, age, replies, unread, read, size }: { choice: CardChoice; age: string; replies: string; unread: string; read: boolean; size?: { messages: number; exact: boolean } }): void {
   (row as HTMLLIElement & { cardChoice?: CardChoice }).cardChoice = choice;
   const facts = (row as HTMLLIElement & { cardFacts?: HTMLElement }).cardFacts;
-  if (facts) {
-    setTextIfChanged(facts, age);
+  const ageSpan = (row as HTMLLIElement & { cardAge?: HTMLElement }).cardAge;
+  if (ageSpan) {
+    setTextIfChanged(ageSpan, age);
     const lastMoved = Number.isFinite(choice.at) ? choice.at : choice.started;
-    if (Number.isFinite(lastMoved)) setAttributeIfChanged(facts, "title", fullLocalAt(new Date(lastMoved as number)));
+    if (Number.isFinite(lastMoved)) setAttributeIfChanged(ageSpan, "title", fullLocalAt(new Date(lastMoved as number)));
+  }
+  // `#2812`: the marker, in place — painted where it stands, made where it is new (after
+  // the age and any search hint), taken out where the binding is gone.
+  if (facts) {
+    const marker = childByClass(facts, "side-card-binding") as HTMLSpanElement | null;
+    if (choice.binding && marker) deps.paintBindingMarker(marker, choice.binding);
+    else if (choice.binding) facts.append(deps.bindingMarker("side-card", choice.binding));
+    else if (marker) marker.remove();
   }
   if (row.hasAttribute("data-unread") !== Boolean(unread)) row.toggleAttribute("data-unread", Boolean(unread));
   if (row.hasAttribute("data-thread-read") !== Boolean(read)) row.toggleAttribute("data-thread-read", Boolean(read));
   const was = childByClass(row, "side-card-open");
-  if (was) was.replaceWith(cardOpener("side-card", replies, unread, () => guardQuietly(() => enterCard(choice.id, choice.summary, row))()));
+  if (was) was.replaceWith(cardOpener("side-card", replies, unread, () => guardQuietly(() => enterCard(choice.id, choice.summary, row))(), choice.binding || null));
   (row as HTMLLIElement & { cardMessages?: number }).cardMessages = size ? size.messages : 1;
   (row as HTMLLIElement & { cardMessagesExact?: boolean }).cardMessagesExact = size ? size.exact : false;
 }

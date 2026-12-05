@@ -138,6 +138,7 @@ fn summary_of(channel: &str, thread: &FakeThread) -> ThreadSummary {
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     }
 }
 

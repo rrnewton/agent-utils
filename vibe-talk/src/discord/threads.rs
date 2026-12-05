@@ -157,6 +157,7 @@ impl NativeThread {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }
     }
 
@@ -189,6 +190,7 @@ impl NativeThread {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         })
     }
 }
@@ -877,6 +879,7 @@ impl HttpDiscordClient {
                     pinned: None,
                     root_done: None,
                     replies_done: None,
+                    binding: None,
                 });
             }
             messages.push(message);
@@ -1793,6 +1796,7 @@ fn confirm_bridge_post(
                 pinned: None,
                 root_done: None,
                 replies_done: None,
+                binding: None,
             });
             Ok(())
         }
@@ -1808,10 +1812,16 @@ fn parse_bridge_summary(mut value: Value, channel: &ChannelId) -> Result<ThreadS
         .transpose()?;
     let mut summary: ThreadSummary = serde_json::from_value(value)
         .map_err(|error| shape(&format!("invalid thread summary: {error}")))?;
+    // `#2812`: binding is this server's serve-time fact, never a bridge's claim — a bridge
+    // copy saying `live` is stripped here and recomputed by the facts pass, as hue is.
+    summary.binding = None;
     if let Some(root) = &root {
         validate_bridge_message(root, channel, Some(&summary.id))?;
     }
     summary.root = root;
+    if let Some(thread) = summary.root.as_mut().and_then(|root| root.thread.as_mut()) {
+        thread.binding = None;
+    }
     Ok(summary)
 }
 
@@ -3100,6 +3110,7 @@ mod tests {
                 pinned: None,
                 root_done: None,
                 replies_done: None,
+                binding: None,
             })
         );
         for (thread, said) in [

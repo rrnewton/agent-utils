@@ -593,6 +593,7 @@ impl FakeDiscord {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         });
         id
     }

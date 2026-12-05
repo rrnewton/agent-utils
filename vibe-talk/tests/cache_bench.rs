@@ -105,6 +105,7 @@ fn message(
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }),
         id: MessageId(format!("{channel}-{id}")),
         channel_id: ChannelId(channel.to_owned()),

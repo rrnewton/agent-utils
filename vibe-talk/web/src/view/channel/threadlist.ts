@@ -7,9 +7,9 @@
 
 import type { Message } from "../../contract/index.ts";
 import { namedRecord, threadOf } from "../../core/channels/index.ts";
-import { filedThreadSlug, firstLineOf, threadChoice, threadFacts, titleLineOf } from "../../present/rows/index.ts";
+import { bindingKey, filedThreadSlug, firstLineOf, threadChoice, threadFacts, titleLineOf } from "../../present/rows/index.ts";
 import type { ThreadChoice } from "../../present/rows/index.ts";
-import { replyRowOf } from "../../view/dom/index.ts";
+import { nodeWithin, replyRowOf } from "../../view/dom/index.ts";
 import { noteRowBuilt } from "./rows.ts";
 
 
@@ -70,7 +70,8 @@ export interface ThreadListDependencies {
   sideCardUnread(choice: ThreadChoice, tally: unknown): string;
   sideCardRepliesText?: never;
   threadIsRead(choice: ThreadChoice, unread: string): boolean;
-  cardOpener(prefix: string, replies: string, unread: string, open: () => void): HTMLElement;
+  cardOpener(prefix: string, replies: string, unread: string, open: () => void, binding?: import("../../present/rows/index.ts").CardBinding | null): HTMLElement;
+  bindingMarker(prefix: string, binding: import("../../present/rows/index.ts").CardBinding): HTMLSpanElement;
   toggleLitCard(id: string, row: HTMLElement): void;
   paintLitCard(row: HTMLElement, id: string): void;
   enterCard(id: string, summary: unknown, row: HTMLElement): unknown;
@@ -230,7 +231,10 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
 
   function threadLabel(choice: ThreadChoice, chars: number = THREAD_TITLE_CHARS): string {
     const name = threadName(choice, chars);
-    return [threadFacts(choice as never) as string, name].filter((part) => part !== "").join(" · ");
+    // `#2812`: at most the agent's name joins the visible label — the state sentence is
+    // for title/aria only, never the select's or picker's text.
+    const bound = choice.binding ? `@${choice.binding.agent}` : "";
+    return [threadFacts(choice as never) as string, bound, name].filter((part) => part !== "").join(" · ");
   }
 
   // Thread pins (`#1550 thread-list-pins`). The server's store is the truth:
@@ -982,7 +986,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const unread = deps.sideCardUnread(choice, tally);
     const size = deps.cardMessageCount(choice, tally);
     return [versionless(summary), unread, deps.sideCardReplies(choice, tally),
-      size.messages, size.exact, deps.threadIsRead(choice, unread)].join("|");
+      size.messages, size.exact, deps.threadIsRead(choice, unread), bindingKey(choice.binding)].join("|");
   }
 
   function threadCard(summary: unknown, tally: unknown): HTMLElement {
@@ -1009,13 +1013,28 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const unread = deps.sideCardUnread(choice, tally);
     if (deps.threadIsRead(choice, unread)) row.setAttribute("data-thread-read", "");
     const open = deps.cardOpener("thread-card", deps.sideCardReplies(choice, tally), unread,
-      deps.inThisColumn(() => deps.guardQuietly(() => deps.enterCard(id, summary, row))()));
-    row.append(button, open);
+      deps.inThisColumn(() => deps.guardQuietly(() => deps.enterCard(id, summary, row))()), choice.binding);
+    // `#2812`: marker and chip in one non-wrapping foot. Unbound, the foot is the chip's
+    // own box (today's geometry); bound, it grows and the row answers presses outside
+    // either button (the line-1 band included), as the side card's row does.
+    const foot = document.createElement("span");
+    foot.className = "thread-card-foot";
+    if (choice.binding) {
+      row.setAttribute("data-binding", "");
+      foot.append(deps.bindingMarker("thread-card", choice.binding));
+      row.addEventListener("click", (event) => {
+        const at = event && event.target;
+        if (at && (nodeWithin(button, at) || nodeWithin(open, at))) return;
+        deps.toggleLitCard(id, row);
+      });
+    }
+    foot.append(open);
+    row.append(button, foot);
     const size = deps.cardMessageCount(choice, tally);
     (row as { cardMessages?: number }).cardMessages = size.messages;
     (row as { cardMessagesExact?: boolean }).cardMessagesExact = size.exact;
     deps.paintLitCard(row, id);
-    deps.searchable(row, title.textContent || "");
+    deps.searchable(row, choice.binding ? `${title.textContent || ""} @${choice.binding.agent}` : title.textContent || "");
     (row as { cardStamp?: CardStamp }).cardStamp = cardStamp(summary, tally);
     return row;
   }

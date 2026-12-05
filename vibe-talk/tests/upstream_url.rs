@@ -58,6 +58,7 @@ fn slack_thread(root_ts: &str, is_root: bool) -> MessageThread {
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     }
 }
 
@@ -221,6 +222,7 @@ fn a_discord_clients_links_come_from_its_configured_guild() {
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     };
     assert_eq!(
         client.upstream_url(&chan, &id, Some(&thread)),
@@ -280,6 +282,7 @@ fn a_google_chat_bridges_links_come_from_its_resource_names() {
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     };
     assert_eq!(
         client.upstream_url(

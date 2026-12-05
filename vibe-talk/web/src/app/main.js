@@ -5248,7 +5248,8 @@ const threadList = createThreadList({
   sideCardReplies,
   sideCardUnread,
   threadIsRead,
-  cardOpener: (prefix, replies, unread, open) => cardOpener(prefix, replies, unread, open),
+  cardOpener: (prefix, replies, unread, open, binding) => cardOpener(prefix, replies, unread, open, binding),
+  bindingMarker: (prefix, binding) => bindingMarker(prefix, binding),
   toggleLitCard: (id, row) => toggleLitCard(id, row),
   paintLitCard: (row, id) => paintLitCard(row, id),
   enterCard: (id, summary, row) => enterCard(id, summary, row),
@@ -7652,7 +7653,7 @@ const litCardsOwner = createLitCards({
   keyRow: (target) => keyContext(/** @type {any} */ (target)).row,
   rowInView: (pane, row) => rowInView(/** @type {any} */ (pane), row),
 });
-const { litCard, cardThread, paintLitCard, paintLitCards, toggleLitCard, cardOpener, cardCountParts, enterCard, cardRowOnRight, litCardOnRight, cardsOnScreen, cardForArrow, putOutLitCard } = litCardsOwner;
+const { litCard, cardThread, paintLitCard, paintLitCards, toggleLitCard, cardOpener, cardCountParts, bindingMarker, paintBindingMarker, enterCard, cardRowOnRight, litCardOnRight, cardsOnScreen, cardForArrow, putOutLitCard } = litCardsOwner;
 
 // --- the card at the top of an open thread --------------------------------------------------------
 //
@@ -7706,6 +7707,7 @@ const threadCardHead = createThreadCardHead({
   setTextIfChanged: (node, text) => setTextIfChanged(node, text),
   fullLocalAt: (when) => fullLocalAt(when),
   cardCountParts: (prefix, replies, unread) => cardCountParts(prefix, replies, unread),
+  paintBindingMarker: (marker, binding) => paintBindingMarker(marker, binding),
   scheduleColumnLinks: () => scheduleColumnLinks(),
   drawnOnPage: (node) => drawnOnPage(node),
   atBottom: (area, slack) => atBottom(area, slack),
@@ -8149,7 +8151,7 @@ const packControls = createPackControls({
   readCardAloud: (row) => readAloudOwner().readCardAloud(row), toggleLitCard, sayRowShortcut,
   fullLocalAt, columnsSideMode: () => columns.side.mode, layoutThreadList: () => layoutShown.threadList(),
   cardsDrawnForget: () => cardsDrawn.forget(), sideColumnUp, keepingCardStill, renderSideColumn,
-  markOf, sidePaneValue: sidePane, litCard, cardOpener,
+  markOf, sidePaneValue: sidePane, litCard, cardOpener, bindingMarker, paintBindingMarker,
   guard: (fn) => guardQuietly(fn), enterCard, paintLitCard,
   markReadingCard: (row) => readAloudOwner().markReadingCard(row),
   linkedMarkDrawOn: (row) => linkedMark.drawOn(row), searchable, threadName, keyContext,

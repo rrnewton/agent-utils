@@ -392,6 +392,51 @@ test("`#624 voice-page-modularity`: a live arrival folded into a store, from the
   assert.deepStrictEqual([namedRecord(root), namedRecord(reply), namedRecord(null)], [root.thread, null, null]);
 });
 
+test("`#2812 vibe-talk-thread-card-bound-agent`: newest pins strike held cards, and a live copy without the key keeps a held binding", () => {
+  const { emptyCanon, foldLiveIn, createCopyOrder, applyNewestPins } = CHANNELS;
+  const at = (s) => `2026-10-01T00:00:${String(s).padStart(2, "0")}Z`;
+  const ms = (s) => Date.parse(at(s));
+  const canon = emptyCanon("c");
+  const ledger = createCopyOrder();
+  let arrivals = 0;
+  const deps = { ledger, orderNow: () => 4.5, nextArrival: () => ++arrivals };
+  const pinned = { agent: "fake-agent", state: "pinned", source: "root" };
+  const rootA = { id: "100", timestamp: at(1), content: "!@fake-agent a",
+    thread: { id: "ta", is_root: true, reply_count: 1, reply_count_exact: true, binding: pinned } };
+  const rootB = { id: "200", timestamp: at(2), content: "!@fake-agent b",
+    thread: { id: "tb", is_root: true, reply_count: 1, reply_count_exact: true, binding: pinned } };
+  canon.messages = [rootA, rootB];
+  canon.threads = [
+    { id: "ta", updated_at: at(1), reply_count: 1, reply_count_exact: true, binding: pinned, root: rootA },
+    { id: "tb", updated_at: at(2), reply_count: 1, reply_count_exact: true, binding: pinned, root: rootB },
+    { id: "tc", updated_at: at(1), reply_count: 1, reply_count_exact: true,
+      binding: { agent: "fake-agent", state: "live", source: "bridge" } },
+  ];
+  // A delta's newest pin (thread tc's root at +3s) strikes both older root-pinned cards;
+  // the bridge-sourced live card is never struck by root inference.
+  const pins = [{ agent: "fake-agent", thread_id: "tc", root_message_id: "300", root_micros: ms(3) * 1000 }];
+  assert.equal(applyNewestPins(canon, pins), true);
+  assert.deepStrictEqual(canon.threads.map((s) => s.binding.state), ["superseded", "superseded", "live"]);
+  assert.equal(canon.threads[0].binding.superseded_by, "tc");
+  assert.equal(canon.messages.find((m) => m.id === "100").thread.binding.state, "superseded");
+  // Again: nothing left to strike.
+  assert.equal(applyNewestPins(canon, pins), false);
+  // A NaN start is never struck; another agent's pin strikes nothing.
+  canon.threads.push({ id: "td", updated_at: at(1), binding: pinned });
+  assert.equal(applyNewestPins(canon, [{ agent: "other-agent", thread_id: "te", root_message_id: "400", root_micros: ms(4) * 1000 }]), false);
+  assert.equal(canon.threads.at(-1).binding.state, "pinned");
+  // A live copy of a root without the binding key keeps the held (struck) binding; a
+  // facts copy with explicit null clears it.
+  const struck = canon.messages.find((m) => m.id === "100");
+  const kept = foldLiveIn(canon, { id: "100", timestamp: at(1), content: "!@fake-agent a",
+    thread: { id: "ta", is_root: true, reply_count: 2, reply_count_exact: true } }, true, false, null, deps);
+  assert.equal(kept.thread.binding.state, "superseded");
+  assert.equal(struck.thread.binding.state, "superseded");
+  const cleared = foldLiveIn(canon, { id: "100", timestamp: at(1), content: "edited, pin gone",
+    thread: { id: "ta", is_root: true, reply_count: 2, reply_count_exact: true, binding: null } }, true, false, null, deps);
+  assert.equal(cleared.thread.binding, null);
+});
+
 test("`#624 voice-page-modularity`: an unplaced message placed by a read, and which newer pages speak for it, from the module alone", () => {
   const { emptyCanon, placeFromPageIn, newerPage, newerPageSpeaksFor, answeredThread, createCopyOrder } = CHANNELS;
   const canon = emptyCanon("c");

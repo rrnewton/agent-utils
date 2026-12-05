@@ -194,6 +194,77 @@ pub struct MessageThread {
     /// See [`ThreadSummary::replies_done`]. On a root, as `unread_count` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replies_done: Option<u64>,
+    /// See [`ThreadSummary::binding`]. On a root, as `unread_count` is — with one difference:
+    /// the double option tells "not computed" from "computed, none". Key ABSENT (outer
+    /// `None`): this copy came by a path that never computed it (the live stream), and a page
+    /// keeps a held value across it. Key `null` (`Some(None)`): the facts pass computed it
+    /// and found no binding, clearing a held one. Key object: the state. `#2812`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<Option<ThreadBindingState>>,
+}
+
+/// What a thread card says of the thread's binding to an agent (`#2812
+/// vibe-talk-thread-card-bound-agent`): formed by THIS server at serve time — from the root's
+/// `!@NAME` pin word and the channel's newer pins, and (once bridge stamps land) from the
+/// bridge's published state — never trusted from a provider, a bridge or an adapter, whose
+/// copies are overwritten at ingest, as [`MessageThread::hue`] is.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ThreadBindingState {
+    /// The bound agent's registered name.
+    pub agent: String,
+    /// The binding's state as this server can prove it.
+    pub state: BindingState,
+    /// Why the binding ended, when the bridge said so (`owner-end`, `agent-stopped`,
+    /// `replaced`, `agent-revived`); opaque to this server. Absent unless ended/superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_reason: Option<String>,
+    /// The thread that took the binding over, when superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    /// What proved this state: the root's pin word, or the bridge's published stamp.
+    pub source: BindingSource,
+}
+
+/// A thread binding's state (`#2812`). `Pinned` is the root-evidence state: the root's
+/// `!@NAME` pinned the thread at its start and no newer pin for the agent is known — it
+/// claims nothing about a live connection. `Live` is bridge-confirmed only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingState {
+    /// Pinned by the root's `!@NAME` word; no newer pin for the agent is known.
+    Pinned,
+    /// The bridge's stamp says the binding is active.
+    Live,
+    /// The binding ended (bridge stamp).
+    Ended,
+    /// A newer thread holds this agent's binding.
+    Superseded,
+    /// The bridge named the agent but has not confirmed the binding (`opening` stamp).
+    Unconfirmed,
+}
+
+/// What proved a [`ThreadBindingState`] (`#2812`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingSource {
+    /// The bridge's published stamp.
+    Bridge,
+    /// The root's `!@NAME` pin word, read by this server.
+    Root,
+}
+
+/// The newest root pin for one agent in a channel (`#2812`): carried on a timeline answer so
+/// a page can strike held cards the answer itself does not re-serve.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct NewestPin {
+    /// The pinned agent's registered name.
+    pub agent: String,
+    /// The thread the pin opened.
+    pub thread_id: String,
+    /// The root message that pinned it.
+    pub root_message_id: MessageId,
+    /// The root's instant, Unix microseconds: the order pins supersede by.
+    pub root_micros: i64,
 }
 
 /// One thread in the thread list, independent of the underlying provider's channel model.
@@ -278,6 +349,11 @@ pub struct ThreadSummary {
     /// server holds no cached replies for the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replies_done: Option<u64>,
+    /// The thread's binding to an agent (`#2812`), resolved by this server at serve time so
+    /// the card needs no second read and no walk to the root. Always serialized (`null` for
+    /// none): summaries reach the page only through the facts pass, which computes it.
+    #[serde(default)]
+    pub binding: Option<ThreadBindingState>,
 }
 
 /// One author in a thread's `participants`, with how many of its replies this server holds.
@@ -296,6 +372,33 @@ fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
+/// Registry directory names that are never agents (`RESERVED_NAMES` in the agent registry):
+/// a `!@archive` root names no agent the bridge could bind, so it pins nothing.
+const RESERVED_AGENT_NAMES: [&str; 9] = [
+    "archive",
+    "agents",
+    "locks",
+    "bridges",
+    "aliases",
+    "turnover-pins",
+    "restore",
+    "restore-reports",
+    "lean-settings",
+];
+
+/// Whether `name` is an agent name of the shared registry formats: `[a-z][a-z0-9-]{0,31}`
+/// and not a reserved registry name. The same rule the bridge binds by.
+#[must_use]
+pub fn valid_agent_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !RESERVED_AGENT_NAMES.contains(&name)
+}
+
 /// The agent a thread is bang-bound to, from its root's text. `#1550 thread-list-pins`.
 ///
 /// A `!@NAME` post opens a thread bound to that agent (#917
@@ -303,20 +406,17 @@ fn is_zero_u32(value: &u32) -> bool {
 /// `thread_id` is the `!@` message's own thread and whose `root_message_id`
 /// is that message). The root this server serves IS that message, so the
 /// binding is readable from it without coupling this server to the bridge's
-/// state directory: the first whitespace-delimited word must be exactly
-/// `!@NAME` with `NAME` an agent name (lowercase, digits, hyphens, at most
-/// 32 bytes, starting with a letter — the registry's rule).
+/// state directory: the text's first character must be `!` (the bridge's own
+/// parse rule — leading whitespace never triggers) and its first word exactly
+/// `!@NAME` with `NAME` an agent name ([`valid_agent_name`]).
 #[must_use]
 pub fn bang_agent_of(root_content: &str) -> Option<&str> {
+    if !root_content.starts_with('!') {
+        return None;
+    }
     let first = root_content.split_whitespace().next()?;
     let name = first.strip_prefix("!@")?;
-    let valid = !name.is_empty()
-        && name.len() <= 32
-        && name.as_bytes()[0].is_ascii_lowercase()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    valid.then_some(name)
+    valid_agent_name(name).then_some(name)
 }
 
 /// Characters of a root's first line used as its thread title.

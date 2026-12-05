@@ -3078,6 +3078,7 @@ mod threads_tests {
                 pinned: None,
                 root_done: None,
                 replies_done: None,
+                binding: None,
             }),
             has_threads: true,
             has_more,

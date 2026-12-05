@@ -2501,6 +2501,7 @@ mod tests {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         };
         let record = |at| ThreadRecord {
             name: "runner-wedged".to_owned(),
@@ -2586,6 +2587,7 @@ mod tests {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         };
         assert!(
             needs_touch(&active_at(named_at + 3_600), &record, named_at + day),

@@ -5,6 +5,8 @@
 // in, and marks the side column as entered from the cards through a handed-in act. Words, order
 // and timing are as they were in the script.
 
+import { bindingSentence, bindingText } from "../../present/rows/index.ts";
+import type { CardBinding } from "../../present/rows/index.ts";
 import { childByClass } from "../dom/index.ts";
 
 /** A list the keys move through, as the lit cards read it (view/shell `KeyPane`). */
@@ -57,8 +59,10 @@ export interface LitCards {
   paintLitCards(): void;
   syncLitFlags(): void;
   toggleLitCard(id: string, row: HTMLElement): void;
-  cardOpener(prefix: string, replies: string, unread: string, open: () => void): HTMLButtonElement;
+  cardOpener(prefix: string, replies: string, unread: string, open: () => void, binding?: CardBinding | null): HTMLButtonElement;
   cardCountParts(prefix: string, replies: string, unread: string, empty?: string): Node[];
+  bindingMarker(prefix: string, binding: CardBinding): HTMLSpanElement;
+  paintBindingMarker(marker: HTMLSpanElement, binding: CardBinding): void;
   enterCard(id: string, summary: unknown, row: HTMLElement): unknown;
   cardRowOnRight(id: string | null): HTMLElement | null;
   litCardOnRight(): string | null;
@@ -160,13 +164,14 @@ export function createLitCards(deps: LitCardsDependencies): LitCards {
    * "side-card" on the right, "thread-card" in the Threads list. With no count and nothing unread it says
    * "Open thread". A screen reader hears what it does, in the words it shows.
    */
-  function cardOpener(prefix: string, replies: string, unread: string, open: () => void): HTMLButtonElement {
+  function cardOpener(prefix: string, replies: string, unread: string, open: () => void, binding: CardBinding | null = null): HTMLButtonElement {
     const button = document.createElement("button") as HTMLButtonElement;
     button.className = `${prefix}-open`;
     button.setAttribute("type", "button");
     button.append(...cardCountParts(prefix, replies, unread, "Open thread"));
     const said = [replies, unread].filter(Boolean).join(" · ");
-    button.setAttribute("aria-label", said ? `Open this thread, ${said}` : "Open thread");
+    const bound = binding ? `, ${bindingSentence(binding)}` : "";
+    button.setAttribute("aria-label", said ? `Open this thread, ${said}${bound}` : `Open thread${bound}`);
     button.setAttribute("title", "Open this thread");
     deps.sayRowShortcut(button, `${prefix}-open`);
     button.addEventListener("click", open);
@@ -196,6 +201,41 @@ export function createLitCards(deps: LitCardsDependencies): LitCards {
       parts.push(fresh);
     }
     return parts;
+  }
+
+  /**
+   * A card's binding marker (`#2812`): "@agentname" left of the replies count, in the
+   * state its data attribute names. Decorative to a screen reader (the opener's
+   * aria-label carries the sentence); its title carries the same sentence for a hover.
+   * The words sit on an inner span so the list card's contained foot can keep its
+   * spacing inside the marker while the ellipsis stays on the text.
+   */
+  function bindingMarker(prefix: string, binding: CardBinding): HTMLSpanElement {
+    const marker = document.createElement("span");
+    marker.className = `${prefix}-binding`;
+    marker.setAttribute("aria-hidden", "true");
+    const words = document.createElement("span");
+    words.className = `${prefix}-binding-text`;
+    marker.append(words);
+    paintBindingMarker(marker, binding);
+    return marker;
+  }
+
+  /** Bring `marker` (from `bindingMarker`, or a header card's static span) to what `binding` says, writing only where it changes. */
+  function paintBindingMarker(marker: HTMLSpanElement, binding: CardBinding): void {
+    if (marker.getAttribute("data-binding-state") !== binding.state) {
+      marker.setAttribute("data-binding-state", binding.state);
+    }
+    const sentence = bindingSentence(binding);
+    if (marker.getAttribute("title") !== sentence) marker.setAttribute("title", sentence);
+    let words = childByClass(marker, `${marker.className.split(" ")[0]}-text`) as HTMLSpanElement | null;
+    if (!words) {
+      words = document.createElement("span");
+      words.className = `${marker.className.split(" ")[0]}-text`;
+      marker.append(words);
+    }
+    const text = bindingText(binding);
+    if (words.textContent !== text) words.textContent = text;
   }
 
   /**
@@ -289,6 +329,8 @@ export function createLitCards(deps: LitCardsDependencies): LitCards {
     toggleLitCard,
     cardOpener,
     cardCountParts,
+    bindingMarker,
+    paintBindingMarker,
     enterCard,
     cardRowOnRight,
     litCardOnRight,

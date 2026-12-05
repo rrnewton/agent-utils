@@ -15,6 +15,95 @@ interface ThreadChoice {
   count: number | null | undefined;
   at: number;
   started: number;
+  binding: CardBinding | null;
+}
+
+/** A thread's binding to an agent, as its card says it (`#2812`). */
+interface CardBinding {
+  agent: string;
+  state: "pinned" | "live" | "ended" | "superseded" | "unconfirmed";
+  source: "bridge" | "root";
+  supersededBy: string | null;
+}
+
+/** Registry names that are never agents: the server's list (`valid_agent_name`), mirrored. */
+const RESERVED_AGENT_NAMES = new Set([
+  "archive", "agents", "locks", "bridges", "aliases",
+  "turnover-pins", "restore", "restore-reports", "lean-settings",
+]);
+
+/** Whether `name` is an agent name: `[a-z][a-z0-9-]{0,31}`, not reserved. */
+function validCardAgentName(name: unknown): name is string {
+  return typeof name === "string" && name.length >= 1 && name.length <= 32
+    && /^[a-z][a-z0-9-]*$/.test(name) && !RESERVED_AGENT_NAMES.has(name);
+}
+
+const BINDING_STATES = new Set(["pinned", "live", "ended", "superseded", "unconfirmed"]);
+
+/** One served binding value, validated; null where it is malformed in any part. */
+function cardBindingOf(value: unknown): CardBinding | null {
+  if (!value || typeof value !== "object") return null;
+  const held = value as { agent?: unknown; state?: unknown; source?: unknown; superseded_by?: unknown };
+  if (!validCardAgentName(held.agent)) return null;
+  if (typeof held.state !== "string" || !BINDING_STATES.has(held.state)) return null;
+  const source = held.source === "bridge" || held.source === "root" ? held.source : null;
+  if (!source) return null;
+  return {
+    agent: held.agent,
+    state: held.state as CardBinding["state"],
+    source,
+    supersededBy: typeof held.superseded_by === "string" && held.superseded_by !== "" ? held.superseded_by : null,
+  };
+}
+
+/**
+ * The binding a thread's records prove, by key presence (`#2812`): the summary's `binding`
+ * where the summary carries the key (null is computed-none and never falls through to a
+ * held root mirror), else the root record's where it carries the key, else none.
+ */
+function choiceBinding(summary: ThreadSummary | null, named: MessageThread | null): CardBinding | null {
+  if (summary && "binding" in summary) return cardBindingOf(summary.binding);
+  if (named && "binding" in named) return cardBindingOf(named.binding);
+  return null;
+}
+
+/** The sentence a binding is announced by (marker title, opener aria-label; never visible list text). */
+function bindingSentence(binding: CardBinding): string {
+  const name = `@${binding.agent}`;
+  switch (binding.state) {
+    case "live": return `Bound to ${name}; the binding is live`;
+    case "ended": return `Was bound to ${name}; the binding ended`;
+    case "superseded":
+      return binding.source === "bridge"
+        ? `Was bound to ${name}; a newer thread took over`
+        : `Pinned to ${name} when this thread started; a newer thread pinned ${name} later`;
+    case "unconfirmed": return `Bound to ${name}; connection unconfirmed`;
+    case "pinned":
+      return `Pinned to ${name} when this thread started; live status comes later`;
+  }
+}
+
+/** Longest marker text, `@` and any trailing `?` counted: the same on phone and desktop. */
+const BINDING_TEXT_CHARS = 24;
+
+/**
+ * The words a card's marker shows: `@agentname`, `?` appended while unconfirmed, middle-
+ * truncated past the budget (names share prefixes, so the tail is kept; the full name
+ * stays in the title and aria-label).
+ */
+function bindingText(binding: CardBinding): string {
+  const suffix = binding.state === "unconfirmed" ? "?" : "";
+  const core = `@${binding.agent}`;
+  const room = BINDING_TEXT_CHARS - suffix.length;
+  if (core.length <= room) return core + suffix;
+  const head = 10;
+  const tail = room - head - 1;
+  return `${core.slice(0, head)}…${core.slice(core.length - tail)}${suffix}`;
+}
+
+/** A binding as card signatures key it: state, agent and successor, or "" for none. */
+function bindingKey(binding: CardBinding | null): string {
+  return binding ? `${binding.state}:${binding.agent}:${binding.supersededBy || ""}` : "";
 }
 
 /** The characters one card line is counted at: src/threads.rs `CARD_LINE_CHARS`, the same proxy. */
@@ -95,16 +184,22 @@ function titleLineOf(text: unknown): string {
 function threadChoice(id: unknown, summary: ThreadSummary | null = null, root: Message | null = null): ThreadChoice {
   const first = (summary && summary.root) || root || null;
   const record = root && root.thread ? root.thread : null;
+  // `#528 thread-card-markdown-and-cap`: the name and sentence a root's own record carries, served
+  // with every page that brings the root; `threadWords` reads them where the summary says none.
+  const named = namedRecord(root) || namedRecord(first);
+  // The binding reads the root's own record, not `named`: a root with a binding but no
+  // filed name still binds (`namedRecord` requires a display name).
+  const rootRecord = (message: Message | null): MessageThread | null =>
+    message && message.thread && message.thread.is_root === true ? message.thread : null;
   return {
     id: String(id),
     summary,
-    // `#528 thread-card-markdown-and-cap`: the name and sentence a root's own record carries, served
-    // with every page that brings the root; `threadWords` reads them where the summary says none.
-    named: namedRecord(root) || namedRecord(first),
+    named,
     root: first,
     count: summary ? summary.reply_count : record ? record.reply_count : null,
     at: summary ? timeOf(summary, "updated_at") : timeOf(root, "timestamp"),
     started: first ? timeOf(first, "timestamp") : NaN,
+    binding: choiceBinding(summary, rootRecord(root) || rootRecord(first)),
   };
 }
 
@@ -134,7 +229,7 @@ function threadFacts(choice: Pick<ThreadChoice, "at" | "started" | "count" | "su
   return parts.filter((part) => part !== "").join(" · ");
 }
 
-export { CARD_INDENTED_CHARS, CARD_LINE_CHARS, cardProxyLines, firstLineOf, foldedCardText, proxyLinesOf, threadChoice, threadFacts, titleLineOf, wrapCardLine };
+export { BINDING_TEXT_CHARS, CARD_INDENTED_CHARS, CARD_LINE_CHARS, bindingKey, bindingSentence, bindingText, cardBindingOf, cardProxyLines, choiceBinding, firstLineOf, foldedCardText, proxyLinesOf, threadChoice, threadFacts, titleLineOf, validCardAgentName, wrapCardLine };
 
 /** Longest filed thread slug, in characters: src/summarize/threads.rs `MAX_SLUG_CHARS`. */
 export const MAX_THREAD_SLUG_CHARS = 40;
@@ -163,4 +258,4 @@ export function filedThreadSlug(...names: unknown[]): string {
   return "";
 }
 
-export type { ThreadChoice };
+export type { CardBinding, ThreadChoice };

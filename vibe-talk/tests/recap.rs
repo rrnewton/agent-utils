@@ -79,6 +79,7 @@ fn message(
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }),
         reactions: None,
         heading: None,
@@ -428,6 +429,7 @@ impl ChatClient for MainOnlyBackend {
                         pinned: None,
                         root_done: None,
                         replies_done: None,
+                        binding: None,
                     })
                     .collect();
                 Ok(TimelinePage {

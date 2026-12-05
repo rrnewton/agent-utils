@@ -331,6 +331,7 @@ impl Threads {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }
     }
 
@@ -360,6 +361,7 @@ impl Threads {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         });
         root
     }

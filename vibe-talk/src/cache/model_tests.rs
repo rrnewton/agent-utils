@@ -464,6 +464,7 @@ fn a_new_reply_counts_on_its_held_root() {
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     });
     fx.clock.set(T0 + MINUTE);
     fx.list(
@@ -576,6 +577,7 @@ fn a_second_held_reply_makes_an_exact_count_a_lower_bound() {
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     });
     fx.clock.set(T0 + MINUTE);
     fx.list(

@@ -56,6 +56,7 @@ fn message(id: &str, content: &str, thread: bool) -> Message {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }),
         reactions: None,
         heading: None,
@@ -187,6 +188,7 @@ impl ChatClient for ThreadBackend {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         };
         Ok(TimelinePage {
             messages: if request.view == TimelineView::Threads {
@@ -1169,6 +1171,7 @@ async fn a_channel_scoped_to_one_conversation_has_no_replies_outside_main_to_spe
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     });
     mark(&app, "dismiss", &["2", "5"]).await;
     let (status, main) = call(

@@ -98,6 +98,14 @@ export function foldLiveIn(
       kept.thread.display_name === undefined && kept.thread.summary === undefined) {
     kept = { ...kept, thread: { ...kept.thread, display_name: named.display_name, summary: named.summary } };
   }
+  // `#2812`: nor does a root copy with no `binding` key take a held binding away: absent
+  // is "not computed" (the stream's copies never compute it); only a facts-pass copy,
+  // which carries the key (null for none), replaces it.
+  const heldThread = held && held.thread && held.thread.is_root === true ? held.thread : null;
+  if (heldThread && kept.thread && kept.thread.is_root === true && String(kept.thread.id) === String(heldThread.id) &&
+      "binding" in heldThread && !("binding" in kept.thread)) {
+    kept = { ...kept, thread: { ...kept.thread, binding: heldThread.binding } };
+  }
   // `#1846` step 1: by-id splice, not a rebuild — take the held copy out if present, put the
   // kept one in at its time. Every other entry keeps its object, place, and version.
   if (held) {

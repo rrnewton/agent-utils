@@ -2980,6 +2980,7 @@ impl Sink {
                     pinned: None,
                     root_done: None,
                     replies_done: None,
+                    binding: None,
                 }
             })
             .collect();
@@ -3017,6 +3018,26 @@ impl Sink {
             .await
             .ok()
             .flatten()
+    }
+
+    /// Held root pins for `agents` newer than `after_ms` (`#2812`): `None` on the same
+    /// terms as [`Sink::thread_facts`] — the caller then knows only its in-answer pins.
+    pub async fn bang_pins(
+        &self,
+        channel: &ChannelId,
+        after_ms: i64,
+        agents: std::collections::HashSet<String>,
+    ) -> Option<Vec<super::BangPin>> {
+        let (cache, chan) = self.facts_cache(channel)?;
+        tokio::task::spawn_blocking(move || {
+            cache
+                .bang_pins(&chan, after_ms, &agents)
+                .served()
+                .map(|(pins, _examined)| pins)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// How many threads this file holds for `channel`, and the latest activity among them

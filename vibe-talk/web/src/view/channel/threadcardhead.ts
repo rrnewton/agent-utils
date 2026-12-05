@@ -7,7 +7,8 @@
 
 import { childByClass, nodeWithin } from "../dom/index.ts";
 import type { ReplyTally } from "../../core/channels/index.ts";
-import type { ThreadChoice } from "../../present/rows/index.ts";
+import { bindingKey } from "../../present/rows/index.ts";
+import type { CardBinding, ThreadChoice } from "../../present/rows/index.ts";
 
 /** The fold choice, as this owner uses it (core/settings `createKeptSwitch`). */
 export interface ThreadCardFoldChoice {
@@ -48,6 +49,7 @@ export interface ThreadCardHeadDependencies {
   setTextIfChanged(node: HTMLElement, text: string): void;
   fullLocalAt(when: Date): string | null;
   cardCountParts(prefix: string, replies: string, unread: string): Node[];
+  paintBindingMarker(marker: HTMLSpanElement, binding: CardBinding): void;
   scheduleColumnLinks(): void;
   drawnOnPage(node: HTMLElement): boolean;
   atBottom(area: HTMLElement, slack: number): boolean;
@@ -116,7 +118,7 @@ export function createThreadCardHead(deps: ThreadCardHeadDependencies): ThreadCa
     const summarized = deps.cardIsSummarized(choice);
     // `#528 thread-card-markdown-and-cap`. Waiting for its summary, it reads the Threads list again soon.
     deps.watchPendingSummaries([choice], card.id);
-    const signature = JSON.stringify([choice.id, view.mode, text, summarized, age, replies, unread, unanswered]);
+    const signature = JSON.stringify([choice.id, view.mode, text, summarized, age, replies, unread, unanswered, bindingKey(choice.binding)]);
     if (threadCardsDrawn.get(card.id) === signature) return;
     threadCardsDrawn.set(card.id, signature);
     if (card.getAttribute("data-thread") !== choice.id) card.setAttribute("data-thread", choice.id);
@@ -154,6 +156,18 @@ export function createThreadCardHead(deps: ThreadCardHeadDependencies): ThreadCa
     const ageNode = deps.leftById(`${card.id}-age`);
     const ageTitle = Number.isFinite(cardLastMoved) ? deps.fullLocalAt(new Date(cardLastMoved)) : null;
     if (ageTitle && ageNode.getAttribute("title") !== ageTitle) ageNode.setAttribute("title", ageTitle);
+    // `#2812`: the binding marker in its own column between age and count, from the static
+    // span the shell carries there. Attribute, hidden and words move together, so an
+    // unbound header keeps today's three-column template and no span auto-places.
+    const marker = deps.leftById(`${card.id}-binding`) as HTMLSpanElement;
+    if (choice.binding) {
+      if (!card.hasAttribute("data-binding")) card.setAttribute("data-binding", "");
+      if (marker.hidden) marker.hidden = false;
+      deps.paintBindingMarker(marker, choice.binding);
+    } else {
+      if (card.hasAttribute("data-binding")) card.removeAttribute("data-binding");
+      if (!marker.hidden) marker.hidden = true;
+    }
     // A span, not the list card's button: the thread is open already. Never "Open thread".
     const count = deps.leftById(`${card.id}-count`);
     count.replaceChildren(...deps.cardCountParts("side-card", replies, unread));

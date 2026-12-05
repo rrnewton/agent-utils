@@ -81,6 +81,7 @@ fn thread_message(id: &str, n: i64, content: &str) -> Message {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }),
         reactions: None,
         heading: None,

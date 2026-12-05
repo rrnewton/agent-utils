@@ -7205,6 +7205,7 @@ async fn post_each(
                             pinned: None,
                             root_done: None,
                             replies_done: None,
+                            binding: None,
                         });
                     }
                 }
@@ -10040,6 +10041,75 @@ pub struct ThreadPageFacts {
     pub thread_pins_revision: Option<i64>,
     /// The channel summary, when the cache could say.
     pub channel_summary: Option<crate::contract::ChannelSummary>,
+    /// The newest root pin per agent pinned on the page (`#2812`), so the page can strike
+    /// held cards this answer does not re-serve.
+    pub newest_pins: Vec<crate::threads::NewestPin>,
+}
+
+/// One root pin as the binding join sees it (`#2812`): from a root in the answer or from
+/// the bounded cache scan, in one ordering (milliseconds, then numeric id, then id).
+struct PagePin {
+    thread_id: String,
+    agent: String,
+    root_message_id: crate::model::MessageId,
+    ms: i64,
+    numeric: i64,
+}
+
+impl PagePin {
+    /// The pin order: later supersedes earlier for one agent.
+    fn order(&self) -> (i64, i64, &str) {
+        (self.ms, self.numeric, self.root_message_id.as_str())
+    }
+}
+
+/// The pin a held root carries (`#2812`): human-authored (`author_is_bot` false), `!@NAME`
+/// first word. `None` for a bot root, a non-root, or no pin word.
+fn pin_of_root(message: &crate::model::Message) -> Option<PagePin> {
+    let thread = message.thread.as_ref().filter(|thread| thread.is_root)?;
+    if message.author_is_bot {
+        return None;
+    }
+    let agent = crate::threads::bang_agent_of(&message.content)?;
+    Some(PagePin {
+        thread_id: thread.id.clone(),
+        agent: agent.to_owned(),
+        root_message_id: message.id.clone(),
+        ms: message_ms(message).unwrap_or(i64::MIN),
+        numeric: message
+            .id
+            .numeric()
+            .and_then(|n| i64::try_from(n).ok())
+            .unwrap_or(0),
+    })
+}
+
+/// The binding one thread's pin proves against `newest` (the newest pin per agent):
+/// pinned when this pin is the newest, superseded when a newer pin for the agent stands,
+/// none without a pin (`#2812`).
+fn binding_of_pin(
+    pin: Option<&PagePin>,
+    newest: &std::collections::HashMap<String, PagePin>,
+) -> Option<crate::threads::ThreadBindingState> {
+    let pin = pin?;
+    let newest = newest.get(&pin.agent)?;
+    if newest.thread_id == pin.thread_id {
+        Some(crate::threads::ThreadBindingState {
+            agent: pin.agent.clone(),
+            state: crate::threads::BindingState::Pinned,
+            ended_reason: None,
+            superseded_by: None,
+            source: crate::threads::BindingSource::Root,
+        })
+    } else {
+        Some(crate::threads::ThreadBindingState {
+            agent: pin.agent.clone(),
+            state: crate::threads::BindingState::Superseded,
+            ended_reason: None,
+            superseded_by: Some(newest.thread_id.clone()),
+            source: crate::threads::BindingSource::Root,
+        })
+    }
 }
 
 /// Fill every thread summary on `page` with the facts this server can count at serve time
@@ -10093,6 +10163,92 @@ pub async fn attach_thread_facts(
         .map(|marks| marks.iter().map(|id| id.as_str().to_owned()).collect());
     let pins = state.store.thread_pins(channel).await.ok();
     let noise = crate::noise::filter_for(state, channel).await;
+    // `#2812`: the binding join. Pins from roots in this answer; when the page carries any,
+    // ONE bounded cache scan for newer pins of the same agents (rows examined capped in the
+    // reader, newest first) — no read at all otherwise, and no provider read ever. A
+    // superseder past the cap leaves its card muted pinned: stale, never falsely live.
+    let mut pin_by_thread: std::collections::HashMap<String, PagePin> =
+        std::collections::HashMap::new();
+    for summary in page.threads.iter().chain(page.thread.iter()) {
+        if let Some(pin) = summary.root.as_ref().and_then(pin_of_root) {
+            pin_by_thread.insert(pin.thread_id.clone(), pin);
+        }
+    }
+    for message in &page.messages {
+        if let Some(pin) = pin_of_root(message) {
+            pin_by_thread.entry(pin.thread_id.clone()).or_insert(pin);
+        }
+    }
+    let mut newest: std::collections::HashMap<String, PagePin> = std::collections::HashMap::new();
+    if !pin_by_thread.is_empty() {
+        let agents: std::collections::HashSet<String> = pin_by_thread
+            .values()
+            .map(|pin| pin.agent.clone())
+            .collect();
+        let oldest_ms = pin_by_thread
+            .values()
+            .map(|pin| pin.ms)
+            .min()
+            .unwrap_or(i64::MIN);
+        if let Some(held) = state
+            .message_cache
+            .bang_pins(channel, oldest_ms, agents)
+            .await
+        {
+            for pin in held {
+                pin_by_thread
+                    .entry(pin.thread_id.clone())
+                    .or_insert(PagePin {
+                        thread_id: pin.thread_id,
+                        agent: pin.agent,
+                        root_message_id: pin.root_message_id,
+                        ms: pin.created_ms,
+                        numeric: pin.numeric_id,
+                    });
+            }
+        }
+        for pin in pin_by_thread.values() {
+            match newest.get(&pin.agent) {
+                Some(held) if held.order() >= pin.order() => {}
+                _ => {
+                    newest.insert(
+                        pin.agent.clone(),
+                        PagePin {
+                            thread_id: pin.thread_id.clone(),
+                            agent: pin.agent.clone(),
+                            root_message_id: pin.root_message_id.clone(),
+                            ms: pin.ms,
+                            numeric: pin.numeric,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let newest_pins: Vec<crate::threads::NewestPin> = {
+        let mut pins: Vec<crate::threads::NewestPin> = newest
+            .values()
+            .map(|pin| crate::threads::NewestPin {
+                agent: pin.agent.clone(),
+                thread_id: pin.thread_id.clone(),
+                root_message_id: pin.root_message_id.clone(),
+                root_micros: pin.ms.saturating_mul(1000),
+            })
+            .collect();
+        pins.sort_by(|a, b| a.agent.cmp(&b.agent));
+        pins
+    };
+    for summary in page.threads.iter_mut().chain(page.thread.iter_mut()) {
+        summary.binding = binding_of_pin(pin_by_thread.get(&summary.id), &newest);
+        if let Some(root) = summary.root.as_mut() {
+            if let Some(thread) = root.thread.as_mut() {
+                thread.binding = Some(summary.binding.clone());
+            }
+        } else if let Some(pin) = pin_by_thread.get(&summary.id) {
+            // A rootless summary whose pin the bounded scan found still binds by thread id.
+            summary.binding = binding_of_pin(Some(pin), &newest);
+        }
+    }
     for summary in page.threads.iter_mut().chain(page.thread.iter_mut()) {
         if let Some(marks) = &dismissed {
             summary.root_done = summary
@@ -10146,6 +10302,7 @@ pub async fn attach_thread_facts(
         let thread = message.thread.as_mut().expect("root thread just read");
         thread.root_done = root_done;
         thread.pinned = pinned;
+        thread.binding = Some(binding_of_pin(pin_by_thread.get(&id), &newest));
         match fact {
             Some(fact) => stamp_root_facts(thread, fact, dismissed.as_ref(), &noise),
             None if reply_count == Some(0) => {
@@ -10158,6 +10315,7 @@ pub async fn attach_thread_facts(
     }
     let totals = state.message_cache.thread_totals(channel).await;
     ThreadPageFacts {
+        newest_pins,
         thread_pins_revision: pins.map(|records| records.revision),
         channel_summary: totals.map(|(thread_count, latest_ms)| {
             let carried: Vec<&crate::threads::ThreadSummary> =
@@ -10225,6 +10383,7 @@ fn stamp_root_facts(
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     };
     apply_thread_fact(&mut probe, fact, dismissed, noise);
     thread.unread_count = probe.unread_count;
@@ -10872,6 +11031,7 @@ mod tests {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }
     }
 
@@ -10946,6 +11106,7 @@ mod tests {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         };
         let fact = crate::cache::ThreadFact {
             thread_id: "t".to_owned(),

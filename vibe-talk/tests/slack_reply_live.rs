@@ -199,6 +199,7 @@ async fn a_reply_in_an_existing_thread_reaches_the_live_stream_within_one_poll_f
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }),
         "a reply arrives as a message event with its thread"
     );

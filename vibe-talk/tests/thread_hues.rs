@@ -61,6 +61,7 @@ fn message(id: &str, thread: &str, root: bool, minutes: u64) -> Message {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }),
         reactions: None,
         heading: None,
@@ -151,6 +152,7 @@ impl ChatClient for Backend {
                 pinned: None,
                 root_done: None,
                 replies_done: None,
+                binding: None,
             })
             .collect();
         Ok(TimelinePage {

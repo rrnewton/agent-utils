@@ -77,6 +77,7 @@ fn message(seq: i64, thread: Option<(&str, bool)>, noise: bool) -> Message {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         }),
         reactions: None,
         heading: None,

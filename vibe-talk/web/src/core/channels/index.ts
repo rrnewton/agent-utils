@@ -18,6 +18,7 @@ export {
   allPageAnswersFor,
   deltaSideState,
   exactCount,
+  applyNewestPins,
   foldDeltaIn,
   foldPageIn,
   goneByAbsence,
