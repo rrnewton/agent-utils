@@ -376,7 +376,7 @@ def salvage_needed(sl_status: str, current: str, recorded: str) -> bool:
     return bool(sl_status.strip()) or current != recorded
 
 
-def salvage_commands(
+def salvage_commands(  # kept for #2824; no caller since #2827
     mount: str, dest: Path
 ) -> tuple[tuple[tuple[str, ...], str | None], ...]:
     """Commands preserving uncommitted work as a patch plus a bundle.

@@ -51630,7 +51630,9 @@ def _refuse_eden_salvage_before_locks(
             paths = dirty or [checkout.path]
             raise Refusal(
                 f"Eden salvage needed for {', '.join(paths)}; slot "
-                "unchanged; salvage by hand or with the #2824 path"
+                "unchanged; salvage by hand or with the #2824 path, "
+                "return the checkout to a clean tree at its recorded "
+                "revision, then rerun remove"
             )
 
 
@@ -75388,11 +75390,18 @@ def _finish_remove_paths_in_policy(
                         if len(line) > 2 and line[1] == " "
                     ]
                     paths = dirty or [checkout.path]
+                    next_step = (
+                        "then run 'wrkslots recover' (the journal "
+                        "is retained)"
+                        if finish.journaled_resume
+                        else "then rerun remove"
+                    )
                     raise Refusal(
                         f"Eden salvage needed for {', '.join(paths)}; "
                         "slot unchanged; salvage by hand or with "
-                        "the #2824 path, then rerun remove (a "
-                        "journaled resume keeps its journal)"
+                        "the #2824 path, return the checkout to a "
+                        "clean tree at its recorded revision, "
+                        f"{next_step}"
                     )
             targets: tuple[str, ...]
             if not_mounted:
@@ -87396,6 +87405,7 @@ def _recover_finish_resume(
             live_use_recheck=selected_live_use_recheck,
             owner_consented=owner_waived,
             archive_nested=journal.get("archive_nested_cache_repositories") is True,
+            journaled_resume=True,
             absent_slot=not _slot_directory(
                 config, record.slot, record.slot_type
             ).exists(),
@@ -106052,6 +106062,11 @@ class _FinishContext:
     # owner proven dead + two ordinary reference scans), never the
     # following census.  In-memory only; never journaled.
     absent_slot: bool = False
+    # True only when recovery resumes a journaled removal (#2827):
+    # the Eden branch's salvage refusal then names `wrkslots
+    # recover` as the next step instead of rerunning remove, which
+    # refuses on the slot's own journal. In-memory only.
+    journaled_resume: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

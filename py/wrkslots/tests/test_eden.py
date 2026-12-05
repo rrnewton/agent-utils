@@ -398,12 +398,7 @@ def test_trial_record_shape_replays(tmp_path: Path) -> None:
             pid=1, start_ticks=1, boot_id="boot", host_id="host", cgroup_path="/"
         ),
         coordinator_recovery_note=None,
-        handoff=wrkslots_cli.Handoff(
-            recorded_at="2026-11-15T00:00:00Z",
-            validation=(),
-            limitations=(),
-            continuation="done",
-        ),
+        handoff=None,
         checkouts=(
             wrkslots_cli.Checkout(
                 name="main",
@@ -536,12 +531,7 @@ def test_storage_consistency_skips_eden_backing(tmp_path: Path) -> None:
             pid=1, start_ticks=1, boot_id="boot", host_id="host", cgroup_path="/"
         ),
         coordinator_recovery_note=None,
-        handoff=wrkslots_cli.Handoff(
-            recorded_at="2026-11-15T00:00:00Z",
-            validation=(),
-            limitations=(),
-            continuation="done",
-        ),
+        handoff=None,
         checkouts=(
             wrkslots_cli.Checkout(
                 name="main",
@@ -665,12 +655,7 @@ def _eden_validate_record(
         owner=None,
         coordinator_lease=identity,
         coordinator_recovery_note=None,
-        handoff=wrkslots_cli.Handoff(
-            recorded_at="2026-11-15T00:00:00Z",
-            validation=(),
-            limitations=(),
-            continuation="done",
-        ),
+        handoff=None,
         checkouts=(
             wrkslots_cli.Checkout(
                 name="main",
@@ -1758,12 +1743,7 @@ def test_remove_resumes_when_eden_lists_the_checkout_not_mounted(
         owner=None,
         coordinator_lease=identity,
         coordinator_recovery_note=None,
-        handoff=wrkslots_cli.Handoff(
-            recorded_at="2026-11-15T00:00:00Z",
-            validation=(),
-            limitations=(),
-            continuation="done",
-        ),
+        handoff=None,
         checkouts=(
             wrkslots_cli.Checkout(
                 name="main",
@@ -4649,3 +4629,29 @@ def test_eden_remove_sl_timeout_refuses_by_name(
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", timing_out)
     with pytest.raises(wrkslots_cli.Refusal, match="timed out after 120"):
         wrkslots_cli._eden_remove_sl(["sl", "-R", "/mount", "status"])
+
+
+def test_eden_resume_salvage_needed_names_recover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A journaled resume refuses by name, pointing at recover (#2827)."""
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    daemon = _StubEdenSalvage(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    journal: dict[str, object] = {"removed": [], "removing": ["main"]}
+
+    with pytest.raises(wrkslots_cli.Refusal, match="wrkslots recover"):
+        wrkslots_cli._finish_remove_paths(
+            config,
+            record,
+            journal,
+            wrkslots_cli._GitVcs(),
+            wrkslots_cli._FinishContext(
+                mode="remove", actor="coordinator", journaled_resume=True
+            ),
+            journal_path=tmp_path / "finish.journal",
+        )
+    assert mount.is_dir()
+    assert not any("bundle" in argv for argv in daemon.calls)
