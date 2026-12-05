@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-tabs-orphan-closes-live-seats: tabs --dry-run proposed closing two live agent tabs and panes in another workspace'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -8,7 +8,8 @@ labels:
 - watch
 - herdr
 created_at: 2026-12-04T23:55:00-05:00
-updated_at: 2026-12-04T23:55:00-05:00
+updated_at: 2026-12-05T06:25:00-05:00
+closed_at: 2026-12-05T06:25:00-05:00
 ---
 
 # Description
@@ -153,3 +154,18 @@ All tests are deterministic: backend fakes, injected clocks, an injected census 
   - #2741 (closed): dry-run wording.
   - #1973 and #2214: viewer ensure and recreate.
 - Python edition: no hygiene logic; Rust only.
+
+## Resolution
+
+[claude-opus-5-5, cl-tabsafe] Closed 2026-12-05. Landed on main as 8a78d1b7c (the red tests and seams) and 6390a464e (the fix) with `land-main --replay-base 8ab211885`, from the gated 23ecda524. The landed diff is byte-identical to the gated diff (8ab211885..23ecda524). Rust agentctl only: 8 files under rs/agentctl plus py/agentctl/USER_GUIDE.md.
+
+- Gate run 1796467594941853928-4017809f: 66 steps, no incomplete or known-red step. Every agentctl step passed.
+- One step failed: `repository.check.wrkslots-debug-test`. Its 1200 s CPU budget cut it while 260 tests had passed and 0 had failed. That is #2811, in a component this change does not touch. The landing used a step waiver for it (the liaison, 2026-12-05).
+- Every acceptance case has a test that is red on main, with one exception: the no-rename case (`a_bare_shell_in_a_viewer_tab_is_neither_renamed_nor_closed`) passes on main. On main the cwd-matched viewer pane counts as claimed and is never probed. The test stays as a regression test for the path without the cwd claim.
+- The pure planner tests call new API, so they are fix-only.
+- Residuals:
+  - When the plan-time `pane get` reports no terminal, the close-time terminal comparison is skipped (fail open). This holds for hygiene and for restore's tidy. The tab, workspace, idle-shell, composer and record checks still apply. Follow-up #2823: fail closed, skipping the close and reporting it.
+  - A re-check narrows the window between the last read and the close, but cannot remove it. Herdr has no conditional close.
+  - The duplicate notifier's send-error branch (no key recorded, so the next pass retries) is correct by reading. It is tested only with a coordinator that cannot hear.
+  - The tidy's rename branch carries the plan-time terminal but does not compare it. A rename is not destructive.
+- Live: the fix takes effect with the next services turnover. The stopgap `duties.tab_hygiene=false` in the affected registries is removed in a separate step.
