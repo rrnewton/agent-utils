@@ -7850,6 +7850,95 @@ mod scale_tests;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_menu_hold_and_a_stranded_prompt_are_reported_and_the_drains_own_limits_are_not() {
+        // #2804: a refusal of no known kind (a pane stopped in a menu) and a prompt stranded in
+        // the editor were silent holds; the drain's own deadline, prompt limit, pacing and a
+        // lock another holder kept are not the pane's fault.
+        assert_eq!(
+            held_kind("pane w1:p2 is blocked; a menu is open; nothing was typed"),
+            Some("refused")
+        );
+        assert_eq!(
+            held_kind("pane w1:p2 did not become idle/done within 10s; last status=blocked"),
+            Some("refused")
+        );
+        assert_eq!(
+            held_kind(
+                "stranded_prompt: pane w1:p2: prompt is still staged in the claude composer \
+                 after 3 Enter key press(es) over 5.0s; it was NOT submitted"
+            ),
+            Some("stranded")
+        );
+        for limit in [
+            "the drain's 30s deadline passed; the rest stay pending",
+            "the drain typed its limit of 1 prompt(s); the rest stay pending",
+            "burst pacing bound hit: the editor of pane w1:p2 still holds a draft 5s after the \
+             previous delivery; the next message was not typed",
+            "queue delivery lock stayed held for the drain's 30s lock bound; nothing was typed",
+            "pane w1:p2 did not become idle/done within 10s; last status=working",
+        ] {
+            assert_eq!(held_kind(limit), None, "{limit}");
+        }
+    }
+
+    #[test]
+    fn a_hold_whose_reason_flips_to_a_drain_limit_and_back_is_reported_once() {
+        // #2804: a pass that stops on the drain's deadline in the middle of a composer hold does
+        // not end that hold's report, so the coordinator is not told again on the next pass.
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let mut probe = HeldProbe {
+            agent: "cl-flip".to_owned(),
+            oldest_seconds: 1_800,
+            blocked: Some(UNREADABLE.replace("w16:pD", "w1:p2")),
+            senders: vec![sender("01a", "coordinator", "agentctl")],
+        };
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+        assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+        probe.blocked = Some("the drain's 30s deadline passed; the rest stay pending".to_owned());
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_100.0, &options);
+        probe.blocked = Some(UNREADABLE.replace("w16:pD", "w1:p2"));
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_200.0, &options);
+        assert_eq!(notifier.sent.len(), 1, "told again: {:?}", notifier.sent);
+    }
+
+    #[test]
+    fn a_stranded_prompt_holding_a_queue_is_reported_to_the_coordinator() {
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let mut probe = HeldProbe {
+            agent: "cl-strand".to_owned(),
+            oldest_seconds: 1_800,
+            blocked: Some(
+                "stranded_prompt: pane w1:p2: prompt is still staged in the unknown composer \
+                 after 3 Enter key press(es) over 5.0s; it was NOT submitted and is left visible \
+                 so it is never typed twice"
+                    .to_owned(),
+            ),
+            senders: vec![sender("01a", "coordinator", "agentctl")],
+        };
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+        assert_eq!(report["held"][0]["kind"], "stranded", "{report}");
+        assert_eq!(
+            report["held"][0]["told"],
+            json!(["coordinator"]),
+            "{report}"
+        );
+        let (_, text, _) = &notifier.sent[0];
+        assert!(text.contains("sits unsent in cl-strand's editor"), "{text}");
+    }
+
+    #[test]
+    fn a_misroute_notice_quotes_its_message_with_control_characters_shown() {
+        assert_eq!(
+            message_excerpt("[from a via agentctl]\n\u{1b}[31mred\u{1b}[0m words"),
+            r"\u{1b}[31mred\u{1b}[0m words"
+        );
+    }
     use super::*;
 
     pub(super) fn options() -> WatchAgentsOptions {

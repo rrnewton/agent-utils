@@ -2602,6 +2602,45 @@ fn push_value(arguments: &mut Vec<String>, flag: &str, value: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_cloud_send_shows_control_characters_and_resolves_a_send_time_field() {
+        // #2804: a NUL failed the agentcloudctl spawn and an ESC was journaled raw; a chat
+        // request's send-time placeholder was journaled unresolved.
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        fixture.start(None).unwrap();
+        fixture
+            .manager()
+            .send_cloud(
+                "sub-worker",
+                "out: \u{1b}[1mbold\u{1b}[0m\u{0}",
+                Some("esc-1"),
+            )
+            .unwrap();
+        let send = fixture.calls().pop().unwrap();
+        let text = &send[send.iter().position(|arg| arg == "--text").unwrap() + 1];
+        assert!(
+            text.starts_with(r"out: \u{1b}[1mbold\u{1b}[0m\u{0}"),
+            "{text:?}"
+        );
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        let request = format!(
+            "[from owner via slack C1 · {}]\nplease look",
+            crate::prompt_time::deferred_field("2026-10-07T12:45:00Z")
+        );
+        fixture
+            .manager()
+            .send_cloud("sub-worker", &request, Some("chat-1"))
+            .unwrap();
+        let send = fixture.calls().pop().unwrap();
+        let text = &send[send.iter().position(|arg| arg == "--text").unwrap() + 1];
+        assert!(text.contains("sent: 2026.10.07"), "{text:?}");
+        assert!(!text.contains('\u{1}'), "{text:?}");
+    }
     use super::*;
     use crate::error::{AdapterError, Result as AdapterResult};
     use std::os::unix::fs::PermissionsExt;

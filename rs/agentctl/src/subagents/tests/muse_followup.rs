@@ -721,3 +721,32 @@ fn a_stranded_paste_that_never_draws_is_reported_lost_and_releases_the_queue() {
     assert_eq!(stalled.len(), 1, "{status}");
     assert_eq!(stalled[0]["message_id"], "next", "{status}");
 }
+
+#[test]
+fn a_working_muse_takes_a_prompt_with_control_characters_shown() {
+    // #2804: colour escapes in pasted test output refused every delivery and held the queue.
+    let fixture = Fixture::new();
+    let manager = start_busy_muse(&fixture, false);
+    let prompt = "test output: \u{1b}[31mFAILED\u{1b}[0m";
+    let result = manager
+        .send_identified_with_runtime("worker", prompt, held(), "esc", &Clock::default())
+        .unwrap();
+    assert_eq!(result.delivered, ["esc"]);
+    let shown = format!(
+        "{}\n[agentctl: 2 control or direction characters shown as {} escapes; the exact text is \
+         kept with queue message esc]",
+        r"test output: \u{1b}[31mFAILED\u{1b}[0m", r"\u{..}"
+    );
+    assert_eq!(
+        *fixture.client.literal_pastes.lock().unwrap(),
+        [(
+            "owned".to_owned(),
+            format!("{BRACKETED_PASTE_START}{shown}{BRACKETED_PASTE_END}")
+        )]
+    );
+    let processed = manager.queue("worker").unwrap().join("processed/esc.json");
+    assert_eq!(
+        agent::read_private_json(&processed).unwrap()["raw_text"],
+        prompt
+    );
+}

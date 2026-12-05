@@ -5626,6 +5626,399 @@ fn io_error(action: &str, path: &Path, error: io::Error) -> AgentError {
 #[cfg(test)]
 mod tests {
 
+    // #2804 agentctl-queue-undeliverable-head-blocks: one prompt with control characters, or one
+    // that can never be typed, never holds the prompts behind it.
+
+    /// Write a pending item as another writer would (a raw text, no rule applied).
+    fn write_item_2804(
+        directory: &TestDirectory,
+        name: &str,
+        queued_at: f64,
+        text: &str,
+        attempts: u64,
+    ) {
+        fs::write(
+            directory.path().join(format!("inbox/{name}.json")),
+            json!({"id": name, "text": text, "queued_at": queued_at, "delivery_attempts": attempts})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn quick_2804() -> DrainOptions {
+        DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        }
+    }
+
+    /// Whether `text` holds a control character other than a line feed or tab.
+    fn has_raw_control_2804(text: &str) -> bool {
+        text.chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+    }
+
+    const POISON_2804: &str = "\u{1b}[33mwarning:\u{1b}[0m test output\u{0}";
+
+    fn poison_shown_2804(id: &str) -> String {
+        format!(
+            "{}\n[agentctl: 3 control or direction characters shown as {} escapes; the exact text \
+             is kept with queue message {id}]",
+            r"\u{1b}[33mwarning:\u{1b}[0m test output\u{0}", r"\u{..}"
+        )
+    }
+
+    #[test]
+    fn a_prompt_with_control_characters_is_delivered_shown_and_the_queue_behind_it_follows() {
+        for harness in ["claude", "codex"] {
+            let directory = TestDirectory::new(&format!("shown-{harness}"));
+            prepare(directory.path()).unwrap();
+            write_item_2804(&directory, "poison", 100.0, POISON_2804, 0);
+            for (index, name) in ["g1", "g2", "g3"].into_iter().enumerate() {
+                write_item_2804(
+                    &directory,
+                    name,
+                    200.0 + index as f64,
+                    &format!("good prompt {name}"),
+                    0,
+                );
+            }
+            let fake =
+                FakeAgent::with_screen(crate::submission::fake::FakeScreen::new(harness, false));
+            let result = drain_with_runtime(
+                &fake,
+                &target(),
+                directory.path(),
+                quick_2804(),
+                &FakeRuntime::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                result.delivered,
+                ["poison", "g1", "g2", "g3"],
+                "{harness}: {result:?}"
+            );
+            assert!(result.blocked.is_none(), "{harness}: {result:?}");
+            let submitted = fake.screen.as_ref().unwrap().state().submitted.clone();
+            assert_eq!(
+                submitted.first(),
+                Some(&poison_shown_2804("poison")),
+                "{harness}"
+            );
+            assert!(
+                submitted.iter().all(|typed| !has_raw_control_2804(typed)),
+                "{submitted:?}"
+            );
+            let record =
+                read_private_json(&directory.path().join("processed/poison.json")).unwrap();
+            assert_eq!(record["text"], POISON_2804, "the exact text is kept");
+            assert_eq!(record["typed_as"], poison_shown_2804("poison"));
+        }
+    }
+
+    #[test]
+    fn an_unknown_tui_gets_control_characters_shown_and_the_queue_follows() {
+        let directory = TestDirectory::new("shown-unknown");
+        prepare(directory.path()).unwrap();
+        write_item_2804(&directory, "poison", 100.0, POISON_2804, 0);
+        write_item_2804(&directory, "g1", 200.0, "the prompt behind it", 0);
+        let agent = GenericTuiAgent {
+            inner: FakeAgent::new(&["idle"]),
+            tui: crate::unknown_harness::fake::FakeTui::new(),
+        };
+        let result = drain_with_runtime(
+            &agent,
+            &target(),
+            directory.path(),
+            quick_2804(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.delivered, ["poison", "g1"], "{result:?}");
+        // The fake records each paste inside the bracketed-paste markers it was sent in.
+        let typed: Vec<String> = agent
+            .tui
+            .state()
+            .inputs
+            .iter()
+            .filter_map(|input| input.strip_prefix("paste:"))
+            .map(|paste| {
+                paste
+                    .trim_start_matches("\u{1b}[200~")
+                    .trim_end_matches("\u{1b}[201~")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            typed,
+            [
+                poison_shown_2804("poison"),
+                "the prompt behind it".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn the_native_prompt_path_never_types_a_raw_control_character() {
+        // The path slash commands and harnesses without a composer model take: Herdr's own
+        // `agent prompt`, which nothing on it refused.
+        let directory = TestDirectory::new("shown-native");
+        prepare(directory.path()).unwrap();
+        write_item_2804(&directory, "poison", 100.0, POISON_2804, 0);
+        let fake = FakeAgent::new(&["idle"]);
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            quick_2804(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.delivered, ["poison"], "{result:?}");
+        assert_eq!(fake.runs(), [poison_shown_2804("poison")]);
+    }
+
+    #[test]
+    fn a_blank_head_is_filed_and_the_prompts_behind_it_are_delivered_in_order() {
+        let directory = TestDirectory::new("blank-head");
+        prepare(directory.path()).unwrap();
+        write_item_2804(&directory, "blank", 100.0, "  \n\t  ", 0);
+        for (index, name) in ["g1", "g2", "g3"].into_iter().enumerate() {
+            write_item_2804(
+                &directory,
+                name,
+                200.0 + index as f64,
+                &format!("good prompt {name}"),
+                0,
+            );
+        }
+        let fake =
+            FakeAgent::with_screen(crate::submission::fake::FakeScreen::new("claude", false));
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            quick_2804(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.delivered, ["g1", "g2", "g3"], "{result:?}");
+        assert_eq!(result.quarantined, ["blank"], "{result:?}");
+        assert!(result.pending.is_empty(), "{result:?}");
+        let sidecar = read_private_json(&directory.path().join("failed/blank.json.error")).unwrap();
+        assert_eq!(sidecar["outcome"], "invalid_message");
+        let error = sidecar["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("undeliverable: the prompt text is blank"),
+            "{error}"
+        );
+        let record = read_private_json(&directory.path().join("failed/blank.json")).unwrap();
+        assert!(
+            record.get("possibly_submitted").is_none(),
+            "nothing was typed: {record}"
+        );
+        let screen = fake.screen.as_ref().unwrap().state();
+        let typed: Vec<&String> = screen
+            .submitted
+            .iter()
+            .chain(screen.queued.iter())
+            .chain(screen.steered.iter())
+            .collect();
+        assert_eq!(
+            typed,
+            ["good prompt g1", "good prompt g2", "good prompt g3"]
+        );
+    }
+
+    #[test]
+    fn a_transport_refusal_of_the_text_files_the_prompt_and_the_queue_goes_on() {
+        let directory = TestDirectory::new("refused-text");
+        prepare(directory.path()).unwrap();
+        write_item_2804(&directory, "refused", 100.0, "REFUSE-ME please", 0);
+        write_item_2804(&directory, "g1", 200.0, "the prompt behind it", 0);
+        write_item_2804(&directory, "g2", 300.0, "and the next one", 0);
+        let fake = FakeAgent::new(&["idle"]);
+        fake.state.lock().unwrap().refuse_marker = Some("REFUSE-ME".to_owned());
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            quick_2804(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.quarantined, ["refused"], "{result:?}");
+        assert_eq!(result.delivered, ["g1", "g2"], "{result:?}");
+        assert_eq!(fake.runs(), ["the prompt behind it", "and the next one"]);
+        let sidecar =
+            read_private_json(&directory.path().join("failed/refused.json.error")).unwrap();
+        assert_eq!(sidecar["outcome"], "invalid_message");
+        assert!(!directory.path().join("inflight/refused.json").exists());
+    }
+
+    #[test]
+    fn send_refuses_a_text_the_drain_could_never_type_and_stores_a_shown_text_with_its_original() {
+        let directory = TestDirectory::new("enqueue-rule");
+        let blank = enqueue(directory.path(), "  \n\t ", None)
+            .unwrap_err()
+            .to_string();
+        assert!(blank.contains("blank"), "{blank}");
+        assert!(blank.contains("nothing was queued"), "{blank}");
+        // 30 000 bytes raw, six times that once its escapes are shown: over the limit.
+        let big = enqueue(directory.path(), &"\u{1b}".repeat(30_000), None)
+            .unwrap_err()
+            .to_string();
+        assert!(big.contains("over the"), "{big}");
+        let inbox = directory.path().join("inbox");
+        assert!(
+            !inbox.exists() || fs::read_dir(&inbox).unwrap().count() == 0,
+            "nothing was written"
+        );
+        enqueue(directory.path(), POISON_2804, Some("kept")).unwrap();
+        let stored = read_private_json(&directory.path().join("inbox/kept.json")).unwrap();
+        assert_eq!(stored["text"], poison_shown_2804("kept"));
+        assert_eq!(stored["raw_text"], POISON_2804);
+    }
+
+    #[test]
+    fn a_prompt_out_of_attempts_is_filed_and_the_queue_goes_on() {
+        let directory = TestDirectory::new("out-of-attempts");
+        prepare(directory.path()).unwrap();
+        write_item_2804(&directory, "spent", 100.0, "tried three times", 3);
+        write_item_2804(&directory, "g1", 200.0, "the prompt behind it", 0);
+        let fake =
+            FakeAgent::with_screen(crate::submission::fake::FakeScreen::new("claude", false));
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            quick_2804(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.quarantined, ["spent"], "{result:?}");
+        assert_eq!(result.delivered, ["g1"], "{result:?}");
+        let sidecar = read_private_json(&directory.path().join("failed/spent.json.error")).unwrap();
+        assert_eq!(sidecar["outcome"], "possibly_submitted");
+        let error = sidecar["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("out_of_attempts: message spent reached the maximum"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_chat_request_with_control_characters_is_stored_shown_and_retimed_at_delivery() {
+        let directory = TestDirectory::new("shown-retimed");
+        let created = "2026-10-07T12:45:00Z";
+        let text = format!(
+            "[from owner via slack C1 · {}]\n\u{1b}[1mhello\u{1b}[0m",
+            crate::prompt_time::deferred_field(created)
+        );
+        enqueue(directory.path(), &text, Some("chat-req")).unwrap();
+        let stored = read_private_json(&directory.path().join("inbox/chat-req.json")).unwrap();
+        let stored_text = stored["text"].as_str().unwrap();
+        assert!(stored_text.contains("sent: 2026.10.07"), "{stored_text}");
+        assert!(stored_text.contains(r"\u{1b}[1mhello"), "{stored_text}");
+        assert!(!has_raw_control_2804(stored_text), "{stored_text:?}");
+        assert_eq!(stored["sent_at"], created);
+        let raw = stored["raw_text"].as_str().unwrap();
+        assert!(
+            raw.contains("\u{1b}[1mhello") && !raw.contains('\u{1}'),
+            "{raw:?}"
+        );
+        let fake =
+            FakeAgent::with_screen(crate::submission::fake::FakeScreen::new("claude", false));
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            quick_2804(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.delivered, ["chat-req"], "{result:?}");
+        let typed = fake.screen.as_ref().unwrap().state().submitted[0].clone();
+        assert!(
+            typed.contains("sent: 2026.10.07") && typed.contains("delivered"),
+            "{typed}"
+        );
+        assert!(!has_raw_control_2804(&typed), "{typed:?}");
+    }
+
+    #[test]
+    fn a_batch_shows_control_characters_and_never_holds_a_blank_member() {
+        let directory = TestDirectory::new("batch-shown");
+        prepare(directory.path()).unwrap();
+        write_item_2804(
+            &directory,
+            "b1",
+            100.0,
+            "[from a via agentctl] first note",
+            0,
+        );
+        write_item_2804(
+            &directory,
+            "b2",
+            200.0,
+            &format!("[from b via agentctl] {POISON_2804}"),
+            0,
+        );
+        write_item_2804(&directory, "b3", 300.0, " \n ", 0);
+        write_item_2804(
+            &directory,
+            "b4",
+            400.0,
+            "[from c via agentctl] last note",
+            0,
+        );
+        let (fake, target) =
+            working_claude(crate::submission::fake::FakeScreen::new("claude", true));
+        let result = drain_with_runtime(
+            &fake,
+            &target,
+            directory.path(),
+            while_working_batched(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.quarantined, ["b3"], "{result:?}");
+        for id in ["b1", "b2", "b4"] {
+            assert!(result.delivered.iter().any(|d| d == id), "{id}: {result:?}");
+        }
+        let screen = fake.screen.as_ref().unwrap().state();
+        let typed: Vec<&String> = screen.queued.iter().chain(screen.steered.iter()).collect();
+        assert!(
+            typed.iter().any(|t| t.contains(r"\u{1b}[33mwarning:")),
+            "{typed:?}"
+        );
+        assert!(typed.iter().all(|t| !has_raw_control_2804(t)), "{typed:?}");
+    }
+
+    #[test]
+    fn a_near_limit_prompt_whose_opening_is_retimed_is_still_delivered() {
+        // The size check is on the stored text; the few bytes a retimed opening adds never get a
+        // prompt filed hours after it was accepted (#2804 S2).
+        let directory = TestDirectory::new("near-limit");
+        let header = format!(
+            "[from owner via slack C1 · {}]\n",
+            crate::prompt_time::deferred_field("2026-10-07T12:45:00Z")
+        );
+        let body = "x".repeat(MAX_TYPED_PROMPT_BYTES - header.len() - 64);
+        enqueue(directory.path(), &format!("{header}{body}"), Some("big")).unwrap();
+        let fake = FakeAgent::new(&["idle"]);
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            quick_2804(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.delivered, ["big"], "{result:?}");
+        assert!(result.quarantined.is_empty(), "{result:?}");
+    }
+
     use std::collections::{BTreeMap, VecDeque};
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -5701,6 +6094,9 @@ mod tests {
         working_proves_printed: bool,
         /// How the fake harness transcript proves it took a prompt (#1882).
         transcript_proof: Option<String>,
+        /// A text holding this marker is refused before anything is typed, as a transport
+        /// refuses a text it can never type (#2804 test).
+        refuse_marker: Option<String>,
     }
 
     struct FakeAgent {
@@ -5949,6 +6345,12 @@ mod tests {
             text: &str,
             runtime: &dyn AgentRuntime,
         ) -> crate::error::Result<Submission> {
+            let refuse_marker = self.state.lock().expect("fake state").refuse_marker.clone();
+            if let Some(marker) = refuse_marker.filter(|marker| text.contains(marker.as_str())) {
+                return Ok(Submission::NotStaged(format!(
+                    "undeliverable: the transport refuses {marker}; nothing was typed"
+                )));
+            }
             if self.state.lock().expect("fake state").misroute_submit {
                 return Err(AdapterError::misroute_recovered(
                     "prompt reached the wrong program",

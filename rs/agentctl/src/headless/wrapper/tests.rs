@@ -2489,3 +2489,37 @@ fn a_stop_answered_during_exit_handling_wins_over_the_restart_limit() {
     assert_eq!(spawns, 1, "no relaunch after the stop");
     assert!(!control::stop_marker_present(&fixture.agent_directory));
 }
+
+#[test]
+fn a_headless_input_shows_control_characters_as_a_pane_drain_does() {
+    // #2804: the headless harness reads its input as JSON, but the agent saw raw ESC and NUL
+    // where a pane agent saw them shown; one rule for every path.
+    let item = |id: &str, text: &str| {
+        json!({"id": id, "text": text, "from": "cl-a"})
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    let section = batch_section(&item("m1", "\u{1b}[33mwarn\u{1b}[0m\u{0}"));
+    assert!(
+        section.starts_with("[from cl-a via agentctl]\n"),
+        "{section}"
+    );
+    assert!(
+        section.contains(r"\u{1b}[33mwarn\u{1b}[0m\u{0}"),
+        "{section}"
+    );
+    assert!(
+        !section.chars().any(|c| c.is_control() && c != '\n'),
+        "{section:?}"
+    );
+    let combined = batch_text(&[
+        (PathBuf::from("inbox/m1.json"), item("m1", "\u{1b}[1mone")),
+        (PathBuf::from("inbox/m2.json"), item("m2", "two")),
+    ]);
+    assert!(combined.contains(r"\u{1b}[1mone"), "{combined}");
+    assert!(
+        !combined.chars().any(|c| c.is_control() && c != '\n'),
+        "{combined:?}"
+    );
+}

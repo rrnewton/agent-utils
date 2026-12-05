@@ -768,6 +768,32 @@ fn archive_date() -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_failed_listing_never_prints_a_raw_control_character() {
+        // #2804: `failed list`, `requests` and `status` print this line; a colour escape or NUL
+        // in the message must reach the terminal shown, never raw.
+        let root = temp_root("listing-2804");
+        agent_queue::queue::prepare(&root).unwrap();
+        write_failed(
+            &root,
+            "msg-esc",
+            "\u{1b}[31mFAILED\u{1b}[0m tests\u{0} in suite\u{202e}x",
+            "undeliverable: the prompt text is blank; nothing was typed",
+            100,
+        );
+        let entries = failed_entries(&root);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let line = &entries[0].first_line;
+        assert!(
+            !line
+                .chars()
+                .any(|c| c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c)),
+            "{line:?}"
+        );
+        assert!(line.contains(r"\u{1b}[31mFAILED"), "{line}");
+        let _ = fs::remove_dir_all(&root);
+    }
     use super::*;
     use std::io::Write as _;
 
