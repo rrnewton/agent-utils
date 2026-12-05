@@ -5127,7 +5127,9 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
     # the directory to land rather than racing it.
     driver.load(with_token=True)
     page.wait_for_function("() => window.__visible('control-pane')", timeout=10_000)
-    _ensure_pane(driver, "pane-discord")
+    # Not _ensure_pane: after this reload the Discord pane is already the visible one,
+    # and rotating the view switch races its own visibility check.
+    page.wait_for_function("() => window.__visible('pane-discord')", timeout=15_000)
     page.wait_for_function(
         "() => document.querySelectorAll('#discord-log > li[data-id]').length > 0 && !window.__visible('channel-loading')",
         timeout=15_000,
