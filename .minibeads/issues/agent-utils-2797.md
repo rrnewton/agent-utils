@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-channel-add-state: a refused channel add reads like a success, and a conflict says "Already added" while the list lacks it'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -8,7 +8,8 @@ labels:
 - vibe-talk-page
 - owner-ui
 created_at: 2026-12-04T16:55:00-05:00
-updated_at: 2026-12-04T16:55:00-05:00
+updated_at: 2026-12-05T02:25:00-05:00
+closed_at: 2026-12-05T02:25:00-05:00
 ---
 
 # Description
@@ -49,3 +50,7 @@ What the page showed at each step (main 93471c01c):
 # Notes
 
 Filed 2026-12-04 by cl-chanadd. Owner UI, fast track (P1); plan approved by the liaison with the server change and the auto-retry. The root cause, the directory read spending the provider's rate limit just before the add's check, is follow-up #2799, not part of this change. The add now waits out a short rate limit once before it answers (the liaison, 2026-12-04), so a limit of a few seconds no longer refuses it at all. Access-log reconstruction (read in place, UTC): directory reads 21:39:23 to 21:39:32 (one took 8180 ms); POST 21:39:36 502; Settings reopened 21:39:57; POST 21:40:22 502; POST 21:40:29 200; the new channel opened from the bar 21:40:37.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] Closed 2026-12-05. Landed on main as 100472a4e and 4f4f94ad4 (two commits). All 22 changed files are byte-identical to the gated a51680b03. Gate run 1796435622104254432-a60f3ee9: pass, 268 steps, nothing failed, incomplete or known-red. An earlier gate, on 8c19724dd, failed `vibe-talk.test.unit` (`page_build::the_page_build_suite_passes`); the gate on a51680b03 then passed. Deployed as release 4f4f94ad, live at 9:36 PM ET 2026-12-04. The owner's first page load on that release was at 1:54 AM ET 2026-12-05, with a clean log.

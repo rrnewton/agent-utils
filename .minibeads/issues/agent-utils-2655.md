@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T01:30:00-05:00
-updated_at: 2026-12-03T22:58:00-05:00
+updated_at: 2026-12-05T02:25:00-05:00
 ---
 
 # Description
@@ -75,3 +75,5 @@ So slowness alone does not produce it (quota runs up to four times slower all pa
   - The bounded attempt held the root's `data-unread-replies` off for 2 s after the page first drew it, then restored it. The old act passed 5 of 5, and 5 of 5 at a 10% quota: the chip stayed hidden until the mark returned, so the old act's single press came after it. (A first set of 10 rounds was void: the stand-in's own script threw at page start.)
   - The single-press act, with its press read in one evaluate, passed 5 of 5 under the clock stand-in, where the page's 45 s poll lands right after the press, and 5 of 5 at a 10% CPU quota (load1 120 to 175). Every round printed `presses 1, delivery retries 0, not ready at the press 0`.
 - So the nightly red is not reproduced, and its cause is not shown. The revised act is a robustness change: one press on the page's own condition, and a press the page ignores while ready is now a named red with its state, not hidden. It is not a shown fix of that red (liaison 1659). The rule of three solo passes for page heads stays until a real cause is shown.
+
+2026-12-05 (cl-flaketriage): one more screenshots-walk timeout on a lane head: head b46ff6d06, gate run 1796170838654611303-c937fb25 (2026-12-02), step `vibe-talk.shots.screenshots-phones`, state 30-channel-picker-in-bar: `Page.wait_for_function` timed out at 30000 ms waiting for `#discord-log > li` to grow past the walk's start. The head touched no vibe-talk file. It is the only untouched red of this step since #2540's fix (e58c62f85) in the 7 days to 2026-12-05, per cl-flaketriage's frequent-reds triage. The same gate was also red on `rust.agent-teams.test` and `vibe-talk.check.ios-keyboard-send-browser`. The ledger row has no load figures. Whether other gates ran at the same time is not recorded. It is listed here as a sighting, and the fix belongs to #2223 (the walk's fixed waits).

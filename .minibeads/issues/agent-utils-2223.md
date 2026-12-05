@@ -8,7 +8,7 @@ labels:
 - flaky-test
 - hot-machine
 created_at: 2026-11-24T15:51:00-05:00
-updated_at: 2026-12-04T22:10:00-05:00
+updated_at: 2026-12-05T02:25:00-05:00
 ---
 
 # Description
@@ -46,3 +46,5 @@ checks.
 Filed from the frequent-red audit (ai_docs/reports/measurements/2026-11-24-frequent-red-gate-steps.md). The step is interim known-red under #2175 until this lands.
 
 2026-12-04 sighting (cl-flaketriage): head c9d2c4849, gate run 1796365323710358882-74fb3a71, step `vibe-talk.shots.screenshots-phones` exited 31 without reaching state 65-settings-dismissed-list: `Page.wait_for_function` timed out at 30000 ms waiting for `#outgoing-log > li[data-send-state="failed"]`. That head also changed the refused-send scene the state needs, so it is not counted as a new flake; it is one more sighting of this issue's 30 s fixed wait.
+
+2026-12-05 sighting (cl-flaketriage): head b46ff6d06, gate run 1796170838654611303-c937fb25 (2026-12-02), step `vibe-talk.shots.screenshots-phones`, state 30-channel-picker-in-bar: `Page.wait_for_function` timed out at 30000 ms waiting for `#discord-log > li` to grow past the walk's start. The head touched no vibe-talk file. It is the only untouched red of this step since #2540's fix (e58c62f85) in the 7 days to 2026-12-05, per cl-flaketriage's frequent-reds triage. The same gate was also red on `rust.agent-teams.test` and `vibe-talk.check.ios-keyboard-send-browser`. The ledger row has no load figures. Another fixed 30 s wait, which this issue removes.
