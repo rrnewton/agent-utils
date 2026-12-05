@@ -403,6 +403,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// #2817: the channel notice of a repoint carries the `[agentctl]` tag,
+    /// whether the summary already carries it or predates the rename.
+    #[test]
+    fn the_repoint_channel_notice_carries_the_agentctl_tag() {
+        struct Recording {
+            bodies: Vec<String>,
+        }
+        impl RootMessageTransport for Recording {
+            fn publish_root(
+                &mut self,
+                submission: RootMessageSubmission<'_>,
+            ) -> std::result::Result<String, chat_runtime::OutboundFailure> {
+                self.bodies.push(submission.body.to_owned());
+                Ok("spaces/example/messages/1".to_owned())
+            }
+        }
+        let root = std::env::temp_dir().join(format!("agentctl-rp-tag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::agent::create_private_directory(&root, "test state", false, true).expect("root");
+        let state = BridgeState::initialize(
+            &root,
+            chat_runtime::BridgeConfiguration {
+                slack_workspace_url: None,
+                issue_url_template: None,
+                unknown: Default::default(),
+                subscription_plugin: "fixture".to_owned(),
+                subscription_environment: Vec::new(),
+                channel_ids: vec!["spaces/example".to_owned()],
+                allowed_senders: vec!["users/owner".to_owned()],
+                max_grant_seconds: chat_runtime::DEFAULT_MAX_GRANT_SECONDS,
+                agent_name: "coordinator".to_owned(),
+                agent_label: "coordinator".to_owned(),
+                outbound_enabled: true,
+                ack_reaction: chat_runtime::ReactionSetting::Disabled,
+                receipt_reaction: chat_runtime::ReactionSetting::Inherit,
+                delivery_latency_reaction: Some(false),
+                delivery_latency_test_override: false,
+                reject_reaction: chat_runtime::ReactionSetting::Inherit,
+                backend_configuration: None,
+                outbound_command: None,
+                reply_alias_range: None,
+                slack_format: None,
+                slack_format_by_channel: std::collections::BTreeMap::new(),
+                long_markdown_route: false,
+                relay_channels: Vec::new(),
+                labels: None,
+                reply_windows: None,
+            },
+        )
+        .expect("initialize state");
+        let mut transport = Recording { bodies: Vec::new() };
+        post_notice(
+            &state,
+            &mut transport,
+            "[chat-bridge] now typing into new-agent, was old-agent; repointed by cl-test",
+        );
+        assert_eq!(transport.bodies.len(), 1, "{:?}", transport.bodies);
+        assert!(
+            transport.bodies[0].starts_with("[agentctl chat bridge] NOTICE: _now typing into new-agent"),
+            "{}",
+            transport.bodies[0]
+        );
+        assert!(!transport.bodies[0].contains("[chat-bridge"), "{}", transport.bodies[0]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A repoint reads the previous agent's queue through `PreviousQueue` over the owner loop's
     /// `CancellableDelivery`, so the loop's stop reaches the passes it runs too (#2768).
     #[test]

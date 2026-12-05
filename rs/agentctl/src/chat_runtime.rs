@@ -32314,6 +32314,231 @@ fi"#
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// #2817: one wire body of a bridge-authored post starts with the WHO
+    /// tag and its level, once, and carries no old tag.
+    fn assert_agentctl_tagged(body: &str, what: &str, level: &str) {
+        let prefix = format!("[agentctl chat bridge] {level}: ");
+        assert!(
+            body.starts_with(&prefix),
+            "{what} must start with {prefix:?}: {body:?}"
+        );
+        assert!(
+            !body.starts_with("[agentctl chat bridge] [agentctl"),
+            "{what} must not carry the tag twice: {body:?}"
+        );
+        assert!(
+            !body.contains("[chat-bridge"),
+            "{what} must not carry the old tag: {body:?}"
+        );
+    }
+
+    #[test]
+    fn bridge_authored_bang_posts_carry_the_agentctl_tag() {
+        let registry = bang_registry("bang-tag-registry");
+        let root = temporary("bang-tag");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let mut bodies: Vec<(String, String)> = Vec::new();
+        let mut admit = |sequence: u64, id: &str, thread: &str, text: &str, reply: bool| {
+            let admission = state
+                .admit_batch(&bang_batch_at(
+                    sequence,
+                    id,
+                    thread,
+                    text,
+                    "users/owner",
+                    reply,
+                ))
+                .unwrap();
+            for post in &admission.bang_posts {
+                bodies.push((text.to_owned(), post.body.clone()));
+            }
+            admission
+        };
+        admit(1, "tag1", "tag1", "!help", false);
+        admit(2, "tag2", "tag2", "!who", false);
+        admit(3, "tag3", "tag3", "!who worker", false);
+        admit(4, "tag4", "tag4", "!@nosuch hi", false);
+        admit(5, "tag5", "tag5", "!@pinned-one hi", false);
+        let bound = admit(6, "tag6", "tag6", "!@worker hello worker", false);
+        admit(7, "tag7", "tag6", "!end", true);
+        assert_eq!(bodies.len(), 7, "{bodies:?}");
+        for (command, body) in &bodies {
+            assert_agentctl_tagged(body, command, "NOTICE");
+        }
+        // Italics: the tag stays outside them; prose lines are italic and a
+        // list line keeps its marker with its content italic.
+        let help = &bodies[0].1;
+        assert!(
+            help.starts_with("[agentctl chat bridge] NOTICE: _**Owner commands**"),
+            "{help}"
+        );
+        assert!(
+            help.contains("\n- _`!who` — the sub-agents of this coordinator:"),
+            "{help}"
+        );
+        let ack = bodies
+            .iter()
+            .find(|(command, _)| command.starts_with("!@worker"))
+            .map(|(_, body)| body)
+            .expect("bound ack");
+        assert_eq!(
+            ack,
+            "[agentctl chat bridge] NOTICE: _Bound to worker. Messages in this thread go to \
+             it; it replies here. Its parent has been told once._"
+        );
+        // The bound agent's own reply is untouched: its label, no bridge tag,
+        // no italics added by the bridge.
+        let key = bound.new_request_keys[0].clone();
+        let delivery = FakeDelivery::default();
+        deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        let route = state.next_reply_route(&key).unwrap().expect("open route");
+        state
+            .submit_reply(&key, &route.identifier, "the gate is green")
+            .unwrap();
+        let mut transport = FakeReplyTransport::default();
+        state.publish_one(&key, &mut transport).unwrap();
+        assert_eq!(transport.submissions.len(), 1);
+        assert_eq!(
+            transport.submissions[0].2, "[codex coordinator] the gate is green",
+            "agent reply must stay the agent's own words"
+        );
+        // The flushed wire bodies carry the same tag.
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 7);
+        for submission in &transport.submissions {
+            assert_agentctl_tagged(&submission.2, "flushed bang post", "NOTICE");
+        }
+        // An auto-unbind notice queued with an untagged body (a retire reply's
+        // shape, or a file a pre-upgrade build queued) still posts tagged.
+        let notice = BangPost {
+            operation_id: bang::bang_operation_id("spaces/example", "tag-auto-unbind"),
+            channel_id: "spaces/example".to_owned(),
+            thread_id: "spaces/example/threads/tag6".to_owned(),
+            body: "Binding to worker ended: the agent stopped.".to_owned(),
+        };
+        state.queue_bang_post(&notice).unwrap();
+        let queued = root
+            .join("bang-posts")
+            .join(format!("{}.json", notice.operation_id));
+        fs::write(
+            &queued,
+            serde_json::to_string(&notice).expect("encode pre-upgrade bang post"),
+        )
+        .unwrap();
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
+        assert_agentctl_tagged(&transport.submissions[0].2, "queued unbind notice", "NOTICE");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+
+        // The owner-only refusal to a grant holder, and `!end` unbound.
+        let root = temporary("bang-tag-grant");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        state
+            .grant_senders(
+                &["users/grantee".to_owned()],
+                std::time::Duration::from_secs(3600),
+                None,
+            )
+            .unwrap();
+        let admission = state
+            .admit_batch(&bang_batch("!who", "users/grantee"))
+            .unwrap();
+        assert_agentctl_tagged(&admission.bang_posts[0].body, "owner-only refusal", "NOTICE");
+        fs::remove_dir_all(root).unwrap();
+        let root = temporary("bang-tag-unbound");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        let admission = state
+            .admit_batch(&bang_batch("!end", "users/owner"))
+            .unwrap();
+        assert_agentctl_tagged(&admission.bang_posts[0].body, "unbound !end", "NOTICE");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn relay_receipt_posts_carry_the_agentctl_tag() {
+        let script_root = temporary("relay-receipt-tag-command");
+        fs::create_dir_all(&script_root).expect("script root");
+        let relay_path = script_root.join("relay.sh");
+        fs::write(
+            &relay_path,
+            "#!/bin/sh\ncat > /dev/null\nprintf '{\"outcome\":\"accepted\",\"receipt_text\":\"Relay receipt: delivered to the peer team.\",\"receipt_posted\":false}\\n'\n",
+        )
+        .expect("relay script");
+        let helper = script_root.join("helper");
+        fs::copy(
+            fs::canonicalize("/bin/sh").expect("canonical shell"),
+            &helper,
+        )
+        .expect("copy native helper");
+        let record = script_root.join("wire.txt");
+        let helper_script = format!(
+            "IFS= read -r request || exit 2; printf '%s' \"$request\" > {}; id=$(printf '%s' \"$request\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p'); printf '{{\"version\":1,\"id\":\"%s\",\"action\":\"send\",\"ok\":true,\"receipt\":{{\"message_id\":\"spaces/example/messages/receipt\"}}}}\\n' \"$id\"",
+            record.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&relay_path, fs::Permissions::from_mode(0o755))
+                .expect("relay permissions");
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))
+                .expect("helper permissions");
+        }
+        let mut configuration = config();
+        configuration.channel_ids = vec!["spaces/example".to_owned(), "relay/channel".to_owned()];
+        configuration.relay_channels = vec![RelayChannelConfig {
+            unknown: Default::default(),
+            channel: "relay/channel".to_owned(),
+            peer_senders: BTreeMap::from([("bots/peer".to_owned(), "sim@host-b".to_owned())]),
+            command: vec![relay_path.to_string_lossy().into_owned()],
+        }];
+        configuration.outbound_command = Some(OutboundCommandConfiguration {
+            unknown: Default::default(),
+            executable: helper,
+            arguments: vec!["-c".to_owned(), helper_script],
+            environment: Vec::new(),
+            timeout_millis: 2_000,
+            shutdown_grace_millis: 50,
+        });
+        let root = temporary("relay-receipt-tag");
+        let state = BridgeState::initialize(&root, configuration).expect("initialize state");
+        let message = InboundMessage::new(
+            ChannelId::new("relay/channel").expect("channel"),
+            MessageId::new("relay/channel/messages/1").expect("message"),
+            ThreadId::new("relay/channel/threads/1").expect("thread"),
+            SenderId::new("bots/peer").expect("sender"),
+            "relay post body",
+            "2026-09-21T12:00:00Z",
+            false,
+        )
+        .expect("normalized message");
+        let batch = DeliveryBatch::new(
+            EventSequence::new(1).expect("sequence"),
+            ProviderCursor::new("cursor-1").expect("cursor"),
+            DeliveryId::new("delivery-1").expect("delivery"),
+            vec![CommittableEvent::message_created(message)],
+        )
+        .expect("delivery");
+        let admission = state.admit_batch(&batch).expect("admit relay post");
+        assert_eq!(admission.relay_dispatches.len(), 1);
+        assert!(admission.relay_dispatches[0].receipt_posted);
+        let wire = fs::read_to_string(&record).expect("wire record");
+        let frame: Value = serde_json::from_str(&wire).expect("wire frame");
+        assert_agentctl_tagged(
+            frame["text"].as_str().expect("wire text"),
+            "relay receipt post",
+            "NOTICE",
+        );
+        assert_eq!(
+            frame["text"].as_str().expect("wire text"),
+            "[agentctl chat bridge] NOTICE: _Relay receipt: delivered to the peer team._"
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(script_root).unwrap();
+    }
+
     #[test]
     fn ignored_text_prefix_preserves_normal_owner_messages_and_existing_boundary() {
         let root = temporary("ignored-prefix-mixed");

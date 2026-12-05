@@ -20080,6 +20080,224 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         fs::remove_dir_all(root).expect("cleanup");
     }
 
+    /// #2817: one wire body of a bridge-authored post starts with the WHO
+    /// tag and its level, once, and carries no old tag.
+    fn assert_agentctl_tagged(body: &str, what: &str, level: &str) {
+        let prefix = format!("[agentctl chat bridge] {level}: ");
+        assert!(
+            body.starts_with(&prefix),
+            "{what} must start with {prefix:?}: {body:?}"
+        );
+        assert!(
+            !body.starts_with("[agentctl chat bridge] [agentctl"),
+            "{what} must not carry the tag twice: {body:?}"
+        );
+        assert!(
+            !body.contains("[chat-bridge"),
+            "{what} must not carry the old tag: {body:?}"
+        );
+    }
+
+    /// #2817: every owner-facing bridge post carries the `[agentctl]` tag: alarm
+    /// posts, rewrites and resolved lines, misroute quarantines, capture-miss
+    /// warnings at the poster, approval posts, and a restored episode's warning.
+    #[test]
+    fn bridge_authored_owner_posts_carry_the_agentctl_tag() {
+        let (state, key, root) = state_with_request();
+        let reason = "request remains pending: the Muse editor holds a draft that agentctl did \
+                      not type (12 characters on 1 row(s))";
+        state
+            .put_delivery_phase(&key, RequestPhase::Pending, Some(reason))
+            .expect("pending");
+        let mut watch = DeliveryWatch::new(DeliveryTiming {
+            retry_interval: Duration::from_secs(3_600),
+            stall_after: Duration::ZERO,
+            stall_repeat: Duration::from_secs(3_600),
+        });
+        let mut routes = RouteCache::new(Vec::new());
+        let mut roots = RecordingRoots {
+            threads: true,
+            updatable: true,
+            ..RecordingRoots::default()
+        };
+        watch.scan(&state, &RecordingDelivery::default(), &mut routes);
+        let mut owner = Some(owner_alarm::OwnerAlarm::new(Duration::ZERO));
+        owner_alarm_step(
+            owner.as_mut(),
+            &watch.entries,
+            &state,
+            Some(&mut roots),
+            false,
+        );
+        assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
+        assert_agentctl_tagged(&roots.posts[0].1, "alarm episode warning", "WARNING");
+        assert!(
+            roots.posts[0].1.starts_with("[agentctl chat bridge] WARNING: _"),
+            "{}",
+            roots.posts[0].1
+        );
+        // A restarted bridge rewrites the same warning; delivery resuming
+        // appends the resolved line under it. Both wire bodies are tagged.
+        let mut owner = Some(owner_alarm::OwnerAlarm::new(Duration::ZERO));
+        owner_alarm_step(
+            owner.as_mut(),
+            &watch.entries,
+            &state,
+            Some(&mut roots),
+            false,
+        );
+        assert_eq!(roots.updates.len(), 1, "{:?}", roots.updates);
+        assert_agentctl_tagged(&roots.updates[0].1, "alarm rewrite", "WARNING");
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        watch.scan(&state, &RecordingDelivery::default(), &mut routes);
+        owner_alarm_step(
+            owner.as_mut(),
+            &watch.entries,
+            &state,
+            Some(&mut roots),
+            false,
+        );
+        assert_eq!(roots.updates.len(), 2, "{:?}", roots.updates);
+        assert_agentctl_tagged(&roots.updates[1].1, "alarm resolved rewrite", "WARNING");
+        assert!(
+            roots.updates[1].1.contains("\n[agentctl chat bridge] NOTICE: Resolved "),
+            "{}",
+            roots.updates[1].1
+        );
+
+        // Misroute quarantines, both wordings, through the poster.
+        let entry = |key: &str, admitted: u64, reason: &str| chat_runtime::DeliveryEntry {
+            key: key.to_owned(),
+            phase: RequestPhase::DeliveryUncertain,
+            admitted_at_millis: admitted,
+            delivered_at_millis: None,
+            reason: Some(reason.to_owned()),
+            excerpt: format!("message {key}"),
+            settled: false,
+        };
+        let mut alarm = owner_alarm::OwnerAlarm::new(owner_alarm::DEFAULT_AFTER);
+        let silence = owner_alarm::Silence::default();
+        let seeded = [entry("old", 60_000, "PROBABLE MISROUTE, quarantined")];
+        assert!(alarm.due(&seeded, "coordinator", 120_000, false, &silence).is_empty());
+        let entries = [
+            entry("old", 60_000, "PROBABLE MISROUTE, quarantined"),
+            entry("new", 600_000, "PROBABLE MISROUTE, quarantined: target shows it"),
+            entry(
+                "maybe",
+                600_000,
+                "PROBABLE MISROUTE, quarantined: prompt cannot be attributed",
+            ),
+        ];
+        let notices = alarm.due(&entries, "coordinator", 720_000, false, &silence);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        let mut alarm = owner_alarm::OwnerAlarm::new(owner_alarm::DEFAULT_AFTER);
+        post_alarm_notices(&mut alarm, notices, &state, Some(&mut roots));
+        let misroutes = &roots.posts[roots.posts.len() - 2..];
+        assert_agentctl_tagged(&misroutes[0].1, "misroute quarantine", "WARNING");
+        assert_agentctl_tagged(&misroutes[1].1, "uncertain misroute quarantine", "WARNING");
+
+        // A restored episode whose saved warning predates the rename still
+        // resolves tagged, in place.
+        let mut alarm = owner_alarm::OwnerAlarm::new(owner_alarm::DEFAULT_AFTER);
+        alarm.restore(
+            Some(owner_alarm::Episode {
+                fingerprint: "restored".to_owned(),
+                held: 1,
+                root_message_id: Some("spaces/example/messages/post-1".to_owned()),
+                thread_id: Some("spaces/example/threads/post-1".to_owned()),
+                started_at_millis: 0,
+                last_post_millis: Some(0),
+                step: 1,
+                posts: 1,
+                next_post_millis: None,
+                first_post_millis: Some(0),
+                last_warning: Some("[chat-bridge WARNING] an old warning".to_owned()),
+                ..owner_alarm::Episode::default()
+            }),
+            None,
+        );
+        let notices = alarm.due(&[], "coordinator", 600_000, false, &silence);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        post_alarm_notices(&mut alarm, notices, &state, Some(&mut roots));
+        let resolved = &roots.updates.last().expect("resolved update").1;
+        assert_agentctl_tagged(resolved, "restored resolved rewrite", "WARNING");
+        assert!(
+            resolved.starts_with(
+                "[agentctl chat bridge] WARNING: _an old warning_\n[agentctl chat bridge] NOTICE: Resolved "
+            ),
+            "{resolved}"
+        );
+
+        // Capture-miss warnings at the poster: old-tagged and untagged
+        // strings alike post with the single new tag.
+        post_owner_notices(
+            vec![
+                "[chat-bridge WARNING] an old warning".to_owned(),
+                "an untagged warning".to_owned(),
+            ],
+            &state,
+            Some(&mut roots),
+            "capture-miss warning",
+        );
+        let warnings = &roots.posts[roots.posts.len() - 2..];
+        assert_eq!(
+            warnings[0].1,
+            "[agentctl chat bridge] WARNING: _an old warning_"
+        );
+        assert_eq!(
+            warnings[1].1,
+            "[agentctl chat bridge] WARNING: _an untagged warning_"
+        );
+
+        // Approval posts: the request, a refusal, and a decision.
+        let mut relay = ApprovalRelay {
+            follower: None,
+            next_look: Instant::now(),
+            warned: false,
+            held: Vec::new(),
+            posted: BTreeSet::new(),
+        };
+        let data = json!({"id": "a1", "tool": "Bash", "summary": "ls", "timeout_s": 60});
+        relay.post(
+            &state,
+            Some(&mut roots),
+            &crate::headless::approval::request_text("coordinator", &data),
+        );
+        relay.post(
+            &state,
+            Some(&mut roots),
+            &crate::headless::approval::refused_text(
+                "coordinator",
+                &json!({"id": "a1", "decision": "approve", "message": "too late"}),
+            ),
+        );
+        let decided = crate::headless::approval::decided_text(
+            "coordinator",
+            &json!({"id": "a1", "tool": "Bash", "summary": "ls", "decision": "approved", "by": "chat:owner"}),
+        )
+        .expect("decided text");
+        relay.post(&state, Some(&mut roots), &decided);
+        let approvals = &roots.posts[roots.posts.len() - 3..];
+        assert_agentctl_tagged(&approvals[0].1, "approval request post", "NOTICE");
+        assert_agentctl_tagged(&approvals[1].1, "approval refused post", "WARNING");
+        assert_agentctl_tagged(&approvals[2].1, "approval decided post", "NOTICE");
+        // Italics: the request's prose line is italic and its code fence is
+        // left exactly as built.
+        assert!(
+            approvals[0].1.starts_with("[agentctl chat bridge] NOTICE: _coordinator wants to run:"),
+            "{}",
+            approvals[0].1
+        );
+        assert!(
+            approvals[0].1.contains("\n```\nls\n```"),
+            "{}",
+            approvals[0].1
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
     /// #981 chat-bridge-alarm-coalesce: on a transport that can delete but not edit, each
     /// repeat deletes the episode's warning and posts its replacement, and the saved episode
     /// follows the replacement, so exactly one warning is visible at a time.

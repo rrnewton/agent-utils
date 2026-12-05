@@ -891,6 +891,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn notice_text_carries_the_agentctl_tag_and_stays_in_budget() {
+        let notice = notice_text(Duration::from_secs(30 * 60), "a draft");
+        assert!(
+            notice.starts_with("[agentctl chat bridge] WARNING: _The following text was left"),
+            "{notice}"
+        );
+        assert!(!notice.contains("[chat-bridge"), "{notice}");
+        let long = "x".repeat(MAX_NOTICE_BYTES * 2);
+        let notice = notice_text(Duration::from_secs(30 * 60), &long);
+        assert!(notice.len() <= MAX_NOTICE_BYTES, "{}", notice.len());
+        assert!(notice.starts_with("[agentctl chat bridge] WARNING: _"), "{notice:.80}");
+    }
+
     fn expected_notice(text: &str) -> String {
         format!(
             "[chat-bridge WARNING] The following text was left in the input box and cleared out \
