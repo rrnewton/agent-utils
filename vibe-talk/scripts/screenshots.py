@@ -5195,7 +5195,12 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
           const olderMarker = marker(t.older);
           const olderDecoration = olderMarker ? getComputedStyle(olderMarker).textDecorationLine : null;
           const token2 = localStorage.getItem('vibe-talk.token');
-          const fresh = await (await fetch(`/api/v1/channels/${new URLSearchParams(location.search).get('c')}/timeline?view=threads&limit=50`, { headers: { authorization: `Bearer ${token2}` } })).json().catch(() => null);
+          let fresh = null;
+          for (let attempt = 0; attempt < 8; attempt += 1) {
+            fresh = await (await fetch(`/api/v1/channels/${new URLSearchParams(location.search).get('c')}/timeline?view=threads&limit=50`, { headers: { authorization: `Bearer ${token2}` } })).json().catch(() => null);
+            if (fresh && fresh.threads && fresh.threads.some((x) => x.id === t.older)) break;
+            await new Promise((resolve) => setTimeout(resolve, 500));
+          }
           const freshOlder = fresh && fresh.threads ? (fresh.threads.find((x) => x.id === t.older) || {}).binding : null;
           const newer = card(t.newer);
           const m = marker(t.newer);
