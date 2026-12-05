@@ -7363,8 +7363,11 @@ fn fetch_remote_really_uses_the_declared_ssh_command() {
     // fork on another test thread that still holds it open for writing cannot make its start
     // fail with ETXTBSY. Git runs GIT_SSH_COMMAND through the shell, so the path is quoted.
     let shim = scratch.0.join("fake-ssh");
-    fs::write(&shim, "while [ $# -gt 1 ]; do shift; done\nexec sh -c \"$1\"\n")
-        .expect("write shim");
+    fs::write(
+        &shim,
+        "while [ $# -gt 1 ]; do shift; done\nexec sh -c \"$1\"\n",
+    )
+    .expect("write shim");
     let shim_command = format!("sh '{}'", shim.display());
     let landed = "refs/remotes/origin/main";
     assert!(crate::finish_write::fetch_remote(
