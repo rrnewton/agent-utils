@@ -9,7 +9,7 @@ labels:
 - wrkslots
 - wrkviz
 created_at: 2026-12-04T14:37:00-05:00
-updated_at: 2026-12-04T19:12:00-05:00
+updated_at: 2026-12-04T19:16:00-05:00
 ---
 
 # Description
@@ -23,15 +23,18 @@ Both write a fake executable and exec it while a fork happening at the same mome
 
 # Design
 
-Use #1471's pattern in each helper that writes a fake executable and then runs it: write to a temporary name in the same directory, fsync, close, set the mode, rename into place, then exec. Alternatively open the write fd with O_CLOEXEC and, if exec still returns ETXTBSY, retry while a condition holds (bounded by attempts, never a sleep budget).
+The fix removes the race instead of retrying around it: the written file is never executed while a test process may still hold it open for writing. Renaming a temporary file into place does not help, because a sibling forked while the write descriptor was open still holds the same inode until its own exec.
 
-Grep the repository for every other "write a fake executable then exec it" helper (Rust test support, Python test fixtures, shell stand-ins: writers of a script followed by set_permissions/chmod and Command::new or subprocess on the same path) and move them to one shared helper where practical.
+- Kind A (the test starts the script itself): start it through its interpreter (`/bin/sh script`, `python3 script`), so the written file is only read.
+- Kind B (the test hands the path to product code that executes it): b1, write the file in a short-lived child process, so the test process never holds the write descriptor (a `cp` child for copied binaries); b2, a test-only lock keeping spawns and script writes apart; or b3, a logged retry ("ETXTBSY retry n" in the test output) as a last resort.
+
+Grep the repository for every other fake-executable writer (Rust test support, Python test fixtures, shell stand-ins: a file written, given an executable mode, then run) and record each one's kind and fix in Notes. Change 1 fixes the two named tests; later changes take the rest by component.
 
 # Acceptance Criteria
 
-- Both named tests use the write-close-rename (or O_CLOEXEC plus a conditioned retry) helper.
-- A test that reproduces the race deterministically (for example a child held between fork and exec with the write fd inherited) fails on the old helper and passes on the new one, with no sleeps or wall-clock budgets.
-- The issue's Notes list every other fake-executable writer the grep found, each fixed or explicitly out of scope with the reason.
+- Both named tests start their stand-in through its interpreter: wrkslotsd through the test-only `nested_git_seams::PROGRAM` seam as (`/bin/sh`, script), wrkviz as `["python3", script]`. Neither executes the file it wrote.
+- A deterministic test, with no sleeps or wall-clock budgets, shows the race and the fix. A child holds the fresh script open for writing; executing the script directly fails with ETXTBSY (the old helper's way), and the interpreter form succeeds. A mutation that makes the helper execute the written file again turns it red.
+- The issue's Notes list every other fake-executable writer the grep found, with its kind and planned fix, or out of scope with the reason.
 - Both tests pass under a CPU-quota scope that reproduces load (the team's CPUQuota repro recipe).
 
 # Notes
@@ -42,7 +45,7 @@ Found by the liaison in gate log 1796376874783131336-87cc009b while attributing 
 
 ## Survey of fake-executable writers (change 1, 2026-12-04, cl-flaketriage)
 
-A read-only survey of the tree at 215e035ff found 184 files with 411 sites that write a script or a copied binary and give it an executable mode: 5 kind A, 15 A+B, 106 B, 1 PRODUCT and 57 NA.
+A read-only survey of the tree at 215e035ff found 184 files with 411 sites that write a script or a copied binary and give it an executable mode: 7 kind A, 15 A+B, 104 B, 1 PRODUCT and 57 NA. The two change-1 rows count as A: a seam or argv the test controls lets the interpreter form apply there.
 Each file was classified by reading its sites, with a read-only helper agent, and I spot-checked the key rows. Each row is to be re-checked when its component's change is made.
 - Kind A: the test starts the script itself. Fix: start it through its interpreter (`/bin/sh script`, `python3 script`), so the written file is never executed.
 - Kind B: the test hands the path to product code that executes it. Fix: b1, write the file in a short-lived child process, so the test process never holds the write descriptor (a `cp` child for copied binaries); b2, a test-only lock keeping spawns and script writes apart; or b3, a logged retry ("ETXTBSY retry n") as a last resort. Renaming a temp file does not help, because a forked sibling holds the same inode.
@@ -53,8 +56,8 @@ Change 1 fixes the two named tests (first two rows). The rest follow by componen
 
 | Component | File | Sites | Kind | How the path is used | Plan |
 |---|---|---|---|---|---|
-| wrkslotsd | `rs/wrkslotsd/src/audit_state.rs` | 1 | B | stand_in_git via nested_git_seams::PROGRAM seam | change 1 |
-| wrkviz | `rs/wrkviz/src/summarize_core.rs` | 1 | B | fake claude via run_claude_json argv [script] | change 1 |
+| wrkslotsd | `rs/wrkslotsd/src/audit_state.rs` | 1 | A | stand_in_git via the test-only nested_git_seams::PROGRAM seam, which the test controls, so the interpreter form applies | change 1 |
+| wrkviz | `rs/wrkviz/src/summarize_core.rs` | 1 | A | fake claude via run_claude_json's argv, which the test controls, so the interpreter form applies | change 1 |
 | agent-queue | `rs/agent-queue/src/registry.rs` | 2 | NA | hook script written, never executed (registry listing test) | NA: hook file never executed |
 | agent-teams | `rs/agent-teams/src/deliver.rs` | 1 | B | fake_cloudctl via AGENT_TEAMS_AGENTCLOUDCTL env (CLOUD_ENV_LOCK only serialises env) | b1 |
 | agent-teams | `rs/agent-teams/src/proof.rs` | 6 | B | fake agentctl via AGENT_TEAMS_AGENTCTL env; 4 ctl stand-ins via probe_cloud_liveness_with(ctl) arg; 1 site find_on_path only (NA) | b1 |
@@ -237,3 +240,5 @@ Change 1 fixes the two named tests (first two rows). The rest follow by componen
 | vibe-talk | `vibe-talk/tests/thread_layout_server_browser.py` | 1 | NA | corner directory mode | NA: corner directory mode |
 | vibe-talk | `vibe-talk/tests/whole_threads_server_browser.py` | 1 | NA | temp directory mode | NA: temp directory mode |
 | wrkslotsd | `rs/wrkslotsd/src/tests.rs` | 2 | B | fake-ssh via fetch_remote ssh_command -> GIT_SSH_COMMAND; liveness.py site never run (NA) | b1 |
+
+Limits of change 1's evidence (from its cold review): the new race test proves the race and the interpreter route in isolation, not through `Seams::install` and `nested_git_run`. A regression that passed the bare script path to the seam again would be caught only by the flake itself; a test through the seam is an optional follow-up. The ETXTBSY assertion relies on the kernel's text-busy check on exec, which these hosts have.
