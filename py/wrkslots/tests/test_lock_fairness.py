@@ -19,8 +19,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
@@ -28,7 +29,6 @@ from wrkslots import cli
 from wrkslots.tests.test_fenced_finish_lock_wait import (
     _hold_state_lock,
     _paused_remover,
-    _remove_validate_with_wait,
     _validate_project,
 )
 from wrkslots.tests.test_lifecycle import (
@@ -48,6 +48,19 @@ _FLAGS_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
 def fixture_machine(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WRKSLOTS_MACHINE", "testhost")
     monkeypatch.setenv("WRKSLOTS_LOCK_ORDER_CHECK", "1")
+
+
+def _wait_for_thread(
+    condition: Callable[[], bool], description: str, *threads: threading.Thread
+) -> None:
+    """`_wait_for` for thread parties: liveness is `is_alive`, not `poll`."""
+
+    deadline = time.monotonic() + 120.0
+    while not condition():
+        for thread in threads:
+            assert thread.is_alive(), description
+        assert time.monotonic() < deadline, description
+        time.sleep(0.05)
 
 
 def _flock_free(path: Path, flags: int) -> bool:
@@ -128,7 +141,7 @@ def test_t1_post_announcement_reader_refuses_instead_of_barging(
     writer_thread = threading.Thread(target=writer, daemon=True)
     writer_thread.start()
     try:
-        _wait_for(
+        _wait_for_thread(
             lambda: _intent_held(tmp_path), "writer never announced", writer_thread
         )
         outcomes: list[str] = []
@@ -215,7 +228,7 @@ def test_t2_admission_is_atomic_against_a_writer_announcement(
         # (paused before its global flock), so the writer cannot have
         # announced. On the old code the writer's admission grant
         # fires instead, because the reader already released it.
-        _wait_for(
+        _wait_for_thread(
             lambda: writer_blocking.is_set() or writer_granted.is_set(),
             "writer admission never settled",
             writer_thread,
@@ -389,7 +402,7 @@ def test_t3_keeper_family_queues_without_config_and_ledger_stays_clean(
         thread = threading.Thread(target=body, daemon=True)  # type: ignore[arg-type]
         thread.start()
         try:
-            _wait_for(lambda: _intent_held(control), f"{name} never queued", thread)
+            _wait_for_thread(lambda: _intent_held(control), f"{name} never queued", thread)
             assert _flock_free(project, _FLAGS_DIR), (
                 f"project-root flock held while {name} queued"
             )
@@ -423,10 +436,10 @@ def test_t3_keeper_family_queues_without_config_and_ledger_stays_clean(
                 config,
                 30,
                 "probe",
-                lambda _identity: object(),
+                lambda: object(),
                 lambda _identity, _prepared: ("done", []),
             )
-            outcome.append(f"prevalidated-{result}")
+            outcome.append(f"prevalidated-{result[0]}")
         except cli.Refusal as exc:
             outcome.append(str(exc))
 
@@ -456,7 +469,15 @@ def test_t4_heartbeat_records_while_reader_loop_still_runs(tmp_path: Path) -> No
     control = control_directory(project)
     subject = control / "ACTIVE"
     cond = threading.Condition()
-    state = {
+
+    class _ChainState(TypedDict):
+        attempts: list[int]
+        acquired: list[int]
+        post: int
+        drain: bool
+        stop: bool
+
+    state: _ChainState = {
         "attempts": [0, 0],
         "acquired": [0, 0],
         "post": 0,
@@ -756,7 +777,7 @@ def test_t7_reentrant_child_passes_and_non_descendant_waits(
     try:
         with cli._locked(subject, exclusive=False, wait_seconds=30):
             writer_thread.start()
-            _wait_for(
+            _wait_for_thread(
                 lambda: _intent_held(control), "writer never announced", writer_thread
             )
             # (i) Direct child with the holder's token passes admission.
@@ -802,7 +823,7 @@ def test_t7_grandchild_token_rejected_by_parent_check(tmp_path: Path) -> None:
     try:
         with cli._locked(subject, exclusive=False, wait_seconds=30):
             writer_thread.start()
-            _wait_for(
+            _wait_for_thread(
                 lambda: _intent_held(control), "writer never announced", writer_thread
             )
             env = cli._spawn_env(source_environment())
@@ -871,7 +892,7 @@ def test_t7_writer_intent_cap_admits_queued_reader(
     reader_thread = threading.Thread(target=reader, daemon=True)
     try:
         writer_thread.start()
-        _wait_for(lambda: _intent_held(tmp_path), "writer never announced", writer_thread)
+        _wait_for_thread(lambda: _intent_held(tmp_path), "writer never announced", writer_thread)
         reader_thread.start()
         writer_thread.join(timeout=120)
         assert writer_outcome and "writer-intent limit was reached" in writer_outcome[0]
@@ -986,7 +1007,7 @@ def test_t7_overlap_reread_waits_for_the_writer(
     monkeypatch.setattr(cli, "_flock_until", recording_until)
     try:
         writer_thread.start()
-        _wait_for(lambda: _intent_held(control), "writer never announced", writer_thread)
+        _wait_for_thread(lambda: _intent_held(control), "writer never announced", writer_thread)
         reread_thread.start()
         assert reread_at_admission.wait(timeout=120), "re-read never reached admission"
         # State proof: the writer holds intent exclusively and the

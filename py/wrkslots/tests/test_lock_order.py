@@ -365,7 +365,7 @@ def test_old_and_new_writer_reader_pairings_complete(
             assert short_status.returncode == 3, short_err
             assert "queued behind a waiting writer" in short_err
             status_party = _spawn(project, ["status"])
-            assert status_party.poll() is None
+            assert _intent_held(control), "writer no longer queued behind the reader"
             assert writer.poll() is None
     finally:
         os.close(reader)
