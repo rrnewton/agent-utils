@@ -1161,9 +1161,82 @@ impl ChatClient for FakeDiscord {
                     .collect()
             }
             TimelineView::Threads => {
-                return Err(ChatError::Refused(
-                    "thread timelines are not supported by this backend".to_owned(),
-                ));
+                // `#2812`: list the threads this fake holds, as Discord's active-thread
+                // listing would: one summary per root carrying a thread record, newest
+                // activity first. Without it the thread list's refresh always failed
+                // against this fake, however the threads were formed.
+                let mut summaries: Vec<crate::threads::ThreadSummary> = all
+                    .iter()
+                    .filter(|held| held.thread.as_ref().is_some_and(|thread| thread.is_root))
+                    .map(|root| {
+                        let thread = root.thread.as_ref().expect("a root record");
+                        let replies: Vec<&Message> = all
+                            .iter()
+                            .filter(|held| {
+                                held.thread.as_ref().is_some_and(|held_thread| {
+                                    !held_thread.is_root && held_thread.id == thread.id
+                                })
+                            })
+                            .collect();
+                        let updated_at = replies
+                            .iter()
+                            .map(|held| held.timestamp.clone())
+                            .max()
+                            .unwrap_or_else(|| root.timestamp.clone());
+                        crate::threads::ThreadSummary {
+                            id: thread.id.clone(),
+                            root: Some(root.clone()),
+                            title: root.content.clone(),
+                            display_name: None,
+                            summary: None,
+                            class: None,
+                            hue: None,
+                            pinned: None,
+                            root_done: None,
+                            reply_count: Some(
+                                thread
+                                    .reply_count
+                                    .unwrap_or_else(|| u64::try_from(replies.len()).unwrap_or(0)),
+                            ),
+                            reply_count_exact: thread.reply_count_exact,
+                            updated_at,
+                            last_reply_at: replies.iter().map(|held| held.timestamp.clone()).max(),
+                            last_reply_author: None,
+                            last_reply_author_id: None,
+                            last_reply_excerpt: None,
+                            participants: Vec::new(),
+                            participants_more: 0,
+                            unread_count: None,
+                            unread_exact: false,
+                            replies_done: None,
+                            binding: None,
+                        }
+                    })
+                    .collect();
+                summaries.sort_by(|a, b| {
+                    b.updated_at
+                        .cmp(&a.updated_at)
+                        .then_with(|| b.id.cmp(&a.id))
+                });
+                let limit = usize::from(request.limit.max(1));
+                let start = match &request.before {
+                    Some(cursor) => summaries
+                        .iter()
+                        .position(|held| held.id == *cursor)
+                        .map_or(summaries.len(), |at| at + 1),
+                    None => 0,
+                };
+                let end = start.saturating_add(limit).min(summaries.len());
+                let page = summaries[start..end].to_vec();
+                return Ok(crate::threads::TimelinePage {
+                    has_threads: !summaries.is_empty(),
+                    has_more: end < summaries.len(),
+                    next_before: (end < summaries.len())
+                        .then(|| page.last().map(|held| held.id.clone()))
+                        .flatten(),
+                    threads: page,
+                    ..crate::threads::TimelinePage::default()
+                });
             }
         };
         sort_oldest_first(&mut messages);
@@ -1617,18 +1690,15 @@ mod tests {
         // would — the root gains its record, threading turns on, the count rises — so a
         // scene posting roots through the real route can open the thread list.
         let fake = FakeDiscord::new();
-        let root = fake
-            .post_message(&channel(), "!@fake-agent pin", None)
-            .await
-            .expect("root posts");
+        let root_id = fake.seed(&channel(), "a", "!@fake-agent pin");
         assert!(!fake.supports_threading());
         let reply = fake
-            .post_in_thread(&channel(), root.id.as_str(), "on it", None)
+            .post_in_thread(&channel(), root_id.as_str(), "on it", None)
             .await
             .expect("thread post forms the thread");
         assert!(fake.supports_threading());
         let reply_thread = reply.thread.expect("the reply carries its thread");
-        assert_eq!(reply_thread.id, root.id.as_str());
+        assert_eq!(reply_thread.id, root_id.as_str());
         assert!(!reply_thread.is_root);
         let page = fake
             .fetch_timeline(
@@ -1647,7 +1717,7 @@ mod tests {
         let held_root = page
             .messages
             .iter()
-            .find(|held| held.id == root.id)
+            .find(|held| held.id == root_id)
             .expect("the root is listed");
         let held_thread = held_root
             .thread
@@ -1661,6 +1731,25 @@ mod tests {
             .post_in_thread(&channel(), "no-such-thread", "x", None)
             .await
             .is_err());
+        // And the formed thread lists in the Threads view, as Discord's active
+        // listing would (the thread list's refresh reads it).
+        let listed = fake
+            .fetch_timeline(
+                &channel(),
+                &crate::threads::TimelineRequest {
+                    view: crate::threads::TimelineView::Threads,
+                    thread_id: None,
+                    before: None,
+                    after: None,
+                    limit: 50,
+                },
+            )
+            .await
+            .expect("threads timeline");
+        assert!(listed.has_threads);
+        assert_eq!(listed.threads.len(), 1);
+        assert_eq!(listed.threads[0].id, root_id.as_str());
+        assert_eq!(listed.threads[0].reply_count, Some(1));
     }
 
     #[tokio::test]

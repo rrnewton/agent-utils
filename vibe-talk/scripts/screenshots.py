@@ -5095,7 +5095,7 @@ def _binding_posts(driver: Driver) -> dict[str, str]:
             older: await thread('!@fake-agent first pin', 1),
             plain: await thread('an ordinary thread', 1),
             reserved: await thread('!@archive reserved name', 1),
-            long: await thread('!@a-very-long-agent-name-0123456789 long pin', 1),
+            long: await thread('!@a-very-long-agent-name-012345678 long pin', 1),
             newer: await thread('!@fake-agent second pin', 123),
           };
         }"""
@@ -5139,8 +5139,16 @@ def _act_thread_card_binding(driver: Driver) -> None:
     driver.page.evaluate(
         f"() => {{ window.__bindingThreads = {json.dumps(threads)}; }}"
     )
-    _open_discuss(driver)
     page.click(f"#side-cards > li[data-id='{threads['newer']}'] .side-card-open")
+    # Discuss opens over the opened thread (its helper reloads the page, which would
+    # put the thread away again): press its button and wait for the panel's scope.
+    if not bool(driver.js("window.__visible('discuss-panel')")):
+        driver.click("discuss-open")
+    page.wait_for_function("() => window.__visible('discuss-panel')", timeout=15_000)
+    page.wait_for_function(
+        "() => document.getElementById('discuss-scope').textContent.trim().length > 0",
+        timeout=15_000,
+    )
     page.wait_for_function(
         "() => document.getElementById('thread-card').hasAttribute('data-binding') "
         "&& !document.getElementById('thread-card-binding').hidden",
@@ -10594,7 +10602,7 @@ SCENES: tuple[Scene, ...] = (
                 "(() => { const t = window.__bindingThreads; "
                 "const marker = document.querySelector(`#side-cards > li[data-id='${t.long}'] .side-card-binding-text`); "
                 "return !!marker && marker.textContent.length <= 24 && marker.textContent.includes('…') "
-                "&& marker.textContent.endsWith('0123456789'); })()",
+                "&& marker.textContent.endsWith('012345678'); })()",
             ),
             (
                 "the header card carries the marker in its own column, its count within two lines, nothing sideways",
