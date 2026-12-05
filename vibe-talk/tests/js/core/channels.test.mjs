@@ -395,6 +395,21 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: a delta's newest pins strike th
   assert.equal(canon.threads.find((s) => s.id === "ta").binding.superseded_by, "tc");
   assert.equal(canon.messages.find((m) => m.id === "100").thread.binding.state, "superseded");
   assert.deepStrictEqual(seen, [], "a striking delta was marked unchanged");
+  // A delta carrying ONLY newest_pins (no messages) still strikes, and is not unchanged:
+  // the strike alone must keep markUnchanged from firing.
+  const bare = emptyCanon("c");
+  bare.messages = [{ ...rootA, thread: { ...rootA.thread, binding: pinned } }];
+  bare.threads = [{ id: "ta", updated_at: at(1), reply_count: 1, reply_count_exact: true, binding: pinned, root: bare.messages[0] }];
+  bare.views.set("main", { floor: null, more: false, notice: "", top: null, dense: null, at: 0, live: false, cursor: null, newest: "cur" });
+  const bareSeen = [];
+  const bareDeps = { ...deps, markUnchanged: () => bareSeen.push("unchanged") };
+  assert.equal(foldDeltaIn(bare, {
+    messages: [], threads: [], thread: null, next_after: "next",
+    delta: { deleted: [], removed_threads: [], complete: true },
+    newest_pins: [{ agent: "fake-agent", thread_id: "tc", root_message_id: "300", root_micros: Date.parse(at(3)) * 1000 }],
+  }, "cur", "main", "main", bareDeps), true);
+  assert.equal(bare.threads[0].binding.state, "superseded");
+  assert.deepStrictEqual(bareSeen, [], "a pins-only striking delta was marked unchanged");
 });
 
 test("`#624 voice-page-modularity`: a live arrival folded into a store, from the module alone", () => {
@@ -1029,7 +1044,7 @@ test("`#624 voice-page-modularity`: the saved rows' envelope is scoped to its to
 });
 
 test("`#2812 vibe-talk-thread-card-bound-agent`: a cached summary saved before the binding field is brought forward, not dropped", () => {
-  const { createMessageCache, MESSAGE_CACHE_KEY } = CHANNELS;
+  const { createMessageCache } = CHANNELS;
   const store = new Map();
   const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) };
   const cache = createMessageCache({ storage, token: () => "tok-a", channels: () => [], stillToDo: () => true });

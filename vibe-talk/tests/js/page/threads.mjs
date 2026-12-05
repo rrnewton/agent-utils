@@ -2171,7 +2171,7 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: bound cards say @agent left of 
   assert.match(label, /@fake-agent/, "the picker label lost the bound agent");
   assert.doesNotMatch(label, /Pinned to|live status|Bound to/, "the picker label carries the state sentence");
   // A delta bringing a newer pin strikes the held card in place: same row node, marker struck.
-  const heldRow = cardRow(page, newId);
+  const heldNewRow = cardRow(page, newId);
   const newerRoot = server.post(message({
     id: "900", content: "!@fake-agent third pin", timestamp: "2027-01-01T00:00:00Z",
     thread: { id: "spaces/A/threads/t9", root_message_id: "900", is_root: true, reply_count: 0, reply_count_exact: true,
@@ -2181,8 +2181,8 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: bound cards say @agent left of 
     root_micros: Date.parse("2027-01-01T00:00:00Z") * 1000 }];
   await pollOnce(page);
   await page.settle();
-  assert.equal(cardRow(page, newId), heldRow, "the delta flip rebuilt the card's row");
-  assert.equal(markerOf(heldRow).getAttribute("data-binding-state"), "superseded",
+  assert.equal(cardRow(page, newId), heldNewRow, "the delta flip rebuilt the card's row");
+  assert.equal(markerOf(heldNewRow).getAttribute("data-binding-state"), "superseded",
     "the delta's newest pin did not strike the held card");
   void newerRoot;
 

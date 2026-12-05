@@ -247,6 +247,9 @@ struct State {
     /// [`super::lifecycle::start`] from the configuration, and by a test that installs a cache
     /// itself. `false` is "fill and measure, answer nothing". `#384 cache-serve`.
     serve: AtomicBool,
+    /// How many bounded pin scans (`#2812`) have run: the observable that a page with no
+    /// pins makes no pin read.
+    bang_pin_scans: AtomicU64,
     /// When an adapter last pushed a change for each provider, by the cache's clock: whether
     /// that provider's feed may vouch for what it has not reported ([`Sink::fed_since_for`]).
     pushed: Mutex<HashMap<String, i64>>,
@@ -3029,6 +3032,7 @@ impl Sink {
         agents: std::collections::HashSet<String>,
     ) -> Option<Vec<super::BangPin>> {
         let (cache, chan) = self.facts_cache(channel)?;
+        self.state.bang_pin_scans.fetch_add(1, Ordering::Relaxed);
         tokio::task::spawn_blocking(move || {
             cache
                 .bang_pins(&chan, after_ms, &agents)
@@ -3038,6 +3042,11 @@ impl Sink {
         .await
         .ok()
         .flatten()
+    }
+
+    /// How many bounded pin scans have run (`#2812`): a page with no pins makes none.
+    pub fn bang_pin_scans(&self) -> u64 {
+        self.state.bang_pin_scans.load(Ordering::Relaxed)
     }
 
     /// How many threads this file holds for `channel`, and the latest activity among them

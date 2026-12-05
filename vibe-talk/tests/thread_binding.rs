@@ -39,6 +39,11 @@ registered_channels_writable = true
 id = "{TEAM}"
 label = "team"
 writable = true
+
+[[channels]]
+id = "C0000OTHER"
+label = "other"
+writable = true
 "#
     )
 }
@@ -46,6 +51,7 @@ writable = true
 struct Deployment {
     state: AppState,
     fake: Fake,
+    clock: Arc<ManualClock>,
     _dir: TempDir,
 }
 
@@ -57,10 +63,11 @@ async fn deployment(fixture: FakeState, tag: &str) -> Deployment {
     state.replace_providers(Arc::new(router));
     let dir = TempDir::new(tag);
     let clock = ManualClock::at(BASE_SECS * 1000 + 3_600_000);
-    let state = vibe_talk::testing::with_message_cache(state, dir.path(), clock).await;
+    let state = vibe_talk::testing::with_message_cache(state, dir.path(), clock.clone()).await;
     Deployment {
         state,
         fake,
+        clock,
         _dir: dir,
     }
 }
@@ -408,8 +415,10 @@ async fn a_deleted_newer_root_unstrikes_the_older() {
         json!("superseded")
     );
 
-    // The newer root is deleted upstream; the next Main read proves its absence and the
-    // cache tombstones it, so the bounded scan no longer finds its pin.
+    // The newer root is deleted upstream. Absence deletes a held row only once it is
+    // seen strictly before the listing and below the settled band, so the clock first
+    // advances past the 600 s settle; then the Main reads prove the absence and the
+    // cache tombstones the row, and the bounded scan no longer finds its pin.
     d.fake.with(|state| {
         state
             .history
@@ -418,6 +427,9 @@ async fn a_deleted_newer_root_unstrikes_the_older() {
             .retain(|message| message["ts"] != json!(ts(300, 0)));
         state.replies.remove(&(TEAM.to_owned(), ts(300, 0)));
     });
+    d.clock.advance(601_000);
+    timeline(&d.state, "view=main&limit=50").await;
+    settled(&d.state).await;
     timeline(&d.state, "view=main&limit=50").await;
     settled(&d.state).await;
 
@@ -463,6 +475,16 @@ async fn binding_costs_no_provider_reads() {
             "{method} calls differ with pins present"
         );
     }
+    // And the cache scan itself: a page with no pins makes no pin read at all.
+    assert_eq!(
+        plain.state.message_cache.bang_pin_scans(),
+        0,
+        "a pinless page scanned"
+    );
+    assert!(
+        bound.state.message_cache.bang_pin_scans() >= 1,
+        "a pinned page never scanned"
+    );
 }
 
 #[tokio::test]
@@ -495,6 +517,35 @@ async fn root_records_carry_explicit_null_and_replies_omit_the_key() {
             .contains_key("binding"),
         "a reply's record carries a binding key: {reply}"
     );
+
+    // A root served off the facts path (the messages window, which never runs the
+    // facts pass) omits the key: absent is "not computed", and the page keeps a held
+    // binding across such a copy instead of clearing it.
+    let (status, window) = call(
+        &d.state,
+        "GET",
+        &format!("/api/v1/channels/{TEAM}/messages?limit=50"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{window}");
+    let window_root = window["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("ordinary thread"))
+        })
+        .expect("the plain root in the window");
+    assert!(
+        !window_root["thread"]
+            .as_object()
+            .expect("record")
+            .contains_key("binding"),
+        "an off-facts root copy carries a binding key: {window_root}"
+    );
 }
 
 #[tokio::test]
@@ -526,7 +577,9 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
     settled(&d.state).await;
     let cache = d.state.message_cache.cache().expect("a cache");
     let chan = ChanKey::new("slack", TEAM);
-    let root = |id: &str, at_ms: i64, text: &str, thread_id: &str| Message {
+    // Ids minted from their instants: rows::created_ms reads the id's snowflake time
+    // first, so a bare "1000" would date every row to 2015 and the scan would miss them.
+    let root = |at_ms: i64, text: &str, thread_id: &str| Message {
         edited_timestamp: None,
         mentions: Vec::new(),
         upstream_url: None,
@@ -536,7 +589,7 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
         thread: Some(MessageThread {
             class: None,
             id: thread_id.to_owned(),
-            root_message_id: Some(MessageId(id.to_owned())),
+            root_message_id: Some(MessageId::at_time_ms(at_ms)),
             is_root: true,
             broadcast: false,
             reply_count: Some(1),
@@ -557,7 +610,7 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
             replies_done: None,
             binding: None,
         }),
-        id: MessageId(id.to_owned()),
+        id: MessageId::at_time_ms(at_ms),
         channel_id: ChannelId(TEAM.to_owned()),
         author: "Owner".to_owned(),
         author_id: UserId(OWNER.to_owned()),
@@ -582,12 +635,9 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
     // reaches the superseder.
     let t0 = BASE_SECS * 1000;
     let mut rows = vec![
+        Incoming::new(root(t0, "!@fake-agent older", "t-old"), CacheScope::Main),
         Incoming::new(
-            root("1000", t0, "!@fake-agent older", "t-old"),
-            CacheScope::Main,
-        ),
-        Incoming::new(
-            root("2000", t0 + 60_000, "!@fake-agent newer", "t-new"),
+            root(t0 + 60_000, "!@fake-agent newer", "t-new"),
             CacheScope::Main,
         ),
     ];
@@ -629,12 +679,9 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
     // same two pins and only ten filler roots after them.
     let chan2 = ChanKey::new("slack", "C0000OTHER");
     let mut rows2 = vec![
+        Incoming::new(root(t0, "!@fake-agent older", "t-old"), CacheScope::Main),
         Incoming::new(
-            root("1000", t0, "!@fake-agent older", "t-old"),
-            CacheScope::Main,
-        ),
-        Incoming::new(
-            root("2000", t0 + 60_000, "!@fake-agent newer", "t-new"),
+            root(t0 + 60_000, "!@fake-agent newer", "t-new"),
             CacheScope::Main,
         ),
     ];
