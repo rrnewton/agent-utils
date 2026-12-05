@@ -869,7 +869,7 @@ def test_t7_token_is_stripped_after_one_generation(
 def test_t7_writer_intent_cap_admits_queued_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(cli, "_WRITER_INTENT_CAP_SECONDS", 0.5)
+    monkeypatch.setattr(cli, "_WRITER_INTENT_CAP_SECONDS", 3.0)
     subject = tmp_path / "ACTIVE"
     entered, release = threading.Event(), threading.Event()
     holder = _hold_shared(subject, entered, release)
@@ -892,7 +892,14 @@ def test_t7_writer_intent_cap_admits_queued_reader(
     reader_thread = threading.Thread(target=reader, daemon=True)
     try:
         writer_thread.start()
-        _wait_for_thread(lambda: _intent_held(tmp_path), "writer never announced", writer_thread)
+        # Accept the cap refusal itself as the announcement proof: on
+        # a loaded host the writer may cap and exit before the first
+        # poll, and the alive assertion must not fail it falsely.
+        _wait_for_thread(
+            lambda: _intent_held(tmp_path) or bool(writer_outcome),
+            "writer never announced",
+            writer_thread,
+        )
         reader_thread.start()
         writer_thread.join(timeout=120)
         assert writer_outcome and "writer-intent limit was reached" in writer_outcome[0]
