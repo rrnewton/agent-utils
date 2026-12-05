@@ -443,7 +443,7 @@ test("`#624 voice-page-modularity`: a live arrival folded into a store, from the
 });
 
 test("`#2812 vibe-talk-thread-card-bound-agent`: newest pins strike held cards, and a live copy without the key keeps a held binding", () => {
-  const { emptyCanon, foldLiveIn, createCopyOrder, applyNewestPins } = CHANNELS;
+  const { emptyCanon, foldLiveIn, foldDeltaIn, createCopyOrder, createRemovals, applyNewestPins } = CHANNELS;
   const at = (s) => `2026-10-01T00:00:${String(s).padStart(2, "0")}Z`;
   const ms = (s) => Date.parse(at(s));
   const canon = emptyCanon("c");
@@ -479,11 +479,22 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: newest pins strike held cards, 
   // Another agent's pin strikes nothing either.
   assert.equal(applyNewestPins(canon, [{ agent: "other-agent", thread_id: "te", root_message_id: "400", root_micros: ms(4) * 1000 }]), false);
   assert.equal(canon.threads.at(-1).binding.state, "pinned");
-  // The strike is this canon's alone: another channel's store is untouched by it.
+  // The strike is this canon's alone: another channel's store, folded with its own
+  // pins-free answer, keeps its pinned card (the fold path, not construction alone).
   const other = emptyCanon("other");
   other.threads = [{ id: "ta", updated_at: at(1), binding: pinned, root: rootA }];
-  applyNewestPins(canon, pins);
-  assert.equal(other.threads[0].binding.state, "pinned");
+  other.messages = [{ ...rootA, thread: { ...rootA.thread, binding: pinned } }];
+  other.views.set("main", { floor: null, more: false, notice: "", top: null, dense: null, at: 0, live: false, cursor: null, newest: "cur" });
+  const otherDeps = {
+    ledger: createCopyOrder(), removals: createRemovals(),
+    numberOf: () => 7, readsSent: () => 6, forgetArchived: () => {},
+    foldReadState: () => false, noteReplyGaps: () => {}, markUnchanged: () => {}, staleAsOf: () => null,
+  };
+  assert.equal(foldDeltaIn(other, {
+    messages: [], threads: [], thread: null, next_after: "next",
+    delta: { deleted: [], removed_threads: [], complete: true },
+  }, "cur", "main", "main", otherDeps), true);
+  assert.equal(other.threads[0].binding.state, "pinned", "another channel's answer struck this channel's card");
   // A live copy of a root without the binding key keeps the held (struck) binding; a
   // facts copy with explicit null clears it.
   const struck = canon.messages.find((m) => m.id === "100");
