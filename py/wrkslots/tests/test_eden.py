@@ -1353,6 +1353,9 @@ class _StubEdenRemoval:
         if argv[0] == "sl":
             if "status" in argv:
                 return (0, "", "")
+            if "id" in argv:
+                # Real Sapling prints the 12-char short hash (#2827).
+                return (0, REV[:12], "")
             return (0, REV, "")
         rest = list(argv[3:] if len(argv) > 2 and argv[1] == "--config-dir" else argv[1:])
         if rest[:1] == ["info"]:
@@ -1421,6 +1424,171 @@ def test_remove_of_an_eden_validate_slot_uses_no_git(
     config_dir = str(slot_path / ".eden-state")
     assert ("eden", "--config-dir", config_dir, "remove", "-y", str(mount)) in daemon.calls
     assert ("eden", "--config-dir", config_dir, "stop") in daemon.calls
+
+
+class _StubEdenSalvage(_StubEdenRemoval):
+    """_StubEdenRemoval with a moved revision and optional dirt."""
+
+    def __init__(self, mount: Path, *, status: str = "") -> None:
+        super().__init__(mount)
+        self.status_text = status
+
+    def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        if argv[0] == "sl":
+            self.calls.append(tuple(argv))
+            if "status" in argv:
+                return (0, self.status_text, "")
+            if "id" in argv:
+                return (0, ("b" * 40)[:12], "")
+            if "log" in argv:
+                return (0, "b" * 40, "")
+            return (0, REV, "")
+        return super().__call__(argv)
+
+
+def _eden_agent_row(
+    config: wrkslots_cli.Config, tmp_path: Path
+) -> tuple[wrkslots_cli.ActiveRecord, Path]:
+    slot_path = wrkslots_cli._slot_directory(config, "eden-a", "agent")
+    mount = slot_path / "checkout"
+    (slot_path / ".eden-state").mkdir(parents=True)
+    mount.mkdir()
+    record = wrkslots_cli.ActiveRecord(
+        slot="eden-a",
+        agent="agent-eden-a",
+        task="task-1",
+        purpose="testing",
+        slot_type="agent",
+        machine="node-a",
+        generation=1,
+        created_at="2026-11-15T00:00:00Z",
+        heartbeat_at="2026-11-15T00:00:00Z",
+        heartbeat_ttl_seconds=60,
+        owner=dataclasses.replace(
+            wrkslots_cli._read_process_identity(os.getpid()),
+            pid=2_147_483_647,
+        ),
+        coordinator_lease=wrkslots_cli._read_process_identity(os.getpid()),
+        coordinator_recovery_note=None,
+        handoff=None,
+        checkouts=(
+            wrkslots_cli.Checkout(
+                name="main",
+                path=mount.relative_to(config.root).as_posix(),
+                repository="/backing/repo",
+                branch=eden.EDEN_BRANCH,
+                start_point=REV,
+                remote=eden.EDEN_REMOTE,
+                remote_url_sha256=DIGEST,
+                landed_ref=eden.EDEN_LANDED_REF,
+                head=REV,
+                containing_remote_refs=(),
+                vcs="eden",
+            ),
+        ),
+    )
+    _write_row(config, record)
+    wrkslots_cli._write_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(config, record.checkouts[0]),
+        eden.DraftLedger(
+            slot="eden-a",
+            checkout="main",
+            generation=1,
+            nodes=(),
+            captured_at="2026-11-15T00:00:00Z",
+            last_error=None,
+        ),
+    )
+    return record, mount
+
+
+def test_eden_remove_clean_same_revision_skips_salvage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2827: sl id's short hash must not trigger salvage.
+
+    The stub returns the real 12-char id; the full-node compare
+    sees the recorded revision, so remove proceeds with no bundle.
+    """
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    daemon = _StubEdenRemoval(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+
+    assert (
+        wrkslots_cli.main(
+            [
+                "--project-root", str(root),
+                "remove", "eden-a",
+                "--coordinator-pid", str(os.getpid()),
+                "--expected-generation", "1",
+                "--coordinator-authorized",
+            ]
+        )
+        == 0
+    )
+    assert wrkslots_cli._load_active(config).slots == ()
+    assert not any("bundle" in argv for argv in daemon.calls)
+    assert not any("export" in argv for argv in daemon.calls)
+
+
+def test_eden_remove_salvage_needed_refuses_before_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2827: salvage needed refuses by name, slot unchanged."""
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    daemon = _StubEdenSalvage(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+
+    args = _cli_args(
+        root,
+        "remove",
+        "eden-a",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        "--coordinator-authorized",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="Eden salvage needed for"):
+        args.handler(args)
+
+    assert [item.slot for item in wrkslots_cli._load_active(config).slots] == [
+        "eden-a"
+    ]
+    assert wrkslots_cli._outstanding_journals(config) == []
+    assert mount.is_dir()
+    assert not any("bundle" in argv for argv in daemon.calls)
+
+
+def test_eden_remove_dirty_refuses_naming_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    daemon = _StubEdenSalvage(mount, status="? notes.txt\n")
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+
+    args = _cli_args(
+        root,
+        "remove",
+        "eden-a",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        "--coordinator-authorized",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="notes.txt"):
+        args.handler(args)
+    assert [item.slot for item in wrkslots_cli._load_active(config).slots] == [
+        "eden-a"
+    ]
+    assert wrkslots_cli._outstanding_journals(config) == []
 
 
 def test_not_mounted_mounts_parsing() -> None:
@@ -4390,3 +4558,44 @@ def test_b2_unit_proof_finish_and_recovery_refuse_an_eden_row_before_the_eden_br
     assert victim.read_text(encoding="utf-8") == "keep"
     assert journals[0].exists()
     assert wrkslots_cli._load_hold(config, "edenstuck") is not None
+
+
+def test_eden_remove_not_mounted_refused_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fresh not-mounted checkout refuses as on the base (#2827)."""
+
+    class _NotMounted(_StubEdenRemoval):
+        def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+            rest = list(
+                argv[3:] if len(argv) > 2 and argv[1] == "--config-dir" else argv[1:]
+            )
+            if rest[:1] == ["list"]:
+                self.calls.append(tuple(argv))
+                return (0, f"{self.mount} (not mounted)\n", "")
+            if rest[:1] == ["info"]:
+                self.calls.append(tuple(argv))
+                return (1, "", "daemon down")
+            return super().__call__(argv)
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    _record, mount = _eden_agent_row(config, tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", _NotMounted(mount))
+
+    args = _cli_args(
+        root,
+        "remove",
+        "eden-a",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        "--coordinator-authorized",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="daemon does not answer"):
+        args.handler(args)
+    assert [item.slot for item in wrkslots_cli._load_active(config).slots] == [
+        "eden-a"
+    ]
+    assert wrkslots_cli._outstanding_journals(config) == []

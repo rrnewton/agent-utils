@@ -36307,7 +36307,7 @@ def _assert_eden_checkout_safe(
     """Eden analogue of the git safety proof: daemon, revision, clean tree."""
 
     if runner is None:
-        runner = _eden_runner
+        runner = _eden_remove_sl
 
     path = _stored_path(config, checkout.path, "checkout path")
     slot_path = _eden_slot_path(config, path, checkout)
@@ -51513,6 +51513,121 @@ def _eden_manager_runner(
 #: Socket-connect seam for the daemon probe (#2758): a plain Unix
 #: socket connect, never a signal to the daemon pid.
 _eden_socket_connect = eden.socket_connect
+#: Sapling configuration that keeps a removal-path call off commit
+#: cloud and prefetch (#2827). Every key exists in Sapling 4.4.2
+#: (help text, ``sl config`` readback, and the extension-disable
+#: probe): a misspelled key would be silently ignored. On-demand
+#: lazy fetches remain possible and are bounded by the call
+#: timeout instead.
+_EDEN_OFFLINE_CONFIGS = (
+    "extensions.commitcloud=!",
+    "commitcloud.enablestatus=false",
+    "commitcloud.subscription_enabled=false",
+    "remotefilelog.backgroundprefetch=false",
+    "remotefilelog.pullprefetch=false",
+    "remotefilelog.dolfsprefetch=false",
+    "remotefilelog.retryprefetch=false",
+)
+
+
+def _eden_offline_argv(argv: Sequence[str]) -> list[str]:
+    """``argv`` with removal-path Sapling network config applied."""
+
+    command = list(argv)
+    if command and command[0] == "sl":
+        configs: list[str] = []
+        for config in _EDEN_OFFLINE_CONFIGS:
+            configs += ["--config", config]
+        configs += ["--config", f"edenapi.timeout={int(_EDEN_RUNNER_TIMEOUT_SECONDS)}"]
+        command = [command[0], *configs, *command[1:]]
+    return command
+
+
+def _refuse_eden_salvage_before_locks(
+    config: Config, record: ActiveRecord | None
+) -> None:
+    """Refuse an Eden removal that needs salvage, before any lock (#2827).
+
+    Salvage preserves work the removal would destroy; running it
+    under the global locks froze every heartbeat on the host
+    behind one Sapling network wait. Until the lock-free salvage
+    path lands, a removal whose Eden checkout needs salvage
+    refuses here, by name, with the slot unchanged. A checkout
+    with an outstanding finish journal is a resume, not a fresh
+    removal: the locked sequence handles it as before. A
+    not-mounted checkout likewise falls through to the locked
+    sequence, which refuses or resumes exactly as before.
+    """
+
+    if record is None or record.slot_type != "agent":
+        return
+    if not _record_is_eden(record):
+        return
+    for journal_path in _outstanding_journals(config):
+        try:
+            _path, raw = _load_journal(config, selected_path=journal_path)
+        except (Refusal, StateError, OSError):
+            continue
+        if raw.get("kind") == "finish" and raw.get("slot") == record.slot:
+            return
+    for checkout in record.checkouts:
+        if checkout.vcs != "eden":
+            continue
+        mount = _stored_path(config, checkout.path, "checkout path")
+        slot_path = _slot_directory(config, record.slot, record.slot_type)
+        config_dir = str(slot_path / ".eden-state")
+        rc_l, list_out, _e = _eden_remove_sl(
+            ["eden", "--config-dir", config_dir, "list"]
+        )
+        if rc_l == 0 and str(mount) in eden.not_mounted_mounts(list_out):
+            continue
+        rc, status, stderr = _eden_remove_sl(
+            ["sl", "-R", str(mount), "status"]
+        )
+        if rc != 0:
+            raise Refusal(
+                f"checkout {checkout.name} Sapling status failed: "
+                f"{stderr.strip()}; slot unchanged"
+            )
+        rc2, ident, _e = _eden_remove_sl(
+            ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
+        )
+        current = ident.strip() if rc2 == 0 else ""
+        if eden.salvage_needed(status, current, checkout.head):
+            dirty = [
+                line[2:]
+                for line in status.splitlines()
+                if len(line) > 2 and line[1] == " "
+            ]
+            paths = dirty or [checkout.path]
+            raise Refusal(
+                f"Eden salvage needed for {', '.join(paths)}; slot "
+                "unchanged; salvage by hand or with the #2824 path"
+            )
+
+
+def _eden_remove_sl(argv: Sequence[str]) -> tuple[int, str, str]:
+    """Run one Sapling call on the Eden removal path (#2827).
+
+    Commit cloud and prefetch are off, the service timeout aligns
+    to the call bound, and the call itself is bounded at the
+    accounting cap: a timeout refuses by name instead of holding
+    the registry locks through a network wait.
+    """
+
+    command = _eden_offline_argv(argv)
+    try:
+        if eden._runner_accepts_timeout(_eden_runner):
+            return _eden_runner(command, timeout=_EDEN_RUNNER_TIMEOUT_SECONDS)
+        return _eden_runner(command)
+    except subprocess.TimeoutExpired:
+        raise Refusal(
+            f"Eden Sapling call timed out after "
+            f"{_EDEN_RUNNER_TIMEOUT_SECONDS:g} seconds: "
+            f"{' '.join(list(argv)[:6])}; the slot is unchanged"
+        ) from None
+    except OSError as exc:
+        raise Refusal(f"Eden Sapling call failed: {exc}") from exc
 
 
 def _accounting_runner(runner: eden.Runner) -> eden.Runner:
@@ -51526,6 +51641,7 @@ def _accounting_runner(runner: eden.Runner) -> eden.Runner:
     accepts_timeout = eden._runner_accepts_timeout(runner)
 
     def run(argv: Sequence[str]) -> tuple[int, str, str]:
+        argv = _eden_offline_argv(argv)
         if not accepts_timeout:
             return runner(argv)
         try:
@@ -75210,18 +75326,24 @@ def _finish_remove_paths_in_policy(
                     and str(mount) in eden.not_mounted_mounts(list_out)
                 )
             if record.slot_type == "agent" and not not_mounted:
-                rc, status, stderr = _eden_runner(["sl", "-R", str(mount), "status"])
+                rc, status, stderr = _eden_remove_sl(["sl", "-R", str(mount), "status"])
                 if rc != 0:
                     raise Refusal(f"Eden salvage status failed: {stderr.strip()}")
-                rc2, ident, _e = _eden_runner(["sl", "-R", str(mount), "id"])
-                current = ident.strip().split()[0] if ident.strip() else ""
+                # The full node, never `sl id`'s 12-char short hash
+                # (#2827): comparing the short form with the recorded
+                # full head never matched, so salvage ran on every
+                # mounted agent Eden remove.
+                rc2, ident, _e = _eden_remove_sl(
+                    ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
+                )
+                current = ident.strip() if rc2 == 0 else ""
                 if eden.salvage_needed(status, current, checkout.head):
                     dest = config.control / "wrkslots-salvage" / f"{record.slot}-{checkout.name}"
                     dest.mkdir(parents=True, exist_ok=True)
                     for argv, output_file in eden.salvage_commands(
                         str(mount), dest
                     ):
-                        rc3, out3, err3 = _eden_runner(list(argv))
+                        rc3, out3, err3 = _eden_remove_sl(list(argv))
                         if rc3 != 0:
                             raise Refusal(f"Eden salvage failed: {err3.strip()}")
                         if output_file is not None:
@@ -79132,6 +79254,10 @@ def _cmd_remove_in_scope(
             archive_drifted=bool(getattr(args, "archive_drifted_checkouts", False)),
             archive_private_history=bool(getattr(args, "archive_private_history", False)),
         )
+    # An Eden removal that needs salvage refuses here, before any
+    # global lock (#2827): salvage under the locks froze every
+    # heartbeat on the host behind one Sapling network wait.
+    _refuse_eden_salvage_before_locks(config, _preflight_record)
     # A plain remove of one agent slot is a guarded item too (#1367
     # piece 2b): it validates lock-free and commits one record, like a
     # batch item, instead of holding the configuration flock across its
