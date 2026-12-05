@@ -4819,6 +4819,7 @@ test("`#624 voice-page-modularity`: the card at the top of a thread — drawn on
     assert.equal(owner.THREAD_CARD_FOLD_KEY, "vibe-talk.voice.thread-card-folded", "the fold's stored key changed");
     owner.paintThreadCard(card, choice, tally);
     assert.equal(card.getAttribute("data-thread"), "t1");
+    assert.deepStrictEqual(log, ["links"]);
     // `#2812`: unbound, the header keeps today's template: no data-binding, marker hidden.
     assert.equal(card.hasAttribute("data-binding"), false);
     assert.equal(bindingNode.hidden, true);
@@ -4833,13 +4834,13 @@ test("`#624 voice-page-modularity`: the card at the top of a thread — drawn on
     assert.equal(card.hasAttribute("data-binding"), false);
     assert.equal(bindingNode.hidden, true);
     assert.equal(card.style.values.get("--thread-hue"), "25");
-    assert.deepStrictEqual(log, ["links"]);
+    log.length = 0;
     // The same signature draws nothing again.
     owner.paintThreadCard(card, choice, tally);
-    assert.deepStrictEqual(log, ["links"], "an unchanged card was drawn again");
+    assert.deepStrictEqual(log, [], "an unchanged card was drawn again");
     // A press on the card folds it under the kept choice, and the bar says so.
     owner.threadCardPressed(card, { target: textButton });
-    assert.deepStrictEqual(log.slice(1), [["keep", true], "links"]);
+    assert.deepStrictEqual(log, [["keep", true], "links"]);
     assert.equal(card.hasAttribute("data-folded"), true, "the folded card was not drawn as a bar");
     assert.equal(textButton.getAttribute("aria-expanded"), "false");
     owner.setThreadCardFolded(false);

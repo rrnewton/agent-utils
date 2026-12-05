@@ -72,9 +72,13 @@ type Loose = Record<string, unknown>;
 
 const validSavedThread = (thread: unknown): thread is SavedThread => {
   const held = thread as Loose | null;
-  return held !== null && typeof held === "object" &&
-    typeof held.id === "string" && held.id !== "" && ["main", "flat", "list"].includes(held.origin as string) &&
-    (held.summary === null || is("ThreadSummary", held.summary));
+  if (held === null || typeof held !== "object" ||
+    typeof held.id !== "string" || held.id === "" || !["main", "flat", "list"].includes(held.origin as string)) return false;
+  // `#2812`: a summary saved before the binding field existed is brought forward with
+  // `binding: null` (unbound until the next read says), not dropped with its choice.
+  const summary = held.summary as Loose | null;
+  if (summary !== null && typeof summary === "object" && !("binding" in summary)) summary.binding = null;
+  return held.summary === null || is("ThreadSummary", held.summary);
 };
 
 const validChosenView = (entry: unknown): entry is ChosenView => {

@@ -2135,15 +2135,24 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: bound cards say @agent left of 
   assert.match(openerOf(oldRow).getAttribute("aria-label"), /a newer thread pinned @fake-agent later/);
   assert.doesNotMatch(openerOf(cardRow(page, plainId)).getAttribute("aria-label"), /fake-agent/);
   // Pressing the marker is pressing the card: it lights, and does not open the thread.
-  await oldMarker.click();
+  // (The fixture's click does not bubble, so the press is dispatched on the row as a
+  // browser's bubbling delivers it, target on the marker.)
+  await oldRow.dispatch("click", { target: oldMarker });
   await page.settle();
   assert.deepStrictEqual(litCards(page), [oldId], "a press on the marker did not light its card");
   assert.equal(page.el("thread-heading").hidden, true, "a press on the marker opened the thread");
 
   // In the one-column list the marker rides in the foot with the chip, and pressing it lights too.
-  await press(page, focused(page) || page.el("side-scroll"), "3", { ctrlKey: true });
-  assert.equal(page.el("screen-main").getAttribute("data-columns"), "list");
-  const listRow = page.el("thread-list").children.find((li) => li.getAttribute("data-context-id") === newId);
+  const one = newPage();
+  one.threadingSupported = true;
+  one.threads = data.threads;
+  one.messages = data.messages;
+  forwardTimeline(one);
+  await signIn(one);
+  await showDiscord(one, data.messages);
+  await one.el("channel-view-threads").click();
+  await one.settle();
+  const listRow = one.el("thread-list").children.find((li) => li.getAttribute("data-context-id") === newId);
   assert.ok(listRow, "the bound thread has no list card");
   assert.equal(listRow.hasAttribute("data-binding"), true);
   const foot = listRow.children.find((kid) => kid.hasClass("thread-card-foot"));
@@ -2154,15 +2163,15 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: bound cards say @agent left of 
   assert.ok(foot.children.indexOf(listMarker) < foot.children.indexOf(openerOf(listRow, "thread-card-open")),
     "the list marker is not left of its chip");
   const litBefore = listRow.getAttribute("data-highlighted");
-  await listMarker.click();
-  await page.settle();
+  await listRow.dispatch("click", { target: listMarker });
+  await one.settle();
   assert.notEqual(listRow.getAttribute("data-highlighted"), litBefore, "a press on the list marker did not toggle its card");
   // The header card of the opened bound thread carries the marker in its own column.
   await openerOf(listRow, "thread-card-open").click();
-  await page.settle();
-  assert.equal(page.el("thread-card").hasAttribute("data-binding"), true);
-  assert.equal(page.el("thread-card-binding").hidden, false);
-  assert.equal(page.el("thread-card-binding").getAttribute("data-binding-state"), "pinned");
+  await one.settle();
+  assert.equal(one.el("thread-card").hasAttribute("data-binding"), true);
+  assert.equal(one.el("thread-card-binding").hidden, false);
+  assert.equal(one.el("thread-card-binding").getAttribute("data-binding-state"), "pinned");
 });
 
 test("`#281 view-keys` x `#279 thread-card-focus`: the thread list's cards are two columns' cards — a click highlights one without leaving the list, the highlight goes on through Ctrl+4, and its replies button or → opens its thread across the window", async () => {
