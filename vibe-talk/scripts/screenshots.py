@@ -10581,7 +10581,16 @@ SCENES: tuple[Scene, ...] = (
                 "&& marker(t.plain) === null && marker(t.reserved) === null; })()",
             ),
             (
-                "pinned is muted, its words end within the gap of the chip, and it overlaps neither age nor title",
+                "pinned is muted and its words are really drawn",
+                "(() => { const t = window.__bindingThreads; "
+                "const card = document.querySelector(`#side-cards > li[data-id='${t.newer}']`); "
+                "const marker = card.querySelector('.side-card-binding'); "
+                "const facts = card.querySelector('.side-card-facts'); "
+                "return getComputedStyle(marker).color === getComputedStyle(facts).color "
+                "&& marker.querySelector('.side-card-binding-text').textContent === '@fake-agent'; })()",
+            ),
+            (
+                "pinned words end within the gap of the chip",
                 "(() => { const t = window.__bindingThreads; "
                 "const card = document.querySelector(`#side-cards > li[data-id='${t.newer}']`); "
                 "const marker = card.querySelector('.side-card-binding'); "
@@ -10589,13 +10598,18 @@ SCENES: tuple[Scene, ...] = (
                 "const range = document.createRange(); range.selectNodeContents(textNode); "
                 "const text = range.getBoundingClientRect(); "
                 "const chip = card.querySelector('.side-card-open').getBoundingClientRect(); "
+                "return text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= 11; })()",
+            ),
+            (
+                "the pinned marker overlaps neither age nor title and adds no line",
+                "(() => { const t = window.__bindingThreads; "
+                "const card = document.querySelector(`#side-cards > li[data-id='${t.newer}']`); "
+                "const marker = card.querySelector('.side-card-binding'); "
                 "const box = marker.getBoundingClientRect(); "
                 "const age = card.querySelector('.side-card-age').getBoundingClientRect(); "
                 "const facts = card.querySelector('.side-card-facts'); "
-                "const sameColour = getComputedStyle(marker).color === getComputedStyle(facts).color; "
                 "const overlap = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5; "
-                "return sameColour && text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= 11 "
-                "&& !overlap(box, age) && Math.abs(box.top - age.top) <= 1 && box.height <= facts.getBoundingClientRect().height + 1; })()",
+                "return !overlap(box, age) && Math.abs(box.top - age.top) <= 1 && box.height <= facts.getBoundingClientRect().height + 1; })()",
             ),
             (
                 "the long name middle-truncates inside its budget",
