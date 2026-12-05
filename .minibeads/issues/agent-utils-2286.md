@@ -39,3 +39,5 @@ Remove the real-time dependency. In order of preference:
 # Notes
 
 Filed by cl-labels for coordb (2026-11-26) after the #2279 rebased evidence. Related: the known wall-clock identity wait (#2245) in `message_cache_access::no_fill_begins_before_the_providers_account_is_checked` is the same class of problem.
+
+[rhino-preview] Step 0 disable landed 2026-12-05 in cae9a40ca (gate pass on b5bca9b73, 256 steps): `a_thread_listed_whole_since_its_count_is_complete_whatever_the_count_says` now carries `#[ignore = "#2286: wall-clock verdict (settled 20 s guard, real retry-after waits); re-enable when event-waited"]`. The test is disabled, not fixed: the acceptance criteria above still stand. This issue also tracks the Slice 1 conversions and further `#2286`-tagged disables in `message_cache_serve.rs`, and the Slice 2 re-enables (paused-time retry-after waits, mutation proof, CPU-quota hot-host runs). Lane mu-atonce.

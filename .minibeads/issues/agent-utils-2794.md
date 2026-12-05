@@ -32,3 +32,5 @@ A refresh behind the answer that never starts would also be a real defect: the p
 # Notes
 
 Seen 2026-12-04 in the re-gate of #2759's change. P1 with this scope on the liaison's ruling (2026-12-04). Related: #2286, #2598, #2616, #2795, #2528. Filed by cl-flaketriage at coordb's request. Unstaffed.
+
+[rhino-preview] Step 0 disable landed 2026-12-05 in cae9a40ca (gate pass on b5bca9b73, 256 steps): `a_live_fed_side_read_past_the_interval_is_answered_at_once_and_refreshes_behind` now carries `#[ignore = "#2794: wall-clock verdict (elapsed < 1 s, 20 s poll); re-enable when event-waited"]`. The test is disabled, not fixed: the acceptance criteria above still stand. Slice 1 converts or disables every other wall-clock verdict in `message_cache_serve.rs`; Slice 2 converts this test to wait on the refresh event and re-enables it with a mutation proof and a CPU-quota hot-host run. Lane mu-atonce.

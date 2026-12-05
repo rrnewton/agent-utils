@@ -46,3 +46,5 @@ Look at `#2598` alongside: both cases encode which side of `OLDER_WAIT` a step l
 Number allocated by coordb on 2026-11-30. Filed by cl-loading, issue file only. The fix goes to cl-flaketriage's queue unless cl-loading takes it after `#2426` R5b.
 
 Related: `#2598` (the older-step family in the same file), `#2264` (all-view older load), `#2599` (the same rule-346 pattern, fixed with an injectable budget).
+
+[rhino-preview] Step 0 disable landed 2026-12-05 in cae9a40ca (gate pass on b5bca9b73, 256 steps): `after_a_drop_all_is_walked_back_to_its_start_from_the_copy_with_one_walk_at_a_time` now carries `#[ignore = "#2616: wall-clock verdict (1.5 s OLDER_WAIT step); re-enable when event-waited"]`. The test is disabled, not fixed: the acceptance criteria above still stand. Slice 2 converts it per the Design above (a pending step waits for the `older` event; the copy and one-walk invariants decide) and re-enables it with a mutation proof and a CPU-quota hot-host run. Lane mu-atonce.
