@@ -522,7 +522,7 @@ pub(crate) fn heartbeat(
                     })
             })
             .unwrap_or(600.0);
-        let _locks = crate::hold_write::acquire_mutation_locks_with_wait_releasing_config(
+        let _locks = crate::hold_write::acquire_mutation_locks_with_wait(
             root,
             machine_override,
             &cfg,
@@ -659,7 +659,7 @@ pub(crate) fn heartbeat(
     let heartbeat_wait = heartbeat_lock_wait(record_ttl_seconds(&record));
     // Queue for the registry locks without the configuration locks,
     // as the Python edition's heartbeat does (#2000).
-    let _locks = crate::hold_write::acquire_mutation_locks_with_wait_releasing_config(
+    let _locks = crate::hold_write::acquire_mutation_locks_with_wait(
         root,
         machine_override,
         &cfg,

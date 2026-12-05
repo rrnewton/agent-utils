@@ -1626,9 +1626,32 @@ class _SealInProgress(Refusal):
 
 
 class _LockBusy(Refusal):
-    """A bounded lock wait elapsed without acquiring the requested lock."""
+    """A bounded lock wait elapsed without acquiring the requested lock.
+
+    Carries the lock's name and path, the mode waited for, the seconds
+    waited, and the holder class a lock probe proved, so the message
+    names which lock, who holds it in class terms, and how long the
+    wait lasted (#2833). The JSON lock-busy object is unchanged: the
+    message carries these facts.
+    """
 
     refusal_class = "busy"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        lock_name: str = "",
+        lock_path: str = "",
+        waited_seconds: float = 0.0,
+        holder_class: str = "holder unknown",
+        remedy: str | None = None,
+    ) -> None:
+        super().__init__(message, remedy=remedy)
+        self.lock_name = lock_name
+        self.lock_path = lock_path
+        self.waited_seconds = waited_seconds
+        self.holder_class = holder_class
 
 
 class _RemoteTransportUnavailable(Refusal):
@@ -5763,15 +5786,79 @@ def _assert_writer_level(config: Config, level: int, what: str) -> None:
         )
 
 
+def _parse_config_bytes(data: bytes, path: Path) -> Mapping[str, object]:
+    """Parse configuration bytes exactly as `_read_config_document` parses text."""
+
+    label = "configuration"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeError as exc:
+        raise StateError(f"cannot read {label} {path}: {exc}") from exc
+    try:
+        value, _fmt = yamlconfig.load_document(text)
+    except yamlconfig.YamlError as exc:
+        where = f"{path}:{exc.line}" if exc.line is not None else str(path)
+        raise StateError(f"{label} is malformed: {where}: {exc.reason}") from exc
+    if not isinstance(value, dict):
+        raise StateError(f"{label} must be a mapping: {path}")
+    return {str(key): item for key, item in value.items()}
+
+
+def _load_config_with_sha(
+    explicit_root: str | None, machine_override: str | None
+) -> tuple[Config, str]:
+    """Load the configuration bind-free, hashing the same bytes it parses.
+
+    The mutation-lock configuration check uses this so its SHA-256
+    gate compares the bytes the check actually parsed, and so the
+    check never waits on bind establishment under the config pair.
+    """
+
+    root = _discover_root(explicit_root)
+    path = root / CONFIG_NAME
+    _refuse_symlink(path, "configuration")
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise StateError(f"missing configuration: {path}") from exc
+    except OSError as exc:
+        raise StateError(f"cannot read configuration {path}: {exc}") from exc
+    raw = _forward_compatible_config(_parse_config_bytes(data, path), path)
+    config = _config_from_raw(
+        root, path, raw, machine_override, mount_images=False, establish_binds=False
+    )
+    return config, hashlib.sha256(data).hexdigest()
+
+
 def _load_config(
     explicit_root: str | None,
     machine_override: str | None,
     *,
     mount_images: bool = True,
+    establish_binds: bool = True,
 ) -> Config:
     root = _discover_root(explicit_root)
     path = root / CONFIG_NAME
     raw = _forward_compatible_config(_read_config(path), path)
+    return _config_from_raw(
+        root,
+        path,
+        raw,
+        machine_override,
+        mount_images=mount_images,
+        establish_binds=establish_binds,
+    )
+
+
+def _config_from_raw(
+    root: Path,
+    path: Path,
+    raw: Mapping[str, object],
+    machine_override: str | None,
+    *,
+    mount_images: bool,
+    establish_binds: bool,
+) -> Config:
     try:
         _exact_keys(raw, set(REQUIRED_CONFIG_KEYS), OPTIONAL_CONFIG_KEYS, "configuration")
     except StateError as exc:
@@ -6104,18 +6191,19 @@ def _load_config(
         # agents can see the image is down instead of reviving them
         # into bare mount points, and JSON on stdout stays parseable.
         mount_failure: str | None = None
-        try:
-            worktreesimage.ensure_image_mounted(
-                config.root, config.control, config.worktrees_image, config.worktrees
-            )
-            worktreesimage.ensure_binds(
-                config.control,
-                worktreesimage.image_mount_dir(config.control),
-                config.worktrees,
-                config.worktrees_image,
-            )
-        except worktreesimage.WorktreesImageError as exc:
-            mount_failure = str(exc)
+        if establish_binds:
+            try:
+                worktreesimage.ensure_image_mounted(
+                    config.root, config.control, config.worktrees_image, config.worktrees
+                )
+                worktreesimage.ensure_binds(
+                    config.control,
+                    worktreesimage.image_mount_dir(config.control),
+                    config.worktrees,
+                    config.worktrees_image,
+                )
+            except worktreesimage.WorktreesImageError as exc:
+                mount_failure = str(exc)
         object.__setattr__(
             config,
             "worktrees_image_state",
@@ -7972,9 +8060,9 @@ def _lock_path(subject: Path) -> Path:
 #: (5) the per-machine ``ACTIVE.<machine>.json.lock``. Readers take
 #: (3) shared only in passing and then (4)/(5) shared; the coordinator
 #: adopted config lock is (1) or (2), already held by the coordinator
-#: before this process starts, so adopting it cannot invert the order;
-#: ``release_config_after_check`` users drop (1)+(2) after the config
-#: check and therefore hold nothing while they queue at (3).
+#: before this process starts, so adopting it cannot invert the order.
+#: Mutation locks drop (1)+(2) after the config check (#2833) and
+#: therefore hold nothing but (3) while they queue at (4).
 LOCK_ORDER_CHECK_ENV = "WRKSLOTS_LOCK_ORDER_CHECK"
 
 _LOCK_ORDER_RANKS = {
@@ -8044,23 +8132,151 @@ def _holds_lock(subject: Path) -> bool:
     return held.get(_lock_path(subject), 0) > 0
 
 
-# Writer intent for the registry lock (#1172). flock grants a shared lock whenever no exclusive
-# one is held, so a writer polling for the exclusive lock waited as long as readers kept
+# Writer intent for the registry lock (#1172, #2833). flock grants a shared lock whenever no
+# exclusive one is held, so a writer polling for the exclusive lock waited as long as readers kept
 # overlapping: an adopt waited minutes behind back-to-back audits, doctors and statuses. A writer
-# now holds this turnstile exclusively while it waits for the registry lock, and a reader passes
-# through it (shared, then released at once) before taking the registry lock, so a reader that
-# arrives after a waiting writer queues behind it. The writer waits at most for the readers
-# already inside.
+# holds this turnstile exclusively while it waits for the registry lock, and a reader holds it
+# shared across its own global acquisition, so a reader that arrives after a waiting writer queues
+# behind it and passage plus acquisition is atomic. The writer waits at most for the readers
+# already inside, plus proven re-entrant children of those readers (below).
 #
 # Only the flock on an open descriptor counts, never the file's existence, so a writer that dies
 # leaves nothing that blocks: the kernel drops its lock with its last descriptor. A reader or
 # writer that does not know this file (an older release, another edition) takes the registry
-# lock exactly as before; it can only weaken the fairness, never deadlock with a new one. A
-# reader defers to a waiting writer for at most _REGISTRY_INTENT_DEFER_SECONDS and then takes
-# the registry lock anyway, so a writer that cannot proceed (one waiting on a reader that is
-# itself waiting on a child process that reads the registry) costs readers that much, not
-# their whole wait.
-_REGISTRY_INTENT_DEFER_SECONDS = 10.0
+# lock exactly as before; it can only weaken the fairness, never deadlock with a new one.
+#
+# There is no time-based reader escape. The 10 s deferral this replaced existed so that a writer
+# stuck behind a reader that waits on a child reader costs that, not the whole wait; the narrow
+# replacement is re-entrancy by token plus a writer intent cap. While a process holds the global
+# lock shared, wrkslots' spawn helpers copy HELD_READER_LOCK_ENV into the env= of children they
+# spawn during the hold (never os.environ); every wrkslots process pops it at startup, so it lives
+# one generation. A child accepts it only when its parent is unchanged across a pidfd open, the
+# lock device/inode matches, and a shared probe is granted; any failure queues ordinarily. A
+# writer may hold intent at most _WRITER_INTENT_CAP_SECONDS in the drain phase, strictly below the
+# reader floor, then drops it and refuses by name, so a wedged reader cannot block new readers
+# for the writer's full deadline.
+_READER_LOCK_WAIT_FLOOR_SECONDS = 300.0
+_WRITER_INTENT_CAP_SECONDS = 240.0
+HELD_READER_LOCK_ENV = "WRKSLOTS_HELD_READER_LOCK"
+
+#: The re-entrancy token this process popped from its environment at
+#: startup, if its parent held the global lock shared when it spawned
+#: this process. Consumed by the turnstile entry; never re-exported.
+_reader_reentry_claim: str | None = None
+
+#: The token this process issues to children it spawns while it holds
+#: the global lock shared; set by `_locked`, read by spawn helpers.
+_READER_REENTRY_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "wrkslots_reader_reentry_token", default=None
+)
+
+
+def _take_reader_reentry_variable() -> None:
+    """Pop the re-entrancy token so no process this command starts sees it."""
+
+    global _reader_reentry_claim
+    _reader_reentry_claim = os.environ.pop(HELD_READER_LOCK_ENV, None)
+
+
+def _spawn_env(base: Mapping[str, str] | None) -> dict[str, str]:
+    """A child environment carrying the re-entrancy token during a shared hold."""
+
+    env = dict(os.environ if base is None else base)
+    env.pop(HELD_READER_LOCK_ENV, None)
+    token = _READER_REENTRY_TOKEN.get()
+    if token is not None:
+        env[HELD_READER_LOCK_ENV] = token
+    return env
+
+
+def _reader_reentry_valid(lock_path: Path) -> bool:
+    """Whether this process is a proven re-entrant child of a current holder.
+
+    Ancestry evidence is an unchanged parent across a pidfd open: a
+    child whose parent died is reparented, so its parent changes.
+    The device/inode match and the shared probe are filters, not
+    proof: under a waiting writer (intent held, global not), a shared
+    probe is granted whether or not the token's process still holds.
+    """
+
+    claim = _reader_reentry_claim
+    if claim is None:
+        return False
+    parts = claim.split(":")
+    if len(parts) != 4:
+        return False
+    try:
+        pid = int(parts[0])
+        device = int(parts[2])
+        inode = int(parts[3])
+    except ValueError:
+        return False
+    if os.getppid() != pid:
+        return False
+    try:
+        pidfd = os.pidfd_open(pid)
+    except OSError:
+        return False
+    try:
+        if os.getppid() != pid:
+            return False
+        poller = selectors.DefaultSelector()
+        try:
+            poller.register(pidfd, selectors.EVENT_READ)
+            if poller.select(0):
+                return False
+        finally:
+            poller.close()
+    finally:
+        os.close(pidfd)
+    try:
+        observed = lock_path.stat()
+    except OSError:
+        return False
+    if (observed.st_dev, observed.st_ino) != (device, inode):
+        return False
+    try:
+        probe = _open_lock_file(lock_path, "state lock")
+    except Refusal:
+        return False
+    try:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        return True
+    finally:
+        os.close(probe)
+
+
+def _holder_class(lock_path: Path, *, waiting_exclusive: bool) -> str:
+    """The holder class a fresh-descriptor probe proves, or "holder unknown".
+
+    A shared waiter is blocked only by an exclusive holder, so it
+    needs no probe. An exclusive waiter's shared probe distinguishes
+    shared holders (granted) from an exclusive holder (refused). No
+    process table is read: a flock holder's pid is not obtainable
+    from the lock itself.
+    """
+
+    if not waiting_exclusive:
+        return "an exclusive holder"
+    try:
+        probe = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return "holder unknown"
+    try:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "an exclusive holder"
+        except OSError:
+            return "holder unknown"
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        return "shared holders"
+    finally:
+        os.close(probe)
 
 
 def _registry_intent_path(subject: Path) -> Path | None:
@@ -8195,14 +8411,23 @@ def _flock_until(fd: int, operation: int, deadline: float) -> bool:
 
 def _enter_registry_turnstile(
     subject: Path, *, exclusive: bool, deadline: float
-) -> int | None:
-    """Pass the writer-intent turnstile; return the descriptor a writer must keep."""
+) -> tuple[int | None, float]:
+    """Pass the writer-intent turnstile; return (descriptor to keep, grant time).
+
+    Both modes keep the descriptor across the global acquisition, so
+    passage plus acquisition is atomic against a writer's
+    announcement. A proven re-entrant child skips admission and
+    returns no descriptor.
+    """
 
     intent = _registry_intent_path(subject)
     # A thread that already holds the registry lock takes it again without queueing: waiting
     # behind a writer that waits for this very thread would only time out.
     if intent is None or _holds_lock(subject):
-        return None
+        return None, time.monotonic()
+    if not exclusive and _reader_reentry_valid(_lock_path(subject)):
+        return None, time.monotonic()
+    started = time.monotonic()
     if not exclusive:
         try:
             fd = _open_lock_file(intent, "state lock intent", shared=True)
@@ -8210,33 +8435,39 @@ def _enter_registry_turnstile(
             if not intent.exists():
                 # Fairness only: no writer has ever queued here, and
                 # the registry lock itself still excludes writers.
-                return None
+                return None, time.monotonic()
             raise
     else:
         fd = _open_lock_file(intent, "state lock intent")
-    if exclusive:
-        if _flock_until(fd, fcntl.LOCK_EX, deadline):
-            try:
-                _lock_order_acquire("ACTIVE.global.intent")
-            except BaseException:
-                _flock_release(fd)
-                os.close(fd)
-                raise
-            return fd
-        os.close(fd)
-        raise _LockBusy(
-            f"state lock is busy for {subject}; another writer is waiting for it; retry after "
-            "the current command exits"
-        )
-    try:
-        defer_until = min(deadline, time.monotonic() + _REGISTRY_INTENT_DEFER_SECONDS)
-        if _flock_until(fd, fcntl.LOCK_SH, defer_until):
+    operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    if _flock_until(fd, operation, deadline):
+        try:
             _lock_order_acquire("ACTIVE.global.intent")
-            _lock_order_release("ACTIVE.global.intent")
+        except BaseException:
             _flock_release(fd)
-    finally:
-        os.close(fd)
-    return None
+            os.close(fd)
+            raise
+        return fd, time.monotonic()
+    os.close(fd)
+    waited = time.monotonic() - started
+    if exclusive:
+        raise _LockBusy(
+            f"state lock is busy for {subject}; waited {waited:.1f}s for the "
+            f"writer-intent lock {intent}; another writer is waiting; retry after "
+            "the current command exits",
+            lock_name="writer-intent",
+            lock_path=str(intent),
+            waited_seconds=waited,
+            holder_class="another writer is waiting",
+        )
+    raise _LockBusy(
+        f"state lock is busy for {subject}; waited {waited:.1f}s queued behind "
+        f"a waiting writer at {intent}; retry after the current command exits",
+        lock_name="writer-intent",
+        lock_path=str(intent),
+        waited_seconds=waited,
+        holder_class="another writer is waiting",
+    )
 
 
 @contextlib.contextmanager
@@ -8244,14 +8475,47 @@ def _locked(subject: Path, *, exclusive: bool, wait_seconds: float | None) -> It
     path = _lock_path(subject)
     fd = _open_lock_file(path, "state lock", shared=not exclusive)
     operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    deadline = time.monotonic() + _resolved_wait_seconds(wait_seconds)
+    locked_started = time.monotonic()
+    deadline = locked_started + _resolved_wait_seconds(wait_seconds)
     try:
-        intent = _enter_registry_turnstile(subject, exclusive=exclusive, deadline=deadline)
+        intent, intent_granted_at = _enter_registry_turnstile(
+            subject, exclusive=exclusive, deadline=deadline
+        )
         acquired = False
+        global_started = locked_started
         try:
-            if not _flock_until(fd, operation, deadline):
+            global_deadline = deadline
+            cap_deadline: float | None = None
+            if exclusive and intent is not None:
+                cap_deadline = intent_granted_at + _WRITER_INTENT_CAP_SECONDS
+                global_deadline = min(deadline, cap_deadline)
+            if not _flock_until(fd, operation, global_deadline):
+                waited = time.monotonic() - global_started
+                if (
+                    cap_deadline is not None
+                    and cap_deadline < deadline
+                    and time.monotonic() >= cap_deadline
+                ):
+                    holder_class = _holder_class(path, waiting_exclusive=True)
+                    raise _LockBusy(
+                        f"state lock is busy for {subject}; waited {waited:.1f}s for "
+                        f"{path}; held by {holder_class} at refusal, and the "
+                        "writer-intent limit was reached; retry after the "
+                        "current command exits",
+                        lock_name="ACTIVE.global",
+                        lock_path=str(path),
+                        waited_seconds=waited,
+                        holder_class=holder_class,
+                    )
+                holder_class = _holder_class(path, waiting_exclusive=exclusive)
                 raise _LockBusy(
-                    f"state lock is busy for {subject}; retry after the current command exits"
+                    f"state lock is busy for {subject}; waited {waited:.1f}s for "
+                    f"{path}; held by {holder_class} at refusal; retry after "
+                    "the current command exits",
+                    lock_name=_lock_order_class(path) or "state",
+                    lock_path=str(path),
+                    waited_seconds=waited,
+                    holder_class=holder_class,
                 )
             acquired = True
         finally:
@@ -8271,10 +8535,19 @@ def _locked(subject: Path, *, exclusive: bool, wait_seconds: float | None) -> It
                 _lock_order_release("ACTIVE.global.intent")
         held: dict[Path, int] = getattr(_HELD_LOCKS, "paths", None) or {}
         _HELD_LOCKS.paths = held
+        first_hold = held.get(path, 0) == 0
         held[path] = held.get(path, 0) + 1
+        token_reset: contextvars.Token[str | None] | None = None
+        if first_hold and not exclusive and subject.name == "ACTIVE":
+            observed = os.fstat(fd)
+            token_reset = _READER_REENTRY_TOKEN.set(
+                f"{os.getpid()}:{secrets.token_hex(8)}:{observed.st_dev}:{observed.st_ino}"
+            )
         try:
             yield
         finally:
+            if token_reset is not None:
+                _READER_REENTRY_TOKEN.reset(token_reset)
             held[path] -= 1
             if not held[path]:
                 del held[path]
@@ -8597,8 +8870,23 @@ def _locked_config(
 
     lock_path = path.parent
     file_path = None if control is None else control / CONFIG_LOCK_NAME
-    deadline = time.monotonic() + _resolved_wait_seconds(wait_seconds)
+    started = time.monotonic()
+    deadline = started + _resolved_wait_seconds(wait_seconds)
     operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+
+    def busy(member: Path, member_name: str) -> _LockBusy:
+        waited = time.monotonic() - started
+        holder_class = _holder_class(member, waiting_exclusive=exclusive)
+        return _LockBusy(
+            f"configuration lock is busy for {member}; waited {waited:.1f}s for "
+            f"the {member_name} lock; held by {holder_class} at refusal; retry "
+            "after the other wrkslots mutation exits",
+            lock_name=member_name,
+            lock_path=str(member),
+            waited_seconds=waited,
+            holder_class=holder_class,
+        )
+
     claim = _held_config_lock_claim
     if claim is not None:
         held, adopted = _adopt_held_config_lock(claim, lock_path, file_path)
@@ -8612,20 +8900,14 @@ def _locked_config(
             if file_path is not None and adopted == lock_path:
                 other_fd = _open_config_lock_file(file_path, shared=not exclusive)
                 if not _flock_until(other_fd, operation, deadline):
-                    raise _LockBusy(
-                        f"configuration lock is busy for {file_path}; retry after the "
-                        "other wrkslots mutation exits"
-                    )
+                    raise busy(file_path, "config.lock")
             elif adopted != lock_path:
                 other_fd = os.open(
                     lock_path,
                     os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
                 )
                 if not _flock_until(other_fd, operation, deadline):
-                    raise _LockBusy(
-                        f"configuration lock is busy for {lock_path}; retry after the "
-                        "other wrkslots mutation exits"
-                    )
+                    raise busy(lock_path, "project-root")
             yield
         finally:
             if other_fd is not None:
@@ -8657,19 +8939,13 @@ def _locked_config(
     file_recorded = False
     try:
         if not _flock_until(fd, operation, deadline):
-            raise _LockBusy(
-                f"configuration lock is busy for {lock_path}; retry after the "
-                "other wrkslots mutation exits"
-            )
+            raise busy(lock_path, "project-root")
         _lock_order_acquire("project-root")
         root_recorded = True
         if file_path is not None:
             file_fd = _open_config_lock_file(file_path, shared=not exclusive)
             if not _flock_until(file_fd, operation, deadline):
-                raise _LockBusy(
-                    f"configuration lock is busy for {file_path}; retry after the "
-                    "other wrkslots mutation exits"
-                )
+                raise busy(file_path, "config.lock")
             _lock_order_acquire("config.lock")
             file_recorded = True
         yield
@@ -8705,11 +8981,10 @@ def _remaining_lock_wait(deadline: float) -> float:
 #   ACTIVE.global, by a thread that does not already hold it;
 # - coordinator-adopted config locks: project-root or config.lock,
 #   held by the coordinator before this process starts;
-# - ``release_config_after_check`` users (prepared removals, deferred
-#   finish completion, and the prevalidated heartbeat/adopt/
-#   transfer-owner rounds and their busy fallbacks): project-root and
-#   config.lock only for the check, then nothing held while queueing
-#   at the intent turnstile, then ACTIVE.global and ACTIVE.<machine>.
+# - mutation locks (#2833): project-root and config.lock only for
+#   the check, then nothing held while queueing at the intent
+#   turnstile, then ACTIVE.global and ACTIVE.<machine>, with the
+#   configuration SHA re-checked under them before the body runs.
 # A party that releases the config locks before queueing therefore
 # holds no lock a party on the old order can wait for, and takes the
 # remaining locks in the same relative order the old order uses, so
@@ -8740,16 +9015,16 @@ def _fenced_finish_locks(
     phase: str,
     journal_path: Path,
     *,
-    release_config_after_check: bool = False,
     sealed: bool = True,
 ) -> Iterator[None]:
-    """Take the mutation locks after the path fence, bounded (#2146)."""
+    """Take the mutation locks after the path fence, bounded (#2146).
 
-    scope = _mutation_locks(
-        config,
-        _FENCED_FINISH_LOCK_WAIT_SECONDS,
-        release_config_after_check=release_config_after_check,
-    )
+    The 600 s bound covers admission queueing; the writer intent cap
+    bounds the drain phase at 240 s (#2833), so a capped finish
+    refuses with its journal and seal kept for recover.
+    """
+
+    scope = _mutation_locks(config, _FENCED_FINISH_LOCK_WAIT_SECONDS)
     budget_token = _ACTIVE_REMOVE_LOCK_BUDGET.set(None)
     try:
         scope.__enter__()
@@ -8762,7 +9037,7 @@ def _fenced_finish_locks(
             else f"the finish journal {journal_path.name} is kept"
         )
         raise _FencedFinishBusy(
-            f"fenced finish waited {_FENCED_FINISH_LOCK_WAIT_SECONDS:.0f}s for the "
+            f"fenced finish waited {busy.waited_seconds:.0f}s for the "
             f"state lock to {phase} and it is still busy: {busy}. state: REFUSED -- "
             f"{kept}; run 'wrkslots recover' once the lock is free"
         ) from busy
@@ -8835,14 +9110,12 @@ def _mutation_locks(
     *,
     deadline: float | None = None,
     shared: bool = False,
-    release_config_after_check: bool = False,
 ) -> Iterator[None]:
     with _mutation_locks_unmarked(
         config,
         wait_seconds,
         deadline=deadline,
         shared=shared,
-        release_config_after_check=release_config_after_check,
     ):
         token = _MUTATION_LOCKS_HELD.set(True) if not shared else None
         try:
@@ -8866,7 +9139,6 @@ def _mutation_locks_unmarked(
     *,
     deadline: float | None = None,
     shared: bool = False,
-    release_config_after_check: bool = False,
 ) -> Iterator[None]:
     lock_budget = _ACTIVE_REMOVE_LOCK_BUDGET.get()
     if lock_budget is not None and deadline is None:
@@ -8886,70 +9158,52 @@ def _mutation_locks_unmarked(
             if lock_budget is not None:
                 lock_budget.spent_waiting += time.monotonic() - enter_started
 
-    def check_config() -> None:
+    def check_config() -> str:
+        # The configuration pair is held only to read and validate the
+        # configuration (#1367 piece 2b, following #1276; #2833 makes
+        # this the only shape): the reload is bind-free and hashes the
+        # same bytes it parses, and the pair is released before the
+        # ACTIVE queue below. The returned SHA gates the body.
         with _locked_config(
             config.config_path,
             _remaining_lock_wait(effective_deadline),
             exclusive=not shared,
             control=config.control,
         ):
-            current = _load_config(str(config.root), config.machine)
-            if current != config:
+            current, sha256 = _load_config_with_sha(str(config.root), config.machine)
+            normalized = dataclasses.replace(
+                current, worktrees_image_state=config.worktrees_image_state
+            )
+            if normalized != config:
                 raise Refusal(
                     "configuration changed while this command was starting; rerun so it "
                     "uses one coherent policy",
                     refusal_class="moment",
                 )
+            return sha256
 
     global_subject = config.control / "ACTIVE"
-    if release_config_after_check:
-        # The configuration flock (#1194) is held only to read and
-        # validate the configuration (#1367 piece 2b, following #1276);
-        # the ACTIVE registry locks below guard the transition itself.
-        check_config()
-        try:
-            with _locked(
-                global_subject,
-                exclusive=not shared,
-                wait_seconds=_remaining_lock_wait(effective_deadline),
-            ):
-                with _locked(
-                    _active_path(config),
-                    exclusive=not shared,
-                    wait_seconds=_remaining_lock_wait(effective_deadline),
-                ):
-                    note_entered()
-                    yield
-        except BaseException:
-            note_entered()
-            raise
-        return
+    config_sha256 = check_config()
     try:
-        with _locked_config(
-            config.config_path,
-            _remaining_lock_wait(effective_deadline),
+        with _locked(
+            global_subject,
             exclusive=not shared,
-            control=config.control,
+            wait_seconds=_remaining_lock_wait(effective_deadline),
         ):
-            current = _load_config(str(config.root), config.machine)
-            if current != config:
-                raise Refusal(
-                    "configuration changed while this command was starting; rerun so it "
-                    "uses one coherent policy",
-                    refusal_class="moment",
-                )
             with _locked(
-                global_subject,
+                _active_path(config),
                 exclusive=not shared,
                 wait_seconds=_remaining_lock_wait(effective_deadline),
             ):
-                with _locked(
-                    _active_path(config),
-                    exclusive=not shared,
-                    wait_seconds=_remaining_lock_wait(effective_deadline),
-                ):
-                    note_entered()
-                    yield
+                if _file_sha256(config.config_path) != config_sha256:
+                    raise Refusal(
+                        "configuration changed while this command was queueing "
+                        "for its locks. state: REFUSED -- nothing was written",
+                        remedy="retry the command after the other wrkslots "
+                        "mutations exit",
+                    )
+                note_entered()
+                yield
     except BaseException:
         note_entered()
         raise
@@ -9399,8 +9653,6 @@ def _run_prevalidated_mutation(
         [_RegistryIdentity, _RegistryIdentity, _PreparedFacts], _PreparedFacts | None
     ]
     | None = None,
-    *,
-    release_config_after_check: bool = False,
 ) -> _CommitResult:
     """Validate without any lock, then commit under the mutation locks (#1276).
 
@@ -9434,10 +9686,10 @@ def _run_prevalidated_mutation(
     ``wait_seconds`` bounds the time spent waiting for the locks over all rounds together; the
     clock starts at the first wait.
 
-    ``release_config_after_check`` is passed to ``_mutation_locks``: each round then holds the
-    configuration locks only while it re-reads the configuration, and queues for the ACTIVE
-    registry locks without them (#1367 piece 2b), so a long registry reader no longer blocks
-    every other holder of the project-root flock behind this command (#2000).
+    Each round holds the configuration locks only while it re-reads the configuration, and
+    queues for the ACTIVE registry locks without them (#1367 piece 2b, #2833), so a long
+    registry reader no longer blocks every other holder of the project-root flock behind this
+    command (#2000).
     """
 
     wait_seconds = _resolved_wait_seconds(wait_seconds)
@@ -9464,7 +9716,6 @@ def _run_prevalidated_mutation(
             with _mutation_locks(
                 config,
                 _remaining_lock_wait(lock_deadline),
-                release_config_after_check=release_config_after_check,
             ):
                 current = _registry_identity(config)
                 if current == identity:
@@ -16261,7 +16512,11 @@ class _RegistryOverlap(StateError):
 
 # How long a reader that holds no registry lock, and read a slot as both active and
 # archived, waits for the registry lock before it reports that overlap.
-_OVERLAP_REREAD_LOCK_WAIT_SECONDS = 60.0
+# The overlap re-read waits for a mid-retirement writer to finish, so
+# it takes the generous reader floor (#2833): without the deleted
+# escape it queues at admission like any reader, and the writer's
+# drain is capped below this bound.
+_OVERLAP_REREAD_LOCK_WAIT_SECONDS = _READER_LOCK_WAIT_FLOOR_SECONDS
 
 
 def _validate_global_state(
@@ -19401,8 +19656,9 @@ def _cmd_quarantine_journal(args: argparse.Namespace) -> int:
             f"do not match {plan.path.absolute()} sha256={plan.identity.sha256}; "
             "rerun the dry run"
         )
-    # Keeps the configuration locks while queueing (#2000): the quarantine destination and its
-    # event are judged from the configuration's control layout.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the quarantine destination and its event are judged from the
+    # configuration's control layout.
     with _mutation_locks(config, args.wait_lock):
         _assert_caller_process(coordinator, "coordinator")
         _refuse_partial_state(config)
@@ -19686,8 +19942,9 @@ def _cmd_recover_tail_event(args: argparse.Namespace) -> int:
             "with the exact values the dry run printed"
         )
     coordinator = _capture_caller_process(args.coordinator_pid, "coordinator")
-    # Keeps the configuration locks while queueing (#2000): the set-aside destination and
-    # machine shard are judged from the configuration's control layout.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the set-aside destination and machine shard are judged from
+    # the configuration's control layout.
     with _mutation_locks(config, args.wait_lock):
         _assert_caller_process(coordinator, "coordinator")
         _refuse_partial_state(config)
@@ -22783,7 +23040,7 @@ def _run_within_item_budget(
         stderr=subprocess.PIPE,
         text=True,
         errors=errors,
-        env=None if env is None else dict(env),
+        env=_spawn_env(env),
         start_new_session=True,
         cwd=cwd,
     )
@@ -22809,7 +23066,7 @@ def _run_bytes_within_item_budget(
         stdin=subprocess.PIPE if input_bytes is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=dict(env),
+        env=_spawn_env(env),
         start_new_session=True,
     )
     stdout, stderr = _communicate_within(
@@ -25021,6 +25278,10 @@ class _GitVcs:
         if env_overrides:
             env.update(env_overrides)
         env.pop(_NETWORK_CONFIG_SHA256_ENV, None)
+        env.pop(HELD_READER_LOCK_ENV, None)
+        _reader_token = _READER_REENTRY_TOKEN.get()
+        if _reader_token is not None:
+            env[HELD_READER_LOCK_ENV] = _reader_token
         # A checkout that was renamed (the removal fence) still has its
         # submodule gitdirs in the main repository, whose core.worktree
         # names the pre-rename path; Git then refuses to chdir there.
@@ -35882,8 +36143,9 @@ def _cmd_ttl_teardown(args: argparse.Namespace) -> int:
             for checkout, checkout_receipt in zip(before.checkouts, rescue["checkouts"])
         ],
     }
-    # Keeps the configuration locks while queueing (#2000): the rescue refs, archive write and
-    # slot teardown are judged from the configuration's layout and rescue-ref policy.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the rescue refs, archive write and slot teardown are judged
+    # from the configuration's layout and rescue-ref policy.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         _assert_no_journal(config)
@@ -49811,8 +50073,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
     config = _load_config(str(root), machine)
     worktrees = config.worktrees
     control = config.control
-    # Keeps the configuration locks while queueing (#2000): it writes the initial registry
-    # from the configuration's layout, worktrees and control paths themselves.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: it writes the initial registry from the configuration's
+    # layout, worktrees and control paths themselves.
     with _mutation_locks(config, args.wait_lock):
         _recover_partial_updates(config, True)
         _refuse_partial_state(config)
@@ -52452,7 +52715,7 @@ def _eden_runner(
 ) -> tuple[int, str, str]:
     done = subprocess.run(
         list(argv), capture_output=True, text=True, check=False,
-        timeout=timeout,
+        timeout=timeout, env=_spawn_env(None),
     )
     return done.returncode, done.stdout, done.stderr
 
@@ -54764,11 +55027,12 @@ def _cmd_create(args: argparse.Namespace) -> int:
             facts, states=tuple(states), archives=tuple(archives), rebased=True
         )
 
-    # Create deliberately keeps the configuration locks while it
-    # queues (#2000): its commit builds the checkout plan, provisions
-    # images and hooks, and stamps the new record with configuration
-    # values (layout, heartbeat TTL, identity, sharing policy), so a
-    # configuration the check no longer pins must not feed the write.
+    # Create queues without the configuration locks (#2833): its commit
+    # builds the checkout plan, provisions images and hooks, and stamps
+    # the new record with configuration values (layout, heartbeat TTL,
+    # identity, sharing policy); the mutation-lock SHA gate proves those
+    # values are still the file's values at commit, so a configuration
+    # the check no longer pins cannot feed the write.
     record, storage_inconsistencies = _run_prevalidated_mutation(
         config, args.wait_lock, "create", prepare, commit, tolerate=tolerate
     )
@@ -55478,8 +55742,9 @@ def _cmd_register(
     coordinator_lease = _capture_caller_process(
         args.coordinator_pid, "coordinator"
     )
-    # Keeps the configuration locks while queueing (#2000): the new record is stamped with
-    # heartbeat_ttl_seconds and judged against the slot cap and identity in the configuration.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the new record is stamped with heartbeat_ttl_seconds and
+    # judged against the slot cap and identity in the configuration.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         _assert_no_journal(config)
@@ -55664,8 +55929,9 @@ def _cmd_import_existing(args: argparse.Namespace) -> int:
     coordinator_lease = _capture_caller_process(
         args.coordinator_pid, "coordinator"
     )
-    # Keeps the configuration locks while queueing (#2000): the imported record is stamped
-    # with heartbeat_ttl_seconds, layout and identity from the configuration.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the imported record is stamped with
+    # heartbeat_ttl_seconds, layout and identity from the configuration.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         _assert_no_journal(config)
@@ -55951,7 +56217,6 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
         prepare,
         commit,
         tolerate=tolerate,
-        release_config_after_check=True,
     )
     if adopted is None:
         return 0
@@ -56828,7 +57093,6 @@ def _cmd_transfer_owner(args: argparse.Namespace) -> int:
                 "transfer-owner",
                 prepare,
                 commit,
-                release_config_after_check=True,
             )
         except _RegistryBusy:
             # Every lock-free round was overtaken (e.g. dozens of lanes
@@ -56843,9 +57107,7 @@ def _cmd_transfer_owner(args: argparse.Namespace) -> int:
             # agent, generation and heartbeat time, none of which a
             # configuration value feeds.
             fallback_config_sha256 = _registry_identity(config).config_sha256
-            with _mutation_locks(
-                config, args.wait_lock, release_config_after_check=True
-            ):
+            with _mutation_locks(config, args.wait_lock):
                 # Fail closed on the configuration only (#2000): as the
                 # heartbeat fallback below. Registry churn by other
                 # writers is re-judged fresh by the locked body and must
@@ -56985,7 +57247,7 @@ def _cmd_supersede_handoff(args: argparse.Namespace) -> int:
     successor = _read_process_identity(args.owner_pid)
     # Queues without the configuration locks (#2000): the write replaces only
     # agent/owner/generation/heartbeat on the re-judged record.
-    with _mutation_locks(config, args.wait_lock, release_config_after_check=True):
+    with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         _assert_no_journal(config)
         states, archives = _validate_global_state(config)
@@ -57096,8 +57358,9 @@ def _cmd_recover_unbound_owner(args: argparse.Namespace) -> int:
     if not validation or any(not item.strip() for item in validation):
         raise Refusal("coordinator recovery requires non-empty --validation evidence")
     coordinator = _capture_caller_process(args.coordinator_pid, "coordinator")
-    # Keeps the configuration locks while queueing (#2000): the recovery handoff and storage
-    # judgement are derived from the configuration's layout and checkout paths.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the recovery handoff and storage judgement are derived
+    # from the configuration's layout and checkout paths.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         _assert_no_journal(config, wait_seconds=float(args.wait_lock))
@@ -57429,15 +57692,17 @@ def _cmd_relocate_repository(args: argparse.Namespace) -> int:
             if _history_tip_proof(config) == proof:
                 raise
             continue
-        # Keeps the configuration locks while queueing (#2000): the repository relocation rewrites
-        # checkout paths judged against the configuration's root and layout.
+        # Queues without the configuration locks (#2833); the SHA gate pins the values
+        # judged below: the repository relocation rewrites checkout paths
+        # judged against the configuration's root and layout.
         with _mutation_locks(config, args.wait_lock):
             if _history_tip_proof(config) != proof:
                 continue
             _refuse_partial_state(config)
             return commit(prepared, proven=True)
-    # Keeps the configuration locks while queueing (#2000): the repository relocation rewrites
-    # checkout paths judged against the configuration's root and layout.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the repository relocation rewrites checkout paths
+    # judged against the configuration's root and layout.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         _assert_no_journal(config)
@@ -57545,6 +57810,23 @@ def _heartbeat_wait_seconds(args: argparse.Namespace, ttl_seconds: float) -> flo
     ):
         return float(args.wait_lock)
     return max(1.0, min(10.0, ttl_seconds / 3.0))
+
+
+def _reader_wait_seconds(args: argparse.Namespace) -> float:
+    """The lock wait a top-level reader uses (#2833).
+
+    Explicit ``--wait-lock`` wins (an explicit 0 stays fail-fast). By
+    default a reader waits the generous floor, well above a normal
+    writer's hold, so routine status and doctor calls do not fail
+    under normal load now that readers queue behind announced writers
+    instead of barging past them.
+    """
+
+    if getattr(args, "wait_lock", None) is not None and not getattr(
+        args, "wait_lock_defaulted", False
+    ):
+        return float(args.wait_lock)
+    return _READER_LOCK_WAIT_FLOOR_SECONDS
 
 
 def _capture_eden_drafts_after_touchpoint(
@@ -57928,7 +58210,6 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
                 prepare,
                 commit,
                 tolerate=tolerate,
-                release_config_after_check=True,
             )
         except _RegistryBusy:
             # Every lock-free round was overtaken by writers the classifier
@@ -57941,9 +58222,7 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
             # configuration and writes only the heartbeat time under the
             # ACTIVE locks.
             fallback_config_sha256 = _registry_identity(config).config_sha256
-            with _mutation_locks(
-                config, wait_seconds, release_config_after_check=True
-            ):
+            with _mutation_locks(config, wait_seconds):
                 # Fail closed on the configuration only (#2000): the
                 # fallback validates from the in-memory configuration, so
                 # a configuration change while it queued must refuse,
@@ -57995,7 +58274,7 @@ def _cmd_release(args: argparse.Namespace) -> int:
     tail = "state: REFUSED -- the slot was not released and its owner still holds it."
     # Queues without the configuration locks (#2000): the write is an owner-released
     # event built only from the re-judged record and its handoff artifact.
-    with _mutation_locks(config, args.wait_lock, release_config_after_check=True):
+    with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config, allow_validate_batch_seals=True)
         states, archives = _validate_global_state(config)
         state = _load_active(config)
@@ -58259,8 +58538,9 @@ def _cmd_capture_drafts(args: argparse.Namespace) -> int:
     except (StateError, OSError):
         pre_gathered = {}
     results: list[tuple[str, eden.DraftLedger, tuple[str, ...]]] = []
-    # Keeps the configuration locks while queueing (#2000): the draft ledger path and
-    # candidates are derived from the configuration's Eden mount root and slot layout.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the draft ledger path and candidates are derived from
+    # the configuration's Eden mount root and slot layout.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         _assert_no_journal(config, target_slot=args.slot)
@@ -58632,7 +58912,7 @@ def _cmd_hold(args: argparse.Namespace) -> int:
         raise Refusal("hold requires a non-empty --reason")
     # Queues without the configuration locks (#2000): the write is a hold file and
     # event built only from the re-judged record and the --reason argument.
-    with _mutation_locks(config, args.wait_lock, release_config_after_check=True):
+    with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         _assert_no_journal(config, target_slot=args.slot)
         states, _archives = _validate_global_state(config)
@@ -58719,7 +58999,7 @@ def _cmd_unhold(args: argparse.Namespace) -> int:
     _validate_name(args.slot, "slot")
     # Queues without the configuration locks (#2000): the write removes the hold file
     # and appends an event built only from the re-judged record.
-    with _mutation_locks(config, args.wait_lock, release_config_after_check=True):
+    with _mutation_locks(config, args.wait_lock):
         # #2392 (the lead): a unit-proof teardown's own hold, while its
         # finish journal exists, refuses by name before anything else; only
         # --release-unit-proof-hold releases it then (printed on the result
@@ -58900,8 +59180,9 @@ def _cmd_adopt_checkout(args: argparse.Namespace) -> int:
         raise Refusal(
             f"adopt-checkout path must lie inside the project: {raw_path!r}"
         ) from None
-    # Keeps the configuration locks while queueing (#2000): the declared checkout is stamped
-    # with the configuration's default remote and landed ref.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the declared checkout is stamped with the
+    # configuration's default remote and landed ref.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         _assert_no_journal(config)
@@ -59061,9 +59342,7 @@ def _cmd_read_handoff(args: argparse.Namespace) -> int:
         pre_artifact_refusal = exc
     # Queues without the configuration locks (#2000): this phase compares lock-free
     # fingerprints and writes only a handoff-read event from the re-judged record.
-    with _mutation_locks(
-        config, args.wait_lock, shared=not pre_journals, release_config_after_check=True
-    ):
+    with _mutation_locks(config, args.wait_lock, shared=not pre_journals):
         _refuse_partial_state(config)
         if pre_journals:
             _assert_no_journal(config)
@@ -59147,7 +59426,7 @@ def _cmd_read_handoff(args: argparse.Namespace) -> int:
     pre2_sidecar = _load_handoff_sidecar(config, pre2_record)
     pre2_artifact = _resolve_handoff_artifact(config, pre2_record, pre2_slot_path)
     # Queues without the configuration locks (#2000): as the first phase above.
-    with _mutation_locks(config, args.wait_lock, release_config_after_check=True):
+    with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         if pre2_journals:
             _assert_no_journal(config)
@@ -59301,7 +59580,7 @@ def _cmd_write_handoff(args: argparse.Namespace) -> int:
         _assert_external_handoff_source(source)
     # Queues without the configuration locks (#2000): the sidecar is built only from
     # the re-judged record and the supplied contents.
-    with _mutation_locks(config, args.wait_lock, release_config_after_check=True):
+    with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         _assert_no_journal(config)
         states, _archives = _validate_global_state(config, require_repository=False)
@@ -59898,8 +60177,9 @@ def _retirement_outcome_after_refusal(
             f"{refusal}"
         ) from refusal
     try:
-        # Keeps the configuration locks while queueing (#2000): part of the
-        # removal path, whose salvage and layout judgements come from it.
+        # Queues without the configuration locks (#2833); the SHA gate pins the
+        # values judged below: part of the removal path, whose salvage and
+        # layout judgements come from it.
         with _mutation_locks(
             config,
             _remaining_lock_wait(deadline),
@@ -60001,8 +60281,9 @@ def _confirm_unchanged_after_target_storage_drift(
     """
 
     try:
-        # Keeps the configuration locks while queueing (#2000): part of the
-        # removal path, whose storage judgement comes from its layout.
+        # Queues without the configuration locks (#2833); the SHA gate pins the
+        # values judged below: part of the removal path, whose storage
+        # judgement comes from its layout.
         with _mutation_locks(
             config,
             _remaining_lock_wait(deadline),
@@ -67056,8 +67337,9 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
     for slot in only:
         _validate_name(slot, "slot")
     with contextlib.ExitStack() as locks:
-        # Keeps the configuration locks while queueing (#2000): the deletions are selected by
-        # the configuration's cache_globs and repo_cache_globs.
+        # Queues without the configuration locks (#2833); the SHA gate pins the
+        # values judged below: the deletions are selected by the
+        # configuration's cache_globs and repo_cache_globs.
         locks.enter_context(_mutation_locks(config, args.wait_lock))
         _refuse_partial_state(config)
         # #1791: retirement is an apply-only mutation.  A report run (no
@@ -68364,8 +68646,9 @@ def _cmd_share_submodules(args: argparse.Namespace) -> int:
         return 0
 
     if args.apply:
-        # Keeps the configuration locks while queueing (#2000): the submodule sharing it
-        # performs is the configuration's share_submodules policy in action.
+        # Queues without the configuration locks (#2833); the SHA gate pins the
+        # values judged below: the submodule sharing it performs is the
+        # configuration's share_submodules policy in action.
         with _mutation_locks(config, args.wait_lock):
             _refuse_partial_state(config)
             _assert_no_journal(config)
@@ -68475,7 +68758,9 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
     config = _load_config(args.project_root, args.machine)
     metrics = _AuditMetrics()
     _prewarm_registry_read(lambda: _validate_global_state(config))
-    with _locked(config.control / "ACTIVE", exclusive=False, wait_seconds=args.wait_lock):
+    with _locked(
+        config.control / "ACTIVE", exclusive=False, wait_seconds=_reader_wait_seconds(args)
+    ):
         registry_started = metrics.start()
         _refuse_partial_state(config, allow_validate_batch_seals=True)
         all_states, _archives = _validate_global_state(config)
@@ -69111,7 +69396,9 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         "registry changed during audit; this row was measured "
         "against a stale snapshot and is reported as unknown"
     )
-    with _locked(config.control / "ACTIVE", exclusive=False, wait_seconds=args.wait_lock):
+    with _locked(
+        config.control / "ACTIVE", exclusive=False, wait_seconds=_reader_wait_seconds(args)
+    ):
         # Snapshot-only re-read: parsing the ACTIVE files directly
         # replays no event log, as the revision-only re-read before it
         # did not; per-record digests are computed from the parsed
@@ -69677,7 +69964,9 @@ def _cmd_unpushed_scan(args: argparse.Namespace) -> int:
     # Snapshot under a short shared lock, scan outside it (#1247). This
     # command used to hold the lock across every per-checkout Git probe and
     # remote fetch, starving mutations for the whole run.
-    with _locked(config.control / "ACTIVE", exclusive=False, wait_seconds=args.wait_lock):
+    with _locked(
+        config.control / "ACTIVE", exclusive=False, wait_seconds=_reader_wait_seconds(args)
+    ):
         _refuse_partial_state(config, allow_validate_batch_seals=True)
         states, _archives = _validate_global_state(config)
     _assert_command_registry_storage(config, states, args)
@@ -70775,7 +71064,7 @@ def _doctor_quick(args: argparse.Namespace, config: Config) -> int:
         with _locked(
             config.control / "ACTIVE",
             exclusive=False,
-            wait_seconds=float(args.wait_lock),
+            wait_seconds=_reader_wait_seconds(args),
         ):
             all_states, _archives, _absent_paths, _absent_slots = (
                 _validate_global_state_beside_absent_batch(
@@ -71154,7 +71443,7 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
     partial_detail: str | None = None
     try:
         _taken, (states, findings, rows) = _phased_registry_read(
-            config, args.wait_lock, snapshot, measure, deadline=deadline
+            config, _reader_wait_seconds(args), snapshot, measure, deadline=deadline
         )
     except _ScanTimeout as exc:
         # Partial results from the last snapshot (#1247): only the findings
@@ -71786,7 +72075,7 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
     try:
         (_states, journals, _items), (states, storage_inconsistencies, records) = (
             _phased_registry_read(
-                config, args.wait_lock, snapshot, measure, deadline=deadline
+                config, _reader_wait_seconds(args), snapshot, measure, deadline=deadline
             )
         )
     except _ScanTimeout as exc:
@@ -78114,6 +78403,17 @@ def _begin_finish(
     event_writer: _EventWriter | None = None,
     previous_state: ActiveState | None = None,
 ) -> _PreparedPrivateFinish | _PreparedDeferredFinish | None:
+    # A scoped validation finish skips the journal guard, so probe the
+    # deletion flock here, before any write: a live out-of-lock
+    # deletion for this journal refuses by name instead of blocking
+    # on the flock inside the registry scope (#2833).
+    if _finish_deletion_in_progress(journal_path):
+        raise Refusal(
+            f"finish deletion already in progress for {journal_path.name}; "
+            "state: REFUSED -- nothing was written; retry after the "
+            "deletion completes or run 'wrkslots recover'",
+            refusal_class="busy",
+        )
     vcs = _GitVcs()
     if not finish.prepared_lock_free:
         _load_archive(config, require_repository=False)
@@ -78653,8 +78953,9 @@ def _cmd_finish(args: argparse.Namespace) -> int:
     # #1367/#1276); under the lock it is reused only while the record,
     # fingerprint, and landed tips still match, else it is regathered.
     prepared_accounting = _prepare_finish_accounting(config, args.slot)
-    # Keeps the configuration locks while queueing (#2000): the handoff accounting is judged
-    # against the configuration's provisioned_allowlist and checkout layout.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the handoff accounting is judged against the
+    # configuration's provisioned_allowlist and checkout layout.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config, allow_validate_batch_seals=True)
         states, archives = _validate_global_state(config)
@@ -79768,8 +80069,9 @@ def _prepare_retirement_removal(
             # leaves the attempt in the log for the queue's rotation. This
             # append is the one record-sized lock hold of the lock-free
             # validation; the commit below re-checks the identity it leaves.
-            # Keeps the configuration locks while queueing (#2000): the
-            # removal preparation is judged from its layout/salvage policy.
+            # Queues without the configuration locks (#2833); the SHA gate pins
+            # the values judged below: the removal preparation is judged
+            # from its layout/salvage policy.
             attempt_scope = (
                 _mutation_locks(config, float(args.wait_lock))
                 if wait_deadline is None
@@ -80343,8 +80645,9 @@ def _reconcile_deleted_bind_validate_row(
     item = AbsentValidateRow(
         record.machine, record.slot, record.generation, _record_sha256(record)
     )
-    # Keeps the configuration locks while queueing (#2000): it is part of the validation-
-    # removal path, judged from the configuration's layout and storage policy.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: it is part of the validation-removal path, judged
+    # from the configuration's layout and storage policy.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
         planned = _plan_absent_validate_rows(config, (item,), owner=owner)
@@ -80830,9 +81133,9 @@ def _cmd_remove_in_scope(
                 owner=remove_owner,
             )
     wait_deadline = getattr(args, "_wait_deadline", None)
-    # Without a prepared removal this keeps the configuration locks while
-    # queueing (#2000): removal deletes/salvages judged from the config's
-    # layout, salvage remotes and hooks; a prepared removal releases.
+    # Queues without the configuration locks (#2833); the SHA gate pins the
+    # values judged below: removal deletes/salvages judged from the
+    # config's layout, salvage remotes and hooks.
     # One overall lock-wait budget for every pre-fence take of a
     # plain remove (#2146): --wait-lock used to apply per take, so a
     # teardown's four-plus takes could each wait the full budget.
@@ -80853,7 +81156,6 @@ def _cmd_remove_in_scope(
         config,
         args.wait_lock,
         deadline=wait_deadline,
-        release_config_after_check=prepared_removal is not None,
     )
     prepared_private_finish: _PreparedPrivateFinish | None = None
     prepared_deferred_finish: _PreparedDeferredFinish | None = None
@@ -81690,7 +81992,6 @@ def _finish_removal_tail(
                 config,
                 "record the completion",
                 prepared_deferred_finish.journal_path,
-                release_config_after_check=True,
                 sealed=False,
             ):
                 _refuse_partial_state(config, allow_validate_batch_seals=True)
@@ -81817,8 +82118,9 @@ def _seal_validate_batch_targets(
     ``owned_seal`` receives the exact seal file this invocation publishes.
     """
 
-    # Keeps the configuration locks while queueing (#2000): the batch seal is judged from the
-    # configuration's validation layout and exclusion policy.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the batch seal is judged from the configuration's
+    # validation layout and exclusion policy.
     with _mutation_locks(config, wait_seconds):
         _refuse_partial_state(config)
         states, archives = _validate_global_state(
@@ -82269,8 +82571,9 @@ def _remove_validate_batch_grouped(
         )
         census_budget.remaining_seconds()
     except Refusal as exc:
-        # Keeps the configuration locks while queueing (#2000): it is part of the validation-
-        # removal path, judged from the configuration's layout and salvage policy.
+        # Queues without the configuration locks (#2833); the SHA gate pins the
+        # values judged below: it is part of the validation-removal path,
+        # judged from the configuration's layout and salvage policy.
         first_prepared = contexts[prepared_slots[0][0]].prepared_finish
         assert first_prepared is not None
         with _fenced_finish_locks(
@@ -82340,9 +82643,9 @@ def _remove_validate_batch_grouped(
         )
         try:
             census_budget.remaining_seconds()
-            # Keeps the configuration locks while queueing (#2000): it is part of the
-            # validation-removal path, judged from the configuration's layout and salvage
-            # policy.
+            # Queues without the configuration locks (#2833); the SHA gate pins the
+            # values judged below: it is part of the validation-removal path,
+            # judged from the configuration's layout and salvage policy.
             # The serial shape (#2146, after #1735): revalidate under
             # the fenced bound, delete with the lock released, then
             # re-take it only to record the completion.
@@ -82780,9 +83083,9 @@ def _remove_validate_batch_in_scope(
         # take below waits its own bound, never the budget.
         _ACTIVE_REMOVE_LOCK_BUDGET.reset(_seal_token)
         try:
-            # Keeps the configuration locks while queueing (#2000): it is part of the
-            # validation-removal path, judged from the configuration's layout and salvage
-            # policy.
+            # Queues without the configuration locks (#2833); the SHA gate pins the
+            # values judged below: it is part of the validation-removal path,
+            # judged from the configuration's layout and salvage policy.
             # Post-work cleanup gets its own bounded wait, never the
             # shared pre-fence budget the work already spent (#2146
             # review): the fenced bound when this batch sealed any
@@ -85856,8 +86159,9 @@ def _interrupted_removal_journal(
 
     if _removal_journal_candidate(config, slot) is None:
         return None
-    # Keeps the configuration locks while queueing (#2000): it is part of the removal path,
-    # whose salvage and layout judgements come from the configuration.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: it is part of the removal path, whose salvage and
+    # layout judgements come from the configuration.
     with _mutation_locks(config, wait_seconds):
         return _removal_journal_candidate(config, slot)
 
@@ -91222,8 +91526,9 @@ def _frozen_release_classify(
     """
 
     coordinator, runner, handoff_writer, proof_fd = processes
-    # Keeps the configuration locks while queueing (#2000): the frozen-release classification
-    # is judged from the configuration's layout and storage policy.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the frozen-release classification is judged from the
+    # configuration's layout and storage policy.
     with _mutation_locks(config, args.wait_lock):
         _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
         _refuse_partial_state(config, allow_validate_batch_seals=True)
@@ -94986,8 +95291,9 @@ def _abandon_prepared_ownerless_agent_journal(
             "without NUL bytes"
         )
     coordinator = processes.coordinator
-    # Keeps the configuration locks while queueing (#2000): the ownerless recovery it abandons
-    # was judged from the configuration's layout and remotes.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the ownerless recovery it abandons was judged from
+    # the configuration's layout and remotes.
     with _mutation_locks(config, args.wait_lock):
         processes.assert_current(coordinator)
         _refuse_partial_state(config)
@@ -95078,8 +95384,9 @@ def _cmd_recover_ownerless_agent_worktree(args: argparse.Namespace) -> int:
         coordinator = processes.coordinator
     else:
         coordinator = _read_process_identity(os.getpid())
-    # Keeps the configuration locks while queueing (#2000): the ownerless recovery rewrites
-    # worktrees judged from the configuration's layout and remotes.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the ownerless recovery rewrites worktrees judged
+    # from the configuration's layout and remotes.
     with _mutation_locks(config, args.wait_lock), _remote_proof_scope(
         () if remote_proof is None else (remote_proof,)
     ):
@@ -97509,8 +97816,9 @@ def _cmd_recover_ownerless_agent_clone_checked(args: argparse.Namespace) -> int:
         args, "ownerless agent clone recovery"
     )
     coordinator = processes.coordinator
-    # Keeps the configuration locks while queueing (#2000): the ownerless recovery rewrites
-    # clones judged from the configuration's layout and remotes.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the ownerless recovery rewrites clones judged from
+    # the configuration's layout and remotes.
     with _mutation_locks(config, args.wait_lock):
         processes.assert_current(coordinator)
         _refuse_partial_state(config)
@@ -97784,8 +98092,9 @@ def _cmd_recover_ownerless_agent_cache(args: argparse.Namespace) -> int:
         coordinator = processes.coordinator
     else:
         coordinator = _read_process_identity(os.getpid())
-    # Keeps the configuration locks while queueing (#2000): the ownerless recovery rewrites
-    # caches judged from the configuration's cache policy and layout.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the ownerless recovery rewrites caches judged from
+    # the configuration's cache policy and layout.
     with _mutation_locks(config, args.wait_lock):
         if processes is not None:
             processes.assert_current(coordinator)
@@ -100634,8 +100943,9 @@ def _recover_absent_agent_row_item(
     Everything it prints is the single-row command's output.
     """
 
-    # Keeps the configuration locks while queueing (#2000): the absent-row recovery is judged
-    # from the configuration's layout and salvage policy.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the absent-row recovery is judged from the
+    # configuration's layout and salvage policy.
     with _mutation_locks(config, wait_seconds):
         _refuse_partial_state(config)
         if _outstanding_journals(config):
@@ -110813,8 +111123,9 @@ def _cmd_recover_absent_validate_rows(args: argparse.Namespace) -> int:
                 )
                 return 0
         lock_started = time.monotonic()
-        # Keeps the configuration locks while queueing (#2000): the absent-row recovery is
-        # judged from the configuration's layout and validation policy.
+        # Queues without the configuration locks (#2833); the SHA gate pins the
+        # values judged below: the absent-row recovery is judged from the
+        # configuration's layout and validation policy.
         with _mutation_locks(config, args.wait_lock):
             _refuse_partial_state(config)
             journals = _outstanding_journals(config, stream_events=True)
@@ -111110,8 +111421,9 @@ def _cmd_recover_ownerless_validate_batch(args: argparse.Namespace) -> int:
     prepared: list[
         tuple[str, str, str, str | None, Path, _PrivateCleanupIdentity]
     ] = []
-    # Keeps the configuration locks while queueing (#2000): the ownerless validation recovery
-    # is judged from the configuration's layout and validation policy.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the ownerless validation recovery is judged from
+    # the configuration's layout and validation policy.
     with _mutation_locks(config, args.wait_lock):
         _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
         _refuse_partial_state(config, allow_validate_batch_seals=True)
@@ -111900,8 +112212,9 @@ def _cmd_recover(
                     "still refused: " + "; ".join(_refused)
                 )
     exact_create_before_seal = False
-    # Keeps the configuration locks while queueing (#2000): the recovery it drives rewrites
-    # rows and checkouts judged from the configuration's layout, remotes and salvage policy.
+    # Queues without the configuration locks (#2833); the SHA gate pins the values
+    # judged below: the recovery it drives rewrites rows and checkouts
+    # judged from the configuration's layout, remotes and salvage policy.
     with _mutation_locks(config, args.wait_lock):
         _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
         recovered_partial = _recover_partial_updates(config, args.discard_partial)
@@ -116993,6 +117306,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return relay.host_entry()
     held_config_lock = _take_held_config_lock_variable()
+    _take_reader_reentry_variable()
     parser = _build_parser()
     values = list(sys.argv[1:] if argv is None else argv)
     if not values:

@@ -302,19 +302,137 @@ fn open_lock_file_shared(path: &Path, subject: &Path, shared: bool) -> Result<st
     Ok(file)
 }
 
-/// How long a reader defers to a waiting writer, mirroring
-/// Python `_REGISTRY_INTENT_DEFER_SECONDS`.
-const INTENT_DEFER: std::time::Duration = std::time::Duration::from_secs(10);
+/// The generous default reader wait (#2833), mirroring Python
+/// `_READER_LOCK_WAIT_FLOOR_SECONDS`.
+pub(crate) const READER_LOCK_WAIT_FLOOR: std::time::Duration =
+    std::time::Duration::from_secs(300);
 
-/// The writer-intent turnstile (#1172/#1199), mirroring Python
+/// How long a writer may hold intent in the drain phase (#2833),
+/// strictly below the reader floor. Tests may lower it through the
+/// environment seam.
+fn writer_intent_cap() -> std::time::Duration {
+    std::env::var("WRKSLOTS_TEST_WRITER_INTENT_CAP_SECONDS")
+        .ok()
+        .and_then(|text| text.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .map(|seconds| std::time::Duration::from_secs_f64(seconds.min(86400.0)))
+        .unwrap_or_else(|| std::time::Duration::from_secs(240))
+}
+
+/// The reader wait: an explicit `WRKSLOTS_WAIT_LOCK` wins (0 stays
+/// fail-fast); unset means the generous floor.
+fn reader_lock_wait() -> std::time::Duration {
+    match std::env::var("WRKSLOTS_WAIT_LOCK") {
+        Ok(_) => lock_wait(),
+        Err(_) => READER_LOCK_WAIT_FLOOR,
+    }
+}
+
+/// The re-entrancy token this process popped from its environment at
+/// first use, if its parent held the registry lock shared when it
+/// spawned this process (#2833). Read once and removed, so the token
+/// lives for one generation.
+pub(crate) fn take_reader_reentry_claim() {
+    let _ = reader_reentry_claim();
+}
+
+fn reader_reentry_claim() -> Option<&'static str> {
+    static CLAIM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CLAIM
+        .get_or_init(|| {
+            let claim = std::env::var("WRKSLOTS_HELD_READER_LOCK").ok();
+            std::env::remove_var("WRKSLOTS_HELD_READER_LOCK");
+            claim
+        })
+        .as_deref()
+}
+
+/// Whether this process is a proven re-entrant child of a current
+/// holder: unchanged parentage across a pidfd open is the ancestry
+/// evidence; the device/inode match and the shared probe are filters.
+fn reader_reentry_valid(lock_path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(claim) = reader_reentry_claim() else {
+        return false;
+    };
+    let parts: Vec<&str> = claim.split(':').collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    let (Ok(pid), Ok(device), Ok(inode)) = (
+        parts[0].parse::<i64>(),
+        parts[2].parse::<u64>(),
+        parts[3].parse::<u64>(),
+    ) else {
+        return false;
+    };
+    if rustix::process::getppid().as_raw_pid() as i64 != pid {
+        return false;
+    }
+    let Some(parent_pid) = rustix::process::Pid::from_raw(pid as i32) else {
+        return false;
+    };
+    let Ok(pidfd) =
+        rustix::process::pidfd_open(parent_pid, rustix::process::PidfdFlags::empty())
+    else {
+        return false;
+    };
+    if rustix::process::getppid().as_raw_pid() as i64 != pid {
+        return false;
+    }
+    let mut pollfds = [rustix::event::PollFd::new(
+        &pidfd,
+        rustix::event::PollFlags::IN,
+    )];
+    match rustix::event::poll(&mut pollfds, Some(std::time::Duration::ZERO)) {
+        Ok(ready) if ready > 0 => return false,
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    let Ok(metadata) = std::fs::metadata(lock_path) else {
+        return false;
+    };
+    if (metadata.dev(), metadata.ino()) != (device, inode) {
+        return false;
+    }
+    let Ok(probe) = open_lock_file(lock_path, lock_path) else {
+        return false;
+    };
+    match rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockShared) {
+        Ok(()) => {
+            let _ = rustix::fs::flock(&probe, rustix::fs::FlockOperation::Unlock);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The holder class a fresh-descriptor probe proves.
+pub(crate) fn holder_class(lock_path: &Path, waiting_exclusive: bool) -> &'static str {
+    if !waiting_exclusive {
+        return "an exclusive holder";
+    }
+    let Ok(probe) = std::fs::File::open(lock_path) else {
+        return "holder unknown";
+    };
+    match rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockShared) {
+        Ok(()) => {
+            let _ = rustix::fs::flock(&probe, rustix::fs::FlockOperation::Unlock);
+            "shared holders"
+        }
+        Err(rustix::io::Errno::WOULDBLOCK) => "an exclusive holder",
+        Err(_) => "holder unknown",
+    }
+}
+
+/// The writer-intent turnstile (#1172/#1199, #2833), mirroring Python
 /// `_enter_registry_turnstile`. Only the registry lock itself
-/// (subject `ACTIVE`) has one; its path sits beside it. A writer
-/// holds the intent lock exclusively while it polls, and returns
-/// the file to keep until the registry lock is acquired. A reader
-/// passes through shared and releases at once, deferring at most
-/// INTENT_DEFER; a reader that cannot pass in that bound proceeds
-/// anyway. Only the flock counts, never the file's existence, so
-/// a stale intent file blocks nobody. Callers that do not know
+/// (subject `ACTIVE`) has one; its path sits beside it. Both modes
+/// keep the intent file across the global acquisition, so passage
+/// plus acquisition is atomic against a writer's announcement; a
+/// proven re-entrant child skips admission. There is no time-based
+/// reader escape. Only the flock counts, never the file's existence,
+/// so a stale intent file blocks nobody. Callers that do not know
 /// the file (older releases, the other edition before its own
 /// turnstile) weaken fairness but can never deadlock.
 fn enter_turnstile(
@@ -322,12 +440,15 @@ fn enter_turnstile(
     subject: &Path,
     exclusive: bool,
     deadline: std::time::Instant,
-) -> Result<Option<std::fs::File>> {
+) -> Result<(Option<std::fs::File>, std::time::Instant)> {
     if subject.file_name().is_none_or(|name| name != "ACTIVE") || thread_holds(path) {
-        return Ok(None);
+        return Ok((None, std::time::Instant::now()));
+    }
+    if !exclusive && reader_reentry_valid(path) {
+        return Ok((None, std::time::Instant::now()));
     }
     let Some(parent) = subject.parent() else {
-        return Ok(None);
+        return Ok((None, std::time::Instant::now()));
     };
     let intent_path = parent.join("ACTIVE.global.intent.lock");
     let file = match open_lock_file_shared(&intent_path, &intent_path, !exclusive) {
@@ -336,30 +457,38 @@ fn enter_turnstile(
             if !exclusive && !intent_path.exists() {
                 // Fairness only: no writer has ever queued here,
                 // and the registry lock still excludes writers.
-                return Ok(None);
+                return Ok((None, std::time::Instant::now()));
             }
             return Err(error);
         }
     };
-    if exclusive {
-        match flock_wait(&file, deadline) {
-            Ok(()) => {
-                lock_order_acquire("ACTIVE.global.intent")?;
-                Ok(Some(file))
-            }
-            Err(_) => Err(format!(
-                "state lock is busy for {}; another writer is waiting for it; retry after the current command exits",
-                subject.display()
-            )),
-        }
+    let started = std::time::Instant::now();
+    let waited = if exclusive {
+        flock_wait(&file, deadline)
     } else {
-        let defer_until = std::cmp::min(deadline, std::time::Instant::now() + INTENT_DEFER);
-        if flock_wait_shared(&file, defer_until).is_ok() {
+        flock_wait_shared(&file, deadline)
+    };
+    match waited {
+        Ok(()) => {
             lock_order_acquire("ACTIVE.global.intent")?;
-            lock_order_release("ACTIVE.global.intent");
-            let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
+            Ok((Some(file), std::time::Instant::now()))
         }
-        Ok(None)
+        Err(_) => {
+            let seconds = started.elapsed().as_secs_f64();
+            if exclusive {
+                Err(format!(
+                    "state lock is busy for {}; waited {seconds:.1}s for the writer-intent lock {}; another writer is waiting; retry after the current command exits",
+                    subject.display(),
+                    intent_path.display()
+                ))
+            } else {
+                Err(format!(
+                    "state lock is busy for {}; waited {seconds:.1}s queued behind a waiting writer at {}; retry after the current command exits",
+                    subject.display(),
+                    intent_path.display()
+                ))
+            }
+        }
     }
 }
 
@@ -374,9 +503,16 @@ pub(crate) fn acquire_lock_with_deadline(
 ) -> Result<Flock> {
     let file = open_lock_file(path, subject)?;
     // Hold the writer-intent turnstile while polling, then close
-    // it once the registry lock is acquired (#1199).
-    let _intent = enter_turnstile(path, subject, true, deadline)?;
-    match flock_wait(&file, deadline) {
+    // it once the registry lock is acquired (#1199). The intent
+    // hold in the drain phase is capped (#2833): at the cap the
+    // writer drops intent and refuses by name.
+    let global_started = std::time::Instant::now();
+    let (_intent, intent_granted_at) = enter_turnstile(path, subject, true, deadline)?;
+    let cap_deadline = _intent
+        .as_ref()
+        .map(|_| intent_granted_at + writer_intent_cap());
+    let global_deadline = cap_deadline.map_or(deadline, |cap| cap.min(deadline));
+    match flock_wait(&file, global_deadline) {
         Ok(()) => {
             if let Some(name) = lock_order_class(path) {
                 // A violation refusal must not leak the intent record:
@@ -399,40 +535,61 @@ pub(crate) fn acquire_lock_with_deadline(
         }
         Err(_) => {
             lock_order_release("ACTIVE.global.intent");
-            Err(format!(
-                "state lock is busy for {}; retry after the current command exits",
-                subject.display()
-            ))
+            let seconds = global_started.elapsed().as_secs_f64();
+            let class = holder_class(path, true);
+            if cap_deadline.is_some_and(|cap| cap < deadline && std::time::Instant::now() >= cap)
+            {
+                Err(format!(
+                    "state lock is busy for {}; waited {seconds:.1}s for {}; held by {class} at refusal, and the writer-intent limit was reached; retry after the current command exits",
+                    subject.display(),
+                    path.display()
+                ))
+            } else {
+                Err(format!(
+                    "state lock is busy for {}; waited {seconds:.1}s for {}; held by {class} at refusal; retry after the current command exits",
+                    subject.display(),
+                    path.display()
+                ))
+            }
         }
     }
 }
 
 /// As `acquire_lock`, for a shared lock on `path` (#1200): readers may
-/// hold it together, and no writer holds it while they do. It waits as
-/// long as `acquire_lock` (`WRKSLOTS_WAIT_LOCK`). No reader measures under
-/// it any more (#2468); the turnstile tests still take it.
+/// hold it together, and no writer holds it while they do. It waits
+/// the reader bound (`WRKSLOTS_WAIT_LOCK`, else the generous floor,
+/// #2833). No reader measures under it any more (#2468); the
+/// turnstile tests still take it.
 #[cfg(test)]
 pub(crate) fn acquire_shared_lock(path: &Path, subject: &Path) -> Result<Flock> {
     let file = open_lock_file_shared(path, subject, true)?;
-    let deadline = std::time::Instant::now() + lock_wait();
-    // Pass the writer-intent turnstile first (#1199/#1200): a
-    // reader arriving after a waiting writer queues behind it.
-    let _passed = enter_turnstile(path, subject, false, deadline)?;
+    let deadline = std::time::Instant::now() + reader_lock_wait();
+    // Hold admission shared across the global acquisition (#2833):
+    // a reader arriving after a waiting writer queues behind it.
+    let started = std::time::Instant::now();
+    let (_intent, _granted_at) = enter_turnstile(path, subject, false, deadline)?;
     match flock_wait_shared(&file, deadline) {
         Ok(()) => {
             if let Some(name) = lock_order_class(path) {
                 lock_order_acquire(name)?;
             }
+            drop(_intent);
+            lock_order_release("ACTIVE.global.intent");
             held_lock_acquire(path);
             Ok(Flock {
                 _file: file,
                 path: path.to_path_buf(),
             })
         }
-        Err(_) => Err(format!(
-            "state lock is busy for {}; retry after the current command exits",
-            subject.display()
-        )),
+        Err(_) => {
+            lock_order_release("ACTIVE.global.intent");
+            Err(format!(
+                "state lock is busy for {}; waited {:.1}s for {}; held by an exclusive holder at refusal; retry after the current command exits",
+                subject.display(),
+                started.elapsed().as_secs_f64(),
+                path.display()
+            ))
+        }
     }
 }
 
@@ -1706,6 +1863,57 @@ mod lock_wait_tests {
         let (subject, lock_path, dir) = turnstile_fixture("stale");
         std::fs::write(dir.join("ACTIVE.global.intent.lock"), "").unwrap();
         let reader = acquire_shared_lock(&lock_path, &subject).unwrap();
+        drop(reader);
+        let _writer = acquire_lock(&lock_path, &subject).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reader_queues_behind_waiting_writer_and_refuses_by_name() {
+        let (subject, lock_path, dir) = turnstile_fixture("reader-waits");
+        let intent = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("ACTIVE.global.intent.lock"))
+            .unwrap();
+        rustix::fs::flock(&intent, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        std::env::set_var("WRKSLOTS_WAIT_LOCK", "0");
+        let error = match acquire_shared_lock(&lock_path, &subject) {
+            Ok(_) => panic!("reader must queue behind the waiting writer"),
+            Err(error) => error,
+        };
+        std::env::remove_var("WRKSLOTS_WAIT_LOCK");
+        assert!(error.contains("queued behind a waiting writer"), "{error}");
+        drop(intent);
+        let _reader = acquire_shared_lock(&lock_path, &subject).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_intent_cap_refuses_and_admits_queued_reader() {
+        let (subject, lock_path, dir) = turnstile_fixture("cap");
+        let reader = acquire_shared_lock(&lock_path, &subject).unwrap();
+        std::env::set_var("WRKSLOTS_TEST_WRITER_INTENT_CAP_SECONDS", "0.2");
+        let (writer_subject, writer_lock) = (subject.clone(), lock_path.clone());
+        let writer = std::thread::spawn(move || {
+            acquire_lock_with_deadline(
+                &writer_lock,
+                &writer_subject,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let queued = acquire_shared_lock(&lock_path, &subject);
+        assert!(queued.is_ok(), "queued reader admitted after the cap");
+        drop(queued);
+        let error = match writer.join().unwrap() {
+            Ok(_) => panic!("writer must refuse at the intent cap"),
+            Err(error) => error,
+        };
+        std::env::remove_var("WRKSLOTS_TEST_WRITER_INTENT_CAP_SECONDS");
+        assert!(error.contains("writer-intent limit was reached"), "{error}");
         drop(reader);
         let _writer = acquire_lock(&lock_path, &subject).unwrap();
         let _ = std::fs::remove_dir_all(&dir);

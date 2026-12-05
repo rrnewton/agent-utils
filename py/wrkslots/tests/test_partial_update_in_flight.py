@@ -150,7 +150,6 @@ def _peer_finishes_at_the_lock(
         *,
         deadline: float | None = None,
         shared: bool = False,
-        release_config_after_check: bool = False,
     ) -> Iterator[None]:
         if not shared and temp.exists():
             temp.unlink()
@@ -160,7 +159,6 @@ def _peer_finishes_at_the_lock(
             wait_seconds,
             deadline=deadline,
             shared=shared,
-            release_config_after_check=release_config_after_check,
         ):
             yield
 
@@ -241,7 +239,7 @@ sys.path.insert(0, sys.argv[1])
 from wrkslots import cli
 project, ready, release = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
 config = cli._load_config(str(project), None)
-with cli._mutation_locks(config, 60.0, release_config_after_check=True):
+with cli._mutation_locks(config, 60.0):
     events = config.control / "EVENTS.testhost"
     sequence = max(int(p.name.split(".")[0]) for p in events.glob("*.json")) + 1
     temp = events / f"{sequence:020d}.json.tmp.{os.getpid()}.{os.urandom(16).hex()}"

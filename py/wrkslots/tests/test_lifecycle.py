@@ -59613,7 +59613,6 @@ def test_register_and_adopt_git_work_under_locks_does_not_grow_with_rows(
         *,
         deadline: float | None = None,
         shared: bool = False,
-        release_config_after_check: bool = False,
     ) -> Iterator[None]:
         nonlocal held
         with original_locks(
@@ -59621,7 +59620,6 @@ def test_register_and_adopt_git_work_under_locks_does_not_grow_with_rows(
             wait_seconds,
             deadline=deadline,
             shared=shared,
-            release_config_after_check=release_config_after_check,
         ):
             start = len(cwds)
             held = True
@@ -63897,14 +63895,12 @@ def test_remove_runs_its_lsof_scan_before_taking_the_registry_lock(
         *,
         deadline: float | None = None,
         shared: bool = False,
-        release_config_after_check: bool = False,
     ) -> Iterator[None]:
         with original_locks(
             config,
             wait_seconds,
             deadline=deadline,
             shared=shared,
-            release_config_after_check=release_config_after_check,
         ):
             depth[0] += 1
             try:
@@ -64016,7 +64012,6 @@ def test_remove_finds_a_use_that_began_during_its_lock_wait(
         *,
         deadline: float | None = None,
         shared: bool = False,
-        release_config_after_check: bool = False,
     ) -> Iterator[None]:
         if scanned and not entered:
             entered.append(
@@ -64027,7 +64022,6 @@ def test_remove_finds_a_use_that_began_during_its_lock_wait(
             wait_seconds,
             deadline=deadline,
             shared=shared,
-            release_config_after_check=release_config_after_check,
         ):
             yield
 
@@ -71185,14 +71179,12 @@ def test_agent_remove_runs_no_process_scan_under_the_registry_locks(
         *,
         deadline: float | None = None,
         shared: bool = False,
-        release_config_after_check: bool = False,
     ) -> Iterator[None]:
         with real_locks(
             config,
             wait_seconds,
             deadline=deadline,
             shared=shared,
-            release_config_after_check=release_config_after_check,
         ):
             held[0] += 1
             try:

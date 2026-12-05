@@ -1615,7 +1615,8 @@ pub(crate) fn load_cfg(
     root: Option<&Path>,
     machine_override: Option<&str>,
 ) -> Result<(Cfg, String)> {
-    let config = load_config(root, machine_override)?;
+    let (config, config_sha256) =
+        crate::config_validate::load_config_with_sha(root, machine_override)?;
     let text = |key: &str| -> Result<String> {
         config
             .get(key)
@@ -1628,13 +1629,6 @@ pub(crate) fn load_cfg(
     let worktrees_path = PathBuf::from(text("worktrees")?);
     let (eden_backing_root, eden_backing_paths) =
         eden_backing_config(&config, &control_path, &worktrees_path);
-    let config_sha256 = {
-        use sha2::{Digest, Sha256};
-        let path = PathBuf::from(text("root")?).join(".wrkslots.yml");
-        std::fs::read(&path)
-            .map(|bytes| format!("{:x}", Sha256::digest(&bytes)))
-            .unwrap_or_default()
-    };
     let cfg = Cfg {
         config_sha256,
         root: PathBuf::from(text("root")?),

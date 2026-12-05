@@ -1775,6 +1775,16 @@ fn normpath_absolute(raw: &str) -> String {
 }
 
 pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -> Result<Value> {
+    Ok(load_config_with_sha(root, machine_override)?.0)
+}
+
+/// As `load_config`, plus the SHA-256 of the same bytes it parsed
+/// (#2833): the mutation-lock gate compares the bytes the check
+/// actually read, never a second read.
+pub(crate) fn load_config_with_sha(
+    root: Option<&Path>,
+    machine_override: Option<&str>,
+) -> Result<(Value, String)> {
     let root = discover_root(root)?;
     let path = root.join(".wrkslots.yml");
     refuse_symlink(&path, "configuration")?;
@@ -1785,6 +1795,10 @@ pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -
             format!("cannot read configuration {}: {error}", path.display())
         }
     })?;
+    let config_sha256 = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    };
     let (document, _format) = yamlconfig::load_document(&text)
         .map_err(|error| format!("configuration is malformed: {}: {error}", path.display()))?;
     let raw = document
@@ -2199,7 +2213,7 @@ pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -
             .expect("config payload object")
             .insert("kache".to_owned(), value);
     }
-    Ok(payload)
+    Ok((payload, config_sha256))
 }
 
 /// One declared SSH path field (#1940): absolute, no shell metacharacters.

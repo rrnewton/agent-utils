@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 use crate::active_state::{load_cfg, slot_directory, Cfg};
 use crate::config_validate::{load_config, validate_name};
 use crate::ensure_states::{
-    acquire_lock, append_event, atomic_write_json, ensure_event_log,
-    refuse_partial_state_allow_seals, require_fixture, utc_now,
+    append_event, atomic_write_json, ensure_event_log, refuse_partial_state_allow_seals,
+    require_fixture, utc_now,
 };
 use crate::hold_write::validate_global;
 use crate::journals_state::parse_journals;
@@ -1081,20 +1081,14 @@ fn create_slot_inner(
             ),
         });
     }
-    // Global lock order (#2000): the configuration locks first, then
-    // the ACTIVE registry locks, as the Python edition's mutation
+    // Global lock order (#2000, #2833): the configuration check
+    // first, released before queueing, then the ACTIVE registry
+    // locks with the SHA gate, as the Python edition's mutation
     // locks take them. This create used to take the ACTIVE locks
     // first, which inverted against every Python mutation and could
     // deadlock cross-edition until a wait timed out.
-    let _config_lock = crate::hold_write::acquire_config_lock(&cfg)?;
-    let _global = acquire_lock(
-        &cfg.control.join("ACTIVE.global.lock"),
-        &cfg.control.join("ACTIVE"),
-    )?;
-    let _machine = acquire_lock(
-        &cfg.control.join(format!("ACTIVE.{selected}.json.lock")),
-        &cfg.control.join(format!("ACTIVE.{selected}.json")),
-    )?;
+    let _locks =
+        crate::hold_write::acquire_mutation_locks(root, machine_override, &cfg, &selected)?;
     refuse_partial_state_allow_seals(&cfg.control)?;
     if !crate::heartbeat_write::seal_paths(&cfg).is_empty() {
         return Err(

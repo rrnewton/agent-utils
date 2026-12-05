@@ -4468,17 +4468,31 @@ into a slice of its own. `wrkslots limits show` prints the current values; `clea
 Every command that reads or changes the registry takes the project's registry lock: readers
 (`status`, `doctor`, `audit`, `unpushed`) share it, and a mutation (`create`, `adopt`, `remove`,
 `heartbeat`, ...) takes it alone. `--wait-lock SECONDS` says how long a command waits for it
-before refusing as busy (default: no wait).
+before refusing as busy. By default a mutation waits 30 seconds, a top-level reader waits
+300 seconds, and a heartbeat waits the shorter of 10 seconds and a third of its slot's
+time-to-live; an explicit `--wait-lock 0` fails immediately. A refusal names the lock, how long
+the command waited, and whether shared readers, an exclusive holder, or another waiting writer
+held it, and says to retry.
 
 A mutation that is waiting for the lock announces itself, and a reader that arrives after it
 waits behind it instead of joining the readers already inside, so a steady stream of
 overlapping readers cannot hold a mutation off: it waits at most for the readers that were
 already reading. The announcement is a lock on `ACTIVE.global.intent.lock` in the control
-directory, held only while the mutation waits. The file may stay behind and means nothing on
-its own; a mutation that dies drops its lock with its process. A reader defers to a waiting
-mutation for at most 10 seconds and then reads anyway, and a release that does not know the
-file reads and writes as it always did, so mixed releases on one registry never wait for each
-other indefinitely.
+directory, held only while the mutation waits, and for at most 240 seconds in the drain phase:
+past that the mutation drops the announcement and refuses by name, so one wedged reader cannot
+block every new reader for a long deadline. The file may stay behind and means nothing on
+its own; a mutation that dies drops its lock with its process. A reader never barges past a
+waiting mutation on a timer. The one exception is a proven re-entrant child: while a process
+holds the shared lock, subprocesses wrkslots spawns for it carry a one-generation token, and a
+direct child presenting it with unchanged parentage reads alongside its parent. A release that
+does not know the announcement file reads and writes as it always did, so mixed releases on one
+registry never wait for each other indefinitely, though an older reader can still delay a newer
+writer until it upgrades.
+
+Mutations check the configuration under its locks, release those locks, and only then queue for
+the registry lock; under the registry lock they re-check the configuration file's hash before
+writing, so a configuration changed while a command queued refuses by name with nothing written
+instead of feeding the write. No mutation holds `config.lock` while it queues.
 
 Mutations keep their hold short too. `adopt` and `create` validate the whole registry -- every
 shard, the archive, the event history and every slot's storage -- before they take the lock.

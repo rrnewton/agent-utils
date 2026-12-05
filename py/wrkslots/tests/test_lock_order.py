@@ -332,10 +332,12 @@ def test_old_and_new_writer_reader_pairings_complete(
 ) -> None:
     """Old writer vs new reader, and new writer vs old reader (#2000).
 
-    The writer queues behind a shared registry reader; the other
-    edition's status read completes meanwhile (its turnstile deferral
-    is bounded), then every party completes once the reader releases.
-    The writer_old=True pairing is a compatibility check only: the old
+    The writer queues behind a shared registry reader. With a new
+    writer, the old edition's status read still completes meanwhile
+    (its turnstile deferral is bounded). With an old writer, the new
+    status read queues at admission behind the writer instead of
+    barging (#2833) and completes once the writer has run. The
+    writer_old=True pairing is a compatibility check only: the old
     binary holds its configuration flock while queueing by design, so
     it proves the two orders interleave without deadlock, not the fix.
     """
@@ -348,17 +350,30 @@ def test_old_and_new_writer_reader_pairings_complete(
         _heartbeat_argv("slot01", "codex-1"),
         old_tree=old_tree if writer_old else None,
     )
+    status_party: subprocess.Popen[str] | None = None
     try:
         _wait_for(lambda: _intent_held(control), "the writer never queued", writer)
         if not writer_old:
             assert _flock_free(project, _FLAGS_DIR)
-        _status_completes(project, old_tree=None if writer_old else old_tree)
-        assert writer.poll() is None
+            _status_completes(project, old_tree=old_tree)
+            assert writer.poll() is None
+        else:
+            status_party = _spawn(project, ["status"])
+            _wait_for(
+                lambda: status_party.poll() is None and _intent_held(control),
+                "the new status read did not queue",
+                status_party,
+                writer,
+            )
+            assert writer.poll() is None
     finally:
         os.close(reader)
     out, err = writer.communicate(timeout=300)
     assert writer.returncode == 0, err
     assert "heartbeat slot=slot01 generation=1" in out
+    if status_party is not None:
+        _out, err = status_party.communicate(timeout=300)
+        assert status_party.returncode == 0, err
 
 
 def test_old_and_new_heartbeats_racing_one_registry_both_complete(
@@ -587,7 +602,7 @@ def _force_busy_then(
 
     @_contextlib.contextmanager
     def mutating_locks(config: object, wait_seconds: float, **kwargs: object) -> _Iterator[None]:
-        if kwargs.get("release_config_after_check") and not calls:
+        if not calls:
             calls.append(1)
             if mutate == "config":
                 config_path = project / ".wrkslots.yml"

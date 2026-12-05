@@ -149,28 +149,6 @@ pub(crate) fn acquire_mutation_locks(
     )
 }
 
-/// As `acquire_mutation_locks`, but the configuration locks are
-/// released right after the configuration re-check, so the caller
-/// queues for the registry locks holding nothing (#2000, mirroring
-/// the Python edition's `release_config_after_check`). Only callers
-/// whose locked section re-judges one record and writes no
-/// configuration-derived value may use it.
-pub(crate) fn acquire_mutation_locks_releasing_config(
-    root: Option<&Path>,
-    machine_override: Option<&str>,
-    cfg: &Cfg,
-    selected: &str,
-) -> Result<MutationLocks> {
-    acquire_mutation_locks_inner(
-        root,
-        machine_override,
-        cfg,
-        selected,
-        crate::ensure_states::lock_wait(),
-        true,
-    )
-}
-
 pub(crate) fn acquire_mutation_locks_with_wait(
     root: Option<&Path>,
     machine_override: Option<&str>,
@@ -178,19 +156,30 @@ pub(crate) fn acquire_mutation_locks_with_wait(
     selected: &str,
     wait: std::time::Duration,
 ) -> Result<MutationLocks> {
-    acquire_mutation_locks_inner(root, machine_override, cfg, selected, wait, false)
+    acquire_mutation_locks_inner(root, machine_override, cfg, selected, wait)
 }
 
-/// As `acquire_mutation_locks_with_wait`, releasing the configuration
-/// locks after the re-check (#2000).
-pub(crate) fn acquire_mutation_locks_with_wait_releasing_config(
-    root: Option<&Path>,
-    machine_override: Option<&str>,
-    cfg: &Cfg,
-    selected: &str,
-    wait: std::time::Duration,
-) -> Result<MutationLocks> {
-    acquire_mutation_locks_inner(root, machine_override, cfg, selected, wait, true)
+/// Whether a reloaded configuration still matches the starting one:
+/// the configuration file's SHA-256 (mirroring the Python registry
+/// identity's `config_sha256`) plus every field this edition's `Cfg`
+/// carries. A hand-built fixture `Cfg` has no file hash; the field
+/// comparison still gates it. Anything the Rust `Cfg` does not carry
+/// at all is covered by the file hash, because `load_cfg` hashes the
+/// bytes it parsed (#2833).
+fn cfg_matches(reloaded: &Cfg, reloaded_selected: &str, cfg: &Cfg, selected: &str) -> bool {
+    reloaded_selected == selected
+        && reloaded.root == cfg.root
+        && reloaded.control == cfg.control
+        && reloaded.worktrees == cfg.worktrees
+        && reloaded.layout == cfg.layout
+        && reloaded.default_remote == cfg.default_remote
+        && reloaded.default_landed_ref == cfg.default_landed_ref
+        && reloaded.machine == cfg.machine
+        && reloaded.harness_repo == cfg.harness_repo
+        && reloaded.eden_mount_root == cfg.eden_mount_root
+        && reloaded.validation_exclusion_roots == cfg.validation_exclusion_roots
+        && reloaded.remote_ssh_commands == cfg.remote_ssh_commands
+        && (cfg.config_sha256.is_empty() || reloaded.config_sha256 == cfg.config_sha256)
 }
 
 fn acquire_mutation_locks_inner(
@@ -199,45 +188,24 @@ fn acquire_mutation_locks_inner(
     cfg: &Cfg,
     selected: &str,
     wait: std::time::Duration,
-    release_config_after_check: bool,
 ) -> Result<MutationLocks> {
     // One shared deadline across the config, global and machine locks
     // (#1808 review), as in the Python edition's _mutation_locks: the
     // caller's wait bounds the whole acquisition, never each lock.
+    // The config pair is held only for the re-check and released
+    // before queueing (#2833); the SHA gate under global+machine
+    // proves the checked configuration is still current.
     let deadline = std::time::Instant::now() + wait;
-    let config = acquire_config_lock_with_deadline(cfg, deadline)?;
-    let (reloaded, reloaded_selected) = load_cfg(root, machine_override)?;
-    // Real identity gate (#2000): the configuration file's SHA-256
-    // (mirroring the Python registry identity's `config_sha256`) plus
-    // every field this edition's `Cfg` carries, not only the six
-    // path/layout fields this check used to compare. A hand-built
-    // fixture `Cfg` has no file hash; the field comparison still gates
-    // it. Anything the Rust `Cfg` does not carry at all is covered by
-    // the file hash, because `load_cfg` hashes the file it loaded.
-    if reloaded_selected != selected
-        || reloaded.root != cfg.root
-        || reloaded.control != cfg.control
-        || reloaded.worktrees != cfg.worktrees
-        || reloaded.layout != cfg.layout
-        || reloaded.default_remote != cfg.default_remote
-        || reloaded.default_landed_ref != cfg.default_landed_ref
-        || reloaded.machine != cfg.machine
-        || reloaded.harness_repo != cfg.harness_repo
-        || reloaded.eden_mount_root != cfg.eden_mount_root
-        || reloaded.validation_exclusion_roots != cfg.validation_exclusion_roots
-        || reloaded.remote_ssh_commands != cfg.remote_ssh_commands
-        || (!cfg.config_sha256.is_empty() && reloaded.config_sha256 != cfg.config_sha256)
-    {
-        return Err(
-            "configuration changed while this command was starting; rerun so it uses one coherent policy"
-                .to_string(),
-        );
-    }
-    let config = if release_config_after_check {
-        drop(config);
-        None
-    } else {
-        Some(config)
+    let config_sha256 = {
+        let _config = acquire_config_lock_with_deadline(cfg, deadline)?;
+        let (reloaded, reloaded_selected) = load_cfg(root, machine_override)?;
+        if !cfg_matches(&reloaded, &reloaded_selected, cfg, selected) {
+            return Err(
+                "configuration changed while this command was starting; rerun so it uses one coherent policy"
+                    .to_string(),
+            );
+        }
+        reloaded.config_sha256
     };
     let global = crate::ensure_states::acquire_lock_with_deadline(
         &cfg.control.join("ACTIVE.global.lock"),
@@ -249,8 +217,17 @@ fn acquire_mutation_locks_inner(
         &cfg.control.join(format!("ACTIVE.{selected}.json")),
         deadline,
     )?;
+    let (gated, gated_selected) = load_cfg(root, machine_override)?;
+    if !cfg_matches(&gated, &gated_selected, cfg, selected)
+        || (!config_sha256.is_empty() && gated.config_sha256 != config_sha256)
+    {
+        return Err(
+            "configuration changed while this command was queueing for its locks. state: REFUSED -- nothing was written"
+                .to_string(),
+        );
+    }
     Ok(MutationLocks {
-        _config: config,
+        _config: None,
         _global: global,
         _machine: machine,
     })
@@ -615,18 +592,24 @@ pub(crate) fn acquire_config_lock_with_deadline(
     // Dual lock in the fixed order (#1808-D): the legacy flock on the
     // project root directory first (the lock every released version
     // takes), then the dedicated config.lock file, one shared deadline.
+    let started = std::time::Instant::now();
+    let busy = |member: &Path, member_name: &str| {
+        format!(
+            "configuration lock is busy for {}; waited {:.1}s for the {} lock; held by {} at refusal; retry after the other wrkslots mutation exits",
+            member.display(),
+            started.elapsed().as_secs_f64(),
+            member_name,
+            crate::ensure_states::holder_class(member, true)
+        )
+    };
     let file = std::fs::File::open(&cfg.root).map_err(|error| {
         format!(
             "cannot open configuration lock {}: {error}",
             cfg.root.display()
         )
     })?;
-    crate::ensure_states::flock_wait(&file, deadline).map_err(|_| {
-        format!(
-            "configuration lock is busy for {}; retry after the other wrkslots mutation exits",
-            cfg.root.display()
-        )
-    })?;
+    crate::ensure_states::flock_wait(&file, deadline)
+        .map_err(|_| busy(&cfg.root, "project-root"))?;
     crate::ensure_states::lock_order_acquire("project-root")?;
     let lock_file_path = cfg.control.join("config.lock");
     let config_file = std::fs::OpenOptions::new()
@@ -658,10 +641,7 @@ pub(crate) fn acquire_config_lock_with_deadline(
         }
         Err(_) => {
             crate::ensure_states::lock_order_release("project-root");
-            Err(format!(
-                "configuration lock is busy for {}; retry after the other wrkslots mutation exits",
-                lock_file_path.display()
-            ))
+            Err(busy(&lock_file_path, "config.lock"))
         }
     }
 }

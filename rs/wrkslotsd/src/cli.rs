@@ -2182,6 +2182,7 @@ pub fn run() -> u8 {
         std::env::remove_var("WRKSLOTS_RELAY_HOST");
         return crate::relay::host_entry();
     }
+    crate::ensure_states::take_reader_reentry_claim();
     let argv: Vec<String> = std::env::args().collect();
     let raw_arguments: Vec<String> = argv.iter().skip(1).cloned().collect();
     let command = match translate_python_argv(argv) {

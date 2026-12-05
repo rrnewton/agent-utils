@@ -388,30 +388,37 @@ def test_stale_intent_file_does_not_block_readers_or_writers(tmp_path: Path) -> 
         pass
 
 
-def test_reader_defers_to_a_stuck_writer_intent_only_briefly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_reader_queues_behind_a_stuck_writer_intent_and_refuses_by_name(
+    tmp_path: Path,
 ) -> None:
     subject = tmp_path / "ACTIVE"
     intent = wrkslots_cli._registry_intent_path(subject)
     assert intent is not None
-    monkeypatch.setattr(wrkslots_cli, "_REGISTRY_INTENT_DEFER_SECONDS", 0.5)
     fd = os.open(intent, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        # A writer that announced itself and never proceeds.
+        # A writer that announced itself and never proceeds: no reader
+        # barges past it on a timer (#2833).
         fcntl.flock(fd, fcntl.LOCK_EX)
-        started = time.monotonic()
-        with wrkslots_cli._locked(subject, exclusive=False, wait_seconds=10):
-            waited = time.monotonic() - started
-        # A zero-wait reader does not defer at all.
-        with wrkslots_cli._locked(subject, exclusive=False, wait_seconds=0):
-            pass
+        with pytest.raises(
+            wrkslots_cli._LockBusy, match="queued behind a waiting writer"
+        ):
+            with wrkslots_cli._locked(subject, exclusive=False, wait_seconds=0.2):
+                pass
+        # A zero-wait reader refuses at once instead of reading.
+        with pytest.raises(
+            wrkslots_cli._LockBusy, match="queued behind a waiting writer"
+        ):
+            with wrkslots_cli._locked(subject, exclusive=False, wait_seconds=0):
+                pass
         # Another writer queues behind it and reports busy by name.
         with pytest.raises(wrkslots_cli.Refusal, match="another writer is waiting"):
             with wrkslots_cli._locked(subject, exclusive=True, wait_seconds=0.2):
                 pass
     finally:
         os.close(fd)
-    assert 0.4 <= waited < 5, waited
+    # Once the announcement drops, readers pass again.
+    with wrkslots_cli._locked(subject, exclusive=False, wait_seconds=0):
+        pass
 
 
 def test_nested_reader_does_not_queue_behind_a_writer_waiting_for_it(tmp_path: Path) -> None:
