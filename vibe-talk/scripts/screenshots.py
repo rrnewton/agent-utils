@@ -5116,8 +5116,16 @@ def _act_thread_card_binding(driver: Driver) -> None:
         timeout=15_000,
     )
     threads = _binding_posts(driver)
-    # The picker gains its Threads option when the thread directory lands; wait for it
-    # rather than racing the poll that brings it.
+    # Threading support is learned from the client config at load, before these posts
+    # formed any thread: reload so the picker gains its Threads option, then wait for
+    # the directory to land rather than racing it.
+    driver.load(with_token=True)
+    page.wait_for_function("() => window.__visible('control-pane')", timeout=10_000)
+    _ensure_pane(driver, "pane-discord")
+    page.wait_for_function(
+        "() => document.querySelectorAll('#discord-log > li[data-id]').length > 0 && !window.__visible('channel-loading')",
+        timeout=15_000,
+    )
     page.wait_for_function(
         "() => [...document.querySelectorAll('#thread-select option')].some((o) => o.value === 'threads')",
         timeout=60_000,
