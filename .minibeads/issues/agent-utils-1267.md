@@ -8,7 +8,7 @@ labels:
 - wrkslots
 - test-robustness
 created_at: 2026-11-10T22:46:59+00:00
-updated_at: 2026-12-04T23:10:00-05:00
+updated_at: 2026-12-05T00:21:00-05:00
 ---
 
 # Description
@@ -56,3 +56,4 @@ Filed by the test-robustness audit lane (mu-testaudit) at owner priority. Relate
 - `test_recover_finishes_an_image_slot_removal_interrupted_at_its_fence[after-path-fence]` (`python-lifecycle.host` shard-2, mu-roles gate5 e4951e45): remove/recover budget family; solo-green (both params, 130s). Marked `load_quarantine`. `test_remove_agent_batch_removes_disk_image_slots[8]` from the same gate was already covered.
 - `test_audit_census_resume_state_matches_python`: under gate load the bounded census exhausted its budget and the editions folded that into different audit verdicts (Rust UNKNOWN, Python an attention verdict). That verdict difference is a product parity gap tracked as #1310 wrkslots-census-verdict-parity; marked `load_quarantine` until #1310 makes both editions agree under an intentionally exhausted budget.
 - `test_lifecycle.py::test_bounded_lsof_reports_installed_binary_file_and_alias_matches` (`python-lifecycle.host` shard-1, gate run 1796441675508259190-4e38eac7, 2026-12-04, cl-flaketriage): lsof under a real 22 s `_ReadOnlyCommandBudget` ran out ("privileged read-only census exceeded 21.9997s") at step load1 146 to 190. Not quarantined: the fix is #2806 (inject the budget or clock). Quarantine it here only if it fails again before #2806 lands.
+- `test_lifecycle.py::test_bounded_lsof_reports_installed_binary_file_and_alias_matches`, update 2026-12-05 (cl-flaketriage): now marked `load_quarantine`. After the first red it failed the same way on an unrelated head, b0d212762: in its gate 1796444554703032682-091eccd2 and alone in its rerun 1796447066474548401-421dc0f5. That makes three reds on two heads at load1 146 to 243. It comes out with #2806's fix (P1).
