@@ -10598,7 +10598,7 @@ SCENES: tuple[Scene, ...] = (
                 "const range = document.createRange(); range.selectNodeContents(textNode); "
                 "const text = range.getBoundingClientRect(); "
                 "const chip = card.querySelector('.side-card-open').getBoundingClientRect(); "
-                "const gap = parseFloat(getComputedStyle(card).columnGap) || 0; return text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= gap + 1; })()",
+                "const gap = parseFloat(getComputedStyle(card).columnGap) || 0; const box = marker.getBoundingClientRect(); if (!(text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= gap + 1)) throw new Error(JSON.stringify({gap, dist: chip.left - text.right, textRight: text.right, boxRight: box.right, boxWidth: box.width, chipLeft: chip.left})); return true; })()",
             ),
             (
                 "the pinned marker overlaps neither age nor title and adds no line",
