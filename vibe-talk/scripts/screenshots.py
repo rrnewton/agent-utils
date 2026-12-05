@@ -5116,11 +5116,17 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
     page = driver.page
     driver.load(with_token=True)
     page.wait_for_function("() => window.__visible('control-pane')", timeout=10_000)
-    # A kept Discuss panel (restored open from an earlier scene) covers the view
-    # switch and stalls pane rotation: close it first, then wait for the pane itself.
+    # A kept Discuss panel (restored open from an earlier scene) can leave the docs
+    # pane showing after this reload: close it if it is up, then rotate the view
+    # switch until the Discord pane shows (pressing blindly races its own check).
     if bool(driver.js("window.__visible('discuss-panel')")):
         driver.click("discuss-open")
         page.wait_for_function("() => !window.__visible('discuss-panel')", timeout=10_000)
+    for _ in range(3):
+        if bool(driver.js("window.__visible('pane-discord')")):
+            break
+        driver.click("view-switch")
+        driver.settle(300)
     page.wait_for_function("() => window.__visible('pane-discord')", timeout=15_000)
     page.wait_for_function(
         "() => document.querySelectorAll('#discord-log > li[data-id]').length > 0 && !window.__visible('channel-loading')",
