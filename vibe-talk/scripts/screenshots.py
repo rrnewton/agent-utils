@@ -5101,7 +5101,7 @@ def _binding_posts(driver: Driver) -> dict[str, str]:
             plain: await thread('an ordinary thread', 1),
             reserved: await thread('!@archive reserved name', 1),
             long: await thread('!@a-very-long-agent-name-012345678 long pin', 1),
-            newer: await thread('!@fake-agent second pin', 1234),
+            newer: await thread('!@fake-agent second pin', 130),
           };
         }"""
     )
