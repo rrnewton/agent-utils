@@ -5139,6 +5139,13 @@ def _act_thread_card_binding(driver: Driver) -> None:
     driver.page.evaluate(
         f"() => {{ window.__bindingThreads = {json.dumps(threads)}; }}"
     )
+    page.wait_for_function(
+        "() => { const t = window.__bindingThreads; "
+        "const state = (id) => { const m = document.querySelector(`#side-cards > li[data-id='${id}'] .side-card-binding`); "
+        "return m ? m.getAttribute('data-binding-state') : null; }; "
+        "return state(t.older) === 'superseded' && state(t.newer) === 'pinned'; }",
+        timeout=15_000,
+    )
     # Measure the side cards while they are on screen: opening a thread replaces the
     # list with its pane, after which the cards' rects read zero. The expectations
     # below read these measurements back.
