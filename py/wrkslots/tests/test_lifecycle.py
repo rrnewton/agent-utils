@@ -7618,6 +7618,7 @@ def lsof_tmpfs_fixture() -> Iterator[Path]:
 
 
 @pytest.mark.ordinary_environment
+@pytest.mark.load_quarantine  # #1267 wrkslots-load-robust: lsof under a real 22 s budget ran out at load 146-243 (gates on c510f825e and b0d212762, and b0d212762's solo rerun, 2026-12-04/05); out with #2806's fix
 def test_bounded_lsof_reports_installed_binary_file_and_alias_matches(
     tmp_path: Path, lsof_tmpfs_fixture: Path,
 ) -> None:
