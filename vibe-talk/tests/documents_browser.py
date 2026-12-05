@@ -62,6 +62,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Locator, Page, Route, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 import browser_waits
@@ -203,7 +204,10 @@ def wait_new_page_target(popup: Page, requests: list[str], what: str) -> None:
             raise AssertionError(
                 f"waiting for {what}: the new page neither requested it nor left about:blank "
                 f"by the hang backstop ({HANG_BACKSTOP_MS // 1000}s)")
-        popup.wait_for_timeout(50)
+        try:
+            popup.wait_for_timeout(50)
+        except PlaywrightError as error:
+            raise AssertionError(f"waiting for {what}: the new page went away ({error})") from None
 
 
 def wait_heading_at_top(page: Page, heading_id: str, label: str) -> None:
@@ -249,7 +253,8 @@ def call(base: str, method: str, path: str, token: str, body: dict[str, object] 
     req.add_header("Authorization", f"Bearer {token}")
     if data:
         req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=15) as res:
+    # The hang backstop, not a budget (#2674): one slow answer on a hot host is not a failure.
+    with urllib.request.urlopen(req, timeout=HANG_BACKSTOP_MS / 1000) as res:
         parsed: object = json.loads(res.read() or b"null")
     assert isinstance(parsed, dict)
     return parsed
@@ -1181,9 +1186,9 @@ def main() -> int:
                 # server copy -- the condition -- as the star's poll above
                 # does, behind the same generous backstop.
                 guide_key = str(by_file["guide.md"]["key"])
-                sync_deadline = time.time() + HANG_BACKSTOP_MS / 1000
+                sync_deadline = time.monotonic() + HANG_BACKSTOP_MS / 1000
                 server_states: dict[str, object] = {}
-                while time.time() < sync_deadline:
+                while time.monotonic() < sync_deadline:
                     settings = call(base, "GET", "/api/v1/client-settings", READ_TOKEN)
                     for entry in cast(list[dict[str, object]], settings["settings"]):
                         if entry["key"] == "vibe-talk.voice.doc-states" and entry["value"]:
@@ -1304,7 +1309,15 @@ def main() -> int:
             return 0
         finally:
             server.terminate()
-            server.wait(timeout=10)
+            try:
+                server.wait(timeout=HANG_BACKSTOP_MS / 1000)
+            except subprocess.TimeoutExpired:
+                # A hang report, never the walk's verdict (#2674): the walk's own result, its
+                # return or its exception, stands; the server is named and stopped.
+                print(f"documents browser check: the server did not exit within the hang backstop "
+                      f"({HANG_BACKSTOP_MS // 1000}s) of being asked to; killing it", file=sys.stderr)
+                server.kill()
+                server.wait()
             raw.shutdown()
 
 
