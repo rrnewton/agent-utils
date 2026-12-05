@@ -183,6 +183,21 @@ pub(crate) fn reap_stray_worktrees(
                 Err(error) if key == "records" && error.kind() == std::io::ErrorKind::NotFound => {
                     continue;
                 }
+                Err(error)
+                    if key == "slots"
+                        && error.kind() == std::io::ErrorKind::NotFound
+                        && !cfg.control.join(format!("EVENTS.{machine}")).is_dir() =>
+                {
+                    continue;
+                }
+                Err(error)
+                    if key == "slots" && error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Err(format!(
+                        "{} is missing for machine {machine}, whose event log this edition does not fold; run reap-stray-worktrees through the Python edition",
+                        doc_path.display()
+                    ))
+                }
                 Err(error) => return Err(format!("cannot read {}: {error}", doc_path.display())),
             };
             let doc = match serde_json::from_str::<Value>(&text) {
@@ -215,24 +230,31 @@ pub(crate) fn reap_stray_worktrees(
                         .and_then(Value::as_i64)
                         .unwrap_or(1);
                     if let Some(parent) = dir.parent() {
-                        if let Ok(entries) = std::fs::read_dir(parent) {
-                            for entry in entries.flatten() {
-                                let name = entry.file_name().to_string_lossy().into_owned();
-                                if name.starts_with(&format!(".{slot}.fenced.{generation}.")) {
-                                    owned.insert(entry.path());
-                                }
+                        let entries: Vec<_> = match std::fs::read_dir(parent) {
+                            Ok(entries) => entries.collect(),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                Vec::new()
                             }
-                        }
-                    }
-                    if slot_type == "validate" {
-                        if let Some(parent) = dir.parent() {
-                            if let Ok(entries) = std::fs::read_dir(parent) {
-                                for entry in entries.flatten() {
-                                    let name = entry.file_name().to_string_lossy().into_owned();
-                                    if name.starts_with(&format!(".{slot}.ownerless-validate.")) {
-                                        owned.insert(entry.path());
-                                    }
-                                }
+                            Err(error) => {
+                                return Err(format!(
+                                    "cannot list {} to find fenced siblings ({error}); nothing was reaped",
+                                    parent.display()
+                                ))
+                            }
+                        };
+                        for entry in entries {
+                            let entry = entry.map_err(|error| {
+                                format!(
+                                    "cannot list {} to find fenced siblings ({error}); nothing was reaped",
+                                    parent.display()
+                                )
+                            })?;
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if name.starts_with(&format!(".{slot}.fenced.{generation}."))
+                                || (slot_type == "validate"
+                                    && name.starts_with(&format!(".{slot}.ownerless-validate.")))
+                            {
+                                owned.insert(entry.path());
                             }
                         }
                     }

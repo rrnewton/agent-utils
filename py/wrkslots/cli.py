@@ -64522,7 +64522,7 @@ def _stray_absence_unproven(config: Config, path: Path) -> str | None:
             for path_form in forms
         ):
             return f"a mount at {entry.mount_point} covers the absent path"
-    for slot_dir in path.parents:
+    for slot_dir in (path, *path.parents):
         image = _slot_image_at(config, slot_dir)
         if image is None:
             continue
@@ -64561,6 +64561,11 @@ def _stray_absence_unproven(config: Config, path: Path) -> str | None:
             )
     managed = _managed_worktrees_root(config)
     if not _path_is_within(path, managed):
+        if _path_is_within(path, config.root):
+            return _plain_absence_unproven(config, path.parent, path.parent, path.name)
+        # Outside the project root, absence rests on the lstat proof
+        # and the mount table alone (a known limit, shared with the
+        # no-image branch): no wrkslots storage record can cover it.
         return None
     image_entry, why = _configured_image_mount(config, settings)
     if image_entry is None:
@@ -64921,8 +64926,13 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
     validate_dir = _validate_slots_directory(config)
     try:
         validate_siblings = sorted(validate_dir.iterdir())
-    except OSError:
+    except FileNotFoundError:
         validate_siblings = []
+    except OSError as exc:
+        raise Refusal(
+            f"cannot list {validate_dir} to find fenced siblings ({exc}); "
+            "nothing was reaped"
+        ) from exc
     parent_listings: dict[Path, list[Path]] = {}
     for state in states:
         for record in state.slots:
@@ -64933,8 +64943,13 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
             if slot_dir.parent not in parent_listings:
                 try:
                     parent_listings[slot_dir.parent] = sorted(slot_dir.parent.iterdir())
-                except OSError:
+                except FileNotFoundError:
                     parent_listings[slot_dir.parent] = []
+                except OSError as exc:
+                    raise Refusal(
+                        f"cannot list {slot_dir.parent} to find fenced "
+                        f"siblings ({exc}); nothing was reaped"
+                    ) from exc
             siblings = parent_listings[slot_dir.parent]
             fenced_prefix = f".{record.slot}.fenced.{record.generation}."
             owned.update(

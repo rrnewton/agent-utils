@@ -467,6 +467,7 @@ def _slots_config(root: Path) -> wrkslots_cli.Config:
         "schema: 2\n"
         "machine: node-a\n"
         "worktrees_dir: worktrees/slots\n"
+        "layout: flat\n"
         "default_remote: origin\n"
         "default_landed_ref: refs/remotes/origin/main\n"
         "heartbeat_ttl_seconds: 60\n"
@@ -560,6 +561,74 @@ def test_stray_absence_proof_refuses_per_slot_image_record(
     assert unproven is not None and "per-slot image" in unproven
 
 
+@pytest.mark.parametrize("image_present", [True, False])
+def test_stray_absence_proof_refuses_per_slot_image_record_flat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image_present: bool
+) -> None:
+    # MUST-1: on the flat layout the checkout path IS the slot
+    # directory holding the per-slot image record, so the check
+    # must look at the path itself. Red on 77e3111f1, whose loop
+    # over path.parents never saw it.
+    root = _fixture(tmp_path / "case")
+    config = _slots_config(root)
+    assert config.layout == "flat"
+    slot_dir = root / "worktrees" / "slots" / "gone-slot"
+    image_file = root / "worktrees" / "slot-images" / "gone-slot.img"
+    if image_present:
+        image_file.parent.mkdir(parents=True, exist_ok=True)
+        image_file.write_bytes(b"image")
+    stub = type("Stub", (), {"slot_image": image_file})()
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_slot_image_at",
+        lambda _config, path: stub if path == slot_dir else None,
+    )
+    unproven = wrkslots_cli._stray_absence_unproven(config, slot_dir)
+    assert unproven is not None and "per-slot image" in unproven
+
+
+def test_stray_absence_proof_refuses_direct_validate_bind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # S5: the direct-layout validate bind must be the image's
+    # validate directory; no bind, or a mismatched one, refuses.
+    root = _fixture(tmp_path / "case")
+    config = _slots_config(root)
+    config = dataclasses.replace(
+        config,
+        worktrees_image=dataclasses.replace(
+            config.worktrees_image,
+            mount_at=wrkslots_cli.worktreesimage.MOUNT_AT_WORKTREES_DIR,
+        ),
+    )
+    entry = wrkslots_cli.slotimage.MountEntry(
+        mount_point=root / "worktrees" / "slots",
+        fstype="btrfs",
+        source="/dev/loop0",
+        device="7:0",
+        root="/",
+        mount_id=42,
+    )
+    monkeypatch.setattr(
+        wrkslots_cli, "_configured_image_mount", lambda _config, _settings: (entry, "")
+    )
+    monkeypatch.setattr(wrkslots_cli.slotimage, "mount_table", lambda: [entry])
+    target = root / "worktrees" / "validate" / "gone-slot" / "repo"
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_topmost_mount_at",
+        lambda _table, _path: (None, "nothing is mounted at the validate directory"),
+    )
+    unproven = wrkslots_cli._stray_absence_unproven(config, target)
+    assert unproven is not None and "validate directory is not bound" in unproven
+    wrong = dataclasses.replace(entry, device="8:0", root="/elsewhere")
+    monkeypatch.setattr(
+        wrkslots_cli, "_topmost_mount_at", lambda _table, _path: (wrong, "")
+    )
+    unproven = wrkslots_cli._stray_absence_unproven(config, target)
+    assert unproven is not None and "not a bind of the image's validate directory" in unproven
+
+
 def test_stray_absence_proof_ancestor_unreadable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -610,9 +679,16 @@ def test_absent_stray_post_move_reproof_keeps_registration(
     real_proof = wrkslots_cli._stray_absence_unproven
     calls = {"count": 0}
 
+    moved_seen: list[bool] = []
+
     def flaky(config: object, path: object) -> str | None:
         calls["count"] += 1
         if calls["count"] >= 3:
+            # The refusing call must be the post-move recheck: the
+            # admin directory has been moved aside by then.
+            moved_seen.append(
+                not (upstream / ".git" / "worktrees" / "gone-stray").exists()
+            )
             return "its absence cannot be seen here (test: storage unmounted)"
         return real_proof(config, path)  # type: ignore[arg-type]
 
@@ -623,6 +699,8 @@ def test_absent_stray_post_move_reproof_keeps_registration(
     assert payload["stray"] == []
     assert payload["retained"][0]["outcome"] == "retained-registration-kept"
     assert "storage unmounted" in payload["retained"][0]["reason"]
+    assert "exact retirement kept" in payload["retained"][0]["reason"]
+    assert moved_seen == [True]
     assert _admin_snapshot(upstream) == before
     assert str(gone) in _git(upstream, "worktree", "list", "--porcelain")
 
